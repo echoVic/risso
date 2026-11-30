@@ -112,6 +112,19 @@ impl AgentTurnAdmission {
             managed,
             settled: false,
         };
+        #[cfg(test)]
+        if prompt.starts_with("mock_stage3 ") {
+            eprintln!(
+                "stage3 admission prompt={prompt:?} task={} managed={managed} prior={:?}",
+                guard.task_id,
+                current.as_ref().map(|record| (
+                    &record.id,
+                    &record.status,
+                    record.publication_revision,
+                    record.result_revision
+                ))
+            );
+        }
         loop {
             if cancel.is_cancelled() || registry.is_cancelled(&guard.task_id) {
                 return Err(io::Error::other(
@@ -961,7 +974,8 @@ fn settle_operation(
             break terminal;
         }
     };
-    let snapshot = child.snapshot().ok();
+    let snapshot_result = child.snapshot();
+    let snapshot = snapshot_result.ok();
     let usage = snapshot
         .as_ref()
         .map(|snapshot| snapshot.usage_totals())
@@ -974,6 +988,14 @@ fn settle_operation(
             content.clone()
         })
     });
+    #[cfg(test)]
+    if std::env::var_os("ORCA_STAGE3_PROBE").is_some() {
+        eprintln!(
+            "stage3 worker raw terminal thread={} {terminal:?} snapshot_available={} usage={usage:?} reply={final_message:?}",
+            child.thread_id(),
+            snapshot.is_some()
+        );
+    }
 
     let cancellation_requested = cancel.is_some_and(CancelToken::is_cancelled);
     let (status, error) = if cancellation_requested

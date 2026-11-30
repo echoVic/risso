@@ -4062,7 +4062,9 @@ impl ThreadActor {
     ) -> Result<OperationHandle, RuntimeHostError> {
         // Seam for a_delegated_turn_that_the_surface_refuses_still_runs; cf. RuntimeSurfaceBackgroundControl::for_canonical_input.
         #[cfg(test)]
-        if prompt == REFUSE_DELEGATED_SURFACE_TURN_FOR_TEST {
+        if prompt == REFUSE_DELEGATED_SURFACE_TURN_FOR_TEST
+            || prompt.starts_with("mock_stage3 raw ")
+        {
             return Err(RuntimeHostError::ThreadStartFailed {
                 message: "the child's surface was told to refuse the turn".to_string(),
             });

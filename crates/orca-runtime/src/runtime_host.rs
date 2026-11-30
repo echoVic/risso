@@ -23790,6 +23790,20 @@ impl ThreadActor {
             self.requeue_unapplied_steer_inputs(&active);
         }
         self.goal_controller.clear_active(active.operation_id);
+        #[cfg(test)]
+        if active.request.prompt.starts_with("mock_stage3 ") {
+            eprintln!(
+                "stage3 actor completing {} {:?} typed={:?} prompt={:?} usage={:?} outcome={outcome:?}",
+                self.handle.thread_id(),
+                active.operation_id,
+                active
+                    .surface_operation
+                    .as_ref()
+                    .map(|fence| &fence.operation_id),
+                active.request.prompt,
+                surface_usage
+            );
+        }
         let completed = active.completion.complete(OperationTerminal {
             operation_id: active.operation_id,
             outcome,
@@ -36172,11 +36186,30 @@ mod tests {
         surface::SurfaceOperationId,
         StopsKeptAgents,
     ) {
+        start_keeping_parent_with_registry(host, cwd, prompt, None)
+    }
+
+    fn start_keeping_parent_with_registry(
+        host: &RuntimeHost,
+        cwd: &std::path::Path,
+        prompt: &str,
+        mcp: Option<McpRegistry>,
+    ) -> (
+        RuntimeThreadHandle,
+        surface::FreshSurfaceAttachment,
+        surface::SurfaceOperationId,
+        StopsKeptAgents,
+    ) {
         host.handle().keep_subagents_in_process();
         let mut config = surface_test_config(cwd.to_path_buf(), HistoryMode::Record);
         config.approval_mode = ApprovalMode::FullAuto;
+        let request = RuntimeThreadStartRequest::new(config, "a keeping parent");
+        let request = match mcp {
+            Some(registry) => request.with_mcp_registry(registry),
+            None => request,
+        };
         let thread = host
-            .start_thread(config, "a keeping parent")
+            .start_thread_with_request(request)
             .expect("start parent thread");
         let attachment = fresh_surface_attachment_with_capabilities(
             &thread.surface(),
@@ -37592,6 +37625,576 @@ mod tests {
             .client
             .wait_operation_terminal(surface_request_id(), reserved.operation_id);
         host.shutdown().expect("shutdown kept subagent stop host");
+    }
+
+    fn stage3_child(
+        host: &RuntimeHost,
+        main: &RuntimeThreadHandle,
+        attachment: &surface::FreshSurfaceAttachment,
+    ) -> (surface::SurfaceSubagent, RuntimeThreadHandle) {
+        let observer = fresh_surface_attachment_with_capabilities(
+            &main.surface(),
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        );
+        let mut events = main
+            .surface()
+            .claim_subscription(&observer.subscription)
+            .unwrap();
+        assert_ne!(observer.attachment_id, attachment.attachment_id);
+        loop {
+            let snapshot = fresh_surface_attachment(&main.surface()).baseline.snapshot;
+            if let Some(agent) = snapshot
+                .subagents
+                .iter()
+                .find(|agent| agent.child_thread_id.is_some())
+            {
+                let record = main.task_registry().get(agent.task_id.as_str()).unwrap();
+                let child_id = record
+                    .subagent_child_thread_id
+                    .expect("registry thread binding");
+                assert_ne!(main.thread_id(), child_id);
+                let child = host.handle().resolve_live_thread(&child_id).unwrap();
+                eprintln!(
+                    "stage3 binding main={} child={} task={} status={:?} publication={} result={}",
+                    main.thread_id(),
+                    child_id,
+                    record.id,
+                    record.status,
+                    record.publication_revision,
+                    record.result_revision
+                );
+                return (agent.clone(), child);
+            }
+            assert!(
+                events.recv_timeout(SURFACE_TEST_TIMEOUT).is_some(),
+                "no committed child binding"
+            );
+        }
+    }
+
+    fn stage3_watch_queue(
+        watch: &mut tokio::sync::watch::Receiver<crate::prompt_queue::PromptQueueSnapshot>,
+        predicate: impl Fn(&crate::prompt_queue::PromptQueueSnapshot) -> bool,
+    ) -> crate::prompt_queue::PromptQueueSnapshot {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            tokio::time::timeout(SURFACE_TEST_TIMEOUT, watch.wait_for(predicate))
+                .await
+                .expect("queue effect timed out")
+                .expect("queue watch disconnected")
+                .clone()
+        })
+    }
+
+    fn stage3_terminal(
+        client: &surface::RuntimeSurfaceClientHandle,
+        operation: surface::SurfaceOperationId,
+    ) -> surface::OperationTerminalAtCursor {
+        let (sender, receiver) = mpsc::channel();
+        let client = client.clone();
+        let cancel = surface::OptionalProcessLocalCancel::new();
+        let waiter_cancel = cancel.clone();
+        std::thread::spawn(move || {
+            let _ = sender.send(client.wait_operation_terminal_with_cancel(
+                surface_request_id(),
+                operation,
+                waiter_cancel,
+            ));
+        });
+        let receipt = receiver
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .unwrap_or_else(|error| {
+                cancel.cancel();
+                panic!("terminal observation: {error}");
+            })
+            .unwrap();
+        let surface::WaitOperationTerminalResult::Terminal { value } = receipt else {
+            panic!("expected a committed terminal");
+        };
+        eprintln!("stage3 typed terminal={value:?}");
+        value
+    }
+
+    fn stage3_initial(child: &RuntimeThreadHandle) -> surface::SurfaceOperationId {
+        let observer = fresh_surface_attachment_with_capabilities(
+            &child.surface(),
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        );
+        let mut events = child
+            .surface()
+            .claim_subscription(&observer.subscription)
+            .unwrap();
+        loop {
+            if let Some(operation) = &fresh_surface_attachment(&child.surface())
+                .baseline
+                .snapshot
+                .foreground_operation
+            {
+                return operation.operation_id.clone();
+            }
+            assert!(
+                events.recv_timeout(SURFACE_TEST_TIMEOUT).is_some(),
+                "no committed child operation"
+            );
+        }
+    }
+
+    fn stage3_wait_stream(thread: &RuntimeThreadHandle, expected: &str) {
+        let observer = fresh_surface_attachment_with_capabilities(
+            &thread.surface(),
+            BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+        );
+        let mut events = thread
+            .surface()
+            .claim_subscription(&observer.subscription)
+            .unwrap();
+        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+        loop {
+            let snapshot = fresh_surface_attachment_with_capabilities(
+                &thread.surface(),
+                BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+            )
+            .baseline
+            .snapshot;
+            if snapshot
+                .assistant_streams
+                .iter()
+                .any(|stream| stream.text.as_str().contains(expected))
+            {
+                eprintln!(
+                    "stage3 reached stream thread={} text={expected:?}",
+                    thread.thread_id()
+                );
+                return;
+            }
+            assert!(
+                events
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .is_some(),
+                "provider stream did not start: {expected}"
+            );
+        }
+    }
+
+    fn stage3_records(main: &RuntimeThreadHandle, label: &str) {
+        let registry = main.task_registry();
+        for task in registry.list() {
+            let record = registry.get(&task.id).unwrap();
+            eprintln!(
+                "stage3 {label} task={} thread={:?} status={:?} publication={} result_revision={} delivery={:?} result={:?} usage={:?}",
+                record.id,
+                record.subagent_child_thread_id,
+                record.status,
+                record.publication_revision,
+                record.result_revision,
+                record.result_delivery,
+                record.result,
+                record.usage
+            );
+        }
+    }
+
+    fn stage3_follow(thread: &RuntimeThreadHandle) -> mpsc::Receiver<QueueSurfaceFollow> {
+        let (sender, follows) = mpsc::channel();
+        thread.set_prompt_queue_surface_observer(
+            Arc::new(|_: &orca_core::event_schema::EventEnvelope| Ok(())),
+            sender,
+        );
+        follows
+    }
+
+    fn stage3_add(
+        thread: &RuntimeThreadHandle,
+        input: impl Into<crate::prompt_queue::PromptQueueInput>,
+    ) {
+        let snapshot = thread
+            .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+                input: input.into(),
+            })
+            .unwrap();
+        eprintln!("stage3 Add {snapshot:?}");
+    }
+
+    fn stage3_drain(mode: &str, raw: bool, last: &str) {
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start().unwrap();
+        let first = ReleaseMarker(cwd.path().join("first"));
+        let second = ReleaseMarker(cwd.path().join("second"));
+        let third = ReleaseMarker(cwd.path().join("third"));
+        let case = if raw { "raw" } else { "hold" };
+        let (main, attachment, parent, _stop) = start_keeping_parent_turn(
+            &host,
+            cwd.path(),
+            &format!("subagent {mode} mock_stage3 {case} {}", first.0.display()),
+        );
+        let (agent, child) = stage3_child(&host, &main, &attachment);
+        let main_wakes = stage3_follow(&main);
+        main.prompt_queue(crate::prompt_queue::PromptQueueAction::List)
+            .unwrap();
+        let mut watch = child.subscribe_prompt_queue();
+        let view = fresh_surface_attachment(&child.surface());
+        let initial = (!raw).then(|| stage3_initial(&child));
+        eprintln!("stage3 {mode} {case} {last} initial={initial:?}");
+        let follows = stage3_follow(&child);
+        stage3_add(&child, format!("mock_stage3 second {}", second.0.display()));
+        stage3_add(&child, format!("mock_stage3 {last} {}", third.0.display()));
+        assert_eq!(watch.borrow_and_update().items.len(), 2);
+        stage3_records(&main, "before first release");
+        first.release();
+        if let Some(initial) = initial {
+            let terminal = stage3_terminal(&view.client, initial);
+            assert!(
+                matches!(terminal.terminal, surface::OperationTerminal::Succeeded { usage } if usage.input_tokens == 11)
+            );
+        }
+        let second_follow = follows
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .expect("second typed follow");
+        let running = stage3_watch_queue(&mut watch, |snapshot| snapshot.running_item().is_some());
+        eprintln!("stage3 second accepted {running:?}");
+        assert!(
+            running
+                .running_item()
+                .unwrap()
+                .input
+                .text
+                .contains("mock_stage3 second")
+        );
+        stage3_records(&main, "second accepted, still held");
+        let parent_terminal = stage3_terminal(&attachment.client, parent);
+        assert!(matches!(
+            parent_terminal.terminal,
+            surface::OperationTerminal::Succeeded { .. }
+        ));
+        stage3_records(&main, "parent terminal while second held");
+        eprintln!(
+            "stage3 at original end main history={:?}",
+            main.read_surface_history().unwrap()
+        );
+        eprintln!(
+            "stage3 at original end queue={:?}",
+            *watch.borrow_and_update()
+        );
+        assert!(
+            !main
+                .task_registry()
+                .get(agent.task_id.as_str())
+                .unwrap()
+                .status
+                .is_active()
+        );
+        second.release();
+        let terminal = stage3_terminal(&second_follow.client, second_follow.operation);
+        assert!(
+            matches!(terminal.terminal, surface::OperationTerminal::Succeeded { usage } if usage.input_tokens == 22)
+        );
+        let last_follow = follows
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .expect("third typed follow");
+        if last == "steer" {
+            let running = stage3_watch_queue(&mut watch, |snapshot| {
+                snapshot
+                    .running_item()
+                    .is_some_and(|item| item.input.text.contains("mock_stage3 steer"))
+            });
+            eprintln!("stage3 last accepted {running:?}");
+            stage3_wait_stream(&child, "stage3 started steer");
+            let RuntimeThreadState::Running { generation, .. } = child.state().unwrap() else {
+                panic!("steer target is not running");
+            };
+            let result = child
+                .steer_operation(
+                    generation.operation_id(),
+                    "mock_stage3 steered queued-steer",
+                )
+                .unwrap();
+            assert!(matches!(result, SteerOperationResult::Accepted { .. }));
+            third.release();
+        }
+        let terminal = stage3_terminal(&last_follow.client, last_follow.operation);
+        if last == "steer" {
+            assert!(
+                matches!(terminal.terminal, surface::OperationTerminal::Succeeded { usage } if usage.input_tokens == 77)
+            );
+        } else {
+            assert!(
+                matches!(terminal.terminal, surface::OperationTerminal::Failed { message, .. } if message.as_str() == "assistant response did not contain content or tool calls")
+            );
+        }
+        let final_watch = stage3_watch_queue(&mut watch, |snapshot| {
+            snapshot.items.is_empty() && snapshot.dispatch.is_none()
+        });
+        let snapshot = fresh_surface_attachment(&child.surface()).baseline.snapshot;
+        eprintln!(
+            "stage3 final queue {final_watch:?}; child items={}",
+            serde_json::to_string(&snapshot.items).unwrap()
+        );
+        stage3_records(&main, "final");
+        for operation in &snapshot.operation_history {
+            let replies = snapshot
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    surface::SurfaceItem::AssistantMessage { turn_id, text, .. }
+                        if operation.initial_logical_turn_id.as_ref() == Some(turn_id)
+                            || operation
+                                .agent_loop_turns
+                                .iter()
+                                .any(|turn| &turn.turn_id == turn_id) =>
+                    {
+                        Some(text.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            eprintln!(
+                "stage3 operation {:?} replies={replies:?}",
+                operation.operation_id
+            );
+        }
+        eprintln!(
+            "stage3 wake follows={:?} owed={:?}",
+            main_wakes
+                .try_iter()
+                .map(|follow| follow.operation)
+                .collect::<Vec<_>>(),
+            main.task_registry()
+                .root_subagent_results_that_wake_parent()
+        );
+        let parent_snapshot = main.snapshot().unwrap();
+        for message in parent_snapshot.messages() {
+            if matches!(message, orca_core::conversation::Message::Tool { .. }) {
+                eprintln!("stage3 parent tool {message:?}");
+            }
+        }
+        assert_eq!(snapshot.operation_history.len(), if raw { 2 } else { 3 });
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn stage3_probe_scheduled_async_drain() {
+        stage3_drain("async", false, "textless");
+        stage3_drain("async", true, "steer");
+    }
+
+    #[test]
+    fn stage3_probe_sync_drain() {
+        stage3_drain("sync", false, "steer");
+        stage3_drain("sync", true, "textless");
+    }
+
+    #[test]
+    fn stage3_probe_stop_with_queued_input() {
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start().unwrap();
+        let first = ReleaseMarker(cwd.path().join("stop"));
+        let queued = ReleaseMarker(cwd.path().join("second"));
+        let (main, attachment, parent, _stop) = start_keeping_parent_turn(
+            &host,
+            cwd.path(),
+            &format!(
+                "subagent sync mock_stream_usage_after_cancel_marker {}",
+                first.0.display()
+            ),
+        );
+        let (agent, child) = stage3_child(&host, &main, &attachment);
+        let mut watch = child.subscribe_prompt_queue();
+        let view = fresh_surface_attachment(&child.surface());
+        let initial = stage3_initial(&child);
+        stage3_wait_stream(&child, "Mock usage-after-cancel stream started.");
+        stage3_add(&child, format!("mock_stage3 second {}", queued.0.display()));
+        eprintln!("stage3 stop watch before={:?}", *watch.borrow_and_update());
+        let read = || fresh_surface_attachment(&main.surface()).baseline.snapshot;
+        let (reply, _) = stop_agent_as_a_person(&attachment, read, &agent.task_id);
+        assert!(matches!(reply, surface::MutationReply::Committed { .. }));
+        eprintln!(
+            "stage3 running main StopTask committed; queue at stop={:?}",
+            *watch.borrow_and_update()
+        );
+        first.release();
+        stage3_terminal(&view.client, initial);
+        stage3_terminal(&attachment.client, parent);
+        let queue = child
+            .prompt_queue(crate::prompt_queue::PromptQueueAction::List)
+            .unwrap();
+        eprintln!(
+            "stage3 stop queue={queue:?} watch_changed={:?}",
+            watch.has_changed()
+        );
+        let record = main.task_registry().get(agent.task_id.as_str()).unwrap();
+        assert_eq!(record.status, TaskStatus::Stopped);
+        for message in main.snapshot().unwrap().messages() {
+            if matches!(message, orca_core::conversation::Message::Tool { .. }) {
+                eprintln!("stage3 stopped parent tool {message:?}");
+            }
+        }
+        stage3_records(&main, "after stop");
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn stage3_probe_idle_main_stop() {
+        let cwd = tempfile::tempdir().unwrap();
+        let host = RuntimeHost::start().unwrap();
+        let first = ReleaseMarker(cwd.path().join("after-cancel"));
+        let (main, attachment, parent, _stop) = start_keeping_parent_turn(
+            &host,
+            cwd.path(),
+            &format!(
+                "subagent async mock_stream_usage_after_cancel_marker {}",
+                first.0.display()
+            ),
+        );
+        let (agent, child) = stage3_child(&host, &main, &attachment);
+        let view = fresh_surface_attachment(&child.surface());
+        let initial = stage3_initial(&child);
+        stage3_wait_stream(&child, "Mock usage-after-cancel stream started.");
+        attachment
+            .client
+            .cancel_operation(surface_request_id(), parent.clone())
+            .unwrap();
+        stage3_terminal(&attachment.client, parent);
+        let read = || fresh_surface_attachment(&main.surface()).baseline.snapshot;
+        assert!(read().foreground_operation.is_none());
+        stage3_records(&main, "idle StopTask before");
+        assert!(
+            main.task_registry()
+                .get(agent.task_id.as_str())
+                .unwrap()
+                .status
+                .is_active()
+        );
+        let (reply, _) = stop_agent_as_a_person(&attachment, read, &agent.task_id);
+        let surface::MutationReply::Uncommitted {
+            mutation: surface::UncommittedMutation::Invalid { error, .. },
+        } = reply
+        else {
+            panic!("expected idle refusal");
+        };
+        let error = error.error();
+        eprintln!(
+            "stage3 idle StopTask {:?}: {}",
+            error.code,
+            error.message.as_str()
+        );
+        assert_eq!(error.code, surface::SurfaceMutationErrorCode::IllegalState);
+        assert_eq!(
+            error.message.as_str(),
+            "this subagent cannot be stopped independently"
+        );
+        first.release();
+        stage3_terminal(&view.client, initial);
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn stage3_probe_child_inputs() {
+        use crate::mentions::{
+            MentionBinding, MentionBindings, MentionFileKind, MentionTarget, expand_mentions,
+        };
+        use crate::prompt_queue::PromptQueueInput;
+        use orca_core::conversation::{ImageDetail, ImageInput, ImageSource};
+        use orca_core::mcp_types::{McpResource, McpResourceContent, ReadResourceResult};
+
+        for kind in ["file", "image", "missing", "resource"] {
+            let cwd = tempfile::tempdir().unwrap();
+            let host = RuntimeHost::start().unwrap();
+            let first = ReleaseMarker(cwd.path().join("input"));
+            let server = "stage3-main-only".to_owned();
+            let uri = "memo://stage3".to_owned();
+            let mcp = McpRegistry::from_static_resources_for_test(
+                vec![McpResource {
+                    server: server.clone(),
+                    uri: uri.clone(),
+                    name: "Stage 3".into(),
+                    description: None,
+                    mime_type: None,
+                }],
+                HashMap::from([(
+                    (server.clone(), uri.clone()),
+                    ReadResourceResult {
+                        contents: vec![McpResourceContent {
+                            uri: uri.clone(),
+                            mime_type: None,
+                            text: Some("stage3 MCP content".into()),
+                            blob: None,
+                        }],
+                    },
+                )]),
+            );
+            let (main, attachment, parent, _stop) = start_keeping_parent_with_registry(
+                &host,
+                cwd.path(),
+                &format!("subagent sync mock_stage3 hold {}", first.0.display()),
+                Some(mcp),
+            );
+            let (_, child) = stage3_child(&host, &main, &attachment);
+            let view = fresh_surface_attachment(&child.surface());
+            let initial = stage3_initial(&child);
+            let mut watch = child.subscribe_prompt_queue();
+            let follows = stage3_follow(&child);
+            let path = if kind == "missing" {
+                "missing.txt"
+            } else {
+                "present.txt"
+            };
+            std::fs::write(cwd.path().join("present.txt"), "stage3 workspace content\n").unwrap();
+            let visible = format!("@{path}");
+            let mut input = PromptQueueInput::text(format!("mock_stage3 {kind} {visible}"));
+            if kind == "image" {
+                input.images.push(ImageInput { source: ImageSource::Base64 { media_type: "image/png".into(), data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jvZ0AAAAASUVORK5CYII=".into() }, detail: ImageDetail::Auto });
+            } else {
+                let target = if kind == "resource" {
+                    MentionTarget::Resource { server, uri }
+                } else {
+                    MentionTarget::File {
+                        root: cwd.path().into(),
+                        path: path.into(),
+                        kind: MentionFileKind::File,
+                    }
+                };
+                input.mention_bindings = MentionBindings::from_bindings(
+                    &input.text,
+                    vec![MentionBinding {
+                        start: input.text.len() - visible.len(),
+                        end: input.text.len(),
+                        visible,
+                        target,
+                    }],
+                );
+            }
+            let expansion = |thread: &RuntimeThreadHandle| {
+                expand_mentions(
+                    &input.text,
+                    &input.mention_bindings,
+                    cwd.path(),
+                    &[cwd.path().to_path_buf()],
+                    &thread.mcp_registry(),
+                )
+            };
+            let expanded = expansion(&child);
+            eprintln!(
+                "stage3 {kind} expansion child Result<String,String>={expanded:?}; main={:?}",
+                expansion(&main)
+            );
+            stage3_add(&child, input);
+            first.release();
+            stage3_terminal(&view.client, initial);
+            stage3_terminal(&attachment.client, parent);
+            if expanded.is_ok() {
+                let follow = follows.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+                stage3_terminal(&follow.client, follow.operation);
+            }
+            let queue = stage3_watch_queue(&mut watch, |snapshot| {
+                snapshot.paused || snapshot.items.is_empty()
+            });
+            eprintln!("stage3 {kind} final queue={queue:?}");
+            assert_eq!(queue.paused, expanded.is_err());
+            host.shutdown().unwrap();
+        }
     }
 
     /// What Esc on the parent's turn sends: the turn is cancelled, and the
