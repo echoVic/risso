@@ -12,7 +12,9 @@
 
 ## Global Constraints
 
-- Branch: `feat/rename-risso`, cut from `origin/main` at `f624e862` (2026-12-04), worktree `~/Documents/GitHub/blade-deepseek-rename` with its own `target/`. Add new commits only; never amend or force-push.
+- Branch: `feat/rename-risso`, cut from `origin/main` at `f624e862` (2026-12-04). The plan and probe results were committed in a worktree at `~/Documents/GitHub/blade-deepseek-rename`. Implementation (Task 2 onward) waits until `feat/recurring-tasks` has merged, because the disk has room for only one `target/`.
+  - Then: remove that worktree (`git worktree remove`), rebase `feat/rename-risso` onto the new `main`, and check it out in the main repository, which reuses its `target/`.
+  - Add new commits only; never amend or force-push.
 - Version: `0.6.0` (Cargo.toml, Cargo.lock root package, `npm/risso/package.json`, `npm/orca/package.json`, the bridge's dependency pin). Release candidates are `0.6.0-rc.N`.
 - Rust crate names (`orca-*`, `orca_*`), the root Cargo package name `orca-agent` and every internal Rust identifier stay as they are. Only what users see changes.
 - Frozen identifiers. They must not change, because changing them strands user state:
@@ -1685,9 +1687,9 @@ curl -fsSL https://orcaagent.dev/install.sh | head -3                         # 
 
 ## Sequencing with other work
 
-`feat/recurring-tasks` (stage 2) touches `crates/orca-runtime/src/tasks.rs`, `thread_store/*` and a new `schedules/` store, which may persist absolute home paths. Whichever branch merges second rebases.
-- If recurring tasks merges first, re-run P3 before Task 5 and add any new path-bearing file to the rewrite list.
-- If the rename merges first, the recurring-tasks branch uses `project_state_dir` and `brand::env_var` for anything new.
+Decided 2026-12-04: `feat/recurring-tasks` (stage 2) merges first, and the rename starts after it. That branch touches `crates/orca-runtime/src/tasks.rs`, `thread_store/*` and a new `schedules/` store, which may persist absolute home paths. Before starting Task 2:
+- Re-run P3's grep against a home that has a recurring schedule, and add any new path-bearing file or field to Task 5's rewrite list.
+- Re-run `git grep -nE '"\.orca|var(_os)?\("ORCA_'` for call sites added since 2026-12-04.
 
 Do Task 10, the mass string change, last and close to the release, to keep the conflict window short.
 
