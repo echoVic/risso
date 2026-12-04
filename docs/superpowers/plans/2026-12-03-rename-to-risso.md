@@ -1604,7 +1604,7 @@ Rules:
 - The changelog and release-note draft for 0.6.0 cover:
   - the rename
   - the one-click migration
-  - `storageIdentity` changing once (unless P2 removed that)
+  - path-derived `storageIdentity` values (and the synthetic IDs of quarantined sessions) changing once; session UUIDs do not change
   - a 0.5.x binary still installed after migrating (P4): it keeps working through the `~/.orca` link. Its sandbox does not protect `~/.risso`, because Seatbelt matches the path as written. Sessions it creates are recorded under `~/.orca/…` until `risso migrate` is run again. Advise removing it.
   - the npm switch
   - the `orca` alias through 0.6.x
