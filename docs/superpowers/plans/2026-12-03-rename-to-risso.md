@@ -1697,4 +1697,10 @@ Do Task 10, the mass string change, last and close to the release, to keep the c
 - Behaviour: the released 0.5.32 (npm) with `HOME` set to a throwaway account whose `~/.orca` is a symlink to `.risso` ran `orca exec "Reply with exactly: ok"` and exited 0. It read `auth.json` through the link and wrote its session, task-session, memory and pricing files into `.risso`. It recorded the session in `sessions-index.sqlite3` under `<acct>/.orca/…`, the link form. Hence the repair run (Task 6) and the doctor warning row.
 - Linux was not run (no Linux host available); Task 3's unit tests cover the Linux deny list.
 
-**P5 (Windows):** pending (cloud VM).
+**P5 (Windows), 2026-12-04: code reading now, VM run deferred.**
+- `crates/orca-windows-sandbox/src/capabilities.rs`: the state under `<home>\windows-capabilities` (`capabilities.json`, `setup-receipt.json`) stores capability SIDs keyed by the *workspace* path identity, plus the setup workspace. It never stores the home path, so moving the home does not invalidate it. Access-control entries stay on the file objects across a rename.
+- No design decision waits on the VM:
+  - Junctions and hardlinks are documented as not needing admin rights, and a link failure is only a warning (Task 5).
+  - The `orca.exe` hardlink falls back to a copy (Task 9).
+  - Any rename failure maps to "close programs that use files in ~/.orca, then retry" (Task 5).
+- The VM steps from Task 1 Step 5 now run with the real `risso.exe` during Task 11 Step 5 (rc on the Windows VM): rename with a file held open (record the error code and text in code page 936), junction from a non-elevated `cmd`, hardlink alias, and an AppContainer-sandboxed command after migrating. If the recorded error code is not covered by Task 5's mapping, fix it before 0.6.0.
