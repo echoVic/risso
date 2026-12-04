@@ -89,7 +89,9 @@ If either variable names the home, migration is not needed and the prompt never 
 - On Cloudflare, orcaagent.dev is proxied and a Redirect Rule sends a 301 that keeps the path and query, `https://orcaagent.dev/*` → `https://rissoagent.dev/*`. Old clients' `curl -fsSL …/install.sh` (follows redirects) and `Invoke-WebRequest …/install.ps1` (follows redirects) then run the new installers.
 - The new installers keep every legacy input and fall back to the `orca-<target>` archive when a release has no `risso-<target>` one.
 
-**R11. `storageIdentity`.** It hashes the session's absolute path (`crates/orca-runtime/src/thread_store/local.rs:686`), so moving the home changes it once. The default is to recompute it during the rewrite and say so in the release note. If P2 shows that nothing outside the index recomputes it, keep the old value instead and drop that line from the release note.
+**R11. `storageIdentity` (decided by P2: recompute).** It hashes the session's absolute path (`crates/orca-runtime/src/thread_store/local.rs:686`). The filesystem fallback lookup (`local.rs:1004`), pending-delete recovery (`retention.rs:40`) and index repair (`session_index.rs:286`) all recompute it from the current path, so an old value would go stale. The migration therefore recomputes it in the `storage_identity` column and in `summary_json`.
+- A session without usable metadata uses the hash as its `session_id`; that moves too, in both the column and the JSON. On the author's machine that was 178 of 6515 rows, all quarantined, and nothing else references them.
+- The release note says: path-derived `storageIdentity` values change once; session UUIDs from metadata do not.
 
 **R12. Rebrand scope.**
 - Change user-facing text: CLI help and errors, TUI copy, the system prompt identity, READMEs in all languages, the site, user docs, the changelog, `docs/public-cli-manifest.json`, and the ACP `agent_info` and MCP `clientInfo` names.
@@ -917,8 +919,11 @@ fn session_index_rewrite_updates_path_and_identity() {
     // insert two rows under /u/.orca (summary_json = {"path": <same path>, "title": "t"})
     // and one under /elsewhere, run rewrite_session_index, assert two rows moved,
     // their summary_json path field moved with them while "title" is unchanged,
-    // their storage_identity equals storage_identity_for_path(new path), and the
-    // third row is untouched.
+    // their storage_identity (column and summary_json field) equals
+    // storage_identity_for_path(new path), and the third row is untouched.
+    // Add a fourth, quarantined row under /u/.orca whose session_id equals its
+    // storage_identity: afterwards both session_id copies equal the new identity,
+    // while a metadata-backed row keeps its UUID session_id.
 }
 ```
 
@@ -1069,30 +1074,41 @@ pub(crate) fn rewrite_session_index(
     }
     let mut connection = rusqlite::Connection::open(&db)?;
     let transaction = connection.transaction()?;
-    let rows: Vec<(String, String, String)> = transaction
-        .prepare("SELECT path, storage_identity, summary_json FROM sessions")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+    let rows: Vec<(String, String, String, String)> = transaction
+        .prepare("SELECT path, storage_identity, session_id, summary_json FROM sessions")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let total = rows.len() as u64;
     let mut moved = 0;
-    for (index, (old, identity, summary)) in rows.iter().enumerate() {
+    for (index, (old, old_identity, old_session_id, summary)) in rows.iter().enumerate() {
         if let Some(new) = rebase(old, from, to) {
-            let identity = if identity.is_empty() {
+            let identity = if old_identity.is_empty() {
                 String::new()
             } else {
                 crate::thread_store::local::storage_identity_for_path(Path::new(&new))
             };
-            // A summary that does not parse is left as it is; the index rebuilds it.
+            // A session without usable metadata uses its storage identity as its
+            // session id (local.rs:640), so that id moves with the path (P2).
+            let session_id = if !old_identity.is_empty() && old_session_id == old_identity {
+                identity.clone()
+            } else {
+                old_session_id.clone()
+            };
+            // A summary that does not parse is left as it is; index repair rebuilds it.
             let summary = match serde_json::from_str::<serde_json::Value>(summary) {
                 Ok(mut value) => {
                     rebase_json_path_fields(&mut value, from, to);
+                    if let Some(object) = value.as_object_mut() {
+                        object.insert("storage_identity".into(), identity.clone().into());
+                        object.insert("session_id".into(), session_id.clone().into());
+                    }
                     value.to_string()
                 }
                 Err(_) => summary.clone(),
             };
             transaction.execute(
-                "UPDATE sessions SET path = ?1, storage_identity = ?2, summary_json = ?3 WHERE path = ?4",
-                rusqlite::params![new, identity, summary, old],
+                "UPDATE sessions SET path = ?1, storage_identity = ?2, session_id = ?3, summary_json = ?4 WHERE path = ?5",
+                rusqlite::params![new, identity, session_id, summary, old],
             )?;
             moved += 1;
         }
@@ -1677,9 +1693,23 @@ Do Task 10, the mass string change, last and close to the release, to keep the c
 
 ## Probe results
 
-**P1 (npm bridge):** pending (Codex, 2026-12-04).
+**P1 (npm bridge), 2026-12-04, Codex, Darwin arm64, node 22.23.1 / npm 10.9.2.** Fake packages laid out like the real launcher, served from a local Verdaccio. Full transcript: `target/risso-probes/report-p1-p2.md` in the worktree (not committed).
+- (a) Global `@blade-ai/orca@0.5.32` from npmjs, then `npm install -g @blade-ai/orca@latest` from the local registry, which is the 0.5.x update. Exit 0, no EEXIST. `orca` reached the risso platform binary with `RISSO_INVOKED_AS=orca` and `RISSO_NPM_BRIDGE=1`.
+- (b) `npm install -g @blade-ai/risso@latest && npm uninstall -g @blade-ai/orca`. Both exit 0, no EEXIST. Only the `risso` bin is left, and it runs.
+- (c) The platform package installs under the bridge: `@blade-ai/orca/node_modules/@blade-ai/risso-darwin-arm64`.
+- (d) `require.resolve("@blade-ai/risso/bin/risso.js")` from the bridge works without an `exports` field. npm 10 global installs use the shallow strategy (Arborist forces it), which nests risso under the bridge; `--install-strategy=nested` gives the same layout.
+- (e) Under the bridge, `RISSO_MANAGED_PACKAGE_ROOT` is the nested `@blade-ai/orca/node_modules/@blade-ai/risso`. This is harmless: `UpdateAction` decides on `RISSO_NPM_BRIDGE`, not on the root.
+- (f) A fresh `@blade-ai/risso` install exposes only `risso`.
+- (g) Installing the bridge where `@blade-ai/risso` is already global: no EEXIST, and both bins work.
+- R5 holds as written. Task 9 needs no `exports` field. Windows was not run; it is covered by the rc check (Task 11 Step 5).
+- Note for local smoke tests: `npm publish` to Verdaccio needs auth, so the probe published `npm pack` tarballs with an anonymous PUT helper.
 
-**P2 (`storage_identity` consumers):** pending (Codex, 2026-12-04).
+**P2 (`storage_identity` consumers), 2026-12-04, Codex, source trace.** Decision: **recompute** (R11 amended above).
+- It is recomputed from the current path by the filesystem fallback lookup (`thread_store/local.rs:1004`), pending-delete recovery (`thread_store/retention.rs:40`), and index repair (`thread_store/session_index.rs:286`, which compares the cached `summary_json` identity with a rescan). It is read from the column by the SQLite selector (`session_index.rs:505`).
+- It is cached twice: in the column and in `summary_json.storage_identity`. Sessions without metadata also use it as `session_id` (`local.rs:640`). On the author's index that is 178 of 6515 rows, all `quarantined`; no task-session, goal or history entry references those IDs.
+- Task sessions, goals, rewind and continuations key on `session_id` (UUID), never on `storage_identity`.
+- It is exposed by app-server `thread/list`, `thread/search` and `thread/read`, and `thread/read` accepts it as `threadId`. ACP has no dedicated field. No shipped client (TUI attach, ACP bridge) persists it across restarts.
+- Task 5's index rewrite therefore updates `path`, `storage_identity`, `session_id` (only when it equals the old identity) and the same three values inside `summary_json`, together in one transaction.
 
 **P3 (files that store the absolute home path), 2026-12-04.** This was a read-only scan of the author's real `~/.orca` (2.4 GB, 6515 indexed sessions, about 9.5k task-session directories) with `grep -rlF --binary-files=text "$HOME/.orca"`; 15 files matched. Because the real home is a superset of a synthetic one, no synthetic run was needed. Alarms (v0.5.31) live inside the session file, and the TUI Review feature merged in f624e862 only adds test-only variables.
 - `sessions-index.sqlite3`: the `sessions.path` column in all 6515 rows, and the top-level `path` field of `sessions.summary_json` in all 6515 rows. `storage_identity` is non-empty in all 6515. `source_fingerprint` and `health_issue_json` never contain it. `index_meta` holds `schema_version=6` and `backfill_complete=1`, with no paths.
