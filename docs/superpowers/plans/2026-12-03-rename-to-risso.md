@@ -859,8 +859,15 @@ How it moves, in one shared routine `move_home(from, to, direction, list, on_eve
    - Windows: `cmd /C mklink /J <from> <to>`.
    - A failure is a `Warning`, not an error.
    - Rollback runs with `from = ~/.risso` and `to = ~/.orca`. It removes the `~/.orca` link (only if it is a symlink or junction) before MoveHome, and skips LinkLegacy.
-5. **RewriteSessionIndex**: every row in `to/sessions-index.sqlite3` whose `path` is under `from` moves under `to` in one transaction. Recompute `storage_identity` per R11, and only when it was non-empty. Report progress every 100 rows.
-6. **RewriteTaskSessions**: walk `to/task-sessions/*/tasks.json` and `to/task-sessions/*/continuations/*.json`, plus any file P3 added. Parse each as JSON, rebase string values under `from`, and write it back with `atomic_write_private(…, ReplaceDestination)` only when something changed. Report progress per file.
+5. **RewriteSessionIndex**: in one transaction, every row in `to/sessions-index.sqlite3` whose `path` is under `from` moves under `to`.
+   - Rebase the `path` column and the `path` field inside `summary_json`; P3 found that field in every row.
+   - Recompute `storage_identity` per R11, and only when it was non-empty.
+   - Report progress every 100 rows.
+6. **RewriteTaskSessions**: walk `to/task-sessions/*/tasks.json`. Continuation files are skipped: P3 found the home path in them only inside conversation text and error messages, never as a reference.
+   - Parse each file as JSON and rebase only string values stored under a key named `path`. P3 found these at `<task>.budget_reservation.path` and `<task>.subagent_launch_intent.request.budget_reservation.path`, pointing to `<home>/operations/turn_<uuid>.children.json`.
+   - Never rewrite free text that mentions a path, such as errors, results or messages.
+   - Write a file back with `atomic_write_private(…, ReplaceDestination)` only when something changed.
+   - Report progress per file. The author's home has about 9.5k task-session directories, of which 8 needed a change.
 7. **Finish**:
    - forward: rename the journal to `MARKER_FILE` with `"state":"done"` and `"migratedAtMs"`.
    - rollback: delete the journal and the marker, and write `DISMISSED_FILE` so the prompt does not reappear.
@@ -882,26 +889,36 @@ fn rebase_moves_paths_under_the_old_home_only() {
 }
 
 #[test]
-fn json_rewrite_touches_nested_strings_and_counts_them() {
+fn json_rewrite_moves_path_fields_only() {
     let mut value = serde_json::json!({
-        "cwd": "/work/project",
-        "transcript": "/u/.orca/task-sessions/t1/log.jsonl",
-        "items": [{"path": "/u/.orca/x"}, 3, null]
+        "task-1": {
+            "budget_reservation": {"id": "b1", "path": "/u/.orca/operations/turn_1.children.json"},
+            "subagent_launch_intent": {"request": {"budget_reservation": {"path": "/u/.orca/operations/turn_1.children.json"}}},
+            "error": "/u/.orca/task-sessions/t1 is locked by another process",
+            "cwd": "/work/project"
+        },
+        "items": [{"path": "/elsewhere/x"}, 3, null]
     });
-    let changed = rebase_json_strings(&mut value, Path::new("/u/.orca"), Path::new("/u/.risso"));
+    let changed = rebase_json_path_fields(&mut value, Path::new("/u/.orca"), Path::new("/u/.risso"));
     assert_eq!(changed, 2);
-    assert_eq!(value["transcript"], "/u/.risso/task-sessions/t1/log.jsonl");
-    assert_eq!(value["items"][0]["path"], "/u/.risso/x");
-    assert_eq!(value["cwd"], "/work/project");
+    assert_eq!(value["task-1"]["budget_reservation"]["path"], "/u/.risso/operations/turn_1.children.json");
+    assert_eq!(
+        value["task-1"]["subagent_launch_intent"]["request"]["budget_reservation"]["path"],
+        "/u/.risso/operations/turn_1.children.json"
+    );
+    assert_eq!(value["task-1"]["error"], "/u/.orca/task-sessions/t1 is locked by another process");
+    assert_eq!(value["items"][0]["path"], "/elsewhere/x");
 }
 
 #[test]
 fn session_index_rewrite_updates_path_and_identity() {
     // Create a sqlite db with the production schema (call the crate's
     // initialize function, or copy its CREATE TABLE from session_index.rs:600),
-    // insert two rows under /u/.orca and one under /elsewhere, run
-    // rewrite_session_index, assert two rows moved, their storage_identity equals
-    // storage_identity_for_path(new path), and the third row is untouched.
+    // insert two rows under /u/.orca (summary_json = {"path": <same path>, "title": "t"})
+    // and one under /elsewhere, run rewrite_session_index, assert two rows moved,
+    // their summary_json path field moved with them while "title" is unchanged,
+    // their storage_identity equals storage_identity_for_path(new path), and the
+    // third row is untouched.
 }
 ```
 
@@ -941,7 +958,8 @@ Every test builds a fake account home in a tempdir. A helper `fixture(account)` 
 - `.orca/history.jsonl`
 - `.orca/sessions/2026/12/01/s1.jsonl`
 - `sessions-index.sqlite3` with one row for `s1`
-- `.orca/task-sessions/s1/tasks.json` and `continuations/c1.json`, both referencing `<account>/.orca/...`
+- `.orca/task-sessions/s1/tasks.json`, with `budget_reservation.path` = `<account>/.orca/operations/turn_1.children.json` and an `error` text that starts with `<account>/.orca/`
+- `.orca/task-sessions/s1/continuations/c1.json`, whose message content mentions `<account>/.orca/config.toml`
 
 ```rust
 fn no_processes() -> std::io::Result<Vec<(u32, String)>> { Ok(vec![]) }
@@ -957,9 +975,10 @@ fn migrate_moves_links_rewrites_and_marks() {
     // - <account>/.risso/config.toml exists
     // - <account>/.orca is a symlink (unix) to .risso and reading .orca/config.toml works
     // - the index row path starts with <account>/.risso
-    // - tasks.json and c1.json mention <account>/.risso and not <account>/.orca/
+    // - tasks.json's budget_reservation.path is under <account>/.risso, while its error text and
+    //   c1.json are byte-for-byte unchanged
     // - .risso/migrated-from-orca.json exists
-    // - the report counts 1 session and 2 task files
+    // - the report counts 1 session and 1 task file
     // - events arrive in step order CheckProcesses..Finish
 }
 
@@ -1017,15 +1036,23 @@ pub(crate) fn rebase(path: &str, from: &Path, to: &Path) -> Option<String> {
     Some(moved.to_string_lossy().into_owned())
 }
 
-pub(crate) fn rebase_json_strings(value: &mut serde_json::Value, from: &Path, to: &Path) -> u64 {
+/// Rebase string values stored under a `path` key, the only place P3 found the
+/// home path used as a reference. Text that only mentions a path (errors,
+/// results, conversation content) is history and stays as written.
+pub(crate) fn rebase_json_path_fields(value: &mut serde_json::Value, from: &Path, to: &Path) -> u64 {
     use serde_json::Value;
     match value {
-        Value::String(text) => match rebase(text, from, to) {
-            Some(moved) => { *text = moved; 1 }
-            None => 0,
-        },
-        Value::Array(items) => items.iter_mut().map(|item| rebase_json_strings(item, from, to)).sum(),
-        Value::Object(map) => map.values_mut().map(|item| rebase_json_strings(item, from, to)).sum(),
+        Value::Object(map) => map
+            .iter_mut()
+            .map(|(key, item)| match item {
+                Value::String(text) if key == "path" => match rebase(text, from, to) {
+                    Some(moved) => { *text = moved; 1 }
+                    None => 0,
+                },
+                _ => rebase_json_path_fields(item, from, to),
+            })
+            .sum(),
+        Value::Array(items) => items.iter_mut().map(|item| rebase_json_path_fields(item, from, to)).sum(),
         _ => 0,
     }
 }
@@ -1042,22 +1069,30 @@ pub(crate) fn rewrite_session_index(
     }
     let mut connection = rusqlite::Connection::open(&db)?;
     let transaction = connection.transaction()?;
-    let rows: Vec<(String, String)> = transaction
-        .prepare("SELECT path, storage_identity FROM sessions")?
-        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+    let rows: Vec<(String, String, String)> = transaction
+        .prepare("SELECT path, storage_identity, summary_json FROM sessions")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let total = rows.len() as u64;
     let mut moved = 0;
-    for (index, (old, identity)) in rows.iter().enumerate() {
+    for (index, (old, identity, summary)) in rows.iter().enumerate() {
         if let Some(new) = rebase(old, from, to) {
             let identity = if identity.is_empty() {
                 String::new()
             } else {
                 crate::thread_store::local::storage_identity_for_path(Path::new(&new))
             };
+            // A summary that does not parse is left as it is; the index rebuilds it.
+            let summary = match serde_json::from_str::<serde_json::Value>(summary) {
+                Ok(mut value) => {
+                    rebase_json_path_fields(&mut value, from, to);
+                    value.to_string()
+                }
+                Err(_) => summary.clone(),
+            };
             transaction.execute(
-                "UPDATE sessions SET path = ?1, storage_identity = ?2 WHERE path = ?3",
-                rusqlite::params![new, identity, old],
+                "UPDATE sessions SET path = ?1, storage_identity = ?2, summary_json = ?3 WHERE path = ?4",
+                rusqlite::params![new, identity, summary, old],
             )?;
             moved += 1;
         }
@@ -1112,7 +1147,8 @@ Behaviour:
   - Exit codes: 0 on success. 2 when stdin is not a terminal and `--yes` was not given. 3 when processes are running (listed). 1 on any other error.
 - `--dry-run`: print the plan and exit 0.
 - `--rollback`: reverse the migration with the same confirmation rules.
-- `NotNeeded`: print "Nothing to migrate: Risso uses <home>." and exit 0. One exception: when `~/.risso/migrated-from-orca.json` exists and the `~/.orca` link is missing, recreate the link (same code as LinkLegacy), report it, and exit 0.
+- `NotNeeded` without the marker: print "Nothing to migrate: Risso uses <home>." and exit 0.
+- `NotNeeded` with `~/.risso/migrated-from-orca.json` present: this is a repair run. Recreate the `~/.orca` link if it is missing, then re-run RewriteSessionIndex and RewriteTaskSessions (`from = ~/.orca`, `to = ~/.risso`). P4 showed that a 0.5.x binary still in use after migration records new sessions under `~/.orca/…`, the link form, and this run moves them. Report what changed and exit 0.
 - Dismissal never stops `risso migrate`.
 - `Conflict`: exit 1, explaining that both directories exist and which one Risso uses.
 
@@ -1122,6 +1158,7 @@ Doctor `check_home_migration`:
 |---|---|---|
 | `NotNeeded` + marker | ok | `migrated from ~/.orca on <date>` |
 | `NotNeeded` + marker, legacy link missing | warn | ``~/.orca link is missing; Orca 0.5.x will not find your data. Run `risso migrate` to recreate it`` (migrate recreates a missing link when the marker exists) |
+| `NotNeeded` + marker, index rows still under `~/.orca` (`SELECT COUNT(*) FROM sessions WHERE path LIKE '<legacy>/%'`) | warn | ``N sessions were recorded through ~/.orca by an older Orca; run `risso migrate` to update them`` |
 | `NotNeeded`, no marker | ok | `home <path>` |
 | `Pending` / `Dismissed` | warn | ``Orca data is still in ~/.orca; run `risso migrate` `` |
 | `Incomplete` | error | ``a migration stopped part-way; run `risso migrate` to finish`` |
@@ -1552,7 +1589,7 @@ Rules:
   - the rename
   - the one-click migration
   - `storageIdentity` changing once (unless P2 removed that)
-  - a still-installed 0.5.x binary after migration (from P4)
+  - a 0.5.x binary still installed after migrating (P4): it keeps working through the `~/.orca` link. Its sandbox does not protect `~/.risso`, because Seatbelt matches the path as written. Sessions it creates are recorded under `~/.orca/…` until `risso migrate` is run again. Advise removing it.
   - the npm switch
   - the `orca` alias through 0.6.x
   - the GitHub repo URL change (old URLs redirect)
@@ -1640,4 +1677,24 @@ Do Task 10, the mass string change, last and close to the release, to keep the c
 
 ## Probe results
 
-(Filled in by Task 1.)
+**P1 (npm bridge):** pending (Codex, 2026-12-04).
+
+**P2 (`storage_identity` consumers):** pending (Codex, 2026-12-04).
+
+**P3 (files that store the absolute home path), 2026-12-04.** This was a read-only scan of the author's real `~/.orca` (2.4 GB, 6515 indexed sessions, about 9.5k task-session directories) with `grep -rlF --binary-files=text "$HOME/.orca"`; 15 files matched. Because the real home is a superset of a synthetic one, no synthetic run was needed. Alarms (v0.5.31) live inside the session file, and the TUI Review feature merged in f624e862 only adds test-only variables.
+- `sessions-index.sqlite3`: the `sessions.path` column in all 6515 rows, and the top-level `path` field of `sessions.summary_json` in all 6515 rows. `storage_identity` is non-empty in all 6515. `source_fingerprint` and `health_issue_json` never contain it. `index_meta` holds `schema_version=6` and `backfill_complete=1`, with no paths.
+- `task-sessions/<id>/tasks.json`, in 8 files: references exist only at `<task>.budget_reservation.path` and `<task>.subagent_launch_intent.request.budget_reservation.path`, as `<home>/operations/turn_<uuid>.children.json`. Every other hit is free text (`<task>.error`, `<task>.result`).
+- `task-sessions/<id>/continuations/*.json`, in 4 files: free text only (`checkpoint.conversation.messages[].content`, `reasoning_content`, `tool_calls[].arguments`, `terminal.error`, `terminal.result`). No references.
+- `sessions/**/*.jsonl`, in 2 files: free text only (tool-call arguments, a lock error message).
+- No hits in `goals.sqlite3` (and its WAL), `history.jsonl`, `config.toml`, `operations/`, `rewind/`, `memory/`, `task-index.json`, `agent-events.jsonl`, `logs/`.
+- Ruling: the rewrite is key-aware. Only JSON string values under a `path` key that start with the old home move (Task 5, Steps 5–6). Continuations and transcripts are not touched.
+
+**P4 (0.5.32 through a symlinked home), 2026-12-04, macOS.**
+- Seatbelt: `append_access_deny_rule` passes the path through `path_parameter` literally, with no canonicalization. A direct `sandbox-exec` test with `~/.orca -> .risso`:
+  - `deny (subpath ~/.orca)` blocks `cat ~/.orca/canary.txt` but allows `cat ~/.risso/canary.txt`.
+  - `deny (subpath ~/.risso)` blocks both.
+  - So 0.6 must deny both paths (Task 3, already planned). A 0.5.x binary run after migrating leaves `~/.risso` readable to sandboxed commands, which goes in the release note.
+- Behaviour: the released 0.5.32 (npm) with `HOME` set to a throwaway account whose `~/.orca` is a symlink to `.risso` ran `orca exec "Reply with exactly: ok"` and exited 0. It read `auth.json` through the link and wrote its session, task-session, memory and pricing files into `.risso`. It recorded the session in `sessions-index.sqlite3` under `<acct>/.orca/…`, the link form. Hence the repair run (Task 6) and the doctor warning row.
+- Linux was not run (no Linux host available); Task 3's unit tests cover the Linux deny list.
+
+**P5 (Windows):** pending (cloud VM).
