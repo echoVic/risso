@@ -27,7 +27,8 @@
   - test-only environment variables
 - Every legacy name keeps working through 0.6.x: the `orca` command, `ORCA_*` variables, `ORCA_HOME`, `~/.orca`, project `.orca/` directories, `@blade-ai/orca`, `orcaagent.dev`, and `orca-<target>` release archives.
 - No test reads or writes the real `~/.orca` or `~/.risso`. Engine functions take the account home as a parameter. Tests that spawn the binary set `HOME` (and on Windows `USERPROFILE`) to a temp directory, or set `RISSO_HOME`.
-- CPU: `cargo … -j 4`, `cargo nextest run --test-threads 4`. Never run load generators.
+- CPU: `cargo … -j 4`; nextest takes `--build-jobs 4 --test-threads 4` (its `-j` means test threads). Never run load generators.
+- Clippy runs the way CI does: `cargo clippy --workspace --all-targets --locked -j 4`, without `-D warnings`, because main already has warnings. A task adds no new warning in a file it touches.
 - A whole-suite nextest run uses a `HOME` outside `/tmp` (a throwaway directory under `~/Library/Caches`); otherwise 17 Seatbelt cases fail.
 - Before every push, run the four validators and their tests:
   - `node scripts/validate-windows-platform-boundaries.mjs`
@@ -299,7 +300,8 @@ git commit -m "docs: record rename probe results"
 - Modify: `crates/orca-platform/src/lib.rs` (`pub mod brand;`)
 - Modify: `crates/orca-core/src/lib.rs` (`pub use orca_platform::brand;`)
 - Modify: `crates/orca-core/src/config/file.rs:389-410` (`environment_overrides`)
-- Modify: every production read of `ORCA_SHELL`, `ORCA_STRICT_TOOLS`, `ORCA_DISABLE_FILE_HISTORY`, `ORCA_REWIND_DISABLE_OBSERVE`, `ORCA_PRICING_URL`, `ORCA_SUMMARY_DEBUG`, `ORCA_ACP_STALL_TRACE`, `ORCA_CU_DRIVER_EXE`, `ORCA_MANAGED_BY_NPM`, `ORCA_NODE`, `ORCA_NODE_PATH`, `ORCA_MANAGED_PACKAGE_ROOT` (find them with `git grep -nE 'var(_os)?\("ORCA_' -- crates src ':!*/tests/*'`)
+- Modify: every production read of `ORCA_SHELL`, `ORCA_STRICT_TOOLS`, `ORCA_DISABLE_FILE_HISTORY`, `ORCA_REWIND_DISABLE_OBSERVE`, `ORCA_PRICING_URL`, `ORCA_SUMMARY_DEBUG`, `ORCA_MANAGED_BY_NPM`, `ORCA_NODE`, `ORCA_NODE_PATH`, `ORCA_MANAGED_PACKAGE_ROOT` (find them with `git grep -nE 'var(_os)?\("ORCA_' -- crates src ':!*/tests/*'`)
+- Modify: `crates/orca-runtime/src/diagnostics.rs` `check_credentials`: the doctor checks `RISSO_API_KEY`, `ORCA_API_KEY`, `DEEPSEEK_API_KEY` in that order and names the one it found. Some of the variables above are read through named constants (`SUMMARY_DEBUG_ENV`, rewind's `DISABLE_ENV`, pricing's `URL_ENV`) or an injected getter (`update_check`), which the grep misses.
 - Test: `crates/orca-platform/src/brand.rs` (unit tests), `crates/orca-core/src/config/file.rs` (existing test module)
 
 **Interfaces:**
@@ -379,7 +381,7 @@ Write the body against the guard's actual API. Assert all three steps.
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `cargo nextest run -j 4 --test-threads 4 -p orca-platform brand && cargo nextest run -j 4 --test-threads 4 -p orca-core risso_env_overrides`
+Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-platform brand && cargo nextest run --build-jobs 4 --test-threads 4 -p orca-core risso_env_overrides`
 Expected: compile error (`brand` not found), then the core test FAILS.
 
 - [ ] **Step 3: Implement**
@@ -463,7 +465,7 @@ Keep `normalize_base_url_override` on BASE_URL exactly as it is. Replace every o
 
 - [ ] **Step 4: Run the tests and confirm they pass**
 
-Run: `cargo nextest run -j 4 --test-threads 4 -p orca-platform -p orca-core`
+Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-platform -p orca-core`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -565,7 +567,7 @@ For each read-side call site (rules, skills, agents, plugins, workflows), add on
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `cargo nextest run -j 4 --test-threads 4 -p orca-core -p orca-tools default_home project_ profile_denies_both`
+Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-core -p orca-tools default_home project_ profile_denies_both`
 Expected: FAIL / compile errors.
 
 - [ ] **Step 3: Implement**
@@ -649,7 +651,7 @@ If P4 found that `append_access_deny_rule` takes paths literally and Seatbelt ch
 
 - [ ] **Step 4: Run the tests and confirm they pass**
 
-Run: `cargo nextest run -j 4 --test-threads 4 -p orca-core -p orca-tools -p orca-rewind -p orca-runtime`
+Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-core -p orca-tools -p orca-rewind -p orca-runtime`
 Expected: PASS. Run the Seatbelt cases outside the Codex sandbox (nested Seatbelt).
 
 - [ ] **Step 5: Validators and commit**
@@ -669,6 +671,7 @@ git commit -m "feat: resolve ~/.risso and project .risso before the Orca names"
 - Modify: external tool env at `crates/orca-tools/src/external.rs:197-207` (adjust the path if `git grep -n 'ORCA_TOOL_ARGS'` shows a different crate)
 - Modify: `ORCA_SANDBOX` in `shell_session.rs:603` and `seatbelt.rs` (find both with `git grep -n '"ORCA_SANDBOX"'`)
 - Modify: `crates/orca-platform/src/process.rs:126` (scrub)
+- Modify: `crates/orca-runtime/src/subagent_async_worker.rs`, the two production `env_remove("ORCA_API_KEY")` calls (about lines 1740 and 1798), which also remove `RISSO_API_KEY`. Find any others with `git grep -n 'env_remove("ORCA_' -- crates src`.
 - Modify: `crates/orca-runtime/src/update_check.rs`
 - Test: existing test modules of those files
 
@@ -730,7 +733,7 @@ fn standalone_installer_comes_from_rissoagent_dev() {
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `cargo nextest run -j 4 --test-threads 4 -p orca-runtime -p orca-platform -p orca-tools hooks_see npm_channel bridge_installs legacy_npm standalone_installer scrubs_both`
+Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-runtime -p orca-platform -p orca-tools hooks_see npm_channel bridge_installs legacy_npm standalone_installer scrubs_both`
 Expected: FAIL.
 
 - [ ] **Step 3: Implement**
@@ -763,7 +766,7 @@ const NPM_REGISTRY_URL: &str = "https://registry.npmjs.org/@blade-ai/risso/lates
 
 - [ ] **Step 4: Run the tests and confirm they pass**
 
-Run: `cargo nextest run -j 4 --test-threads 4 -p orca-runtime -p orca-platform -p orca-tools -p orca-tui`
+Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-runtime -p orca-platform -p orca-tools -p orca-tui`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -1031,7 +1034,7 @@ Write each body out fully, following the comments; the fixture helper keeps each
 
 - [ ] **Step 3: Run the tests and confirm they fail**
 
-Run: `cargo nextest run -j 4 --test-threads 4 -p orca-runtime home_migration`
+Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-runtime home_migration`
 Expected: compile errors / FAIL.
 
 - [ ] **Step 4: Implement**
@@ -1132,7 +1135,7 @@ Record the new platform calls in the Windows platform foundation manifest, follo
 
 - [ ] **Step 5: Run the tests and confirm they pass**
 
-Run: `cargo nextest run -j 4 --test-threads 4 -p orca-runtime` (the whole crate; do not filter by module, see `feedback_merge_proof_whole_crate`)
+Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-runtime` (the whole crate; do not filter by module, see `feedback_merge_proof_whole_crate`)
 Expected: PASS.
 
 - [ ] **Step 6: Validators and commit**
@@ -1190,14 +1193,14 @@ Doctor `check_home_migration`:
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `cargo nextest run -j 4 --test-threads 4 -p orca-runtime migrate check_home_migration && cargo nextest run -j 4 --test-threads 4 -p orca-agent migrate`
+Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-runtime migrate check_home_migration && cargo nextest run --build-jobs 4 --test-threads 4 -p orca-agent migrate`
 Expected: FAIL.
 
 - [ ] **Step 3: Implement** the command, the doctor check, the manifest entry and the CLI reference section.
 
 - [ ] **Step 4: Run the tests and confirm they pass**
 
-Run: `cargo nextest run -j 4 --test-threads 4 -p orca-runtime -p orca-agent`
+Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-runtime -p orca-agent`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
@@ -1358,14 +1361,14 @@ fn blocked_screen_lists_processes_and_keys() {
 
 - [ ] **Step 2: Run the tests and confirm they fail**
 
-Run: `cargo nextest run -j 4 --test-threads 4 -p orca-tui migration_prompt`
+Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-tui migration_prompt`
 Expected: FAIL.
 
 - [ ] **Step 3: Implement** `migration_prompt.rs` and the `src/cli.rs` wiring as designed above.
 
 - [ ] **Step 4: Run the tests and confirm they pass, then run the validators**
 
-Run: `cargo nextest run -j 4 --test-threads 4 -p orca-tui && node scripts/validate-runtime-surface-contract.mjs && node scripts/test-validate-runtime-surface-contract.mjs`
+Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-tui && node scripts/validate-runtime-surface-contract.mjs && node scripts/test-validate-runtime-surface-contract.mjs`
 Expected: PASS. Fix the contract manifest and digest chain if the validator lists the new entrypoint.
 
 - [ ] **Step 5: Commit**
@@ -1446,7 +1449,7 @@ fn windows_helpers_prefer_the_risso_name_and_fall_back() {
 
 - [ ] **Step 2: Run it and confirm it fails**
 
-Run: `cargo nextest run -j 4 --test-threads 4 -p orca-runtime windows_helpers_prefer`
+Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-runtime windows_helpers_prefer`
 Expected: FAIL.
 
 - [ ] **Step 3: Implement**
@@ -1463,7 +1466,7 @@ Run (about 18 minutes; HOME outside /tmp):
 
 ```bash
 H="$HOME/Library/Caches/risso-suite-home-$(date +%s)"; mkdir -p "$H"
-HOME="$H" cargo nextest run -j 4 --test-threads 4 --workspace
+HOME="$H" cargo nextest run --build-jobs 4 --test-threads 4 --workspace
 ```
 
 Expected: PASS. Any failure that also fails on `main` gets recorded, not fixed here.
