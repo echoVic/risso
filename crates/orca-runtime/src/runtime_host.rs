@@ -2418,6 +2418,7 @@ pub enum RuntimeHostError {
     WorkflowLaunchFailed { message: String },
     RuntimeStartFailed { message: String },
     ToolResultImagesReadFailed { message: String },
+    TerminalReadFailed { message: String },
     ThreadActorPanicked { thread_id: String, message: String },
     ThreadShutdownTimedOut { thread_id: String },
     SupervisorPanicked,
@@ -2453,6 +2454,9 @@ impl fmt::Display for RuntimeHostError {
             Self::ToolResultImagesReadFailed { message } => {
                 write!(formatter, "failed to read tool result images: {message}")
             }
+            Self::TerminalReadFailed { message } => {
+                write!(formatter, "could not read background commands: {message}")
+            }
             Self::ThreadActorPanicked { thread_id, message } => {
                 write!(
                     formatter,
@@ -2468,6 +2472,12 @@ impl fmt::Display for RuntimeHostError {
 }
 
 impl std::error::Error for RuntimeHostError {}
+
+fn terminal_read_failed(error: io::Error) -> RuntimeHostError {
+    RuntimeHostError::TerminalReadFailed {
+        message: error.to_string(),
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InterruptOperationResult {
@@ -3439,6 +3449,9 @@ impl fmt::Debug for OperationHandle {
 #[derive(Clone)]
 pub struct RuntimeThreadHandle {
     alarms: Option<Arc<AlarmStore>>,
+    /// The thread's extensions, so background commands can be read without
+    /// going through the actor. Set when the actor starts.
+    thread_extensions: Option<Arc<crate::extension::ExtensionData>>,
     schedules: Option<Arc<ScheduleStore>>,
     delivery_feed: Option<Arc<DeliveryFeed>>,
     thread_id: String,
@@ -4338,6 +4351,58 @@ impl RuntimeThreadHandle {
 
     /// The images of tool call `tool_call_id`: from the live conversation when it still
     /// holds them, otherwise from the session history; empty when there are none.
+    /// The thread's terminal service, if a command has started one. Reading
+    /// never starts one.
+    fn terminal_service(&self) -> Option<Arc<crate::terminal_service::TerminalService>> {
+        self.thread_extensions
+            .as_ref()?
+            .get::<crate::terminal_service::TerminalService>()
+    }
+
+    /// The commands that outlived their `bash` call, running or ended, while
+    /// the thread keeps them.
+    pub fn terminal_tasks(
+        &self,
+    ) -> Result<Vec<crate::terminal_view::TerminalTaskView>, RuntimeHostError> {
+        let Some(service) = self.terminal_service() else {
+            return Ok(Vec::new());
+        };
+        service
+            .background_tasks()
+            .map(|tasks| tasks.into_iter().map(Into::into).collect())
+            .map_err(terminal_read_failed)
+    }
+
+    /// One page of a background command's output at `offset`. `None` when the
+    /// command is unknown or its output is no longer kept.
+    pub fn read_terminal_output(
+        &self,
+        task_id: &str,
+        offset: usize,
+        max_bytes: usize,
+    ) -> Result<Option<crate::terminal_view::TerminalOutputPage>, RuntimeHostError> {
+        let Some(service) = self.terminal_service() else {
+            return Ok(None);
+        };
+        service
+            .read_page(task_id, offset, max_bytes)
+            .map(|page| page.map(Into::into))
+            .map_err(terminal_read_failed)
+    }
+
+    /// Stops a running background command. `false` when it had already ended
+    /// or is unknown.
+    pub fn stop_terminal_task(&self, task_id: &str) -> Result<bool, RuntimeHostError> {
+        let Some(service) = self.terminal_service() else {
+            return Ok(false);
+        };
+        match service.stop_task(task_id) {
+            Ok(stopped) => Ok(stopped),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(terminal_read_failed(error)),
+        }
+    }
+
     pub fn tool_result_images(
         &self,
         tool_call_id: &str,
@@ -6542,6 +6607,7 @@ async fn run_host_supervisor(
                 );
                 thread.thread_extensions().insert(Arc::clone(&mcp_startup));
                 let handle = RuntimeThreadHandle {
+                    thread_extensions: None,
                     alarms: None,
                     schedules: None,
                     delivery_feed: None,
@@ -17992,6 +18058,7 @@ impl ThreadActor {
         #[cfg(test)] ephemeral_close_commit_failures: usize,
     ) -> Self {
         let prompt_queue_path = thread.session().surface_commit_path();
+        handle.thread_extensions = Some(thread.thread_extensions_handle());
         if config.alarms.interactive && handle.parent_thread_id.is_none() {
             let store = AlarmStore::restore(prompt_queue_path.as_deref());
             thread.thread_extensions().insert(Arc::clone(&store));
@@ -50821,6 +50888,7 @@ mod tests {
         let raw_thread_id = uuid::Uuid::now_v7();
         let thread_id = raw_thread_id.to_string();
         let handle = RuntimeThreadHandle {
+            thread_extensions: None,
             alarms: None,
             schedules: None,
             delivery_feed: None,
@@ -51107,6 +51175,83 @@ mod tests {
         .filter(|task| task.task_type == surface::SurfaceTaskType::Shell)
         .cloned()
         .collect()
+    }
+
+    #[test]
+    fn terminal_tasks_are_empty_before_any_command() {
+        let cwd = tempfile::tempdir().unwrap();
+        let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        let host = RuntimeHost::start().expect("start runtime host");
+        let thread = host
+            .start_thread(config, "no command has run")
+            .expect("start recorded runtime thread");
+        assert!(thread.terminal_tasks().expect("list").is_empty());
+        assert!(
+            thread
+                .read_terminal_output("unknown-task", 0, 1024)
+                .expect("read")
+                .is_none()
+        );
+        assert!(!thread.stop_terminal_task("unknown-task").expect("stop"));
+        thread.shutdown().expect("shutdown thread");
+        host.shutdown().expect("shutdown host");
+    }
+
+    #[test]
+    fn stop_terminal_task_stops_a_running_command() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        config.approval_mode = ApprovalMode::FullAuto;
+        let host = RuntimeHost::start().expect("start runtime host");
+        let thread = host
+            .start_thread(config, "stop a background command")
+            .expect("start recorded runtime thread");
+        thread
+            .start_turn(
+                HostedTurnRequest::new("bash_wait 100 :: sleep 30"),
+                io::sink(),
+            )
+            .expect("start the turn")
+            .wait();
+
+        let tasks = thread.terminal_tasks().expect("list");
+        let [task] = tasks.as_slice() else {
+            panic!("one background command: {tasks:?}");
+        };
+        assert_eq!(task.state, crate::terminal_view::TerminalTaskState::Running);
+        assert_eq!(task.description, "sleep 30");
+        let page = thread
+            .read_terminal_output(&task.task_id, 0, 1024)
+            .expect("read")
+            .expect("known task");
+        assert_eq!(page.task_id, task.task_id);
+        assert!(!page.eof);
+
+        assert!(thread.stop_terminal_task(&task.task_id).expect("stop"));
+        // The end reaches the surface as stopped, through the usual path.
+        let surface = thread.surface();
+        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+        loop {
+            if let [shell] = surface_shell_tasks(&surface).as_slice()
+                && shell.status != surface::SurfaceTaskStatus::Running
+            {
+                assert_eq!(shell.status, surface::SurfaceTaskStatus::Stopped);
+                assert_eq!(shell.task_id.as_str(), task.task_id);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the stop never reached the surface"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let tasks = thread.terminal_tasks().expect("list");
+        assert_eq!(
+            tasks[0].state,
+            crate::terminal_view::TerminalTaskState::Stopped
+        );
+        thread.shutdown().expect("shutdown thread");
+        host.shutdown().expect("shutdown host");
     }
 
     #[test]
