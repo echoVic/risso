@@ -3454,8 +3454,9 @@ impl fmt::Debug for OperationHandle {
 pub struct RuntimeThreadHandle {
     alarms: Option<Arc<AlarmStore>>,
     /// The thread's extensions, so background commands can be read without
-    /// going through the actor. Set when the actor starts.
-    thread_extensions: Option<Arc<crate::extension::ExtensionData>>,
+    /// going through the actor. Set when the actor starts. Weak, so a handle
+    /// never keeps the thread's commands running after the thread ends.
+    thread_extensions: Option<std::sync::Weak<crate::extension::ExtensionData>>,
     schedules: Option<Arc<ScheduleStore>>,
     delivery_feed: Option<Arc<DeliveryFeed>>,
     thread_id: String,
@@ -4353,13 +4354,12 @@ impl RuntimeThreadHandle {
         receive_reply(reply_rx, "runtime thread")?
     }
 
-    /// The images of tool call `tool_call_id`: from the live conversation when it still
-    /// holds them, otherwise from the session history; empty when there are none.
-    /// The thread's terminal service, if a command has started one. Reading
-    /// never starts one.
+    /// The thread's terminal service, if a command has started one and the
+    /// thread is still running. Reading never starts one.
     fn terminal_service(&self) -> Option<Arc<crate::terminal_service::TerminalService>> {
         self.thread_extensions
             .as_ref()?
+            .upgrade()?
             .get::<crate::terminal_service::TerminalService>()
     }
 
@@ -4409,6 +4409,8 @@ impl RuntimeThreadHandle {
         }
     }
 
+    /// The images of tool call `tool_call_id`: from the live conversation when it still
+    /// holds them, otherwise from the session history; empty when there are none.
     pub fn tool_result_images(
         &self,
         tool_call_id: &str,
@@ -18064,7 +18066,7 @@ impl ThreadActor {
         #[cfg(test)] ephemeral_close_commit_failures: usize,
     ) -> Self {
         let prompt_queue_path = thread.session().surface_commit_path();
-        handle.thread_extensions = Some(thread.thread_extensions_handle());
+        handle.thread_extensions = Some(Arc::downgrade(&thread.thread_extensions_handle()));
         if config.alarms.interactive && handle.parent_thread_id.is_none() {
             let store = AlarmStore::restore(prompt_queue_path.as_deref());
             thread.thread_extensions().insert(Arc::clone(&store));
@@ -51200,6 +51202,38 @@ mod tests {
         );
         assert!(!thread.stop_terminal_task("unknown-task").expect("stop"));
         thread.shutdown().expect("shutdown thread");
+        host.shutdown().expect("shutdown host");
+    }
+
+    #[test]
+    fn a_thread_handle_does_not_keep_its_background_commands_alive() {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        config.approval_mode = ApprovalMode::FullAuto;
+        let host = RuntimeHost::start().expect("start runtime host");
+        let thread = host
+            .start_thread(config, "a handle outlives its thread")
+            .expect("start recorded runtime thread");
+        thread
+            .start_turn(
+                HostedTurnRequest::new("bash_wait 100 :: sleep 30"),
+                io::sink(),
+            )
+            .expect("start the turn")
+            .wait();
+        assert_eq!(thread.terminal_tasks().expect("list").len(), 1);
+        let kept = thread.clone();
+        thread.shutdown().expect("shutdown thread");
+        // The thread lets go of its commands as its actor ends, a moment after
+        // shutdown returns; a handle still held must not keep them running.
+        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+        while !kept.terminal_tasks().expect("list").is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "a kept handle kept the ended thread's commands"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
         host.shutdown().expect("shutdown host");
     }
 
