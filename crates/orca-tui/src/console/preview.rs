@@ -285,7 +285,8 @@ pub(crate) fn sync_preview(state: &mut AppState) {
     };
     if state.blocking_layer().is_none()
         && (console.focus == ConsoleFocus::Details
-            || (console.focus == ConsoleFocus::Center
+            // The drawer sits under the center, so the center's preview stays.
+            || (matches!(console.focus, ConsoleFocus::Center | ConsoleFocus::Drawer)
                 && (saved_agent_open(state)
                     || console
                         .threads

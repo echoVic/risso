@@ -4613,6 +4613,34 @@ mod tests {
     }
 
     #[test]
+    fn focusing_the_drawer_keeps_a_saved_agent_conversation_open() {
+        let mut fixture = console_threads_fixture();
+        fixture
+            .state
+            .replace_session_identity_for_test(Some("saved".into()), None);
+        open_overview_shell(&mut fixture);
+        click_console_row(&mut fixture, "Saved helper", 117);
+        let read_only = "Agent conversation, read only";
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains(read_only) && frame.contains("▾ Terminal"),
+            "{frame}"
+        );
+        // A click in the drawer's body gives it the keyboard.
+        let row = frame
+            .lines()
+            .position(|line| line.contains("▾ Terminal"))
+            .unwrap()
+            + 2;
+        route_surface_event(&mut fixture, mouse_down(60, row as u16));
+        assert_eq!(
+            console_focus(&fixture),
+            crate::console::ConsoleFocus::Drawer
+        );
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains(read_only));
+    }
+
+    #[test]
     fn overview_items_and_agent_views_keep_the_drawer() {
         for label in [
             "Review the test case · running",
