@@ -545,6 +545,7 @@ pub(crate) fn apply_read(
 }
 
 /// The selected command's output as drawer lines, wrapped to `width`.
+#[cfg(test)]
 pub(crate) fn visible_lines(state: &AppState, theme: &Theme, width: u16) -> Vec<Line<'static>> {
     output_rows(state, theme, width)
         .into_iter()
