@@ -2419,6 +2419,7 @@ pub enum RuntimeHostError {
     RuntimeStartFailed { message: String },
     ToolResultImagesReadFailed { message: String },
     TerminalReadFailed { message: String },
+    TerminalStopFailed { message: String },
     ThreadActorPanicked { thread_id: String, message: String },
     ThreadShutdownTimedOut { thread_id: String },
     SupervisorPanicked,
@@ -2456,6 +2457,9 @@ impl fmt::Display for RuntimeHostError {
             }
             Self::TerminalReadFailed { message } => {
                 write!(formatter, "could not read background commands: {message}")
+            }
+            Self::TerminalStopFailed { message } => {
+                write!(formatter, "could not stop the command: {message}")
             }
             Self::ThreadActorPanicked { thread_id, message } => {
                 write!(
@@ -4396,10 +4400,12 @@ impl RuntimeThreadHandle {
         let Some(service) = self.terminal_service() else {
             return Ok(false);
         };
-        match service.stop_task(task_id) {
+        match service.stop_for_user(task_id) {
             Ok(stopped) => Ok(stopped),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(terminal_read_failed(error)),
+            Err(error) => Err(RuntimeHostError::TerminalStopFailed {
+                message: error.to_string(),
+            }),
         }
     }
 

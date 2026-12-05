@@ -132,6 +132,10 @@ enum TerminalCommand {
     ListBackground {
         response: SyncSender<io::Result<Vec<TerminalTaskSummary>>>,
     },
+    StopForUser {
+        task_id: String,
+        response: SyncSender<io::Result<bool>>,
+    },
     ObserveCompletions {
         task_ids: Vec<String>,
     },
@@ -580,6 +584,18 @@ impl TerminalService {
         receive_response(receiver, "terminal stop")?
     }
 
+    /// Stops a command for the user, from the terminal UI. Unlike the
+    /// model's own stop, the model is told the command stopped, and a command
+    /// that had already ended keeps the notice of its end.
+    pub(crate) fn stop_for_user(&self, task_id: &str) -> io::Result<bool> {
+        let (response, receiver) = mpsc::sync_channel(1);
+        self.send(TerminalCommand::StopForUser {
+            task_id: task_id.to_string(),
+            response,
+        })?;
+        receive_response(receiver, "terminal stop")?
+    }
+
     /// The commands that outlived their call, running or ended, while the
     /// service keeps them.
     pub(crate) fn background_tasks(&self) -> io::Result<Vec<TerminalTaskSummary>> {
@@ -904,6 +920,9 @@ fn run_terminal_supervisor(mut state: TerminalServiceState, receiver: Receiver<T
             }
             Ok(TerminalCommand::ListBackground { response }) => {
                 let _ = response.send(state.background_tasks());
+            }
+            Ok(TerminalCommand::StopForUser { task_id, response }) => {
+                let _ = response.send(state.stop_for_user(&task_id));
             }
             Ok(TerminalCommand::ObserveCompletions { task_ids }) => {
                 for session in state.sessions.values_mut() {
@@ -1230,6 +1249,29 @@ impl TerminalServiceState {
             (left.started_at_ms, &left.task_id).cmp(&(right.started_at_ms, &right.task_id))
         });
         Ok(tasks)
+    }
+
+    /// The user's stop: the end is recorded like any other, so the model's
+    /// notice is queued, and nothing already queued is withdrawn.
+    fn stop_for_user(&mut self, task_id: &str) -> io::Result<bool> {
+        let session = self.sessions.iter().find_map(|(session_id, session)| {
+            (session.task_id == task_id).then(|| (session_id.clone(), session.terminal.is_some()))
+        });
+        let Some((session_id, already_ended)) = session else {
+            return Ok(false);
+        };
+        if already_ended {
+            return Ok(false);
+        }
+        let output = match self.manager.kill_preserving_output(&session_id) {
+            Ok(output) => output,
+            Err(error) => {
+                self.record_finish_failure(&error, None);
+                return Err(error);
+            }
+        };
+        self.record_terminal(&output);
+        Ok(true)
     }
 
     fn stop_task(&mut self, task_id: &str) -> io::Result<bool> {
@@ -4010,5 +4052,70 @@ mod tests {
             assert_eq!(task_status_from_label(task_status_label(status)), status);
         }
         assert_eq!(task_status_from_label("interrupted"), TaskStatus::Failed);
+    }
+
+    #[test]
+    fn a_user_stop_queues_a_notice_for_the_model() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (service, _) = service(temp.path());
+        let overlay = TurnPermissionOverlay::default();
+        let started = start(
+            &service,
+            request(
+                host_long_running_command(),
+                temp.path(),
+                &overlay,
+                ShellTerminalMode::pipe(),
+            ),
+            Duration::from_millis(50),
+            8 * 1024,
+            || false,
+        )
+        .expect("start long command");
+        assert_eq!(started.status, "running", "{started:?}");
+        assert!(service.stop_for_user(&started.task_id).expect("stop"));
+        let completions = service.drain_completions();
+        assert_eq!(completions.len(), 1, "the model is told: {completions:?}");
+        assert_eq!(completions[0].task_id, started.task_id);
+        assert_eq!(completions[0].status, "stopped");
+    }
+
+    #[test]
+    fn a_user_stop_of_an_ended_command_keeps_its_notice() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (service, _) = service(temp.path());
+        let overlay = TurnPermissionOverlay::default();
+        let started = start(
+            &service,
+            request(
+                "sleep 0.2; exit 3",
+                temp.path(),
+                &overlay,
+                ShellTerminalMode::pipe(),
+            ),
+            Duration::from_millis(10),
+            8 * 1024,
+            || false,
+        )
+        .expect("start background command");
+        assert_eq!(started.status, "running", "{started:?}");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while service
+            .background_tasks()
+            .expect("list")
+            .iter()
+            .any(|task| task.status == TaskStatus::Running)
+        {
+            assert!(Instant::now() < deadline, "the command never ended");
+            thread::sleep(POLL_INTERVAL);
+        }
+        assert!(!service.stop_for_user(&started.task_id).expect("stop"));
+        let completions = service.drain_completions();
+        assert_eq!(
+            completions.len(),
+            1,
+            "the end's notice stays: {completions:?}"
+        );
+        assert_eq!(completions[0].exit_code, Some(3));
     }
 }
