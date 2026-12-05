@@ -170,8 +170,10 @@ pub fn workspace_write_bash_command(context: WorkspaceWriteSandboxCommandContext
         .arg("/bin/sh")
         .arg("-c")
         .arg(context.command)
-        .current_dir(context.cwd)
-        .env("ORCA_SANDBOX", "seatbelt");
+        .current_dir(context.cwd);
+    for name in orca_core::brand::child_env_names("SANDBOX") {
+        cmd.env(name, "seatbelt");
+    }
     cmd
 }
 
@@ -221,8 +223,10 @@ pub fn read_only_bash_command(context: ReadOnlySandboxCommandContext<'_>) -> Com
         .arg("/bin/sh")
         .arg("-c")
         .arg(context.command)
-        .current_dir(context.cwd)
-        .env("ORCA_SANDBOX", "seatbelt");
+        .current_dir(context.cwd);
+    for name in orca_core::brand::child_env_names("SANDBOX") {
+        cmd.env(name, "seatbelt");
+    }
     cmd
 }
 
@@ -666,9 +670,11 @@ mod tests {
         let workspace = TempDir::new().unwrap();
         let command = bash_command("true", workspace.path());
 
-        assert!(command.get_envs().any(|(key, value)| {
-            key == OsStr::new("ORCA_SANDBOX") && value == Some(OsStr::new("seatbelt"))
-        }));
+        for name in ["RISSO_SANDBOX", "ORCA_SANDBOX"] {
+            assert!(command.get_envs().any(|(key, value)| {
+                key == OsStr::new(name) && value == Some(OsStr::new("seatbelt"))
+            }));
+        }
     }
 
     #[cfg(unix)]
@@ -912,6 +918,48 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn workspace_write_sandbox_denies_reads_through_legacy_home_symlink() {
+        if !available() {
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let risso = root.join("risso");
+        let orca = root.join("orca");
+        std::fs::create_dir(&risso).unwrap();
+        std::fs::write(risso.join("secret.txt"), "private\n").unwrap();
+        std::os::unix::fs::symlink("risso", &orca).unwrap();
+
+        for path in [orca.join("secret.txt"), risso.join("secret.txt")] {
+            let command = format!("/bin/cat '{}'", path.display());
+            let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+                command: &command,
+                cwd: &root,
+                readable_roots: &[],
+                additional_roots: &[],
+                metadata_writable_roots: &[],
+                metadata_read_only_paths: &[],
+                denied_roots: std::slice::from_ref(&risso),
+                network_access: true,
+                exclude_tmpdir_env_var: false,
+                exclude_slash_tmp: false,
+                allowed_unix_socket_roots: &[],
+            })
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+
+            assert!(!output.status.success(), "read {}", path.display());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("Operation not permitted"),
+                "{}: {stderr}",
+                path.display()
+            );
+        }
     }
 
     #[test]

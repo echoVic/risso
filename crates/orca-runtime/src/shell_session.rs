@@ -600,7 +600,9 @@ impl RuntimeShellSessionManager {
                 }
             }
             if uses_seatbelt {
-                process.env("ORCA_SANDBOX", "seatbelt");
+                for name in orca_core::brand::child_env_names("SANDBOX") {
+                    process.env(name, "seatbelt");
+                }
             }
             let stdio = configure_shell_stdio(&mut process, requested_terminal)?;
             let effective_terminal = stdio.effective_terminal();

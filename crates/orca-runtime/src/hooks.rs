@@ -131,73 +131,58 @@ impl HookRunner {
                     ))
                 })?;
             let mut command = orca_tools::process::shell_command(&shell, &hook.command);
-            command
-                .env("ORCA_HOOK_EVENT", event.as_str())
-                .env("ORCA_CWD", context.cwd)
-                .env(
-                    "ORCA_SESSION_STATUS",
-                    context.session_status.unwrap_or_default(),
-                )
-                .env(
-                    "ORCA_TOOL_NAME",
-                    context
-                        .tool_request
-                        .map(|request| request.name.as_str())
-                        .unwrap_or_default(),
-                )
-                .env(
-                    "ORCA_TOOL_TARGET",
-                    sanitize_env_value(
-                        context
-                            .tool_request
-                            .and_then(|request| request.target.as_deref())
-                            .unwrap_or_default(),
-                    ),
-                )
-                .env(
-                    "ORCA_TOOL_STATUS",
-                    context
-                        .tool_result
-                        .map(|result| result.status.as_str())
-                        .unwrap_or_default(),
-                )
-                .env(
-                    "ORCA_COMPACT_BEFORE_MESSAGES",
-                    context
-                        .before_messages
-                        .map(|value| value.to_string())
-                        .unwrap_or_default(),
-                )
-                .env(
-                    "ORCA_COMPACT_AFTER_MESSAGES",
-                    context
-                        .after_messages
-                        .map(|value| value.to_string())
-                        .unwrap_or_default(),
-                )
-                .env(
-                    "ORCA_USAGE_INPUT_TOKENS",
-                    context
-                        .usage
-                        .map(|usage| usage.input_tokens.to_string())
-                        .unwrap_or_default(),
-                )
-                .env(
-                    "ORCA_USAGE_OUTPUT_TOKENS",
-                    context
-                        .usage
-                        .map(|usage| usage.output_tokens.to_string())
-                        .unwrap_or_default(),
-                )
-                .env(
-                    "ORCA_USAGE_CACHE_TOKENS",
-                    context
-                        .usage
-                        .map(|usage| usage.cache_tokens.to_string())
-                        .unwrap_or_default(),
-                )
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped());
+            let tool_name = context
+                .tool_request
+                .map(|request| request.name.as_str())
+                .unwrap_or_default();
+            let tool_target = sanitize_env_value(
+                context
+                    .tool_request
+                    .and_then(|request| request.target.as_deref())
+                    .unwrap_or_default(),
+            );
+            let tool_status = context
+                .tool_result
+                .map(|result| result.status.as_str())
+                .unwrap_or_default();
+            let before_messages = context
+                .before_messages
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            let after_messages = context
+                .after_messages
+                .map(|value| value.to_string())
+                .unwrap_or_default();
+            let input_tokens = context
+                .usage
+                .map(|usage| usage.input_tokens.to_string())
+                .unwrap_or_default();
+            let output_tokens = context
+                .usage
+                .map(|usage| usage.output_tokens.to_string())
+                .unwrap_or_default();
+            let cache_tokens = context
+                .usage
+                .map(|usage| usage.cache_tokens.to_string())
+                .unwrap_or_default();
+            for (suffix, value) in [
+                ("HOOK_EVENT", event.as_str()),
+                ("CWD", context.cwd),
+                ("SESSION_STATUS", context.session_status.unwrap_or_default()),
+                ("TOOL_NAME", tool_name),
+                ("TOOL_TARGET", &tool_target),
+                ("TOOL_STATUS", tool_status),
+                ("COMPACT_BEFORE_MESSAGES", &before_messages),
+                ("COMPACT_AFTER_MESSAGES", &after_messages),
+                ("USAGE_INPUT_TOKENS", &input_tokens),
+                ("USAGE_OUTPUT_TOKENS", &output_tokens),
+                ("USAGE_CACHE_TOKENS", &cache_tokens),
+            ] {
+                for name in orca_core::brand::child_env_names(suffix) {
+                    command.env(name, value);
+                }
+            }
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
             orca_tools::process::prepare_non_interactive_command(&mut command);
             let broker = ExecutionBroker::with_backend(
                 orca_core::capability::EnforcementState::Advisory,
@@ -799,6 +784,34 @@ command = "true"
             .unwrap();
 
         assert_eq!(outcome.injected_context, vec!["policy hint", "legacy hint"]);
+    }
+
+    #[test]
+    fn hooks_see_risso_and_orca_variables() {
+        let runner = HookRunner::new(vec![HookConfig {
+            event: HookEvent::PreModelCall,
+            command: platform_hook_script(
+                r#"printf '%s|%s' "$RISSO_HOOK_EVENT" "$ORCA_HOOK_EVENT""#,
+                "[Console]::Out.Write($env:RISSO_HOOK_EVENT + '|' + $env:ORCA_HOOK_EVENT)",
+            ),
+            tool: None,
+        }]);
+        let outcome = runner
+            .run(
+                HookEvent::PreModelCall,
+                HookContext {
+                    cwd: ".",
+                    session_status: None,
+                    tool_request: None,
+                    tool_result: None,
+                    before_messages: None,
+                    after_messages: None,
+                    usage: None,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(outcome.injected_context, ["pre_model_call|pre_model_call"]);
     }
 
     #[test]

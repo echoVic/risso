@@ -2,14 +2,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use orca_core::brand::{self, GITHUB_REPO, LEGACY_NPM_PACKAGE, NPM_PACKAGE, SITE_URL};
 use orca_core::capability::CapabilitySet;
 use orca_core::execution_broker::{ExecutionBroker, LaunchError};
 use serde::{Deserialize, Serialize};
 
 use orca_platform::host::{HostPlatform, OperatingSystem};
 
-const RELEASES_URL: &str = "https://api.github.com/repos/echoVic/orca-agent/releases/latest";
-const NPM_REGISTRY_URL: &str = "https://registry.npmjs.org/@blade-ai/orca/latest";
+const RELEASES_URL: &str = "https://api.github.com/repos/echoVic/risso-agent/releases/latest";
+const NPM_REGISTRY_URL: &str = "https://registry.npmjs.org/@blade-ai/risso/latest";
+const NPM_REGISTRY: &str = "https://registry.npmjs.org";
+const UPDATE_USER_AGENT: &str = "risso-update-check";
 const UPDATE_CACHE_FILE: &str = "update-cache.json";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -28,6 +31,7 @@ pub enum UpdatePreflight {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UpdateAction {
     NpmGlobalLatest,
+    SwitchNpmPackage,
     StandaloneInstaller { install_dir: Option<PathBuf> },
 }
 
@@ -53,20 +57,8 @@ impl UpdateAction {
 
     fn command_for_os(&self, os: OperatingSystem) -> UpdateCommand {
         match self {
-            Self::NpmGlobalLatest if os == OperatingSystem::Windows => windows_npm_update_command(),
-            Self::NpmGlobalLatest => UpdateCommand {
-                program: "npm",
-                args: vec![
-                    "install".to_string(),
-                    "-g".to_string(),
-                    "@blade-ai/orca@latest".to_string(),
-                    "--registry".to_string(),
-                    "https://registry.npmjs.org".to_string(),
-                ],
-                display:
-                    "npm install -g @blade-ai/orca@latest --registry https://registry.npmjs.org"
-                        .to_string(),
-            },
+            Self::NpmGlobalLatest => npm_update_command(os, false),
+            Self::SwitchNpmPackage => npm_update_command(os, true),
             Self::StandaloneInstaller { install_dir } => {
                 standalone_update_command_for_os(install_dir.clone(), os)
             }
@@ -87,8 +79,12 @@ fn update_action_from_env_and_exe(
     get_env: impl Fn(&str) -> Option<std::ffi::OsString>,
     current_exe: Option<&Path>,
 ) -> UpdateAction {
-    if orca_core::brand::env_var_os_with("MANAGED_BY_NPM", &get_env).is_some() {
-        UpdateAction::NpmGlobalLatest
+    if brand::env_var_os_with("MANAGED_BY_NPM", &get_env).is_some() {
+        if brand::env_var_os_with("NPM_BRIDGE", &get_env).is_some_and(|value| value == "1") {
+            UpdateAction::SwitchNpmPackage
+        } else {
+            UpdateAction::NpmGlobalLatest
+        }
     } else {
         UpdateAction::StandaloneInstaller {
             install_dir: current_exe.and_then(|path| path.parent().map(Path::to_path_buf)),
@@ -104,25 +100,23 @@ fn standalone_update_command_for_os(
         return windows_standalone_update_command(install_dir);
     }
 
-    let script = if install_dir.is_some() {
-        "tmp=$(mktemp) && trap 'rm -f \"$tmp\"' EXIT INT TERM && curl -fsSL https://orcaagent.dev/install.sh -o \"$tmp\" && ORCA_NON_INTERACTIVE=1 INSTALL_DIR=\"$1\" sh \"$tmp\""
+    let install_dir_arg = if install_dir.is_some() {
+        " INSTALL_DIR=\"$1\""
     } else {
-        "tmp=$(mktemp) && trap 'rm -f \"$tmp\"' EXIT INT TERM && curl -fsSL https://orcaagent.dev/install.sh -o \"$tmp\" && ORCA_NON_INTERACTIVE=1 sh \"$tmp\""
+        ""
     };
-    let mut args = vec![
-        "-c".to_string(),
-        script.to_string(),
-        "orca-update".to_string(),
-    ];
+    let script = format!(
+        "tmp=$(mktemp) && trap 'rm -f \"$tmp\"' EXIT INT TERM && curl -fsSL {SITE_URL}/install.sh -o \"$tmp\" && RISSO_NON_INTERACTIVE=1{install_dir_arg} sh \"$tmp\""
+    );
+    let mut args = vec!["-c".to_string(), script, "orca-update".to_string()];
     let display = if let Some(install_dir) = install_dir {
         args.push(install_dir.display().to_string());
         format!(
-            "curl -fsSL https://orcaagent.dev/install.sh -o <tmp> && ORCA_NON_INTERACTIVE=1 INSTALL_DIR={} sh <tmp>",
+            "curl -fsSL {SITE_URL}/install.sh -o <tmp> && RISSO_NON_INTERACTIVE=1 INSTALL_DIR={} sh <tmp>",
             install_dir.display()
         )
     } else {
-        "curl -fsSL https://orcaagent.dev/install.sh -o <tmp> && ORCA_NON_INTERACTIVE=1 sh <tmp>"
-            .to_string()
+        format!("curl -fsSL {SITE_URL}/install.sh -o <tmp> && RISSO_NON_INTERACTIVE=1 sh <tmp>")
     };
 
     UpdateCommand {
@@ -154,7 +148,7 @@ fn windows_standalone_update_command(install_dir: Option<PathBuf>) -> UpdateComm
         .map(|path| format!(" -InstallDir {}", powershell_single_quoted(path)))
         .unwrap_or_default();
     let script = format!(
-        "$ErrorActionPreference = 'Stop'; $tmp = [System.IO.Path]::GetTempFileName(); try {{ Invoke-WebRequest -UseBasicParsing -Uri 'https://orcaagent.dev/install.ps1' -OutFile $tmp; & $tmp{install_dir_arg} -WaitForPid {} -NonInteractive; if (-not $?) {{ exit 1 }} }} finally {{ Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }}",
+        "$ErrorActionPreference = 'Stop'; $tmp = [System.IO.Path]::GetTempFileName(); try {{ Invoke-WebRequest -UseBasicParsing -Uri '{SITE_URL}/install.ps1' -OutFile $tmp; & $tmp{install_dir_arg} -WaitForPid {} -NonInteractive; if (-not $?) {{ exit 1 }} }} finally {{ Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }}",
         std::process::id()
     );
     let display = match install_dir {
@@ -173,17 +167,47 @@ fn windows_standalone_update_command(install_dir: Option<PathBuf>) -> UpdateComm
     }
 }
 
-fn windows_npm_update_command() -> UpdateCommand {
-    let script = format!(
-        "$ErrorActionPreference = 'Stop'; Wait-Process -Id {} -ErrorAction SilentlyContinue; npm install -g '@blade-ai/orca@latest' --registry 'https://registry.npmjs.org'; exit $LASTEXITCODE",
-        std::process::id()
-    );
+fn npm_update_command(os: OperatingSystem, switch_package: bool) -> UpdateCommand {
+    let package = format!("{NPM_PACKAGE}@latest");
+    let mut display = format!("npm install -g {package} --registry {NPM_REGISTRY}");
+    if switch_package {
+        display.push_str(&format!(" && npm uninstall -g {LEGACY_NPM_PACKAGE}"));
+    }
 
-    UpdateCommand {
-        program: "powershell.exe",
-        args: windows_powershell_args(script),
-        display: "npm install -g @blade-ai/orca@latest --registry https://registry.npmjs.org"
-            .to_string(),
+    if os == OperatingSystem::Windows {
+        let mut script = format!(
+            "$ErrorActionPreference = 'Stop'; Wait-Process -Id {} -ErrorAction SilentlyContinue; npm install -g '{package}' --registry '{NPM_REGISTRY}'; ",
+            std::process::id()
+        );
+        if switch_package {
+            script.push_str(&format!(
+                "if ($LASTEXITCODE -eq 0) {{ npm uninstall -g '{LEGACY_NPM_PACKAGE}' }}; "
+            ));
+        }
+        script.push_str("exit $LASTEXITCODE");
+        UpdateCommand {
+            program: "powershell.exe",
+            args: windows_powershell_args(script),
+            display,
+        }
+    } else if switch_package {
+        UpdateCommand {
+            program: "sh",
+            args: vec!["-c".to_string(), display.clone()],
+            display,
+        }
+    } else {
+        UpdateCommand {
+            program: "npm",
+            args: vec![
+                "install".to_string(),
+                "-g".to_string(),
+                package,
+                "--registry".to_string(),
+                NPM_REGISTRY.to_string(),
+            ],
+            display,
+        }
     }
 }
 
@@ -274,7 +298,7 @@ fn check_latest_npm(current_version: &str) -> Result<Option<UpdateInfo>, String>
     let response = orca_mcp::http::blocking_client()
         .map_err(|error| format!("npm registry check failed: {error}"))?
         .get(NPM_REGISTRY_URL)
-        .header("User-Agent", "orca-update-check")
+        .header("User-Agent", UPDATE_USER_AGENT)
         .timeout(std::time::Duration::from_secs(5))
         .send()
         .map_err(|error| format!("npm registry check failed: {error}"))?;
@@ -291,7 +315,7 @@ fn check_latest_npm(current_version: &str) -> Result<Option<UpdateInfo>, String>
     }
     Ok(Some(UpdateInfo {
         current,
-        url: format!("https://github.com/echoVic/orca-agent/releases/tag/v{latest}"),
+        url: format!("https://github.com/{GITHUB_REPO}/releases/tag/v{latest}"),
         latest,
     }))
 }
@@ -300,7 +324,7 @@ fn check_latest_github(current_version: &str) -> Result<Option<UpdateInfo>, Stri
     let response = orca_mcp::http::blocking_client()
         .map_err(|error| format!("failed to check latest release: {error}"))?
         .get(RELEASES_URL)
-        .header("User-Agent", "orca-update-check")
+        .header("User-Agent", UPDATE_USER_AGENT)
         .timeout(std::time::Duration::from_secs(5))
         .send()
         .map_err(|error| format!("failed to check latest release: {error}"))?;
@@ -445,6 +469,95 @@ mod tests {
     }
 
     #[test]
+    fn npm_channel_is_the_risso_package() {
+        assert!(NPM_REGISTRY_URL.ends_with("/@blade-ai/risso/latest"));
+        assert!(RELEASES_URL.contains("/repos/echoVic/risso-agent/"));
+        assert!(
+            UpdateAction::NpmGlobalLatest
+                .command_display()
+                .contains("@blade-ai/risso@latest")
+        );
+    }
+
+    fn npm_bridge_action() -> UpdateAction {
+        update_action_from_env_and_exe(
+            |name| match name {
+                "RISSO_MANAGED_BY_NPM" | "RISSO_NPM_BRIDGE" => Some("1".into()),
+                _ => None,
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn bridge_installs_switch_packages() {
+        let action = npm_bridge_action();
+        assert_eq!(action, UpdateAction::SwitchNpmPackage);
+        let display = action.command_display();
+        let install = display.find("install -g @blade-ai/risso@latest").unwrap();
+        let uninstall = display.find("uninstall -g @blade-ai/orca").unwrap();
+        assert!(install < uninstall);
+        assert_eq!(
+            action.command_for_os(OperatingSystem::Linux).args,
+            [
+                "-c",
+                "npm install -g @blade-ai/risso@latest --registry https://registry.npmjs.org && npm uninstall -g @blade-ai/orca"
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_npm_bridge_waits_and_uninstalls_only_after_successful_install() {
+        let command = npm_bridge_action().command_for_os(OperatingSystem::Windows);
+        assert_eq!(command.program, "powershell.exe");
+        let script = command.args.last().unwrap();
+        let wait = script.find("Wait-Process -Id").unwrap();
+        let install = script
+            .find("npm install -g '@blade-ai/risso@latest' --registry 'https://registry.npmjs.org'")
+            .unwrap();
+        let uninstall = script
+            .find("if ($LASTEXITCODE -eq 0) { npm uninstall -g '@blade-ai/orca' }")
+            .unwrap();
+        assert!(wait < install && install < uninstall);
+        assert!(script.ends_with("exit $LASTEXITCODE"));
+    }
+
+    #[test]
+    fn bridge_flag_alone_does_not_mark_a_standalone_install_as_npm_managed() {
+        let action = update_action_from_env_and_exe(
+            |name| (name == "RISSO_NPM_BRIDGE").then(|| "1".into()),
+            None,
+        );
+        assert_eq!(
+            action,
+            UpdateAction::StandaloneInstaller { install_dir: None }
+        );
+    }
+
+    #[test]
+    fn legacy_npm_flag_still_marks_npm_installs() {
+        let action = update_action_from_env_and_exe(
+            |name| (name == "ORCA_MANAGED_BY_NPM").then(|| "1".into()),
+            None,
+        );
+        assert_eq!(action, UpdateAction::NpmGlobalLatest);
+    }
+
+    #[test]
+    fn standalone_installer_comes_from_rissoagent_dev() {
+        let command = UpdateAction::StandaloneInstaller { install_dir: None }
+            .command_for_os(OperatingSystem::Linux);
+        assert!(
+            command
+                .display
+                .contains("https://rissoagent.dev/install.sh")
+        );
+        assert!(command.display.contains("RISSO_NON_INTERACTIVE=1"));
+        assert!(command.args[1].contains("https://rissoagent.dev/install.sh"));
+        assert!(command.args[1].contains("RISSO_NON_INTERACTIVE=1"));
+    }
+
+    #[test]
     fn update_action_uses_npm_when_launched_from_npm_wrapper() {
         let action = update_action_from_env_and_exe(
             |name| match name {
@@ -456,7 +569,7 @@ mod tests {
 
         assert_eq!(
             action.command().display,
-            "npm install -g @blade-ai/orca@latest --registry https://registry.npmjs.org"
+            "npm install -g @blade-ai/risso@latest --registry https://registry.npmjs.org"
         );
     }
 
@@ -479,7 +592,7 @@ mod tests {
 
         assert_eq!(
             action.command_for_os(OperatingSystem::Linux).display,
-            "curl -fsSL https://orcaagent.dev/install.sh -o <tmp> && ORCA_NON_INTERACTIVE=1 INSTALL_DIR=/custom/bin sh <tmp>"
+            "curl -fsSL https://rissoagent.dev/install.sh -o <tmp> && RISSO_NON_INTERACTIVE=1 INSTALL_DIR=/custom/bin sh <tmp>"
         );
     }
 
@@ -494,16 +607,16 @@ mod tests {
         assert_eq!(command.program, "sh");
         assert!(command.args.iter().any(|arg| arg.contains("mktemp")));
         assert!(command.args.iter().any(|arg| {
-            arg.contains("curl -fsSL https://orcaagent.dev/install.sh -o \"$tmp\"")
+            arg.contains("curl -fsSL https://rissoagent.dev/install.sh -o \"$tmp\"")
         }));
         assert!(command.args.iter().any(|arg| {
-            arg.contains("&& ORCA_NON_INTERACTIVE=1 INSTALL_DIR=\"$1\" sh \"$tmp\"")
+            arg.contains("&& RISSO_NON_INTERACTIVE=1 INSTALL_DIR=\"$1\" sh \"$tmp\"")
         }));
         assert!(
             !command
                 .args
                 .iter()
-                .any(|arg| arg.contains("| ORCA_NON_INTERACTIVE"))
+                .any(|arg| arg.contains("| RISSO_NON_INTERACTIVE"))
         );
     }
 
@@ -517,7 +630,7 @@ mod tests {
         assert_eq!(command.program, "powershell.exe");
         assert!(command.args.iter().any(|arg| {
             arg.contains("Invoke-WebRequest")
-                && arg.contains("https://orcaagent.dev/install.ps1")
+                && arg.contains("https://rissoagent.dev/install.ps1")
                 && arg.contains("-OutFile $tmp")
         }));
         assert!(command.args.iter().any(|arg| {
@@ -554,7 +667,7 @@ mod tests {
         );
         assert!(command.args.iter().any(|arg| {
             arg.contains(
-                "npm install -g '@blade-ai/orca@latest' --registry 'https://registry.npmjs.org'",
+                "npm install -g '@blade-ai/risso@latest' --registry 'https://registry.npmjs.org'",
             )
         }));
     }

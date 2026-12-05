@@ -136,8 +136,12 @@ pub fn clear_current_process_std_handle_inheritance() -> io::Result<()> {
 /// provider key under either name, and the Brave key `web_search` reads. The
 /// shells and commands an agent starts must never inherit them, or a task
 /// that prints its environment shows the key (#178).
-pub const CREDENTIAL_ENV_VARS: [&str; 3] =
-    ["ORCA_API_KEY", "DEEPSEEK_API_KEY", "BRAVE_SEARCH_API_KEY"];
+pub const CREDENTIAL_ENV_VARS: [&str; 4] = [
+    "RISSO_API_KEY",
+    "ORCA_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "BRAVE_SEARCH_API_KEY",
+];
 
 /// Removes Orca's credentials from `command`'s environment, whether inherited
 /// or already set on it: agent shells and Orca's helpers never need them. A
@@ -843,11 +847,28 @@ mod tests {
     }
 
     #[test]
+    fn child_environment_scrubs_both_api_key_names() {
+        let mut command = Command::new("orca-test-noop");
+        let names = ["RISSO_API_KEY", "ORCA_API_KEY"];
+        for name in names {
+            command.env(name, "sk-test-credential");
+        }
+
+        remove_credential_env(&mut command);
+
+        let envs = command.get_envs().collect::<Vec<_>>();
+        for name in names {
+            assert!(envs.contains(&(std::ffi::OsStr::new(name), None)), "{name}");
+        }
+    }
+
+    #[test]
     fn credential_env_names_match_ignoring_case() {
         for name in [
             "DEEPSEEK_API_KEY",
             "deepseek_api_key",
             "Orca_Api_Key",
+            "Risso_Api_Key",
             "BRAVE_SEARCH_API_KEY",
         ] {
             assert!(is_credential_env(std::ffi::OsStr::new(name)), "{name}");

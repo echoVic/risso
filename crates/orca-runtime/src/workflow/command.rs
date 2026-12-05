@@ -779,6 +779,7 @@ fn spawn_workflow_worker(
         .arg(session_dir)
         .arg("--input-json")
         .arg(input_json)
+        .env_remove("RISSO_API_KEY")
         .env_remove("ORCA_API_KEY")
         .env_remove("DEEPSEEK_API_KEY");
     if let Some(model) = &record.model {

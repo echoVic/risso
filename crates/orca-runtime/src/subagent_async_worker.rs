@@ -1737,6 +1737,7 @@ fn spawn_async_subagent_worker(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .args(&worker_args)
+            .env_remove("RISSO_API_KEY")
             .env_remove("ORCA_API_KEY")
             .env_remove("DEEPSEEK_API_KEY");
         let broker = ExecutionBroker::with_backend(
@@ -1795,6 +1796,7 @@ fn spawn_async_subagent_worker_via_runner(
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
+        .env_remove("RISSO_API_KEY")
         .env_remove("ORCA_API_KEY")
         .env_remove("DEEPSEEK_API_KEY");
     let broker = ExecutionBroker::with_backend(

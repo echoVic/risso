@@ -194,17 +194,20 @@ pub(crate) fn execute_in_session(
     let mut command = process::shell_command(&shell, &config.command);
     command
         .current_dir(cwd)
-        .env("ORCA_TOOL_NAME", &config.name)
-        .env(
-            "ORCA_TOOL_TARGET",
-            request.target.as_deref().unwrap_or_default(),
-        )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if args.len() <= MAX_EXTERNAL_TOOL_ENV_ARGS_BYTES {
-        command.env("ORCA_TOOL_ARGS", args);
-    } else {
-        command.env_remove("ORCA_TOOL_ARGS");
+    for name in orca_core::brand::child_env_names("TOOL_NAME") {
+        command.env(name, &config.name);
+    }
+    for name in orca_core::brand::child_env_names("TOOL_TARGET") {
+        command.env(name, request.target.as_deref().unwrap_or_default());
+    }
+    for name in orca_core::brand::child_env_names("TOOL_ARGS") {
+        if args.len() <= MAX_EXTERNAL_TOOL_ENV_ARGS_BYTES {
+            command.env(name, args);
+        } else {
+            command.env_remove(name);
+        }
     }
     process::prepare_non_interactive_command(&mut command);
     command.stdin(Stdio::piped());

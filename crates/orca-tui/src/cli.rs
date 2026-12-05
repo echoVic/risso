@@ -191,12 +191,12 @@ fn write_update_choice_row(
 
 fn run_upgrade_command(action: &UpdateAction) -> i32 {
     println!(
-        "Updating Orca via \u{60}{}\u{60}...",
+        "Updating Risso via \u{60}{}\u{60}...",
         action.command_display()
     );
     match run_update(action) {
         UpdateRunOutcome::Updated => {
-            println!("Upgrade successful. Please restart orca.");
+            println!("Upgrade successful. Please restart risso.");
             0
         }
         UpdateRunOutcome::Started => {
@@ -329,7 +329,7 @@ mod tests {
             latest: "0.1.8".to_string(),
             url: "https://example.test/releases/tag/v0.1.8".to_string(),
         };
-        let action = UpdateAction::NpmGlobalLatest;
+        let action = UpdateAction::SwitchNpmPackage;
 
         write_update_prompt_body(
             &mut output,
@@ -341,7 +341,8 @@ mod tests {
 
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("Update available! 0.1.7 -> 0.1.8\r\n"));
-        assert!(output.contains("> 1. Update now (runs `npm install -g"));
+        assert!(output.contains("> 1. Update now (runs `npm install -g @blade-ai/risso@latest"));
+        assert!(output.contains("&& npm uninstall -g @blade-ai/orca`)"));
         assert!(output.contains("  2. Skip\r\n"));
         assert!(output.contains("  3. Skip until next version\r\n"));
     }
