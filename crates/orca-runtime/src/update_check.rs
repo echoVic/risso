@@ -87,7 +87,7 @@ fn update_action_from_env_and_exe(
     get_env: impl Fn(&str) -> Option<std::ffi::OsString>,
     current_exe: Option<&Path>,
 ) -> UpdateAction {
-    if get_env("ORCA_MANAGED_BY_NPM").is_some() {
+    if orca_core::brand::env_var_os_with("MANAGED_BY_NPM", &get_env).is_some() {
         UpdateAction::NpmGlobalLatest
     } else {
         UpdateAction::StandaloneInstaller {
@@ -458,6 +458,16 @@ mod tests {
             action.command().display,
             "npm install -g @blade-ai/orca@latest --registry https://registry.npmjs.org"
         );
+    }
+
+    #[test]
+    fn update_action_recognizes_the_risso_npm_marker() {
+        let action = update_action_from_env_and_exe(
+            |name| (name == "RISSO_MANAGED_BY_NPM").then(std::ffi::OsString::new),
+            None,
+        );
+
+        assert_eq!(action, UpdateAction::NpmGlobalLatest);
     }
 
     #[test]

@@ -33,7 +33,7 @@ where
     }
 
     pub fn resolve_from_environment(&self) -> Result<ShellSpec, PlatformError> {
-        let override_value = env::var_os("ORCA_SHELL")
+        let override_value = crate::brand::env_var_os("SHELL")
             .map(|value| {
                 value
                     .into_string()

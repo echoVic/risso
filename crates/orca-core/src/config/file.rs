@@ -388,26 +388,21 @@ pub fn load_effective_config(cwd: &Path, cli: ConfigOverrides) -> Result<FileCon
 
 pub fn environment_overrides() -> Result<ConfigOverrides, String> {
     Ok(ConfigOverrides {
-        model: std::env::var("ORCA_MODEL")
-            .ok()
-            .or_else(|| std::env::var("DEEPSEEK_MODEL").ok()),
-        mode: std::env::var("ORCA_MODE")
-            .ok()
+        model: product_or_deepseek_env("MODEL"),
+        mode: crate::brand::env_var("MODE")
             .map(|mode| parse_approval_mode_value(&mode))
             .transpose()?,
-        api_key: std::env::var("ORCA_API_KEY")
-            .ok()
-            .or_else(|| std::env::var("DEEPSEEK_API_KEY").ok()),
-        base_url: std::env::var("ORCA_BASE_URL")
-            .ok()
-            .or_else(|| std::env::var("DEEPSEEK_BASE_URL").ok())
+        api_key: product_or_deepseek_env("API_KEY"),
+        base_url: product_or_deepseek_env("BASE_URL")
             .and_then(|value| normalize_base_url_override(&value)),
-        reasoning_effort: std::env::var("ORCA_REASONING_EFFORT")
-            .ok()
-            .or_else(|| std::env::var("DEEPSEEK_REASONING_EFFORT").ok())
+        reasoning_effort: product_or_deepseek_env("REASONING_EFFORT")
             .map(|effort| parse_reasoning_effort(&effort))
             .transpose()?,
     })
+}
+
+fn product_or_deepseek_env(suffix: &str) -> Option<String> {
+    crate::brand::env_var(suffix).or_else(|| std::env::var(format!("DEEPSEEK_{suffix}")).ok())
 }
 
 pub fn parse_approval_mode_value(mode: &str) -> Result<ApprovalMode, String> {
@@ -903,6 +898,37 @@ mod tests {
             std::env::remove_var("ORCA_HOME");
         }
         assert_eq!(config.model.as_deref(), Some("cli-model"));
+    }
+
+    #[test]
+    fn risso_env_overrides_win_over_orca_and_deepseek() {
+        struct Restore([(&'static str, Option<std::ffi::OsString>); 3]);
+
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (name, value) in &self.0 {
+                    unsafe {
+                        match value {
+                            Some(value) => std::env::set_var(name, value),
+                            None => std::env::remove_var(name),
+                        }
+                    }
+                }
+            }
+        }
+
+        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let names = ["RISSO_MODEL", "ORCA_MODEL", "DEEPSEEK_MODEL"];
+        let _restore = Restore(names.map(|name| (name, std::env::var_os(name))));
+        for (name, value) in names.into_iter().zip(["a", "b", "c"]) {
+            unsafe { std::env::set_var(name, value) };
+        }
+
+        assert_eq!(environment_overrides().unwrap().model.as_deref(), Some("a"));
+        unsafe { std::env::remove_var("RISSO_MODEL") };
+        assert_eq!(environment_overrides().unwrap().model.as_deref(), Some("b"));
+        unsafe { std::env::remove_var("ORCA_MODEL") };
+        assert_eq!(environment_overrides().unwrap().model.as_deref(), Some("c"));
     }
 
     #[test]

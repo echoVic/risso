@@ -49,10 +49,6 @@ use crate::thread_store::{
 };
 use crate::workspace_observation;
 
-/// Set to a non-empty value other than `0` to disable file checkpointing.
-const DISABLE_ENV: &str = "ORCA_DISABLE_FILE_HISTORY";
-/// Any value (even empty) disables the turn-boundary workspace observation.
-const DISABLE_OBSERVE_ENV: &str = "ORCA_REWIND_DISABLE_OBSERVE";
 /// Characters of the first prompt line kept for the picker.
 const PROMPT_PREVIEW_CHARS: usize = 80;
 const REWIND_SCHEMA_VERSION: u32 = 1;
@@ -98,8 +94,9 @@ impl RewindSettings {
     }
 
     fn from_env(config: RewindFileConfig) -> Self {
-        let disable_file_history = std::env::var_os(DISABLE_ENV);
-        let disable_observe = std::env::var_os(DISABLE_OBSERVE_ENV);
+        let disable_file_history = orca_core::brand::env_var_os("DISABLE_FILE_HISTORY");
+        // Any value (even empty) disables the turn-boundary workspace observation.
+        let disable_observe = orca_core::brand::env_var_os("REWIND_DISABLE_OBSERVE");
         Self::from_parts(
             config,
             env_disables_file_history(disable_file_history.as_deref()),

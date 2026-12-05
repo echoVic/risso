@@ -798,7 +798,7 @@ pub(crate) async fn execute_streaming_once_with_budget(
         extend_cooldown(key, response.headers());
     }
     if !status.is_success() {
-        if std::env::var_os("ORCA_SUMMARY_DEBUG").is_some() {
+        if orca_core::brand::env_var_os("SUMMARY_DEBUG").is_some() {
             eprintln!(
                 "orca.remote_summary_http_failure status={}",
                 status.as_u16()

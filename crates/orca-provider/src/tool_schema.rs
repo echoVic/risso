@@ -153,7 +153,7 @@ fn deepseek_tool_schema(definition: &ProviderToolDefinition) -> Value {
 /// that their endpoint accepts `strict: true` function schemas.
 fn is_strict_capable_endpoint(base_url: &str) -> bool {
     let url = base_url.trim_end_matches('/');
-    url.ends_with("/beta") || std::env::var("ORCA_STRICT_TOOLS").as_deref() == Ok("1")
+    url.ends_with("/beta") || orca_core::brand::env_var("STRICT_TOOLS").as_deref() == Some("1")
 }
 
 /// Serializes tests that read or write `ORCA_STRICT_TOOLS`.

@@ -5,6 +5,7 @@
 //! the provider only when asked to (`--online`), with one free `GET /models`
 //! that checks the API key.
 
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
@@ -243,11 +244,17 @@ fn check_config(cwd: &Path) -> DiagnosticCheck {
 }
 
 fn check_credentials(config_is_usable: bool) -> DiagnosticCheck {
-    if std::env::var_os("ORCA_API_KEY").is_some_and(|value| !value.is_empty()) {
-        return pass_check("credentials", "configured via ORCA_API_KEY");
-    }
-    if std::env::var_os("DEEPSEEK_API_KEY").is_some_and(|value| !value.is_empty()) {
-        return pass_check("credentials", "configured via DEEPSEEK_API_KEY");
+    check_credentials_with(config_is_usable, |name| std::env::var_os(name))
+}
+
+fn check_credentials_with(
+    config_is_usable: bool,
+    get_env: impl Fn(&str) -> Option<OsString>,
+) -> DiagnosticCheck {
+    for name in ["RISSO_API_KEY", "ORCA_API_KEY", "DEEPSEEK_API_KEY"] {
+        if get_env(name).is_some_and(|value| !value.is_empty()) {
+            return pass_check("credentials", format!("configured via {name}"));
+        }
     }
     if let Some(path) = file::auth_path()
         && path.exists()
@@ -600,6 +607,26 @@ fn fail_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credentials_choose_the_first_non_empty_environment_key() {
+        let names = ["RISSO_API_KEY", "ORCA_API_KEY", "DEEPSEEK_API_KEY"];
+        for (values, expected) in [
+            ([Some("new"), Some("old"), Some("provider")], names[0]),
+            ([Some(""), Some("old"), Some("provider")], names[1]),
+            ([None, Some(""), Some("provider")], names[2]),
+        ] {
+            let check = check_credentials_with(false, |name| {
+                names
+                    .iter()
+                    .position(|candidate| *candidate == name)
+                    .and_then(|index| values[index])
+                    .map(OsString::from)
+            });
+            assert_eq!(check.status, DiagnosticStatus::Pass);
+            assert_eq!(check.detail, format!("configured via {expected}"));
+        }
+    }
 
     #[cfg(not(windows))]
     #[test]

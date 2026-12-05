@@ -1,5 +1,6 @@
 #![deny(deprecated)]
 
+pub mod brand;
 pub mod error;
 pub mod fs;
 pub mod host;

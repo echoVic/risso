@@ -253,7 +253,7 @@ pub(crate) fn ensure_background_refresh(enabled: bool) {
     let cached = book::read_cache(&path, now);
     let Some(url) = refresh_url(
         true,
-        std::env::var(URL_ENV).ok(),
+        orca_core::brand::env_var("PRICING_URL"),
         crate::update_check::is_dev_build_run(),
         cached.as_ref(),
         now,

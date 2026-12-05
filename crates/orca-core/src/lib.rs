@@ -41,6 +41,8 @@ pub mod verification;
 pub mod workflow_types;
 pub mod workspace_identity;
 
+pub use orca_platform::brand;
+
 #[cfg(test)]
 mod proposed_plan_tests {
     use crate::proposed_plan::{
