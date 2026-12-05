@@ -12,8 +12,9 @@
 
 ## Global Constraints
 
-- Branch: `feat/rename-risso`, cut from `origin/main` at `f624e862` (2026-12-04). The plan and probe results were committed in a worktree at `~/Documents/GitHub/blade-deepseek-rename`. Implementation (Task 2 onward) waits until `feat/recurring-tasks` has merged, because the disk has room for only one `target/`.
-  - Then: remove that worktree (`git worktree remove`), rebase `feat/rename-risso` onto the new `main`, and check it out in the main repository, which reuses its `target/`.
+- Branch: `feat/rename-risso`, cut from `origin/main` at `f624e862` (2026-12-04) and rebased on 2026-12-05 onto `feat/recurring-tasks` at `d0145cf3`. Pull requests merge with a merge commit, so once that branch merges, `git rebase origin/main` only drops the shared commits. Work happens in the worktree `~/Documents/GitHub/blade-deepseek-rename`, which has its own `target/`.
+  - Disk: about 25 GiB is free and the main repository's `target/` is 21 GiB. In the worktree, set `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and build or test only the crates the task touches. Stop and report if free space drops below 8 GiB (`df -h ~`).
+  - Load: the 0.5.34 release checks run in the main repository. Start a build only while the 1-minute load (`uptime`) is below 8.
   - Add new commits only; never amend or force-push.
 - Version: `0.6.0` (Cargo.toml, Cargo.lock root package, `npm/risso/package.json`, `npm/orca/package.json`, the bridge's dependency pin). Release candidates are `0.6.0-rc.N`.
 - Rust crate names (`orca-*`, `orca_*`), the root Cargo package name `orca-agent` and every internal Rust identifier stay as they are. Only what users see changes.
@@ -1687,9 +1688,13 @@ curl -fsSL https://orcaagent.dev/install.sh | head -3                         # 
 
 ## Sequencing with other work
 
-Decided 2026-12-04: `feat/recurring-tasks` (stage 2) merges first, and the rename starts after it. That branch touches `crates/orca-runtime/src/tasks.rs`, `thread_store/*` and a new `schedules/` store, which may persist absolute home paths. Before starting Task 2:
-- Re-run P3's grep against a home that has a recurring schedule, and add any new path-bearing file or field to Task 5's rewrite list.
-- Re-run `git grep -nE '"\.orca|var(_os)?\("ORCA_'` for call sites added since 2026-12-04.
+Decided 2026-12-04 that `feat/recurring-tasks` (stage 2) merges first. On 2026-12-05, with that branch in its final checks, the rename branch was rebased onto it and work starts in the worktree. The two checks the first decision asked for, run against `d0145cf3`:
+- Recurring schedules store no absolute home path:
+  - The task list lives in the session file (name, rule, prompt, model). `run_session` there and in `runs.jsonl` is a thread id. `grants` is carried but never set.
+  - Per-task files sit at `task-sessions/<session>/schedules/<task>/{notes.md,runs.jsonl}`. `tasks::scheduled_task_dir` derives that directory from the home at run time, so it moves with the home.
+  - `notes.md` is model-written free text, which R11 leaves alone. Retention's `kept_scheduled_runs` is a report and is not stored.
+  - Task 5's rewrite list is unchanged.
+- No new production `ORCA_` read or `".orca"` literal. The new names (`ORCA_TEST_*`, `ORCA_*_ESCAPE_HOLDER`, `ORCA_SEATBELT_SOCKET_CLIENT`, `ORCA_OUTPUT_TEST_*`, `ORCA_UPDATE_GOLDEN`, `ORCA_CUSTOM_AGENT_WORKER_FIXTURE`) are test-only and stay. `ORCA_BASE_URL` and `ORCA_REASONING_EFFORT` are read in `environment_overrides`, which Task 2 already covers.
 
 Do Task 10, the mass string change, last and close to the release, to keep the conflict window short.
 
