@@ -4084,6 +4084,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_running_background_command_appears_in_the_overview() {
+        use orca_runtime::terminal_view::{TerminalTaskState, TerminalTaskView};
+        let mut fixture = console_threads_fixture();
+        // The console fixture's state comes from `golden_state`; route its
+        // actions to the fixture's receiver.
+        fixture.state.event_tx = fixture.action_tx.clone();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        crate::console::terminal::tick(&mut fixture.state, std::time::Instant::now());
+        let request = fixture
+            .action_rx
+            .try_iter()
+            .find_map(|action| match action {
+                UserAction::ReadTerminal(request) => Some(request),
+                _ => None,
+            })
+            .expect("the console reads the list of background commands");
+        crate::console::terminal::apply_read(
+            &mut fixture.state,
+            request,
+            Ok(crate::protocol::TerminalReadResult {
+                tasks: vec![TerminalTaskView {
+                    task_id: "dev".into(),
+                    description: "npm run dev".into(),
+                    started_at_ms: 1,
+                    state: TerminalTaskState::Running,
+                    output_bytes: 0,
+                }],
+                page: None,
+            }),
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("Background tasks · 1") && frame.contains("npm run dev · running"),
+            "{frame}"
+        );
+    }
+
     fn open_overview_shell(fixture: &mut Fixture) {
         let mut tasks = fixture.state.workflow_tasks().to_vec();
         tasks.push(

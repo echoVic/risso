@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use crossbeam_channel::Sender;
 use orca_core::task_types::{BackgroundTaskSummary, TaskStatus, TaskType};
 use orca_runtime::history::SessionSummary;
+use orca_runtime::terminal_view::{TerminalTaskState, TerminalTaskView};
 use ratatui::{
     Frame,
     layout::{Position, Rect},
@@ -53,7 +54,31 @@ enum Row<'a> {
     LiveAgent(&'a BackgroundTaskSummary),
     SavedAgent(&'a SessionSummary),
     Task(&'a BackgroundTaskSummary),
+    /// A background command of main's that the task list has not settled.
+    Terminal(&'a TerminalTaskView),
     ToggleBackgroundLimit(bool),
+}
+
+/// An entry of the Background tasks section.
+enum Background<'a> {
+    Task(&'a BackgroundTaskSummary),
+    Terminal(&'a TerminalTaskView),
+}
+
+impl Background<'_> {
+    fn id(&self) -> &str {
+        match self {
+            Self::Task(task) => &task.id,
+            Self::Terminal(task) => &task.task_id,
+        }
+    }
+
+    fn started_at_ms(&self) -> i64 {
+        match self {
+            Self::Task(task) => task.created_at_ms,
+            Self::Terminal(task) => task.started_at_ms,
+        }
+    }
 }
 
 impl Row<'_> {
@@ -66,6 +91,7 @@ impl Row<'_> {
                 RowId::SavedAgent(session_catalog_identity(summary).to_owned())
             }
             Self::Task(task) => RowId::Task(task.id.clone()),
+            Self::Terminal(task) => RowId::Task(task.task_id.clone()),
             Self::ToggleBackgroundLimit(_) => RowId::ToggleBackgroundLimit,
         }
     }
@@ -150,13 +176,23 @@ fn rows(state: &AppState) -> Vec<Row<'_>> {
         _ => None,
     });
     // Main-conversation shell commands live alongside the task workspace's list.
-    let shell = state.command_tasks().iter().filter(|_| {
-        previewed_id.is_none()
-            && (child_open.is_some() || state.conversation_target().task_id().is_none())
-    });
-    let mut background: Vec<_> = background.chain(shell).collect();
+    let main_view = previewed_id.is_none()
+        && (child_open.is_some() || state.conversation_target().task_id().is_none());
+    let shell = state.command_tasks().iter().filter(|_| main_view);
+    let mut background: Vec<_> = background.chain(shell).map(Background::Task).collect();
+    // Running commands reach the task list only when they end; until then
+    // the drawer's list has them.
+    if main_view {
+        let settled: HashSet<String> = background.iter().map(|task| task.id().to_owned()).collect();
+        background.extend(
+            super::terminal::listed(state)
+                .iter()
+                .filter(|task| !settled.contains(&task.task_id))
+                .map(Background::Terminal),
+        );
+    }
     background.sort_by(|left, right| {
-        (left.created_at_ms, &left.id).cmp(&(right.created_at_ms, &right.id))
+        (left.started_at_ms(), left.id()).cmp(&(right.started_at_ms(), right.id()))
     });
     if !background.is_empty() {
         let collapsed = console.overview.background_collapsed;
@@ -172,7 +208,10 @@ fn rows(state: &AppState) -> Vec<Row<'_>> {
             if !expanded {
                 background.truncate(BACKGROUND_LIMIT);
             }
-            rows.extend(background.into_iter().map(Row::Task));
+            rows.extend(background.into_iter().map(|entry| match entry {
+                Background::Task(task) => Row::Task(task),
+                Background::Terminal(task) => Row::Terminal(task),
+            }));
             if count > BACKGROUND_LIMIT {
                 rows.push(Row::ToggleBackgroundLimit(expanded));
             }
@@ -187,6 +226,44 @@ pub(crate) fn task_status(status: TaskStatus) -> &'static str {
     } else {
         crate::ui::task_status_label(status)
     }
+}
+
+/// The task status a background command's state reads as.
+pub(crate) fn terminal_status(state: &TerminalTaskState) -> TaskStatus {
+    match state {
+        TerminalTaskState::Running => TaskStatus::Running,
+        TerminalTaskState::Exited { code: Some(0) } => TaskStatus::Completed,
+        TerminalTaskState::Exited { .. }
+        | TerminalTaskState::Failed { .. }
+        | TerminalTaskState::TimedOut => TaskStatus::Failed,
+        TerminalTaskState::Stopped => TaskStatus::Stopped,
+    }
+}
+
+/// How a background command's state reads: `running`, `done`, `exit 2`,
+/// `failed`, `stopped` or `timed out`.
+pub(crate) fn terminal_state_label(state: &TerminalTaskState) -> String {
+    match state {
+        TerminalTaskState::Running => "running".into(),
+        TerminalTaskState::Exited { code: Some(0) } => "done".into(),
+        TerminalTaskState::Exited { code: Some(code) }
+        | TerminalTaskState::Failed { code: Some(code) } => format!("exit {code}"),
+        TerminalTaskState::Exited { code: None } | TerminalTaskState::Failed { code: None } => {
+            "failed".into()
+        }
+        TerminalTaskState::Stopped => "stopped".into(),
+        TerminalTaskState::TimedOut => "timed out".into(),
+    }
+}
+
+fn terminal_line(task: &TerminalTaskView, width: u16) -> String {
+    let suffix = format!("{HINT_SEPARATOR}{}", terminal_state_label(&task.state));
+    let width = usize::from(width).saturating_sub(6 + suffix.width());
+    let name = crate::command_surface::single_line(&task.description);
+    format!(
+        "  {}{suffix}",
+        chrome::truncate_renderer_width(&name, width)
+    )
 }
 
 fn task_name(task: &BackgroundTaskSummary) -> &str {
@@ -257,6 +334,12 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
                     theme.task_status_style(task.status),
                 ));
                 task_line(task, area.width, child_open == Some(task.id.as_str()))
+            }
+            Row::Terminal(task) => {
+                marker = Some(chrome::surface_item_marker(
+                    theme.task_status_style(terminal_status(&task.state)),
+                ));
+                terminal_line(task, area.width)
             }
             Row::SavedAgent(summary) => {
                 format!("  {}", crate::command_surface::single_line(&summary.title))
@@ -337,7 +420,8 @@ fn activate(state: &mut AppState, id: RowId, action_tx: &Sender<UserAction>) {
         Row::SavedAgent(summary) => Some(summary.clone()),
         _ => None,
     };
-    let shell = matches!(row, Row::Task(task) if task.task_type == TaskType::Shell);
+    let shell = matches!(row, Row::Task(task) if task.task_type == TaskType::Shell)
+        || matches!(row, Row::Terminal(_));
     let console = state.console.as_mut().unwrap();
     if !shell {
         console.overview.shell_output = None;

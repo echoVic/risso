@@ -261,9 +261,11 @@ impl AppState {
             } => {
                 crate::console::preview::apply_loaded(self, &session_id, token, result);
             }
-            // The console's terminal drawer consumes these (Task 3 of the
-            // phase-3b plan routes them there).
-            TuiEvent::TerminalRead { .. } | TuiEvent::TerminalStopped { .. } => {}
+            TuiEvent::TerminalRead { request, result } => {
+                crate::console::terminal::apply_read(self, request, result);
+            }
+            // The drawer reports stops (Task 5 of the phase-3b plan).
+            TuiEvent::TerminalStopped { .. } => {}
             TuiEvent::ReviewLoaded { token, result } => {
                 crate::console::review::apply_snapshot(self, token, result);
             }

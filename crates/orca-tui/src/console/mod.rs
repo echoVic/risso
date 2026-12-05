@@ -4,6 +4,7 @@ pub(crate) mod details;
 pub(crate) mod overview;
 pub(crate) mod preview;
 pub(crate) mod review;
+pub(crate) mod terminal;
 pub(crate) mod threads;
 pub(crate) mod view;
 
@@ -70,6 +71,7 @@ pub(crate) struct ConsoleState {
     pub details_tab: DetailsTab,
     pub overview: overview::OverviewState,
     pub review: review::Review,
+    pub terminal: terminal::TerminalDrawer,
     pub plan_scroll: details::DetailsScroll,
     pub usage_scroll: details::DetailsScroll,
     pub threads: threads::ThreadsState,

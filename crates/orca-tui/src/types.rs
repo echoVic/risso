@@ -1652,6 +1652,7 @@ impl AppState {
     pub(crate) fn reset_view_projection(&mut self) {
         crate::console::review::conversation_changed(self);
         crate::console::overview::close_shell_output(self);
+        crate::console::terminal::conversation_changed(self);
         self.clear_command_surface();
         self.settings_receipts.clear();
         self.pending_tool_image_call_id = None;

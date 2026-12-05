@@ -1,0 +1,563 @@
+//! The console's terminal drawer: main's background commands, polled while
+//! the console is open, with a bounded copy of each one's output.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use orca_runtime::terminal_view::{TerminalOutputPage, TerminalTaskView};
+use ratatui::text::Line;
+
+use crate::protocol::{TerminalReadRequest, TerminalReadResult, UserAction};
+use crate::theme::Theme;
+use crate::types::AppState;
+
+/// How often the console asks for main's background commands.
+pub(crate) const LIST_INTERVAL: Duration = Duration::from_secs(1);
+/// How often an open drawer asks for a running command's new output.
+pub(crate) const PAGE_INTERVAL: Duration = Duration::from_millis(250);
+/// The most output the drawer keeps for one command.
+pub(crate) const KEPT_BYTES: usize = 256 * 1024;
+/// A read still unanswered after this no longer holds back the next one.
+const READ_GRACE: Duration = Duration::from_secs(5);
+/// Shown above the kept output once earlier output was dropped.
+pub(crate) const DROPPED_LINE: &str = "… earlier output not kept";
+/// Shown when the runtime no longer has the command's output.
+pub(crate) const FALLBACK_LINE: &str =
+    "Live output is no longer kept. Showing what the conversation recorded.";
+
+#[derive(Default)]
+pub(crate) struct TerminalDrawer {
+    open: bool,
+    selected: Option<String>,
+    tasks: Vec<TerminalTaskView>,
+    buffers: HashMap<String, TerminalBuffer>,
+    /// Whether the body follows new output.
+    pub(crate) follow: bool,
+    /// Rows scrolled up from the newest output while not following.
+    pub(crate) scroll: usize,
+    in_flight: Option<(u64, Instant)>,
+    next_token: u64,
+    next_list_at: Option<Instant>,
+    next_page_at: Option<Instant>,
+}
+
+#[derive(Default)]
+struct TerminalBuffer {
+    raw: String,
+    next_offset: usize,
+    dropped: bool,
+    eof: bool,
+    /// The runtime no longer has this command's output.
+    gone: bool,
+}
+
+impl TerminalBuffer {
+    fn append(&mut self, page: TerminalOutputPage) {
+        if page.offset != self.next_offset {
+            return;
+        }
+        if page.omitted_before > 0 {
+            // What came between is gone, so the kept text would not join up.
+            self.raw.clear();
+            self.dropped = true;
+        }
+        self.raw.push_str(&page.text);
+        self.next_offset = page.next_offset;
+        self.eof = page.eof;
+        if self.raw.len() > KEPT_BYTES {
+            let excess = ceil_char_boundary(&self.raw, self.raw.len() - KEPT_BYTES);
+            let cut = self.raw[excess..]
+                .find('\n')
+                .map_or(excess, |line_end| excess + line_end + 1);
+            self.raw.drain(..cut);
+            self.dropped = true;
+        }
+    }
+}
+
+fn ceil_char_boundary(text: &str, mut index: usize) -> usize {
+    while index < text.len() && !text.is_char_boundary(index) {
+        index += 1;
+    }
+    index
+}
+
+impl TerminalDrawer {
+    /// The command whose output the open drawer still needs to read.
+    fn page_wanted(&self) -> Option<&str> {
+        let id = self.selected.as_deref().filter(|_| self.open)?;
+        let finished = self
+            .buffers
+            .get(id)
+            .is_some_and(|buffer| buffer.eof || buffer.gone);
+        (!finished).then_some(id)
+    }
+}
+
+/// Main's background commands, as last read.
+pub(crate) fn listed(state: &AppState) -> &[TerminalTaskView] {
+    state
+        .console
+        .as_ref()
+        .map_or(&[], |console| console.terminal.tasks.as_slice())
+}
+
+pub(crate) fn is_open(state: &AppState) -> bool {
+    state
+        .console
+        .as_ref()
+        .is_some_and(|console| console.terminal.open)
+}
+
+/// Opens the drawer on a command; its output is read from the next tick.
+pub(crate) fn open_on(state: &mut AppState, task_id: &str) {
+    let Some(console) = state.console.as_mut() else {
+        return;
+    };
+    let drawer = &mut console.terminal;
+    drawer.open = true;
+    drawer.selected = Some(task_id.to_owned());
+    drawer.follow = true;
+    drawer.scroll = 0;
+    drawer.next_page_at = None;
+}
+
+/// Closes the drawer and keeps what it read. Says whether it was open.
+pub(crate) fn close(state: &mut AppState) -> bool {
+    state
+        .console
+        .as_mut()
+        .is_some_and(|console| std::mem::take(&mut console.terminal.open))
+}
+
+/// A new, resumed or switched conversation: its commands are not these.
+pub(crate) fn conversation_changed(state: &mut AppState) {
+    if let Some(console) = state.console.as_mut() {
+        console.terminal = TerminalDrawer::default();
+    }
+}
+
+/// Sends the next read when one is due. Returns how long until the next one
+/// is due, or `None` when nothing will be read.
+pub(crate) fn tick(state: &mut AppState, now: Instant) -> Option<Duration> {
+    if state.console_layout() == super::ConsoleLayout::Off {
+        return None;
+    }
+    let event_tx = state.event_tx.clone();
+    let drawer = &mut state.console.as_mut()?.terminal;
+    if let Some((_, sent)) = drawer.in_flight {
+        let waited = now.saturating_duration_since(sent);
+        if waited < READ_GRACE {
+            return Some(READ_GRACE - waited);
+        }
+        drawer.in_flight = None;
+    }
+    let page_task = drawer.page_wanted().map(str::to_owned);
+    let due = |at: Option<Instant>| at.is_none_or(|at| now >= at);
+    let page_due = page_task.is_some() && due(drawer.next_page_at);
+    if due(drawer.next_list_at) || page_due {
+        drawer.next_token += 1;
+        let offset = page_task
+            .as_ref()
+            .and_then(|id| drawer.buffers.get(id))
+            .map_or(0, |buffer| buffer.next_offset);
+        let request = TerminalReadRequest {
+            token: drawer.next_token,
+            task_id: page_task.clone(),
+            offset,
+        };
+        if event_tx.send(UserAction::ReadTerminal(request)).is_ok() {
+            drawer.in_flight = Some((drawer.next_token, now));
+        }
+        drawer.next_list_at = Some(now + LIST_INTERVAL);
+        if page_task.is_some() {
+            drawer.next_page_at = Some(now + PAGE_INTERVAL);
+        }
+        return Some(READ_GRACE);
+    }
+    let page_at = page_task.and(drawer.next_page_at);
+    let next = [drawer.next_list_at, page_at].into_iter().flatten().min()?;
+    Some(next.saturating_duration_since(now))
+}
+
+/// Applies an answered read. A read the drawer no longer waits for, from
+/// before a conversation change, is dropped.
+pub(crate) fn apply_read(
+    state: &mut AppState,
+    request: TerminalReadRequest,
+    result: Result<TerminalReadResult, String>,
+) {
+    let Some(console) = state.console.as_mut() else {
+        return;
+    };
+    let drawer = &mut console.terminal;
+    if drawer.in_flight.map(|(token, _)| token) != Some(request.token) {
+        return;
+    }
+    drawer.in_flight = None;
+    // A failed read keeps what is shown; the next poll tries again.
+    let Ok(result) = result else {
+        return;
+    };
+    drawer.tasks = result.tasks;
+    let tasks = &drawer.tasks;
+    let selected = drawer.selected.as_deref();
+    drawer.buffers.retain(|id, _| {
+        selected == Some(id.as_str()) || tasks.iter().any(|task| task.task_id == *id)
+    });
+    let Some(task_id) = request.task_id else {
+        return;
+    };
+    let buffer = drawer.buffers.entry(task_id).or_default();
+    match result.page {
+        Some(page) => {
+            buffer.gone = false;
+            buffer.append(page);
+        }
+        None => buffer.gone = true,
+    }
+}
+
+/// The selected command's output as drawer lines, wrapped to `width`.
+pub(crate) fn visible_lines(state: &AppState, theme: &Theme, width: u16) -> Vec<Line<'static>> {
+    let Some(drawer) = state.console.as_ref().map(|console| &console.terminal) else {
+        return Vec::new();
+    };
+    let Some(id) = drawer.selected.as_deref() else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let Some(buffer) = drawer.buffers.get(id) else {
+        return lines;
+    };
+    if buffer.gone {
+        lines.push(Line::styled(FALLBACK_LINE, theme.muted_style()));
+        if let Some(message) = recorded_output(state, id) {
+            lines.extend(crate::ui::build_lines_for_message_after(
+                None,
+                message,
+                theme,
+                usize::from(width),
+                state.tick,
+                true,
+                None,
+            ));
+        }
+        return lines;
+    }
+    if buffer.dropped {
+        lines.push(Line::styled(DROPPED_LINE, theme.muted_style()));
+    }
+    let text = crate::terminal_output::printable_output(&buffer.raw);
+    for line in text.lines() {
+        lines.extend(crate::transcript_view::wrap_styled_line(
+            Line::raw(line.to_owned()),
+            width,
+        ));
+    }
+    lines
+}
+
+/// The transcript row that last reported this command.
+fn recorded_output<'a>(
+    state: &'a AppState,
+    task_id: &str,
+) -> Option<&'a crate::transcript_state::ChatMessage> {
+    state
+        .transcript
+        .messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, message)| {
+            state
+                .command_row_task(index)
+                .is_some_and(|(id, _)| id == task_id)
+                .then_some(message)
+        })
+}
+
+#[cfg(test)]
+pub(crate) fn kept_text(state: &AppState, task_id: &str) -> String {
+    state
+        .console
+        .as_ref()
+        .and_then(|console| console.terminal.buffers.get(task_id))
+        .map_or_else(String::new, |buffer| buffer.raw.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use orca_runtime::terminal_view::{TerminalOutputPage, TerminalTaskState, TerminalTaskView};
+    use ratatui::layout::Rect;
+
+    use super::*;
+    use crate::protocol::{TerminalReadRequest, TerminalReadResult, UserAction};
+    use crate::theme::Theme;
+    use crate::types::AppState;
+
+    fn console_state() -> (AppState, crossbeam_channel::Receiver<UserAction>) {
+        let (action_tx, action_rx) = crossbeam_channel::unbounded();
+        let mut state = AppState::new(action_tx, "test".into(), "mock".into(), "/tmp".into());
+        state.console = Some(Default::default());
+        state.viewport.frame_area = Some(Rect::new(0, 0, 160, 40));
+        (state, action_rx)
+    }
+
+    fn task(id: &str, state: TerminalTaskState) -> TerminalTaskView {
+        TerminalTaskView {
+            task_id: id.into(),
+            description: format!("command {id}"),
+            started_at_ms: 1,
+            state,
+            output_bytes: 0,
+        }
+    }
+
+    fn page(id: &str, offset: usize, text: &str, eof: bool) -> TerminalOutputPage {
+        TerminalOutputPage {
+            task_id: id.into(),
+            text: text.into(),
+            offset,
+            next_offset: offset + text.len(),
+            omitted_before: 0,
+            eof,
+            state: if eof {
+                TerminalTaskState::Exited { code: Some(0) }
+            } else {
+                TerminalTaskState::Running
+            },
+        }
+    }
+
+    /// The one read the drawer sent, if any.
+    fn sent(actions: &crossbeam_channel::Receiver<UserAction>) -> Option<TerminalReadRequest> {
+        let request = match actions.try_recv().ok()? {
+            UserAction::ReadTerminal(request) => request,
+            other => panic!("unexpected action {other:?}"),
+        };
+        assert!(actions.try_recv().is_err(), "one read at a time");
+        Some(request)
+    }
+
+    fn answer(
+        state: &mut AppState,
+        request: TerminalReadRequest,
+        tasks: Vec<TerminalTaskView>,
+        page: Option<TerminalOutputPage>,
+    ) {
+        apply_read(state, request, Ok(TerminalReadResult { tasks, page }));
+    }
+
+    fn text_lines(state: &AppState) -> Vec<String> {
+        visible_lines(state, &Theme::named(orca_core::config::ThemeName::Dark), 80)
+            .into_iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn polling_reads_only_while_needed() {
+        let (mut state, actions) = console_state();
+        let start = Instant::now();
+        let list = sent_after_tick(&mut state, &actions, start).expect("a first list read");
+        assert_eq!(list.task_id, None);
+        assert!(
+            sent_after_tick(&mut state, &actions, start + Duration::from_millis(10)).is_none(),
+            "one read in flight"
+        );
+        answer(
+            &mut state,
+            list,
+            vec![task("a", TerminalTaskState::Running)],
+            None,
+        );
+        assert!(
+            sent_after_tick(&mut state, &actions, start + Duration::from_millis(500)).is_none(),
+            "the list is read every second"
+        );
+        let list = sent_after_tick(&mut state, &actions, start + LIST_INTERVAL)
+            .expect("the next list read");
+        assert_eq!(list.task_id, None);
+        answer(
+            &mut state,
+            list,
+            vec![task("a", TerminalTaskState::Running)],
+            None,
+        );
+
+        open_on(&mut state, "a");
+        let at = start + LIST_INTERVAL + Duration::from_millis(10);
+        let first = sent_after_tick(&mut state, &actions, at).expect("a page read");
+        assert_eq!((first.task_id.as_deref(), first.offset), (Some("a"), 0));
+        answer(
+            &mut state,
+            first,
+            vec![task("a", TerminalTaskState::Running)],
+            Some(page("a", 0, "one\n", false)),
+        );
+        assert!(sent_after_tick(&mut state, &actions, at + Duration::from_millis(100)).is_none());
+        let next =
+            sent_after_tick(&mut state, &actions, at + PAGE_INTERVAL).expect("the next page read");
+        assert_eq!((next.task_id.as_deref(), next.offset), (Some("a"), 4));
+        answer(
+            &mut state,
+            next,
+            vec![task("a", TerminalTaskState::Running)],
+            Some(page("a", 4, "", false)),
+        );
+
+        state.console = None;
+        assert!(
+            sent_after_tick(&mut state, &actions, at + Duration::from_secs(5)).is_none(),
+            "nothing with the console closed"
+        );
+    }
+
+    fn sent_after_tick(
+        state: &mut AppState,
+        actions: &crossbeam_channel::Receiver<UserAction>,
+        now: Instant,
+    ) -> Option<TerminalReadRequest> {
+        tick(state, now);
+        sent(actions)
+    }
+
+    #[test]
+    fn a_noisy_command_keeps_the_buffer_bounded_and_reads_small() {
+        let (mut state, actions) = console_state();
+        open_on(&mut state, "a");
+        let line = format!("{}\n", "x".repeat(99));
+        let chunk = line.repeat(640); // 64 000 bytes per page
+        let mut now = Instant::now();
+        let mut offset = 0;
+        for _ in 0..16 {
+            let request = sent_after_tick(&mut state, &actions, now).expect("a read");
+            assert_eq!(
+                request.offset, offset,
+                "each read continues where the last ended"
+            );
+            answer(
+                &mut state,
+                request,
+                vec![task("a", TerminalTaskState::Running)],
+                Some(page("a", offset, &chunk, false)),
+            );
+            offset += chunk.len();
+            now += PAGE_INTERVAL;
+        }
+        let kept = kept_text(&state, "a");
+        assert!(kept.len() <= KEPT_BYTES, "kept {} bytes", kept.len());
+        assert!(
+            kept.starts_with('x') && kept.ends_with('\n'),
+            "trimmed at a line break"
+        );
+        assert_eq!(text_lines(&state)[0], DROPPED_LINE);
+    }
+
+    #[test]
+    fn carriage_returns_and_escape_sequences_render_as_plain_text() {
+        let (mut state, actions) = console_state();
+        open_on(&mut state, "a");
+        let now = Instant::now();
+        let request = sent_after_tick(&mut state, &actions, now).unwrap();
+        // The escape sequence is split across the two pages.
+        answer(
+            &mut state,
+            request,
+            vec![task("a", TerminalTaskState::Running)],
+            Some(page("a", 0, "progress 10%\rprogress 100%\n\u{1b}[3", false)),
+        );
+        let request = sent_after_tick(&mut state, &actions, now + PAGE_INTERVAL).unwrap();
+        let offset = request.offset;
+        answer(
+            &mut state,
+            request,
+            vec![task("a", TerminalTaskState::Running)],
+            Some(page("a", offset, "1mred\u{1b}[0m done\n", false)),
+        );
+        assert_eq!(text_lines(&state), ["progress 100%", "red done"]);
+    }
+
+    #[test]
+    fn an_ended_command_is_read_to_eof_then_left_alone() {
+        let (mut state, actions) = console_state();
+        open_on(&mut state, "a");
+        let now = Instant::now();
+        let request = sent_after_tick(&mut state, &actions, now).unwrap();
+        answer(
+            &mut state,
+            request,
+            vec![task("a", TerminalTaskState::Exited { code: Some(0) })],
+            Some(page("a", 0, "done\n", true)),
+        );
+        for step in 1..=8 {
+            if let Some(request) = sent_after_tick(&mut state, &actions, now + PAGE_INTERVAL * step)
+            {
+                assert_eq!(request.task_id, None, "only the list after EOF");
+                answer(
+                    &mut state,
+                    request,
+                    vec![task("a", TerminalTaskState::Exited { code: Some(0) })],
+                    None,
+                );
+            }
+        }
+        assert_eq!(text_lines(&state), ["done"]);
+    }
+
+    #[test]
+    fn dropped_output_falls_back_to_the_transcript() {
+        use crate::transcript_state::ChatMessage;
+        let (mut state, actions) = console_state();
+        state.push_message(ChatMessage::ToolCall {
+            id: "call".into(),
+            name: "bash".into(),
+            status: "completed".into(),
+            target: None,
+            output: Some(
+                serde_json::json!({
+                    "task_id": "a", "state": "running", "return_reason": "yielded",
+                    "output": "recorded line\n",
+                })
+                .to_string(),
+            ),
+            diff: None,
+            kind: None,
+            expanded: true,
+        });
+        open_on(&mut state, "a");
+        let request = sent_after_tick(&mut state, &actions, Instant::now()).unwrap();
+        answer(&mut state, request, Vec::new(), None);
+        let lines = text_lines(&state);
+        assert_eq!(lines[0], FALLBACK_LINE);
+        assert!(
+            lines.iter().any(|line| line.contains("recorded line")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_new_thread_closes_the_drawer_and_ignores_late_reads() {
+        let (mut state, actions) = console_state();
+        open_on(&mut state, "a");
+        let request = sent_after_tick(&mut state, &actions, Instant::now()).unwrap();
+        state.reset_view_projection();
+        assert!(!is_open(&state));
+        answer(
+            &mut state,
+            request,
+            vec![task("a", TerminalTaskState::Running)],
+            Some(page("a", 0, "late\n", false)),
+        );
+        assert!(listed(&state).is_empty(), "a late read is dropped");
+        assert_eq!(kept_text(&state, "a"), "");
+    }
+}
