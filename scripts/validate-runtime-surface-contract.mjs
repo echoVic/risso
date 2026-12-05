@@ -1121,6 +1121,7 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
   ["crates/orca-tui/src/rewind_actions.rs:handle_rewind_key:user_action.route", 1],
   ["crates/orca-tui/src/surfaces/rewind.rs:request_preview:user_action.route", 1],
   ["crates/orca-tui/src/surfaces/rewind.rs:request_list_when_idle:user_action.route", 1],
+  ["crates/orca-tui/src/console/terminal.rs:tick:user_action.route", 1],
   ["crates/orca-tui/src/hosted_controller.rs:hosted_tui_controller_loop:thread.tool_result_images", 1],
   ["crates/orca-tui/src/action_dispatcher.rs:route_action:controller.control", 3],
   ["crates/orca-tui/src/action_dispatcher.rs:drop:controller.control", 1],
