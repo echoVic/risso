@@ -616,6 +616,9 @@ fn header_parts(
         }
     }
     let title = TITLE;
+    // The state or notice gets at most half the row, so the selected tab
+    // always has room.
+    let right = chrome::truncate_renderer_width(&right, width.saturating_sub(title.width()) / 2);
     let tabs = tabs(state);
     let tab_text = |tab: &Tab| {
         format!(
@@ -1143,5 +1146,30 @@ mod tests {
             narrow.contains("tsc --watch") && narrow.contains("+2"),
             "{narrow}"
         );
+    }
+
+    #[test]
+    fn a_long_command_keeps_its_tab_and_its_notice_in_the_header() {
+        use unicode_width::UnicodeWidthStr;
+        let (mut state, actions) = console_state();
+        let long = "echo drawer-start; while [ ! -f release ]; do sleep 0.05; done; echo drawer-done; sleep 30";
+        open_on(&mut state, "a");
+        let request = sent_after_tick(&mut state, &actions, Instant::now()).unwrap();
+        let mut listed = task("a", TerminalTaskState::Stopped);
+        listed.description = long.into();
+        answer(&mut state, request, vec![listed], None);
+        apply_stopped(&mut state, "a", Ok(true));
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        let header = line_text(&header_line(&state, &theme, 77, 0));
+        assert!(header.width() <= 77, "{header}");
+        assert!(
+            header.contains("● echo drawer-start"),
+            "the selected tab shows: {header}"
+        );
+        assert!(
+            header.contains("Stopped echo drawer-start"),
+            "the notice shows: {header}"
+        );
+        assert!(!header.contains("+1"), "{header}");
     }
 }
