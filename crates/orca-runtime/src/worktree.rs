@@ -23,7 +23,7 @@ impl WorktreeGuard {
     pub fn create(cwd: &Path) -> io::Result<Self> {
         let repo_root = git_output(cwd, &["rev-parse", "--show-toplevel"])?;
         let repo_root = PathBuf::from(repo_root.trim());
-        let base = repo_root.join(".orca").join("worktrees");
+        let base = orca_core::project_dirs::project_state_dir(&repo_root).join("worktrees");
         fs::create_dir_all(&base)?;
         let path = base.join(format!("subagent-{}", uuid::Uuid::new_v4()));
         let path_text = path.display().to_string();

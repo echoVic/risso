@@ -16,7 +16,7 @@ fn load_api_key() -> Option<String> {
     {
         return Some(key);
     }
-    let path = dirs::home_dir()?.join(".orca").join("auth.json");
+    let path = orca_core::config::file::auth_path()?;
     let content = std::fs::read_to_string(path).ok()?;
     let values: HashMap<String, String> = serde_json::from_str(&content).ok()?;
     values

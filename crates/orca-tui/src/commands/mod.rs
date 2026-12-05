@@ -467,12 +467,14 @@ pub(crate) fn discover_saved_workflows(cwd: &Path) -> Vec<(String, &'static str)
     let mut workflows = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for ancestor in cwd.ancestors() {
-        collect_workflow_dir(
-            &ancestor.join(".orca").join("workflows"),
-            "project",
-            &mut seen,
-            &mut workflows,
-        );
+        for directory in orca_core::project_dirs::project_state_dirs_for_read(ancestor) {
+            collect_workflow_dir(
+                &directory.join("workflows"),
+                "project",
+                &mut seen,
+                &mut workflows,
+            );
+        }
     }
     if let Some(home) = orca_core::home::orca_home() {
         collect_workflow_dir(&home.join("workflows"), "user", &mut seen, &mut workflows);
@@ -901,6 +903,30 @@ mod tests {
             .map(|(command, _)| *command)
             .collect::<Vec<_>>();
         assert!(command_names.contains(&"/workflow:<name>"));
+    }
+
+    #[test]
+    fn project_workflow_commands_discover_both_directories_without_duplicates() {
+        let temp = tempfile::tempdir().unwrap();
+        let legacy = temp.path().join(".orca/workflows");
+        let current = temp.path().join(".risso/workflows");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&current).unwrap();
+        for path in [
+            legacy.join("review.js"),
+            legacy.join("audit.js"),
+            current.join("review.js"),
+            current.join("plan.js"),
+        ] {
+            std::fs::write(path, "export const meta = {};").unwrap();
+        }
+        let discovered = discover_saved_workflows(temp.path());
+        let project: Vec<_> = discovered
+            .iter()
+            .filter(|(_, scope)| *scope == "project")
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(project, ["plan", "review", "audit"]);
     }
 
     #[test]

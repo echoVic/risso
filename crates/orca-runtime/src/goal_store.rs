@@ -5499,7 +5499,7 @@ fn legacy_state(goal: &ThreadGoal) -> GoalState {
 }
 
 fn orca_home() -> PathBuf {
-    orca_core::home::orca_home().unwrap_or_else(|| PathBuf::from(".orca"))
+    orca_core::home::orca_home().unwrap_or_else(|| orca_core::home::default_home_in(Path::new("")))
 }
 
 #[cfg(test)]

@@ -325,7 +325,7 @@ fn workflow_draft_action_save_persists_preview_as_project_command() {
 
     let saved = temp
         .path()
-        .join(".orca")
+        .join(".risso")
         .join("workflows")
         .join("mock-workflow.js");
     assert!(saved.exists(), "saved project workflow should exist");

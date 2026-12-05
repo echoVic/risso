@@ -178,10 +178,12 @@ fn explicit_history_disabled_one_shot_starts_an_ephemeral_typed_surface() {
             entries.is_empty(),
             "ephemeral one-shot wrote persistent ORCA_HOME state: {entries:?}"
         );
-        assert!(
-            !directory_tree_has_files(&cwd.path().join(".orca")),
-            "ephemeral one-shot wrote persistent workspace state"
-        );
+        for directory in [".risso", ".orca"] {
+            assert!(
+                !directory_tree_has_files(&cwd.path().join(directory)),
+                "ephemeral one-shot wrote persistent workspace state under {directory}"
+            );
+        }
         return;
     }
 

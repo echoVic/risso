@@ -1254,7 +1254,7 @@ fn spawn_windows_sandbox(
     })
     .map_err(io::Error::other)?;
     let capability_root = orca_core::config::folder_trust::config_dir()
-        .unwrap_or_else(|| command.cwd.join(".orca"))
+        .unwrap_or_else(|| orca_core::project_dirs::project_state_dir(&command.cwd))
         .join("windows-capabilities");
     let capabilities = CapabilityStore::new(capability_root);
     #[cfg(test)]

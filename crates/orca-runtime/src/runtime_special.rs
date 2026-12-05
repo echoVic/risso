@@ -602,11 +602,7 @@ impl RuntimeToolActorContext {
         if !draft_request.workflows_enabled {
             return Ok(ToolResult::failed(request, "workflows are disabled", None));
         }
-        let session_dir = draft_request
-            .cwd
-            .join(".orca")
-            .join("workflow-sessions")
-            .join(draft_request.session_id);
+        let session_dir = crate::workflow::session_dir(draft_request.cwd, draft_request.session_id);
         self.execute_workflow_draft_tool_at(
             request,
             draft_request.cwd,
@@ -915,7 +911,9 @@ mod tests {
         let script_path = Path::new(output["scriptPath"].as_str().unwrap());
         assert!(script_path.is_file());
         assert!(!script_path.starts_with(cwd.path()));
-        assert!(!cwd.path().join(".orca").exists());
+        for directory in orca_core::project_dirs::PROJECT_DIR_NAMES {
+            assert!(!cwd.path().join(directory).exists());
+        }
 
         let session_dir = script_path
             .parent()
@@ -924,6 +922,49 @@ mod tests {
             .to_path_buf();
         registry.release_process_local_artifacts();
         assert!(!session_dir.exists());
+    }
+
+    #[test]
+    fn workflow_draft_preview_keeps_the_original_session_in_a_mixed_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().canonicalize().unwrap();
+        let session_dir = cwd.join(".orca/workflow-sessions/session-1");
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::create_dir(cwd.join(".risso")).unwrap();
+        let request = ToolRequest {
+            id: "draft".to_string(),
+            name: ToolName::WorkflowDraft,
+            action: ActionKind::Write,
+            target: None,
+            raw_arguments: Some(json!({
+                "script": "export const meta = { name: 'review', description: 'Review draft', phases: [] };\nexport default 'done';"
+            }).to_string()),
+        };
+        let mut context = RuntimeToolActorContext::new("test-run");
+        let registry = TaskRegistry::new_for_cwd("session-1".to_string(), &cwd);
+        let direct = context
+            .execute_workflow_draft_tool(
+                &request,
+                RuntimeWorkflowDraftRequest {
+                    workflows_enabled: true,
+                    cwd: &cwd,
+                    session_id: registry.session_id(),
+                    max_concurrent_agents: 3,
+                },
+            )
+            .unwrap();
+        let recorded = context
+            .execute_workflow_draft_tool_with_registry(&request, true, &cwd, &registry, 3)
+            .unwrap();
+
+        for result in [direct, recorded] {
+            assert_eq!(result.status, ToolStatus::Completed);
+            let draft: Value = serde_json::from_str(result.output.as_deref().unwrap()).unwrap();
+            let script = Path::new(draft["scriptPath"].as_str().unwrap());
+            assert!(script.starts_with(session_dir.join("workflow-drafts")));
+            assert!(script.is_file());
+        }
+        assert!(!cwd.join(".risso/workflow-sessions").exists());
     }
 
     #[test]

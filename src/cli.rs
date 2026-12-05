@@ -681,6 +681,10 @@ struct WorkflowWorkerArgs {
     #[arg(long)]
     session_id: String,
 
+    /// Session directory selected by the workflow launcher.
+    #[arg(long, hide = true)]
+    session_dir: Option<PathBuf>,
+
     /// Full workflow input payload as JSON.
     #[arg(long)]
     input_json: String,
@@ -745,6 +749,7 @@ impl WorkflowArgs {
                     api_key_stdin: args.api_key_stdin,
                     base_url: args.base_url,
                     session_id: args.session_id,
+                    session_dir: args.session_dir,
                     input_json: args.input_json,
                 })
             }

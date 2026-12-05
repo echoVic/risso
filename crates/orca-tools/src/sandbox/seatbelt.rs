@@ -385,7 +385,20 @@ fn build_workspace_write_profile(context: WorkspaceWriteProfileContext<'_>) -> S
     append_access_deny_rules(&mut profile, denied_roots);
     if let Some(home) = dirs::home_dir() {
         append_access_deny_rule(&mut profile, "SSH_DENY", &home.join(".ssh"), false);
-        append_access_deny_rule(&mut profile, "ORCA_DENY", &home.join(".orca"), false);
+        append_access_deny_rule(
+            &mut profile,
+            "ORCA_DENY",
+            &home.join(orca_core::brand::LEGACY_HOME_DIR_NAME),
+            false,
+        );
+        // Seatbelt receives these paths literally. The Risso rule also protects
+        // reads through an old Orca home symlink that resolves to the Risso home.
+        append_access_deny_rule(
+            &mut profile,
+            "RISSO_DENY",
+            &home.join(orca_core::brand::HOME_DIR_NAME),
+            false,
+        );
     }
     if network_access {
         profile.push_rule("(allow network-outbound)");
@@ -1040,6 +1053,32 @@ mod tests {
         assert!(roots.contains(&PathBuf::from("/bin")));
         assert!(roots.contains(&PathBuf::from("/usr")));
         assert!(roots.contains(&PathBuf::from("/System")));
+    }
+
+    #[test]
+    fn profile_denies_both_product_homes() {
+        let workspace = TempDir::new().unwrap();
+        let profile = workspace_write_profile(WorkspaceWriteProfileContext {
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: true,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        });
+        for name in [".ssh", ".orca", ".risso"] {
+            assert!(
+                profile.lines().any(
+                    |line| line.contains("(deny file-read* file-write* (subpath")
+                        && line.contains(&format!("/{name}\""))
+                ),
+                "missing deny rule for {name}"
+            );
+        }
     }
 
     #[test]

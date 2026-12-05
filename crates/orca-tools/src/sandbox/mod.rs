@@ -5,6 +5,52 @@ use orca_core::capability::{
     EnforcementState, SandboxEnforcementDecision, SandboxProbeEvidence, SandboxProbeStatus,
 };
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_sensitive_denied_roots_in(
+    account_home: Option<&Path>,
+    config_dir: Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut roots = account_home
+        .map(|home| {
+            vec![
+                home.join(".ssh"),
+                home.join(orca_core::brand::LEGACY_HOME_DIR_NAME),
+                home.join(orca_core::brand::HOME_DIR_NAME),
+            ]
+        })
+        .unwrap_or_default();
+    if let Some(config_dir) = config_dir
+        && !roots.contains(&config_dir)
+    {
+        roots.push(config_dir);
+    }
+    roots.retain(|path| path.exists());
+    roots
+}
+
+#[cfg(test)]
+#[test]
+fn linux_sensitive_roots_include_both_product_homes_and_the_override() {
+    let account = tempfile::tempdir().unwrap();
+    let override_home = tempfile::tempdir().unwrap();
+    let expected: Vec<_> = [".ssh", ".orca", ".risso"]
+        .into_iter()
+        .map(|name| {
+            let path = account.path().join(name);
+            std::fs::create_dir(&path).unwrap();
+            path
+        })
+        .chain(std::iter::once(override_home.path().to_path_buf()))
+        .collect();
+    assert_eq!(
+        linux_sensitive_denied_roots_in(
+            Some(account.path()),
+            Some(override_home.path().to_path_buf())
+        ),
+        expected
+    );
+}
+
 #[cfg(target_os = "macos")]
 pub mod seatbelt;
 
@@ -620,16 +666,10 @@ mod platform {
 
     #[cfg(target_os = "linux")]
     fn linux_sensitive_denied_roots() -> Vec<PathBuf> {
-        let mut roots = dirs::home_dir()
-            .map(|home| vec![home.join(".ssh"), home.join(".orca")])
-            .unwrap_or_default();
-        if let Some(config_dir) = orca_core::config::folder_trust::config_dir()
-            && !roots.contains(&config_dir)
-        {
-            roots.push(config_dir);
-        }
-        roots.retain(|path| path.exists());
-        roots
+        linux_sensitive_denied_roots_in(
+            dirs::home_dir().as_deref(),
+            orca_core::config::folder_trust::config_dir(),
+        )
     }
 
     #[cfg(target_os = "linux")]
@@ -715,7 +755,7 @@ mod platform {
         let mut denied_roots = canonicalize_all(context.denied_roots);
         // The selected cwd is an explicit user capability. Do not mask it
         // when a custom ORCA_HOME happens to contain the project; sibling
-        // sensitive roots such as `.ssh` and `.orca` remain denied.
+        // sensitive roots such as `.ssh`, `.orca` and `.risso` remain denied.
         for root in linux_sensitive_denied_roots()
             .into_iter()
             .filter(|root| !cwd.starts_with(root))
@@ -879,7 +919,7 @@ mod platform {
         let mut denied_roots = canonicalize_all(context.denied_roots);
         // The selected cwd is an explicit user capability. Do not mask it
         // when a custom ORCA_HOME happens to contain the project; sibling
-        // sensitive roots such as `.ssh` and `.orca` remain denied.
+        // sensitive roots such as `.ssh`, `.orca` and `.risso` remain denied.
         for root in linux_sensitive_denied_roots()
             .into_iter()
             .filter(|root| !cwd.starts_with(root))

@@ -295,11 +295,13 @@ fn full_auto_bash_persists_runtime_shell_task_record() {
     assert_eq!(envelope["output"], "persisted-shell-task");
     assert_eq!(envelope["state"], "completed");
 
-    let project_sessions_root = workspace.join(".orca").join("task-sessions");
-    assert!(
-        !project_sessions_root.exists(),
-        "task sessions should not be written under project .orca"
-    );
+    for directory in [".risso", ".orca"] {
+        let project_sessions_root = workspace.join(directory).join("task-sessions");
+        assert!(
+            !project_sessions_root.exists(),
+            "task sessions should not be written under project {directory}"
+        );
+    }
 
     let sessions_root = home.join("task-sessions");
     let task_files = find_task_files(&sessions_root);

@@ -432,20 +432,34 @@ struct PluginInterface {
 }
 
 fn discover_plugins(roots: &[PathBuf]) -> (Vec<DiscoveredPlugin>, Vec<String>) {
-    let mut plugin_roots = roots
-        .iter()
-        .flat_map(|root| [root.join(".orca/plugins"), root.join(".codex/plugins")])
-        .collect::<Vec<_>>();
-    if let Some(home) = orca_core::home::orca_home() {
-        plugin_roots.push(home.join("plugins"));
-    }
     let mut plugins = Vec::new();
     let mut errors = Vec::new();
-    for root in plugin_roots {
-        if !root.is_dir() {
-            continue;
+    for root in roots {
+        let mut project_names = std::collections::HashSet::new();
+        for directory in orca_core::project_dirs::project_state_dirs_for_read(root) {
+            let mut discovered = read_plugins(&directory.join("plugins"), &mut errors);
+            discovered.retain(|plugin| !project_names.contains(&plugin.name));
+            project_names.extend(discovered.iter().map(|plugin| plugin.name.clone()));
+            plugins.extend(discovered);
         }
-        for entry in walkdir::WalkDir::new(&root)
+        plugins.extend(read_plugins(&root.join(".codex/plugins"), &mut errors));
+    }
+    if let Some(home) = orca_core::home::orca_home() {
+        plugins.extend(read_plugins(&home.join("plugins"), &mut errors));
+    }
+    plugins.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| left.manifest_path.cmp(&right.manifest_path))
+    });
+    plugins.dedup_by(|left, right| left.manifest_path == right.manifest_path);
+    (plugins, errors)
+}
+
+fn read_plugins(root: &Path, errors: &mut Vec<String>) -> Vec<DiscoveredPlugin> {
+    let mut plugins = Vec::new();
+    if root.is_dir() {
+        for entry in walkdir::WalkDir::new(root)
             .follow_links(false)
             .max_depth(8)
             .into_iter()
@@ -499,13 +513,7 @@ fn discover_plugins(roots: &[PathBuf]) -> (Vec<DiscoveredPlugin>, Vec<String>) {
             });
         }
     }
-    plugins.sort_by(|left, right| {
-        left.name
-            .cmp(&right.name)
-            .then_with(|| left.manifest_path.cmp(&right.manifest_path))
-    });
-    plugins.dedup_by(|left, right| left.manifest_path == right.manifest_path);
-    (plugins, errors)
+    plugins
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1062,7 +1070,12 @@ fn allowed_workspace_roots(cwd: &Path, workspace_roots: &[PathBuf]) -> Vec<PathB
 fn plugin_manifest_allowed(path: &Path, cwd: &Path, workspace_roots: &[PathBuf]) -> bool {
     let mut plugin_roots = allowed_workspace_roots(cwd, workspace_roots)
         .into_iter()
-        .flat_map(|root| [root.join(".orca/plugins"), root.join(".codex/plugins")])
+        .flat_map(|root| {
+            orca_core::project_dirs::project_state_dirs_for_read(&root)
+                .into_iter()
+                .map(|dir| dir.join("plugins"))
+                .chain(std::iter::once(root.join(".codex/plugins")))
+        })
         .collect::<Vec<_>>();
     if let Some(home) = orca_core::home::orca_home() {
         plugin_roots.push(home.join("plugins"));
@@ -1651,6 +1664,38 @@ mod tests {
         };
 
         assert_eq!(catalog.search_all_kind("", MentionKind::Skill).len(), 30);
+    }
+
+    #[test]
+    fn project_plugins_prefer_risso_with_orca_fallback() {
+        let project = tempfile::tempdir().unwrap();
+        let project_root = project.path().canonicalize().unwrap();
+        for (directory, name) in [
+            (".orca", "review"),
+            (".orca", "audit"),
+            (".risso", "review"),
+        ] {
+            let manifest = project_root
+                .join(directory)
+                .join("plugins")
+                .join(name)
+                .join(".codex-plugin/plugin.json");
+            fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+            fs::write(&manifest, serde_json::json!({"name": name}).to_string()).unwrap();
+        }
+        let (plugins, errors) = discover_plugins(std::slice::from_ref(&project_root));
+        assert!(errors.is_empty());
+        assert_eq!(plugins.len(), 2);
+        assert_eq!(plugins[0].name, "audit");
+        assert_eq!(plugins[1].name, "review");
+        let current = project_root.join(".risso/plugins/review/.codex-plugin/plugin.json");
+        assert_eq!(plugins[1].manifest_path, current);
+        assert!(plugin_manifest_allowed(&current, &project_root, &[]));
+        assert!(plugin_manifest_allowed(
+            &plugins[0].manifest_path,
+            &project_root,
+            &[]
+        ));
     }
 
     #[test]

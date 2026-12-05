@@ -704,10 +704,21 @@ impl fmt::Debug for TaskRegistry {
 
 #[derive(Debug)]
 enum TaskArtifactStorage {
-    Recorded,
+    Recorded {
+        // Each workspace keeps its selected session directory across registry clones.
+        workflow_sessions: Mutex<HashMap<PathBuf, PathBuf>>,
+    },
     ProcessLocal {
         scratch: Mutex<Option<WorkflowScratch>>,
     },
+}
+
+impl TaskArtifactStorage {
+    fn recorded() -> Arc<Self> {
+        Arc::new(Self::Recorded {
+            workflow_sessions: Mutex::new(HashMap::new()),
+        })
+    }
 }
 
 struct WorkflowScratch {
@@ -1881,7 +1892,7 @@ impl TaskRegistry {
             persistence: Some(persistence),
             persistent_open_error: None,
             recover_persisted_active_tasks: mode == RegistryOpen::Fresh,
-            artifact_storage: Arc::new(TaskArtifactStorage::Recorded),
+            artifact_storage: TaskArtifactStorage::recorded(),
             next_sequence: Arc::new(AtomicU64::new(1)),
             child_budgets: Arc::new(Mutex::new(HashMap::new())),
             scope_arbiter: Arc::new(crate::execution_scope::ScopeArbiter::new()),
@@ -1989,7 +2000,7 @@ impl TaskRegistry {
     fn for_cwd(session_id: String, cwd: &Path, mode: RegistryOpen) -> Self {
         let Some(root) = task_sessions_root() else {
             let mut registry = Self::new(session_id);
-            registry.artifact_storage = Arc::new(TaskArtifactStorage::Recorded);
+            registry.artifact_storage = TaskArtifactStorage::recorded();
             return registry;
         };
         let legacy_root = legacy_project_task_sessions_root(cwd);
@@ -1997,7 +2008,7 @@ impl TaskRegistry {
         Self::open_persistent(session_id.clone(), root, mode).unwrap_or_else(|error| {
             let mut registry = Self::new(session_id);
             registry.persistent_open_error = Some(Arc::from(error.to_string()));
-            registry.artifact_storage = Arc::new(TaskArtifactStorage::Recorded);
+            registry.artifact_storage = TaskArtifactStorage::recorded();
             registry
         })
     }
@@ -2028,10 +2039,15 @@ impl TaskRegistry {
 
     pub(crate) fn workflow_session_dir(&self, cwd: &Path) -> io::Result<PathBuf> {
         match self.artifact_storage.as_ref() {
-            TaskArtifactStorage::Recorded => Ok(cwd
-                .join(".orca")
-                .join("workflow-sessions")
-                .join(self.session_id())),
+            TaskArtifactStorage::Recorded { workflow_sessions } => {
+                let mut sessions = workflow_sessions
+                    .lock()
+                    .map_err(|_| io::Error::other("runtime artifact storage lock poisoned"))?;
+                Ok(sessions
+                    .entry(cwd.to_path_buf())
+                    .or_insert_with(|| crate::workflow::session_dir(cwd, self.session_id()))
+                    .clone())
+            }
             TaskArtifactStorage::ProcessLocal { scratch } => {
                 let mut scratch = scratch
                     .lock()
@@ -2063,10 +2079,19 @@ impl TaskRegistry {
         create: bool,
     ) -> io::Result<Arc<VerifiedDirectory>> {
         match self.artifact_storage.as_ref() {
-            TaskArtifactStorage::Recorded => {
+            TaskArtifactStorage::Recorded { .. } => {
                 let mut directory = orca_tools::open_workspace_root(cwd)?;
-                for name in [".orca", "workflow-sessions", self.session_id()] {
-                    let name = name.as_ref();
+                let path = self.workflow_session_dir(cwd)?;
+                let relative = path.strip_prefix(cwd).map_err(io::Error::other)?;
+                let state_name = relative
+                    .components()
+                    .next()
+                    .expect("project state directory has a name");
+                for name in [
+                    state_name.as_os_str(),
+                    "workflow-sessions".as_ref(),
+                    self.session_id().as_ref(),
+                ] {
                     directory = match directory.child(name) {
                         Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
                             match directory.create_directory(name) {
@@ -9649,16 +9674,45 @@ mod tests {
     #[test]
     fn recorded_workflow_storage_preserves_workspace_path() {
         let cwd = tempfile::tempdir().unwrap();
-        let registry = TaskRegistry::new_for_cwd("recorded-thread".to_string(), cwd.path());
+        let workspace_root = cwd.path().canonicalize().unwrap();
+        for (workspace, state_dir) in [("fresh", ".risso"), ("existing", ".orca")] {
+            let root = workspace_root.join(workspace);
+            std::fs::create_dir(&root).unwrap();
+            if workspace == "existing" {
+                std::fs::create_dir(root.join(".orca")).unwrap();
+            }
+            let registry = TaskRegistry::new_for_cwd("recorded-thread".to_string(), &root);
+            assert!(!registry.is_process_local());
+            let expected = root
+                .join(state_dir)
+                .join("workflow-sessions/recorded-thread");
+            assert_eq!(registry.workflow_session_dir(&root).unwrap(), expected);
+            registry.ensure_workflow_session(&root).unwrap();
+            assert!(expected.is_dir());
+            registry.open_workflow_session(&root).unwrap();
+        }
+    }
 
-        assert!(!registry.is_process_local());
-        assert_eq!(
-            registry.workflow_session_dir(cwd.path()).unwrap(),
-            cwd.path()
-                .join(".orca")
-                .join("workflow-sessions")
-                .join("recorded-thread")
-        );
+    #[test]
+    fn recorded_workflow_storage_keeps_the_original_root_in_a_mixed_workspace() {
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().canonicalize().unwrap();
+        let session_id = "recorded-thread".to_string();
+        let session_dir = cwd.join(".orca/workflow-sessions").join(&session_id);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let registry = TaskRegistry::new_for_cwd(session_id.clone(), &cwd);
+        assert_eq!(registry.workflow_session_dir(&cwd).unwrap(), session_dir);
+
+        std::fs::create_dir(cwd.join(".risso")).unwrap();
+        for registry in [
+            registry.clone(),
+            TaskRegistry::new_for_cwd(session_id, &cwd),
+        ] {
+            assert_eq!(registry.workflow_session_dir(&cwd).unwrap(), session_dir);
+            registry.open_workflow_session(&cwd).unwrap();
+            registry.ensure_workflow_session(&cwd).unwrap();
+        }
+        assert!(!cwd.join(".risso/workflow-sessions").exists());
     }
 
     #[test]

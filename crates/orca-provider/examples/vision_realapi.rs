@@ -14,7 +14,7 @@ fn api_key() -> Option<String> {
     {
         return Some(key);
     }
-    let path = dirs::home_dir()?.join(".orca/auth.json");
+    let path = orca_core::config::file::auth_path()?;
     let value: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     value
         .get("DEEPSEEK_API_KEY")

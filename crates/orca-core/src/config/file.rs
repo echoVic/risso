@@ -370,7 +370,14 @@ pub fn auth_path() -> Option<PathBuf> {
 /// Return the project-local configuration path for a workspace. The existing
 /// folder-trust gate remains responsible for deciding whether it is loaded.
 pub fn project_config_path(cwd: &Path) -> PathBuf {
-    cwd.join(".orca").join(USER_CONFIG_FILE)
+    crate::project_dirs::project_state_dirs_for_read(cwd)
+        .into_iter()
+        .map(|dir| dir.join(USER_CONFIG_FILE))
+        .find(|path| path.exists())
+        .unwrap_or_else(|| {
+            cwd.join(crate::brand::PROJECT_DIR_NAME)
+                .join(USER_CONFIG_FILE)
+        })
 }
 
 pub fn load_layered_config(cwd: &Path) -> FileConfig {
@@ -449,7 +456,7 @@ fn load_layered_config_from_optional_paths(
     let project_is_trusted = user_path.and_then(Path::parent).is_some_and(|config_dir| {
         super::folder_trust::is_trusted_with_config_dir(project_root, config_dir)
     });
-    let project_path = project_root.join(".orca/config.toml");
+    let project_path = project_config_path(project_root);
     let mut user_layer = None;
     if project_is_trusted && let Some(mut project) = load_toml_value(&project_path) {
         remove_project_denied_fields(&mut project);
@@ -825,6 +832,41 @@ mod tests {
         assert!(config.rewind.enabled);
         assert!(config.rewind.observe_untracked);
         assert_eq!(config.rewind.max_checkpoints, 0);
+    }
+
+    #[test]
+    fn project_config_prefers_risso_with_orca_fallback() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let user_config = home.path().join("config.toml");
+        let legacy = project.path().join(".orca/config.toml");
+        let current = project.path().join(".risso/config.toml");
+        fs::write(&user_config, "").unwrap();
+        super::super::folder_trust::set_trust_with_config_dir(
+            project.path(),
+            home.path(),
+            super::super::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+        assert_eq!(project_config_path(project.path()), current);
+        fs::create_dir(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, "[rewind]\nmax_checkpoints = 7\n").unwrap();
+        assert_eq!(project_config_path(project.path()), legacy);
+        assert_eq!(
+            load_layered_config_from_paths(&user_config, project.path())
+                .rewind
+                .max_checkpoints,
+            7
+        );
+        fs::create_dir(current.parent().unwrap()).unwrap();
+        fs::write(&current, "[rewind]\nmax_checkpoints = 9\n").unwrap();
+        assert_eq!(project_config_path(project.path()), current);
+        assert_eq!(
+            load_layered_config_from_paths(&user_config, project.path())
+                .rewind
+                .max_checkpoints,
+            9
+        );
     }
 
     #[test]

@@ -23,11 +23,7 @@ fn load_api_key() -> Option<String> {
     }
     let path = std::env::var_os("ORCA_AUTH_FILE")
         .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("ORCA_HOME")
-                .map(|home| std::path::PathBuf::from(home).join("auth.json"))
-        })
-        .or_else(|| dirs::home_dir().map(|home| home.join(".orca/auth.json")))?;
+        .or_else(orca_core::config::file::auth_path)?;
     let content = std::fs::read_to_string(path).ok()?;
     let values: HashMap<String, String> = serde_json::from_str(&content).ok()?;
     values

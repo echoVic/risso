@@ -146,10 +146,12 @@ fn async_subagent_launches_without_blocking_parent_tool() {
     assert_eq!(task_update["payload"]["task"]["status"], "running");
     assert_eq!(events.last().unwrap()["payload"]["status"], "success");
 
-    assert!(
-        !cwd.path().join(".orca/task-sessions").exists(),
-        "task sessions should not be written under project .orca"
-    );
+    for directory in [".risso", ".orca"] {
+        assert!(
+            !cwd.path().join(directory).join("task-sessions").exists(),
+            "task sessions should not be written under project {directory}"
+        );
+    }
     let index_path = orca_home.path().join("task-sessions/task-index.json");
     let index: Value = serde_json::from_str(&std::fs::read_to_string(index_path).unwrap()).unwrap();
     assert!(index.get(agent_id).is_some());
@@ -500,7 +502,7 @@ fn worktree_isolated_subagent_writes_outside_parent_worktree() {
         std::fs::read_to_string(repo.path().join("file.txt")).unwrap(),
         "placeholder"
     );
-    let worktrees = repo.path().join(".orca/worktrees");
+    let worktrees = repo.path().join(".risso/worktrees");
     let changed_worktree = std::fs::read_dir(&worktrees)
         .expect("worktree directory")
         .filter_map(Result::ok)

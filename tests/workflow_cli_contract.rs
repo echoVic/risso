@@ -420,11 +420,18 @@ fn workflow_pause_resume_and_clone_control_persisted_run() {
 #[test]
 fn workflow_restart_commands_launch_from_persisted_run_record() {
     let temp = tempdir().unwrap();
+    let workspace = temp.path().canonicalize().unwrap();
     let home = temp.path().join("home");
+    fs::create_dir(workspace.join(".orca")).unwrap();
     let script = temp.path().join("restartable.js");
     fs::write(
         &script,
-        "export const meta = { name: 'restartable', description: 'Restartable workflow', phases: ['scan', 'review'] };\nconst scan = await phase('scan', async () => agent('first'));\nconst review = await phase('review', async () => agent('second'));\nexport default `${scan} ${review}`;",
+        "export const meta = { name: 'restartable', description: 'Restartable workflow', phases: ['scan', 'review'] };
+         createTaskList('audit', ['inspect project']);
+         claimTask('audit', { by: 'original' });
+         const scan = await phase('scan', async () => agent('first'));
+         const review = await phase('review', async () => agent('second'));
+         export default `${scan} ${review}`;",
     )
     .unwrap();
 
@@ -446,6 +453,17 @@ fn workflow_restart_commands_launch_from_persisted_run_record() {
     let task_id = launched["taskId"].as_str().unwrap();
     let run_id = launched["runId"].as_str().unwrap();
     wait_for_workflow_terminal_status(temp.path(), Some(&home), task_id);
+    let original = workflow_show(temp.path(), Some(&home), task_id);
+    assert_eq!(original["status"], "completed");
+    let run_dir = std::path::Path::new(original["runDir"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    assert!(run_dir.starts_with(workspace.join(".orca/workflow-sessions")));
+    let task_lists_path = run_dir.join("task-lists.json");
+    let read_task_lists =
+        || -> Value { serde_json::from_slice(&fs::read(&task_lists_path).unwrap()).unwrap() };
+    assert_eq!(read_task_lists()["lists"]["audit"][0]["status"], "running");
+    fs::create_dir(workspace.join(".risso")).unwrap();
 
     let restart_failed = Command::new(env!("CARGO_BIN_EXE_orca"))
         .current_dir(temp.path())
@@ -459,6 +477,20 @@ fn workflow_restart_commands_launch_from_persisted_run_record() {
     assert_eq!(restarted["workflowName"], "restartable");
     let restarted_task = restarted["taskId"].as_str().unwrap();
     wait_for_workflow_terminal_status(temp.path(), Some(&home), restarted_task);
+    let completed = workflow_show(temp.path(), Some(&home), restarted_task);
+    assert_eq!(completed["status"], "completed");
+    assert!(
+        completed["finalSummary"]
+            .as_str()
+            .unwrap()
+            .ends_with("(cached 2 agents)")
+    );
+    let restarted_dir = std::path::Path::new(completed["runDir"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    assert_eq!(restarted_dir.parent(), run_dir.parent());
+    assert!(restarted_dir.join("cli-launch.json").is_file());
+    assert_eq!(read_task_lists()["lists"]["audit"][0]["status"], "pending");
 
     let restart_phase = Command::new(env!("CARGO_BIN_EXE_orca"))
         .current_dir(temp.path())
@@ -475,6 +507,19 @@ fn workflow_restart_commands_launch_from_persisted_run_record() {
         Some(&home),
         restarted["taskId"].as_str().unwrap(),
     );
+    let completed = workflow_show(
+        temp.path(),
+        Some(&home),
+        restarted["taskId"].as_str().unwrap(),
+    );
+    assert_eq!(completed["status"], "completed");
+    assert!(
+        completed["finalSummary"]
+            .as_str()
+            .unwrap()
+            .ends_with("(cached 1 agent)")
+    );
+    assert!(!workspace.join(".risso/workflow-sessions").exists());
 }
 
 #[test]
