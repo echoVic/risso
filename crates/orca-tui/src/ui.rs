@@ -5447,7 +5447,7 @@ fn render_activity(frame: &mut Frame, area: Rect, activity_lines: &[Line<'static
     frame.render_widget(paragraph, area);
 }
 
-fn format_elapsed_compact(elapsed_secs: u64) -> String {
+pub(crate) fn format_elapsed_compact(elapsed_secs: u64) -> String {
     if elapsed_secs < 60 {
         return format!("{elapsed_secs}s");
     }

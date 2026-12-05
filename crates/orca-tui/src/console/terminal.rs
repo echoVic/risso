@@ -4,8 +4,15 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use orca_runtime::terminal_view::{TerminalOutputPage, TerminalTaskView};
-use ratatui::text::Line;
+use orca_runtime::terminal_view::{TerminalOutputPage, TerminalTaskState, TerminalTaskView};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::Modifier;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthStr;
+
+use crate::chrome::{self, HINT_SEPARATOR};
 
 use crate::protocol::{TerminalReadRequest, TerminalReadResult, UserAction};
 use crate::theme::Theme;
@@ -21,6 +28,10 @@ pub(crate) const KEPT_BYTES: usize = 256 * 1024;
 const READ_GRACE: Duration = Duration::from_secs(5);
 /// Shown above the kept output once earlier output was dropped.
 pub(crate) const DROPPED_LINE: &str = "… earlier output not kept";
+/// Shown before the first page of a command arrives.
+const READING_LINE: &str = "Reading output…";
+/// The widest a command's tab gets in the header.
+const TAB_MAX_WIDTH: usize = 24;
 /// Shown when the runtime no longer has the command's output.
 pub(crate) const FALLBACK_LINE: &str =
     "Live output is no longer kept. Showing what the conversation recorded.";
@@ -39,6 +50,16 @@ pub(crate) struct TerminalDrawer {
     next_token: u64,
     next_list_at: Option<Instant>,
     next_page_at: Option<Instant>,
+    /// Where the last frame drew the drawer, for the mouse.
+    pub(crate) painted: TerminalHits,
+}
+
+/// The drawer's clickable areas, as last painted.
+#[derive(Default)]
+pub(crate) struct TerminalHits {
+    pub(crate) header: Option<Rect>,
+    pub(crate) tabs: Vec<(Rect, String)>,
+    pub(crate) body: Option<Rect>,
 }
 
 #[derive(Default)]
@@ -228,6 +249,7 @@ pub(crate) fn visible_lines(state: &AppState, theme: &Theme, width: u16) -> Vec<
     };
     let mut lines = Vec::new();
     let Some(buffer) = drawer.buffers.get(id) else {
+        lines.push(Line::styled(READING_LINE, theme.muted_style()));
         return lines;
     };
     if buffer.gone {
@@ -275,6 +297,225 @@ fn recorded_output<'a>(
                 .is_some_and(|(id, _)| id == task_id)
                 .then_some(message)
         })
+}
+
+/// The drawer's height in a center column of `center_height` rows: a third,
+/// from six to sixteen rows, or the header alone in a short center.
+pub(crate) fn drawer_height(center_height: u16) -> u16 {
+    if center_height < 16 {
+        1
+    } else {
+        (center_height / 3).clamp(6, 16)
+    }
+}
+
+/// How the selected command stands, as the header's right end says it.
+fn state_label(state: &TerminalTaskState, started_at_ms: i64, now_ms: i64) -> String {
+    match state {
+        TerminalTaskState::Running => {
+            let elapsed = u64::try_from((now_ms - started_at_ms).max(0) / 1000).unwrap_or(0);
+            format!(
+                "running{HINT_SEPARATOR}{}",
+                crate::ui::format_elapsed_compact(elapsed)
+            )
+        }
+        TerminalTaskState::Exited { code: Some(code) }
+        | TerminalTaskState::Failed { code: Some(code) } => format!("exit {code}"),
+        TerminalTaskState::Exited { code: None } | TerminalTaskState::Failed { code: None } => {
+            "failed".into()
+        }
+        TerminalTaskState::Stopped => "stopped".into(),
+        TerminalTaskState::TimedOut => "timed out".into(),
+    }
+}
+
+/// A command's tab: its status marker and its command, truncated.
+struct Tab {
+    id: String,
+    name: String,
+    status: orca_core::task_types::TaskStatus,
+}
+
+fn tabs(state: &AppState) -> Vec<Tab> {
+    let drawer = &state.console.as_ref().expect("console is open").terminal;
+    let mut tabs: Vec<Tab> = drawer
+        .tasks
+        .iter()
+        .map(|task| Tab {
+            id: task.task_id.clone(),
+            name: crate::command_surface::single_line(&task.description),
+            status: super::overview::terminal_status(&task.state),
+        })
+        .collect();
+    // A command the runtime no longer lists still gets its tab, from the
+    // task list, so the drawer says what it shows.
+    if let Some(id) = drawer.selected.as_deref()
+        && !tabs.iter().any(|tab| tab.id == id)
+    {
+        let task = state.command_tasks().iter().find(|task| task.id == id);
+        tabs.push(Tab {
+            id: id.to_owned(),
+            name: crate::command_surface::single_line(
+                task.map_or(id, |task| task.description.as_str()),
+            ),
+            status: task.map_or(orca_core::task_types::TaskStatus::Completed, |task| {
+                task.status
+            }),
+        });
+    }
+    tabs
+}
+
+/// The header row, with each tab's columns, as `(line, [(start, width, id)])`.
+fn header_parts(
+    state: &AppState,
+    theme: &Theme,
+    width: u16,
+    now_ms: i64,
+) -> (Line<'static>, Vec<(u16, u16, String)>) {
+    let drawer = &state.console.as_ref().expect("console is open").terminal;
+    let selected = drawer.selected.as_deref();
+    let width = usize::from(width);
+    let mut right = String::new();
+    if !drawer.follow {
+        right.push_str("End to follow");
+        right.push_str(HINT_SEPARATOR);
+    }
+    let selected_task = drawer
+        .tasks
+        .iter()
+        .find(|task| Some(task.task_id.as_str()) == selected);
+    match selected_task {
+        Some(task) => right.push_str(&state_label(&task.state, task.started_at_ms, now_ms)),
+        None => {
+            if let Some(task) =
+                selected.and_then(|id| state.command_tasks().iter().find(|task| task.id == id))
+            {
+                right.push_str(super::overview::task_status(task.status));
+            }
+        }
+    }
+    let title = "▾ Terminal";
+    let tabs = tabs(state);
+    let tab_text = |tab: &Tab| {
+        format!(
+            "● {}",
+            chrome::truncate_renderer_width(&tab.name, TAB_MAX_WIDTH)
+        )
+    };
+    // Room for the tabs between the title and the state, two columns apart.
+    let budget = width.saturating_sub(title.width() + right.width() + 4);
+    let overflow_width = |hidden: usize| {
+        if hidden == 0 {
+            0
+        } else {
+            format!("  +{hidden}").width()
+        }
+    };
+    let mut shown = vec![false; tabs.len()];
+    let mut used = 0;
+    let order = tabs
+        .iter()
+        .position(|tab| Some(tab.id.as_str()) == selected)
+        .into_iter()
+        .chain((0..tabs.len()).filter(|index| Some(tabs[*index].id.as_str()) != selected));
+    for index in order {
+        let cost = 2 + tab_text(&tabs[index]).width();
+        let hidden_after = shown.iter().filter(|shown| !**shown).count() - 1;
+        if used + cost + overflow_width(hidden_after) <= budget {
+            shown[index] = true;
+            used += cost;
+        }
+    }
+    let hidden = shown.iter().filter(|shown| !**shown).count();
+
+    let mut spans = vec![Span::styled(title, theme.accent_style())];
+    let mut column = title.width();
+    let mut hits = Vec::new();
+    for tab in tabs
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| shown[*index])
+        .map(|(_, tab)| tab)
+    {
+        spans.push(Span::raw("  "));
+        column += 2;
+        let text = tab_text(tab);
+        let tab_width = text.width();
+        let is_selected = Some(tab.id.as_str()) == selected;
+        spans.push(chrome::surface_item_marker(
+            theme.task_status_style(tab.status),
+        ));
+        let name = text.trim_start_matches('●').to_owned();
+        let style = if is_selected {
+            theme.accent_style().add_modifier(Modifier::UNDERLINED)
+        } else {
+            theme.muted_style()
+        };
+        spans.push(Span::styled(name, style));
+        hits.push((column as u16, tab_width as u16, tab.id.clone()));
+        column += tab_width;
+    }
+    if hidden > 0 {
+        let more = format!("  +{hidden}");
+        column += more.width();
+        spans.push(Span::styled(more, theme.muted_style()));
+    }
+    let gap = width.saturating_sub(column + right.width());
+    if gap > 0 && !right.is_empty() {
+        spans.push(Span::raw(" ".repeat(gap)));
+        spans.push(Span::styled(right, theme.muted_style()));
+    }
+    (Line::from(spans), hits)
+}
+
+#[cfg(test)]
+pub(crate) fn header_line(
+    state: &AppState,
+    theme: &Theme,
+    width: u16,
+    now_ms: i64,
+) -> Line<'static> {
+    header_parts(state, theme, width, now_ms).0
+}
+
+/// Draws the drawer: its header, then the selected command's output.
+pub(crate) fn render_drawer(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut AppState,
+    theme: &Theme,
+    now_ms: i64,
+) {
+    let (header, tab_columns) = header_parts(state, theme, area.width, now_ms);
+    let header_area = Rect { height: 1, ..area };
+    frame.render_widget(Paragraph::new(header), header_area);
+    let body = Rect {
+        y: area.y + 1,
+        height: area.height.saturating_sub(1),
+        ..area
+    };
+    let lines = visible_lines(state, theme, body.width);
+    let drawer = &mut state.console.as_mut().expect("console is open").terminal;
+    let height = usize::from(body.height);
+    let bottom_start = lines.len().saturating_sub(height);
+    if drawer.follow {
+        drawer.scroll = 0;
+    }
+    drawer.scroll = drawer.scroll.min(bottom_start);
+    let start = bottom_start - drawer.scroll;
+    let visible: Vec<_> = lines.into_iter().skip(start).take(height).collect();
+    if body.height > 0 {
+        frame.render_widget(Paragraph::new(visible), body);
+    }
+    drawer.painted = TerminalHits {
+        header: Some(header_area),
+        tabs: tab_columns
+            .into_iter()
+            .map(|(start, width, id)| (Rect::new(area.x + start, area.y, width, 1), id))
+            .collect(),
+        body: (body.height > 0).then_some(body),
+    };
 }
 
 #[cfg(test)]
@@ -559,5 +800,77 @@ mod tests {
         );
         assert!(listed(&state).is_empty(), "a late read is dropped");
         assert_eq!(kept_text(&state, "a"), "");
+    }
+
+    #[test]
+    fn drawer_height_follows_the_center() {
+        assert_eq!(drawer_height(23), 7);
+        assert_eq!(drawer_height(33), 11);
+        assert_eq!(drawer_height(39), 13);
+        assert_eq!(drawer_height(16), 6, "at least six rows");
+        assert_eq!(drawer_height(60), 16, "at most sixteen rows");
+        assert_eq!(drawer_height(15), 1, "the header only");
+    }
+
+    fn line_text(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn the_header_lists_commands_and_the_selected_state() {
+        use unicode_width::UnicodeWidthStr;
+        let (mut state, actions) = console_state();
+        let now_ms = 1_000_000;
+        let listed = |id: &str, name: &str, ago: i64, state| TerminalTaskView {
+            task_id: id.into(),
+            description: name.into(),
+            started_at_ms: now_ms - ago,
+            state,
+            output_bytes: 0,
+        };
+        open_on(&mut state, "dev");
+        let request = sent_after_tick(&mut state, &actions, Instant::now()).unwrap();
+        answer(
+            &mut state,
+            request,
+            vec![
+                listed("dev", "npm run dev", 12_000, TerminalTaskState::Running),
+                listed(
+                    "test",
+                    "cargo test",
+                    50_000,
+                    TerminalTaskState::Failed { code: Some(2) },
+                ),
+                listed("watch", "tsc --watch", 60_000, TerminalTaskState::Stopped),
+            ],
+            None,
+        );
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        let header =
+            |state: &AppState, width| line_text(&header_line(state, &theme, width, now_ms));
+
+        let wide = header(&state, 160);
+        assert!(wide.starts_with("▾ Terminal"), "{wide}");
+        for name in ["npm run dev", "cargo test", "tsc --watch"] {
+            assert!(wide.contains(name), "{wide}");
+        }
+        assert!(wide.ends_with("running · 12s"), "{wide}");
+        assert!(wide.width() <= 160);
+        open_on(&mut state, "test");
+        assert!(header(&state, 160).ends_with("exit 2"));
+        open_on(&mut state, "watch");
+        let selected = header(&state, 160);
+        assert!(selected.ends_with("stopped"), "{selected}");
+
+        // Narrow: the selected command stays and the rest collapse into +N.
+        let narrow = header(&state, 44);
+        assert!(narrow.width() <= 44, "{narrow}");
+        assert!(
+            narrow.contains("tsc --watch") && narrow.contains("+2"),
+            "{narrow}"
+        );
     }
 }

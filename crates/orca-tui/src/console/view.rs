@@ -106,11 +106,17 @@ pub(crate) fn render_console(
         }
     }
     if !details_overlay {
-        if super::overview::shell_output_open(state) && state.blocking_layer().is_none() {
-            super::overview::render_shell_output(frame, center, state, theme);
-            return;
-        }
         let mut center = center;
+        if super::terminal::is_open(state) {
+            let height = super::terminal::drawer_height(center.height);
+            let drawer = Rect {
+                y: center.bottom() - height,
+                height,
+                ..center
+            };
+            center.height -= height;
+            super::terminal::render_drawer(frame, drawer, state, theme, now.timestamp_millis());
+        }
         if state.panel_mode == crate::types::PanelMode::Conversation
             && state.console.as_ref().unwrap().preview.active.is_none()
             && let Some(header) = super::overview::child_header(state, theme, center.width)

@@ -3095,13 +3095,16 @@ mod tests {
     }
 
     #[test]
-    fn threads_click_replaces_shell_output_with_the_saved_preview() {
+    fn threads_click_shows_the_saved_preview_above_the_drawer() {
         let mut fixture = console_threads_fixture();
         open_overview_shell(&mut fixture);
         click_console_row(&mut fixture, "Saved parser tests", 2);
         let frame = draw_surface_fixture(&mut fixture, 160, 40);
         assert!(frame.contains("Preview · Enter to switch"), "{frame}");
-        assert!(!crate::console::overview::shell_output_open(&fixture.state));
+        assert!(
+            frame.contains("▾ Terminal") && crate::console::terminal::is_open(&fixture.state),
+            "{frame}"
+        );
         click_console_row(&mut fixture, "Saved parser tests", 2);
         assert!(matches!(
             fixture.action_rx.try_recv(),
@@ -4122,6 +4125,95 @@ mod tests {
         );
     }
 
+    /// The console with the drawer open on a running dev server, beside an
+    /// ended test run.
+    fn drawer_fixture() -> Fixture {
+        use orca_runtime::terminal_view::{
+            TerminalOutputPage, TerminalTaskState, TerminalTaskView,
+        };
+        let mut fixture = console_threads_fixture();
+        fixture.state.event_tx = fixture.action_tx.clone();
+        let now_ms = orca_runtime::pricing::rates::off_peak_instant().timestamp_millis();
+        let tasks = vec![
+            TerminalTaskView {
+                task_id: "dev".into(),
+                description: "npm run dev".into(),
+                started_at_ms: now_ms - 12_000,
+                state: TerminalTaskState::Running,
+                output_bytes: 0,
+            },
+            TerminalTaskView {
+                task_id: "test".into(),
+                description: "cargo test".into(),
+                started_at_ms: now_ms - 50_000,
+                state: TerminalTaskState::Failed { code: Some(2) },
+                output_bytes: 0,
+            },
+        ];
+        draw_surface_fixture(&mut fixture, 160, 40);
+        crate::console::terminal::open_on(&mut fixture.state, "dev");
+        crate::console::terminal::tick(&mut fixture.state, Instant::now());
+        let request = fixture
+            .action_rx
+            .try_iter()
+            .find_map(|action| match action {
+                UserAction::ReadTerminal(request) => Some(request),
+                _ => None,
+            })
+            .expect("the drawer reads its command");
+        let text = "\n  VITE v5.4.2  ready in 312 ms\n\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: use --host to expose\n";
+        crate::console::terminal::apply_read(
+            &mut fixture.state,
+            request,
+            Ok(crate::protocol::TerminalReadResult {
+                tasks,
+                page: Some(TerminalOutputPage {
+                    task_id: "dev".into(),
+                    text: text.into(),
+                    offset: 0,
+                    next_offset: text.len(),
+                    omitted_before: 0,
+                    eof: false,
+                    state: TerminalTaskState::Running,
+                }),
+            }),
+        );
+        fixture
+    }
+
+    #[test]
+    fn the_conversation_keeps_the_rows_above_the_drawer() {
+        let mut fixture = drawer_fixture();
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        let rows: Vec<&str> = frame.lines().collect();
+        let header = rows
+            .iter()
+            .position(|row| row.contains("▾ Terminal"))
+            .unwrap_or_else(|| panic!("{frame}"));
+        // The center has 39 rows under the top bar, so the drawer takes 13.
+        assert_eq!(header, 1 + 39 - 13, "{frame}");
+        assert!(rows[header - 1].contains("deepseek-flash · max"), "{frame}");
+        assert!(rows[header].contains("running · 12s"), "{frame}");
+        assert!(frame.contains("Local:   http://localhost:5173/"), "{frame}");
+        assert!(
+            frame.contains("Add the regression case"),
+            "the composer stays: {frame}"
+        );
+    }
+
+    #[test]
+    fn terminal_drawer_goldens() {
+        for (width, height, name) in [
+            (160, 40, "console-terminal-drawer-160x40"),
+            (120, 34, "console-terminal-drawer-120x34"),
+            (100, 24, "console-terminal-drawer-100x24"),
+        ] {
+            let mut fixture = drawer_fixture();
+            let frame = draw_surface_fixture(&mut fixture, width, height);
+            crate::test_support::assert_golden(name, &frame);
+        }
+    }
+
     fn open_overview_shell(fixture: &mut Fixture) {
         let mut tasks = fixture.state.workflow_tasks().to_vec();
         tasks.push(
@@ -4133,55 +4225,7 @@ mod tests {
         );
         fixture.state.apply_workflow_tasks_for_test(tasks);
         click_console_row(fixture, "Shell command · done", 117);
-        assert!(crate::console::overview::shell_output_open(&fixture.state));
-    }
-
-    #[test]
-    fn overview_shell_output_scrolls_and_reopens_at_the_top() {
-        use crate::transcript_state::ChatMessage;
-        let mut fixture = console_threads_fixture();
-        fixture.state.push_message(ChatMessage::ToolCall {
-            id: "command".into(),
-            name: "bash".into(),
-            status: "completed".into(),
-            target: None,
-            output: Some(
-                serde_json::json!({
-                    "task_id": "shell", "state": "completed", "return_reason": "completed",
-                    "output": (0..64).map(|n| format!("Output line {n:02}\n")).collect::<String>(),
-                })
-                .to_string(),
-            ),
-            diff: None,
-            kind: None,
-            expanded: true,
-        });
-        open_overview_shell(&mut fixture);
-        let frame = draw_surface_fixture(&mut fixture, 160, 40);
-        assert!(
-            frame.contains("Output line 00") && !frame.contains("Output line 63"),
-            "{frame}"
-        );
-        surface_key(&mut fixture, KeyCode::PageDown, KeyModifiers::NONE);
-        let frame = draw_surface_fixture(&mut fixture, 160, 40);
-        assert!(
-            frame.contains("Output line 63") && !frame.contains("Output line 00"),
-            "{frame}"
-        );
-        fixture
-            .route(
-                BatchedInputEvent::ScrollAt {
-                    lines: -3,
-                    column: 60,
-                    row: 5,
-                },
-                Instant::now(),
-                || Ok(()),
-            )
-            .unwrap();
-        assert!(!draw_surface_fixture(&mut fixture, 160, 40).contains("Output line 63"));
-        click_console_row(&mut fixture, "Shell command · done", 117);
-        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Output line 00"));
+        assert!(crate::console::terminal::is_open(&fixture.state));
     }
 
     #[test]
@@ -4250,7 +4294,7 @@ mod tests {
     }
 
     #[test]
-    fn overview_items_and_conversation_changes_replace_shell_output() {
+    fn overview_items_and_agent_views_keep_the_drawer() {
         for label in [
             "Review the test case · running",
             "Usage ·",
@@ -4274,10 +4318,7 @@ mod tests {
             }
             open_overview_shell(&mut fixture);
             click_console_row(&mut fixture, label, 117);
-            assert!(
-                !crate::console::overview::shell_output_open(&fixture.state),
-                "{label}"
-            );
+            assert!(crate::console::terminal::is_open(&fixture.state), "{label}");
             if label == "Saved helper" {
                 assert!(
                     draw_surface_fixture(&mut fixture, 160, 40)
@@ -4291,7 +4332,9 @@ mod tests {
         fixture.state.update(TuiEvent::ChildFocusChanged {
             task_id: Some("reviewer".into()),
         });
-        assert!(!crate::console::overview::shell_output_open(&fixture.state));
+        assert!(crate::console::terminal::is_open(&fixture.state));
+        fixture.state.reset_view_projection();
+        assert!(!crate::console::terminal::is_open(&fixture.state));
     }
 
     #[test]

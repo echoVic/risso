@@ -40,12 +40,6 @@ pub(crate) struct OverviewState {
     background_collapsed: bool,
     background_expanded: bool,
     hits: Vec<(Rect, RowId)>,
-    pub(crate) shell_output: Option<ShellOutput>,
-}
-
-pub(crate) struct ShellOutput {
-    id: String,
-    pub(crate) scroll: super::details::DetailsScroll,
 }
 
 enum Row<'a> {
@@ -423,9 +417,6 @@ fn activate(state: &mut AppState, id: RowId, action_tx: &Sender<UserAction>) {
     let shell = matches!(row, Row::Task(task) if task.task_type == TaskType::Shell)
         || matches!(row, Row::Terminal(_));
     let console = state.console.as_mut().unwrap();
-    if !shell {
-        console.overview.shell_output = None;
-    }
     console.overview.selected = Some(id.clone());
     match id {
         RowId::Detail(tab) => {
@@ -453,10 +444,7 @@ fn activate(state: &mut AppState, id: RowId, action_tx: &Sender<UserAction>) {
         RowId::Task(id) => {
             console.focus = ConsoleFocus::Center;
             if shell {
-                console.overview.shell_output = Some(ShellOutput {
-                    id,
-                    scroll: Default::default(),
-                });
+                super::terminal::open_on(state, &id);
             } else {
                 state.show_agents();
                 preview::close_saved_agent(state);
@@ -510,96 +498,6 @@ pub(crate) fn child_header_hit(state: &AppState, position: Position) -> bool {
                 .child_header_area
                 .is_some_and(|area| area.contains(position))
         })
-}
-
-pub(crate) fn shell_output_open(state: &AppState) -> bool {
-    state.console_layout() != super::ConsoleLayout::Off
-        && state
-            .console
-            .as_ref()
-            .unwrap()
-            .overview
-            .shell_output
-            .is_some()
-}
-
-pub(crate) fn close_shell_output(state: &mut AppState) -> bool {
-    state
-        .console
-        .as_mut()
-        .is_some_and(|console| console.overview.shell_output.take().is_some())
-}
-
-pub(crate) fn render_shell_output(
-    frame: &mut Frame,
-    area: Rect,
-    state: &mut AppState,
-    theme: &Theme,
-) {
-    state.viewport.stack_area = Some(area);
-    let id = state
-        .console
-        .as_ref()
-        .unwrap()
-        .overview
-        .shell_output
-        .as_ref()
-        .unwrap()
-        .id
-        .as_str();
-    let task = state.command_tasks().iter().find(|task| task.id == id);
-    let title = task.map_or(id, task_name);
-    let heading = format!("← Main · {}", crate::command_surface::single_line(title));
-    frame.render_widget(
-        chrome::preview_banner(theme, &heading, area.width),
-        Rect { height: 1, ..area },
-    );
-    let body = Rect {
-        y: area.y + 1,
-        height: area.height.saturating_sub(1),
-        ..area
-    };
-    let message =
-        state
-            .transcript
-            .messages
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, message)| {
-                state
-                    .command_row_task(index)
-                    .is_some_and(|(task_id, _)| task_id == id)
-                    .then_some(message)
-            });
-    let lines = if let Some(message) = message {
-        crate::ui::build_lines_for_message_after(
-            None,
-            message,
-            theme,
-            usize::from(body.width),
-            state.tick,
-            true,
-            None,
-        )
-    } else {
-        vec![chrome::group_line(theme, "No command output yet.")]
-    };
-    let output = state
-        .console
-        .as_mut()
-        .unwrap()
-        .overview
-        .shell_output
-        .as_mut()
-        .unwrap();
-    let offset = output.scroll.fit(lines.len(), body.height);
-    let visible = lines
-        .into_iter()
-        .skip(offset)
-        .take(usize::from(body.height))
-        .collect::<Vec<_>>();
-    frame.render_widget(ratatui::widgets::Paragraph::new(visible), body);
 }
 
 #[cfg(test)]

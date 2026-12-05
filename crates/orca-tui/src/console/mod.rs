@@ -131,6 +131,7 @@ impl AppState {
             console.threads.hits.clear();
             console.overview.clear_hits();
             console.preview.area = None;
+            console.terminal.painted = Default::default();
         }
     }
 

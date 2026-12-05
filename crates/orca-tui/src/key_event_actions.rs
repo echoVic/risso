@@ -2049,9 +2049,7 @@ where
         }
         if layer.is_none()
             && (crate::console::actions::escape_column(state)
-                || crate::console::preview::close_saved_agent(state)
-                || (crate::console::overview::shell_output_open(state)
-                    && crate::console::overview::close_shell_output(state)))
+                || crate::console::preview::close_saved_agent(state))
         {
             vim_state.cancel_pending_command();
             return Ok(KeyEventFlow::Continue);

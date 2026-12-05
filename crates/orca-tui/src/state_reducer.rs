@@ -326,7 +326,6 @@ impl AppState {
             } => {
                 if active != self.side_conversation_visible {
                     crate::console::review::conversation_changed(self);
-                    crate::console::overview::close_shell_output(self);
                     self.invalidate_recap();
                 }
                 if available {
