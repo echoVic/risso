@@ -261,6 +261,9 @@ impl AppState {
             } => {
                 crate::console::preview::apply_loaded(self, &session_id, token, result);
             }
+            // The console's terminal drawer consumes these (Task 3 of the
+            // phase-3b plan routes them there).
+            TuiEvent::TerminalRead { .. } | TuiEvent::TerminalStopped { .. } => {}
             TuiEvent::ReviewLoaded { token, result } => {
                 crate::console::review::apply_snapshot(self, token, result);
             }

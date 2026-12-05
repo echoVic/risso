@@ -680,6 +680,32 @@ fn route_action(
                 }
             }
         }
+        // Background command reads and stops never wait for the controller:
+        // a running turn keeps it busy, and the drawer polls again anyway.
+        UserAction::ReadTerminal(request) => {
+            let result = controller
+                .read_terminal(&request)
+                .unwrap_or_else(|| Err(crate::protocol::TERMINAL_UNAVAILABLE.to_owned()));
+            if !deliver_dispatcher_outcome(
+                event_tx,
+                pending,
+                TuiEvent::TerminalRead { request, result },
+            ) {
+                return false;
+            }
+        }
+        UserAction::StopTerminalTask { task_id } => {
+            let result = controller
+                .stop_terminal_task(&task_id)
+                .unwrap_or_else(|| Err(crate::protocol::TERMINAL_UNAVAILABLE.to_owned()));
+            if !deliver_dispatcher_outcome(
+                event_tx,
+                pending,
+                TuiEvent::TerminalStopped { task_id, result },
+            ) {
+                return false;
+            }
+        }
         UserAction::ReadTaskTranscript(request) => {
             match controller.read_task_transcript(&request) {
                 Some(result) => {
@@ -2298,6 +2324,181 @@ pub(crate) mod tests {
             "{:?}",
             state.transcript.messages
         );
+    }
+
+    /// Main's thread with one command still running after its `bash` call,
+    /// bound to a control the dispatcher reads from.
+    fn terminal_fixture() -> (
+        crate::test_support::OrcaHomeGuard,
+        RuntimeHost,
+        orca_runtime::runtime_host::RuntimeThreadHandle,
+        TuiSurfaceTaskControl,
+        String,
+    ) {
+        let home = crate::test_support::isolate_orca_home();
+        let host = RuntimeHost::start().expect("runtime host");
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.approval_mode = orca_core::approval_types::ApprovalMode::FullAuto;
+        let thread = host
+            .start_thread(config, "background commands")
+            .expect("runtime thread");
+        thread
+            .start_turn(
+                orca_runtime::runtime_host::HostedTurnRequest::new("bash_wait 100 :: sleep 30"),
+                io::sink(),
+            )
+            .expect("start the turn")
+            .wait();
+        let task_id = thread.terminal_tasks().expect("list")[0].task_id.clone();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (queue_tx, _queue_rx) = mpsc::unbounded();
+        control.bind_prompt_queue_runtime(thread.clone(), &queue_tx);
+        (home, host, thread, control, task_id)
+    }
+
+    fn next_terminal_event(events: &mpsc::Receiver<TuiEvent>) -> TuiEvent {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let event = events.recv_timeout(left).expect("a terminal event");
+            if matches!(
+                event,
+                TuiEvent::TerminalRead { .. } | TuiEvent::TerminalStopped { .. }
+            ) {
+                return event;
+            }
+        }
+    }
+
+    #[test]
+    fn read_terminal_is_answered_off_the_ui_thread() {
+        let (_home, host, thread, control, task_id) = terminal_fixture();
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (mut dispatcher, command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 8, 8).expect("spawn dispatcher");
+
+        raw_tx
+            .send(UserAction::ReadTerminal(
+                crate::protocol::TerminalReadRequest {
+                    token: 1,
+                    task_id: None,
+                    offset: 0,
+                },
+            ))
+            .unwrap();
+        let TuiEvent::TerminalRead { request, result } = next_terminal_event(&event_rx) else {
+            unreachable!()
+        };
+        assert_eq!(request.token, 1);
+        let listed = result.expect("the list");
+        assert_eq!(listed.tasks.len(), 1, "{listed:?}");
+        assert_eq!(listed.tasks[0].task_id, task_id);
+        assert!(listed.tasks[0].state.is_running());
+        assert!(listed.page.is_none(), "no task asked for");
+
+        raw_tx
+            .send(UserAction::ReadTerminal(
+                crate::protocol::TerminalReadRequest {
+                    token: 2,
+                    task_id: Some(task_id.clone()),
+                    offset: 0,
+                },
+            ))
+            .unwrap();
+        let TuiEvent::TerminalRead { request, result } = next_terminal_event(&event_rx) else {
+            unreachable!()
+        };
+        assert_eq!(request.token, 2);
+        let page = result.expect("the read").page.expect("a page");
+        assert_eq!(page.task_id, task_id);
+        assert!(!page.eof);
+        assert!(
+            command_rx.try_recv().is_err(),
+            "the dispatcher answers without the controller"
+        );
+
+        dispatcher.shutdown().expect("shutdown dispatcher");
+        let _ = thread.stop_terminal_task(&task_id);
+        thread.shutdown().expect("shutdown thread");
+        host.shutdown().expect("shutdown host");
+    }
+
+    #[test]
+    fn stop_terminal_task_reports_whether_it_stopped() {
+        let (_home, host, thread, control, task_id) = terminal_fixture();
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let (mut dispatcher, command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 8, 8).expect("spawn dispatcher");
+
+        for expected in [true, false] {
+            raw_tx
+                .send(UserAction::StopTerminalTask {
+                    task_id: task_id.clone(),
+                })
+                .unwrap();
+            let TuiEvent::TerminalStopped {
+                task_id: stopped,
+                result,
+            } = next_terminal_event(&event_rx)
+            else {
+                unreachable!()
+            };
+            assert_eq!(stopped, task_id);
+            assert_eq!(result, Ok(expected), "a second stop finds it ended");
+        }
+        assert!(command_rx.try_recv().is_err());
+
+        dispatcher.shutdown().expect("shutdown dispatcher");
+        thread.shutdown().expect("shutdown thread");
+        host.shutdown().expect("shutdown host");
+    }
+
+    #[test]
+    fn terminal_actions_before_a_session_exist_report_unavailable() {
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (mut dispatcher, command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 8, 8).expect("spawn dispatcher");
+
+        raw_tx
+            .send(UserAction::ReadTerminal(
+                crate::protocol::TerminalReadRequest {
+                    token: 9,
+                    task_id: Some("any".into()),
+                    offset: 0,
+                },
+            ))
+            .unwrap();
+        let TuiEvent::TerminalRead { request, result } = next_terminal_event(&event_rx) else {
+            unreachable!()
+        };
+        assert_eq!(request.token, 9);
+        assert_eq!(
+            result,
+            Err(crate::protocol::TERMINAL_UNAVAILABLE.to_owned())
+        );
+
+        raw_tx
+            .send(UserAction::StopTerminalTask {
+                task_id: "any".into(),
+            })
+            .unwrap();
+        let TuiEvent::TerminalStopped { result, .. } = next_terminal_event(&event_rx) else {
+            unreachable!()
+        };
+        assert_eq!(
+            result,
+            Err(crate::protocol::TERMINAL_UNAVAILABLE.to_owned())
+        );
+        assert!(
+            command_rx.try_recv().is_err(),
+            "nothing waits for the controller"
+        );
+        dispatcher.shutdown().expect("shutdown dispatcher");
     }
 
     fn overflowed_side_toggle_refusal() -> TuiEvent {

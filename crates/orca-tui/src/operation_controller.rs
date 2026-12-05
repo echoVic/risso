@@ -439,6 +439,41 @@ impl TuiSurfaceTaskControl {
         ))
     }
 
+    /// Main's background commands, and a page of one, read without the hosted
+    /// controller, which a running turn keeps busy. `None` before main's
+    /// runtime thread exists.
+    pub(crate) fn read_terminal(
+        &self,
+        request: &crate::protocol::TerminalReadRequest,
+    ) -> Option<Result<crate::protocol::TerminalReadResult, String>> {
+        const TERMINAL_PAGE_BYTES: usize = 64 * 1024;
+        let runtime = self.main_runtime()?;
+        let read = || {
+            let tasks = runtime.terminal_tasks()?;
+            let page = match &request.task_id {
+                Some(task_id) => {
+                    runtime.read_terminal_output(task_id, request.offset, TERMINAL_PAGE_BYTES)?
+                }
+                None => None,
+            };
+            Ok(crate::protocol::TerminalReadResult { tasks, page })
+        };
+        Some(
+            read().map_err(|error: orca_runtime::runtime_host::RuntimeHostError| error.to_string()),
+        )
+    }
+
+    /// Stops one of main's background commands. `None` before main's runtime
+    /// thread exists.
+    pub(crate) fn stop_terminal_task(&self, task_id: &str) -> Option<Result<bool, String>> {
+        let runtime = self.main_runtime()?;
+        Some(
+            runtime
+                .stop_terminal_task(task_id)
+                .map_err(|error| error.to_string()),
+        )
+    }
+
     /// Called once by the controller as it starts, before it takes its
     /// first action.
     pub(crate) fn bind_view(&self, view: crate::hosted_view::HostedView) {
