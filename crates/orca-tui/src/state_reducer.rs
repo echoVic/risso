@@ -393,6 +393,7 @@ impl AppState {
                 }
             }
             TuiEvent::NewSessionStarted => {
+                crate::console::terminal::conversation_changed(self);
                 self.clear_command_surface();
                 self.mention_bindings.clear();
                 self.atomic_skill_tokens.clear();

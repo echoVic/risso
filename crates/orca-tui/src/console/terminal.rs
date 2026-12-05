@@ -21,6 +21,10 @@ use crate::protocol::{TerminalReadRequest, TerminalReadResult, UserAction};
 use crate::theme::Theme;
 use crate::types::AppState;
 
+/// Read tokens rise for the whole process, so a late answer meant for an
+/// earlier drawer never matches a new one's read.
+static NEXT_READ_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// How often the console asks for main's background commands.
 pub(crate) const LIST_INTERVAL: Duration = Duration::from_secs(1);
 /// How often an open drawer asks for a running command's new output.
@@ -52,7 +56,8 @@ pub(crate) struct TerminalDrawer {
     /// Said in the header until the next drawer key.
     notice: Option<String>,
     in_flight: Option<(u64, Instant)>,
-    next_token: u64,
+    /// Main's thread, as the last read said.
+    thread: Option<String>,
     next_list_at: Option<Instant>,
     next_page_at: Option<Instant>,
     /// Where the last frame drew the drawer, for the mouse.
@@ -391,18 +396,18 @@ pub(crate) fn tick(state: &mut AppState, now: Instant) -> Option<Duration> {
     let due = |at: Option<Instant>| at.is_none_or(|at| now >= at);
     let page_due = page_task.is_some() && due(drawer.next_page_at);
     if due(drawer.next_list_at) || page_due {
-        drawer.next_token += 1;
+        let token = NEXT_READ_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let offset = page_task
             .as_ref()
             .and_then(|id| drawer.buffers.get(id))
             .map_or(0, |buffer| buffer.next_offset);
         let request = TerminalReadRequest {
-            token: drawer.next_token,
+            token,
             task_id: page_task.clone(),
             offset,
         };
         if event_tx.send(UserAction::ReadTerminal(request)).is_ok() {
-            drawer.in_flight = Some((drawer.next_token, now));
+            drawer.in_flight = Some((token, now));
         }
         drawer.next_list_at = Some(now + LIST_INTERVAL);
         if page_task.is_some() {
@@ -434,6 +439,21 @@ pub(crate) fn apply_read(
     let Ok(result) = result else {
         return;
     };
+    // Main's thread changed: a resumed or switched conversation. Its commands
+    // are not the ones shown, and a page asked for the old ones is dropped.
+    if drawer
+        .thread
+        .as_deref()
+        .is_some_and(|thread| thread != result.thread_id)
+    {
+        conversation_changed(state);
+        if let Some(console) = state.console.as_mut() {
+            console.terminal.thread = Some(result.thread_id);
+            console.terminal.tasks = result.tasks;
+        }
+        return;
+    }
+    drawer.thread = Some(result.thread_id);
     drawer.tasks = result.tasks;
     let tasks = &drawer.tasks;
     let selected = drawer.selected.as_deref();
@@ -861,7 +881,22 @@ mod tests {
         tasks: Vec<TerminalTaskView>,
         page: Option<TerminalOutputPage>,
     ) {
-        apply_read(state, request, Ok(TerminalReadResult { tasks, page }));
+        answer_from(state, "main-thread", request, tasks, page);
+    }
+
+    fn answer_from(
+        state: &mut AppState,
+        thread: &str,
+        request: TerminalReadRequest,
+        tasks: Vec<TerminalTaskView>,
+        page: Option<TerminalOutputPage>,
+    ) {
+        let result = TerminalReadResult {
+            thread_id: thread.into(),
+            tasks,
+            page,
+        };
+        apply_read(state, request, Ok(result));
     }
 
     fn text_lines(state: &AppState) -> Vec<String> {
@@ -1063,7 +1098,7 @@ mod tests {
         open_on(&mut state, "a");
         let request = sent_after_tick(&mut state, &actions, Instant::now()).unwrap();
         state.console.as_mut().unwrap().focus = super::super::ConsoleFocus::Drawer;
-        state.reset_view_projection();
+        state.update(crate::protocol::TuiEvent::NewSessionStarted);
         assert!(!is_open(&state));
         assert_eq!(
             state.console.as_ref().unwrap().focus,
@@ -1078,6 +1113,73 @@ mod tests {
         );
         assert!(listed(&state).is_empty(), "a late read is dropped");
         assert_eq!(kept_text(&state, "a"), "");
+    }
+
+    #[test]
+    fn projection_resets_keep_the_drawer() {
+        // Opening an agent, `/side`, or returning to main resets the view
+        // projection; main's commands are the same, so the drawer stays.
+        let (mut state, actions) = console_state();
+        open_on(&mut state, "a");
+        let request = sent_after_tick(&mut state, &actions, Instant::now()).unwrap();
+        let tasks = vec![task("a", TerminalTaskState::Running)];
+        answer(
+            &mut state,
+            request,
+            tasks,
+            Some(page("a", 0, "kept\n", false)),
+        );
+        state.reset_view_projection();
+        assert!(is_open(&state));
+        assert_eq!(kept_text(&state, "a"), "kept\n");
+    }
+
+    #[test]
+    fn a_new_main_thread_closes_the_drawer() {
+        let (mut state, actions) = console_state();
+        open_on(&mut state, "a");
+        let now = Instant::now();
+        let request = sent_after_tick(&mut state, &actions, now).unwrap();
+        let tasks = vec![task("a", TerminalTaskState::Running)];
+        answer_from(
+            &mut state,
+            "first",
+            request,
+            tasks,
+            Some(page("a", 0, "old\n", false)),
+        );
+        let request = sent_after_tick(&mut state, &actions, now + LIST_INTERVAL).unwrap();
+        let tasks = vec![task("b", TerminalTaskState::Running)];
+        answer_from(&mut state, "second", request, tasks, None);
+        assert!(
+            !is_open(&state),
+            "a resumed or switched conversation closes it"
+        );
+        assert_eq!(
+            kept_text(&state, "a"),
+            "",
+            "the old commands' output is dropped"
+        );
+        assert_eq!(listed(&state).len(), 1);
+        assert_eq!(listed(&state)[0].task_id, "b");
+    }
+
+    #[test]
+    fn read_tokens_keep_rising_across_a_new_drawer() {
+        let (mut state, actions) = console_state();
+        let first = sent_after_tick(&mut state, &actions, Instant::now()).unwrap();
+        state.console = Some(Default::default());
+        let second = sent_after_tick(&mut state, &actions, Instant::now()).unwrap();
+        assert!(
+            second.token > first.token,
+            "{} then {}",
+            first.token,
+            second.token
+        );
+        // The first drawer's late answer is not taken for the new one's.
+        let tasks = vec![task("late", TerminalTaskState::Running)];
+        answer(&mut state, first, tasks, None);
+        assert!(listed(&state).is_empty());
     }
 
     #[test]

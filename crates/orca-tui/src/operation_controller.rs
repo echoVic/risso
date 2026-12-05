@@ -456,7 +456,11 @@ impl TuiSurfaceTaskControl {
                 }
                 None => None,
             };
-            Ok(crate::protocol::TerminalReadResult { tasks, page })
+            Ok(crate::protocol::TerminalReadResult {
+                thread_id: runtime.thread_id().to_owned(),
+                tasks,
+                page,
+            })
         };
         Some(
             read().map_err(|error: orca_runtime::runtime_host::RuntimeHostError| error.to_string()),

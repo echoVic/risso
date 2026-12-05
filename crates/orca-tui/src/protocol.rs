@@ -861,6 +861,8 @@ pub struct TerminalReadRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalReadResult {
+    /// Main's thread, so a resumed or switched conversation is noticed.
+    pub thread_id: String,
     pub tasks: Vec<orca_runtime::terminal_view::TerminalTaskView>,
     pub page: Option<orca_runtime::terminal_view::TerminalOutputPage>,
 }

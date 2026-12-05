@@ -4108,6 +4108,7 @@ mod tests {
             &mut fixture.state,
             request,
             Ok(crate::protocol::TerminalReadResult {
+                thread_id: "main-thread".into(),
                 tasks: vec![TerminalTaskView {
                     task_id: "dev".into(),
                     description: "npm run dev".into(),
@@ -4166,6 +4167,7 @@ mod tests {
             &mut fixture.state,
             request,
             Ok(crate::protocol::TerminalReadResult {
+                thread_id: "main-thread".into(),
                 tasks,
                 page: Some(TerminalOutputPage {
                     task_id: "dev".into(),
@@ -4236,6 +4238,7 @@ mod tests {
             &mut fixture.state,
             request,
             Ok(crate::protocol::TerminalReadResult {
+                thread_id: "main-thread".into(),
                 tasks,
                 page: Some(TerminalOutputPage {
                     task_id: "dev".into(),
@@ -4649,7 +4652,10 @@ mod tests {
             task_id: Some("reviewer".into()),
         });
         assert!(crate::console::terminal::is_open(&fixture.state));
+        // Opening an agent, `/side` or returning to main resets the projection.
         fixture.state.reset_view_projection();
+        assert!(crate::console::terminal::is_open(&fixture.state));
+        fixture.state.update(TuiEvent::NewSessionStarted);
         assert!(!crate::console::terminal::is_open(&fixture.state));
     }
 
