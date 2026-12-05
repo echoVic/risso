@@ -34,7 +34,7 @@ pub(crate) const DROPPED_LINE: &str = "… earlier output not kept";
 /// Shown before the first page of a command arrives.
 const READING_LINE: &str = "Reading output…";
 /// The widest a command's tab gets in the header.
-const TAB_MAX_WIDTH: usize = 24;
+const TAB_MAX_WIDTH: usize = 20;
 /// Shown when the runtime no longer has the command's output.
 pub(crate) const FALLBACK_LINE: &str =
     "Live output is no longer kept. Showing what the conversation recorded.";
@@ -95,7 +95,7 @@ impl TerminalBuffer {
         }
         if page.omitted_before > 0 {
             // What came between is gone, so the kept text would not join up.
-            self.raw.clear();
+            self.raw = String::new();
             self.dropped = true;
         }
         self.raw.push_str(&page.text);
@@ -616,9 +616,6 @@ fn header_parts(
         }
     }
     let title = TITLE;
-    // The state or notice gets at most half the row, so the selected tab
-    // always has room.
-    let right = chrome::truncate_renderer_width(&right, width.saturating_sub(title.width()) / 2);
     let tabs = tabs(state);
     let tab_text = |tab: &Tab| {
         format!(
@@ -626,8 +623,14 @@ fn header_parts(
             chrome::truncate_renderer_width(&tab.name, TAB_MAX_WIDTH)
         )
     };
-    // Room for the tabs between the title and the state, two columns apart.
-    let budget = width.saturating_sub(title.width() + right.width() + 4);
+    let selected_index = tabs
+        .iter()
+        .position(|tab| Some(tab.id.as_str()) == selected);
+    // The selected tab always shows; the state or notice gets what is left
+    // after it, with room for a `+N`.
+    let selected_cost = selected_index.map_or(0, |index| 2 + tab_text(&tabs[index]).width());
+    let right_room = width.saturating_sub(title.width() + selected_cost + 6);
+    let right = chrome::truncate_renderer_width(&right, right_room);
     let overflow_width = |hidden: usize| {
         if hidden == 0 {
             0
@@ -635,14 +638,15 @@ fn header_parts(
             format!("  +{hidden}").width()
         }
     };
+    // Room for the other tabs between the title and the state.
+    let budget = width.saturating_sub(title.width() + right.width() + 2);
     let mut shown = vec![false; tabs.len()];
     let mut used = 0;
-    let order = tabs
-        .iter()
-        .position(|tab| Some(tab.id.as_str()) == selected)
-        .into_iter()
-        .chain((0..tabs.len()).filter(|index| Some(tabs[*index].id.as_str()) != selected));
-    for index in order {
+    if let Some(index) = selected_index {
+        shown[index] = true;
+        used = selected_cost;
+    }
+    for index in (0..tabs.len()).filter(|index| Some(*index) != selected_index) {
         let cost = 2 + tab_text(&tabs[index]).width();
         let hidden_after = shown.iter().filter(|shown| !**shown).count() - 1;
         if used + cost + overflow_width(hidden_after) <= budget {
@@ -1157,7 +1161,9 @@ mod tests {
         let request = sent_after_tick(&mut state, &actions, Instant::now()).unwrap();
         let mut listed = task("a", TerminalTaskState::Stopped);
         listed.description = long.into();
-        answer(&mut state, request, vec![listed], None);
+        let mut other = task("b", TerminalTaskState::Exited { code: Some(0) });
+        other.description = "for i in $(seq 1 50); do echo line $i; sleep 0.2; done".into();
+        answer(&mut state, request, vec![other, listed], None);
         apply_stopped(&mut state, "a", Ok(true));
         let theme = Theme::named(orca_core::config::ThemeName::Dark);
         let header = line_text(&header_line(&state, &theme, 77, 0));
@@ -1170,6 +1176,9 @@ mod tests {
             header.contains("Stopped echo drawer-start"),
             "the notice shows: {header}"
         );
-        assert!(!header.contains("+1"), "{header}");
+        assert!(
+            header.contains("+1") || header.contains("● for i in"),
+            "{header}"
+        );
     }
 }

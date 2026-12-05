@@ -4332,6 +4332,35 @@ mod tests {
     }
 
     #[test]
+    fn key_releases_do_not_move_or_stop_in_the_drawer() {
+        use crossterm::event::{KeyEvent, KeyEventKind};
+        let mut fixture = drawer_fixture();
+        focus_drawer(&mut fixture);
+        let lines: String = (1..=40).map(|n| format!("build line {n:02}\n")).collect();
+        feed_drawer(&mut fixture, 1, &lines);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        let release = |code| {
+            Event::Key(KeyEvent {
+                kind: KeyEventKind::Release,
+                ..KeyEvent::new(code, KeyModifiers::NONE)
+            })
+        };
+        surface_key(&mut fixture, KeyCode::Up, KeyModifiers::NONE);
+        route_surface_event(&mut fixture, release(KeyCode::Up));
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("build line 39") && !frame.contains("build line 40"),
+            "one row up: {frame}"
+        );
+        assert!(frame.contains("build line 29"), "only one row: {frame}");
+        route_surface_event(&mut fixture, release(KeyCode::Char('x')));
+        assert!(
+            fixture.state.confirm.is_none(),
+            "a release does not ask to stop"
+        );
+    }
+
+    #[test]
     fn end_resumes_following() {
         let mut fixture = drawer_fixture();
         focus_drawer(&mut fixture);
