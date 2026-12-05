@@ -24,6 +24,9 @@ pub(crate) fn escape_column(state: &mut AppState) -> bool {
     if !side_has_focus(state) {
         return false;
     }
+    if super::terminal::escape(state) {
+        return true;
+    }
     if back_to_overview(state) {
         return true;
     }
@@ -290,6 +293,11 @@ pub(crate) fn handle_console_key(
         review::handle_key(state, key);
         return true;
     }
+    if state.console.as_ref().unwrap().focus == ConsoleFocus::Drawer
+        && !(key.code == KeyCode::Tab && key.modifiers.is_empty())
+    {
+        return super::terminal::handle_key(state, key);
+    }
     if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
         && key.modifiers.is_empty()
         && state.console.as_ref().unwrap().focus != ConsoleFocus::Details
@@ -312,9 +320,11 @@ pub(crate) fn handle_console_key(
             state.console = Some(console);
             return false;
         }
+        let drawer_open = console.terminal_is_open();
         console.focus = match console.focus {
             ConsoleFocus::Threads => ConsoleFocus::Center,
-            ConsoleFocus::Center => ConsoleFocus::Details,
+            ConsoleFocus::Center if drawer_open => ConsoleFocus::Drawer,
+            ConsoleFocus::Center | ConsoleFocus::Drawer => ConsoleFocus::Details,
             ConsoleFocus::Details => ConsoleFocus::Threads,
         };
         state.console = Some(console);
@@ -718,6 +728,10 @@ pub(crate) fn handle_column_click(
         }
         return true;
     }
+    if super::terminal::click(state, position) {
+        preview::sync_preview(state);
+        return true;
+    }
     let console = state.console.as_mut().unwrap();
     if let Some(area) = console.details_area.filter(|area| area.contains(position)) {
         console.focus = ConsoleFocus::Details;
@@ -744,7 +758,7 @@ pub(crate) fn scroll_column(state: &mut AppState, position: Position, lines: i32
     if state.console_layout() == ConsoleLayout::Off || state.blocking_layer().is_some() {
         return false;
     }
-    if review::scroll(state, position, lines) {
+    if review::scroll(state, position, lines) || super::terminal::scroll(state, position, lines) {
         return true;
     }
     let console = state.console.as_mut().unwrap();

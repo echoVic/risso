@@ -42,6 +42,8 @@ pub(crate) enum ConsoleFocus {
     Threads,
     #[default]
     Center,
+    /// The terminal drawer under the center, while it is open.
+    Drawer,
     Details,
 }
 

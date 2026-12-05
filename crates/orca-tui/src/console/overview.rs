@@ -444,7 +444,7 @@ fn activate(state: &mut AppState, id: RowId, action_tx: &Sender<UserAction>) {
         RowId::Task(id) => {
             console.focus = ConsoleFocus::Center;
             if shell {
-                super::terminal::open_on(state, &id);
+                super::terminal::open_and_focus(state, &id);
             } else {
                 state.show_agents();
                 preview::close_saved_agent(state);

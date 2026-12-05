@@ -264,8 +264,9 @@ impl AppState {
             TuiEvent::TerminalRead { request, result } => {
                 crate::console::terminal::apply_read(self, request, result);
             }
-            // The drawer reports stops (Task 5 of the phase-3b plan).
-            TuiEvent::TerminalStopped { .. } => {}
+            TuiEvent::TerminalStopped { task_id, result } => {
+                crate::console::terminal::apply_stopped(self, &task_id, result);
+            }
             TuiEvent::ReviewLoaded { token, result } => {
                 crate::console::review::apply_snapshot(self, token, result);
             }

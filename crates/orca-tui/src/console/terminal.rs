@@ -4,6 +4,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::layout::Position;
+
 use orca_runtime::terminal_view::{TerminalOutputPage, TerminalTaskState, TerminalTaskView};
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -44,8 +47,10 @@ pub(crate) struct TerminalDrawer {
     buffers: HashMap<String, TerminalBuffer>,
     /// Whether the body follows new output.
     pub(crate) follow: bool,
-    /// Rows scrolled up from the newest output while not following.
-    pub(crate) scroll: usize,
+    /// The first output line shown while not following.
+    top: usize,
+    /// Said in the header until the next drawer key.
+    notice: Option<String>,
     in_flight: Option<(u64, Instant)>,
     next_token: u64,
     next_list_at: Option<Instant>,
@@ -58,9 +63,20 @@ pub(crate) struct TerminalDrawer {
 #[derive(Default)]
 pub(crate) struct TerminalHits {
     pub(crate) header: Option<Rect>,
+    /// The `▾ Terminal` title, which closes the drawer.
+    title: Option<Rect>,
     pub(crate) tabs: Vec<(Rect, String)>,
     pub(crate) body: Option<Rect>,
+    /// The output lines last drawn, the first one shown, and the rows for
+    /// them, so the keys scroll what is on screen.
+    lines: usize,
+    start: usize,
+    rows: usize,
 }
+
+const TITLE: &str = "▾ Terminal";
+const ENDED_NOTICE: &str = "This command has ended.";
+const STOP_BODY: &str = "The process is ended. The model sees the command as stopped.";
 
 #[derive(Default)]
 struct TerminalBuffer {
@@ -123,6 +139,12 @@ pub(crate) fn listed(state: &AppState) -> &[TerminalTaskView] {
         .map_or(&[], |console| console.terminal.tasks.as_slice())
 }
 
+impl super::ConsoleState {
+    pub(crate) fn terminal_is_open(&self) -> bool {
+        self.terminal.open
+    }
+}
+
 pub(crate) fn is_open(state: &AppState) -> bool {
     state
         .console
@@ -139,20 +161,212 @@ pub(crate) fn open_on(state: &mut AppState, task_id: &str) {
     drawer.open = true;
     drawer.selected = Some(task_id.to_owned());
     drawer.follow = true;
-    drawer.scroll = 0;
+    drawer.top = 0;
+    drawer.notice = None;
     drawer.next_page_at = None;
+}
+
+/// Opens the drawer on a command and gives it the keyboard.
+pub(crate) fn open_and_focus(state: &mut AppState, task_id: &str) {
+    open_on(state, task_id);
+    if let Some(console) = state.console.as_mut() {
+        console.focus = super::ConsoleFocus::Drawer;
+    }
+}
+
+/// Esc in the drawer: closes it and gives the keyboard back to the composer.
+pub(crate) fn escape(state: &mut AppState) -> bool {
+    let Some(console) = state.console.as_mut() else {
+        return false;
+    };
+    if console.focus != super::ConsoleFocus::Drawer {
+        return false;
+    }
+    console.terminal.open = false;
+    console.focus = super::ConsoleFocus::Center;
+    true
+}
+
+/// Keys while the drawer has focus. Every key is the drawer's.
+pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) -> bool {
+    if !is_open(state) {
+        if let Some(console) = state.console.as_mut() {
+            console.focus = super::ConsoleFocus::Center;
+        }
+        return false;
+    }
+    if !(key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT) {
+        return true;
+    }
+    let drawer = &mut state.console.as_mut().expect("console is open").terminal;
+    drawer.notice = None;
+    let page = drawer.painted.rows.saturating_sub(1).max(1) as isize;
+    match key.code {
+        KeyCode::Up => scroll_by(drawer, -1),
+        KeyCode::Down => scroll_by(drawer, 1),
+        KeyCode::PageUp => scroll_by(drawer, -page),
+        KeyCode::PageDown => scroll_by(drawer, page),
+        KeyCode::Home => {
+            drawer.follow = drawer.painted.lines <= drawer.painted.rows;
+            drawer.top = 0;
+        }
+        KeyCode::End => drawer.follow = true,
+        KeyCode::Left => switch(state, -1),
+        KeyCode::Right => switch(state, 1),
+        KeyCode::Char('x') => request_stop(state),
+        _ => {}
+    }
+    true
+}
+
+fn scroll_by(drawer: &mut TerminalDrawer, delta: isize) {
+    let bottom = drawer.painted.lines.saturating_sub(drawer.painted.rows);
+    let current = if drawer.follow {
+        bottom
+    } else {
+        drawer.painted.start.min(bottom)
+    };
+    let next = current.saturating_add_signed(delta).min(bottom);
+    drawer.top = next;
+    drawer.follow = next >= bottom;
+}
+
+/// Selects the command `step` tabs away, if there is one.
+fn switch(state: &mut AppState, step: isize) {
+    let tabs = tabs(state);
+    let drawer = &state.console.as_ref().expect("console is open").terminal;
+    let Some(index) = tabs
+        .iter()
+        .position(|tab| Some(tab.id.as_str()) == drawer.selected.as_deref())
+    else {
+        return;
+    };
+    if let Some(tab) = index
+        .checked_add_signed(step)
+        .and_then(|index| tabs.get(index))
+    {
+        let id = tab.id.clone();
+        open_on(state, &id);
+    }
+}
+
+/// `x`: asks before stopping a running command, or says it has ended.
+fn request_stop(state: &mut AppState) {
+    let drawer = &state.console.as_ref().expect("console is open").terminal;
+    let Some(id) = drawer.selected.clone() else {
+        return;
+    };
+    let running = drawer
+        .tasks
+        .iter()
+        .find(|task| task.task_id == id)
+        .filter(|task| task.state.is_running());
+    let Some(task) = running else {
+        state
+            .console
+            .as_mut()
+            .expect("console is open")
+            .terminal
+            .notice = Some(ENDED_NOTICE.into());
+        return;
+    };
+    let name = crate::command_surface::single_line(&task.description);
+    state.confirm = Some(crate::command_surface::ConfirmRequest {
+        title: format!("Stop {name}"),
+        body: vec![STOP_BODY.into()],
+        confirm_label: "Stop".into(),
+        action: UserAction::StopTerminalTask { task_id: id }.into(),
+    });
+}
+
+/// What a stop the drawer asked for came to.
+pub(crate) fn apply_stopped(state: &mut AppState, task_id: &str, result: Result<bool, String>) {
+    let name = command_name(state, task_id);
+    let Some(console) = state.console.as_mut() else {
+        return;
+    };
+    let drawer = &mut console.terminal;
+    drawer.notice = Some(match result {
+        Ok(true) => format!("Stopped {name}."),
+        Ok(false) => format!("{name} had already ended."),
+        Err(error) => error,
+    });
+    // Show how it ended without waiting for the next poll.
+    drawer.next_list_at = None;
+}
+
+fn command_name(state: &AppState, task_id: &str) -> String {
+    let listed = listed(state)
+        .iter()
+        .find(|task| task.task_id == task_id)
+        .map(|task| task.description.as_str());
+    let recorded = state
+        .command_tasks()
+        .iter()
+        .find(|task| task.id == task_id)
+        .map(|task| task.description.as_str());
+    crate::command_surface::single_line(listed.or(recorded).unwrap_or(task_id))
+}
+
+/// A click in the drawer: a tab selects its command, the title closes the
+/// drawer, anywhere else gives the drawer the keyboard.
+pub(crate) fn click(state: &mut AppState, position: Position) -> bool {
+    let Some(console) = state.console.as_mut() else {
+        return false;
+    };
+    let painted = &console.terminal.painted;
+    let inside = |area: Option<Rect>| area.is_some_and(|area| area.contains(position));
+    if !inside(painted.header) && !inside(painted.body) {
+        return false;
+    }
+    if inside(painted.title) {
+        console.terminal.open = false;
+        console.focus = super::ConsoleFocus::Center;
+        return true;
+    }
+    let tab = painted
+        .tabs
+        .iter()
+        .find(|(area, _)| area.contains(position))
+        .map(|(_, id)| id.clone());
+    match tab {
+        Some(id) => open_and_focus(state, &id),
+        None => console.focus = super::ConsoleFocus::Drawer,
+    }
+    true
+}
+
+/// The wheel over the drawer scrolls its output.
+pub(crate) fn scroll(state: &mut AppState, position: Position, lines: i32) -> bool {
+    let Some(console) = state.console.as_mut() else {
+        return false;
+    };
+    let drawer = &mut console.terminal;
+    let over = [drawer.painted.header, drawer.painted.body]
+        .into_iter()
+        .flatten()
+        .any(|area| area.contains(position));
+    if !drawer.open || !over {
+        return false;
+    }
+    scroll_by(drawer, lines as isize);
+    true
 }
 
 /// Closes the drawer and keeps what it read. Says whether it was open.
 pub(crate) fn close(state: &mut AppState) -> bool {
-    state
-        .console
-        .as_mut()
-        .is_some_and(|console| std::mem::take(&mut console.terminal.open))
+    let Some(console) = state.console.as_mut() else {
+        return false;
+    };
+    if console.focus == super::ConsoleFocus::Drawer {
+        console.focus = super::ConsoleFocus::Center;
+    }
+    std::mem::take(&mut console.terminal.open)
 }
 
 /// A new, resumed or switched conversation: its commands are not these.
 pub(crate) fn conversation_changed(state: &mut AppState) {
+    close(state);
     if let Some(console) = state.console.as_mut() {
         console.terminal = TerminalDrawer::default();
     }
@@ -376,26 +590,32 @@ fn header_parts(
     let drawer = &state.console.as_ref().expect("console is open").terminal;
     let selected = drawer.selected.as_deref();
     let width = usize::from(width);
+    let focused =
+        state.console.as_ref().expect("console is open").focus == super::ConsoleFocus::Drawer;
     let mut right = String::new();
-    if !drawer.follow {
-        right.push_str("End to follow");
-        right.push_str(HINT_SEPARATOR);
-    }
-    let selected_task = drawer
-        .tasks
-        .iter()
-        .find(|task| Some(task.task_id.as_str()) == selected);
-    match selected_task {
-        Some(task) => right.push_str(&state_label(&task.state, task.started_at_ms, now_ms)),
-        None => {
-            if let Some(task) =
-                selected.and_then(|id| state.command_tasks().iter().find(|task| task.id == id))
-            {
-                right.push_str(super::overview::task_status(task.status));
+    if let Some(notice) = &drawer.notice {
+        right.push_str(notice);
+    } else {
+        if !drawer.follow {
+            right.push_str("End to follow");
+            right.push_str(HINT_SEPARATOR);
+        }
+        let selected_task = drawer
+            .tasks
+            .iter()
+            .find(|task| Some(task.task_id.as_str()) == selected);
+        match selected_task {
+            Some(task) => right.push_str(&state_label(&task.state, task.started_at_ms, now_ms)),
+            None => {
+                if let Some(task) =
+                    selected.and_then(|id| state.command_tasks().iter().find(|task| task.id == id))
+                {
+                    right.push_str(super::overview::task_status(task.status));
+                }
             }
         }
     }
-    let title = "▾ Terminal";
+    let title = TITLE;
     let tabs = tabs(state);
     let tab_text = |tab: &Tab| {
         format!(
@@ -447,10 +667,14 @@ fn header_parts(
             theme.task_status_style(tab.status),
         ));
         let name = text.trim_start_matches('●').to_owned();
-        let style = if is_selected {
+        let style = if !is_selected {
+            theme.muted_style()
+        } else if focused {
             theme.accent_style().add_modifier(Modifier::UNDERLINED)
         } else {
-            theme.muted_style()
+            ratatui::style::Style::default()
+                .fg(theme.text)
+                .add_modifier(Modifier::UNDERLINED)
         };
         spans.push(Span::styled(name, style));
         hits.push((column as u16, tab_width as u16, tab.id.clone()));
@@ -479,7 +703,8 @@ pub(crate) fn header_line(
     header_parts(state, theme, width, now_ms).0
 }
 
-/// Draws the drawer: its header, then the selected command's output.
+/// Draws the drawer: its header, then the selected command's output, and
+/// its keys while it has focus.
 pub(crate) fn render_drawer(
     frame: &mut Frame,
     area: Rect,
@@ -490,32 +715,72 @@ pub(crate) fn render_drawer(
     let (header, tab_columns) = header_parts(state, theme, area.width, now_ms);
     let header_area = Rect { height: 1, ..area };
     frame.render_widget(Paragraph::new(header), header_area);
-    let body = Rect {
+    let focused =
+        state.console.as_ref().expect("console is open").focus == super::ConsoleFocus::Drawer;
+    let mut body = Rect {
         y: area.y + 1,
         height: area.height.saturating_sub(1),
         ..area
     };
+    if focused && body.height >= 2 {
+        let hints = hint_line(state, theme, body.width);
+        body.height -= 1;
+        frame.render_widget(
+            Paragraph::new(hints),
+            Rect::new(body.x, body.bottom(), body.width, 1),
+        );
+    }
     let lines = visible_lines(state, theme, body.width);
     let drawer = &mut state.console.as_mut().expect("console is open").terminal;
-    let height = usize::from(body.height);
-    let bottom_start = lines.len().saturating_sub(height);
-    if drawer.follow {
-        drawer.scroll = 0;
-    }
-    drawer.scroll = drawer.scroll.min(bottom_start);
-    let start = bottom_start - drawer.scroll;
-    let visible: Vec<_> = lines.into_iter().skip(start).take(height).collect();
+    let rows = usize::from(body.height);
+    let bottom = lines.len().saturating_sub(rows);
+    let start = if drawer.follow {
+        bottom
+    } else {
+        drawer.top.min(bottom)
+    };
+    let count = lines.len();
+    let visible: Vec<_> = lines.into_iter().skip(start).take(rows).collect();
     if body.height > 0 {
         frame.render_widget(Paragraph::new(visible), body);
     }
     drawer.painted = TerminalHits {
         header: Some(header_area),
+        title: Some(Rect::new(area.x, area.y, TITLE.width() as u16, 1)),
         tabs: tab_columns
             .into_iter()
             .map(|(start, width, id)| (Rect::new(area.x + start, area.y, width, 1), id))
             .collect(),
-        body: (body.height > 0).then_some(body),
+        body: (area.height > 1).then(|| Rect {
+            y: area.y + 1,
+            height: area.height - 1,
+            ..area
+        }),
+        lines: count,
+        start,
+        rows,
     };
+}
+
+/// The drawer's keys, as far as they apply to the selected command.
+fn hint_line(state: &AppState, theme: &Theme, width: u16) -> Line<'static> {
+    let drawer = &state.console.as_ref().expect("console is open").terminal;
+    let running = drawer.tasks.iter().any(|task| {
+        Some(task.task_id.as_str()) == drawer.selected.as_deref() && task.state.is_running()
+    });
+    let mut items = Vec::new();
+    if tabs(state).len() > 1 {
+        items.push(("←→", "command"));
+    }
+    items.push(("↑↓", "scroll"));
+    if !drawer.follow {
+        items.push(("End", "follow"));
+    }
+    if running {
+        items.push(("x", "stop"));
+    }
+    items.push(("Esc", "close"));
+    chrome::hint_line(theme, usize::from(width), &items)
 }
 
 #[cfg(test)]
@@ -790,8 +1055,14 @@ mod tests {
         let (mut state, actions) = console_state();
         open_on(&mut state, "a");
         let request = sent_after_tick(&mut state, &actions, Instant::now()).unwrap();
+        state.console.as_mut().unwrap().focus = super::super::ConsoleFocus::Drawer;
         state.reset_view_projection();
         assert!(!is_open(&state));
+        assert_eq!(
+            state.console.as_ref().unwrap().focus,
+            super::super::ConsoleFocus::Center,
+            "the keyboard goes back to the composer"
+        );
         answer(
             &mut state,
             request,
