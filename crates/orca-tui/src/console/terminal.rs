@@ -91,9 +91,23 @@ struct TerminalBuffer {
     eof: bool,
     /// The runtime no longer has this command's output.
     gone: bool,
+    /// The next page starts mid-stream, so its first, partial line is left out.
+    mid_line: bool,
+    /// A page has arrived.
+    read: bool,
 }
 
 impl TerminalBuffer {
+    /// A buffer that starts reading at `offset`, leaving out what came before.
+    fn starting_at(offset: usize) -> Self {
+        Self {
+            next_offset: offset,
+            dropped: offset > 0,
+            mid_line: offset > 0,
+            ..Self::default()
+        }
+    }
+
     fn append(&mut self, page: TerminalOutputPage) {
         if page.offset != self.next_offset {
             return;
@@ -103,7 +117,14 @@ impl TerminalBuffer {
             self.raw = String::new();
             self.dropped = true;
         }
-        self.raw.push_str(&page.text);
+        self.read = true;
+        let mut text = page.text.as_str();
+        if std::mem::take(&mut self.mid_line)
+            && let Some(line_end) = text.find('\n')
+        {
+            text = &text[line_end + 1..];
+        }
+        self.raw.push_str(text);
         self.next_offset = page.next_offset;
         self.eof = page.eof;
         if self.raw.len() > KEPT_BYTES {
@@ -397,10 +418,7 @@ pub(crate) fn tick(state: &mut AppState, now: Instant) -> Option<Duration> {
     let page_due = page_task.is_some() && due(drawer.next_page_at);
     if due(drawer.next_list_at) || page_due {
         let token = NEXT_READ_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let offset = page_task
-            .as_ref()
-            .and_then(|id| drawer.buffers.get(id))
-            .map_or(0, |buffer| buffer.next_offset);
+        let offset = page_task.as_deref().map_or(0, |id| read_offset(drawer, id));
         let request = TerminalReadRequest {
             token,
             task_id: page_task.clone(),
@@ -418,6 +436,26 @@ pub(crate) fn tick(state: &mut AppState, now: Instant) -> Option<Duration> {
     let page_at = page_task.and(drawer.next_page_at);
     let next = [drawer.next_list_at, page_at].into_iter().flatten().min()?;
     Some(next.saturating_duration_since(now))
+}
+
+/// Where the next read of `id` starts. A command is read from where the kept
+/// output would start, so opening a long one shows its end, and one that has
+/// printed more than can be kept since the last read jumps ahead.
+fn read_offset(drawer: &mut TerminalDrawer, id: &str) -> usize {
+    let total = drawer
+        .tasks
+        .iter()
+        .find(|task| task.task_id == id)
+        .map_or(0, |task| task.output_bytes);
+    let tail = total.saturating_sub(KEPT_BYTES);
+    let buffer = drawer
+        .buffers
+        .entry(id.to_owned())
+        .or_insert_with(|| TerminalBuffer::starting_at(tail));
+    if tail > buffer.next_offset {
+        *buffer = TerminalBuffer::starting_at(tail);
+    }
+    buffer.next_offset
 }
 
 /// Applies an answered read. A read the drawer no longer waits for, from
@@ -463,11 +501,20 @@ pub(crate) fn apply_read(
     let Some(task_id) = request.task_id else {
         return;
     };
+    let total = drawer
+        .tasks
+        .iter()
+        .find(|task| task.task_id == task_id)
+        .map(|task| task.output_bytes);
     let buffer = drawer.buffers.entry(task_id).or_default();
     match result.page {
         Some(page) => {
             buffer.gone = false;
             buffer.append(page);
+            // More is already waiting: ask for it without the usual wait.
+            if total.is_some_and(|total| total > buffer.next_offset) && !buffer.eof {
+                drawer.next_page_at = None;
+            }
         }
         None => buffer.gone = true,
     }
@@ -482,7 +529,11 @@ pub(crate) fn visible_lines(state: &AppState, theme: &Theme, width: u16) -> Vec<
         return Vec::new();
     };
     let mut lines = Vec::new();
-    let Some(buffer) = drawer.buffers.get(id) else {
+    let Some(buffer) = drawer
+        .buffers
+        .get(id)
+        .filter(|buffer| buffer.read || buffer.gone)
+    else {
         lines.push(Line::styled(READING_LINE, theme.muted_style()));
         return lines;
     };
@@ -1282,5 +1333,111 @@ mod tests {
             header.contains("+1") || header.contains("● for i in"),
             "{header}"
         );
+    }
+
+    fn big(id: &str, output_bytes: usize) -> TerminalTaskView {
+        TerminalTaskView {
+            output_bytes,
+            ..task(id, TerminalTaskState::Running)
+        }
+    }
+
+    #[test]
+    fn a_drawer_opened_on_a_long_command_starts_near_the_end() {
+        let (mut state, actions) = console_state();
+        let now = Instant::now();
+        let total = 5 * 1024 * 1024;
+        let list = sent_after_tick(&mut state, &actions, now).unwrap();
+        answer(&mut state, list, vec![big("a", total)], None);
+        open_on(&mut state, "a");
+        let read = sent_after_tick(&mut state, &actions, now).unwrap();
+        assert_eq!(
+            read.offset,
+            total - KEPT_BYTES,
+            "start where the kept output would start"
+        );
+        // The page starts mid-line; the partial line is not shown.
+        let text = "tial line\nline 1\nline 2\n";
+        answer(
+            &mut state,
+            read,
+            vec![big("a", total)],
+            Some(page("a", total - KEPT_BYTES, text, false)),
+        );
+        assert_eq!(text_lines(&state), [DROPPED_LINE, "line 1", "line 2"]);
+    }
+
+    #[test]
+    fn a_full_page_reads_the_next_at_once() {
+        let (mut state, actions) = console_state();
+        let now = Instant::now();
+        let total = 200 * 1024;
+        let list = sent_after_tick(&mut state, &actions, now).unwrap();
+        answer(&mut state, list, vec![big("a", total)], None);
+        open_on(&mut state, "a");
+        let read = sent_after_tick(&mut state, &actions, now).unwrap();
+        assert_eq!(read.offset, 0);
+        let chunk = "x".repeat(99) + "\n";
+        let first = chunk.repeat(640);
+        answer(
+            &mut state,
+            read,
+            vec![big("a", total)],
+            Some(page("a", 0, &first, false)),
+        );
+        // More is waiting, so the next page is asked for without the wait.
+        let next = sent_after_tick(&mut state, &actions, now).expect("the next page at once");
+        assert_eq!(next.offset, first.len());
+    }
+
+    #[test]
+    fn falling_far_behind_jumps_to_the_tail() {
+        let (mut state, actions) = console_state();
+        let now = Instant::now();
+        open_on(&mut state, "a");
+        let read = sent_after_tick(&mut state, &actions, now).unwrap();
+        answer(
+            &mut state,
+            read,
+            vec![big("a", 6)],
+            Some(page("a", 0, "start\n", false)),
+        );
+        let read = sent_after_tick(&mut state, &actions, now + PAGE_INTERVAL).unwrap();
+        let total = 10 * 1024 * 1024;
+        answer(
+            &mut state,
+            read,
+            vec![big("a", total)],
+            Some(page("a", 6, "more\n", false)),
+        );
+        let read = sent_after_tick(&mut state, &actions, now + PAGE_INTERVAL * 2).unwrap();
+        assert_eq!(
+            read.offset,
+            total - KEPT_BYTES,
+            "skip what can't be kept anyway"
+        );
+        answer(
+            &mut state,
+            read,
+            vec![big("a", total)],
+            Some(page("a", total - KEPT_BYTES, "x\ntail\n", false)),
+        );
+        assert_eq!(text_lines(&state), [DROPPED_LINE, "tail"]);
+    }
+
+    #[test]
+    fn the_drawer_says_it_is_reading_until_the_first_page() {
+        let (mut state, actions) = console_state();
+        open_on(&mut state, "a");
+        let read = sent_after_tick(&mut state, &actions, Instant::now()).unwrap();
+        assert_eq!(text_lines(&state), [READING_LINE]);
+        let tasks = vec![task("a", TerminalTaskState::Running)];
+        answer(
+            &mut state,
+            read,
+            tasks,
+            Some(page("a", 0, "first\n", false)),
+        );
+        assert_eq!(text_lines(&state), ["first"]);
     }
 }
