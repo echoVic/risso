@@ -15,6 +15,7 @@
 - Branch: `feat/rename-risso`, cut from `origin/main` at `f624e862` (2026-12-04) and rebased on 2026-12-05 onto `feat/recurring-tasks` at `d0145cf3`. Pull requests merge with a merge commit, so once that branch merges, `git rebase origin/main` only drops the shared commits. Work happens in the worktree `~/Documents/GitHub/blade-deepseek-rename`, which has its own `target/`.
   - Disk: about 25 GiB is free and the main repository's `target/` is 21 GiB. In the worktree, set `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and build or test only the crates the task touches. Stop and report if free space drops below 8 GiB (`df -h ~`).
   - Load: the 0.5.34 release checks run in the main repository. Start a build only while the 1-minute load (`uptime`) is below 8.
+  - 2026-12-06: Tasks 2-4 are committed in the worktree (head `9a56a799`), and free disk fell to 8.6 GiB. Task 5 onward waits for `feat/recurring-tasks` (v0.5.34) to merge. Then delete the worktree's `target/`, rebase onto `origin/main`, and continue in the main repository with its `target/`.
   - Add new commits only; never amend or force-push.
 - Version: `0.6.0` (Cargo.toml, Cargo.lock root package, `npm/risso/package.json`, `npm/orca/package.json`, the bridge's dependency pin). Release candidates are `0.6.0-rc.N`.
 - Rust crate names (`orca-*`, `orca_*`), the root Cargo package name `orca-agent` and every internal Rust identifier stay as they are. Only what users see changes.
