@@ -625,6 +625,9 @@ Call sites:
 - **Writes** (worktrees, workflow sessions, the goal_store fallback, the project config write path) use `project_state_dir(root).join(…)`.
 - **Reads** of rules, skills, agents, plugins and workflows walk `project_state_dirs_for_read(root)`. They keep the first file found for each name, so `.risso` wins.
 - **Exclusion lists** (`orca-rewind/src/path.rs:60` `EXCLUDED_DIRECTORIES`, `workspace_observation.rs:11`) list both names.
+- **Per-session state stays where it was created** (decided 2026-12-05, implemented in `13b0c16c`). A workflow session found under `.orca/workflow-sessions` keeps that directory on restart, resume and listing, and in verified directory access. The launcher passes `--session-dir` to the worker. Only a new session uses `project_state_dir`. Otherwise a project that gains `.risso/` would split one session across both directories.
+- The internal temporary-file prefix `.orca-<pid>-<seq>.tmp` (`orca-platform/src/fs/atomic.rs`, `fs/confined.rs`) stays.
+- `goal_store.rs`'s relative fallback, used when no home resolves, is an account-home fallback: `default_home_in(Path::new(""))`.
 - **`config/file.rs:373`**: the project config is `.risso/config.toml`, else `.orca/config.toml`. Keep the first one that exists; if neither exists, use `.risso`.
 
 Sandbox:
