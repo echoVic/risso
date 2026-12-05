@@ -4364,6 +4364,32 @@ mod tests {
     }
 
     #[test]
+    fn a_held_view_stays_on_its_lines_when_old_output_is_dropped() {
+        let mut fixture = drawer_fixture();
+        focus_drawer(&mut fixture);
+        let first: String = (0..20_000).map(|n| format!("line {n:06}\n")).collect();
+        feed_drawer(&mut fixture, 1, &first);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        for _ in 0..5 {
+            surface_key(&mut fixture, KeyCode::Up, KeyModifiers::NONE);
+        }
+        let top_line = |fixture: &mut Fixture| {
+            let frame = draw_surface_fixture(fixture, 160, 40);
+            let lines: Vec<&str> = frame.lines().collect();
+            let header = lines
+                .iter()
+                .position(|line| line.contains("▾ Terminal"))
+                .unwrap();
+            lines[header + 1].to_owned()
+        };
+        let held = top_line(&mut fixture);
+        // Enough new output that the oldest kept lines are dropped.
+        let more: String = (20_000..22_000).map(|n| format!("line {n:06}\n")).collect();
+        feed_drawer(&mut fixture, 2, &more);
+        assert_eq!(top_line(&mut fixture), held);
+    }
+
+    #[test]
     fn end_resumes_following() {
         let mut fixture = drawer_fixture();
         focus_drawer(&mut fixture);

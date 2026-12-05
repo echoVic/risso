@@ -51,8 +51,9 @@ pub(crate) struct TerminalDrawer {
     buffers: HashMap<String, TerminalBuffer>,
     /// Whether the body follows new output.
     pub(crate) follow: bool,
-    /// The first output line shown while not following.
-    top: usize,
+    /// The output line shown at the top while not following; `None` is the
+    /// top of what is kept.
+    anchor: Option<RowAnchor>,
     /// Said in the header until the next drawer key.
     notice: Option<String>,
     in_flight: Option<(u64, Instant)>,
@@ -77,6 +78,18 @@ pub(crate) struct TerminalHits {
     lines: usize,
     start: usize,
     rows: usize,
+    /// Which output line each drawn row shows.
+    anchors: Vec<Option<RowAnchor>>,
+}
+
+/// An output row by the line it shows: the line's number since the command
+/// started (in this run of the buffer) and the wrapped row within it. Lines
+/// dropped from the front don't move it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RowAnchor {
+    epoch: u64,
+    line: usize,
+    row: usize,
 }
 
 const TITLE: &str = "▾ Terminal";
@@ -95,6 +108,10 @@ struct TerminalBuffer {
     mid_line: bool,
     /// A page has arrived.
     read: bool,
+    /// Lines trimmed from the front, so line numbers stay put.
+    dropped_lines: usize,
+    /// Bumped when the kept text restarts, which renumbers the lines.
+    epoch: u64,
 }
 
 impl TerminalBuffer {
@@ -116,6 +133,8 @@ impl TerminalBuffer {
             // What came between is gone, so the kept text would not join up.
             self.raw = String::new();
             self.dropped = true;
+            self.dropped_lines = 0;
+            self.epoch += 1;
         }
         self.read = true;
         let mut text = page.text.as_str();
@@ -132,6 +151,7 @@ impl TerminalBuffer {
             let cut = self.raw[excess..]
                 .find('\n')
                 .map_or(excess, |line_end| excess + line_end + 1);
+            self.dropped_lines += self.raw[..cut].matches('\n').count();
             self.raw.drain(..cut);
             self.dropped = true;
         }
@@ -187,7 +207,7 @@ pub(crate) fn open_on(state: &mut AppState, task_id: &str) {
     drawer.open = true;
     drawer.selected = Some(task_id.to_owned());
     drawer.follow = true;
-    drawer.top = 0;
+    drawer.anchor = None;
     drawer.notice = None;
     drawer.next_page_at = None;
 }
@@ -234,7 +254,7 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) -> bool {
         KeyCode::PageDown => scroll_by(drawer, page),
         KeyCode::Home => {
             drawer.follow = drawer.painted.lines <= drawer.painted.rows;
-            drawer.top = 0;
+            drawer.anchor = None;
         }
         KeyCode::End => drawer.follow = true,
         KeyCode::Left => switch(state, -1),
@@ -253,7 +273,7 @@ fn scroll_by(drawer: &mut TerminalDrawer, delta: isize) {
         drawer.painted.start.min(bottom)
     };
     let next = current.saturating_add_signed(delta).min(bottom);
-    drawer.top = next;
+    drawer.anchor = drawer.painted.anchors.get(next).copied().flatten();
     drawer.follow = next >= bottom;
 }
 
@@ -453,7 +473,11 @@ fn read_offset(drawer: &mut TerminalDrawer, id: &str) -> usize {
         .entry(id.to_owned())
         .or_insert_with(|| TerminalBuffer::starting_at(tail));
     if tail > buffer.next_offset {
-        *buffer = TerminalBuffer::starting_at(tail);
+        let epoch = buffer.epoch + 1;
+        *buffer = TerminalBuffer {
+            epoch,
+            ..TerminalBuffer::starting_at(tail)
+        };
     }
     buffer.next_offset
 }
@@ -522,6 +546,18 @@ pub(crate) fn apply_read(
 
 /// The selected command's output as drawer lines, wrapped to `width`.
 pub(crate) fn visible_lines(state: &AppState, theme: &Theme, width: u16) -> Vec<Line<'static>> {
+    output_rows(state, theme, width)
+        .into_iter()
+        .map(|(line, _)| line)
+        .collect()
+}
+
+/// The drawer's rows, each with the output line it shows, if any.
+fn output_rows(
+    state: &AppState,
+    theme: &Theme,
+    width: u16,
+) -> Vec<(Line<'static>, Option<RowAnchor>)> {
     let Some(drawer) = state.console.as_ref().map(|console| &console.terminal) else {
         return Vec::new();
     };
@@ -534,33 +570,42 @@ pub(crate) fn visible_lines(state: &AppState, theme: &Theme, width: u16) -> Vec<
         .get(id)
         .filter(|buffer| buffer.read || buffer.gone)
     else {
-        lines.push(Line::styled(READING_LINE, theme.muted_style()));
+        lines.push((Line::styled(READING_LINE, theme.muted_style()), None));
         return lines;
     };
     if buffer.gone {
-        lines.push(Line::styled(FALLBACK_LINE, theme.muted_style()));
+        lines.push((Line::styled(FALLBACK_LINE, theme.muted_style()), None));
         if let Some(message) = recorded_output(state, id) {
-            lines.extend(crate::ui::build_lines_for_message_after(
-                None,
-                message,
-                theme,
-                usize::from(width),
-                state.tick,
-                true,
-                None,
-            ));
+            lines.extend(
+                crate::ui::build_lines_for_message_after(
+                    None,
+                    message,
+                    theme,
+                    usize::from(width),
+                    state.tick,
+                    true,
+                    None,
+                )
+                .into_iter()
+                .map(|line| (line, None)),
+            );
         }
         return lines;
     }
     if buffer.dropped {
-        lines.push(Line::styled(DROPPED_LINE, theme.muted_style()));
+        lines.push((Line::styled(DROPPED_LINE, theme.muted_style()), None));
     }
     let text = crate::terminal_output::printable_output(&buffer.raw);
-    for line in text.lines() {
-        lines.extend(crate::transcript_view::wrap_styled_line(
-            Line::raw(line.to_owned()),
-            width,
-        ));
+    for (index, line) in text.lines().enumerate() {
+        let wrapped = crate::transcript_view::wrap_styled_line(Line::raw(line.to_owned()), width);
+        lines.extend(wrapped.into_iter().enumerate().map(|(row, line)| {
+            let anchor = RowAnchor {
+                epoch: buffer.epoch,
+                line: buffer.dropped_lines + index,
+                row,
+            };
+            (line, Some(anchor))
+        }));
     }
     lines
 }
@@ -808,14 +853,15 @@ pub(crate) fn render_drawer(
             Rect::new(body.x, body.bottom(), body.width, 1),
         );
     }
-    let lines = visible_lines(state, theme, body.width);
+    let (lines, anchors): (Vec<_>, Vec<_>) =
+        output_rows(state, theme, body.width).into_iter().unzip();
     let drawer = &mut state.console.as_mut().expect("console is open").terminal;
     let rows = usize::from(body.height);
     let bottom = lines.len().saturating_sub(rows);
     let start = if drawer.follow {
         bottom
     } else {
-        drawer.top.min(bottom)
+        anchored_row(&anchors, drawer.anchor).min(bottom)
     };
     let count = lines.len();
     let visible: Vec<_> = lines.into_iter().skip(start).take(rows).collect();
@@ -837,7 +883,26 @@ pub(crate) fn render_drawer(
         lines: count,
         start,
         rows,
+        anchors,
     };
+}
+
+/// The row an anchor is on now: the first row at or after its line. An
+/// anchor from before the kept text restarted, or none, is the top.
+fn anchored_row(anchors: &[Option<RowAnchor>], anchor: Option<RowAnchor>) -> usize {
+    let Some(anchor) = anchor else {
+        return 0;
+    };
+    let mut rows = anchors
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| Some((index, (*row)?)));
+    match rows.clone().find(|(_, row)| row.epoch == anchor.epoch) {
+        None => 0,
+        Some(_) => rows
+            .find(|(_, row)| row.epoch == anchor.epoch && *row >= anchor)
+            .map_or(anchors.len(), |(index, _)| index),
+    }
 }
 
 /// The drawer's keys, as far as they apply to the selected command.
