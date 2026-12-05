@@ -17343,6 +17343,7 @@ mod tests {
             ("console/review.rs", include_str!("console/review.rs")),
             ("console/details.rs", include_str!("console/details.rs")),
             ("console/overview.rs", include_str!("console/overview.rs")),
+            ("console/terminal.rs", include_str!("console/terminal.rs")),
             ("shortcuts.rs", include_str!("shortcuts.rs")),
             ("recap_view.rs", include_str!("recap_view.rs")),
             ("surface_view.rs", include_str!("surface_view.rs")),
