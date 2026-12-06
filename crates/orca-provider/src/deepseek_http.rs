@@ -1701,7 +1701,6 @@ mod tests {
     use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, Instant};
 
-    #[cfg(unix)]
     #[test]
     fn missing_api_key_names_the_resolved_auth_path() {
         let home = tempfile::tempdir().unwrap();
@@ -1730,6 +1729,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_fork_child_sees_mcp_tools_it_loads() {
         use crate::tool_schema::ProviderToolDefinition;
