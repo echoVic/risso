@@ -10,12 +10,50 @@
 
 **Spec:** No separate spec. The Rulings section below records the decisions made with the user on 2026-12-03 (the name is Risso, the domain is rissoagent.dev, the repo and its stars stay, no trademark work, a one-click migration with interactive TUI progress, release as 0.6.x). Probe results amend the rulings in place, as the stage 2 recurring-tasks plan did.
 
+## Status and handoff (2026-12-06)
+
+The work moves to another computer here. Everything below is on `origin/feat/rename-risso` (the repo is `echoVic/risso`; see R1).
+
+**Done.** Tasks 1-6 are committed:
+- Task 1 (probes P1-P5): `43b53dd5`, `d9ac211e`, `20550872`, `367fb522`.
+- Task 2 (brand module, `RISSO_` before `ORCA_`): `1ed50990`.
+- Task 3 (`~/.risso` and project `.risso` resolution, sandbox deny lists): `c755cf0b`.
+- Task 4 (child env under both names, secret scrub, update channel): `905b3ef8`.
+- Task 5 (migration engine `orca_runtime::home_migration`, with `repair`): `743175d7`.
+- The repo-name fix (`echoVic/risso`): `55fcfdf5`.
+- Task 6 (`orca migrate` and the doctor row): `fbc455a5`.
+- R12 (recorded working directories keep their values) was decided during Task 5.
+
+**Decisions made in Task 6, beyond the plan:**
+- A `RISSO_HOME` or `ORCA_HOME` override bypasses `migrate` entirely, even when that home holds `migrated-from-orca.json` (R3). Rollback under an override says to unset it first.
+- A repair run follows the same confirmation rules as a migration. With nothing to repair it prints `Nothing to migrate…` plus the migration date and exits 0.
+- A link the engine couldn't create is printed as `… not done (see the warning above)`, and the run ends with a line saying Orca 0.5.x won't find the data.
+
+**Not verified yet. Do these first on the new machine:**
+1. **Windows compilation.** Nothing in Tasks 5-6 has been compiled for Windows: `cargo check --target x86_64-pc-windows-msvc` failed in `ring` on the old Mac (no MSVC C headers). The Windows-only code is the junction link and its removal in `home_migration.rs`, `tasklist` parsing in `home_migration/processes.rs`, and `step_error`'s Windows messages. Run `gh workflow run windows-ci.yml --ref feat/rename-risso` (a branch push triggers no CI; only PRs to `main` and manual dispatch do) and read the result.
+2. **The whole suite.** So far each task ran only the tests it touched, plus a few root-package contracts. Run `cargo nextest run --workspace --all-targets --locked --no-fail-fast --build-jobs 4 --test-threads 4` with a throwaway `HOME` outside `/tmp` (about 20 minutes). Task 3 changed the expectations in `tests/subagent_contract.rs`, `tests/workflow_runtime_contract.rs` and `tests/runtime_lifecycle_contract.rs` (fresh projects write `.risso`) without running them.
+3. **The migrate command by hand.** With a throwaway home (`export HOME=$(mktemp -d …)`, unset `RISSO_HOME` and `ORCA_HOME`, `mkdir $HOME/.orca`), run `target/debug/orca migrate --dry-run`, `migrate --yes`, `migrate` (nothing to do), `doctor`, then `migrate --rollback --yes`. The exact commands are at the end of `.superpowers/sdd/2026-12-03-rename-to-risso/rename-task6.last.md`.
+
+**Next.** Do Tasks 7-11 in order:
+- Task 7: TUI startup prompt with live progress. Verify it in a real terminal (pty plus pyte), not only with synthetic key events.
+- Task 8: binary name, alias notice, helper names.
+- Task 9: distribution. This covers npm `@blade-ai/risso` and the `@blade-ai/orca` bridge (both with `repository.url` `echoVic/risso`), release archives, installers and Pages.
+- Task 10: user-visible rebrand. Fix these nits from Task 6 there: `1 session index rows`, `1 task files`, and progress lines printed every 100 rows.
+- Task 11: operations. The user does the account steps. Seven new npm packages need placeholders and trusted publishers on `echoVic/risso`, and Cloudflare needs DNS and a redirect for rissoagent.dev and orcaagent.dev.
+
+**How the tasks were run.**
+- Each task went to Codex (`codex exec -m auto/gpt-6.2-sol -s workspace-write`, with `.git` and the cargo home in `writable_roots`), using a brief. The briefs and Codex's final reports are in `.superpowers/sdd/2026-12-03-rename-to-risso/`; reuse their shape: scope, rulings made in advance, machine rules, verification list, stop conditions and report format.
+- Codex doesn't commit. The reviewer reads the diff, then outside Codex's sandbox runs the tests it can't (Seatbelt live tests, `ps` and real process listing, the CRLF edit case). Then the reviewer commits.
+- The machine rules in the briefs (load below 8, `-j 4`, an 8 GiB disk floor, deleting `target/debug/incremental` when disk runs short) were for the old Mac. Adjust them to the new machine.
+
+**Releasing from `main` before this branch merges.** Change `npm/orca/package.json`'s `repository.url` to `https://github.com/echoVic/risso` first, or npm rejects the publish (R1).
+
 ## Global Constraints
 
 - Branch: `feat/rename-risso`, cut from `origin/main` at `f624e862` (2026-12-04) and rebased on 2026-12-05 onto `feat/recurring-tasks` at `d0145cf3`. Pull requests merge with a merge commit, so once that branch merges, `git rebase origin/main` only drops the shared commits. Work happens in the worktree `~/Documents/GitHub/blade-deepseek-rename`, which has its own `target/`.
   - Disk: about 25 GiB is free and the main repository's `target/` is 21 GiB. In the worktree, set `CARGO_PROFILE_DEV_DEBUG=line-tables-only` and build or test only the crates the task touches. Stop and report if free space drops below 8 GiB (`df -h ~`).
   - Load: the 0.5.34 release checks run in the main repository. Start a build only while the 1-minute load (`uptime`) is below 8.
-  - 2026-12-06: Tasks 2-4 are committed in the worktree (head `9a56a799`), and free disk fell to 8.6 GiB. Task 5 onward waits for `feat/recurring-tasks` (v0.5.34) to merge. Then delete the worktree's `target/`, rebase onto `origin/main`, and continue in the main repository with its `target/`.
+  - 2026-12-06: Tasks 2-4 are committed in the worktree (head `9a56a799`), and free disk fell to 8.6 GiB. Task 5 onward waits for `feat/recurring-tasks` (v0.5.34) to merge. (Done: v0.5.34 shipped on 2026-12-06, the worktree is gone, and work continues in the main checkout; see Status and handoff.) Then delete the worktree's `target/`, rebase onto `origin/main`, and continue in the main repository with its `target/`.
   - Add new commits only; never amend or force-push.
 - Version: `0.6.0` (Cargo.toml, Cargo.lock root package, `npm/risso/package.json`, `npm/orca/package.json`, the bridge's dependency pin). Release candidates are `0.6.0-rc.N`.
 - Rust crate names (`orca-*`, `orca_*`), the root Cargo package name `orca-agent` and every internal Rust identifier stay as they are. Only what users see changes.
@@ -203,7 +241,7 @@ Five probes, each settling a question the later tasks depend on. Record the resu
 - Modify: `docs/superpowers/plans/2026-12-03-rename-to-risso.md` (Probe results section)
 - Create (scratch, not committed): `$TMPDIR/risso-probes/…`
 
-- [ ] **Step 1: P1, the npm bridge**
+- [x] **Step 1: P1, the npm bridge**
 
 Run a throwaway local registry, then publish fake packages that mirror the real layout into it:
 - `@blade-ai/risso@0.6.0`: bin `risso` → `bin/risso.js`, which `spawn`s a platform binary.
@@ -231,7 +269,7 @@ Answer each with the command output:
 
 Repeat (a) and (b) on the Windows cloud VM if it is reachable that day; otherwise record "not run on Windows" and run it in Task 10's rc check.
 
-- [ ] **Step 2: P2, `storage_identity` consumers**
+- [x] **Step 2: P2, `storage_identity` consumers**
 
 ```bash
 git grep -n 'storage_identity\|storageIdentity' -- crates src | grep -v '/tests/'
@@ -239,7 +277,7 @@ git grep -n 'storage_identity\|storageIdentity' -- crates src | grep -v '/tests/
 
 For every hit, record whether it reads the stored column or recomputes the value from a path and compares. List which protocol responses expose `storageIdentity` and whether any client request accepts it as a selector (`crates/orca-runtime/src/thread_store/local.rs:1004`, server.rs:2275/2316/2649/7631). Decide R11: recompute, or keep the old value. Record the decision.
 
-- [ ] **Step 3: P3, files that store the absolute home path**
+- [x] **Step 3: P3, files that store the absolute home path**
 
 Use a throwaway account home so the default `~/.orca` layout is real. Do not copy the user's own home. Copy only `~/.orca/auth.json` and `config.toml` into it, following `reference_orca_exec_eval_runs`.
 
@@ -261,7 +299,7 @@ Record each file, and each table and column, that contains the home path. The au
 
 Anything new goes into Task 5's rewrite list. Re-run P3 on `main` right before Task 5 if `feat/recurring-tasks` has merged by then.
 
-- [ ] **Step 4: P4, a 0.5.32 binary with a symlinked home**
+- [x] **Step 4: P4, a 0.5.32 binary with a symlinked home**
 
 ```bash
 ACCT="$HOME/Library/Caches/risso-p4/acct"; mkdir -p "$ACCT"
@@ -279,7 +317,7 @@ Record:
 
 Find out how `append_access_deny_rule` treats a symlinked path (canonicalized or literal). Run the same two commands against a Task 3 build once one exists. If a Linux host or container is available, repeat the read checks there; otherwise rely on Task 3's unit tests and record that.
 
-- [ ] **Step 5: P5, Windows home move (cloud VM via ego, see `reference_windows_vm_testing_via_ego`)**
+- [x] **Step 5: P5, Windows home move (cloud VM via ego, see `reference_windows_vm_testing_via_ego`)**
 
 In `cmd`:
 
@@ -293,7 +331,7 @@ mklink /H %TEMP%\orca-alias.exe C:\Windows\System32\where.exe
 
 Repeat the `move` while another `cmd` holds `a.txt` open (`type con >> a.txt`) and record the error text and code. Record whether a junction needs admin rights, and whether `std::fs::rename` gives the same result (a 10-line Rust program built on the VM). Also check whether an existing AppContainer grant on `.orca\windows-capabilities` still applies after the rename.
 
-- [ ] **Step 6: Commit the probe results**
+- [x] **Step 6: Commit the probe results**
 
 ```bash
 git add docs/superpowers/plans/2026-12-03-rename-to-risso.md
@@ -322,7 +360,7 @@ git commit -m "docs: record rename probe results"
   - `invoked_as_legacy_command_with(Option<&OsStr>, Option<OsString>) -> bool`, `invoked_as_legacy_command() -> bool`
   - All of it is re-exported as `orca_core::brand`.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
 // crates/orca-platform/src/brand.rs, bottom
@@ -388,12 +426,12 @@ fn risso_env_overrides_win_over_orca_and_deepseek() {
 
 Write the body against the guard's actual API. Assert all three steps.
 
-- [ ] **Step 2: Run the tests and confirm they fail**
+- [x] **Step 2: Run the tests and confirm they fail**
 
 Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-platform brand && cargo nextest run --build-jobs 4 --test-threads 4 -p orca-core risso_env_overrides`
 Expected: compile error (`brand` not found), then the core test FAILS.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 ```rust
 //! Product names. Risso was called Orca before 0.6.0. Every legacy name stays
@@ -472,12 +510,12 @@ fn product_or_deepseek_env(suffix: &str) -> Option<String> {
 
 Keep `normalize_base_url_override` on BASE_URL exactly as it is. Replace every other production `ORCA_<X>` read listed under **Files** with `orca_core::brand::env_var("<X>")` or `env_var_os("<X>")`, or `orca_platform::brand::…` in crates that do not depend on orca-core. Leave test-only variables alone.
 
-- [ ] **Step 4: Run the tests and confirm they pass**
+- [x] **Step 4: Run the tests and confirm they pass**
 
 Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-platform -p orca-core`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add crates/orca-platform crates/orca-core crates/orca-runtime crates/orca-tools crates/orca-tui src
@@ -518,7 +556,7 @@ git commit -m "feat: read RISSO_ environment variables before ORCA_ ones"
   - `orca_core::project_dirs::project_state_dirs_for_read(root: &Path) -> Vec<PathBuf>` (existing dirs, `.risso` first)
   - `orca_core::project_dirs::PROJECT_DIR_NAMES: [&str; 2]`
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
 // home.rs tests
@@ -574,12 +612,12 @@ fn profile_denies_both_product_homes() {
 
 For each read-side call site (rules, skills, agents, plugins, workflows), add one test in that module's existing test file. A file present only in `.orca/` is found. When the same name sits in both, `.risso/` wins.
 
-- [ ] **Step 2: Run the tests and confirm they fail**
+- [x] **Step 2: Run the tests and confirm they fail**
 
 Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-core -p orca-tools default_home project_ profile_denies_both`
 Expected: FAIL / compile errors.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 ```rust
 // home.rs
@@ -661,12 +699,12 @@ vec![
 
 If P4 found that `append_access_deny_rule` takes paths literally and Seatbelt checks the real path, the `RISSO_DENY` rule is what protects reads through the `~/.orca` link. Note that in a comment next to the rule. Check that a path which does not exist yet still yields a valid profile; the existing `~/.orca` rule shows how.
 
-- [ ] **Step 4: Run the tests and confirm they pass**
+- [x] **Step 4: Run the tests and confirm they pass**
 
 Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-core -p orca-tools -p orca-rewind -p orca-runtime`
 Expected: PASS. Run the Seatbelt cases outside the Codex sandbox (nested Seatbelt).
 
-- [ ] **Step 5: Validators and commit**
+- [x] **Step 5: Validators and commit**
 
 ```bash
 node scripts/validate-windows-platform-boundaries.mjs && node scripts/validate-runtime-surface-contract.mjs
@@ -694,7 +732,7 @@ git commit -m "feat: resolve ~/.risso and project .risso before the Orca names"
   - `orca_runtime::update_check::current_update_action() -> UpdateAction`, existing; it now returns `SwitchNpmPackage` under the bridge
   - `UpdateAction::command_display(&self) -> String`, existing, with the new variant covered
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```rust
 // hooks.rs tests: a hook command that prints its env sees both names
@@ -743,12 +781,12 @@ fn standalone_installer_comes_from_rissoagent_dev() {
 }
 ```
 
-- [ ] **Step 2: Run the tests and confirm they fail**
+- [x] **Step 2: Run the tests and confirm they fail**
 
 Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-runtime -p orca-platform -p orca-tools hooks_see npm_channel bridge_installs legacy_npm standalone_installer scrubs_both`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 - At every child-env site, replace `.env("ORCA_X", value)` with:
 
@@ -776,12 +814,12 @@ const NPM_REGISTRY_URL: &str = "https://registry.npmjs.org/@blade-ai/risso/lates
   - `update_action_from_env_and_exe` reads `brand::env_var("MANAGED_BY_NPM")`; when `brand::env_var("NPM_BRIDGE").as_deref() == Some("1")` it returns `SwitchNpmPackage`.
   - User-facing strings in `crates/orca-tui/src/cli.rs` change from "Updating Orca via" and "Please restart orca" to "Updating Risso via" and "Please restart risso".
 
-- [ ] **Step 4: Run the tests and confirm they pass**
+- [x] **Step 4: Run the tests and confirm they pass**
 
 Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-runtime -p orca-platform -p orca-tools -p orca-tui`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add crates
@@ -896,7 +934,7 @@ How it moves, in one shared routine `move_home(from, to, direction, list, on_eve
 
 Rewrites are idempotent: a path already under `to` no longer strips the `from` prefix, so re-running after a crash is safe.
 
-- [ ] **Step 1: Write the failing unit tests (`rewrite.rs`)**
+- [x] **Step 1: Write the failing unit tests (`rewrite.rs`)**
 
 ```rust
 #[test]
@@ -976,7 +1014,7 @@ Name resolution by platform:
 - On macOS it runs `ps -A -o pid= -o comm=`.
 - On Windows it runs `tasklist /FO CSV /NH`.
 
-- [ ] **Step 2: Write the failing integration tests (`crates/orca-runtime/tests/home_migration.rs`)**
+- [x] **Step 2: Write the failing integration tests (`crates/orca-runtime/tests/home_migration.rs`)**
 
 Every test builds a fake account home in a tempdir. A helper `fixture(account)` writes:
 - `.orca/config.toml`
@@ -1046,12 +1084,12 @@ fn plan_counts_without_touching_anything() { }
 
 Write each body out fully, following the comments; the fixture helper keeps each one short.
 
-- [ ] **Step 3: Run the tests and confirm they fail**
+- [x] **Step 3: Run the tests and confirm they fail**
 
 Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-runtime home_migration`
 Expected: compile errors / FAIL.
 
-- [ ] **Step 4: Implement**
+- [x] **Step 4: Implement**
 
 ```rust
 // rewrite.rs
@@ -1147,12 +1185,12 @@ If P2 decided to keep identities, drop the recompute and keep `identity` as is. 
 
 Record the new platform calls in the Windows platform foundation manifest, following the pattern of commit 1602f122.
 
-- [ ] **Step 5: Run the tests and confirm they pass**
+- [x] **Step 5: Run the tests and confirm they pass**
 
 Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-runtime` (the whole crate; do not filter by module, see `feedback_merge_proof_whole_crate`)
 Expected: PASS.
 
-- [ ] **Step 6: Validators and commit**
+- [x] **Step 6: Validators and commit**
 
 ```bash
 node scripts/validate-windows-platform-boundaries.mjs && node scripts/test-validate-windows-platform-boundaries.mjs
@@ -1200,24 +1238,24 @@ Doctor `check_home_migration`:
 | `Incomplete` | error | ``a migration stopped part-way; run `risso migrate` to finish`` |
 | `Conflict` | warn | `both ~/.orca and ~/.risso exist; Risso uses ~/.risso and leaves ~/.orca untouched` |
 
-- [ ] **Step 1: Write the failing tests.** Cover:
+- [x] **Step 1: Write the failing tests.** Cover:
   - CLI parse of `migrate --dry-run`, `--yes` and `--rollback`
   - `migrate::run_in(account_home, request, list, stdin_is_terminal, out: &mut Vec<u8>)`, the testable core, for: the plan text, the non-terminal refusal (exit 2), the running-process refusal (exit 3), success output with step lines, and the rollback path
   - each doctor row above, through a `check_home_migration_in(account_home, env)` helper
 
-- [ ] **Step 2: Run the tests and confirm they fail**
+- [x] **Step 2: Run the tests and confirm they fail**
 
 Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-runtime migrate check_home_migration && cargo nextest run --build-jobs 4 --test-threads 4 -p orca-agent migrate`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement** the command, the doctor check, the manifest entry and the CLI reference section.
+- [x] **Step 3: Implement** the command, the doctor check, the manifest entry and the CLI reference section.
 
-- [ ] **Step 4: Run the tests and confirm they pass**
+- [x] **Step 4: Run the tests and confirm they pass**
 
 Run: `cargo nextest run --build-jobs 4 --test-threads 4 -p orca-runtime -p orca-agent`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 git add src/cli.rs crates/orca-runtime docs/public-cli-manifest.json site/src/docs/md/en/cli-reference.mdx
