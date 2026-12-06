@@ -4,7 +4,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CANDIDATE_BIN="${CANDIDATE_BIN:-$ROOT_DIR/target/debug/orca}"
+CANDIDATE_BIN="${CANDIDATE_BIN:-$ROOT_DIR/target/debug/risso}"
 BASELINE_BIN="${BASELINE_BIN:-/private/tmp/orca-baseline/target/debug/orca}"
 BENCH_CWD="${BENCH_CWD:-/private/tmp/orca-baseline}"
 AUTH_HOME="${AUTH_HOME:-$HOME/.orca}"

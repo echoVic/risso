@@ -10,7 +10,7 @@ directly: start a ticking service with `lifetime=workspace`, end the session, an
 whether the service is still alive and still writing afterwards.
 
 Usage:
-    python3 scripts/eval/workspace_lifetime_probe.py [--binary target/release/orca]
+    python3 scripts/eval/workspace_lifetime_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -96,7 +96,7 @@ def run_case(binary: str, port: int, lifetime: str | None) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
     if not Path(binary).exists():

@@ -538,7 +538,7 @@ const asyncWorkerSource = readFileSync(
 );
 for (const marker of [
   "spawn_async_subagent_worker_via_runner",
-  "orca-windows-runner.exe",
+  'windows_helper_path(executable_dir, "windows-runner")',
   "forward_stdin",
   "contains_process(pid)",
 ]) {
@@ -722,7 +722,7 @@ for (const marker of [
   "cargo nextest run --test tui_pty_contract --locked --profile ci-serial --no-tests=pass",
   "cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast",
   "cargo build --release --locked",
-  "target/release/orca.exe",
+  "target/release/risso.exe",
   "--version",
   "restricted_windows_pty_session_keeps_terminal_and_resizes",
   "orca-windows-runner",

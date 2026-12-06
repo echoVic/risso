@@ -13,10 +13,10 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
-const binary = path.join(repoRoot, "target", "debug", "orca");
+const binary = path.join(repoRoot, "target", "debug", "risso");
 
 if (!existsSync(binary)) {
-  console.error(`Missing ${binary}. Build it first: cargo build --bin orca`);
+  console.error(`Missing ${binary}. Build it first: cargo build --bin risso`);
   process.exit(1);
 }
 

@@ -110,8 +110,8 @@ async function main() {
     }
   ).trim();
 
-  if (!output.includes(`orca ${args.version}`)) {
-    throw new Error(`Unexpected orca version output: ${output}`);
+  if (output !== `risso ${args.version}` && output !== `orca ${args.version}`) {
+    throw new Error(`Unexpected installed version output: ${output}`);
   }
 
   console.log(output);

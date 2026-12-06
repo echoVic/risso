@@ -73,7 +73,7 @@ def run_in_image(
 ) -> subprocess.CompletedProcess:
     command = (
         "mkdir -p /work /tmp/orca-home; cd /work; "
-        "/mnt/orca exec --mode full-auto --output-format jsonl --no-history -- "
+        "/mnt/risso exec --mode full-auto --output-format jsonl --no-history -- "
         f"'{PROMPT}'"
     )
     docker = [
@@ -132,7 +132,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=300.0)
     args = parser.parse_args()
     binary_dir = Path(args.binary).resolve()
-    if not (binary_dir / "orca").exists():
+    if not (binary_dir / "risso").exists():
         print(f"binary not found under {binary_dir}", file=sys.stderr)
         return 2
     bundle = host_ca_bundle()

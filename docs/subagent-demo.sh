@@ -3,7 +3,7 @@
 
 set -e
 
-ORCA="./target/release/orca"
+ORCA="./target/release/risso"
 
 echo "=== Orca Subagent 交互演示 ==="
 echo

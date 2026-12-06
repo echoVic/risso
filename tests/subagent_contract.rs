@@ -41,7 +41,7 @@ fn foreground_cancel_stops_async_subagent_tree_only() {
 #[test]
 fn synchronous_worker_runs_child_agent_and_emits_events() {
     let _guard = subagent_cli_test_guard();
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -89,7 +89,7 @@ fn async_subagent_launches_without_blocking_parent_tool() {
     let _guard = subagent_cli_test_guard();
     let cwd = tempdir().expect("temp cwd");
     let orca_home = tempdir().expect("temp orca home");
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(cwd.path())
         .env("ORCA_HOME", orca_home.path())
         .args([
@@ -162,7 +162,7 @@ fn task_read_output_can_read_a_persisted_async_handle() {
     let _guard = subagent_cli_test_guard();
     let cwd = tempdir().expect("temp cwd");
     let orca_home = tempdir().expect("temp orca home");
-    let launched = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let launched = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(cwd.path())
         .env("ORCA_HOME", orca_home.path())
         .args([
@@ -214,7 +214,7 @@ fn async_subagent_completes_after_launching_exec_process_exits() {
     let cwd = tempdir().expect("temp cwd");
     let orca_home = tempdir().expect("temp orca home");
     write_sleep_hook_config(orca_home.path(), 0.4);
-    let launched = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let launched = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(cwd.path())
         .env("ORCA_HOME", orca_home.path())
         .args([
@@ -266,7 +266,7 @@ fn async_subagent_completes_after_launching_exec_process_exits() {
 #[test]
 fn subagent_schema_accepts_matching_output() {
     let _guard = subagent_cli_test_guard();
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -294,7 +294,7 @@ fn subagent_schema_accepts_matching_output() {
 #[test]
 fn subagent_schema_failure_returns_to_parent_model() {
     let _guard = subagent_cli_test_guard();
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -325,7 +325,7 @@ fn subagent_schema_failure_returns_to_parent_model() {
 #[test]
 fn subagent_batch_schema_failure_preserves_siblings_and_returns_to_parent_model() {
     let _guard = subagent_cli_test_guard();
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -371,7 +371,7 @@ fn async_subagent_schema_failure_persists_failed_task() {
     let _guard = subagent_cli_test_guard();
     let cwd = tempdir().expect("temp cwd");
     let orca_home = tempdir().expect("temp orca home");
-    let launched = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let launched = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(cwd.path())
         .env("ORCA_HOME", orca_home.path())
         .args([
@@ -416,7 +416,7 @@ fn nested_subagent_rejection_returns_to_parent_model() {
     )
     .expect("write config");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", orca_home.path())
         .args([
             "exec",
@@ -452,7 +452,7 @@ fn nested_subagent_rejection_returns_to_parent_model() {
 #[test]
 fn default_subagent_depth_allows_one_nested_child() {
     let _guard = subagent_cli_test_guard();
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -482,7 +482,7 @@ fn worktree_isolated_subagent_writes_outside_parent_worktree() {
     run_git(repo.path(), &["add", "file.txt"]);
     run_git(repo.path(), &["commit", "-m", "seed"]);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(repo.path())
         .args([
             "exec",
@@ -518,7 +518,7 @@ fn worktree_isolated_subagent_writes_outside_parent_worktree() {
 #[test]
 fn subagent_child_failure_returns_to_parent_model() {
     let _guard = subagent_cli_test_guard();
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -631,7 +631,7 @@ fn read_persisted_task(
     orca_home: &std::path::Path,
     agent_id: &str,
 ) -> Value {
-    let read = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let read = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(cwd)
         .env("ORCA_HOME", orca_home)
         .args([

@@ -12,7 +12,7 @@ decision model:
   (issue #75)
 
 Usage:
-    python3 scripts/eval/trust_probe.py [--binary target/release/orca]
+    python3 scripts/eval/trust_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ from pathlib import Path
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-trust-probe")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())

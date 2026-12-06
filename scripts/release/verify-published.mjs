@@ -151,7 +151,9 @@ async function main() {
     const installed = JSON.parse(readFileSync(path.join(installDir, "node_modules", "@blade-ai", "orca", "package.json"), "utf8"));
     if (installed.version !== version) throw new Error(`clean install resolved ${installed.version}, expected ${version}`);
     const smoke = run(path.join(installDir, "node_modules", ".bin", args.bin), ["--version"], { cwd: installDir });
-    if (!smoke.includes(`${args.bin} ${version}`)) throw new Error(`Unexpected installed binary output: ${smoke}`);
+    if (smoke !== `risso ${version}` && smoke !== `${args.bin} ${version}`) {
+      throw new Error(`Unexpected installed binary output: ${smoke}`);
+    }
     console.log(`Published release verified: ${tag} ${tagSha}`);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });

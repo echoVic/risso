@@ -7,7 +7,7 @@ use tempfile::tempdir;
 
 #[test]
 fn agent_loop_fixture_completes_multi_turn() {
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -56,7 +56,7 @@ fn agent_loop_fixture_completes_multi_turn() {
 
 #[test]
 fn agent_loop_deepseek_without_key_fails_on_first_turn() {
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env_remove("DEEPSEEK_API_KEY")
         .env("HOME", "/tmp/orca_test_no_home")
         .args([
@@ -88,7 +88,7 @@ fn agent_loop_deepseek_without_key_fails_on_first_turn() {
 #[test]
 fn headless_unlimited_run_completes_128_tool_cycles() {
     let home = tempdir().expect("temporary ORCA_HOME");
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
         .args([
             "exec",
@@ -163,7 +163,7 @@ fn headless_explicit_three_turn_budget_stops_with_typed_terminal() {
     std::fs::create_dir_all(home.path()).expect("create ORCA_HOME");
     std::fs::write(home.path().join("config.toml"), "[budget]\nmax_turns = 3\n")
         .expect("write budget config");
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
         .args([
             "exec",
@@ -235,7 +235,7 @@ fn headless_explicit_three_turn_budget_stops_with_typed_terminal() {
 #[test]
 fn synchronous_subagent_batch_has_one_terminal_per_assistant_call() {
     let home = tempdir().expect("temporary ORCA_HOME");
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
         .args([
             "exec",
@@ -382,7 +382,7 @@ fn headless_budget_stop_skips_verifier_and_keeps_stopped_terminal() {
     std::fs::create_dir_all(home.path()).expect("create ORCA_HOME");
     std::fs::write(home.path().join("config.toml"), "[budget]\nmax_turns = 1\n")
         .expect("write budget config");
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
         .args([
             "exec",

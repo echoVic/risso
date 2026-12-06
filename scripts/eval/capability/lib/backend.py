@@ -27,7 +27,7 @@ from . import scenario as scenario_lib
 from . import triage, evidence as evidence_lib
 
 REPO = Path(__file__).resolve().parents[4]
-DEFAULT_BINARY = REPO / "target" / "release" / "orca"
+DEFAULT_BINARY = REPO / "target" / "release" / "risso"
 MOCK_PROVIDER = REPO / "scripts" / "eval" / "mock_provider.py"
 PROTECTED_DIRS = ("tests",)
 
@@ -651,7 +651,7 @@ def run_docker(scenario, attempt_dir: Path, binary: Path = DEFAULT_BINARY, provi
         raise BackendError("docker scenarios need an `image`")
     if provider != "deepseek":
         raise BackendError(f"unsupported docker provider: {provider}")
-    musl = REPO / "target" / "x86_64-unknown-linux-musl" / "release" / "orca"
+    musl = REPO / "target" / "x86_64-unknown-linux-musl" / "release" / "risso"
     if not musl.exists():
         return Attempt(outcome="error", failure_class="environment", wall_seconds=0.0, verify_seconds=0.0,
                        environment_error=f"musl binary missing: {musl}")
@@ -687,8 +687,8 @@ def run_docker(scenario, attempt_dir: Path, binary: Path = DEFAULT_BINARY, provi
     for extra in scenario.docker_args:
         mounts.append(str(extra).replace("{workspace}", str(workspace)))
     agent_command = (
-        "/mnt/orca-bin/orca trust add --cwd /workspace >/dev/null 2>&1 || true; "
-        "exec /mnt/orca-bin/orca exec --mode full-auto --output-format jsonl --cwd /workspace "
+        "/mnt/orca-bin/risso trust add --cwd /workspace >/dev/null 2>&1 || true; "
+        "exec /mnt/orca-bin/risso exec --mode full-auto --output-format jsonl --cwd /workspace "
         "--api-key \"$DEEPSEEK_API_KEY\" -- \"$(cat /prompt.txt)\""
     )
     if config:

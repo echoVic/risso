@@ -25,7 +25,10 @@ writeFileSync(path.join(packageDir, "package.json"), JSON.stringify({ name: "@bl
 const bin = path.join(binDir, "orca");
   writeFileSync(bin, ${JSON.stringify(`#!/bin/sh
 if [ -n "$ORCA_API_KEY" ] && [ -z "$ORCA_RELEASE_FAKE_SCENARIO" ]; then echo key leaked to version probe >&2; exit 92; fi
-echo orca 9.8.7
+if [ "$1" = --version ]; then
+  echo risso 9.8.7
+  exit 0
+fi
 echo TUI_HARNESS approval_requested request-1
 echo TUI_HARNESS approval_resolved request-1
 echo TUI_HARNESS cancel_committed turn-1

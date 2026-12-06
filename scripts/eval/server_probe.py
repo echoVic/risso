@@ -6,7 +6,7 @@ Terminal-Bench suites never touch: thread lifecycle, a full turn driven by a mod
 that calls a tool, direct `command/exec`, unknown methods and malformed input.
 
 Usage:
-    python3 scripts/eval/server_probe.py [--binary target/release/orca]
+    python3 scripts/eval/server_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -155,7 +155,7 @@ def acp_smoke(binary: str, port: int, env: dict, cwd: str) -> tuple[bool, bool, 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-server-probe")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())

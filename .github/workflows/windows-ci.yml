@@ -166,7 +166,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           cargo build --release --locked
-          & "./target/release/orca.exe" --version
+          & "./target/release/risso.exe" --version
       - name: Run native ARM64 platform smoke tests
         run: |
           $ErrorActionPreference = "Stop"

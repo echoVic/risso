@@ -91,7 +91,7 @@ class OrcaInstalledAgentTests(unittest.TestCase):
         package_command = second.kwargs["command"]
 
         # The binary is in place before anything can block on the network.
-        self.assertIn("cp /mnt/orca-bin/orca /usr/local/bin/orca", copy_command)
+        self.assertIn("cp /mnt/orca-bin/risso /usr/local/bin/orca", copy_command)
         self.assertNotIn("apt-get", copy_command)
 
         # The package step never fails the trial and never runs when unneeded.
@@ -138,7 +138,7 @@ class OrcaInstalledAgentTests(unittest.TestCase):
         asyncio.run(agent.install(SimpleNamespace(upload_file=upload_file)))
 
         self.assertEqual([step[0] for step in steps], ["exec", "upload", "exec"])
-        self.assertIn("cp /mnt/orca-bin/orca /usr/local/bin/orca", steps[0][1])
+        self.assertIn("cp /mnt/orca-bin/risso /usr/local/bin/orca", steps[0][1])
         self.assertIn(f"mkdir -p {orca_agent.CA_BUNDLE_DIR}", steps[0][1])
         self.assertEqual(
             steps[1], ("upload", "/host/cacert.pem", orca_agent.CA_BUNDLE_IN_CONTAINER)

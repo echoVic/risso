@@ -17,7 +17,7 @@ Scenario:
 6. a fresh turn on B must still work.
 
 Usage:
-    python3 scripts/eval/server_restart_probe.py [--binary target/release/orca]
+    python3 scripts/eval/server_restart_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -101,7 +101,7 @@ class Server:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-server-restart-probe")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())

@@ -7,7 +7,7 @@ until the runtime compacts it. Reports the observed context growth, compaction
 events, and whether the session still completes with a usable transcript.
 
 Usage:
-    python3 scripts/eval/context_probe.py [--binary target/release/orca] [--turns 40]
+    python3 scripts/eval/context_probe.py [--binary target/release/risso] [--turns 40]
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ def free_port() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-context-probe")
     parser.add_argument("--turns", type=int, default=40)
     parser.add_argument("--timeout", type=float, default=900.0)

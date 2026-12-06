@@ -32,7 +32,9 @@ try {
   if (installed.version !== args.version) throw new Error(`Public install resolved ${installed.version}, expected ${args.version}`);
   const bin = path.resolve(tempDir, "node_modules", ".bin", "orca");
   const versionOutput = execFileSync(bin, ["--version"], { cwd: tempDir, env: publicEnv, encoding: "utf8" }).trim();
-  if (!versionOutput.includes(`orca ${args.version}`)) throw new Error(`Public binary version mismatch: ${versionOutput}`);
+  if (versionOutput !== `risso ${args.version}` && versionOutput !== `orca ${args.version}`) {
+    throw new Error(`Public binary version mismatch: ${versionOutput}`);
+  }
   for (const script of [
     "real-api-tui-approval-recovery.mjs",
     "real-api-acp-surface.mjs",

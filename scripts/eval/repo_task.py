@@ -843,7 +843,7 @@ def main() -> int:
                 default=None,
                 help="override the verification command (e.g. cargo test when nextest is unavailable)",
             )
-            sub_parser.add_argument("--binary", default="target/release/orca")
+            sub_parser.add_argument("--binary", default="target/release/risso")
     sub.add_parser("report")
     args = parser.parse_args()
 

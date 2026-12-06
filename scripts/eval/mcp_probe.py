@@ -13,7 +13,7 @@ minimal stdio MCP server, and checks the whole chain:
 6. a server that never answers `initialize` fails startup without hanging the session.
 
 Usage:
-    python3 scripts/eval/mcp_probe.py [--binary target/release/orca]
+    python3 scripts/eval/mcp_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ def free_port() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-mcp-probe")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())

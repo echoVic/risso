@@ -16,7 +16,7 @@ The model is the local `mock_provider`, so a workflow agent call really happens 
 nothing. Requires `node` on PATH (the workflow host is a Node process).
 
 Usage:
-    python3 scripts/eval/workflow_probe.py [--binary target/release/orca]
+    python3 scripts/eval/workflow_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -59,7 +59,7 @@ def free_port() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-workflow-probe")
     parser.add_argument("--settle", type=float, default=20.0, help="seconds to let a launched run finish")
     args = parser.parse_args()

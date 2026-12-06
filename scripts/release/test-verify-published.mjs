@@ -116,7 +116,8 @@ if (a[0] === "view") {
   const packageDir = path.join(cwd, "node_modules", "@blade-ai", "orca"), binDir = path.join(cwd, "node_modules", ".bin");
   mkdirSync(packageDir, { recursive: true }); mkdirSync(binDir, { recursive: true });
   writeFileSync(path.join(packageDir, "package.json"), JSON.stringify({ name: "@blade-ai/orca", version }));
-  const bin = path.join(binDir, "orca"); writeFileSync(bin, "#!/bin/sh\\necho orca " + version + "\\n"); chmodSync(bin, 0o755);
+  const name = process.env.ORCA_VERIFY_SCENARIO === "risso-version" ? "risso" : "orca";
+  const bin = path.join(binDir, "orca"); writeFileSync(bin, "#!/bin/sh\\necho " + name + " " + version + "\\n"); chmodSync(bin, 0o755);
 } else process.exit(43);
 `);
 
@@ -133,6 +134,8 @@ if (a[0] === "view") {
   }
   const success = invoke();
   if (!success.ok || !success.output.includes("Published release verified")) throw new Error(`positive verification failed: ${success.output}`);
+  const renamed = invoke("risso-version");
+  if (!renamed.ok || !renamed.output.includes("Published release verified")) throw new Error(`Risso version output was rejected: ${renamed.output}`);
   const reordered = invoke("registry-key-order");
   if (!reordered.ok || !reordered.output.includes("Published release verified")) throw new Error(`registry key order was rejected: ${reordered.output}`);
   // Main may gain commits after the tag, before the check runs or is rerun.

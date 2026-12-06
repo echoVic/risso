@@ -8,7 +8,7 @@ the result through the task tools. This is the L1 surface for delegation, which
 Terminal-Bench barely exercises.
 
 Usage:
-    python3 scripts/eval/subagent_probe.py [--binary target/release/orca]
+    python3 scripts/eval/subagent_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -174,7 +174,7 @@ def verdict(case: dict, result: dict, child_requests: int) -> tuple[str, list[st
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-subagent-probe")
     parser.add_argument("--timeout", type=float, default=180.0)
     args = parser.parse_args()

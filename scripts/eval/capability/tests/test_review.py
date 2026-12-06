@@ -481,7 +481,7 @@ for script in Path('.').rglob('*.py'):
         prepare=item.path.parent/"prepare.py"
         prepare.write_text("from pathlib import Path\nPath('../hidden.txt').write_text('correct')\n")
         item.prepare=prepare
-        musl=self.root/"target/x86_64-unknown-linux-musl/release/orca";musl.parent.mkdir(parents=True);musl.write_bytes(b"offline")
+        musl=self.root/"target/x86_64-unknown-linux-musl/release/risso";musl.parent.mkdir(parents=True);musl.write_bytes(b"offline")
         auth=self.root/".orca/auth.json";auth.parent.mkdir();auth.write_text(json.dumps({"DEEPSEEK_API_KEY":"offline-only"}))
         calls=[];real_run=subprocess.run
         def emulate(argv,**kwargs):
@@ -521,7 +521,7 @@ for script in Path('.').rglob('*.py'):
         (item.fixture/"verify.py").write_text("from pathlib import Path\nraise SystemExit(0 if Path('result.txt').read_text() == 'correct' else 9)\n")
         (item.fixture/"expected.txt").write_text("correct")
         (item.fixture/"result.txt").write_text("wrong")
-        musl=self.root/"target/x86_64-unknown-linux-musl/release/orca";musl.parent.mkdir(parents=True);musl.write_bytes(b"offline")
+        musl=self.root/"target/x86_64-unknown-linux-musl/release/risso";musl.parent.mkdir(parents=True);musl.write_bytes(b"offline")
         auth=self.root/".orca/auth.json";auth.parent.mkdir();auth.write_text(json.dumps({"DEEPSEEK_API_KEY":"offline-only"}))
         calls=[];real_run=subprocess.run
         def emulate(argv,**kwargs):

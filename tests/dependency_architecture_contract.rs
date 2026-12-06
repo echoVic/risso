@@ -98,7 +98,7 @@ fn cargo_metadata_enforces_binary_and_library_target_ownership() {
     let runtime = package(&metadata, "orca-runtime");
     let tui = package(&metadata, "orca-tui");
 
-    assert!(Path::new(target_source(root, "bin", "orca")).ends_with("src/main.rs"));
+    assert!(Path::new(target_source(root, "bin", "risso")).ends_with("src/main.rs"));
     assert!(
         Path::new(target_source(runtime, "lib", "orca_runtime"))
             .ends_with("crates/orca-runtime/src/lib.rs")

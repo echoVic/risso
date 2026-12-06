@@ -7348,7 +7348,7 @@ fn native_runtime_preview_and_provider_schema_use_canonical_ids_before_approval(
             .env("ORCA_HOME", live.directory.path().join("native-orca-home"))
             .env(
                 "ORCA_CU_DRIVER_EXE",
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/orca"),
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/risso"),
             )
             .output()
             .unwrap();

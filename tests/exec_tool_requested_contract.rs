@@ -191,7 +191,7 @@ fn exec_deepseek_requested_events_report_canonical_action_and_target() {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let mut endpoint = ScriptedEndpoint::start();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(cwd.path())
         .env("ORCA_HOME", home.path())
         .env("ORCA_API_KEY", "local-contract-fixture")

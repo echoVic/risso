@@ -18,7 +18,7 @@ Build a static musl binary first, then mount it into containers:
 # Build static Linux binary (one-time, ~7 min)
 docker run --rm -v "$(pwd):/src" -w /src \
   messense/rust-musl-cross:x86_64-musl \
-  cargo build --release --target x86_64-unknown-linux-musl --bin orca
+  cargo build --release --target x86_64-unknown-linux-musl --bin risso
 
 # Remove what earlier runs left behind (see below)
 scripts/eval/reap_harbor.sh

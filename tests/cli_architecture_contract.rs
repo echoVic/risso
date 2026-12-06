@@ -1,7 +1,7 @@
 use std::process::Command;
 
 fn run_orca(argument: &str) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_orca"))
+    Command::new(env!("CARGO_BIN_EXE_risso"))
         .arg(argument)
         .output()
         .expect("run Orca binary")
@@ -52,7 +52,7 @@ fn root_binary_reports_the_workspace_package_version() {
         String::from_utf8(output.stdout)
             .expect("version is UTF-8")
             .trim(),
-        format!("orca {}", env!("CARGO_PKG_VERSION"))
+        format!("risso {}", env!("CARGO_PKG_VERSION"))
     );
 }
 
@@ -65,7 +65,7 @@ fn invalid_protocol_and_mode_combinations_fail_before_startup() {
         vec!["--plan", "acp"],
         vec!["--mode", "plan", "doctor"],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+        let output = Command::new(env!("CARGO_BIN_EXE_risso"))
             .args(&args)
             .output()
             .unwrap();
@@ -110,7 +110,7 @@ fn conflicting_exec_resume_options_fail_without_printing_credentials() {
             "inspect",
         ],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+        let output = Command::new(env!("CARGO_BIN_EXE_risso"))
             .args(&args)
             .output()
             .unwrap();

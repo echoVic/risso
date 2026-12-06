@@ -146,27 +146,27 @@ jobs:
         include:
           - target: aarch64-apple-darwin
             os: macos-latest
-            binary: orca
+            binary: risso
             archive: tar.gz
           - target: x86_64-apple-darwin
             os: macos-latest
-            binary: orca
+            binary: risso
             archive: tar.gz
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-            binary: orca
+            binary: risso
             archive: tar.gz
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
-            binary: orca
+            binary: risso
             archive: tar.gz
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-            binary: orca.exe
+            binary: risso.exe
             archive: zip
           - target: aarch64-pc-windows-msvc
             os: windows-11-arm
-            binary: orca.exe
+            binary: risso.exe
             archive: zip
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -234,13 +234,13 @@ jobs:
       - name: Smoke the native Windows release binary
         if: runner.os == 'Windows'
         shell: powershell
-        run: '& "target/${{ matrix.target }}/release/orca.exe" --version'
+        run: '& "target/${{ matrix.target }}/release/risso.exe" --version'
       - name: Package
         if: runner.os != 'Windows'
         shell: bash
         run: |
           mkdir -p "dist/orca-${{ matrix.target }}"
-          cp "target/${{ matrix.target }}/release/orca" "dist/orca-${{ matrix.target }}/orca"
+          cp "target/${{ matrix.target }}/release/risso" "dist/orca-${{ matrix.target }}/orca"
           tar -C "dist/orca-${{ matrix.target }}" -czf "dist/orca-${{ matrix.target }}.tar.gz" orca
           shasum -a 256 "dist/orca-${{ matrix.target }}.tar.gz" > "dist/orca-${{ matrix.target }}.tar.gz.sha256"
       - name: Package Windows
@@ -250,9 +250,9 @@ jobs:
           $stage = "dist/orca-${{ matrix.target }}"
           $archive = "dist/orca-${{ matrix.target }}.zip"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/orca.exe" "$stage/orca.exe"
-          Copy-Item "target/${{ matrix.target }}/release/orca-windows-runner.exe" "$stage/orca-windows-runner.exe"
-          Copy-Item "target/${{ matrix.target }}/release/orca-windows-sandbox-setup.exe" "$stage/orca-windows-sandbox-setup.exe"
+          Copy-Item "target/${{ matrix.target }}/release/risso.exe" "$stage/orca.exe"
+          Copy-Item "target/${{ matrix.target }}/release/risso-windows-runner.exe" "$stage/orca-windows-runner.exe"
+          Copy-Item "target/${{ matrix.target }}/release/risso-windows-sandbox-setup.exe" "$stage/orca-windows-sandbox-setup.exe"
           Copy-Item "LICENSE" "$stage/LICENSE"
           Compress-Archive -Path "$stage/*" -DestinationPath $archive -Force
           $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()

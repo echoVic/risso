@@ -20,7 +20,7 @@ fn read_file_emits_tool_request_and_completed_events() {
     let temp_dir = make_temp_workspace("read-file");
     fs::write(temp_dir.join("note.txt"), "orca read fixture\n").expect("write fixture");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -57,7 +57,7 @@ fn read_file_emits_tool_request_and_completed_events() {
 #[test]
 fn git_status_emits_completed_tool_event() {
     let _guard = tool_cli_test_guard();
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -92,7 +92,7 @@ fn grep_emits_completed_tool_event_with_matches() {
     )
     .expect("write grep fixture");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         // The built-in grep must remain usable on a native Windows install
         // without requiring ripgrep to be present on PATH.
         .env("PATH", "")
@@ -131,7 +131,7 @@ fn grep_emits_completed_tool_event_with_matches() {
 #[test]
 fn suggest_bash_is_denied_or_fails_closed_without_a_sandbox() {
     let _guard = tool_cli_test_guard();
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -180,7 +180,7 @@ fn suggest_bash_is_denied_or_fails_closed_without_a_sandbox() {
 fn full_auto_allows_bash_tool() {
     let _guard = tool_cli_test_guard();
     let home = make_temp_workspace("bash-home");
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
         .args([
             "exec",
@@ -225,7 +225,7 @@ fn full_auto_allows_bash_tool() {
 fn full_auto_bash_tool_events_include_shell_task_lifecycle() {
     let _guard = tool_cli_test_guard();
     let home = make_temp_workspace("bash-lifecycle-home");
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
         .args([
             "exec",
@@ -262,7 +262,7 @@ fn full_auto_bash_persists_runtime_shell_task_record() {
     let _guard = tool_cli_test_guard();
     let workspace = make_temp_workspace("bash-shell-task");
     let home = make_temp_workspace("bash-shell-task-home");
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
         .args([
             "exec",
@@ -340,7 +340,7 @@ output_truncation = { mode = "tokens", limit = 12 }
     )
     .expect("write config");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
         .args([
             "exec",
@@ -428,7 +428,7 @@ command = "printf '%s' '{\"action\":\"modify\",\"modified_target\":\"printf sani
     )
     .expect("write config");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
         .args([
             "exec",
@@ -472,7 +472,7 @@ command = "printf '%s' '{\"action\":\"deny\",\"reason\":\"blocked by hook\"}'"
     )
     .expect("write config");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
         .args([
             "exec",
@@ -517,7 +517,7 @@ fn full_auto_bash_writes_outside_workspace() {
             .as_nanos()
     ));
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -564,7 +564,7 @@ fn request_permissions_grants_bash_write_root_for_current_turn() {
         output_file.display()
     );
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -627,7 +627,7 @@ fn auto_edit_allows_edit_tool() {
     let file_path = temp_dir.join("note.txt");
     fs::write(&file_path, "hello orca\n").expect("write fixture");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -662,7 +662,7 @@ fn suggest_denies_edit_in_jsonl_mode() {
     let file_path = temp_dir.join("note.txt");
     fs::write(&file_path, "hello orca\n").expect("write fixture");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -690,7 +690,7 @@ fn suggest_denies_edit_in_jsonl_mode() {
 #[test]
 fn update_plan_emits_plan_updated_event() {
     let _guard = tool_cli_test_guard();
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -735,7 +735,7 @@ fn update_plan_emits_plan_updated_event() {
 fn malformed_update_plan_is_schema_failed_and_can_be_retried() {
     let _guard = tool_cli_test_guard();
     let temp = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .args([
             "exec",
@@ -832,7 +832,7 @@ fn external_tool_descriptor_runs_from_orca_tools_dir() {
     )
     .expect("write descriptor");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
         .args([
             "exec",

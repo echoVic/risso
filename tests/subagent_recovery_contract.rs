@@ -357,7 +357,7 @@ fn read_request(stream: &TcpStream) -> io::Result<Value> {
 }
 
 fn run_cli(home: &Path, cwd: &Path, endpoint: &str, extra: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     command
         .current_dir(cwd)
         .env("ORCA_HOME", home)

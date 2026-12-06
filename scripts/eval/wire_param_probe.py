@@ -16,7 +16,7 @@ The provider is local (`mock_provider.py`) and marker-matched (`MOCK_WATCH`), so
 suite asserts what the model actually received, not what the server claimed.
 
 Usage:
-    python3 scripts/eval/wire_param_probe.py [--binary target/release/orca]
+    python3 scripts/eval/wire_param_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -122,7 +122,7 @@ class Server:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-wire-param-probe")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())

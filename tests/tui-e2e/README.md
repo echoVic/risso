@@ -30,10 +30,10 @@ No API key is required for the default suites.
 ## Run
 
 ```sh
-cargo build --locked --bin orca
-ORCA_BIN=target/debug/orca tests/tui-e2e/orca-smoke.sh      # 25 checks
-ORCA_BIN=target/debug/orca tests/tui-e2e/orca-extended.sh   # 44 checks
-LIVE=1 ORCA_API_KEY=sk-... ORCA_BIN=target/debug/orca tests/tui-e2e/orca-extended.sh
+cargo build --locked --bin risso
+ORCA_BIN=target/debug/risso tests/tui-e2e/orca-smoke.sh      # 25 checks
+ORCA_BIN=target/debug/risso tests/tui-e2e/orca-extended.sh   # 44 checks
+LIVE=1 ORCA_API_KEY=sk-... ORCA_BIN=target/debug/risso tests/tui-e2e/orca-extended.sh
 ```
 
 Both scripts exit non-zero on failure, print one `PASS`/`FAIL` line per check,

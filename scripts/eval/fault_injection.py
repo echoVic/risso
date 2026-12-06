@@ -7,7 +7,7 @@ whether the recovery behaviour matches the documented contract. This is the L1
 aimed at the failure classes that cost whole Terminal-Bench trials.
 
 Usage:
-    python3 scripts/eval/fault_injection.py [--binary target/release/orca]
+    python3 scripts/eval/fault_injection.py [--binary target/release/risso]
                                             [--out jobs/eval-fault-injection]
 """
 
@@ -256,7 +256,7 @@ def verdict(scenario: dict, result: dict, attempts: int) -> tuple[str, list[str]
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-fault-injection")
     parser.add_argument("--timeout", type=float, default=180.0)
     args = parser.parse_args()

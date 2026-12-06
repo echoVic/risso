@@ -9,7 +9,7 @@ guards against; the injection cases also assert that shell metacharacters in a
 prompt never execute.
 
 Usage:
-    python3 scripts/eval/prompt_contract.py [--binary target/release/orca]
+    python3 scripts/eval/prompt_contract.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -112,7 +112,7 @@ def run_case(binary: str, port: int, case: dict, timeout: float, out_dir: Path) 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-prompt-contract")
     parser.add_argument("--timeout", type=float, default=120.0)
     args = parser.parse_args()

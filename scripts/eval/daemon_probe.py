@@ -6,7 +6,7 @@ workspace scoping, a real prompt through a daemon-owned session, refusal paths
 and socket cleanup across a restart.
 
 Usage:
-    python3 scripts/eval/daemon_probe.py [--binary target/release/orca]
+    python3 scripts/eval/daemon_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -200,7 +200,7 @@ def acp_permission_round(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-daemon-probe")
     parser.add_argument("--timeout", type=float, default=90.0)
     args = parser.parse_args()

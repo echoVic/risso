@@ -13,7 +13,7 @@ struct Driver {
 
 impl Driver {
     fn start(home: &std::path::Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_orca"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_risso"))
             .arg("computer-use-driver")
             .env("ORCA_HOME", home)
             .stdin(Stdio::piped())

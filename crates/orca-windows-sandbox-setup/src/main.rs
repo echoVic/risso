@@ -189,7 +189,7 @@ fn handle(_request: SetupRequest) -> SetupResponse {
         ok: false,
         receipt: None,
         removed: false,
-        error: Some("orca-windows-sandbox-setup is only available on Windows".to_string()),
+        error: Some("risso-windows-sandbox-setup is only available on Windows".to_string()),
     }
 }
 

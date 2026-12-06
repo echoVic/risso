@@ -17,7 +17,7 @@ status in the event stream:
 | `--max-tool-calls 0` | 4 | `stopped` |
 
 Usage:
-    python3 scripts/eval/exit_code_probe.py [--binary target/release/orca]
+    python3 scripts/eval/exit_code_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -47,7 +47,7 @@ def free_port() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-exit-code-probe")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
@@ -137,7 +137,7 @@ def main() -> int:
         if (musl_dir / "orca").exists():
             script = (
                 "apk add --no-cache bubblewrap >/dev/null 2>&1; mkdir -p /work /tmp/orca-home; "
-                "cd /work; /mnt/orca exec --mode suggest --output-format jsonl --no-history -- "
+                "cd /work; /mnt/risso exec --mode suggest --output-format jsonl --no-history -- "
                 f"'FIMODE=tool_script FITOOL=cmd FICMD64={CMD}'"
             )
             denied = subprocess.run(

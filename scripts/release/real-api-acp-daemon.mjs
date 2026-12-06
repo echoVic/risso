@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-const bin = path.resolve(process.argv[2] ?? "target/debug/orca");
+const bin = path.resolve(process.argv[2] ?? "target/debug/risso");
 const timeoutMs = 180_000;
 const projectionKey = "orca.dev/projection";
 const children = new Set();

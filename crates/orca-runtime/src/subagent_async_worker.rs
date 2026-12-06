@@ -16,6 +16,8 @@ use orca_platform::process::ProcessJob;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
+#[cfg(any(windows, test))]
+use orca_core::brand::{COMMAND_NAME, LEGACY_COMMAND_NAME};
 use orca_core::cancel::CancelToken;
 use orca_core::capability::CapabilitySet;
 use orca_core::config::RunConfig;
@@ -1761,6 +1763,14 @@ fn spawn_async_subagent_worker(
     }
 }
 
+#[cfg(any(windows, test))]
+fn windows_helper_path(dir: &Path, stem: &str) -> Option<PathBuf> {
+    [COMMAND_NAME, LEGACY_COMMAND_NAME]
+        .into_iter()
+        .map(|name| dir.join(format!("{name}-{stem}.exe")))
+        .find(|path| path.is_file())
+}
+
 #[cfg(windows)]
 fn spawn_async_subagent_worker_via_runner(
     current_exe: &Path,
@@ -1773,13 +1783,13 @@ fn spawn_async_subagent_worker_via_runner(
     let executable_dir = current_exe
         .parent()
         .ok_or_else(|| "orca executable has no installation directory".to_string())?;
-    let runner = executable_dir.join("orca-windows-runner.exe");
-    if !runner.is_file() {
-        return Err(format!(
-            "Windows runner is missing beside the installed Orca executable: {}",
-            runner.display()
-        ));
-    }
+    let runner = windows_helper_path(executable_dir, "windows-runner").ok_or_else(|| {
+        let expected = executable_dir.join(format!("{COMMAND_NAME}-windows-runner.exe"));
+        format!(
+            "Windows runner is missing beside the installed Risso executable: {}",
+            expected.display()
+        )
+    })?;
     let request = WindowsRunnerLaunchRequest {
         version: WINDOWS_RUNNER_PROTOCOL_VERSION,
         program: current_exe.to_string_lossy().into_owned(),
@@ -2017,6 +2027,18 @@ mod adoption_tests {
         assert_eq!(waits, 2);
         assert_eq!(opens, 1);
     }
+}
+
+#[cfg(test)]
+#[rustfmt::skip]
+#[test]
+fn windows_helpers_prefer_the_risso_name_and_fall_back() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(windows_helper_path(dir.path(), "windows-runner"), None);
+    std::fs::write(dir.path().join("orca-windows-runner.exe"), b"").unwrap();
+    assert_eq!(windows_helper_path(dir.path(), "windows-runner"), Some(dir.path().join("orca-windows-runner.exe")));
+    std::fs::write(dir.path().join("risso-windows-runner.exe"), b"").unwrap();
+    assert_eq!(windows_helper_path(dir.path(), "windows-runner"), Some(dir.path().join("risso-windows-runner.exe")));
 }
 
 #[cfg(all(test, unix))]

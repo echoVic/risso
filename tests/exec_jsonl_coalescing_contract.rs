@@ -130,7 +130,7 @@ fn run_exec(format: &str, failures: usize) -> String {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let mut endpoint = ScriptedEndpoint::start(failures);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(cwd.path())
         .env("ORCA_HOME", home.path())
         .env("ORCA_API_KEY", "local-contract-fixture")

@@ -75,7 +75,7 @@ impl Fixture {
     }
 
     fn command(&self) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
         command
             .env("ORCA_HOME", &self.home)
             .env_remove("ORCA_API_KEY")

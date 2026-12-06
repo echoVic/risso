@@ -32,7 +32,7 @@ fn yolo_runs_a_host_shell_without_approval_despite_suggest_config() {
         marker.display()
     );
     for args in [vec!["exec", "--yolo"], vec!["--yolo", "exec"]] {
-        let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+        let output = Command::new(env!("CARGO_BIN_EXE_risso"))
             .env("ORCA_HOME", home.path())
             .env("ORCA_MODE", "suggest")
             .env_remove("ORCA_SHELL")
@@ -71,7 +71,7 @@ fn yolo_resumes_a_saved_suggest_session_with_host_access() {
         orca_core::config::folder_trust::TrustLevel::Trusted,
     )
     .expect("trust workspace");
-    let seed = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let seed = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
         .env_remove("ORCA_SHELL")
         .args(["exec", "--provider", "mock", "--mode", "suggest", "--cwd"])
@@ -85,7 +85,7 @@ fn yolo_resumes_a_saved_suggest_session_with_host_access() {
         "{SHELL_CALL_WAITING_FOR_ITS_COMMAND} echo RESUMED_HOST_ACCESS > \"{}\"",
         marker.display()
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
         .env("ORCA_MODE", "suggest")
         .env_remove("ORCA_SHELL")
@@ -125,7 +125,7 @@ fn yolo_preserves_an_explicit_shell_deny_rule() {
         "[[permissions.rules]]\ntool = \"bash\"\npattern = \"echo *\"\ndecision = \"deny\"\n",
     )
     .expect("deny rule");
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
         .env_remove("ORCA_SHELL")
         .args(["exec", "--yolo", "--output-format", "jsonl"])
@@ -148,7 +148,7 @@ fn yolo_preserves_an_explicit_shell_deny_rule() {
 
 #[test]
 fn suggest_denies_write_in_jsonl_mode() {
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -188,7 +188,7 @@ fn auto_edit_allows_sandboxed_shell_in_jsonl_mode() {
         return;
     }
     let home = TempDir::new().expect("temp home");
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
         .args([
             "exec",
@@ -243,7 +243,7 @@ decision = "allow"
         orca_core::config::folder_trust::TrustLevel::Trusted,
     )
     .expect("trust approval contract workspace");
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
         .args([
             "exec",
@@ -285,7 +285,7 @@ decision = "deny"
     )
     .expect("write config");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
         .args([
             "exec",

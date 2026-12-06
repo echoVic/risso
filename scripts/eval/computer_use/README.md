@@ -2,10 +2,10 @@
 
 Run the same S1–S8 and M1–M7 prompts before and after a change. Python uses only
 the standard library; run it in isolated mode (`python3 -I`). Requires macOS,
-tmux, Xcode command-line tools (`swiftc`), and `target/release/orca`.
+tmux, Xcode command-line tools (`swiftc`), and `target/release/risso`.
 
 ```sh
-env -u NODE_OPTIONS cargo build --release --locked --bin orca
+env -u NODE_OPTIONS cargo build --release --locked --bin risso
 python3 -I -m unittest discover -s scripts/eval/computer_use -p 'test_*.py'
 python3 -I scripts/eval/computer_use/run.py --dry-run --out /tmp/orca-cu-dry-01
 ```

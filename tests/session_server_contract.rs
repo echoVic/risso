@@ -118,7 +118,7 @@ impl OrcaCommand {
 }
 
 fn orca_command() -> OrcaCommand {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     let home = tempfile::Builder::new()
         .prefix("orca-server-contract-")
         .tempdir()

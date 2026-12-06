@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ORCA_BIN="${ORCA_BIN:-$ROOT_DIR/target/debug/orca}"
+ORCA_BIN="${ORCA_BIN:-$ROOT_DIR/target/debug/risso}"
 ORCA_MODEL="${ORCA_MODEL:-deepseek-flash}"
 ORCA_EVAL_LIMIT="${ORCA_EVAL_LIMIT:-18000}"
 ORCA_EVAL_ROWS="${ORCA_EVAL_ROWS:-700}"
@@ -12,7 +12,7 @@ ORCA_EVAL_KEEP_DIR="${ORCA_EVAL_KEEP_DIR:-1}"
 
 if [[ ! -x "$ORCA_BIN" ]]; then
   echo "orca binary not found or not executable: $ORCA_BIN" >&2
-  echo "Run: cargo build --bin orca" >&2
+  echo "Run: cargo build --bin risso" >&2
   exit 1
 fi
 

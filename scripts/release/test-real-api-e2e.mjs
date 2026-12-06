@@ -24,7 +24,7 @@ try {
     `#!/bin/sh
 printf 'cargo %s\\n' "$*" >> "${logPath}"
 case "$*" in
-  "build --bin orca") exit 0 ;;
+  "build --bin risso") exit 0 ;;
   "run -p orca-provider --example summary_render_realapi")
     printf '== Acceptance ==\\n'
     printf 'ALL TARGETS MET\\n'
@@ -682,7 +682,7 @@ if (args[0] === "--mode" && args[1] === "server") {
   }
   const stableIdentitySentinel = stableIdentityTokenMatch[0];
   for (const expected of [
-    "cargo build --bin orca",
+    "cargo build --bin risso",
     "cargo run -p orca-provider --example summary_render_realapi",
     "cargo run -p orca-provider --example vision_realapi",
     "cargo run -p orca-runtime --example goal_mode_realapi -- --max-budget 0.01",

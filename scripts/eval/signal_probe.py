@@ -7,7 +7,7 @@ agent. Both currently fail — see issue: signals kill the process outright, lea
 orphans and an unterminated session.
 
 Usage:
-    python3 scripts/eval/signal_probe.py [--binary target/release/orca]
+    python3 scripts/eval/signal_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -43,7 +43,7 @@ def surviving_children() -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-signal-probe")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())

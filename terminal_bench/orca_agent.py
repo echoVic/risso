@@ -24,7 +24,7 @@ from harbor.models.agent.context import AgentContext
 
 ORCA_LOCAL_MUSL_BIN = str(
     Path(__file__).resolve().parent.parent
-    / "target/x86_64-unknown-linux-musl/release/orca"
+    / "target/x86_64-unknown-linux-musl/release/risso"
 )
 
 #: Env vars controlling the execution budget; unset means unlimited.
@@ -227,7 +227,7 @@ class OrcaInstalledAgent(BaseInstalledAgent):
         await self.exec_as_root(
             environment,
             command=(
-                "cp /mnt/orca-bin/orca /usr/local/bin/orca"
+                "cp /mnt/orca-bin/risso /usr/local/bin/orca"
                 " && chmod +x /usr/local/bin/orca"
                 f" && {{ mkdir -p {CA_BUNDLE_DIR} || true; }}"
             ),

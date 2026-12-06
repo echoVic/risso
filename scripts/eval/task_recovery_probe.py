@@ -16,7 +16,7 @@ The second half is a contract lock, not a bug hunt: if orca ever grows
 cross-process task reads, this suite is where that change becomes visible.
 
 Usage:
-    python3 scripts/eval/task_recovery_probe.py [--binary target/release/orca]
+    python3 scripts/eval/task_recovery_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -42,7 +42,7 @@ def free_port() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-task-recovery-probe")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())

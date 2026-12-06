@@ -71,10 +71,10 @@ edition = "2024"
 description = "Orca Agent: a DeepSeek-native terminal coding agent"
 license = "MIT"
 repository = "https://github.com/echoVic/orca-agent"
-default-run = "orca"
+default-run = "risso"
 
 [[bin]]
-name = "orca"
+name = "risso"
 path = "src/main.rs"
 
 [dependencies]

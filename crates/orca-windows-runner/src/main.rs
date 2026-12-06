@@ -260,7 +260,7 @@ fn launch(_request: LaunchRequest) -> LaunchResponse {
         stderr_base64: String::new(),
         stdout_truncated: false,
         stderr_truncated: false,
-        error: Some("orca-windows-runner is only available on Windows".to_string()),
+        error: Some("risso-windows-runner is only available on Windows".to_string()),
     }
 }
 

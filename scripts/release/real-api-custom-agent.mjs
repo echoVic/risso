@@ -6,7 +6,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import os from "node:os";
 import path from "node:path";
 
-const bin = path.resolve(process.argv[2] ?? "target/debug/orca");
+const bin = path.resolve(process.argv[2] ?? "target/debug/risso");
 let root;
 
 async function run(cwd, env, prompt, session) {

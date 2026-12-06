@@ -10,7 +10,7 @@ command that is still alive comes back `running` and is then read to its end
 through the same task.
 
 Usage:
-    python3 scripts/eval/shell_edge_probe.py [--binary target/release/orca]
+    python3 scripts/eval/shell_edge_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -135,7 +135,7 @@ def check_huge_line(calls: list[tuple[str, dict]], cwd: str) -> tuple[list[str],
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-shell-edge")
     parser.add_argument("--timeout", type=float, default=120.0)
     args = parser.parse_args()

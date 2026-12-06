@@ -33,7 +33,7 @@ fn tui_defaults_to_full_access_and_preserves_the_mode_when_resuming() {
         } else {
             "default.txt"
         });
-        let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
         command
             .env_remove("ORCA_SHELL")
             .env_remove("ORCA_MODE")
@@ -93,7 +93,7 @@ fn tui_resume_preserves_saved_suggest_despite_the_full_access_default() {
     std::fs::write(home.path().join("config.toml"), "mode = \"suggest\"\n").unwrap();
     record_suggest_with_model_settings(home.path(), cwd.path());
     std::fs::remove_file(home.path().join("config.toml")).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     command
         .env_remove("ORCA_MODE")
         .args(["--continue", "--provider", "mock", "--cwd"])
@@ -136,7 +136,7 @@ fn tui_yolo_resumes_with_full_auto_without_a_mode_confirmation() {
     .expect("trust workspace");
     record_suggest_with_model_settings(home.path(), cwd.path());
     let marker = outside.path().join("tui-yolo.txt");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     command
         .env_remove("ORCA_SHELL")
         .args(["--yolo", "--continue", "--provider", "mock", "--cwd"])
@@ -179,7 +179,7 @@ fn exec_yolo_overrides_saved_runtime_settings_on_resume() {
     std::fs::write(home.path().join("config.toml"), "mode = \"suggest\"\n").unwrap();
     record_suggest_with_model_settings(home.path(), cwd.path());
     let marker = outside.path().join("exec-yolo-settings.txt");
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env_remove("ORCA_SHELL")
         .env("ORCA_HOME", home.path())
         .args([
@@ -216,7 +216,7 @@ fn exec_yolo_overrides_saved_runtime_settings_on_resume() {
 }
 
 fn record_suggest_with_model_settings(home: &std::path::Path, cwd: &std::path::Path) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     command
         .env_remove("ORCA_MODE")
         .args(["--provider", "mock", "--cwd"])
@@ -3094,7 +3094,7 @@ fn sigtstp_stops_the_tui_under_a_job_control_shell_and_fg_brings_it_back() {
             format!(
                 "sh -c 'printf %s \"$$\" > {}; exec {} --provider mock --cwd {}'\r",
                 pid_file.display(),
-                env!("CARGO_BIN_EXE_orca"),
+                env!("CARGO_BIN_EXE_risso"),
                 cwd.path().display()
             )
             .as_bytes(),
@@ -3959,7 +3959,7 @@ fn review_editor_command(
         "fixture",
     ]);
     std::fs::write(cwd.path().join("notes.txt"), "new line\n").unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     command
         .args(["--provider", "mock", "--cwd"])
         .arg(cwd.path())
@@ -4109,7 +4109,7 @@ fn assert_review_editor_ctrl_z(wrapped: bool) {
     let pid_file = cwd.path().join(".git/orca.pid");
     process.write(format!(
         "sh -c 'printf %s \"$$\" > {}; unset VISUAL; export EDITOR={}; exec {} --provider mock --cwd {}'\r",
-        pid_file.display(), cwd.path().join(".git/edit").display(), env!("CARGO_BIN_EXE_orca"), cwd.path().display()
+        pid_file.display(), cwd.path().join(".git/edit").display(), env!("CARGO_BIN_EXE_risso"), cwd.path().display()
     ).as_bytes()).unwrap();
     open_editor_review(&mut process, &mut output);
     let orca = std::fs::read_to_string(pid_file)
@@ -4843,7 +4843,7 @@ fn tui_schedule_lists_a_saved_alarm_after_launch_resume() {
     );
     process.close_io_and_join();
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     command
         .args(["--provider", "mock", "--cwd"])
         .arg(cwd.path())
@@ -4907,7 +4907,7 @@ fn complete_setup(home: &std::path::Path, cwd: &std::path::Path) {
 }
 
 fn launch_resume_picker(home: &std::path::Path, cwd: &std::path::Path) -> PtyProcess {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     command
         .args(["--provider", "mock", "--cwd"])
         .arg(cwd)
@@ -5163,7 +5163,7 @@ impl PtyProcess {
         cwd: &std::path::Path,
         selector: &str,
     ) -> io::Result<Self> {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
         command.args(["--provider", "mock", "--cwd"]).arg(cwd);
         command.args(["--resume", selector]);
         Self::spawn_command(command, home)
@@ -5185,7 +5185,7 @@ impl PtyProcess {
         model: Option<&str>,
         prompt: &str,
     ) -> io::Result<Self> {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
         command.args(["--provider", "mock", "--cwd"]).arg(cwd);
         if let Some(model) = model {
             command.args(["--model", model]);
@@ -5199,7 +5199,7 @@ impl PtyProcess {
 
     /// `orca` in `cwd` with no prompt, as a user opens it.
     fn spawn_without_prompt(home: &std::path::Path, cwd: &std::path::Path) -> io::Result<Self> {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
         command.args(["--provider", "mock", "--cwd"]).arg(cwd);
         Self::spawn_command(command, home)
     }

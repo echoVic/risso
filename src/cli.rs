@@ -5,9 +5,9 @@ use orca_core::approval_types::ApprovalMode;
 use orca_core::config::{OutputFormat, ProviderKind};
 
 #[derive(Debug, Parser)]
-#[command(name = "orca")]
+#[command(name = "risso")]
 #[command(version)]
-#[command(about = "Orca Agent: a DeepSeek-native terminal coding agent.")]
+#[command(about = "Risso: a DeepSeek-native terminal coding agent.")]
 pub struct Cli {
     /// Resume a saved conversation in TUI mode; omit the selector to open the picker.
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
@@ -296,7 +296,7 @@ impl From<MigrateArgs> for orca_runtime::command::migrate::MigrateRequest {
 
 #[derive(Debug, Parser)]
 #[command(
-    override_usage = "orca exec [OPTIONS] [PROMPT]...\n       orca exec [OPTIONS] <COMMAND> [ARGS]"
+    override_usage = "risso exec [OPTIONS] [PROMPT]...\n       risso exec [OPTIONS] <COMMAND> [ARGS]"
 )]
 struct ExecArgs {
     /// Resume a saved conversation as a non-interactive session.
@@ -1199,7 +1199,7 @@ impl From<SubagentWorkerArgs> for orca_runtime::command::launch::SubagentWorkerL
 pub fn run() -> i32 {
     let mut cli = Cli::parse();
     if let Err(message) = cli.normalize_options() {
-        eprintln!("orca: {message}");
+        eprintln!("risso: {message}");
         return 2;
     }
 
@@ -1356,7 +1356,7 @@ pub fn run() -> i32 {
                     0
                 }
                 Err(error) => {
-                    eprintln!("orca: {error}");
+                    eprintln!("risso: {error}");
                     1
                 }
             }
@@ -1377,7 +1377,7 @@ pub fn run() -> i32 {
         Some(Command::Exec(args)) => match args.into_request() {
             Ok(request) => orca_runtime::command::exec::run(request),
             Err(message) => {
-                eprintln!("orca: {message}");
+                eprintln!("risso: {message}");
                 1
             }
         },
@@ -1412,7 +1412,7 @@ pub fn run() -> i32 {
             match orca_runtime::command::launch::prepare_interactive(request) {
                 Ok(config) => orca_tui::cli::run(config),
                 Err(error) => {
-                    eprintln!("orca: {error}");
+                    eprintln!("risso: {error}");
                     1
                 }
             }
@@ -1430,7 +1430,7 @@ fn local_result(result: std::io::Result<()>) -> i32 {
     match result {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("orca: {error}");
+            eprintln!("risso: {error}");
             1
         }
     }
@@ -2364,14 +2364,14 @@ mod tests {
 
     #[test]
     fn bare_mcp_requires_a_subcommand() {
-        let error = Cli::try_parse_from(["orca", "mcp"]).expect_err("bare mcp must fail");
+        let error = Cli::try_parse_from(["risso", "mcp"]).expect_err("bare mcp must fail");
         assert_eq!(
             error.kind(),
             clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand,
             "unexpected error kind: {error}"
         );
         assert!(
-            error.to_string().contains("Usage: orca mcp <COMMAND>"),
+            error.to_string().contains("Usage: risso mcp <COMMAND>"),
             "expected usage in output: {error}"
         );
     }

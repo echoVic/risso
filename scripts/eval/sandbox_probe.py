@@ -30,7 +30,7 @@ def doctor_from(
     install = "apk add --no-cache bubblewrap >/dev/null 2>&1; " if install_bwrap else ""
     command = (
         f"{install}mkdir -p /work; cd {cwd}; "
-        f"/mnt/orca doctor --format json 2>/dev/null"
+        f"/mnt/risso doctor --format json 2>/dev/null"
     )
     result = subprocess.run(
         [
@@ -69,7 +69,7 @@ def main() -> int:
     )
     args = parser.parse_args()
     binary_dir = Path(args.binary).resolve()
-    if not (binary_dir / "orca").exists():
+    if not (binary_dir / "risso").exists():
         print(f"binary not found under {binary_dir}", file=sys.stderr)
         return 2
 

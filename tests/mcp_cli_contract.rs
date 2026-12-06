@@ -332,7 +332,7 @@ impl FinishedProcess {
 /// deadlock the wait; on timeout the child is killed and reaped rather than
 /// left to hang the test.
 fn run_orca(home: &Path, workspace: &Path, args: &[&str]) -> FinishedProcess {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home)
         .current_dir(workspace)
         .args(args)

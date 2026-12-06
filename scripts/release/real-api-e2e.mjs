@@ -28,7 +28,7 @@ const serverResumeSentinel = `ORCA_SERVER_RESUME_OK_${Date.now()}_${process.pid}
 
 function parseArgs(argv) {
   const args = {
-    orcaBin: path.join(repoRoot, "target", "debug", "orca"),
+    orcaBin: path.join(repoRoot, "target", "debug", "risso"),
     maxBudget: "0.02",
     timeoutMs: 180000,
     skipBuild: false,
@@ -118,7 +118,7 @@ function runBuild(args) {
     return;
   }
 
-  run("cargo", ["build", "--bin", "orca"], { timeoutMs: args.timeoutMs });
+  run("cargo", ["build", "--bin", "risso"], { timeoutMs: args.timeoutMs });
   console.log("Build verified");
 }
 

@@ -25,7 +25,7 @@ fn workflow_run_command_executes_script() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "workflow",
             "run",
@@ -58,7 +58,7 @@ fn workflow_run_named_script_resolves_project_workflow() {
     .unwrap();
     trust_project(&home, temp.path());
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
         .args([
             "workflow",
@@ -89,7 +89,7 @@ fn disable_workflows_setting_blocks_launch() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", temp.path())
         .args(["workflow", "run", script.to_str().unwrap()])
         .output()
@@ -109,7 +109,7 @@ fn workflow_list_and_show_inspect_persisted_runs() {
     )
     .unwrap();
 
-    let run = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let run = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", temp.path().join("home"))
         .args([
@@ -131,7 +131,7 @@ fn workflow_list_and_show_inspect_persisted_runs() {
 
     wait_for_workflow_terminal_status(temp.path(), Some(&home), task_id);
 
-    let list = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let list = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
         .args(["workflow", "list"])
@@ -147,7 +147,7 @@ fn workflow_list_and_show_inspect_persisted_runs() {
     assert_eq!(runs[0]["workflowName"], "audit");
     assert_eq!(runs[0]["status"], "completed");
 
-    let show = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let show = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
         .args(["workflow", "show", task_id])
@@ -173,7 +173,7 @@ fn workflow_source_command_prints_saved_workflow_source() {
     fs::write(&script, source).unwrap();
     trust_project(&home.join(".orca"), temp.path());
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("HOME", &home)
         .env("ORCA_HOME", home.join(".orca"))
@@ -215,7 +215,7 @@ fn workflow_run_returns_before_slow_workflow_completes() {
     .unwrap();
 
     let started = Instant::now();
-    let run = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let run = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
         .args([
@@ -276,7 +276,7 @@ fn workflow_stop_requests_real_background_stop() {
     )
     .unwrap();
 
-    let run = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let run = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
         .args([
@@ -298,7 +298,7 @@ fn workflow_stop_requests_real_background_stop() {
     // task while the first model call is still streaming.
     wait_until_active(temp.path(), Some(&home), task_id);
 
-    let stop = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let stop = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
         .args(["workflow", "stop", task_id])
@@ -335,7 +335,7 @@ fn workflow_pause_resume_and_clone_control_persisted_run() {
     )
     .unwrap();
 
-    let run = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let run = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
         .args([
@@ -358,7 +358,7 @@ fn workflow_pause_resume_and_clone_control_persisted_run() {
     // before its worker reaches the pause barrier, allowing an immediate resume
     // to race worker startup on fast Windows runners.
     wait_for_workflow_status(temp.path(), Some(&home), task_id, "running");
-    let pause = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let pause = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
         .args(["workflow", "pause", task_id])
@@ -376,7 +376,7 @@ fn workflow_pause_resume_and_clone_control_persisted_run() {
 
     wait_for_workflow_status(temp.path(), Some(&home), task_id, "paused");
 
-    let list = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let list = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
         .args([
@@ -388,7 +388,7 @@ fn workflow_pause_resume_and_clone_control_persisted_run() {
     let listed: Value = serde_json::from_slice(&list.stdout).unwrap();
     assert_eq!(listed.as_array().unwrap().len(), 1);
 
-    let clone = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let clone = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
         .args(["workflow", "clone", run_id])
@@ -399,7 +399,7 @@ fn workflow_pause_resume_and_clone_control_persisted_run() {
     assert_eq!(cloned["status"], "draft_created");
     assert_eq!(cloned["workflowName"], "pausable");
 
-    let resume = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let resume = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
         .args(["workflow", "resume", run_id])
@@ -435,7 +435,7 @@ fn workflow_restart_commands_launch_from_persisted_run_record() {
     )
     .unwrap();
 
-    let run = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let run = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
         .args([
@@ -465,7 +465,7 @@ fn workflow_restart_commands_launch_from_persisted_run_record() {
     assert_eq!(read_task_lists()["lists"]["audit"][0]["status"], "running");
     fs::create_dir(workspace.join(".risso")).unwrap();
 
-    let restart_failed = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let restart_failed = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
         .args(["workflow", "restart-failed", run_id])
@@ -492,7 +492,7 @@ fn workflow_restart_commands_launch_from_persisted_run_record() {
     assert!(restarted_dir.join("cli-launch.json").is_file());
     assert_eq!(read_task_lists()["lists"]["audit"][0]["status"], "pending");
 
-    let restart_phase = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let restart_phase = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
         .args(["workflow", "restart-phase", run_id, "review"])
@@ -532,7 +532,7 @@ fn workflow_run_resume_from_run_id_rejects_cross_process_cache_resume() {
     )
     .unwrap();
 
-    let run = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let run = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .args([
             "workflow",
@@ -549,7 +549,7 @@ fn workflow_run_resume_from_run_id_rejects_cross_process_cache_resume() {
     let run_id = launched["runId"].as_str().unwrap();
     let task_id = launched["taskId"].as_str().unwrap();
 
-    let resume = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let resume = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .args([
             "workflow",
@@ -577,7 +577,7 @@ fn workflow_run_resume_from_run_id_rejects_cross_process_cache_resume() {
 }
 
 fn workflow_show(cwd: &std::path::Path, home: Option<&std::path::Path>, task_id: &str) -> Value {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     command.current_dir(cwd);
     if let Some(home) = home {
         command.env("ORCA_HOME", home);

@@ -18,7 +18,7 @@ and checks the CLI end to end:
 5. the session owned by a live process is never removed.
 
 Usage:
-    python3 scripts/eval/storage_retention_probe.py [--binary target/release/orca]
+    python3 scripts/eval/storage_retention_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ def free_port() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-storage-retention-probe")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())

@@ -7,7 +7,7 @@ Drives `orca exec` against scripts/eval/mock_provider.py and records what the
 (DEFAULT_YIELD_TIME_MS) and for the cancel/timeout semantics around it.
 
 Usage:
-    python3 scripts/eval/command_contract.py [--binary target/release/orca]
+    python3 scripts/eval/command_contract.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -347,7 +347,7 @@ def verdict(case: dict, result: dict) -> tuple[str, list[str]]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-command-contract")
     parser.add_argument("--timeout", type=float, default=180.0)
     args = parser.parse_args()

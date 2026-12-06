@@ -413,7 +413,7 @@ with urllib.request.urlopen(urllib.request.Request(os.environ["ORCA_BASE_URL"] +
     def test_docker_config_does_not_overwrite_auth_key_offline(self):
         # Capture Docker argv only; no Docker process, provider connection or Cargo execution.
         item = self.load_item(provider="deepseek", image="offline", verify=["true"], execution={"model":"served"})
-        musl = self.root / "target/x86_64-unknown-linux-musl/release/orca"
+        musl = self.root / "target/x86_64-unknown-linux-musl/release/risso"
         musl.parent.mkdir(parents=True); musl.write_bytes(b"fixture binary")
         auth = self.root / ".orca/auth.json"; auth.parent.mkdir(); auth.write_text(json.dumps({"DEEPSEEK_API_KEY":"offline-only"}))
         calls = []

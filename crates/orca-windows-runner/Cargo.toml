@@ -6,7 +6,7 @@ description = "Native Windows process-tree runner for Orca"
 license = "MIT"
 
 [[bin]]
-name = "orca-windows-runner"
+name = "risso-windows-runner"
 path = "src/main.rs"
 
 [dependencies]

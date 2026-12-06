@@ -15,7 +15,7 @@ database plus the TUI's liveness:
   recovery    the store, not the TUI process, owns the goal across a `--continue` restart
 
 Usage:
-    python3 scripts/eval/goal_probe.py [--binary target/release/orca] [--out jobs/eval-goal-probe]
+    python3 scripts/eval/goal_probe.py [--binary target/release/risso] [--out jobs/eval-goal-probe]
 """
 
 from __future__ import annotations
@@ -63,7 +63,7 @@ def goal_state(db: Path) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-goal-probe")
     args = parser.parse_args()
     if shutil.which("tmux") is None:

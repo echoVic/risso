@@ -13,7 +13,7 @@ The runs spend provider credit. Credentials and settings are copied from
 --home into two throwaway Orca homes, so the user's own files are not
 changed.
 
-    python3 scripts/eval/code_mode/run.py --binary target/release/orca \
+    python3 scripts/eval/code_mode/run.py --binary target/release/risso \
         --cwd /path/to/a/checkout --out /tmp/code-mode-eval
 """
 

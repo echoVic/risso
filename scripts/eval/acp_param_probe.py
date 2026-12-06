@@ -12,7 +12,7 @@ This suite checks the **failure** paths an IDE client can actually produce, over
 * The bridge must survive all of it and still serve a valid session afterwards.
 
 Usage:
-    python3 scripts/eval/acp_param_probe.py [--binary target/release/orca]
+    python3 scripts/eval/acp_param_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -107,7 +107,7 @@ def describe(message: dict | None) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-acp-param-probe")
     parser.add_argument("--timeout", type=float, default=60.0)
     args = parser.parse_args()
