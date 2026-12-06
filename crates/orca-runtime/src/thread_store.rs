@@ -22,6 +22,7 @@ pub(crate) use assets::HydrateImages;
 pub use live_thread::LiveThread;
 pub(crate) use local::find_session_path;
 pub(crate) use local::sessions_dir;
+pub(crate) use local::storage_identity_for_path;
 pub use local::{
     JsonlThreadStore, SearchHit, SessionStore, archive_session, compress_session, delete_session,
     list_session_page, list_session_page_in_cwd, list_sessions, list_sessions_with_archived,

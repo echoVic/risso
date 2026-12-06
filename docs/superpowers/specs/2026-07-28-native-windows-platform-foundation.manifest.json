@@ -30,6 +30,24 @@
   ],
   "foundation_exceptions": [
     [
+      "home-migration-legacy-symlink",
+      "crates/orca-runtime/src/home_migration.rs",
+      "unix_std_api",
+      1
+    ],
+    [
+      "home-migration-private-index-snapshot",
+      "crates/orca-runtime/src/home_migration/rewrite.rs",
+      "unix_std_api",
+      1
+    ],
+    [
+      "home-migration-unrelated-link-fixture",
+      "crates/orca-runtime/tests/home_migration.rs",
+      "unix_std_api",
+      1
+    ],
+    [
       "review-unix-editor-group-continue",
       "crates/orca-tui/src/input_runtime.rs",
       "unix_libc_process",

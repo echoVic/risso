@@ -1,0 +1,399 @@
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use serde_json::Value;
+
+use super::{optional, write_private};
+use crate::thread_store::{session_index::DATABASE_FILENAME, storage_identity_for_path};
+
+pub(super) fn rebase(path: &str, from: &Path, to: &Path) -> Option<String> {
+    let rest = Path::new(path).strip_prefix(from).ok()?;
+    let moved = if rest.as_os_str().is_empty() {
+        to.to_path_buf()
+    } else {
+        to.join(rest)
+    };
+    Some(moved.to_string_lossy().into_owned())
+}
+
+/// Rebase string values under `path` in tasks.json. R12 preserves recorded working directories.
+pub(super) fn rebase_json_path_fields(value: &mut Value, from: &Path, to: &Path) -> u64 {
+    match value {
+        Value::Object(map) => map
+            .iter_mut()
+            .map(|(key, item)| match item {
+                Value::String(text) if key == "path" => match rebase(text, from, to) {
+                    Some(moved) => {
+                        *text = moved;
+                        1
+                    }
+                    None => 0,
+                },
+                _ => rebase_json_path_fields(item, from, to),
+            })
+            .sum(),
+        Value::Array(items) => items
+            .iter_mut()
+            .map(|item| rebase_json_path_fields(item, from, to))
+            .sum(),
+        _ => 0,
+    }
+}
+
+pub(super) fn count_session_rows(home: &Path, from: &Path) -> io::Result<u64> {
+    let db = home.join(DATABASE_FILENAME);
+    if optional(db.metadata())?.is_none() {
+        return Ok(0);
+    }
+    let count = |connection: &Connection| -> rusqlite::Result<u64> {
+        let mut statement = connection.prepare("SELECT path FROM sessions")?;
+        let paths = statement.query_map([], |row| row.get::<_, String>(0))?;
+        let mut count = 0;
+        for path in paths {
+            count += u64::from(Path::new(&path?).starts_with(from));
+        }
+        Ok(count)
+    };
+    let read_only = OpenFlags::SQLITE_OPEN_READ_ONLY;
+    // SQLite can create WAL sidecars even on a read-only connection. When a writer
+    // already has both sidecars, read its committed snapshot through SQLite.
+    if db.with_extension("sqlite3-wal").is_file() && db.with_extension("sqlite3-shm").is_file() {
+        return count(&Connection::open_with_flags(&db, read_only).map_err(io::Error::other)?)
+            .map_err(io::Error::other);
+    }
+    // Otherwise use a private copy of the index and any WAL left by a stopped writer.
+    let snapshot = private_snapshot_dir()?;
+    let copy = snapshot.path().join(DATABASE_FILENAME);
+    fs::copy(&db, &copy)?;
+    match fs::copy(
+        db.with_extension("sqlite3-wal"),
+        copy.with_extension("sqlite3-wal"),
+    ) {
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    count(&Connection::open_with_flags(copy, read_only).map_err(io::Error::other)?)
+        .map_err(io::Error::other)
+}
+
+fn private_snapshot_dir() -> io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("risso-migration-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
+pub(super) fn rewrite_session_index(
+    home: &Path,
+    from: &Path,
+    to: &Path,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> io::Result<u64> {
+    let db = home.join(DATABASE_FILENAME);
+    if optional(db.metadata())?.is_none() {
+        return Ok(0);
+    }
+    rewrite_index(&db, from, to, on_progress).map_err(io::Error::other)
+}
+
+fn rewrite_index(
+    db: &Path,
+    from: &Path,
+    to: &Path,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> rusqlite::Result<u64> {
+    let mut connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let rows: Vec<(String, String, String, String, i64)> = transaction
+        .prepare(
+            "SELECT path, storage_identity, session_id, summary_json, updated_at_ms FROM sessions",
+        )?
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    let total = rows.len() as u64;
+    let mut moved = 0;
+    for (index, (old, old_identity, old_session_id, summary, updated_at_ms)) in
+        rows.iter().enumerate()
+    {
+        if let Some(new) = rebase(old, from, to) {
+            // Both spellings can index the same file after an older binary opens it
+            // through the legacy link. Keep the newer cached row, preferring `to` on a tie.
+            let removed = transaction.execute(
+                "DELETE FROM sessions WHERE path = ?1 AND updated_at_ms < ?2",
+                params![new, updated_at_ms],
+            )?;
+            if removed == 0
+                && transaction.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sessions WHERE path = ?1)",
+                    [&new],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                transaction.execute("DELETE FROM sessions WHERE path = ?1", [old])?;
+            } else {
+                let identity = if old_identity.is_empty() {
+                    String::new()
+                } else {
+                    storage_identity_for_path(Path::new(&new))
+                };
+                // Metadata-free sessions use their storage identity as their session ID (R11).
+                let session_id = if !old_identity.is_empty() && old_session_id == old_identity {
+                    &identity
+                } else {
+                    old_session_id
+                };
+                let summary = rewrite_summary(summary, from, to, &identity, session_id);
+                transaction.execute(
+                    "UPDATE sessions SET path = ?1, storage_identity = ?2, session_id = ?3, summary_json = ?4 WHERE path = ?5",
+                    params![new, identity, session_id, summary, old],
+                )?;
+            }
+            moved += 1;
+        }
+        let done = index as u64 + 1;
+        if done.is_multiple_of(100) || done == total {
+            on_progress(done, total);
+        }
+    }
+    transaction.commit()?;
+    Ok(moved)
+}
+
+fn rewrite_summary(
+    summary: &str,
+    from: &Path,
+    to: &Path,
+    identity: &str,
+    session_id: &str,
+) -> String {
+    // Index repair rebuilds summaries that fail to parse.
+    let Ok(Value::Object(mut value)) = serde_json::from_str(summary) else {
+        return summary.to_owned();
+    };
+    // R12 keeps cwd, workspace roots, and additional working directories as recorded.
+    if let Some(new) = value
+        .get("path")
+        .and_then(Value::as_str)
+        .and_then(|path| rebase(path, from, to))
+    {
+        value.insert("path".into(), new.into());
+    }
+    value.insert("storage_identity".into(), identity.into());
+    value.insert("session_id".into(), session_id.into());
+    Value::Object(value).to_string()
+}
+
+fn task_files(home: &Path) -> io::Result<Vec<PathBuf>> {
+    let Some(dirs) = optional(fs::read_dir(home.join("task-sessions")))? else {
+        return Ok(Vec::new());
+    };
+    let mut files = Vec::new();
+    for entry in dirs {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            let path = entry.path().join("tasks.json");
+            if optional(path.symlink_metadata())?.is_some_and(|meta| meta.is_file()) {
+                files.push(path);
+            }
+        }
+    }
+    files.sort_unstable();
+    Ok(files)
+}
+
+fn load_tasks(path: &Path) -> io::Result<Value> {
+    serde_json::from_slice(&fs::read(path)?).map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{}: {error}", path.display()),
+        )
+    })
+}
+
+pub(super) fn count_task_files(home: &Path, from: &Path, to: &Path) -> io::Result<u64> {
+    let mut count = 0;
+    for path in task_files(home)? {
+        let mut tasks = load_tasks(&path)?;
+        count += u64::from(rebase_json_path_fields(&mut tasks, from, to) > 0);
+    }
+    Ok(count)
+}
+
+pub(super) fn rewrite_task_sessions(
+    home: &Path,
+    from: &Path,
+    to: &Path,
+    on_progress: &mut dyn FnMut(u64, u64),
+) -> io::Result<u64> {
+    let files = task_files(home)?;
+    let total = files.len() as u64;
+    let mut changed = 0;
+    for (index, path) in files.into_iter().enumerate() {
+        let mut tasks = load_tasks(&path)?;
+        if rebase_json_path_fields(&mut tasks, from, to) > 0 {
+            write_private(&path, tasks.to_string().as_bytes())?;
+            changed += 1;
+        }
+        on_progress(index as u64 + 1, total);
+    }
+    Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+    use crate::thread_store::{
+        session_index::open_and_initialize_for_test, storage_identity_for_path,
+    };
+    use rusqlite::{Connection, params};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn rebase_moves_paths_under_the_old_home_only() {
+        let from = Path::new("/u/.orca");
+        let to = Path::new("/u/.risso");
+        assert_eq!(
+            rebase("/u/.orca/sessions/a.jsonl", from, to),
+            Some(to.join("sessions/a.jsonl").to_string_lossy().into_owned())
+        );
+        assert_eq!(rebase("/u/.orca", from, to).as_deref(), Some("/u/.risso"));
+        assert_eq!(rebase("/u/.orcanot/x", from, to), None);
+        assert_eq!(rebase("relative/.orca/x", from, to), None);
+        assert_eq!(rebase("/u/.risso/x", from, to), None);
+    }
+
+    #[test]
+    fn json_rewrite_moves_path_fields_only() {
+        let from = Path::new("/u/.orca");
+        let to = Path::new("/u/.risso");
+        let reservation = "operations/turn_1.children.json";
+        let mut value = json!({
+            "task-1": {
+                "budget_reservation": {"id": "b1", "path": from.join(reservation)},
+                "subagent_launch_intent": {"request": {"budget_reservation": {"path": from.join(reservation)}}},
+                "error": "/u/.orca/task-sessions/t1 is locked by another process",
+                "cwd": "/work/project"
+            },
+            "items": [{"path": "/elsewhere/x"}, 3, null]
+        });
+        assert_eq!(rebase_json_path_fields(&mut value, from, to), 2);
+        assert_eq!(
+            value["task-1"]["budget_reservation"]["path"],
+            json!(to.join(reservation))
+        );
+        assert_eq!(
+            value["task-1"]["subagent_launch_intent"]["request"]["budget_reservation"]["path"],
+            json!(to.join(reservation))
+        );
+        assert_eq!(
+            value["task-1"]["error"],
+            "/u/.orca/task-sessions/t1 is locked by another process"
+        );
+        assert_eq!(value["items"][0]["path"], "/elsewhere/x");
+    }
+
+    #[test]
+    fn session_index_rewrite_updates_path_and_identity() {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let account = tempfile::tempdir_in(target).unwrap();
+        let from = account.path().join(".orca");
+        let to = account.path().join(".risso");
+        std::fs::create_dir(&to).unwrap();
+        let db = to.join("sessions-index.sqlite3");
+        let connection = open_and_initialize_for_test(&db).unwrap();
+        let uuid = "e16ab2c1-95c2-472a-a70e-d2d5ce283361";
+        let quarantined = from.join("quarantined.jsonl");
+        let quarantine_identity = storage_identity_for_path(&quarantined);
+        let outside = account.path().join("elsewhere/outside.jsonl");
+        for (path, session_id, identity, health) in [
+            (
+                from.join("a.jsonl"),
+                uuid,
+                storage_identity_for_path(&from.join("a.jsonl")),
+                "healthy",
+            ),
+            (from.join("b.jsonl"), "older", String::new(), "healthy"),
+            (
+                outside.clone(),
+                "outside",
+                storage_identity_for_path(&outside),
+                "healthy",
+            ),
+            (
+                quarantined,
+                quarantine_identity.as_str(),
+                quarantine_identity.clone(),
+                "quarantined",
+            ),
+        ] {
+            let summary = json!({"path": path, "title": "t", "session_id": session_id, "storage_identity": identity});
+            connection.execute(
+                "INSERT INTO sessions (path, session_id, archived, title, created_at_ms, updated_at_ms, summary_json, storage_identity, health)
+                 VALUES (?1, ?2, 0, 't', 1, 1, ?3, ?4, ?5)",
+                params![path.to_string_lossy(), session_id, summary.to_string(), identity, health],
+            ).unwrap();
+        }
+        let row_at = |connection: &Connection, path: &Path| {
+            connection.query_row(
+                "SELECT storage_identity, session_id, summary_json FROM sessions WHERE path = ?1",
+                [path.to_string_lossy()],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
+            ).unwrap()
+        };
+        let outside_before = row_at(&connection, &outside);
+        let mut progress = Vec::new();
+        assert_eq!(
+            rewrite_session_index(&to, &from, &to, &mut |done, total| progress
+                .push((done, total)))
+            .unwrap(),
+            3
+        );
+        assert_eq!(progress.last(), Some(&(4, 4)));
+        assert_eq!(row_at(&connection, &outside), outside_before);
+        let new_quarantine_identity = storage_identity_for_path(&to.join("quarantined.jsonl"));
+        for (name, expected_session, expected_identity) in [
+            (
+                "a.jsonl",
+                uuid,
+                storage_identity_for_path(&to.join("a.jsonl")),
+            ),
+            ("b.jsonl", "older", String::new()),
+            (
+                "quarantined.jsonl",
+                new_quarantine_identity.as_str(),
+                new_quarantine_identity.clone(),
+            ),
+        ] {
+            let path = to.join(name);
+            let (identity, session_id, summary) = row_at(&connection, &path);
+            let summary: Value = serde_json::from_str(&summary).unwrap();
+            assert_eq!(identity, expected_identity);
+            assert_eq!(session_id, expected_session);
+            assert_eq!(summary["path"], json!(path));
+            assert_eq!(summary["title"], "t");
+            assert_eq!(summary["storage_identity"], expected_identity);
+            assert_eq!(summary["session_id"], expected_session);
+        }
+        assert_eq!(
+            rewrite_session_index(&to, &from, &to, &mut |_, _| {}).unwrap(),
+            0
+        );
+    }
+}

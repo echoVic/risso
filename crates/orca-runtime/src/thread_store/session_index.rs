@@ -17,7 +17,7 @@ use super::local::{
 };
 use super::types::{SessionMeta, SessionSummary, StoredSessionHealth, StoredSessionHealthIssue};
 
-const DATABASE_FILENAME: &str = "sessions-index.sqlite3";
+pub(crate) const DATABASE_FILENAME: &str = "sessions-index.sqlite3";
 const SCHEMA_VERSION: i64 = 6;
 const RECENT_SEED_LIMIT: usize = 20;
 const SUMMARY_REFRESH_LIMIT: usize = 8;
@@ -622,6 +622,11 @@ fn open_and_initialize(path: &Path) -> rusqlite::Result<Connection> {
         transaction.commit()?;
     }
     Ok(connection)
+}
+
+#[cfg(test)]
+pub(crate) fn open_and_initialize_for_test(path: &Path) -> rusqlite::Result<Connection> {
+    open_and_initialize(path)
 }
 
 fn read_schema_version(connection: &Connection) -> rusqlite::Result<Option<String>> {

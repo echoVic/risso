@@ -852,6 +852,8 @@ pub fn migration_status() -> MigrationStatus;                       // productio
 pub fn migration_status_in(account_home: &Path, env: &dyn Fn(&str) -> Option<OsString>) -> MigrationStatus;
 pub fn plan(paths: &MigrationPaths) -> std::io::Result<MigrationPlan>;
 pub fn migrate(paths: &MigrationPaths, list: ProcessLister, on_event: &mut dyn FnMut(MigrationEvent)) -> Result<MigrationReport, MigrationError>;
+/// After migration, recreate a missing legacy link and rewrite records still under `from`.
+pub fn repair(paths: &MigrationPaths, list: ProcessLister, on_event: &mut dyn FnMut(MigrationEvent)) -> Result<MigrationReport, MigrationError>;
 pub fn rollback(account_home: &Path, list: ProcessLister, on_event: &mut dyn FnMut(MigrationEvent)) -> Result<MigrationReport, MigrationError>;
 pub fn dismiss(paths: &MigrationPaths) -> std::io::Result<()>;
 pub fn list_system_processes() -> std::io::Result<Vec<(u32, String)>>;

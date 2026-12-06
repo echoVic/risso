@@ -1,0 +1,628 @@
+use std::ffi::OsString;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use orca_core::config::AdditionalWorkingDirectory;
+use orca_runtime::history::create_meta;
+use orca_runtime::home_migration::{
+    DISMISSED_FILE, JOURNAL_FILE, MARKER_FILE, MigrationDirection, MigrationError, MigrationEvent,
+    MigrationPaths, MigrationStatus, MigrationStep, dismiss, list_system_processes, migrate,
+    migration_status_in, plan, repair, rollback,
+};
+use orca_runtime::thread_store::SessionWriter;
+use rusqlite::Connection;
+use serde_json::{Value, json};
+
+const SESSION_FILE: &str = "sessions/2026/12/01/s1.jsonl";
+const TASKS_FILE: &str = "task-sessions/s1/tasks.json";
+const CONTINUATION_FILE: &str = "task-sessions/s1/continuations/c1.json";
+
+fn no_processes() -> io::Result<Vec<(u32, String)>> {
+    Ok(vec![])
+}
+
+fn an_orca_is_running() -> io::Result<Vec<(u32, String)>> {
+    Ok(vec![(4182, "orca".into())])
+}
+
+fn no_env(_: &str) -> Option<OsString> {
+    None
+}
+
+fn account_home() -> tempfile::TempDir {
+    let target = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .unwrap()
+        .join("target");
+    tempfile::tempdir_in(target).unwrap()
+}
+
+fn paths_in(account: &Path) -> MigrationPaths {
+    MigrationPaths {
+        from: account.join(".orca"),
+        to: account.join(".risso"),
+    }
+}
+
+fn write_file(home: &Path, relative: &str, contents: &[u8]) {
+    let file = home.join(relative);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(file, contents).unwrap();
+}
+
+fn add_session(home: &Path, relative: &str, id: &str) {
+    let cwd = home.join("workspace");
+    let mut meta = create_meta(&cwd, "deepseek", None, "Example session");
+    meta.session_id = id.into();
+    meta.additional_working_directories = vec![AdditionalWorkingDirectory {
+        path: home.join("additional"),
+        source: "explicit".into(),
+    }];
+    let mut record = serde_json::to_value(meta).unwrap();
+    record["type"] = json!("session.meta");
+    write_file(home, relative, format!("{record}\n").as_bytes());
+    // Opening the session for append invokes the production index initializer and upsert.
+    SessionWriter::append_to_existing(home.join(relative)).unwrap();
+}
+
+fn task(home: &Path) -> Value {
+    let path = home.join("operations/turn_1.children.json");
+    json!({
+        "budget_reservation": { "path": path },
+        "subagent_launch_intent": {
+            "cwd": home.join("workspace"),
+            "request": { "budget_reservation": { "path": path } }
+        },
+        "error": format!("{} is locked by another process", home.join("task-sessions/s1").display())
+    })
+}
+
+fn fixture(account: &Path) -> MigrationPaths {
+    let paths = paths_in(account);
+    write_file(&paths.from, "config.toml", b"# fixture\n");
+    write_file(&paths.from, "history.jsonl", b"\"prompt\"\n");
+    add_session(&paths.from, SESSION_FILE, "s1");
+    write_file(
+        &paths.from,
+        TASKS_FILE,
+        json!({"task-1": task(&paths.from)}).to_string().as_bytes(),
+    );
+    write_file(
+        &paths.from,
+        CONTINUATION_FILE,
+        json!({"message": format!("Look at {}", paths.from.join("config.toml").display())})
+            .to_string()
+            .as_bytes(),
+    );
+    paths
+}
+
+fn session(home: &Path, id: &str) -> (PathBuf, Value) {
+    let db = Connection::open(home.join("sessions-index.sqlite3")).unwrap();
+    db.query_row(
+        "SELECT path, summary_json FROM sessions WHERE session_id = ?1",
+        [id],
+        |row| {
+            let path: String = row.get(0)?;
+            let summary: String = row.get(1)?;
+            Ok((PathBuf::from(path), serde_json::from_str(&summary).unwrap()))
+        },
+    )
+    .unwrap()
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn assert_paths_match(actual: &MigrationPaths, expected: &MigrationPaths) {
+    assert_eq!(actual.from, expected.from);
+    assert_eq!(actual.to, expected.to);
+}
+
+fn assert_working_directories(summary: &Value, task: &Value, legacy: &Path) {
+    let cwd = json!(legacy.join("workspace"));
+    assert_eq!(summary["cwd"], cwd);
+    assert_eq!(summary["runtime_workspace_roots"], json!([cwd]));
+    assert_eq!(
+        summary["additional_working_directories"][0]["path"],
+        json!(legacy.join("additional"))
+    );
+    assert_eq!(task["subagent_launch_intent"]["cwd"], cwd);
+}
+
+fn write_journal(account: &Path, home: &Path, direction: MigrationDirection) {
+    let paths = paths_in(account);
+    let (from, to) = match direction {
+        MigrationDirection::Forward => (paths.from, paths.to),
+        MigrationDirection::Rollback => (paths.to, paths.from),
+    };
+    write_file(
+        home,
+        JOURNAL_FILE,
+        json!({ "from": from, "to": to, "direction": direction, "startedAtMs": 1 })
+            .to_string()
+            .as_bytes(),
+    );
+}
+
+#[test]
+fn pending_until_migrated_then_not_needed() {
+    let account = account_home();
+    let paths = fixture(account.path());
+    let MigrationStatus::Pending(pending) = migration_status_in(account.path(), &no_env) else {
+        panic!("expected pending migration");
+    };
+    assert_paths_match(&pending, &paths);
+    migrate(&paths, no_processes, &mut |_| {}).unwrap();
+    assert!(matches!(
+        migration_status_in(account.path(), &no_env),
+        MigrationStatus::NotNeeded
+    ));
+}
+
+#[test]
+fn migrate_moves_links_rewrites_and_marks() {
+    let account = account_home();
+    let paths = fixture(account.path());
+    let config = fs::read(paths.from.join("config.toml")).unwrap();
+    let history = fs::read(paths.from.join("history.jsonl")).unwrap();
+    let transcript = fs::read(paths.from.join(SESSION_FILE)).unwrap();
+    let old_task = read_json(&paths.from.join(TASKS_FILE));
+    let continuation = fs::read(paths.from.join(CONTINUATION_FILE)).unwrap();
+    let mut events = Vec::new();
+    let report = migrate(&paths, no_processes, &mut |event| events.push(event)).unwrap();
+
+    assert_eq!(fs::read(paths.to.join("config.toml")).unwrap(), config);
+    assert_eq!(fs::read(paths.to.join("history.jsonl")).unwrap(), history);
+    assert_eq!(fs::read(paths.to.join(SESSION_FILE)).unwrap(), transcript);
+    assert!(paths.from.symlink_metadata().unwrap().is_symlink());
+    #[cfg(unix)]
+    assert_eq!(fs::read_link(&paths.from).unwrap(), Path::new(".risso"));
+    assert_eq!(fs::read(paths.from.join("config.toml")).unwrap(), config);
+
+    let (path, summary) = session(&paths.to, "s1");
+    assert_eq!(path, paths.to.join(SESSION_FILE));
+    assert_eq!(summary["path"], json!(path));
+    let new_task = read_json(&paths.to.join(TASKS_FILE));
+    let reservation = json!(paths.to.join("operations/turn_1.children.json"));
+    assert_eq!(
+        new_task["task-1"]["budget_reservation"]["path"],
+        reservation
+    );
+    assert_eq!(
+        new_task["task-1"]["subagent_launch_intent"]["request"]["budget_reservation"]["path"],
+        reservation
+    );
+    assert_eq!(new_task["task-1"]["error"], old_task["task-1"]["error"]);
+    assert_working_directories(&summary, &new_task["task-1"], &paths.from);
+    assert_eq!(
+        fs::read(paths.to.join(CONTINUATION_FILE)).unwrap(),
+        continuation
+    );
+    let marker = read_json(&paths.to.join(MARKER_FILE));
+    assert_eq!(marker["state"], "done");
+    assert!(marker["migratedAtMs"].as_u64().unwrap() >= marker["startedAtMs"].as_u64().unwrap());
+    assert!(!paths.to.join(JOURNAL_FILE).exists());
+    assert_eq!(
+        (report.sessions_rewritten, report.task_files_rewritten),
+        (1, 1)
+    );
+    assert!(report.linked_legacy);
+    assert!(report.warnings.is_empty());
+
+    use MigrationStep::*;
+    let mut completed_steps = Vec::new();
+    let mut active_step = None;
+    for event in events {
+        match event {
+            MigrationEvent::StepStarted(step) => assert!(active_step.replace(step).is_none()),
+            MigrationEvent::StepFinished(step) => {
+                assert_eq!(active_step.take(), Some(step));
+                completed_steps.push(step);
+            }
+            MigrationEvent::Progress { step, done, total } => {
+                assert_eq!(active_step, Some(step));
+                assert_eq!((done, total), (1, 1));
+            }
+            MigrationEvent::Warning(_) => panic!("unexpected warning"),
+        }
+    }
+    assert_eq!(
+        completed_steps,
+        [
+            CheckProcesses,
+            MoveHome,
+            LinkLegacy,
+            RewriteSessionIndex,
+            RewriteTaskSessions,
+            Finish
+        ]
+    );
+    let counts = plan(&paths).unwrap();
+    assert_eq!(
+        (counts.sessions_to_rewrite, counts.task_files_to_rewrite),
+        (0, 0)
+    );
+}
+
+#[test]
+fn running_process_blocks_and_changes_nothing() {
+    let account = account_home();
+    let paths = fixture(account.path());
+    let error = migrate(&paths, an_orca_is_running, &mut |_| {}).unwrap_err();
+    let MigrationError::Running(processes) = error else {
+        panic!("expected running process, got {error:?}");
+    };
+    assert_eq!(processes.len(), 1);
+    assert_eq!(
+        (processes[0].pid, processes[0].name.as_str()),
+        (4182, "orca")
+    );
+    assert!(paths.from.symlink_metadata().unwrap().is_dir());
+    assert!(!paths.from.join(JOURNAL_FILE).exists());
+    assert!(!paths.to.exists());
+}
+
+#[test]
+fn interrupted_migration_is_incomplete_and_finishes_on_rerun() {
+    let account = account_home();
+    let paths = fixture(account.path());
+    fs::rename(&paths.from, &paths.to).unwrap();
+    write_journal(account.path(), &paths.to, MigrationDirection::Forward);
+    let MigrationStatus::Incomplete {
+        paths: pending,
+        direction: MigrationDirection::Forward,
+    } = migration_status_in(account.path(), &no_env)
+    else {
+        panic!("expected an incomplete forward migration");
+    };
+    assert_paths_match(&pending, &paths);
+    let counts = plan(&paths).unwrap();
+    assert_eq!(
+        (counts.sessions_to_rewrite, counts.task_files_to_rewrite),
+        (1, 1)
+    );
+    let report = migrate(&paths, no_processes, &mut |_| {}).unwrap();
+    assert_eq!(
+        (report.sessions_rewritten, report.task_files_rewritten),
+        (1, 1)
+    );
+    assert_eq!(read_json(&paths.to.join(MARKER_FILE))["startedAtMs"], 1);
+    assert!(!paths.to.join(JOURNAL_FILE).exists());
+    assert_eq!(session(&paths.to, "s1").0, paths.to.join(SESSION_FILE));
+}
+
+#[test]
+fn a_forward_journal_before_the_move_is_resumable() {
+    let account = account_home();
+    let paths = fixture(account.path());
+    write_journal(account.path(), &paths.from, MigrationDirection::Forward);
+    assert!(matches!(
+        migration_status_in(account.path(), &no_env),
+        MigrationStatus::Incomplete {
+            direction: MigrationDirection::Forward,
+            ..
+        }
+    ));
+    migrate(&paths, no_processes, &mut |_| {}).unwrap();
+    assert_eq!(read_json(&paths.to.join(MARKER_FILE))["startedAtMs"], 1);
+}
+
+#[test]
+fn interrupted_migration_preserves_a_recreated_legacy_home() {
+    let account = account_home();
+    let paths = fixture(account.path());
+    fs::rename(&paths.from, &paths.to).unwrap();
+    write_journal(account.path(), &paths.to, MigrationDirection::Forward);
+    write_file(&paths.from, "config.toml", b"created by an older Orca");
+
+    assert!(matches!(
+        migrate(&paths, no_processes, &mut |_| {}),
+        Err(MigrationError::Conflict(path)) if path == paths.from
+    ));
+    assert_eq!(
+        fs::read(paths.from.join("config.toml")).unwrap(),
+        b"created by an older Orca"
+    );
+    assert!(paths.to.join(JOURNAL_FILE).exists());
+    assert!(!paths.to.join(MARKER_FILE).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn rollback_preserves_a_legacy_link_to_another_home() {
+    let account = account_home();
+    let paths = fixture(account.path());
+    migrate(&paths, no_processes, &mut |_| {}).unwrap();
+    remove_legacy_link(&paths.from);
+    let other = account.path().join("another-home");
+    fs::create_dir(&other).unwrap();
+    platform_link_legacy_to(&other, &paths.from);
+
+    assert!(matches!(
+        rollback(account.path(), no_processes, &mut |_| {}),
+        Err(MigrationError::Conflict(path)) if path == paths.from
+    ));
+    assert_eq!(fs::read_link(&paths.from).unwrap(), other);
+    assert!(paths.to.join(MARKER_FILE).exists());
+    assert!(!paths.to.join(JOURNAL_FILE).exists());
+}
+
+#[cfg(unix)]
+fn platform_link_legacy_to(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
+}
+
+#[test]
+fn rollback_restores_the_orca_home() {
+    let account = account_home();
+    let paths = fixture(account.path());
+    let original = session(&paths.from, "s1");
+    let task = read_json(&paths.from.join(TASKS_FILE));
+    migrate(&paths, no_processes, &mut |_| {}).unwrap();
+    let report = rollback(account.path(), no_processes, &mut |_| {}).unwrap();
+    assert_eq!(
+        (report.sessions_rewritten, report.task_files_rewritten),
+        (1, 1)
+    );
+    assert!(!report.linked_legacy);
+    assert!(paths.from.symlink_metadata().unwrap().is_dir());
+    assert_eq!(session(&paths.from, "s1"), original);
+    assert_eq!(read_json(&paths.from.join(TASKS_FILE)), task);
+    assert!(!paths.to.exists());
+    assert!(!paths.from.join(JOURNAL_FILE).exists());
+    assert!(!paths.from.join(MARKER_FILE).exists());
+    assert!(paths.from.join(DISMISSED_FILE).exists());
+    assert!(matches!(
+        migration_status_in(account.path(), &no_env),
+        MigrationStatus::Dismissed(_)
+    ));
+}
+
+#[test]
+fn interrupted_rollback_is_incomplete_and_finishes_on_rerun() {
+    let account = account_home();
+    let paths = fixture(account.path());
+    migrate(&paths, no_processes, &mut |_| {}).unwrap();
+    remove_legacy_link(&paths.from);
+    fs::rename(&paths.to, &paths.from).unwrap();
+    write_journal(account.path(), &paths.from, MigrationDirection::Rollback);
+    let MigrationStatus::Incomplete {
+        paths: pending,
+        direction: MigrationDirection::Rollback,
+    } = migration_status_in(account.path(), &no_env)
+    else {
+        panic!("expected an incomplete rollback");
+    };
+    assert_paths_match(&pending, &paths);
+    let report = migrate(&paths, no_processes, &mut |_| {}).unwrap();
+    assert_eq!(
+        (report.sessions_rewritten, report.task_files_rewritten),
+        (1, 1)
+    );
+    assert_eq!(session(&paths.from, "s1").0, paths.from.join(SESSION_FILE));
+    assert!(matches!(
+        migration_status_in(account.path(), &no_env),
+        MigrationStatus::Dismissed(_)
+    ));
+}
+
+#[test]
+fn env_homes_never_need_migration() {
+    let account = account_home();
+    let paths = paths_in(account.path());
+    fs::create_dir(&paths.from).unwrap();
+    for key in ["ORCA_HOME", "RISSO_HOME"] {
+        let env =
+            |name: &str| (name == key).then(|| account.path().join("override").into_os_string());
+        assert!(matches!(
+            migration_status_in(account.path(), &env),
+            MigrationStatus::NotNeeded
+        ));
+    }
+    assert!(matches!(
+        migration_status_in(account.path(), &|_| Some(OsString::new())),
+        MigrationStatus::Pending(_)
+    ));
+}
+
+#[test]
+fn non_empty_risso_with_real_orca_is_a_conflict_and_migrate_refuses() {
+    let account = account_home();
+    let paths = paths_in(account.path());
+    write_file(&paths.from, "config.toml", b"old");
+    write_file(&paths.to, "config.toml", b"new");
+    let MigrationStatus::Conflict(conflict) = migration_status_in(account.path(), &no_env) else {
+        panic!("expected a conflict");
+    };
+    assert_paths_match(&conflict, &paths);
+    assert!(
+        matches!(migrate(&paths, no_processes, &mut |_| {}), Err(MigrationError::Conflict(path)) if path == paths.to)
+    );
+    assert!(!paths.from.join(JOURNAL_FILE).exists());
+    assert_eq!(fs::read(paths.from.join("config.toml")).unwrap(), b"old");
+    assert_eq!(fs::read(paths.to.join("config.toml")).unwrap(), b"new");
+}
+
+#[test]
+fn empty_risso_dir_does_not_block() {
+    let account = account_home();
+    let paths = paths_in(account.path());
+    write_file(&paths.from, "config.toml", b"old");
+    fs::create_dir(&paths.to).unwrap();
+    assert!(matches!(
+        migration_status_in(account.path(), &no_env),
+        MigrationStatus::Pending(_)
+    ));
+    migrate(&paths, no_processes, &mut |_| {}).unwrap();
+    assert_eq!(fs::read(paths.to.join("config.toml")).unwrap(), b"old");
+}
+
+#[test]
+fn dismiss_marks_and_status_reports_dismissed() {
+    let account = account_home();
+    let paths = paths_in(account.path());
+    fs::create_dir(&paths.from).unwrap();
+    dismiss(&paths).unwrap();
+    let MigrationStatus::Dismissed(dismissed) = migration_status_in(account.path(), &no_env) else {
+        panic!("expected a dismissed migration");
+    };
+    assert_paths_match(&dismissed, &paths);
+    assert!(paths.from.join(DISMISSED_FILE).is_file());
+    assert!(!paths.to.exists());
+    migrate(&paths, no_processes, &mut |_| {}).unwrap();
+    assert!(matches!(
+        migration_status_in(account.path(), &no_env),
+        MigrationStatus::NotNeeded
+    ));
+}
+
+#[test]
+fn plan_counts_without_touching_anything() {
+    let account = account_home();
+    let paths = fixture(account.path());
+    let snapshot = || {
+        let mut files = walkdir::WalkDir::new(&paths.from)
+            .into_iter()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| (entry.path().to_path_buf(), fs::read(entry.path()).unwrap()))
+            .collect::<Vec<_>>();
+        files.sort_by(|left, right| left.0.cmp(&right.0));
+        files
+    };
+    let before = snapshot();
+    let plan = plan(&paths).unwrap();
+    assert_paths_match(&plan.paths, &paths);
+    assert_eq!(
+        (plan.sessions_to_rewrite, plan.task_files_to_rewrite),
+        (1, 1)
+    );
+    assert_eq!(snapshot(), before);
+    assert!(!paths.to.exists());
+}
+
+fn remove_legacy_link(path: &Path) {
+    #[cfg(unix)]
+    fs::remove_file(path).unwrap();
+    #[cfg(windows)]
+    fs::remove_dir(path).unwrap();
+}
+
+#[test]
+fn repair_rebases_records_written_through_the_legacy_link() {
+    let account = account_home();
+    let paths = fixture(account.path());
+    migrate(&paths, no_processes, &mut |_| {}).unwrap();
+    let legacy_session = "sessions/2026/12/01/s2.jsonl";
+    add_session(&paths.from, legacy_session, "s2");
+    let mut tasks = read_json(&paths.from.join(TASKS_FILE));
+    tasks["task-2"] = task(&paths.from);
+    write_file(&paths.from, TASKS_FILE, tasks.to_string().as_bytes());
+
+    let pending = plan(&paths).unwrap();
+    assert_eq!(
+        (pending.sessions_to_rewrite, pending.task_files_to_rewrite),
+        (1, 1)
+    );
+    remove_legacy_link(&paths.from);
+    let report = repair(&paths, no_processes, &mut |_| {}).unwrap();
+    assert_eq!(
+        (report.sessions_rewritten, report.task_files_rewritten),
+        (1, 1)
+    );
+    assert!(report.linked_legacy);
+    assert!(paths.from.symlink_metadata().unwrap().is_symlink());
+    assert_eq!(
+        fs::read(paths.from.join("config.toml")).unwrap(),
+        b"# fixture\n"
+    );
+    let tasks = read_json(&paths.to.join(TASKS_FILE));
+    for (session_id, relative, task_id) in [
+        ("s1", SESSION_FILE, "task-1"),
+        ("s2", legacy_session, "task-2"),
+    ] {
+        let (path, summary) = session(&paths.to, session_id);
+        assert_eq!(path, paths.to.join(relative));
+        assert_eq!(summary["path"], json!(path));
+        assert_eq!(
+            tasks[task_id]["budget_reservation"]["path"],
+            json!(paths.to.join("operations/turn_1.children.json"))
+        );
+        assert_working_directories(&summary, &tasks[task_id], &paths.from);
+    }
+    let pending = plan(&paths).unwrap();
+    assert_eq!(
+        (pending.sessions_to_rewrite, pending.task_files_to_rewrite),
+        (0, 0)
+    );
+    let report = repair(&paths, no_processes, &mut |_| {}).unwrap();
+    assert_eq!(
+        (report.sessions_rewritten, report.task_files_rewritten),
+        (0, 0)
+    );
+}
+
+#[test]
+fn repair_checks_processes_before_requiring_the_marker() {
+    let account = account_home();
+    let paths = paths_in(account.path());
+    assert!(matches!(
+        repair(&paths, an_orca_is_running, &mut |_| {}),
+        Err(MigrationError::Running(_))
+    ));
+    assert!(matches!(
+        repair(&paths, no_processes, &mut |_| {}),
+        Err(MigrationError::NotMigrated)
+    ));
+}
+
+#[test]
+fn repair_merges_duplicate_index_paths_for_the_same_session() {
+    let account = account_home();
+    let paths = fixture(account.path());
+    migrate(&paths, no_processes, &mut |_| {}).unwrap();
+    add_session(&paths.from, SESSION_FILE, "s1");
+    let db_path = paths.to.join("sessions-index.sqlite3");
+    let db = Connection::open(&db_path).unwrap();
+    db.execute(
+        "UPDATE sessions SET updated_at_ms = 9223372036854775807, title = 'New title' WHERE path = ?1",
+        [paths.from.join(SESSION_FILE).to_string_lossy()],
+    ).unwrap();
+    drop(db);
+    assert_eq!(plan(&paths).unwrap().sessions_to_rewrite, 1);
+    assert_eq!(
+        repair(&paths, no_processes, &mut |_| {})
+            .unwrap()
+            .sessions_rewritten,
+        1
+    );
+    let db = Connection::open(db_path).unwrap();
+    let (count, path, title) = db
+        .query_row("SELECT COUNT(*), path, title FROM sessions", [], |row| {
+            Ok((
+                row.get::<_, u64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        (count, PathBuf::from(path), title.as_str()),
+        (1, paths.to.join(SESSION_FILE), "New title")
+    );
+}
+
+#[test]
+#[ignore = "requires access to the system process table outside the sandbox"]
+fn real_process_lister_includes_current_process() {
+    let processes = list_system_processes().unwrap();
+    assert!(
+        processes
+            .iter()
+            .any(|(pid, name)| *pid == std::process::id() && !name.is_empty())
+    );
+}
