@@ -225,7 +225,7 @@ fn run_upgrade_command(action: &UpdateAction) -> i32 {
 /// the guard until the TUI takes the signals over. `None` when the handlers
 /// could not be set up.
 #[cfg(unix)]
-fn quit_before_the_tui_on_termination_signals()
+pub(crate) fn quit_before_the_tui_on_termination_signals()
 -> Option<orca_runtime::termination_signals::TerminationSignalGuard> {
     use orca_runtime::termination_signals::{TerminationSignal, handle_termination_signals};
     handle_termination_signals(
@@ -251,7 +251,7 @@ fn leave_raw_mode_now() {
     let _ = unsafe { libc::write(libc::STDOUT_FILENO, b"\r\n".as_ptr().cast(), 2) };
 }
 
-struct RawModeGuard;
+pub(crate) struct RawModeGuard;
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {

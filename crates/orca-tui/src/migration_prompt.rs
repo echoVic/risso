@@ -1,0 +1,841 @@
+//! Offer the default home migration before interactive startup opens the home.
+
+use std::io::{self, IsTerminal, Write};
+use std::path::Path;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::{cursor, queue, terminal};
+use orca_core::brand::invoked_as_legacy_command;
+use orca_runtime::command::migrate::{display_error, display_path, step_label};
+use orca_runtime::home_migration::{
+    self, MigrationDirection, MigrationError, MigrationEvent, MigrationPaths, MigrationReport,
+    MigrationStatus, MigrationStep, RunningProcess,
+};
+use orca_runtime::update_check::{
+    UpdateAction, UpdateRunOutcome, current_update_action, run_update,
+};
+use unicode_width::UnicodeWidthStr;
+
+use crate::cli::RawModeGuard;
+
+const QUIT: i32 = 130;
+const PRESS_ENTER: &str = "Press Enter to start Risso.";
+const QUITTING: &str = "Finishing the migration, then quitting. Press Ctrl+C again to stop now; the next start finishes it.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OfferChoice {
+    MigrateNow,
+    RemindLater,
+    DontAskAgain,
+}
+
+impl OfferChoice {
+    const ALL: [Self; 3] = [Self::MigrateNow, Self::RemindLater, Self::DontAskAgain];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::MigrateNow => "Migrate now",
+            Self::RemindLater => "Remind me next time",
+            Self::DontAskAgain => "Don't ask again (run `risso migrate` any time)",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OfferKey {
+    Move(OfferChoice),
+    Choose(OfferChoice),
+    Quit,
+    Ignore,
+}
+
+fn offer_key(highlighted: OfferChoice, key: KeyEvent) -> OfferKey {
+    use OfferChoice::*;
+    use OfferKey::*;
+
+    if key.kind == KeyEventKind::Release {
+        return Ignore;
+    }
+    if is_quit_key(key) {
+        return Quit;
+    }
+    match key.code {
+        KeyCode::Up | KeyCode::Char('k') => Move(match highlighted {
+            MigrateNow => DontAskAgain,
+            RemindLater => MigrateNow,
+            DontAskAgain => RemindLater,
+        }),
+        KeyCode::Down | KeyCode::Char('j') => Move(match highlighted {
+            MigrateNow => RemindLater,
+            RemindLater => DontAskAgain,
+            DontAskAgain => MigrateNow,
+        }),
+        KeyCode::Char('1') => Choose(MigrateNow),
+        KeyCode::Char('2') | KeyCode::Esc => Choose(RemindLater),
+        KeyCode::Char('3') => Choose(DontAskAgain),
+        KeyCode::Enter => Choose(highlighted),
+        _ => Ignore,
+    }
+}
+
+fn is_quit_key(key: KeyEvent) -> bool {
+    key.kind != KeyEventKind::Release
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('c' | 'd'))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StepState {
+    Waiting,
+    Running { done: u64, total: u64 },
+    Done,
+    Skipped,
+    Failed,
+}
+
+struct ProgressView {
+    steps: Vec<(MigrationStep, StepState)>,
+    include_npm_switch: bool,
+    npm_switch: StepState,
+    warnings: Vec<String>,
+    resume: Option<MigrationDirection>,
+    quitting: bool,
+}
+
+impl ProgressView {
+    fn new(include_npm_switch: bool) -> Self {
+        use MigrationStep::*;
+        Self {
+            steps: [
+                CheckProcesses,
+                MoveHome,
+                LinkLegacy,
+                RewriteSessionIndex,
+                RewriteTaskSessions,
+                Finish,
+            ]
+            .into_iter()
+            .map(|step| (step, StepState::Waiting))
+            .collect(),
+            include_npm_switch,
+            npm_switch: StepState::Waiting,
+            warnings: Vec::new(),
+            resume: None,
+            quitting: false,
+        }
+    }
+
+    fn apply(&mut self, event: &MigrationEvent) {
+        let (step, next) = match event {
+            MigrationEvent::StepStarted(step) => (*step, StepState::Running { done: 0, total: 0 }),
+            MigrationEvent::Progress { step, done, total } => (
+                *step,
+                StepState::Running {
+                    done: *done,
+                    total: *total,
+                },
+            ),
+            MigrationEvent::StepFinished(step) => (*step, StepState::Done),
+            MigrationEvent::Warning(warning) => {
+                self.warnings.push(warning.clone());
+                // The engine emits warnings when it cannot create the legacy link.
+                (MigrationStep::LinkLegacy, StepState::Failed)
+            }
+        };
+        if let Some((_, state)) = self.steps.iter_mut().find(|(row, _)| *row == step)
+            && *state != StepState::Failed
+        {
+            *state = next;
+        }
+    }
+
+    fn finish(&mut self) {
+        for (_, state) in &mut self.steps {
+            match state {
+                StepState::Waiting => *state = StepState::Skipped,
+                StepState::Running { .. } => *state = StepState::Failed,
+                _ => {}
+            }
+        }
+        self.npm_switch = StepState::Skipped;
+    }
+
+    fn is_rollback(&self) -> bool {
+        self.resume == Some(MigrationDirection::Rollback)
+    }
+}
+
+fn write_offer(
+    out: &mut impl Write,
+    from: &Path,
+    to: &Path,
+    highlighted: OfferChoice,
+) -> io::Result<()> {
+    let account_home = account_home(from, to);
+    let from = display_path(account_home, from);
+    let to = display_path(account_home, to);
+    write!(
+        out,
+        "Orca is now Risso.\r\n\
+         Your Orca data in {from} (settings, sessions, history, tasks, goals, memory)\r\n\
+         can move to {to}. It is moved, not copied, and {from} stays as a link\r\n\
+         so older versions still find it.\r\n\r\n"
+    )?;
+    for (index, choice) in OfferChoice::ALL.into_iter().enumerate() {
+        let marker = if choice == highlighted { '>' } else { ' ' };
+        write!(out, "{marker} {}. {}\r\n", index + 1, choice.label())?;
+    }
+    write!(out, "\r\nUse Up/Down or j/k, then Enter")
+}
+
+fn write_progress(
+    out: &mut impl Write,
+    from: &Path,
+    to: &Path,
+    view: &ProgressView,
+) -> io::Result<()> {
+    let account_home = account_home(from, to);
+    let (from, to) = if view.is_rollback() {
+        (to, from)
+    } else {
+        (from, to)
+    };
+    match view.resume {
+        None => write!(
+            out,
+            "Migrating {} -> {}",
+            display_path(account_home, from),
+            display_path(account_home, to)
+        )?,
+        Some(MigrationDirection::Forward) => write!(out, "Finishing the migration")?,
+        Some(MigrationDirection::Rollback) => write!(out, "Finishing the rollback")?,
+    }
+    for (step, state) in &view.steps {
+        if view.is_rollback() && *step == MigrationStep::LinkLegacy {
+            continue;
+        }
+        if view.include_npm_switch && *step == MigrationStep::Finish {
+            write_step(
+                out,
+                "Switch npm package to @blade-ai/risso",
+                &view.npm_switch,
+            )?;
+        }
+        write_step(out, &step_label(*step, account_home, from, to), state)?;
+    }
+    for warning in &view.warnings {
+        write!(out, "\r\nWarning: {}", display_error(account_home, warning))?;
+    }
+    if view.quitting {
+        write!(out, "\r\n{QUITTING}")?;
+    }
+    Ok(())
+}
+
+fn write_step(out: &mut impl Write, label: &str, state: &StepState) -> io::Result<()> {
+    let marker = match state {
+        StepState::Waiting => " ",
+        StepState::Running { .. } => "▸",
+        StepState::Done => "✓",
+        StepState::Skipped => "-",
+        StepState::Failed => "✗",
+    };
+    write!(out, "\r\n  {marker} {label}")?;
+    if let StepState::Running { done, total } = state {
+        write!(out, "  {}  {done}/{total}", progress_bar(*done, *total, 20))?;
+    }
+    Ok(())
+}
+
+fn write_blocked(out: &mut impl Write, processes: &[RunningProcess]) -> io::Result<()> {
+    write!(out, "Can't migrate while these are running:")?;
+    for process in processes {
+        write!(out, "\r\n  {}  {}", process.pid, process.name)?;
+    }
+    write!(
+        out,
+        "\r\nQuit them, then press r to retry or l to do it later."
+    )
+}
+
+fn write_failed(
+    out: &mut impl Write,
+    error: &MigrationError,
+    from: &Path,
+    to: &Path,
+) -> io::Result<()> {
+    write!(
+        out,
+        "Migration failed: {}",
+        display_error(account_home(from, to), error)
+    )
+}
+
+fn progress_bar(done: u64, total: u64, width: usize) -> String {
+    let filled = if total == 0 {
+        0
+    } else {
+        // Round to the nearest cell so the display matches the visible fraction.
+        let done = u128::from(done.min(total));
+        let total = u128::from(total);
+        ((done * width as u128 + total / 2) / total) as usize
+    };
+    format!("[{}{}]", "█".repeat(filled), "░".repeat(width - filled))
+}
+
+fn account_home<'a>(from: &'a Path, to: &'a Path) -> &'a Path {
+    // The engine returns two sibling paths directly under the account home.
+    from.parent().or_else(|| to.parent()).unwrap_or(from)
+}
+
+/// Return an exit code to stop startup, or `None` to open the interactive TUI.
+pub fn run_before_launch() -> Option<i32> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return None;
+    }
+    crate::stdio_guard::clear_stdio_nonblocking();
+    if invoked_as_legacy_command() && io::stderr().is_terminal() {
+        eprintln!(
+            "note: Orca is now Risso. `orca` keeps working through 0.6.x; use `risso` from now on."
+        );
+    }
+    let (paths, resume) = match home_migration::migration_status() {
+        MigrationStatus::Pending(paths) => (paths, None),
+        MigrationStatus::Incomplete { paths, direction } => (paths, Some(direction)),
+        _ => return None,
+    };
+
+    #[cfg(unix)]
+    let _signals = crate::cli::quit_before_the_tui_on_termination_signals();
+    match interact(&paths, resume) {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!(
+                "warning: migration prompt: {}",
+                display_error(account_home(&paths.from, &paths.to), error)
+            );
+            Some(1)
+        }
+    }
+}
+
+fn interact(paths: &MigrationPaths, resume: Option<MigrationDirection>) -> io::Result<Option<i32>> {
+    let mut prompt = Prompt::new()?;
+    let MigrationPaths { from, to } = paths;
+    if resume.is_none() {
+        match read_offer(&mut prompt, paths)? {
+            None => {
+                prompt.leave_raw_mode()?;
+                return Ok(Some(QUIT));
+            }
+            Some(OfferChoice::RemindLater) => {
+                prompt.leave_raw_mode()?;
+                return Ok(None);
+            }
+            Some(OfferChoice::DontAskAgain) => {
+                prompt.leave_raw_mode()?;
+                if let Err(error) = home_migration::dismiss(paths) {
+                    eprintln!("warning: {}", display_error(account_home(from, to), error));
+                }
+                return Ok(None);
+            }
+            Some(OfferChoice::MigrateNow) => {}
+        }
+    }
+
+    let switch_npm = resume != Some(MigrationDirection::Rollback)
+        && current_update_action() == UpdateAction::SwitchNpmPackage;
+    loop {
+        let mut view = ProgressView::new(switch_npm);
+        view.resume = resume;
+        let Some(result) = run_migration(&mut prompt, paths, &mut view)? else {
+            prompt.leave_raw_mode()?;
+            writeln!(
+                prompt.out,
+                "Stopped. The next start finishes the migration."
+            )?;
+            return Ok(Some(QUIT));
+        };
+        view.finish();
+        if view.quitting {
+            prompt.draw(|out| write_progress(out, from, to, &view))?;
+            prompt.leave_raw_mode()?;
+            write_quit_outcome(
+                &mut prompt.out,
+                result,
+                account_home(from, to),
+                view.is_rollback(),
+            )?;
+            return Ok(Some(QUIT));
+        }
+        match result {
+            Ok(_) => return finish_migration(&mut prompt, paths, &mut view),
+            Err(MigrationError::Running(processes)) => {
+                let key = prompt.read_key(
+                    |out| write_blocked(out, &processes),
+                    |key| is_quit_key(key) || matches!(key.code, KeyCode::Char('r' | 'l')),
+                )?;
+                if key.code == KeyCode::Char('r') {
+                    continue;
+                }
+                prompt.leave_raw_mode()?;
+                return Ok(is_quit_key(key).then_some(QUIT));
+            }
+            Err(error) => return wait_after_failure(&mut prompt, paths, &view, &error),
+        }
+    }
+}
+
+fn wait_after_failure(
+    prompt: &mut Prompt,
+    paths: &MigrationPaths,
+    view: &ProgressView,
+    error: &MigrationError,
+) -> io::Result<Option<i32>> {
+    let MigrationPaths { from, to } = paths;
+    let account = account_home(from, to);
+    let homes = [from, to]
+        .into_iter()
+        .filter(|path| path.symlink_metadata().is_ok_and(|entry| entry.is_dir()))
+        .map(|path| display_path(account, path))
+        .collect::<Vec<_>>();
+    let key = prompt.read_key(
+        |out| {
+            write_progress(out, from, to, view)?;
+            write!(out, "\r\n\r\n")?;
+            write_failed(out, error, from, to)?;
+            if homes.is_empty() {
+                write!(out, "\r\nData directory could not be located.")?;
+            } else {
+                write!(out, "\r\nData is in {}.", homes.join(" and "))?;
+            }
+            write!(
+                out,
+                "\r\nRun `risso migrate` to finish or `risso migrate --rollback` to undo.\
+                 \r\nPress Enter to continue or q to quit."
+            )
+        },
+        |key| matches!(key.code, KeyCode::Enter | KeyCode::Char('q')),
+    )?;
+    prompt.leave_raw_mode()?;
+    Ok((key.code == KeyCode::Char('q')).then_some(1))
+}
+
+fn read_offer(prompt: &mut Prompt, paths: &MigrationPaths) -> io::Result<Option<OfferChoice>> {
+    let mut highlighted = OfferChoice::MigrateNow;
+    let draw = |prompt: &mut Prompt, highlighted| {
+        prompt.draw(|out| write_offer(out, &paths.from, &paths.to, highlighted))
+    };
+    draw(prompt, highlighted)?;
+    loop {
+        match event::read()? {
+            Event::Key(key) => match offer_key(highlighted, key) {
+                OfferKey::Move(next) => {
+                    highlighted = next;
+                    draw(prompt, highlighted)?;
+                }
+                OfferKey::Ignore => {}
+                OfferKey::Choose(choice) => return Ok(Some(choice)),
+                OfferKey::Quit => return Ok(None),
+            },
+            Event::Resize(..) => draw(prompt, highlighted)?,
+            _ => {}
+        }
+    }
+}
+
+type MigrationResult = Result<MigrationReport, MigrationError>;
+
+enum WorkerMessage {
+    Event(MigrationEvent),
+    Finished(MigrationResult),
+}
+
+fn run_migration(
+    prompt: &mut Prompt,
+    paths: &MigrationPaths,
+    view: &mut ProgressView,
+) -> io::Result<Option<MigrationResult>> {
+    let draw = |prompt: &mut Prompt, view: &ProgressView| {
+        prompt.draw(|out| write_progress(out, &paths.from, &paths.to, view))
+    };
+    draw(prompt, view)?;
+    let (sender, receiver) = mpsc::channel();
+    let worker_paths = paths.clone();
+    std::thread::Builder::new()
+        .name("home-migration".into())
+        .spawn(move || {
+            let result = home_migration::migrate(
+                &worker_paths,
+                home_migration::list_system_processes,
+                &mut |event| {
+                    let _ = sender.send(WorkerMessage::Event(event));
+                },
+            );
+            let _ = sender.send(WorkerMessage::Finished(result));
+        })?;
+    loop {
+        let timeout = match receiver.try_recv() {
+            Ok(WorkerMessage::Event(event)) => {
+                view.apply(&event);
+                draw(prompt, view)?;
+                Duration::ZERO
+            }
+            Ok(WorkerMessage::Finished(result)) => return Ok(Some(result)),
+            Err(mpsc::TryRecvError::Empty) => Duration::from_millis(25),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                return Err(io::Error::other("migration worker stopped unexpectedly"));
+            }
+        };
+        if event::poll(timeout)? {
+            match event::read()? {
+                Event::Resize(..) => draw(prompt, view)?,
+                Event::Key(key) if is_quit_key(key) => {
+                    if view.quitting {
+                        return Ok(None);
+                    }
+                    view.quitting = true;
+                    draw(prompt, view)?;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn write_quit_outcome(
+    out: &mut impl Write,
+    result: MigrationResult,
+    account_home: &Path,
+    rollback: bool,
+) -> io::Result<()> {
+    match result {
+        Ok(_) if rollback => writeln!(out, "Rollback finished."),
+        Ok(_) => writeln!(out, "Migration finished."),
+        Err(MigrationError::Running(processes)) => {
+            let processes = processes
+                .iter()
+                .map(|process| format!("{}  {}", process.pid, process.name))
+                .collect::<Vec<_>>();
+            writeln!(
+                out,
+                "Can't migrate while these are running: {}",
+                processes.join(", ")
+            )
+        }
+        Err(error) => writeln!(
+            out,
+            "Migration failed: {}",
+            display_error(account_home, error)
+        ),
+    }
+}
+
+fn finish_migration(
+    prompt: &mut Prompt,
+    paths: &MigrationPaths,
+    view: &mut ProgressView,
+) -> io::Result<Option<i32>> {
+    let MigrationPaths { from, to } = paths;
+    if view.is_rollback() {
+        prompt.draw(|out| write_progress(out, from, to, view))?;
+        prompt.leave_raw_mode()?;
+        return Ok(None);
+    }
+    if view.include_npm_switch {
+        view.npm_switch = StepState::Running { done: 0, total: 0 };
+        prompt.draw(|out| write_progress(out, from, to, view))?;
+        prompt.leave_raw_mode()?;
+        let action = UpdateAction::SwitchNpmPackage;
+        match run_update(&action) {
+            UpdateRunOutcome::Updated => {
+                writeln!(prompt.out, "Done. Start Risso with `risso`.")?;
+                return Ok(Some(0));
+            }
+            UpdateRunOutcome::Started => {
+                writeln!(
+                    prompt.out,
+                    "The package switch finishes after this window closes. Start Risso with `risso` afterwards."
+                )?;
+                return Ok(Some(0));
+            }
+            UpdateRunOutcome::Failed(code) => {
+                let status =
+                    code.map_or_else(String::new, |code| format!(" with exit code {code}"));
+                writeln!(prompt.out, "The npm package switch failed{status}.")?;
+            }
+            UpdateRunOutcome::StartFailed(error) => {
+                writeln!(
+                    prompt.out,
+                    "Could not start the npm package switch: {error}"
+                )?;
+            }
+        }
+        writeln!(prompt.out, "Run `{}`", action.command_display())?;
+        prompt.enter_raw_mode()?;
+        return wait_for_enter(prompt, |out| write!(out, "{PRESS_ENTER}"));
+    }
+    wait_for_enter(prompt, |out| {
+        write_progress(out, from, to, view)?;
+        write!(out, "\r\nDone. {PRESS_ENTER}")
+    })
+}
+
+fn wait_for_enter(
+    prompt: &mut Prompt,
+    draw: impl Fn(&mut Vec<u8>) -> io::Result<()>,
+) -> io::Result<Option<i32>> {
+    let key = prompt.read_key(draw, |key| is_quit_key(key) || key.code == KeyCode::Enter)?;
+    prompt.leave_raw_mode()?;
+    Ok(is_quit_key(key).then_some(QUIT))
+}
+
+struct Prompt {
+    out: io::Stdout,
+    rows: u16,
+    raw_mode: Option<RawModeGuard>,
+}
+
+impl Prompt {
+    fn new() -> io::Result<Self> {
+        let mut prompt = Self {
+            out: io::stdout(),
+            rows: 0,
+            raw_mode: None,
+        };
+        prompt.enter_raw_mode()?;
+        Ok(prompt)
+    }
+
+    fn enter_raw_mode(&mut self) -> io::Result<()> {
+        terminal::enable_raw_mode()?;
+        self.raw_mode = Some(RawModeGuard);
+        Ok(())
+    }
+
+    fn leave_raw_mode(&mut self) -> io::Result<()> {
+        let result = queue!(self.out, cursor::MoveToColumn(0))
+            .and_then(|()| self.out.write_all(b"\r\n"))
+            .and_then(|()| self.out.flush());
+        self.rows = 0;
+        self.raw_mode.take();
+        result
+    }
+
+    fn read_key(
+        &mut self,
+        draw: impl Fn(&mut Vec<u8>) -> io::Result<()>,
+        accepts: impl Fn(KeyEvent) -> bool,
+    ) -> io::Result<KeyEvent> {
+        self.draw(&draw)?;
+        loop {
+            match event::read()? {
+                Event::Key(key) if key.kind != KeyEventKind::Release && accepts(key) => {
+                    return Ok(key);
+                }
+                Event::Resize(..) => self.draw(&draw)?,
+                _ => {}
+            }
+        }
+    }
+
+    fn draw(&mut self, write_frame: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> io::Result<()> {
+        let mut frame = Vec::new();
+        write_frame(&mut frame)?;
+        let text = std::str::from_utf8(&frame).map_err(io::Error::other)?;
+        let (columns, _) = terminal::size()?;
+        let rows = frame_rows(text, columns.max(1).into());
+        let up = self.rows.saturating_sub(1);
+        if up > 0 {
+            queue!(self.out, cursor::MoveUp(up))?;
+        }
+        queue!(
+            self.out,
+            cursor::MoveToColumn(0),
+            terminal::Clear(terminal::ClearType::FromCursorDown)
+        )?;
+        self.out.write_all(&frame)?;
+        self.out.flush()?;
+        self.rows = u16::try_from(rows).unwrap_or(u16::MAX);
+        Ok(())
+    }
+}
+
+fn frame_rows(text: &str, columns: usize) -> usize {
+    text.split("\r\n")
+        .map(|line| line.width().div_ceil(columns).max(1))
+        .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use orca_runtime::home_migration::{MigrationEvent, MigrationStep, RunningProcess};
+
+    use super::*;
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn ctrl(character: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(character), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn offer_keys_move_choose_and_quit() {
+        use OfferChoice::*;
+        assert_eq!(
+            offer_key(MigrateNow, key(KeyCode::Down)),
+            OfferKey::Move(RemindLater)
+        );
+        assert_eq!(
+            offer_key(MigrateNow, key(KeyCode::Up)),
+            OfferKey::Move(DontAskAgain)
+        );
+        assert_eq!(
+            offer_key(RemindLater, key(KeyCode::Char('k'))),
+            OfferKey::Move(MigrateNow)
+        );
+        assert_eq!(
+            offer_key(RemindLater, key(KeyCode::Enter)),
+            OfferKey::Choose(RemindLater)
+        );
+        assert_eq!(
+            offer_key(MigrateNow, key(KeyCode::Char('3'))),
+            OfferKey::Choose(DontAskAgain)
+        );
+        assert_eq!(
+            offer_key(MigrateNow, key(KeyCode::Esc)),
+            OfferKey::Choose(RemindLater)
+        );
+        assert_eq!(offer_key(MigrateNow, ctrl('c')), OfferKey::Quit);
+        assert_eq!(offer_key(MigrateNow, ctrl('d')), OfferKey::Quit);
+    }
+
+    #[test]
+    fn offer_screen_text() {
+        let mut out = Vec::new();
+        write_offer(
+            &mut out,
+            Path::new("~/.orca"),
+            Path::new("~/.risso"),
+            OfferChoice::MigrateNow,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Orca is now Risso."));
+        assert!(text.contains("> 1. Migrate now"));
+        assert!(text.contains("  2. Remind me next time"));
+        assert!(text.contains("  3. Don't ask again (run `risso migrate` any time)"));
+        assert!(text.lines().all(|line| !line.contains('\n')));
+        assert!(text.contains("\r\n"));
+    }
+
+    #[test]
+    fn progress_view_follows_events() {
+        let mut view = ProgressView::new(false);
+        view.apply(&MigrationEvent::StepStarted(MigrationStep::CheckProcesses));
+        view.apply(&MigrationEvent::StepFinished(MigrationStep::CheckProcesses));
+        view.apply(&MigrationEvent::StepStarted(
+            MigrationStep::RewriteSessionIndex,
+        ));
+        view.apply(&MigrationEvent::Progress {
+            step: MigrationStep::RewriteSessionIndex,
+            done: 812,
+            total: 1630,
+        });
+        let mut out = Vec::new();
+        write_progress(&mut out, Path::new("~/.orca"), Path::new("~/.risso"), &view).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("✓ Check that no Orca or Risso is running"));
+        assert!(text.contains("▸ Update the session index"));
+        assert!(text.contains("812/1630"));
+        assert!(!text.contains("Switch npm package"));
+    }
+
+    #[test]
+    fn npm_switch_row_only_for_bridge_installs() {
+        let view = ProgressView::new(true);
+        let mut out = Vec::new();
+        write_progress(&mut out, Path::new("~/.orca"), Path::new("~/.risso"), &view).unwrap();
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("Switch npm package to @blade-ai/risso")
+        );
+    }
+
+    #[test]
+    fn progress_bar_is_bounded() {
+        assert_eq!(progress_bar(0, 0, 10), "[░░░░░░░░░░]");
+        assert_eq!(progress_bar(5, 10, 10), "[█████░░░░░]");
+        assert_eq!(progress_bar(12, 10, 10), "[██████████]");
+    }
+
+    #[test]
+    fn blocked_screen_lists_processes_and_keys() {
+        let mut out = Vec::new();
+        write_blocked(
+            &mut out,
+            &[RunningProcess {
+                pid: 4182,
+                name: "orca".into(),
+            }],
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("4182  orca"));
+        assert!(text.contains("press r to retry or l to do it later"));
+    }
+
+    #[test]
+    fn completed_checklist_marks_unstarted_and_failed_steps() {
+        let mut view = ProgressView::new(false);
+        view.resume = Some(MigrationDirection::Forward);
+        view.apply(&MigrationEvent::StepStarted(MigrationStep::LinkLegacy));
+        view.apply(&MigrationEvent::Warning(
+            "could not link /account/.orca to /account/.risso".into(),
+        ));
+        view.apply(&MigrationEvent::StepFinished(MigrationStep::LinkLegacy));
+        view.finish();
+        let mut out = Vec::new();
+        write_progress(
+            &mut out,
+            Path::new("/account/.orca"),
+            Path::new("/account/.risso"),
+            &view,
+        )
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("Finishing the migration\r\n"));
+        assert!(text.contains("- Move ~/.orca to ~/.risso"));
+        assert!(text.contains("✗ Link ~/.orca to ~/.risso"));
+        assert!(text.contains("Warning: could not link ~/.orca to ~/.risso"));
+        assert!(!text.contains("/account/"));
+        assert!(!text.contains("0/0"));
+    }
+
+    #[test]
+    fn rollback_checklist_uses_the_recorded_direction() {
+        let mut view = ProgressView::new(false);
+        view.resume = Some(MigrationDirection::Rollback);
+        let mut out = Vec::new();
+        write_progress(&mut out, Path::new("~/.orca"), Path::new("~/.risso"), &view).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.starts_with("Finishing the rollback\r\n"));
+        assert!(text.contains("Move ~/.risso to ~/.orca"));
+        assert!(!text.contains("Link ~/."));
+        assert!(!text.contains("Switch npm package"));
+    }
+
+    #[test]
+    fn wrapped_frame_rows_include_blank_lines_and_wide_characters() {
+        assert_eq!(frame_rows("✓ row\r\n\r\n界界界", 4), 5);
+        assert_eq!(frame_rows("abcd\r\nabcd", 4), 2);
+    }
+}

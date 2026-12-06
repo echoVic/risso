@@ -1391,6 +1391,9 @@ pub fn run() -> i32 {
             orca_runtime::command::launch::run_subagent_worker(args.into())
         }
         None => {
+            if let Some(code) = orca_tui::migration_prompt::run_before_launch() {
+                return code;
+            }
             let resume_without_selector = cli.resume.as_deref() == Some("");
             let request = orca_runtime::command::launch::InteractiveLaunchRequest {
                 app_version: env!("CARGO_PKG_VERSION").to_string(),

@@ -71,6 +71,7 @@ mod mcp_prompt_actions;
 mod mcp_server_actions;
 mod mention_menu_actions;
 mod mention_search_manager;
+pub mod migration_prompt;
 mod operation_controller;
 mod plan_approval_actions;
 mod plan_panel;

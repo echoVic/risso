@@ -323,6 +323,14 @@ impl Progress<'_> {
 
         let step_number = self.step_number;
         let total_steps = self.total_steps;
+        let label = |step| {
+            step_label(
+                step,
+                self.account_home,
+                &self.plan_paths.from,
+                &self.plan_paths.to,
+            )
+        };
         match event {
             MigrationEvent::StepStarted(_) => {
                 self.step_number += 1;
@@ -333,7 +341,7 @@ impl Progress<'_> {
             MigrationEvent::Progress { step, done, total } => {
                 self.counts = (done, total);
                 if done < total {
-                    let label = self.label(step);
+                    let label = label(step);
                     writeln!(
                         self.out,
                         "[{step_number}/{total_steps}] {label}… {done}/{total}"
@@ -342,7 +350,7 @@ impl Progress<'_> {
                 Ok(())
             }
             MigrationEvent::StepFinished(step) => {
-                let label = self.label(step);
+                let label = label(step);
                 // Only the link step warns; its warning means the link wasn't made.
                 let outcome = if self.step_warned {
                     "not done (see the warning above)"
@@ -366,18 +374,19 @@ impl Progress<'_> {
             }
         }
     }
+}
 
-    fn label(&self, step: MigrationStep) -> String {
-        let from = || display_path(self.account_home, &self.plan_paths.from);
-        let to = || display_path(self.account_home, &self.plan_paths.to);
-        match step {
-            MigrationStep::CheckProcesses => "Check that no Orca or Risso is running".into(),
-            MigrationStep::MoveHome => format!("Move {} to {}", from(), to()),
-            MigrationStep::LinkLegacy => format!("Link {} to {}", from(), to()),
-            MigrationStep::RewriteSessionIndex => "Update the session index".into(),
-            MigrationStep::RewriteTaskSessions => "Update task sessions".into(),
-            MigrationStep::Finish => "Finish".into(),
-        }
+/// The shared CLI and startup checklist label for a step in the given direction.
+pub fn step_label(step: MigrationStep, account_home: &Path, from: &Path, to: &Path) -> String {
+    let from = || display_path(account_home, from);
+    let to = || display_path(account_home, to);
+    match step {
+        MigrationStep::CheckProcesses => "Check that no Orca or Risso is running".into(),
+        MigrationStep::MoveHome => format!("Move {} to {}", from(), to()),
+        MigrationStep::LinkLegacy => format!("Link {} to {}", from(), to()),
+        MigrationStep::RewriteSessionIndex => "Update the session index".into(),
+        MigrationStep::RewriteTaskSessions => "Update task sessions".into(),
+        MigrationStep::Finish => "Finish".into(),
     }
 }
 
@@ -405,7 +414,8 @@ pub(crate) fn home_override(
         })
 }
 
-pub(crate) fn display_path(account_home: &Path, path: &Path) -> String {
+/// Shorten a path under the account home to its `~` spelling.
+pub fn display_path(account_home: &Path, path: &Path) -> String {
     match path.strip_prefix(account_home) {
         Ok(relative) if relative.as_os_str().is_empty() => "~".into(),
         Ok(relative) => format!("~/{}", relative.display()),
@@ -413,7 +423,8 @@ pub(crate) fn display_path(account_home: &Path, path: &Path) -> String {
     }
 }
 
-fn display_error(account_home: &Path, error: impl std::fmt::Display) -> String {
+/// Shorten occurrences of either default home in a migration message.
+pub fn display_error(account_home: &Path, error: impl std::fmt::Display) -> String {
     let paths = default_paths(account_home);
     error
         .to_string()
