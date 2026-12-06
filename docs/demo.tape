@@ -1,16 +1,16 @@
 # Record the README terminal demo.
 #
-# From the repository root, with VHS, ttyd, ffmpeg, and `orca` on PATH:
+# From the repository root, with VHS, ttyd, ffmpeg, and `risso` on PATH:
 #
 #   vhs docs/demo.tape
 #
-# This writes docs/demo.gif. The hidden setup uses a throwaway ORCA_HOME
-# (`~/.orca-demo`) and an empty `~/src/app` workspace, unsets API keys, and
+# This writes docs/demo.gif. The hidden setup uses a throwaway RISSO_HOME
+# (`~/.risso-demo`) and an empty `~/src/app` workspace, unsets API keys, and
 # never types a prompt or a key. Re-running the tape repeats the first-run flow.
 
 Output docs/demo.gif
 
-Require orca
+Require risso
 
 Set Shell "bash"
 Set FontSize 18
@@ -23,13 +23,13 @@ Set FontFamily "JetBrains Mono"
 Set Framerate 20
 
 Hide
-Type "export ORCA_HOME=$HOME/.orca-demo && rm -rf $ORCA_HOME && unset DEEPSEEK_API_KEY ORCA_API_KEY && mkdir -p $HOME/src/app && cd $HOME/src/app && export PS1='$ '"
+Type "export RISSO_HOME=$HOME/.risso-demo && rm -rf $RISSO_HOME && unset DEEPSEEK_API_KEY RISSO_API_KEY ORCA_API_KEY && mkdir -p $HOME/src/app && cd $HOME/src/app && export PS1='$ '"
 Enter
 Type "clear"
 Enter
 Show
 
-Type "orca"
+Type "risso"
 Sleep 250ms
 Enter
 Sleep 2.4s

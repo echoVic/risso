@@ -1,6 +1,6 @@
 # CLI Reference
 
-The public command line contract is intentionally small. Run `orca --help` or
+The public command line contract is intentionally small. Run `risso --help` or
 the relevant subcommand's `--help` for the binary that is installed on your
 machine. The checked-in contract is also recorded in
 `docs/public-cli-manifest.json`.
@@ -8,34 +8,36 @@ machine. The checked-in contract is also recorded in
 ## Install
 
 ```bash
-npm install -g @blade-ai/orca
+npm i -g @blade-ai/risso
 ```
 
-The canonical site and installer are [orcaagent.dev](https://orcaagent.dev/).
+For existing installs, see [Migrating from Orca](/docs/#quickstart).
+
+The canonical site and installer are [rissoagent.dev](https://rissoagent.dev/).
 
 ## Root command
 
 ```text
-orca [OPTIONS] [PROMPT]...
-orca [OPTIONS] COMMAND
+risso [OPTIONS] [PROMPT]...
+risso [OPTIONS] COMMAND
 ```
 
-Running `orca` opens the interactive TUI, defaulting to `full-auto` (yolo) for
+Running `risso` opens the interactive TUI, defaulting to `full-auto` (yolo) for
 a new session when no mode is configured. Explicit modes take precedence, and
 resuming preserves the saved mode unless overridden. A prompt may be supplied
 as positional text. The visible root commands are:
 
 | Command | Purpose |
 | --- | --- |
-| `orca doctor` | Inspect local configuration, credentials, folder trust, home migration, and sandbox readiness. |
-| `orca migrate` | Move the default Orca home to Risso, repair it, or roll back the move. |
-| `orca storage` | Inspect session disk usage and preview or apply archive retention. |
-| `orca exec` | Run a non-interactive task and emit text or JSONL events. |
-| `orca app-server` | Serve the JSON-RPC app protocol on stdio. |
-| `orca acp` | Serve Agent Client Protocol on stdio. |
-| `orca workflow` | Run and inspect persisted local workflows. |
-| `orca trust` | Show or update folder trust. |
-| `orca mcp` | Add, list, show, remove, log in to, or log out of MCP servers in the user config. |
+| `risso doctor` | Inspect local configuration, credentials, folder trust, home migration, and sandbox readiness. |
+| `risso migrate` | Move the default home to Risso, repair it, or roll back the move. |
+| `risso storage` | Inspect session disk usage and preview or apply archive retention. |
+| `risso exec` | Run a non-interactive task and emit text or JSONL events. |
+| `risso app-server` | Serve the JSON-RPC app protocol on stdio. |
+| `risso acp` | Serve Agent Client Protocol on stdio. |
+| `risso workflow` | Run and inspect persisted local workflows. |
+| `risso trust` | Show or update folder trust. |
+| `risso mcp` | Add, list, show, remove, log in to, or log out of MCP servers in the user config. |
 
 Root options include `--resume [SESSION_ID]`, `--fork ID`, `--continue`,
 `-m` / `--model MODEL`, `--mode MODE`, `--yolo`, `--plan`, `--api-key KEY`,
@@ -43,7 +45,7 @@ Root options include `--resume [SESSION_ID]`, `--fork ID`, `--continue`,
 `--plan` selects read-only planning. The two shortcuts are mutually exclusive
 and cannot be combined with `--mode`.
 
-Protocol clients can use `orca app-server` or `orca acp`. Legacy `--mode server`
+Protocol clients can use `risso app-server` or `risso acp`. Legacy `--mode server`
 and `--mode acp` remain supported. Protocol startup rejects prompts, history
 selectors (`--resume`, `--fork`, `--continue`), and approval-mode shortcuts.
 Named protocol commands accept model, directory, key, and base URL options
@@ -53,13 +55,13 @@ For `exec`, common options (`--mode`, model, directory, key, and base URL) work
 before or after `exec`, including after `exec resume`. Different explicit values
 across the root, `exec`, and `resume` scopes are rejected; equal values are accepted. CLI values
 override configuration and environment values. Model, key, and endpoint help uses
-`ORCA_MODEL`, `ORCA_API_KEY`, and `ORCA_BASE_URL`; the corresponding `DEEPSEEK_*`
+`RISSO_MODEL`, `RISSO_API_KEY`, and `RISSO_BASE_URL`; the corresponding `DEEPSEEK_*`
 compatibility aliases remain supported.
 
-## `orca doctor`
+## `risso doctor`
 
 ```text
-orca doctor [--cwd PATH] [--json | --format text|json] [--online]
+risso doctor [--cwd PATH] [--json | --format text|json] [--online]
 ```
 
 `doctor` is a read-only preflight. It never starts MCP, provisions sandbox
@@ -88,15 +90,15 @@ Text is intended for people; JSON is stable machine-readable output with
 camelCase fields such as `schemaVersion` and `folder-trust` check IDs.
 
 ```bash
-orca doctor
-orca doctor --cd ./project --json
-orca doctor --online
+risso doctor
+risso doctor --cd ./project --json
+risso doctor --online
 ```
 
-## `orca migrate`
+## `risso migrate`
 
 ```text
-orca migrate [--yes] [--dry-run] [--rollback]
+risso migrate [--yes] [--dry-run] [--rollback]
 ```
 
 This command renames `~/.orca` to `~/.risso` in place, links `~/.orca` to
@@ -108,30 +110,29 @@ command asks `Proceed? [y/N]`. Use `--yes` to skip confirmation or run without
 a terminal. Add `--rollback` to move a migrated default home back to `~/.orca`
 with the same preview and confirmation options.
 
-Run `orca migrate` again to finish an interrupted operation. After a successful
+Run `risso migrate` again to finish an interrupted operation. After a successful
 move, rerunning it also repairs a missing legacy link and updates any paths
-written through `~/.orca` by an older Orca version. If both home directories
+written through `~/.orca` by an older version. If both home directories
 contain data, Risso uses `~/.risso` and asks you to resolve the conflict before
 migration can proceed.
 
 The exit code is `0` for success, preview, cancellation, or no work, `1` for
-other errors, `2` when confirmation requires `--yes`, and `3` when other Orca
-or Risso processes must be closed.
+other errors, `2` when confirmation requires `--yes`, and `3` when other Risso processes must be closed.
 
-## `orca storage`
+## `risso storage`
 
 ```text
-orca storage [--max-bytes BYTES] [--older-than-days DAYS] [--apply]
+risso storage [--max-bytes BYTES] [--older-than-days DAYS] [--apply]
 ```
 
 Without `--apply`, this command only previews usage and candidates. See
 [Storage and retention](session-commands.md#storage-and-retention) for the
 archive policy, image ownership, and backup contract.
 
-## `orca rewind`
+## `risso rewind`
 
 ```text
-orca rewind [SESSION_ID] [--last] [--at MESSAGE_ID]
+risso rewind [SESSION_ID] [--last] [--at MESSAGE_ID]
             [--mode both|code|conversation|summarize-from|summarize-up-to]
             [--dry-run] [--json] [--force] [--rollback OP_ID] [--prune]
 ```
@@ -151,14 +152,14 @@ ones support the `conversation` mode only. `--rollback OP_ID` rolls back an
 interrupted restore that left a journal, and `--prune` removes checkpoint
 blobs no retained snapshot references. Checkpoints require a session that
 records history and only cover files changed by `edit`, `write_file`, or `apply_patch`; set
-`ORCA_DISABLE_FILE_HISTORY=1` to disable capture. The TUI equivalent is
+`RISSO_DISABLE_FILE_HISTORY=1` to disable capture. The TUI equivalent is
 `/rewind`.
 
-## `orca exec`
+## `risso exec`
 
 ```text
-orca exec [OPTIONS] [PROMPT]...
-orca exec [OPTIONS] resume [SESSION_ID] [PROMPT]...
+risso exec [OPTIONS] [PROMPT]...
+risso exec [OPTIONS] resume [SESSION_ID] [PROMPT]...
 ```
 
 The supported execution options are:
@@ -189,10 +190,10 @@ The supported execution options are:
 Examples:
 
 ```bash
-orca exec "Fix the failing test" --verifier "cargo test"
-orca --plan exec --json --max-turns 20 "Inspect the parser" > run.jsonl
-orca exec resume SESSION_ID --resume-at MESSAGE_ID "Continue from the checkpoint"
-orca exec resume --last fix failing test
+risso exec "Fix the failing test" --verifier "cargo test"
+risso --plan exec --json --max-turns 20 "Inspect the parser" > run.jsonl
+risso exec resume SESSION_ID --resume-at MESSAGE_ID "Continue from the checkpoint"
+risso exec resume --last fix failing test
 ```
 
 With `exec resume --last`, every positional word belongs to the prompt; no
@@ -206,46 +207,46 @@ without the corresponding explicit format option.
 Use shell redirection for an output file. The CLI does not have a separate
 output-path option.
 
-## `orca workflow`
+## `risso workflow`
 
 The workflow command exposes `run`, `list`, `show`, `source`, `stop`, `pause`,
 `resume`, `clone`, `restart-failed`, and `restart-phase`. Each operation is
-local and has its own arguments; inspect `orca workflow <COMMAND> --help`
+local and has its own arguments; inspect `risso workflow <COMMAND> --help`
 before scripting it.
 
-## `orca trust`
+## `risso trust`
 
 ```text
-orca trust [show|add|remove] [--cwd PATH]
+risso trust [show|add|remove] [--cwd PATH]
 ```
 
 `show` is read-only. `add` and `remove` update the user-owned folder-trust
 store, so use them only after reviewing the directory and its sandbox policy.
 
-## `orca mcp`
+## `risso mcp`
 
 ```text
-orca mcp add NAME [OPTIONS] (--url URL | -- COMMAND [ARGS]...)
-orca mcp list [--json]
-orca mcp get NAME [--json]
-orca mcp remove NAME
-orca mcp login NAME
-orca mcp logout NAME
+risso mcp add NAME [OPTIONS] (--url URL | -- COMMAND [ARGS]...)
+risso mcp list [--json]
+risso mcp get NAME [--json]
+risso mcp remove NAME
+risso mcp login NAME
+risso mcp logout NAME
 ```
 
-`orca mcp` only writes the user-owned `$ORCA_HOME/config.toml` (and, for
+`risso mcp` only writes the user-owned `$RISSO_HOME/config.toml` (and, for
 `login`/`logout`, the credential store next to it); a project's
-`.orca/config.toml` is never touched. A change takes effect the next time a
+`.risso/config.toml` is never touched. A change takes effect the next time a
 session starts — it does not affect a session that is already running.
 
 | Subcommand | Purpose |
 | --- | --- |
-| `orca mcp add` | Add a stdio or remote (HTTP/SSE) MCP server. |
-| `orca mcp list` | List configured servers, one per line, or as JSON with `--json`. |
-| `orca mcp get` | Show one server's configuration. |
-| `orca mcp remove` | Remove a server from the user configuration, and delete its saved login if it has one. |
-| `orca mcp login` | Log in to a remote server with OAuth. |
-| `orca mcp logout` | Delete a remote server's saved login. |
+| `risso mcp add` | Add a stdio or remote (HTTP/SSE) MCP server. |
+| `risso mcp list` | List configured servers, one per line, or as JSON with `--json`. |
+| `risso mcp get` | Show one server's configuration. |
+| `risso mcp remove` | Remove a server from the user configuration, and delete its saved login if it has one. |
+| `risso mcp login` | Log in to a remote server with OAuth. |
+| `risso mcp logout` | Delete a remote server's saved login. |
 
 `add` takes either a trailing stdio command or `--url`, never both:
 
@@ -261,7 +262,7 @@ session starts — it does not affect a session that is already running.
 | `-- COMMAND [ARGS]...` | Stdio server command and its arguments. |
 
 `NAME` takes letters, digits, `-` and `_`, with at least one letter or digit
-and no `__`. Orca names a server's tools from its name in lowercase, with every
+and no `__`. Risso names a server's tools from its name in lowercase, with every
 run of `-` and `_` turned into one `_` and none left at either end, so `add`
 refuses a name that reads the same as a configured one that way (`GitHub`
 beside `github`, `my-server` beside `my_server`) and names the server it
@@ -281,12 +282,12 @@ that load, names each such entry on stderr by its place among the
 `mcp_servers` entries and by its name when it has one, and exits with status 1:
 
 ```text
-orca: /home/me/.orca/config.toml: invalid MCP server entry 2 ('github'): invalid type in `env`, expected a map
+risso: /home/me/.risso/config.toml: invalid MCP server entry 2 ('github'): invalid type in `env`, expected a map
 ```
 
 `get` of that name shows the same, and `get`, `login` and `logout` of any
 other server work as usual. The message says where the entry is wrong, never
-what it holds. A session does not load such a config: Orca warns and starts
+what it holds. A session does not load such a config: Risso warns and starts
 with the defaults, so no MCP server connects until the entry is fixed.
 
 `login` opens the server's authorization page in your browser and prints the
@@ -298,28 +299,28 @@ none.
 Examples:
 
 ```bash
-orca mcp add docs -- npx -y docs-mcp-server
-orca mcp add search --url https://mcp.example.test/mcp --bearer-token-env-var SEARCH_TOKEN
-orca mcp add tracker --url https://tracker.example.test/mcp
-orca mcp list --json
-orca mcp get docs
-orca mcp login tracker
-orca mcp logout tracker
-orca mcp remove docs
+risso mcp add docs -- npx -y docs-mcp-server
+risso mcp add search --url https://mcp.example.test/mcp --bearer-token-env-var SEARCH_TOKEN
+risso mcp add tracker --url https://tracker.example.test/mcp
+risso mcp list --json
+risso mcp get docs
+risso mcp login tracker
+risso mcp logout tracker
+risso mcp remove docs
 ```
 
 ## Configuration and environment
 
-The user file is `$ORCA_HOME/config.toml` when `ORCA_HOME` is set, otherwise
-`~/.orca/config.toml`. A project may provide `.orca/config.toml`, but it is
+The user file is `$RISSO_HOME/config.toml` when `RISSO_HOME` is set, otherwise
+`~/.risso/config.toml`. A project may provide `.risso/config.toml`, but it is
 loaded only after the folder is trusted. Effective precedence is CLI options,
 environment variables, trusted project configuration, user configuration, and
 built-in defaults.
 
-Supported environment overrides include `ORCA_API_KEY`/
-`DEEPSEEK_API_KEY`, `ORCA_MODEL`/`DEEPSEEK_MODEL`,
-`ORCA_BASE_URL`/`DEEPSEEK_BASE_URL`, `ORCA_MODE`, and
-`ORCA_REASONING_EFFORT`/`DEEPSEEK_REASONING_EFFORT`. Keep credentials out of
-source control. `orca doctor --format json` reports only whether a credential
+Supported environment overrides include `RISSO_API_KEY`/
+`DEEPSEEK_API_KEY`, `RISSO_MODEL`/`DEEPSEEK_MODEL`,
+`RISSO_BASE_URL`/`DEEPSEEK_BASE_URL`, `RISSO_MODE`, and
+`RISSO_REASONING_EFFORT`/`DEEPSEEK_REASONING_EFFORT`. Keep credentials out of
+source control. `risso doctor --format json` reports only whether a credential
 is present and where it came from, plus, with `--online`, whether the provider
 accepts it; it never prints the credential.

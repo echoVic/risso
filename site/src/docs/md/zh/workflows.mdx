@@ -1,33 +1,33 @@
 # 工作流
 
-工作流是协调多个 Agent 调用的本地持久化程序。公开 CLI 通过 orca workflow 提供其生命周期操作。
+工作流是协调多个 Agent 调用的本地持久化程序。公开 CLI 通过 risso workflow 提供其生命周期操作。
 
 ~~~text
-orca workflow run [OPTIONS] <SCRIPT_OR_NAME>
-orca workflow list [--name NAME] [--run-id RUN_ID] [--status STATUS]
-orca workflow show <TASK_ID>
-orca workflow source <NAME>
-orca workflow stop <TASK_ID>
-orca workflow pause <TASK_ID>
-orca workflow resume <RUN_ID>
-orca workflow clone <RUN_ID>
-orca workflow restart-failed <RUN_ID>
-orca workflow restart-phase <RUN_ID> <PHASE>
+risso workflow run [OPTIONS] <SCRIPT_OR_NAME>
+risso workflow list [--name NAME] [--run-id RUN_ID] [--status STATUS]
+risso workflow show <TASK_ID>
+risso workflow source <NAME>
+risso workflow stop <TASK_ID>
+risso workflow pause <TASK_ID>
+risso workflow resume <RUN_ID>
+risso workflow clone <RUN_ID>
+risso workflow restart-failed <RUN_ID>
+risso workflow restart-phase <RUN_ID> <PHASE>
 ~~~
 
 ## 运行工作流
 
 ~~~bash
-orca workflow run ./workflows/review.js --cwd ./my-project
-orca workflow run review --args '{"base":"main"}'
-orca workflow run review --resume-from-run-id RUN_ID
+risso workflow run ./workflows/review.js --cwd ./my-project
+risso workflow run review --args '{"base":"main"}'
+risso workflow run review --resume-from-run-id RUN_ID
 ~~~
 
-run 支持 --cwd、--model、--api-key、--base-url、--args 和 --resume-from-run-id。它不接受无头 orca exec 的预算或输出参数；自动化之前先查看 orca workflow run --help。
+run 支持 --cwd、--model、--api-key、--base-url、--args 和 --resume-from-run-id。它不接受无头 risso exec 的预算或输出参数；自动化之前先查看 risso workflow run --help。
 
 名称形式从配置的工作流目录解析；路径形式直接指定脚本。工作流脚本是带元数据导出的 JavaScript 模块，不是 YAML 文件。应把脚本、验证逻辑和输入模式放进版本控制。
 
-模型调用 `Workflow` 时，`name` 必须是单个已保存的工作流名称，不能包含路径分隔符，也不能是 `.` 或 `..`。模型传入的 `scriptPath` 必须解析到工作区内、受信任的上级目录的 `.orca/workflows` 内，或用户工作流目录内。你在命令行中仍可用 `orca workflow run` 直接指定脚本路径。草稿 ID 必须是单个名称。Orca 从会话目录读取草稿元数据和脚本。Workflow 宿主核对摘要后，直接运行准备好的脚本内容。用户工作流目录在首次使用后被替换时，后续读取也会被拒绝。
+模型调用 `Workflow` 时，`name` 必须是单个已保存的工作流名称，不能包含路径分隔符，也不能是 `.` 或 `..`。模型传入的 `scriptPath` 必须解析到工作区内、受信任的上级目录的 `.risso/workflows` 内，或用户工作流目录内。你在命令行中仍可用 `risso workflow run` 直接指定脚本路径。草稿 ID 必须是单个名称。Risso 从会话目录读取草稿元数据和脚本。Workflow 宿主核对摘要后，直接运行准备好的脚本内容。用户工作流目录在首次使用后被替换时，后续读取也会被拒绝。
 
 ## 共享执行容量
 
@@ -48,12 +48,12 @@ Workflow 子任务与直接子代理共用 `task_list`、`task_wait`、
 ## 观察与恢复
 
 ~~~bash
-orca workflow list --status running
-orca workflow show TASK_ID
-orca workflow pause TASK_ID
-orca workflow resume RUN_ID
+risso workflow list --status running
+risso workflow show TASK_ID
+risso workflow pause TASK_ID
+risso workflow resume RUN_ID
 ~~~
 
-使用 show 检查一条已持久化运行。暂停、停止、重启和克隆都绑定其任务或运行 ID。恢复的工作流只复用已完成的持久化边界；中断的工具操作在检查目标状态前都应视为可能已经生效。如果保存的子代理缓存无法读取，Orca 会在启动新的子代理之前报告错误。
+使用 show 检查一条已持久化运行。暂停、停止、重启和克隆都绑定其任务或运行 ID。恢复的工作流只复用已完成的持久化边界；中断的工具操作在检查目标状态前都应视为可能已经生效。如果保存的子代理缓存无法读取，Risso 会在启动新的子代理之前报告错误。
 
 需要查看实时子 Agent 活动时，TUI 是更完整的入口。命令行刻意只负责启动、检查和控制已持久化的工作流。

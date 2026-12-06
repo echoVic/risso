@@ -31,7 +31,7 @@ folder for files, the description for skills and plugins.
 ## What a mention attaches
 
 The mention stays in your message as written, for example `@src/auth/token.rs`,
-and Orca remembers exactly which item you picked. When you send the message,
+and Risso remembers exactly which item you picked. When you send the message,
 each mention adds its content after your text:
 
 | Mention | What the model receives |
@@ -43,12 +43,12 @@ each mention adds its content after your text:
 
 A file mention resolves to the file you picked inside the workspace. If the
 item is no longer available when you send, for example a skill that was
-removed, Orca reports it instead of sending the message.
+removed, Risso reports it instead of sending the message.
 
 ## Skills with `$`
 
 `$` opens the same picker limited to skills, which is the quickest way to run a
-skill on one message. Skills come from `~/.orca/skills` (or
-`$ORCA_HOME/skills`), `~/.agents/skills`, and, once the folder is trusted, the
-project's `.orca/skills` and `.agents/skills`. See
+skill on one message. Skills come from `~/.risso/skills` (or
+`$RISSO_HOME/skills`), `~/.agents/skills`, and, once the folder is trusted, the
+project's `.risso/skills` and `.agents/skills`. See
 [Skills & plugins](skills-plugins.md).

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Orca TUI extended test — tui-test (stable 0.1.x) driven.
+# Risso TUI extended test — tui-test (stable 0.1.x) driven.
 #
 # Covers interaction semantics, pickers, approval-mode cycling, workspace trust,
 # mentions, narrow layout, unicode, and (opt-in) live model round trips.
@@ -8,9 +8,9 @@
 #        LIVE=1 ./orca-extended.sh # also send prompts (uses DeepSeek API)
 set -uo pipefail
 
-ORCA=${ORCA_BIN:-orca}
+ORCA=${ORCA_BIN:-risso}
 command -v tui-test >/dev/null 2>&1 || { echo "tui-test not found; install from https://github.com/microsoft/tui-test" >&2; exit 2; }
-command -v "$ORCA" >/dev/null 2>&1 || { echo "orca not found (set ORCA_BIN or put it on PATH)" >&2; exit 2; }
+command -v "$ORCA" >/dev/null 2>&1 || { echo "risso not found (set ORCA_BIN or put it on PATH)" >&2; exit 2; }
 
 # tui-test changes to --cwd before spawning, so a relative ORCA_BIN would
 # resolve against the workspace. Normalize it to an absolute path.
@@ -20,24 +20,29 @@ esac
 
 # LIVE runs need the logged-in configuration. Pin its home to suppress the
 # startup migration offer before the test sends any keystrokes.
-# UI-only runs use a temporary home unless ORCA_HOME is supplied.
+# UI-only runs use a temporary home unless a home is supplied.
 if [ "${LIVE:-0}" = "1" ]; then
-  if [ -z "${RISSO_HOME:-}" ] && [ -z "${ORCA_HOME:-}" ]; then
-    if [ -d "$HOME/.risso" ]; then
-      export ORCA_HOME="$HOME/.risso"
-    else
-      export ORCA_HOME="$HOME/.orca"
+  live_home=${RISSO_HOME-${ORCA_HOME-}}
+  # A blank override selects the account default, even when ORCA_HOME is set.
+  if [[ "$live_home" != *[![:space:]]* ]]; then
+    live_home="$HOME/.risso"
+    if [ ! -e "$live_home" ] && [ -d "$HOME/.orca" ]; then
+      live_home="$HOME/.orca"
     fi
+    unset RISSO_HOME
+    export ORCA_HOME="$live_home"
   fi
-elif [ -z "${ORCA_HOME:-}" ]; then
+elif [[ "${RISSO_HOME-${ORCA_HOME-}}" != *[![:space:]]* ]]; then
+  unset RISSO_HOME
   ORCA_HOME=$(mktemp -d "${TMPDIR:-/tmp}/orca-e2e-home.XXXXXX")
   export ORCA_HOME
   ORCA_E2E_HOME_CREATED=1
 fi
 # A placeholder key keeps the first-run Setup screen out of the way; the default
-# suites never call the model. LIVE=1 needs a real ORCA_API_KEY/DEEPSEEK_API_KEY.
-if [ "${LIVE:-0}" != "1" ] && [ -z "${ORCA_API_KEY:-}" ] && [ -z "${DEEPSEEK_API_KEY:-}" ]; then
-  export ORCA_API_KEY=sk-tui-e2e-placeholder
+# suites never call the model. LIVE=1 needs a configured key.
+if [ "${LIVE:-0}" != "1" ] && [ -z "${RISSO_API_KEY-${ORCA_API_KEY-}}" ] && [ -z "${DEEPSEEK_API_KEY:-}" ]; then
+  export RISSO_API_KEY=sk-tui-e2e-placeholder
+  export ORCA_API_KEY="$RISSO_API_KEY"
 fi
 cleanup_orca_home() {
   [ "${ORCA_E2E_HOME_CREATED:-0}" = 1 ] && rm -rf "$ORCA_HOME"
@@ -126,7 +131,7 @@ check "side before conversation errors" expect_within 10 a expect text "start th
 
 # /rewind shows an empty state when there are no checkpoints.
 tt a type '/rewind' >/dev/null 2>&1; tt a key press Enter >/dev/null 2>&1
-check "/rewind reports no checkpoints" expect_within 10 a expect text "No checkpoints yet. They appear after Orca edits files." --whitespace normalize
+check "/rewind reports no checkpoints" expect_within 10 a expect text "No checkpoints yet. They appear after Risso edits files." --whitespace normalize
 check "/rewind has no runtime error" tt a expect text "Runtime error" --not
 tt a screenshot -o "$SHOT/17-rewind-empty.png" >/dev/null 2>&1
 tt a key press Escape >/dev/null 2>&1; sleep 0.3
@@ -246,9 +251,9 @@ tt console close >/dev/null 2>&1
 rm -rf "$C"
 
 # ------------------------------------------------------------- part F: live (opt-in)
-if [ "${LIVE:-0}" = "1" ] && [ -z "${ORCA_API_KEY:-}" ] && [ -z "${DEEPSEEK_API_KEY:-}" ] \
-   && [ ! -f "${ORCA_HOME:-$HOME/.orca}/auth.json" ]; then
-  echo "LIVE=1 needs a configured key: ORCA_API_KEY, DEEPSEEK_API_KEY or ~/.orca/auth.json" >&2
+if [ "${LIVE:-0}" = "1" ] && [ -z "${RISSO_API_KEY-${ORCA_API_KEY-}}" ] && [ -z "${DEEPSEEK_API_KEY:-}" ] \
+   && [ ! -f "$live_home/auth.json" ]; then
+  echo "LIVE=1 needs a configured key: RISSO_API_KEY, ORCA_API_KEY, DEEPSEEK_API_KEY or $live_home/auth.json" >&2
   exit 2
 fi
 

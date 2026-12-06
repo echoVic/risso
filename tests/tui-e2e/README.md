@@ -1,6 +1,6 @@
 # TUI end-to-end tests (`tui-test`)
 
-Black-box PTY tests that drive a real `orca` binary with
+Black-box PTY tests that drive a real `risso` binary with
 [`tui-test`](https://github.com/microsoft/tui-test). They complement
 `tests/tui_pty_contract.rs` (in-process TUI contract with a mock runtime) by
 exercising the shipped binary: first-run welcome, composer keys, approval modes,
@@ -11,7 +11,7 @@ These are not cargo tests; `cargo test` does not run them. The macOS workflow
 
 ## Requirements
 
-- A built or installed `orca` on `PATH`, or `ORCA_BIN=/path/to/orca`.
+- A built or installed `risso` on `PATH`, or `ORCA_BIN=/path/to/risso`.
 - `tui-test` on `PATH` (stable 0.1.x is enough):
 
   ```sh
@@ -33,7 +33,7 @@ No API key is required for the default suites.
 cargo build --locked --bin risso
 ORCA_BIN=target/debug/risso tests/tui-e2e/orca-smoke.sh      # 25 checks
 ORCA_BIN=target/debug/risso tests/tui-e2e/orca-extended.sh   # 44 checks
-LIVE=1 ORCA_API_KEY=sk-... ORCA_BIN=target/debug/risso tests/tui-e2e/orca-extended.sh
+LIVE=1 RISSO_API_KEY=sk-... ORCA_BIN=target/debug/risso tests/tui-e2e/orca-extended.sh
 ```
 
 Both scripts exit non-zero on failure, print one `PASS`/`FAIL` line per check,
@@ -41,17 +41,15 @@ and write screenshots to `tests/tui-e2e/shots/` (git-ignored).
 
 ### State isolation
 
-The suites never read or write `~/.orca`:
+The suites never read or write the real `~/.orca` or `~/.risso`:
 
-- If `ORCA_HOME` is unset, each run creates a temporary one (and removes it).
-- If no API key is configured, a placeholder `ORCA_API_KEY` is exported so the
+- If both `RISSO_HOME` and `ORCA_HOME` are unset, each run creates a temporary one (and removes it).
+- If no API key is configured, a placeholder `RISSO_API_KEY` is exported so the
   first-run Setup screen does not replace the TUI. The default suites make no
   network calls.
-- Set `ORCA_HOME`/`ORCA_API_KEY` yourself to reuse a specific config.
+- Set `RISSO_HOME`/`ORCA_HOME` and `RISSO_API_KEY`/`ORCA_API_KEY` yourself to reuse a specific config.
 
-`LIVE=1` is the exception: it sends real prompts, so it uses the real `~/.orca`
-(or an explicit `ORCA_HOME`) plus a configured key (`ORCA_API_KEY`,
-`DEEPSEEK_API_KEY`, or `~/.orca/auth.json`).
+`LIVE=1` is the exception: it sends real prompts, so it resolves `RISSO_HOME`, then `ORCA_HOME`, then `$HOME/.risso` when it exists, then `$HOME/.orca` when it is a directory, and otherwise `$HOME/.risso`. It uses that home plus a configured key (`RISSO_API_KEY`, `ORCA_API_KEY`, `DEEPSEEK_API_KEY`, or its `auth.json`).
 
 ## Coverage
 

@@ -1,24 +1,24 @@
 # 恢复无头运行
 
-当已记录的无头运行需要继续时，使用 orca exec resume。选择器可以是会话 ID、无歧义前缀或 latest。latest 指最近更新的对话，子代理运行时所在的线程不算在内。
+当已记录的无头运行需要继续时，使用 risso exec resume。选择器可以是会话 ID、无歧义前缀或 latest。latest 指最近更新的对话，子代理运行时所在的线程不算在内。
 
 ~~~bash
-orca exec resume SESSION_ID "从上一个检查点继续"
-orca exec resume latest --max-turns 10 --max-cost-usd 2 "运行聚焦测试"
+risso exec resume SESSION_ID "从上一个检查点继续"
+risso exec resume latest --max-turns 10 --max-cost-usd 2 "运行聚焦测试"
 ~~~
 
 补充说明是位置参数，不是命名参数。恢复子命令支持全部执行参数，包括 --verifier、--output-format 和资源限制。
 
 ## 其他续传方式
 
-新建一次 orca exec 调用时也能表达同样的选择：
+新建一次 risso exec 调用时也能表达同样的选择：
 
 | 目的 | 公开形式 |
 | --- | --- |
-| 恢复指定会话 | orca exec --resume SESSION_ID "继续" |
-| 恢复到已持久化消息边界 | orca exec --resume SESSION_ID --resume-at MESSAGE_ID "继续" |
-| 继续最近会话 | orca exec --continue "继续" |
-| 从会话分叉 | orca exec --fork SESSION_ID "尝试另一种实现" |
+| 恢复指定会话 | risso exec --resume SESSION_ID "继续" |
+| 恢复到已持久化消息边界 | risso exec --resume SESSION_ID --resume-at MESSAGE_ID "继续" |
+| 继续最近会话 | risso exec --continue "继续" |
+| 从会话分叉 | risso exec --fork SESSION_ID "尝试另一种实现" |
 
 --resume、--fork 和 --continue 互斥。--resume-at 需要与恢复或继续一起使用，且不能与分叉同时使用。续传操作必须记录历史，因此不能与 --no-history 一起使用。
 

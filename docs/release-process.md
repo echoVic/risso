@@ -12,17 +12,18 @@ do not version or tag from an unintegrated branch. Before tagging, local
 
 ### 2. Bump versions
 
-Update the version in **all three places** — they must match:
+Update the version in **all package and lockfile locations** — they must match:
 
 - `Cargo.toml` — `version = "x.y.z"`
-- `npm/orca/package.json` — `"version": "x.y.z"`
+- `npm/risso/package.json` — `"version": "x.y.z"` and the same version prefix on each platform dependency
+- `npm/orca/package.json` — `"version": "x.y.z"` and an exact `@blade-ai/risso` dependency at that version
 - `Cargo.lock` — updated automatically by `cargo build` or `cargo check`
 
-Commit all three together:
+Commit these files together:
 
 ```sh
 cargo check  # updates Cargo.lock
-git add Cargo.toml npm/orca/package.json Cargo.lock
+git add Cargo.toml npm/risso/package.json npm/orca/package.json Cargo.lock
 git commit -m "release: prepare vX.Y.Z"
 ```
 
@@ -122,12 +123,12 @@ and:
 1. Verifies the tagged SHA already passed the required `main` checks
 2. Proves npm trusted publishing works for this workflow (`npm-trust`)
 3. Builds binaries for all six targets, including native Windows x64 and ARM64
-4. Creates a GitHub Release with binary assets
-5. Stages, smoke-tests, and publishes npm packages
+4. Creates a GitHub Release with `risso-<target>` and legacy `orca-<target>` archives and SHA-256 checksums. Unix targets use `.tar.gz` and Windows targets use `.zip`.
+5. Stages, smoke-tests, and publishes the `@blade-ai/risso` platform builds, the main package, and the `@blade-ai/orca` bridge
 
 npm publishing uses trusted publishing (OIDC); there is no `NPM_TOKEN`
-secret. On npmjs.com, `@blade-ai/orca` must list a trusted publisher for
-GitHub Actions with repository `echoVic/orca-agent` and workflow `release.yml`.
+secret. On npmjs.com, both `@blade-ai/risso` and `@blade-ai/orca` must list a trusted publisher for
+GitHub Actions with repository `echoVic/risso` and workflow `release.yml`.
 `npm-trust` performs the same token exchange as `npm publish` before any public
 asset exists, so a missing or wrong trusted publisher fails the run cleanly.
 Fix the configuration on npmjs.com, then re-run the failed jobs
@@ -136,7 +137,7 @@ Fix the configuration on npmjs.com, then re-run the failed jobs
 Monitor progress:
 
 ```sh
-gh run list --repo echoVic/orca-agent --limit 5
+gh run list --repo echoVic/risso --limit 5
 ```
 
 ### 8. Post-publish verification
@@ -144,9 +145,9 @@ gh run list --repo echoVic/orca-agent --limit 5
 ```sh
 node scripts/release/verify-published.mjs \
   --version X.Y.Z \
-  --repo echoVic/orca-agent \
-  --package @blade-ai/orca \
-  --bin orca
+  --repo echoVic/risso \
+  --package @blade-ai/risso \
+  --bin risso
 ```
 
 npm can take over ten minutes to serve a new version everywhere, so the
@@ -154,6 +155,8 @@ checks retry for up to 15 minutes. To rerun the release's checks without
 re-tagging, including the Windows smokes, dispatch
 `gh workflow run verify-release.yml -f version=X.Y.Z`. Once a release is
 public, a rerun of its own workflow still uses the tagged commit's scripts.
+
+The Pages workflow serves `install.sh` and `install.ps1` at [rissoagent.dev](https://rissoagent.dev/). The redirect from `orcaagent.dev` preserves the path and query so existing install and update URLs can still reach the scripts.
 
 ## Common mistakes
 

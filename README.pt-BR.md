@@ -1,72 +1,89 @@
-# Orca Agent
+# Risso Agent
 
-O Orca Agent é um agente de programação nativo para DeepSeek, feito para o seu terminal.
+Antes chamado Orca. As instalações existentes podem ser migradas na primeira execução. Veja [Migrar do Orca](#migrar-do-orca).
 
-Dê uma tarefa ao Orca Agent e ele lerá o código, editará arquivos, executará comandos,
+O Risso Agent é um agente de programação nativo para DeepSeek, feito para o seu terminal.
+
+Dê uma tarefa ao Risso Agent e ele lerá o código, editará arquivos, executará comandos,
 verificará o resultado e continuará trabalhando até concluir ou precisar da sua
-decisão. Use a TUI para trabalho interativo ou `orca exec` para scripts e CI.
-O Orca é escrito em Rust, executa localmente e usa a licença MIT.
+decisão. Use a TUI para trabalho interativo ou `risso exec` para scripts e CI.
+O Risso é escrito em Rust, executa localmente e usa a licença MIT.
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja-JP.md) · [Tiếng Việt](README.vi.md) · [한국어](README.ko-KR.md) · [Español](README.es-419.md) · [Português](README.pt-BR.md)
 
-> **Nome.** O Orca Agent não tem relação com outros projetos chamados "Orca", incluindo o orquestrador de agentes de desktop stablyai/orca, o pacote `orca` da Plotly e o leitor de tela GNOME Orca. Este repositório é o agente de programação de terminal nativo para DeepSeek em [orcaagent.dev](https://orcaagent.dev/).
+> **Nome.** O Risso Agent não tem relação com outros projetos chamados "Orca", incluindo o orquestrador de agentes de desktop stablyai/orca, o pacote `orca` da Plotly e o leitor de tela GNOME Orca. Este repositório é o agente de programação de terminal nativo para DeepSeek em [rissoagent.dev](https://rissoagent.dev/).
 
-[Site](https://orcaagent.dev/) · [Alterações](https://orcaagent.dev/changelog/) · [Versões](https://github.com/echoVic/orca-agent/releases/latest) · [npm](https://www.npmjs.com/package/@blade-ai/orca)
+[Site](https://rissoagent.dev/) · [Alterações](https://rissoagent.dev/changelog/) · [Versões](https://github.com/echoVic/risso/releases/latest) · [npm](https://www.npmjs.com/package/@blade-ai/risso)
 
 ## Instalação
 
 ```bash
-npm install -g @blade-ai/orca
+npm i -g @blade-ai/risso
 ```
 
 Você também pode instalar o binário nativo diretamente:
 
 ```bash
-curl -fsSL https://orcaagent.dev/install.sh | sh
+curl -fsSL https://rissoagent.dev/install.sh | sh
 ```
 
 No Windows PowerShell:
 
 ```powershell
-irm https://orcaagent.dev/install.ps1 | iex
+irm https://rissoagent.dev/install.ps1 | iex
 ```
 
 No diretório de um projeto, configure o sandbox restrito com:
 
 ```powershell
-& ([scriptblock]::Create((irm https://orcaagent.dev/install.ps1))) -SetupSandbox
+& ([scriptblock]::Create((irm https://rissoagent.dev/install.ps1))) -SetupSandbox
 ```
 
 O pacote npm oferece suporte a macOS, Linux e Windows em ARM64 e x64. Arquivos
-pré-compilados também estão disponíveis no [GitHub Releases](https://github.com/echoVic/orca-agent/releases/latest).
+pré-compilados também estão disponíveis no [GitHub Releases](https://github.com/echoVic/risso/releases/latest).
+
+## Migrar do Orca
+
+Na primeira execução interativa após a atualização, escolha **Migrate now** quando a opção aparecer. O Risso move o diretório de dados padrão de `~/.orca` para `~/.risso`, incluindo configurações, credenciais, sessões, histórico, tarefas, metas e memória. `~/.orca` permanece como um link de compatibilidade. Se você definiu `RISSO_HOME` ou `ORCA_HOME`, o diretório indicado continua em uso.
+
+Execute `risso migrate` para migrar manualmente, retomar uma migração interrompida ou reparar um diretório já migrado. Use `risso migrate --dry-run` para ver as mudanças e `risso migrate --rollback` para devolver o diretório padrão ao local anterior.
+
+- Na série 0.6.x, as variáveis `RISSO_*` têm prioridade e as `ORCA_*` continuam sendo lidas como alternativa.
+- Use `.risso/` para o estado do projeto. O Risso continua lendo `.orca/` por compatibilidade.
+- O alias `orca` dos instaladores nativos e do pacote de transição do npm funciona em toda a série 0.6.x. Em scripts novos, use `risso`.
+- Para trocar de pacote npm manualmente, instale primeiro o novo. Remover o pacote de transição também remove o alias `orca` que ele fornece.
+
+```sh
+npm install -g @blade-ai/risso && npm uninstall -g @blade-ai/orca
+```
 
 ## Uso
 
 ```bash
 export DEEPSEEK_API_KEY=sk-...
 
-orca                                      # abrir a TUI
-orca exec "corrija o teste com falha"      # executar sem interface
-orca exec --verifier "cargo test" "corrija" # verificar antes de concluir
-orca --mode=acp                           # conectar um cliente ACP
+risso                                      # abrir a TUI
+risso exec "corrija o teste com falha"      # executar sem interface
+risso exec --verifier "cargo test" "corrija" # verificar antes de concluir
+risso --mode=acp                           # conectar um cliente ACP
 ```
 
 No Windows PowerShell, defina a chave com
-`$env:DEEPSEEK_API_KEY = "sk-..."`; os comandos `orca` são os mesmos.
+`$env:DEEPSEEK_API_KEY = "sk-..."`; os comandos `risso` são os mesmos.
 
 Na TUI, `@` pesquisa arquivos, Skills, Plugins e MCP Resources. Use `/plan`
 para planejamento somente leitura, `/goal` para um objetivo persistente, `/tasks`
 para mostrar o dock de tarefas com o trabalho em segundo plano, `/agents` para abrir
 o Agent Workspace e `/recap` para resumir a sessão. Chamadas de ferramenta que
 precisam de aprovação aparecem no lugar do campo de entrada, e `Shift+Tab` alterna
-o modo de aprovação. `/trust` decide se o Orca carrega a configuração e as
+o modo de aprovação. `/trust` decide se o Risso carrega a configuração e as
 instruções do projeto; ele não altera o sandbox do sistema operacional. Veja o
-[guia da Terminal UI](https://orcaagent.dev/docs/#terminal-ui) (em inglês e chinês)
+[guia da Terminal UI](https://rissoagent.dev/docs/#terminal-ui) (em inglês e chinês)
 para a tela e todas as teclas.
 
-### Usar o Orca a partir do Pilion Browser
+### Usar o Risso a partir do Pilion Browser
 
-[Pilion Browser](https://github.com/echoVic/pilion-browser) é um navegador de desktop que funciona como cliente ACP. Escolha **Orca** no painel de Agent: o Pilion inicia `orca --mode=acp`, encaminha `DEEPSEEK_API_KEY` e expõe as próprias abas ao Orca como ferramentas MCP (`browser_snapshot`, `browser_screenshot`, navegar, clicar, digitar), com aprovação antes de cada ação e transferência para o humano. Os instaladores para macOS, Windows e Linux estão na [página de versões do Pilion](https://github.com/echoVic/pilion-browser/releases).
+[Pilion Browser](https://github.com/echoVic/pilion-browser) é um navegador de desktop que funciona como cliente ACP. Escolha **Orca** no painel de Agent: o Pilion inicia `orca --mode=acp`, encaminha `DEEPSEEK_API_KEY` e expõe as próprias abas ao Risso como ferramentas MCP (`browser_snapshot`, `browser_screenshot`, navegar, clicar, digitar), com aprovação antes de cada ação e transferência para o humano. Os instaladores para macOS, Windows e Linux estão na [página de versões do Pilion](https://github.com/echoVic/pilion-browser/releases).
 
 ## Principais recursos
 
@@ -87,10 +104,10 @@ para a tela e todas as teclas.
   para editores, harnesses e CI.
 
 A prioridade de configuração é: variáveis de ambiente, argumentos da CLI,
-arquivos de configuração e valores padrão. Execute `orca --help` ou
-`orca exec --help` para ver todos os comandos. A configuração do usuário fica
-em `~/.orca/config.toml`; projetos confiáveis também podem fornecer
-`.orca/config.toml`, `AGENTS.md`, regras, Skills e workflows.
+arquivos de configuração e valores padrão. Execute `risso --help` ou
+`risso exec --help` para ver todos os comandos. A configuração do usuário fica
+em `~/.risso/config.toml`; projetos confiáveis também podem fornecer
+`.risso/config.toml`, `AGENTS.md`, regras, Skills e workflows.
 
 Mais detalhes:
 
@@ -109,8 +126,8 @@ Mais detalhes:
 Leia [CONTRIBUTING.md](CONTRIBUTING.md) antes de contribuir. Abra primeiro uma
 Issue para alterações grandes ou que possam afetar a compatibilidade.
 
-- [Relatar um bug](https://github.com/echoVic/orca-agent/issues/new?template=bug_report.yml)
-- [Sugerir um recurso](https://github.com/echoVic/orca-agent/issues/new?template=feature_request.yml)
+- [Relatar um bug](https://github.com/echoVic/risso/issues/new?template=bug_report.yml)
+- [Sugerir um recurso](https://github.com/echoVic/risso/issues/new?template=feature_request.yml)
 - [Obter ajuda](SUPPORT.md)
 - [Relatar uma vulnerabilidade](SECURITY.md)
 

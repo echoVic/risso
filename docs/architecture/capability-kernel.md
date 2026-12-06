@@ -1,6 +1,6 @@
 # Capability Kernel
 
-Orca now treats every security-sensitive process launch as a capability
+Risso now treats every security-sensitive process launch as a capability
 decision followed by an execution-broker launch (or a broker-authorized native
 platform adapter where the OS requires handle-based spawning). The model, project files,
 MCP messages, workflow scripts, and hook output can propose intent, but none
@@ -83,7 +83,7 @@ grant before any side effect is resumed.
 
 ## Configuration authority
 
-Project `.orca/config.toml` is useful for model and presentation defaults, but
+Project `.risso/config.toml` is useful for model and presentation defaults, but
 the user-owned configuration is authoritative for execution. Project files are
 stripped of mode, permission rules/profiles, MCP servers, hooks, external tools,
 subagents, workflows, tools, and budget settings before merge.

@@ -1,12 +1,12 @@
 # Resume a Headless Run
 
-Use orca exec resume when a recorded headless run needs another turn. The
+Use risso exec resume when a recorded headless run needs another turn. The
 selector is a session ID, an unambiguous prefix, or latest. latest is the most
 recently updated conversation; the threads subagents ran in do not count.
 
 ~~~bash
-orca exec resume SESSION_ID "Continue from the last checkpoint"
-orca exec resume latest --max-turns 10 --max-cost-usd 2 "Run the focused tests"
+risso exec resume SESSION_ID "Continue from the last checkpoint"
+risso exec resume latest --max-turns 10 --max-cost-usd 2 "Run the focused tests"
 ~~~
 
 The extra message is positional, not a named option. All execution options are
@@ -15,14 +15,14 @@ the resource limits.
 
 ## Other continuity controls
 
-The same choices are available as options on a new orca exec invocation:
+The same choices are available as options on a new risso exec invocation:
 
 | Intent | Public form |
 | --- | --- |
-| Resume a known conversation | orca exec --resume SESSION_ID "Continue" |
-| Resume through a persisted message boundary | orca exec --resume SESSION_ID --resume-at MESSAGE_ID "Continue" |
-| Continue the latest conversation | orca exec --continue "Continue" |
-| Fork a recorded conversation | orca exec --fork SESSION_ID "Try a different approach" |
+| Resume a known conversation | risso exec --resume SESSION_ID "Continue" |
+| Resume through a persisted message boundary | risso exec --resume SESSION_ID --resume-at MESSAGE_ID "Continue" |
+| Continue the latest conversation | risso exec --continue "Continue" |
+| Fork a recorded conversation | risso exec --fork SESSION_ID "Try a different approach" |
 
 --resume, --fork, and --continue are mutually exclusive. --resume-at requires
 a resume or continue choice and cannot be used while forking. A continuity

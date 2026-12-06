@@ -1,22 +1,37 @@
 # 快速上手
 
-安装 Orca，配置 DeepSeek API 密钥，检查本地就绪状态，然后选择交互式或无界面运行。
+安装 Risso，配置 DeepSeek API 密钥，检查本地就绪状态，然后选择交互式或无界面运行。
 
 ## 安装
 
 ```bash
-npm install -g @blade-ai/orca
-orca --version
+npm i -g @blade-ai/risso
+risso --version
 ```
 
-原生安装器发布在 [orcaagent.dev](https://orcaagent.dev/)：
+原生安装器发布在 [rissoagent.dev](https://rissoagent.dev/)：
 
 ```bash
-curl -fsSL https://orcaagent.dev/install.sh | sh
+curl -fsSL https://rissoagent.dev/install.sh | sh
 ```
 
 ```powershell
-irm https://orcaagent.dev/install.ps1 | iex
+irm https://rissoagent.dev/install.ps1 | iex
+```
+
+## 从 Orca 迁移
+
+升级后首次交互启动时，如果出现迁移提示，选择 **Migrate now**。默认数据目录 `~/.orca` 会移到 `~/.risso`，其中的配置、凭据、会话、历史、任务、目标和记忆会一起迁移，旧路径会保留一个兼容链接。显式设置 `RISSO_HOME` 或 `ORCA_HOME` 时，继续使用指定的目录。
+
+运行 `risso migrate` 可手动迁移、继续中断的迁移或修复迁移后的目录。用 `risso migrate --dry-run` 预览，用 `risso migrate --rollback` 把默认目录移回原处。
+
+- 在 0.6.x 中优先读取 `RISSO_*`，未设置时仍读取 `ORCA_*`。
+- 项目状态优先放在 `.risso/`，也兼容已有的 `.orca/`。
+- 原生安装脚本和 npm 过渡包提供的 `orca` 别名在 0.6.x 内仍可用。新脚本请使用 `risso`。
+- 手动切换 npm 包时，先安装新包。卸载过渡包也会移除它提供的 `orca` 别名。
+
+```sh
+npm install -g @blade-ai/risso && npm uninstall -g @blade-ai/orca
 ```
 
 ## 配置凭据
@@ -24,17 +39,17 @@ irm https://orcaagent.dev/install.ps1 | iex
 建议通过环境变量配置凭据。这样不会把密钥写入项目文件，也适用于 CI。
 
 ```bash
-export ORCA_API_KEY="sk-..."
+export RISSO_API_KEY="sk-..."
 # 同样支持 DEEPSEEK_API_KEY。
 ```
 
-当 `$ORCA_HOME/auth.json`（或 `~/.orca/auth.json`）包含
-`DEEPSEEK_API_KEY` 时，Orca 也会读取该文件。不要把任一种凭据提交到源码库。
+当 `$RISSO_HOME/auth.json`（或 `~/.risso/auth.json`）包含
+`DEEPSEEK_API_KEY` 时，Risso 也会读取该文件。不要把任一种凭据提交到源码库。
 
 ## 检查本地就绪状态
 
 ```bash
-orca doctor
+risso doctor
 ```
 
 `doctor` 是本地只读检查。它检查配置语法、凭据是否存在、模型设置、目录信任和沙箱
@@ -44,11 +59,11 @@ orca doctor
 `GET /models` 请求，不计费。
 
 ```bash
-orca doctor --online
+risso doctor --online
 ```
 
 ```bash
-orca doctor --cwd ./my-project --format json
+risso doctor --cwd ./my-project --format json
 ```
 
 JSON 报告不会包含 API 密钥。只有警告时正常退出；必要检查失败时以状态码 `1` 退出，
@@ -56,13 +71,13 @@ JSON 报告不会包含 API 密钥。只有警告时正常退出；必要检查�
 
 ### 目录信任与沙箱不可用
 
-目录信任和 OS 沙箱 enforcement 是两条独立的安全轴。`/trust` 只允许 Orca 加载该目录
+目录信任和 OS 沙箱 enforcement 是两条独立的安全轴。`/trust` 只允许 Risso 加载该目录
 提供的项目配置、instructions、skills、agents 和 workflows；它不会安装、启用或绕过
 Seatbelt、bubblewrap、Landlock、seccomp 或 Windows AppContainer。
 
-如果 `orca doctor` 报告沙箱不可用，请按报告中的 backend、probe 失败原因和 remediation
+如果 `risso doctor` 报告沙箱不可用，请按报告中的 backend、probe 失败原因和 remediation
 处理宿主环境。不要通过信任目录来尝试修复 enforcement，也不要把 unavailable 当成
-允许无沙箱执行。在受限模式下，Orca 会保留专用文件和搜索工具，但从 Agent 的工具
+允许无沙箱执行。在受限模式下，Risso 会保留专用文件和搜索工具，但从 Agent 的工具
 目录中移除启动新 shell 的工具。请修复 sandbox backend；只有明确需要无沙箱宿主机
 执行时，才由用户主动选择 trusted-host policy。仅当没有更严格的 permission profile
 生效时，`full-auto` 才会选择该 policy。
@@ -70,13 +85,13 @@ Seatbelt、bubblewrap、Landlock、seccomp 或 Windows AppContainer。
 ## 启动交互式会话
 
 ```bash
-orca --cwd ./my-project
+risso --cwd ./my-project
 ```
 
 需要时使用 `--model`、`--resume`、`--fork` 和 `--continue`。在 TUI 中，只有检查过
 目录内容和预期权限后才使用 `/trust`。
 
-第一次在某个目录运行时，Orca 会请你选择信任该目录或以不信任方式继续。
+第一次在某个目录运行时，Risso 会请你选择信任该目录或以不信任方式继续。
 之后输入任务并按 `Enter` 即可。输入框为空时按 `?` 查看全部按键；
 `/` 打开命令菜单，`@` 引用文件，`Shift+Tab` 切换审批模式。
 界面介绍见[终端界面](terminal-ui.md)。
@@ -84,8 +99,8 @@ orca --cwd ./my-project
 ## 无界面运行
 
 ```bash
-orca exec "修复失败的测试" --verifier "cargo test"
-orca exec --output-format jsonl --max-turns 20 "重构解析器" > run.jsonl
+risso exec "修复失败的测试" --verifier "cargo test"
+risso exec --output-format jsonl --max-turns 20 "重构解析器" > run.jsonl
 ```
 
 用 `--mode suggest|auto-edit|full-auto|plan` 选择工具审批策略。显式资源限制是
@@ -95,7 +110,7 @@ orca exec --output-format jsonl --max-turns 20 "重构解析器" > run.jsonl
 恢复已记录的无界面会话：
 
 ```bash
-orca exec resume SESSION_ID "从检查点继续"
+risso exec resume SESSION_ID "从检查点继续"
 ```
 
 准确的公开命令和选项请见 [CLI 参考](cli-reference.md)，配置优先级和信任规则请见

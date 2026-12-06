@@ -1,6 +1,6 @@
 # Memory
 
-Orca has two local memory paths with different ownership:
+Risso has two local memory paths with different ownership:
 
 - `/remember ...` writes an explicit user fact. `/remember project: ...` writes
   an explicit project fact. These Markdown files are loaded with bounded size at
@@ -84,7 +84,7 @@ messages are reconstructed from durable transcript records carrying the same
 
 ## Recall
 
-At the beginning of each new turn, Orca searches normalized candidate tokens
+At the beginning of each new turn, Risso searches normalized candidate tokens
 with the derived SQLite FTS5 index, ordered by BM25 relevance and record time.
 If the index is unavailable or cannot be repaired, recall falls back to bounded
 in-process lexical overlap plus recency; automatic memory therefore remains
@@ -100,8 +100,7 @@ instead of changing context halfway through a response.
 
 ## Storage
 
-The root is `$ORCA_HOME/memory` when `ORCA_HOME` is set, otherwise
-`~/.orca/memory`.
+The root is `memory` under the resolved Risso home, typically `~/.risso/memory`.
 
 ```text
 memory/
@@ -145,7 +144,7 @@ All files are local and human-inspectable. To find the current project, inspect
 
 For a safe full project-memory deletion:
 
-1. set `auto_memory = false` and exit all Orca processes using the project;
+1. set `auto_memory = false` and exit all Risso processes using the project;
 2. inspect `project.json` to confirm the exact hashed directory;
 3. move that one project directory to Trash or another recoverable location;
 4. restart Orca.
@@ -155,6 +154,6 @@ both are derived from `candidates.jsonl`. Deleting only `candidates.jsonl`
 leaves recoverable job evidence and is not a complete reset. Delete `user.md`
 separately only when the intent is to remove explicit user-wide facts.
 
-Orca deliberately does not expose an unversioned `/memory clear` shortcut. The
+Risso deliberately does not expose an unversioned `/memory clear` shortcut. The
 runtime's typed memory mutation surface requires revisioned, idempotent deletion
 semantics before destructive clearing can be safely added.

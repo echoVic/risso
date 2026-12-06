@@ -1,21 +1,21 @@
-# orca exec
+# risso exec
 
-orca exec runs one non-interactive task. It is the public entry point for shell
+risso exec runs one non-interactive task. It is the public entry point for shell
 scripts and CI. The interactive TUI remains the right place to inspect a
 long-running conversation while it is running.
 
 ## Syntax
 
 ~~~text
-orca exec [OPTIONS] [PROMPT]...
-orca exec [OPTIONS] resume [SESSION_ID] [PROMPT]...
+risso exec [OPTIONS] [PROMPT]...
+risso exec [OPTIONS] resume [SESSION_ID] [PROMPT]...
 ~~~
 
 The prompt is positional. Pass - to read it from standard input.
 
 ~~~bash
-orca exec "Fix the failing parser test" --verifier "cargo test -p parser"
-printf '%s\n' "Summarize the changed files" | orca exec -
+risso exec "Fix the failing parser test" --verifier "cargo test -p parser"
+printf '%s\n' "Summarize the changed files" | risso exec -
 ~~~
 
 ## Execution options
@@ -40,25 +40,25 @@ optional: omit --verifier when the task has no meaningful automated check.
 ~~~bash
 set -o pipefail
 
-orca exec \
+risso exec \
   --cwd "$GITHUB_WORKSPACE" \
   --mode auto-edit \
   --max-turns 20 \
   --max-cost-usd 3 \
   --verifier "npm test" \
   "Fix the failing tests" \
-  > orca-events.txt
+  > risso-events.txt
 ~~~
 
 For a structured stream, select JSONL and redirect stdout:
 
 ~~~bash
-orca exec \
+risso exec \
   --output-format jsonl \
   --save-history \
   --verifier "cargo test" \
   "Fix the regression" \
-  > orca-events.jsonl
+  > risso-events.jsonl
 ~~~
 
 Use the process exit status and the verifier output as the automation gate.
@@ -69,13 +69,13 @@ Keep using `--verifier` to check the task outcome.
 
 When a run ends blocked (exit 5), `report_blocker` may include one question
 whose answer would let it continue. With history recorded, answer using
-`orca exec resume <session-id> "<your answer>"`. For JSONL runs, pass
+`risso exec resume <session-id> "<your answer>"`. For JSONL runs, pass
 `--save-history` so `session.completed` includes the resumable `session_id`;
 the question is in `payload.terminal.blocked.blocker.question`.
 
 ## Stopping a run
 
-orca exec handles SIGINT and SIGTERM from the moment it starts, before any MCP
+risso exec handles SIGINT and SIGTERM from the moment it starts, before any MCP
 server or task command is running. On either signal it stops its task commands
 and MCP servers, writes the run's terminal record, and exits with 130 for
 SIGINT or 143 for SIGTERM. In JSONL output the terminal record is the last
@@ -84,7 +84,7 @@ event: session.completed with status cancelled.
 Any signal within half a second of the first counts as the same one: a
 wrapper script or a job runner that signals the whole process group can
 deliver it twice. A signal after that exits at once. If the cleanup takes
-longer than 10 seconds, orca exec exits without waiting for it. On Windows,
+longer than 10 seconds, risso exec exits without waiting for it. On Windows,
 Ctrl+C in the console is handled the same way and exits with 130; Ctrl+Break,
 which a job runner sends to stop a process group, and a logoff or shutdown are
 handled as SIGTERM and exit with 143.

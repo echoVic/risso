@@ -1,71 +1,88 @@
-# Orca Agent
+# Risso Agent
 
-Orca Agent là tác nhân lập trình dành cho terminal, được thiết kế riêng cho DeepSeek.
+Tên cũ là Orca. Bản đã cài có thể chuyển dữ liệu khi khởi chạy lần đầu. Xem [Chuyển từ Orca](#chuyển-từ-orca).
 
-Hãy giao cho Orca Agent một nhiệm vụ. Orca sẽ đọc mã, chỉnh sửa tệp, chạy lệnh,
+Risso Agent là tác nhân lập trình dành cho terminal, được thiết kế riêng cho DeepSeek.
+
+Hãy giao cho Risso Agent một nhiệm vụ. Risso sẽ đọc mã, chỉnh sửa tệp, chạy lệnh,
 kiểm tra kết quả và tiếp tục cho đến khi hoàn thành hoặc cần quyết định của bạn.
-Dùng TUI cho công việc tương tác hoặc `orca exec` cho script và CI. Orca được
+Dùng TUI cho công việc tương tác hoặc `risso exec` cho script và CI. Risso được
 viết bằng Rust, chạy cục bộ và phát hành theo giấy phép MIT.
 
 [English](README.md) · [简体中文](README.zh-CN.md) · [日本語](README.ja-JP.md) · [Tiếng Việt](README.vi.md) · [한국어](README.ko-KR.md) · [Español](README.es-419.md) · [Português](README.pt-BR.md)
 
-> **Tên gọi.** Orca Agent không liên quan đến các dự án khác có tên "Orca", bao gồm trình điều phối tác nhân máy tính để bàn stablyai/orca, gói `orca` của Plotly và trình đọc màn hình GNOME Orca. Kho lưu trữ này là tác nhân lập trình terminal native cho DeepSeek tại [orcaagent.dev](https://orcaagent.dev/).
+> **Tên gọi.** Risso Agent không liên quan đến các dự án khác có tên "Orca", bao gồm trình điều phối tác nhân máy tính để bàn stablyai/orca, gói `orca` của Plotly và trình đọc màn hình GNOME Orca. Kho lưu trữ này là tác nhân lập trình terminal native cho DeepSeek tại [rissoagent.dev](https://rissoagent.dev/).
 
-[Trang web](https://orcaagent.dev/) · [Nhật ký thay đổi](https://orcaagent.dev/changelog/) · [Bản phát hành](https://github.com/echoVic/orca-agent/releases/latest) · [npm](https://www.npmjs.com/package/@blade-ai/orca)
+[Trang web](https://rissoagent.dev/) · [Nhật ký thay đổi](https://rissoagent.dev/changelog/) · [Bản phát hành](https://github.com/echoVic/risso/releases/latest) · [npm](https://www.npmjs.com/package/@blade-ai/risso)
 
 ## Cài đặt
 
 ```bash
-npm install -g @blade-ai/orca
+npm i -g @blade-ai/risso
 ```
 
 Hoặc cài trực tiếp tệp nhị phân gốc:
 
 ```bash
-curl -fsSL https://orcaagent.dev/install.sh | sh
+curl -fsSL https://rissoagent.dev/install.sh | sh
 ```
 
 Trên Windows PowerShell:
 
 ```powershell
-irm https://orcaagent.dev/install.ps1 | iex
+irm https://rissoagent.dev/install.ps1 | iex
 ```
 
 Trong thư mục dự án, cấu hình sandbox giới hạn bằng lệnh:
 
 ```powershell
-& ([scriptblock]::Create((irm https://orcaagent.dev/install.ps1))) -SetupSandbox
+& ([scriptblock]::Create((irm https://rissoagent.dev/install.ps1))) -SetupSandbox
 ```
 
 Gói npm hỗ trợ macOS, Linux và Windows trên ARM64 và x64. Các tệp dựng sẵn cũng có tại
-[GitHub Releases](https://github.com/echoVic/orca-agent/releases/latest).
+[GitHub Releases](https://github.com/echoVic/risso/releases/latest).
+
+## Chuyển từ Orca
+
+Trong lần khởi chạy tương tác đầu tiên sau khi cập nhật, chọn **Migrate now** khi thấy lời nhắc. Risso chuyển thư mục dữ liệu mặc định từ `~/.orca` sang `~/.risso`, bao gồm cấu hình, thông tin xác thực, phiên làm việc, lịch sử, tác vụ, mục tiêu và bộ nhớ. Một liên kết tương thích vẫn nằm ở `~/.orca`. Nếu bạn đặt `RISSO_HOME` hoặc `ORCA_HOME`, thư mục đã chỉ định vẫn được dùng.
+
+Chạy `risso migrate` để chuyển dữ liệu thủ công, tiếp tục sau khi bị gián đoạn hoặc sửa thư mục đã chuyển. Dùng `risso migrate --dry-run` để xem trước và `risso migrate --rollback` để đưa thư mục mặc định về vị trí cũ.
+
+- Trong dòng 0.6.x, biến `RISSO_*` được ưu tiên. Risso vẫn đọc các biến `ORCA_*` khi biến tương ứng chưa được đặt.
+- Dùng `.risso/` cho trạng thái dự án. Risso vẫn đọc `.orca/` để tương thích.
+- Bí danh `orca` do trình cài đặt gốc hoặc gói cầu nối npm cung cấp vẫn dùng được trong dòng 0.6.x. Dùng `risso` cho tập lệnh mới.
+- Khi tự chuyển gói npm, hãy cài gói mới trước. Gỡ gói cầu nối cũng sẽ gỡ bí danh `orca` do gói đó cung cấp.
+
+```sh
+npm install -g @blade-ai/risso && npm uninstall -g @blade-ai/orca
+```
 
 ## Sử dụng
 
 ```bash
 export DEEPSEEK_API_KEY=sk-...
 
-orca                                      # mở TUI
-orca exec "sửa bài kiểm thử đang lỗi"      # chạy không giao diện
-orca exec --verifier "cargo test" "sửa nó" # kiểm tra trước khi hoàn tất
-orca --mode=acp                           # kết nối máy khách ACP
+risso                                      # mở TUI
+risso exec "sửa bài kiểm thử đang lỗi"      # chạy không giao diện
+risso exec --verifier "cargo test" "sửa nó" # kiểm tra trước khi hoàn tất
+risso --mode=acp                           # kết nối máy khách ACP
 ```
 
 Trên Windows PowerShell, đặt khóa bằng
-`$env:DEEPSEEK_API_KEY = "sk-..."`; các lệnh `orca` vẫn giữ nguyên.
+`$env:DEEPSEEK_API_KEY = "sk-..."`; các lệnh `risso` vẫn giữ nguyên.
 
 Trong TUI, `@` tìm kiếm tệp, Skills, Plugins và MCP Resources. Dùng `/plan`
 để lập kế hoạch chỉ đọc, `/goal` cho mục tiêu lâu dài, `/tasks` để hiện dock tác vụ
 chứa công việc nền, `/agents` để mở Agent Workspace và `/recap` để tóm tắt phiên.
 Lệnh gọi công cụ cần phê duyệt hiện ngay tại vị trí ô nhập; `Shift+Tab` chuyển chế độ
-phê duyệt. `/trust` quyết định Orca có nạp cấu hình và chỉ dẫn của dự án hay không; nó
+phê duyệt. `/trust` quyết định Risso có nạp cấu hình và chỉ dẫn của dự án hay không; nó
 không thay đổi sandbox của hệ điều hành. Xem
-[hướng dẫn Terminal UI](https://orcaagent.dev/docs/#terminal-ui) (tiếng Anh và tiếng
+[hướng dẫn Terminal UI](https://rissoagent.dev/docs/#terminal-ui) (tiếng Anh và tiếng
 Trung) để biết màn hình và các phím.
 
-### Dùng Orca từ Pilion Browser
+### Dùng Risso từ Pilion Browser
 
-[Pilion Browser](https://github.com/echoVic/pilion-browser) là một trình duyệt desktop hoạt động như một ACP client. Chọn **Orca** trong bảng Agent của nó: Pilion khởi chạy `orca --mode=acp`, chuyển tiếp `DEEPSEEK_API_KEY`, và cung cấp các tab của chính nó cho Orca dưới dạng công cụ MCP (`browser_snapshot`, `browser_screenshot`, điều hướng, nhấp, gõ) kèm phê duyệt trước hành động và bàn giao cho con người. Bộ cài đặt cho macOS, Windows và Linux có tại [trang phát hành của Pilion](https://github.com/echoVic/pilion-browser/releases).
+[Pilion Browser](https://github.com/echoVic/pilion-browser) là một trình duyệt desktop hoạt động như một ACP client. Chọn **Orca** trong bảng Agent của nó: Pilion khởi chạy `orca --mode=acp`, chuyển tiếp `DEEPSEEK_API_KEY`, và cung cấp các tab của chính nó cho Risso dưới dạng công cụ MCP (`browser_snapshot`, `browser_screenshot`, điều hướng, nhấp, gõ) kèm phê duyệt trước hành động và bàn giao cho con người. Bộ cài đặt cho macOS, Windows và Linux có tại [trang phát hành của Pilion](https://github.com/echoVic/pilion-browser/releases).
 
 ## Khả năng chính
 
@@ -84,9 +101,9 @@ Trung) để biết màn hình và các phím.
   cho trình soạn thảo, harness và CI.
 
 Thứ tự ưu tiên cấu hình là biến môi trường, tham số CLI, tệp cấu hình và mặc định.
-Chạy `orca --help` hoặc `orca exec --help` để xem đầy đủ lệnh. Cấu hình người dùng
-nằm tại `~/.orca/config.toml`; dự án đã tin cậy cũng có thể cung cấp
-`.orca/config.toml`, `AGENTS.md`, quy tắc, Skills và workflow.
+Chạy `risso --help` hoặc `risso exec --help` để xem đầy đủ lệnh. Cấu hình người dùng
+nằm tại `~/.risso/config.toml`; dự án đã tin cậy cũng có thể cung cấp
+`.risso/config.toml`, `AGENTS.md`, quy tắc, Skills và workflow.
 
 Tài liệu chi tiết:
 
@@ -105,8 +122,8 @@ Tài liệu chi tiết:
 Đọc [CONTRIBUTING.md](CONTRIBUTING.md) trước khi đóng góp. Hãy mở Issue trước
 đối với thay đổi lớn hoặc có ảnh hưởng đến khả năng tương thích.
 
-- [Báo lỗi](https://github.com/echoVic/orca-agent/issues/new?template=bug_report.yml)
-- [Đề xuất tính năng](https://github.com/echoVic/orca-agent/issues/new?template=feature_request.yml)
+- [Báo lỗi](https://github.com/echoVic/risso/issues/new?template=bug_report.yml)
+- [Đề xuất tính năng](https://github.com/echoVic/risso/issues/new?template=feature_request.yml)
 - [Nhận hỗ trợ](SUPPORT.md)
 - [Báo cáo lỗ hổng](SECURITY.md)
 

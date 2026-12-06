@@ -2,18 +2,18 @@
 
 ## What it can do
 
-Orca can see and operate other macOS apps with the `computer` tool: list or
+Risso can see and operate other macOS apps with the `computer` tool: list or
 launch apps, inspect windows, click, type, send keys, and scroll. Use it to
 check a UI you just built, work in an app without a command-line interface,
-or work in an app you name. When you name an app, Orca should complete the
+or work in an app you name. When you name an app, Risso should complete the
 work there. For other tasks, prefer file and
 command-line tools when they can do the job. App launches use `launch_app`;
-shell `open` and `osascript` cannot reach apps from Orca's sandbox.
+shell `open` and `osascript` cannot reach apps from Risso's sandbox.
 
 ## Requirements
 
 Computer use is available on macOS 14 or later, in the main session of the
-interactive TUI. Give the terminal running Orca **Accessibility** and
+interactive TUI. Give the terminal running Risso **Accessibility** and
 **Screen Recording** permissions in **System Settings → Privacy & Security**.
 Restart the terminal after granting Screen Recording if the permission has
 not taken effect. Also grant **Input Monitoring** if the driver reports
@@ -22,7 +22,7 @@ replace Accessibility permission.
 
 ## App approval
 
-Before Orca first observes or operates an app, it asks for approval, unless a
+Before Risso first observes or operates an app, it asks for approval, unless a
 permission rule already decides the call or the session is in `full-auto` (see
 [Approval modes](#approval-modes)). The panel offers:
 
@@ -39,8 +39,8 @@ Outside `full-auto`, terminals and IDEs need approval for that app itself:
 whole-tool allow rule do not cover them. Their approval panel does not offer
 the two all-app options.
 
-The saved options write to the user configuration, at `$ORCA_HOME/config.toml`
-or, when unset, `~/.orca/config.toml`. `7` saves the app's exact bundle id as
+The saved options write to the user configuration, at `$RISSO_HOME/config.toml`
+or, when unset, `~/.risso/config.toml`. `7` saves the app's exact bundle id as
 the rule's `pattern`, and `5` saves `pattern = "*"`:
 
 ~~~toml
@@ -69,26 +69,26 @@ and prompt rules (`bundle#window:<id>`) do not apply there; app deny and prompt
 rules still apply.
 
 If a point target or a stale observation reveals a password field only
-during delivery, Orca refuses unapproved input and sends no text. The result
+during delivery, Risso refuses unapproved input and sends no text. The result
 instructs the agent to observe again and target the secure field by its element id
 to request approval on retry.
 
 ## Your windows
 
-Windows that were already open before Orca's first computer-use step for your message are yours, unless
-Orca opened them earlier in this session. Before Orca first observes or
+Windows that were already open before Risso's first computer-use step for your message are yours, unless
+Risso opened them earlier in this session. Before Risso first observes or
 operates one of them, it asks about that window, naming its title:
 
 - `1` **Allow this window once**: run this call; later calls on the window ask again.
 - `2` **Allow this window this session**: skip approval for this window until you quit.
-- `4` **Deny**: refuse the call; Orca opens a new window instead, for example with Cmd+N.
+- `4` **Deny**: refuse the call; Risso opens a new window instead, for example with Cmd+N.
 
 Outside `full-auto`, app grants, including **Allow all apps this session**,
 and allow rules for an app, a wildcard, or the whole tool do not cover your windows;
 only the window's own approval does. Deny and prompt rules for an app still apply to
-its windows. Without a window named, Orca leaves your windows alone: it uses a
+its windows. Without a window named, Risso leaves your windows alone: it uses a
 window it opened, or the model opens one (Cmd+N still reaches an app whose
-windows are all yours). Windows Orca opens are its own for the rest of the
+windows are all yours). Windows Risso opens are its own for the rest of the
 session. `full-auto` does not ask about windows, as it does not ask about
 apps; password entry still asks unless a whole-tool `computer` allow rule
 preapproves it for an app that does not run commands. In that mode its target
@@ -105,12 +105,12 @@ Cmd+Q, Cmd+Option+Q (Quit and Keep Windows), Cmd+Option+W (Close All),
 Cmd+Option+M (Minimize All) and Cmd+H (Hide) act on every window of an app
 and are refused while the app has any of your windows that the call is not approved to use (`full-auto` does not refuse them).
 
-`list_apps` lists window titles only for apps Orca has used in this session,
+`list_apps` lists window titles only for apps Risso has used in this session,
 marking yours `(yours)`; for other apps it shows only how many windows they
 have.
 
-Known limits: a window you open after Orca's first computer-use step for your message counts
-as Orca's, and so do windows an app restores when Orca launches it. An app that reuses one of its closed windows for a newly opened document (Preview, for example) can make Orca ask about that window.
+Known limits: a window you open after Risso's first computer-use step for your message counts
+as Risso's, and so do windows an app restores when Risso launches it. An app that reuses one of its closed windows for a newly opened document (Preview, for example) can make Risso ask about that window.
 
 ## App risk levels
 
@@ -128,11 +128,11 @@ pattern = "com.apple.Passwords"
 decision = "allow"
 ~~~
 
-Orca can never operate its own host terminal, regardless of rules; if the
+Risso can never operate its own host terminal, regardless of rules; if the
 host cannot be identified, all listed terminal apps are blocked. Other
 listed terminals (Terminal, iTerm2, Ghostty, Warp, kitty, Alacritty, WezTerm,
 cmux) and IDEs (VS Code, apps under `com.todesktop.` or `com.jetbrains.`,
-Xcode, Zed) warn that they can run commands outside Orca's sandbox. Outside
+Xcode, Zed) warn that they can run commands outside Risso's sandbox. Outside
 `full-auto`, these apps require their own approval as described above.
 Finder warns about file access, System Settings about changing settings,
 and listed browsers (Safari, Chrome, Firefox, Arc, Edge, Brave) about web
@@ -174,18 +174,18 @@ screenshot (for example, `[1 image attached]`). Press `q` to close the preview.
 
 ## Stop
 
-After the first `computer` call has run, Orca captures `Esc` system-wide
+After the first `computer` call has run, Risso captures `Esc` system-wide
 until the turn ends. `Esc` interrupts the running turn, including while
 another app is in the foreground or a screenshot preview is open.
 
-Press `4` (Deny) to keep the window and let Orca continue. Esc can stop the
-whole turn instead: once a computer call has run in the turn, Orca's Esc
+Press `4` (Deny) to keep the window and let Risso continue. Esc can stop the
+whole turn instead: once a computer call has run in the turn, Risso's Esc
 listener stops the turn even while this panel is open. App and password-entry
 denials stop the turn.
 
 ## Background and foreground
 
-Orca tries to operate apps in the background. When an action needs the
+Risso tries to operate apps in the background. When an action needs the
 foreground, it briefly switches to the app and then restores the previous
 foreground app and pointer; the result says when the foreground was used.
 `launch_app` starts an app or opens a URL/file without requesting activation;
@@ -206,13 +206,13 @@ instead of switching apps.
 
 ## When an app keeps failing
 
-When computer actions on one app fail three times in a row, Orca tells the
+When computer actions on one app fail three times in a row, Risso tells the
 model to stop trying workarounds and report what failed. After six failures
-in a row, Orca stops using that app for the rest of the turn; it is available
+in a row, Risso stops using that app for the rest of the turn; it is available
 again after your next message. A success resets the count. Validation errors
 and timeouts count; approval denials, cancellation and `list_apps` do not.
 
-For apps Orca has used in this session, `list_apps` shows the windows it can
+For apps Risso has used in this session, `list_apps` shows the windows it can
 observe, checked through Accessibility, and marks minimized windows. For an
 app that does not answer that check in time, it lists the app's visible
 document-sized windows instead, which observe may still refuse.
@@ -227,14 +227,14 @@ observes or operates the desktop or floating windows.
 
 Window errors distinguish an unusable id, a window not yet observed, a changed
 window, and an app with no window, with a next step for each. If raising a
-window fails but it is already the app's focused window, Orca can continue;
+window fails but it is already the app's focused window, Risso can continue;
 otherwise it retries once. Input must still reach the selected window, and
 cover checks still apply.
 
 ## Disable computer use
 
 Add a whole-tool deny rule to your user configuration, without a `pattern`.
-Orca then leaves `computer` out of the tools available to the model:
+Risso then leaves `computer` out of the tools available to the model:
 
 ~~~toml
 [[permissions.rules]]
@@ -254,7 +254,7 @@ separate vision model.
 ## Not supported yet
 
 Dragging and directly setting a field's value are not supported. Computer use
-is unavailable to subagents, workflow children, ACP clients, and `orca exec`.
+is unavailable to subagents, workflow children, ACP clients, and `risso exec`.
 
 Recognition of UU Remote's full-screen overlay has been added to allow foreground
 actions when no other window covers the target app. This path has not yet been

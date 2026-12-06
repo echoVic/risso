@@ -1,6 +1,6 @@
 # Mention Search Glossary
 
-This glossary defines the terms used by Orca's streaming file search and unified atomic Mention
+This glossary defines the terms used by Risso's streaming file search and unified atomic Mention
 system. ADR-0001 defines the file-search engine; ADR-0002 defines multi-root identity, unified
 candidate discovery, atomic bindings, and submission expansion.
 
@@ -116,7 +116,7 @@ and unified thread-bound app-server searches use the same file-search lifecycle 
 
 ## Stable Candidate Id
 
-An opaque id derived from the full typed target rather than display text. Orca length-delimits each
+An opaque id derived from the full typed target rather than display text. Risso length-delimits each
 identity component and hashes the result with SHA-256. It anchors selection across streaming
 snapshots and prevents same-name candidates, including values containing `:`, from being
 deduplicated together.

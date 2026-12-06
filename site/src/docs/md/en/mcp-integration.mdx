@@ -1,26 +1,26 @@
 # MCP Integration
 
-Add MCP servers with `orca mcp add`, inspect them with `orca mcp list` and
-`orca mcp get`, remove them with `orca mcp remove`, and log in to or out of a
-remote server's OAuth with `orca mcp login`/`orca mcp logout`. These commands
-only write the user-owned Orca configuration (and, for `login`/`logout`, the
-credential store next to it); a project's `.orca/config.toml` is never
+Add MCP servers with `risso mcp add`, inspect them with `risso mcp list` and
+`risso mcp get`, remove them with `risso mcp remove`, and log in to or out of a
+remote server's OAuth with `risso mcp login`/`risso mcp logout`. These commands
+only write the user-owned Risso configuration (and, for `login`/`logout`, the
+credential store next to it); a project's `.risso/config.toml` is never
 touched, and a change takes effect the next time a session starts. See
-the [CLI reference](cli-reference.md#orca-mcp) for the full option list.
+the [CLI reference](/docs/#cli-reference) for the full option list.
 
-The user configuration is $ORCA_HOME/config.toml when ORCA_HOME is set,
-otherwise ~/.orca/config.toml.
+The user configuration is $RISSO_HOME/config.toml when RISSO_HOME is set,
+otherwise ~/.risso/config.toml.
 
 ## Stdio server
 
 ~~~bash
-orca mcp add repository -- node /absolute/path/to/server.mjs
+risso mcp add repository -- node /absolute/path/to/server.mjs
 ~~~
 
 ## Remote server (HTTP or SSE)
 
 ~~~bash
-orca mcp add docs --url https://mcp.example.test/mcp \
+risso mcp add docs --url https://mcp.example.test/mcp \
   --header "Authorization: Bearer token-from-environment"
 ~~~
 
@@ -29,10 +29,10 @@ credentials in the environment where possible: `--bearer-token-env-var` names
 an environment variable read at connect time instead of storing a token in
 the config file.
 
-`orca mcp add` does not set capabilities, timeouts, or
+`risso mcp add` does not set capabilities, timeouts, or
 [tool filters](#tool-filters). A new server defaults to a read-only capability
 set; grant only what the integration needs by editing the entry
-`orca mcp add` created:
+`risso mcp add` created:
 
 ~~~toml
 [[mcp_servers]]
@@ -67,13 +67,13 @@ A remote server authenticates one of three ways:
 
 - **A static header** — `--header "Authorization: ..."`, sent on every
   request.
-- **`--bearer-token-env-var VAR`** — `orca` reads `VAR` from its own
+- **`--bearer-token-env-var VAR`** — `risso` reads `VAR` from its own
   environment at connect time and sends it as a bearer token. The token
   itself is never written to the config file.
 - **OAuth**, for a server configured with neither of the above. Run
-  `orca mcp login <name>` to authorize it in your browser; the authorization
+  `risso mcp login <name>` to authorize it in your browser; the authorization
   url is also printed, for a machine with no browser to open it by hand.
-  `orca mcp logout <name>` deletes the saved login. `login` refuses a stdio
+  `risso mcp logout <name>` deletes the saved login. `login` refuses a stdio
   server, or one already using a static header or `--bearer-token-env-var`,
   since neither uses OAuth.
 
@@ -96,15 +96,15 @@ oauth_callback_port = 51000             # --callback-port
 ~~~
 
 `oauth_client_id` is a client id the authorization server issued ahead of
-time; without one, Orca registers itself with the server. `oauth_callback_port`
+time; without one, Risso registers itself with the server. `oauth_callback_port`
 fixes the port of the address the browser comes back to,
 `http://127.0.0.1:<port>/callback`, for a server that only accepts a
 redirect address registered in advance; otherwise any free port is used.
 
-OAuth tokens are stored in `$ORCA_HOME/mcp-credentials.json`, next to
+OAuth tokens are stored in `$RISSO_HOME/mcp-credentials.json`, next to
 `config.toml` and readable only by its owner, keyed by server name and url —
 moving a server to a new url invalidates the login saved under the old one.
-`orca mcp list` and `orca mcp get` show each server's auth status
+`risso mcp list` and `risso mcp get` show each server's auth status
 (`oauth: logged in`, `oauth: not logged in`, `bearer: $VAR`, `static header`,
 or `-` for a stdio server) without ever printing the token itself.
 
@@ -112,7 +112,7 @@ When a saved login stops working during a session and cannot be refreshed,
 the tool call fails with this error:
 
 ~~~text
-MCP server requires login: run 'orca mcp login <name>', or log in from /mcp
+MCP server requires login: run 'risso mcp login <name>', or log in from /mcp
 ~~~
 
 `/mcp` then shows the server as `needs login` right away: a server's status
@@ -139,7 +139,7 @@ offered every tool they bring; the TUI's status line says
 included. The conversation your first message starts in the TUI takes over
 the servers as they stand, connected or still connecting, rather than
 connecting them again. Quitting stops every stdio server, those still
-connecting too, and so does `Ctrl+C` while `orca exec` waits for them.
+connecting too, and so does `Ctrl+C` while `risso exec` waits for them.
 
 ## Manage servers in the TUI
 
@@ -153,7 +153,7 @@ details. In the TUI each prompt is a slash command named like the server's
 tools, `/mcp__<server>__<prompt>`, followed by the prompt's arguments in
 order: `/mcp__github__review_pr 123 main`. The last argument takes the rest
 of the text, and a missing required argument shows the usage instead of
-running anything. Orca asks the server for the prompt (`prompts/get`) and
+running anything. Risso asks the server for the prompt (`prompts/get`) and
 sends what it returns as your message: its text parts joined by blank lines,
 the text of any embedded resource, and its images as attachments. When the
 server reports an error, the conversation says so and nothing is sent.
@@ -210,7 +210,7 @@ model resumes it. The resumed conversation keeps the note in their place.
 ## Read-only tools
 
 A server can mark a tool read-only in its `tools/list` response
-(`readOnlyHint`). Orca then treats a call to that tool as a read:
+(`readOnlyHint`). Risso then treats a call to that tool as a read:
 
 - Suggest mode does not ask before the call; plan mode allows it, while
   every other MCP tool call is still denied.
@@ -237,7 +237,7 @@ The model initially sees `mcp__docs__load_tools` and a catalog of tool names
 with short descriptions. It sends the server's tool names in an array, for
 example `{"names":["search","fetch"]}`. If any name is unknown, the call
 lists the valid names and loads nothing. The existing tool filters apply to
-the catalog. Orca reserves `load_tools` for its own loader on on-demand servers.
+the catalog. Risso reserves `load_tools` for its own loader on on-demand servers.
 When the catalog is shortened to fit the prompt, `{"names":[]}` lists the
 available names for that server.
 
@@ -247,15 +247,15 @@ keeps the tools the server still offers. Subagents start with an empty
 selection. When loading changes the tool list, the next request misses the
 prompt cache once.
 
-If an HTTP session expires during a tool call, Orca renews the session,
+If an HTTP session expires during a tool call, Risso renews the session,
 refreshes its tool list, and asks the model to review the current tools
 before submitting the call again. This applies to both loading modes.
 
 ## Tool filters
 
-A server's entry can limit which of its tools Orca registers. `orca mcp add`
+A server's entry can limit which of its tools Risso registers. `risso mcp add`
 does not set the two keys, so write them by hand. Both take the names the
-server gives its tools in `tools/list`, such as `createIssue`, not Orca's
+server gives its tools in `tools/list`, such as `createIssue`, not Risso's
 `mcp__github__createissue`:
 
 ~~~toml
@@ -275,7 +275,7 @@ disabled_tools = ["delete_repo"]
 - Leave a key out to skip that filter. A tool filtered out is not registered,
   and the model never sees it.
 
-`orca mcp get` shows both keys, `-` for one that is not set and `none` for an
+`risso mcp get` shows both keys, `-` for one that is not set and `none` for an
 empty list, and so do the server's details in `/mcp`.
 
 ## Always allow
@@ -300,8 +300,8 @@ decision = "allow"
 The first rule (`5`) names one tool; the second (`6`) covers every tool on
 that server. Neither writes a `pattern`: a rule without one covers every call
 of its tool, and an MCP call's target is the tool's own name anyway. To write
-such a rule by hand, name the tool as Orca does, as the `/mcp` details show
-it: lowercase, with every run of other characters turned into `_`. Orca reads
+such a rule by hand, name the tool as Risso does, as the `/mcp` details show
+it: lowercase, with every run of other characters turned into `_`. Risso reads
 a rule's `mcp__` name the same way, so `mcp__GitHub__createIssue` also names
 `mcp__github__createissue`. See
 [Permission rules](approval-modes.md#permission-rules). If the rule cannot be
@@ -311,7 +311,7 @@ explains that saving the rule failed.
 
 A call follows the strictest permission rule that matches it, so a `deny` or
 `prompt` rule in your configuration that matches the tool still applies in
-later sessions, beside the saved allow rule. Orca checks for one when it
+later sessions, beside the saved allow rule. Risso checks for one when it
 saves the rule, matching rules as it does for a call, and the conversation
 then says `saved, but a stricter rule in your config still applies to <tool>`.
 The call still runs, and the rest of this session still skips the prompt.
@@ -321,12 +321,12 @@ The call still runs, and the rest of this session still skips the prompt.
 1. Start with a read-only capability set.
 2. Use absolute paths for local server programs.
 3. Review a workspace before trusting its project configuration.
-4. Use orca doctor to validate local configuration and sandbox readiness; it
+4. Use risso doctor to validate local configuration and sandbox readiness; it
    is intentionally read-only and does not start MCP servers.
 5. Check how each server stands in the TUI's `/mcp` panel, and reconnect it
    there.
 
-`orca mcp list` and `orca mcp get` inspect configured servers without
+`risso mcp list` and `risso mcp get` inspect configured servers without
 connecting to them. They print a stdio server's command and arguments and a
 remote server's url as configured, so keep secrets out of those; they never
 print the values of `env` or `headers`, only their names, or a token. There

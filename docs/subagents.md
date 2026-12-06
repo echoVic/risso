@@ -45,10 +45,10 @@ including Chinese descriptions and instructions, does not need to be ASCII.
 
 ## Discovery And Precedence
 
-1. User definitions are direct `*.md` files in `$ORCA_HOME/agents`, or
-   `~/.orca/agents` when `ORCA_HOME` is unset. Orca's scoped home override is
+1. User definitions are direct `*.md` files in `$RISSO_HOME/agents`, or
+   `~/.risso/agents` when `RISSO_HOME` is unset. Risso's scoped home override is
    honored by embedded hosts and tests.
-2. Project definitions are direct `*.md` files in `<project>/.orca/agents`.
+2. Project definitions are direct `*.md` files in `<project>/.risso/agents`.
    The project is the nearest ancestor with `.git`, or the current directory
    when no Git root exists. Both the current directory and the project root
    must be trusted in the user-owned folder trust store. An explicitly
@@ -100,8 +100,8 @@ path through a durable child reservation.
 ## Subagents Started From The TUI
 
 A subagent that the TUI starts runs inside the TUI's own process, on a thread
-of its own, instead of as a separate `orca subagent-worker` process. It ends
-when the TUI quits. `orca exec` is unchanged: its subagents are detached
+of its own, instead of as a separate `risso subagent-worker` process. It ends
+when the TUI quits. `risso exec` is unchanged: its subagents are detached
 workers that finish after it exits. The app server and ACP are unchanged too.
 
 Five kinds of subagent run as before, as a separate process that finishes in
@@ -137,7 +137,7 @@ In the TUI:
   takes the next message when its current turn ends. On success, the task
   finishes when the agent has answered and its queue is empty.
   `Ctrl+Enter` sends plain text into its current turn. If the turn can't
-  accept it, or the message has images or attached references, Orca queues
+  accept it, or the message has images or attached references, Risso queues
   it and tries to put it first. The agent's queued messages appear above the
   composer. `Alt+Up` takes the last waiting message back for editing. Main
   can keep running while you do this, and its queue stays separate.
@@ -158,7 +158,7 @@ In the TUI:
   These lines belong to main wherever you were looking. They are
   there when you return or resume. Main's replies, launch lines and end
   lines keep their recorded order. If a session only saved task records for
-  a launch or end, Orca places the line using the tool result, task dates
+  a launch or end, Risso places the line using the tool result, task dates
   or the turn that started the agent. Main's running row and timer continue
   across the visit.
 - Esc or Ctrl+C on the running main turn stops its subagents with it. Their
@@ -166,7 +166,7 @@ In the TUI:
 - `s` on a subagent's row in the Agents panel stops that subagent only. A
   `Stopping "<name>".` notice appears, and the row reads `stopped` once the
   subagent has settled. Main's turn and the other subagents go on. Main is
-  told who stopped it, in these words: `the person using Orca stopped this
+  told who stopped it, in these words: `the person using Risso stopped this
   subagent from the Agents panel; it was not stopped by you and it did not
   fail. Do not start it again unless they ask.` A `subagent` call of main's
   that was waiting for the stopped one returns it, and a subagent started in
@@ -175,8 +175,8 @@ In the TUI:
   reaches main after a resume.
 - In a running subagent's conversation, `/stop` stops just that agent. It
   appears only there in the slash menu and help. The running row ends with
-  `· /stop`. If you add an argument, Orca shows `/stop takes no arguments.`
-  Main's model is told `the person using Orca stopped this subagent from
+  `· /stop`. If you add an argument, Risso shows `/stop takes no arguments.`
+  Main's model is told `the person using Risso stopped this subagent from
   its conversation; it was not stopped by you and it did not fail. Do not
   start it again unless they ask.` If the stop notice reaches main after a
   resume, it still says who stopped the agent. In main or Side, typing
@@ -185,11 +185,11 @@ In the TUI:
   In a finished agent's view it shows the read-only notice.
 - `stop` is reserved. Run a saved workflow named `stop` with
   `/workflow:stop`. A skill with the ID `stop` has no slash command.
-- If you stop an agent or it ends early with messages still waiting, Orca
+- If you stop an agent or it ends early with messages still waiting, Risso
   adds them in queue order after any draft in the composer, with a blank
   line between messages. The notice reads
   `Messages queued for <name> came back to the composer.` After quitting
-  Orca, you start without those messages when you resume.
+  Risso, you start without those messages when you resume.
 - Ctrl+C works the same in main and in a subagent's view. While main runs,
   the first Ctrl+C stops main's turn and its subagents with it. Once none
   are running, the next says `Press Ctrl+C again to quit.` Press it again
@@ -199,7 +199,7 @@ In the TUI:
   Quitting stops those agents and records them as stopped.
 - After `--resume`, an agent you stopped reads `stopped` in the Agents
   panel, and main still shows `Agent stopped: <name>`.
-- If Orca was killed while a subagent ran, after `--resume` its row reads
+- If Risso was killed while a subagent ran, after `--resume` its row reads
   `failed`. Main shows `Agent failed: …` once. The quit line does not count
   that agent as running.
 - A main turn whose subagents are running is not moved to the background.
@@ -241,26 +241,26 @@ own system prompt and a standalone brief. Use `"context": "fork"` when the
 child needs evidence from earlier turns of the parent conversation.
 
 A fork starts with the parent's DeepSeek system prompt, ordered tools, and
-completed history. Orca excludes the current turn and appends the task and
+completed history. Risso excludes the current turn and appends the task and
 role instructions as a user message. The child sends only changes to context
 fragments that the inherited history already contains. The parent's plan,
 MCP instructions, and request-only context after the cut stay with the parent. The child uses the
 parent's model and reasoning effort, so omit `model`. The inherited catalog
-can show tools outside the child's role. Orca returns the role's refusal to
+can show tools outside the child's role. Risso returns the role's refusal to
 the child so it can continue. The child's transcript and result begin with
 its own task.
 
-If the parent has no completed turn or Orca cannot capture its request prefix
+If the parent has no completed turn or Risso cannot capture its request prefix
 when launching a fork, it starts a fresh child and includes a note. A fork
 requires a compatible parent DeepSeek model and endpoint. Use `resume_from` by
 itself to continue an existing child. Sibling forks in the same session share
 one saved copy of the prefix.
-Orca keeps a private, redacted copy for queued launches and resumption.
+Risso keeps a private, redacted copy for queued launches and resumption.
 Forks in the TUI and app server use the parent's completed history, including
-queued forks recovered after a restart. If saved history is damaged, Orca can
+queued forks recovered after a restart. If saved history is damaged, Risso can
 still open the session and run other tasks. You can retry the affected child
 after repairing its history. If an inherited instruction source loses trust,
-the child continues from its own history with a rebuilt prompt. In Orca
+the child continues from its own history with a rebuilt prompt. In Risso
 0.5.25, a fork child resumes from its own transcript without the inherited
 history. A newer build can restore the saved prefix again after upgrading.
 
@@ -290,13 +290,13 @@ can continue.
 A steer from the user ends the parent's `task_wait` or end-of-turn child wait
 so the parent can handle it on the next model step. The parent can wait again
 afterward. When only child results remain, the parent can end its reply and
-Orca resumes the turn as those results arrive.
+Risso resumes the turn as those results arrive.
 
 The retired `max_parallel` key is ignored. Use `delegation = "off"` to disable
 new child submission.
 
 Built-in read-only roles (`explorer` and `code_reviewer`) have runtime-owned
-evidence limits. After 6 model turns or 8 started tool calls, Orca closes the
+evidence limits. After 6 model turns or 8 started tool calls, Risso closes the
 unstarted remainder of the current tool batch and asks for one tool-free final
 report. That report is capped at 1024 output tokens and a 90-second total
 deadline; a truncation or deadline returns an explicit partial report rather
@@ -335,7 +335,7 @@ semantics. Resolved model selection is frozen at admission.
 
 ## Persistence And Resume
 
-Before execution crosses a worker boundary, Orca captures the effective
+Before execution crosses a worker boundary, Risso captures the effective
 instructions, description, model, narrowed tools, and parent delegation policy.
 This snapshot is stored with the serialized detached launch request and durable
 continuation. The child config uses this owned snapshot, never the source path.
@@ -362,7 +362,7 @@ closed; start a new child to adopt a new policy. Old custom continuations that
 lack a frozen definition cannot be resumed as newly defined agents.
 
 For a checkpointed custom child, restart the **same recorded parent session**
-with `orca exec --continue` or `orca exec --resume <session-id>`, then call
+with `risso exec --continue` or `risso exec --resume <session-id>`, then call
 `resume_from`. Each parent turn allocates a new task-tree root. Recovery retains
 the immutable source child task and its original committed owning generation,
 and binds only the new attempt to the current parent task. This keeps cancellation

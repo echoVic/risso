@@ -3,14 +3,14 @@
 
 set -e
 
-ORCA="./target/release/risso"
+RISSO="./target/release/risso"
 
-echo "=== Orca Subagent 交互演示 ==="
+echo "=== Risso Subagent 交互演示 ==="
 echo
 
-# 检查 orca 二进制是否存在
-if [ ! -f "$ORCA" ]; then
-    echo "❌ 未找到 orca 二进制文件，正在构建..."
+# 检查 risso 二进制是否存在
+if [ ! -f "$RISSO" ]; then
+    echo "❌ 未找到 risso 二进制文件，正在构建..."
     cargo build --release
     echo "✅ 构建完成"
     echo
@@ -26,10 +26,10 @@ echo
 # 场景 1: 成功的子代理调用
 # ============================================
 echo "=== 场景 1: 成功的子代理调用 ==="
-echo "命令: orca exec --output-format jsonl --provider mock 'subagent inspect repo'"
+echo "命令: risso exec --output-format jsonl --provider mock 'subagent inspect repo'"
 echo
 
-OUTPUT=$($ORCA exec --output-format jsonl --provider mock "subagent inspect repo" 2>&1)
+OUTPUT=$($RISSO exec --output-format jsonl --provider mock "subagent inspect repo" 2>&1)
 
 echo "关键事件："
 echo "$OUTPUT" | jq -c 'select(.type | contains("subagent") or .type == "tool.call.requested" or .type == "tool.call.completed")' | while read -r line; do
@@ -65,10 +65,10 @@ echo
 # 场景 2: 嵌套子代理被拒绝
 # ============================================
 echo "=== 场景 2: 嵌套子代理被拒绝 ==="
-echo "命令: orca exec --output-format jsonl --provider mock 'subagent subagent inner task'"
+echo "命令: risso exec --output-format jsonl --provider mock 'subagent subagent inner task'"
 echo
 
-OUTPUT=$($ORCA exec --output-format jsonl --provider mock "subagent subagent inner task" 2>&1 || true)
+OUTPUT=$($RISSO exec --output-format jsonl --provider mock "subagent subagent inner task" 2>&1 || true)
 
 echo "关键事件："
 echo "$OUTPUT" | jq -c 'select(.type | contains("subagent") or .type == "session.completed")' | while read -r line; do
@@ -100,10 +100,10 @@ echo
 # 场景 3: 子代理失败传播
 # ============================================
 echo "=== 场景 3: 子代理失败传播 ==="
-echo "命令: orca exec --output-format jsonl --provider mock 'subagent mock_fail'"
+echo "命令: risso exec --output-format jsonl --provider mock 'subagent mock_fail'"
 echo
 
-OUTPUT=$($ORCA exec --output-format jsonl --provider mock "subagent mock_fail" 2>&1 || true)
+OUTPUT=$($RISSO exec --output-format jsonl --provider mock "subagent mock_fail" 2>&1 || true)
 
 echo "关键事件："
 echo "$OUTPUT" | jq -c 'select(.type | contains("subagent") or .type == "tool.call.completed" or .type == "session.completed")' | while read -r line; do
@@ -139,10 +139,10 @@ echo
 # 事件流详细分析
 # ============================================
 echo "=== 事件流详细分析 ==="
-echo "运行: orca exec --output-format jsonl --provider mock 'subagent analyze code'"
+echo "运行: risso exec --output-format jsonl --provider mock 'subagent analyze code'"
 echo
 
-OUTPUT=$($ORCA exec --output-format jsonl --provider mock "subagent analyze code" 2>&1)
+OUTPUT=$($RISSO exec --output-format jsonl --provider mock "subagent analyze code" 2>&1)
 
 echo "完整事件序列："
 echo "$OUTPUT" | jq -c '.' | nl -v 0 -w 2 -s '. ' | while read -r line; do

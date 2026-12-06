@@ -1,11 +1,11 @@
 # Goal-Oriented Tasks
 
-Orca's public CLI does not require a separate goal file format. Put the
+Risso's public CLI does not require a separate goal file format. Put the
 objective, boundaries, and acceptance check in the task request, then use
 execution limits and a verifier to make those boundaries executable.
 
 ~~~bash
-orca exec \
+risso exec \
   --mode suggest \
   --max-turns 20 \
   --max-tool-calls 80 \
@@ -35,9 +35,9 @@ command namespace. That keeps the objective reviewable beside the verifier and
 makes the invocation portable:
 
 ~~~bash
-orca exec --output-format jsonl --save-history \
+risso exec --output-format jsonl --save-history \
   --verifier "./scripts/verify-auth.sh" \
-  "$(cat .orca/tasks/fix-token-refresh.txt)" > run.jsonl
+  "$(cat .risso/tasks/fix-token-refresh.txt)" > run.jsonl
 ~~~
 
 When a recorded run stops before completion, resume it with a new positional

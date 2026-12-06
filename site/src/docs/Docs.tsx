@@ -28,23 +28,23 @@ const canonicalUrl = `${canonicalOrigin}/docs/`;
 
 const seoCopy: Record<Locale, SeoEntry> = {
   en: {
-    title: "Orca Agent Docs — DeepSeek-native terminal coding agent documentation",
+    title: "Risso Agent Docs — DeepSeek-native terminal coding agent documentation",
     description:
-      "Complete Orca Agent documentation: CLI reference, TUI commands, approval modes, goal mode, workflows, MCP integration, context management, and DeepSeek model configuration.",
-    ogTitle: "Orca Agent Docs — Complete reference for the DeepSeek-native coding agent",
+      "Complete Risso Agent documentation: CLI reference, TUI commands, approval modes, goal mode, workflows, MCP integration, context management, and DeepSeek model configuration.",
+    ogTitle: "Risso Agent Docs — Complete reference for the DeepSeek-native coding agent",
     ogDescription:
-      "Explore every Orca Agent module: CLI flags, TUI sessions, approval modes, goal mode, workflows, MCP tools, context window, prefix cache, and the full configuration surface.",
-    imageAlt: "Orca Agent terminal coding agent documentation preview",
+      "Explore every Risso Agent module: CLI flags, TUI sessions, approval modes, goal mode, workflows, MCP tools, context window, prefix cache, and the full configuration surface.",
+    imageAlt: "Risso Agent terminal coding agent documentation preview",
     locale: "en_US",
   },
   zh: {
-    title: "Orca Agent 文档 — DeepSeek 原生终端代码智能体参考",
+    title: "Risso Agent 文档 — DeepSeek 原生终端代码智能体参考",
     description:
-      "完整的 Orca Agent 文档：CLI 参考、TUI 命令、审批模式、持久目标、工作流、MCP 集成、上下文管理、DeepSeek 模型配置等。",
-    ogTitle: "Orca Agent 文档 — DeepSeek 原生代码智能体完整参考",
+      "完整的 Risso Agent 文档：CLI 参考、TUI 命令、审批模式、持久目标、工作流、MCP 集成、上下文管理、DeepSeek 模型配置等。",
+    ogTitle: "Risso Agent 文档 — DeepSeek 原生代码智能体完整参考",
     ogDescription:
-      "探索 Orca Agent 各个模块：CLI 参数、TUI 会话、审批模式、Goal 模式、Workflow、MCP 工具、上下文窗口、前缀缓存及完整配置项。",
-    imageAlt: "Orca Agent 终端代码智能体文档预览",
+      "探索 Risso Agent 各个模块：CLI 参数、TUI 会话、审批模式、Goal 模式、Workflow、MCP 工具、上下文窗口、前缀缓存及完整配置项。",
+    imageAlt: "Risso Agent 终端代码智能体文档预览",
     locale: "zh_CN",
   },
 };
@@ -58,14 +58,14 @@ const navCopy: Record<
   }
 > = {
   en: {
-    aria: { home: "Orca Agent home", nav: "Main navigation", language: "Language", langName: "English" },
+    aria: { home: "Risso Agent home", nav: "Main navigation", language: "Language", langName: "English" },
     nav: { home: "Home", docs: "Docs", changelog: "Changelog", install: "Install", github: "GitHub" },
-    brand: "Orca Agent",
+    brand: "Risso Agent",
   },
   zh: {
-    aria: { home: "Orca Agent 首页", nav: "主导航", language: "语言", langName: "中文" },
+    aria: { home: "Risso Agent 首页", nav: "主导航", language: "语言", langName: "中文" },
     nav: { home: "首页", docs: "文档", changelog: "更新日志", install: "安装", github: "GitHub" },
-    brand: "Orca Agent",
+    brand: "Risso Agent",
   },
 };
 
@@ -105,8 +105,8 @@ const navEn: NavGroup[] = [
   {
     label: "Headless & Automation",
     items: [
-      { id: "orca-exec", title: "orca exec", file: "orca-exec" },
-      { id: "orca-exec-resume", title: "orca exec resume", file: "orca-exec-resume" },
+      { id: "orca-exec", title: "risso exec", file: "orca-exec" },
+      { id: "orca-exec-resume", title: "risso exec resume", file: "orca-exec-resume" },
       { id: "verifier-gate", title: "Verifier Gate", file: "verifier-gate" },
       { id: "jsonl-output", title: "JSONL Output", file: "jsonl-output" },
       { id: "workflows", title: "Workflows", file: "workflows" },
@@ -155,8 +155,8 @@ const navZh: NavGroup[] = [
   {
     label: "Headless & 自动化",
     items: [
-      { id: "orca-exec", title: "orca exec", file: "orca-exec" },
-      { id: "orca-exec-resume", title: "orca exec resume", file: "orca-exec-resume" },
+      { id: "orca-exec", title: "risso exec", file: "orca-exec" },
+      { id: "orca-exec-resume", title: "risso exec resume", file: "orca-exec-resume" },
       { id: "verifier-gate", title: "Verifier 门控", file: "verifier-gate" },
       { id: "jsonl-output", title: "JSONL 输出", file: "jsonl-output" },
       { id: "workflows", title: "Workflows 工作流", file: "workflows" },
@@ -306,7 +306,7 @@ export default function Docs() {
     }
   };
 
-  const pageTitle = locale === "zh" ? "Orca Agent 文档" : "Orca Agent Documentation";
+  const pageTitle = locale === "zh" ? "Risso Agent 文档" : "Risso Agent Documentation";
   const t = navCopy[locale];
 
   let content: ReactNode;

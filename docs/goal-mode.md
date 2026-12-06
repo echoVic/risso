@@ -1,6 +1,6 @@
 # Persistent Goal Mode
 
-Orca's TUI supports persistent goals through `/goal`. A Goal is a recoverable,
+Risso's TUI supports persistent goals through `/goal`. A Goal is a recoverable,
 runtime-owned operation attached to a recorded conversation session. The TUI
 submits commands and renders semantic events; it does not schedule continuation
 turns or decide whether a model claim is terminal.
@@ -17,7 +17,7 @@ turns or decide whether a model claim is terminal.
 ```
 
 Persistent goals require recorded history so the runtime has a stable session
-identity. `orca exec` does not expose Goal tools and is not a headless Goal
+identity. `risso exec` does not expose Goal tools and is not a headless Goal
 contract.
 
 ## Runtime Ownership
@@ -52,8 +52,8 @@ this order.
 
 SQLite is authoritative:
 
-- `$ORCA_HOME/goals.sqlite3` when `ORCA_HOME` is set
-- `~/.orca/goals.sqlite3` otherwise
+- `$RISSO_HOME/goals.sqlite3` when `RISSO_HOME` is set
+- `~/.risso/goals.sqlite3` otherwise
 
 The database uses WAL mode, foreign keys, a busy timeout, schema versioning,
 transactional transitions, and idempotent usage-event ids. It records goals,
@@ -235,7 +235,7 @@ The same events flow through the live observer used by TUI and ACP. Frontends
 project these records; they do not reconstruct a second Goal state machine.
 
 The real DeepSeek release harness runs completion, rejected completion, genuine
-blocked, cancellation, and resume scenarios with an isolated `ORCA_HOME`. Each
+blocked, cancellation, and resume scenarios with an isolated `RISSO_HOME`. Each
 scenario compares the live event stream, persisted session JSONL, and SQLite
 audit snapshot. It fails on request/ack mismatch, missing verifier usage,
 in-flight runs, or any automatic continuation started after a terminal
