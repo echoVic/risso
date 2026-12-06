@@ -765,9 +765,12 @@ mod tests {
     }
 
     fn lock_effective_config_env() -> EffectiveConfigEnvGuard {
+        // Take the lock before clearing RISSO_HOME and release it after restoring RISSO_HOME.
+        let lock = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let risso_home = crate::home::TestRissoHomeGuard::clear();
         EffectiveConfigEnvGuard {
-            _risso_home: crate::home::TestRissoHomeGuard::clear(),
-            _lock: EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap(),
+            _risso_home: risso_home,
+            _lock: lock,
         }
     }
 
