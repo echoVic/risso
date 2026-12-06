@@ -395,8 +395,9 @@ pub(crate) mod test_support {
     static PROCESS_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     pub(crate) struct ProcessEnvGuard {
-        _lock: MutexGuard<'static, ()>,
+        // Fields drop in declaration order, so restore RISSO_HOME before releasing the lock.
         _risso_home: orca_core::home::TestRissoHomeGuard,
+        _lock: MutexGuard<'static, ()>,
     }
 
     pub(crate) fn lock_process_env() -> ProcessEnvGuard {
@@ -405,8 +406,8 @@ pub(crate) mod test_support {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let risso_home = orca_core::home::TestRissoHomeGuard::new();
         ProcessEnvGuard {
-            _lock: lock,
             _risso_home: risso_home,
+            _lock: lock,
         }
     }
 

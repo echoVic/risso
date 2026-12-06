@@ -6,12 +6,27 @@ use tempfile::TempDir;
 
 static ORCA_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+struct ProcessOrcaHomeGuard {
+    _risso_home: orca_core::home::TestRissoHomeGuard,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl ProcessOrcaHomeGuard {
+    fn new() -> Self {
+        let lock = ORCA_HOME_LOCK.lock().expect("ORCA_HOME lock");
+        let risso_home = orca_core::home::TestRissoHomeGuard::new();
+        Self {
+            _risso_home: risso_home,
+            _lock: lock,
+        }
+    }
+}
+
 /// Serializes direct runtime-host access to the process-wide ORCA_HOME value.
 /// Tests in this binary must use Command::env or acquire this helper before
 /// reading or mutating ORCA_HOME.
 fn with_process_orca_home<T>(home: &Path, run: impl FnOnce() -> T) -> T {
-    let _guard = ORCA_HOME_LOCK.lock().expect("ORCA_HOME lock");
-    let _risso_home = orca_core::home::TestRissoHomeGuard::new();
+    let _guard = ProcessOrcaHomeGuard::new();
     let previous = std::env::var_os("ORCA_HOME");
     unsafe {
         std::env::set_var("ORCA_HOME", home);

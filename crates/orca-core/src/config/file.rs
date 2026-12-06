@@ -759,14 +759,15 @@ mod tests {
     use crate::home::ENV_LOCK as EFFECTIVE_CONFIG_ENV_LOCK;
 
     struct EffectiveConfigEnvGuard {
-        _lock: std::sync::MutexGuard<'static, ()>,
+        // Fields drop in declaration order, so restore RISSO_HOME before releasing the lock.
         _risso_home: crate::home::TestRissoHomeGuard,
+        _lock: std::sync::MutexGuard<'static, ()>,
     }
 
     fn lock_effective_config_env() -> EffectiveConfigEnvGuard {
         EffectiveConfigEnvGuard {
-            _lock: EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap(),
             _risso_home: crate::home::TestRissoHomeGuard::new(),
+            _lock: EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap(),
         }
     }
 
