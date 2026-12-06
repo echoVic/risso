@@ -74,13 +74,13 @@ download() {
     return 1
   elif command -v wget >/dev/null 2>&1; then
     response_file="${out}.wget-response"
-    if wget -q --server-response "$url" -O "$out" 2>"$response_file"; then
+    if wget --server-response "$url" -O "$out" > /dev/null 2>"$response_file"; then
       status=0
     else
       status=$?
     fi
     http_status="$(awk '/^[[:space:]]*HTTP\// { status=$2 } END { print status }' "$response_file")"
-    if [ -s "$response_file" ]; then cat "$response_file" >&2; fi
+    if [ "$status" -ne 0 ] && [ -s "$response_file" ]; then cat "$response_file" >&2; fi
     rm -f "$response_file"
     case "$http_status" in
       2??) return 0 ;;
