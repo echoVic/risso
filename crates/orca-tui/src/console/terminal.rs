@@ -158,7 +158,7 @@ impl TerminalBuffer {
         }
         if page.omitted_before > 0 {
             // What came between is gone, so the kept text would not join up.
-            self.raw = String::new();
+            self.raw.clear();
             self.dropped = true;
             self.dropped_lines = 0;
             self.epoch += 1;
