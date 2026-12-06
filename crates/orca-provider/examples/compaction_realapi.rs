@@ -86,7 +86,9 @@ fn probe(conversation: &Conversation, config: &ProviderConfig) -> Result<(), Str
 
 fn run() -> Result<(), String> {
     let Some(api_key) = load_api_key() else {
-        return Err("NOT RUN: API key absent (ORCA_API_KEY/DEEPSEEK_API_KEY or ORCA_AUTH_FILE/ORCA_HOME/default auth.json); not a pass".to_string());
+        return Err(
+            "NOT RUN: API key absent (environment or ~/.risso/auth.json); not a pass".to_string(),
+        );
     };
     let _cache = IsolatedCache::new();
 

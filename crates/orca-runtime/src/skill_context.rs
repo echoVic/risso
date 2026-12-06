@@ -29,7 +29,7 @@ pub(crate) fn refresh_catalog(conversation: &mut Conversation, cwd: &Path) {
             );
         }
         Err(error) => {
-            eprintln!("orca: warning: failed to list skills: {error}");
+            eprintln!("risso: warning: failed to list skills: {error}");
             conversation.replace_skill_catalog(None);
         }
     }
@@ -119,7 +119,7 @@ pub(crate) fn append_mentions(
     let available = match skills::discover_from_env(cwd) {
         Ok(skills) => skills,
         Err(error) => {
-            eprintln!("orca: warning: failed to load explicit skills: {error}");
+            eprintln!("risso: warning: failed to load explicit skills: {error}");
             return Ok(());
         }
     };

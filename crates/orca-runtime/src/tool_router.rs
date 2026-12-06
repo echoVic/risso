@@ -309,7 +309,7 @@ impl<'a> RuntimeToolRouter<'a> {
                     return Ok(RuntimeToolDispatchOutput::continue_model(
                         tool_types::ToolResult::failed(
                             execution_request,
-                            "report_blocker is only available in headless orca exec runs",
+                            "report_blocker is only available in headless risso exec runs",
                             None,
                         ),
                     ));
@@ -2212,7 +2212,7 @@ mod tests {
             assert_eq!(output.result.status, ToolStatus::Failed);
             assert_eq!(
                 output.result.error.as_deref(),
-                Some("report_blocker is only available in headless orca exec runs")
+                Some("report_blocker is only available in headless risso exec runs")
             );
             assert!(output.status.is_none());
         }

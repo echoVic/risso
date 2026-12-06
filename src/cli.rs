@@ -25,7 +25,7 @@ pub struct Cli {
     #[arg(long, hide = true)]
     session_picker: bool,
 
-    /// Model to use (overrides config file and ORCA_MODEL env).
+    /// Model to use (overrides config file and RISSO_MODEL (or ORCA_MODEL) env).
     #[arg(short = 'm', long)]
     model: Option<String>,
 
@@ -41,11 +41,11 @@ pub struct Cli {
     #[arg(long, conflicts_with_all = ["mode", "yolo"])]
     plan: bool,
 
-    /// API key to use (overrides config file and ORCA_API_KEY env).
+    /// API key to use (overrides config file and RISSO_API_KEY (or ORCA_API_KEY) env).
     #[arg(long)]
     api_key: Option<String>,
 
-    /// API base URL (overrides config file and ORCA_BASE_URL env).
+    /// API base URL (overrides config file and RISSO_BASE_URL (or ORCA_BASE_URL) env).
     #[arg(long)]
     base_url: Option<String>,
 
@@ -104,13 +104,13 @@ struct ProtocolArgs {
     /// Workspace directory.
     #[arg(short = 'C', long, visible_alias = "cd")]
     cwd: Option<PathBuf>,
-    /// Model to use (overrides config file and ORCA_MODEL env).
+    /// Model to use (overrides config file and RISSO_MODEL (or ORCA_MODEL) env).
     #[arg(short = 'm', long)]
     model: Option<String>,
-    /// API key to use (overrides config file and ORCA_API_KEY env).
+    /// API key to use (overrides config file and RISSO_API_KEY (or ORCA_API_KEY) env).
     #[arg(long)]
     api_key: Option<String>,
-    /// API base URL (overrides config file and ORCA_BASE_URL env).
+    /// API base URL (overrides config file and RISSO_BASE_URL (or ORCA_BASE_URL) env).
     #[arg(long)]
     base_url: Option<String>,
     /// Provider implementation (internal, for testing).
@@ -120,7 +120,7 @@ struct ProtocolArgs {
 
 #[derive(Debug, Parser)]
 struct DaemonArgs {
-    /// Local Unix socket; defaults to ORCA_HOME/acp/daemon.sock.
+    /// Local Unix socket; defaults to ~/.risso/acp/daemon.sock.
     #[arg(long)]
     socket: Option<PathBuf>,
     /// The only workspace accepted by this daemon.
@@ -130,7 +130,7 @@ struct DaemonArgs {
 
 #[derive(Debug, Parser)]
 struct AcpBridgeArgs {
-    /// Local Unix socket; defaults to ORCA_HOME/acp/daemon.sock.
+    /// Local Unix socket; defaults to ~/.risso/acp/daemon.sock.
     #[arg(long)]
     socket: Option<PathBuf>,
 }
@@ -139,7 +139,7 @@ struct AcpBridgeArgs {
 struct AttachArgs {
     /// Exact session ID, or 'new' to create a daemon-owned session.
     session: String,
-    /// Local Unix socket; defaults to ORCA_HOME/acp/daemon.sock.
+    /// Local Unix socket; defaults to ~/.risso/acp/daemon.sock.
     #[arg(long)]
     socket: Option<PathBuf>,
     /// Workspace, which must match the daemon.
@@ -362,15 +362,15 @@ struct ExecOptions {
     #[arg(id = "exec_plan", long = "plan", conflicts_with_all = ["approval_mode", "exec_yolo"])]
     plan: bool,
 
-    /// Model to use (overrides config file and ORCA_MODEL env).
+    /// Model to use (overrides config file and RISSO_MODEL (or ORCA_MODEL) env).
     #[arg(id = "exec_model", short = 'm', long = "model")]
     model: Option<String>,
 
-    /// API key to use (overrides config file and ORCA_API_KEY env).
+    /// API key to use (overrides config file and RISSO_API_KEY (or ORCA_API_KEY) env).
     #[arg(id = "exec_api_key", long = "api-key")]
     api_key: Option<String>,
 
-    /// API base URL (overrides config file and ORCA_BASE_URL env).
+    /// API base URL (overrides config file and RISSO_BASE_URL (or ORCA_BASE_URL) env).
     #[arg(id = "exec_base_url", long = "base-url")]
     base_url: Option<String>,
 
@@ -650,15 +650,15 @@ struct WorkflowRunArgs {
     #[arg(long, value_enum, default_value_t = ProviderKind::DeepSeek, hide = true)]
     provider: ProviderKind,
 
-    /// Model to use (overrides config file and ORCA_MODEL env).
+    /// Model to use (overrides config file and RISSO_MODEL (or ORCA_MODEL) env).
     #[arg(short = 'm', long)]
     model: Option<String>,
 
-    /// API key to use (overrides config file and ORCA_API_KEY env).
+    /// API key to use (overrides config file and RISSO_API_KEY (or ORCA_API_KEY) env).
     #[arg(long)]
     api_key: Option<String>,
 
-    /// API base URL (overrides config file and ORCA_BASE_URL env).
+    /// API base URL (overrides config file and RISSO_BASE_URL (or ORCA_BASE_URL) env).
     #[arg(long)]
     base_url: Option<String>,
 
@@ -688,11 +688,11 @@ struct WorkflowWorkerArgs {
     #[arg(long, value_enum, default_value_t = ProviderKind::DeepSeek, hide = true)]
     provider: ProviderKind,
 
-    /// Model to use (overrides config file and ORCA_MODEL env).
+    /// Model to use (overrides config file and RISSO_MODEL (or ORCA_MODEL) env).
     #[arg(short = 'm', long)]
     model: Option<String>,
 
-    /// API key to use (overrides config file and ORCA_API_KEY env).
+    /// API key to use (overrides config file and RISSO_API_KEY (or ORCA_API_KEY) env).
     #[arg(long)]
     api_key: Option<String>,
 
@@ -700,7 +700,7 @@ struct WorkflowWorkerArgs {
     #[arg(long, hide = true)]
     api_key_stdin: bool,
 
-    /// API base URL (overrides config file and ORCA_BASE_URL env).
+    /// API base URL (overrides config file and RISSO_BASE_URL (or ORCA_BASE_URL) env).
     #[arg(long)]
     base_url: Option<String>,
 
@@ -802,11 +802,11 @@ struct SubagentWorkerArgs {
     #[arg(long, value_enum, default_value_t = ProviderKind::DeepSeek, hide = true)]
     provider: ProviderKind,
 
-    /// Model to use (overrides config file and ORCA_MODEL env).
+    /// Model to use (overrides config file and RISSO_MODEL (or ORCA_MODEL) env).
     #[arg(short = 'm', long)]
     model: Option<String>,
 
-    /// API key to use (overrides config file and ORCA_API_KEY env).
+    /// API key to use (overrides config file and RISSO_API_KEY (or ORCA_API_KEY) env).
     #[arg(long)]
     api_key: Option<String>,
 
@@ -814,7 +814,7 @@ struct SubagentWorkerArgs {
     #[arg(long, hide = true)]
     api_key_stdin: bool,
 
-    /// API base URL (overrides config file and ORCA_BASE_URL env).
+    /// API base URL (overrides config file and RISSO_BASE_URL (or ORCA_BASE_URL) env).
     #[arg(long)]
     base_url: Option<String>,
 
@@ -1214,7 +1214,7 @@ pub fn run() -> i32 {
     );
     if cli.command.is_none() && retired_history_command {
         eprintln!(
-            "error: unrecognized subcommand 'history'\n\nUse `orca --resume` to choose a saved conversation or `orca --resume <SESSION>` to resume one directly."
+            "error: unrecognized subcommand 'history'\n\nUse `risso --resume` to choose a saved conversation or `risso --resume <SESSION>` to resume one directly."
         );
         return 2;
     }
@@ -2023,8 +2023,8 @@ mod tests {
             serde_json::from_str(include_str!("../docs/public-cli-manifest.json"))
                 .expect("valid public CLI manifest");
         assert_eq!(manifest["schemaVersion"], 1);
-        assert_eq!(manifest["package"], "@blade-ai/orca");
-        assert_eq!(manifest["website"], "https://orcaagent.dev");
+        assert_eq!(manifest["package"], "@blade-ai/risso");
+        assert_eq!(manifest["website"], "https://rissoagent.dev");
 
         let command = Cli::command();
         let visible = command

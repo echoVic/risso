@@ -111,7 +111,7 @@ impl TaskFiles {
                 self.failed_writes.remove(id);
             }
             Err(error) if self.failed_writes.insert(id.to_owned()) => {
-                eprintln!("orca: failed to write recurring task {id} history: {error}");
+                eprintln!("risso: failed to write recurring task {id} history: {error}");
             }
             Err(_) => (),
         }

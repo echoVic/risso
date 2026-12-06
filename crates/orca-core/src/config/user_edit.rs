@@ -139,7 +139,7 @@ pub fn add_user_mcp_server_in(dir: &Path, server: &McpServerConfig) -> io::Resul
         let names = servers.names();
         if names.contains(&server.name.as_str()) {
             return Err(io::Error::other(format!(
-                "MCP server '{}' already exists in {}; remove it first with 'orca mcp remove {}'",
+                "MCP server '{}' already exists in {}; remove it first with 'risso mcp remove {}'",
                 server.name,
                 path.display(),
                 server.name
@@ -150,7 +150,7 @@ pub fn add_user_mcp_server_in(dir: &Path, server: &McpServerConfig) -> io::Resul
             .find(|existing| canonical_mcp_name(existing) == canonical)
         {
             return Err(io::Error::other(format!(
-                "MCP server name '{}' clashes with '{existing}' in {}: Orca names both servers' tools mcp__{canonical}__*; choose another name, or remove '{existing}' first with 'orca mcp remove {existing}'",
+                "MCP server name '{}' clashes with '{existing}' in {}: Risso names both servers' tools mcp__{canonical}__*; choose another name, or remove '{existing}' first with 'risso mcp remove {existing}'",
                 server.name,
                 path.display(),
             )));
@@ -475,7 +475,7 @@ pub fn user_permission_rules_in(dir: &Path) -> io::Result<PermissionRules> {
 
 fn resolve_config_dir() -> io::Result<PathBuf> {
     super::file::config_dir()
-        .ok_or_else(|| io::Error::other("could not resolve the Orca configuration directory"))
+        .ok_or_else(|| io::Error::other("could not resolve the Risso configuration directory"))
 }
 
 /// An array of tables in a document, in the form the file writes it: tables

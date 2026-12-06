@@ -28,7 +28,7 @@ fn load_api_key() -> Option<String> {
 fn main() {
     let Some(api_key) = load_api_key() else {
         eprintln!(
-            "DEEPSEEK_API_KEY not found (env or ~/.orca/auth.json); skipping prompt-cache identity verifier."
+            "API key not found (environment or ~/.risso/auth.json); skipping prompt-cache identity verifier."
         );
         return;
     };

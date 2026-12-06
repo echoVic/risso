@@ -60,7 +60,7 @@ pub(crate) fn handle_hosted_workflow_action(
                 status: "success".to_string(),
             });
             if cfg.desktop_notifications {
-                let _ = orca_runtime::notify::notify("Orca", "Workflow launched");
+                let _ = orca_runtime::notify::notify("Risso", "Workflow launched");
             }
         }
     }

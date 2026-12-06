@@ -372,7 +372,7 @@ impl ScheduleStore {
                 .and_then(Option::as_ref)
                 .is_some_and(|record| record.version != SCHEDULES_RECORD_VERSION),
             Err(error) => {
-                eprintln!("orca: failed to restore schedules: {error}");
+                eprintln!("risso: failed to restore schedules: {error}");
                 true
             }
         };
@@ -708,7 +708,7 @@ impl ScheduleStore {
             Ok(runs) => runs,
             Err(ScheduleError::ReadOnly) => Vec::new(),
             Err(error) => {
-                eprintln!("orca: failed to take due schedules: {error}");
+                eprintln!("risso: failed to take due schedules: {error}");
                 Vec::new()
             }
         }
@@ -828,11 +828,11 @@ impl ScheduleStore {
             .into_iter()
             .filter_map(|id| {
                 let interrupted =
-                    RunEnd::without_usage(Outcome::Interrupted, "Orca quit during the run", now);
+                    RunEnd::without_usage(Outcome::Interrupted, "Risso quit during the run", now);
                 match self.settle_run(&id, interrupted, tz) {
                     Ok((_, record)) => Some(record),
                     Err(error) => {
-                        eprintln!("orca: failed to settle an interrupted schedule: {error}");
+                        eprintln!("risso: failed to settle an interrupted schedule: {error}");
                         None
                     }
                 }
@@ -2610,7 +2610,7 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].outcome, Outcome::Failed);
         assert_eq!(rows[1].outcome, Outcome::Interrupted);
-        assert_eq!(rows[1].reason.as_deref(), Some("Orca quit during the run"));
+        assert_eq!(rows[1].reason.as_deref(), Some("Risso quit during the run"));
         assert_eq!(restored.runs("s1", 10).unwrap().len(), 1);
         assert_eq!(restored.runs("s2", 10).unwrap().len(), 1);
         assert_eq!(restored.list()[0].failures_in_a_row, 1);

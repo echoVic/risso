@@ -51,7 +51,10 @@ impl fmt::Display for PlatformError {
                 write!(formatter, "required executable was not found: {executable}")
             }
             Self::InvalidShellOverride { value, reason } => {
-                write!(formatter, "invalid ORCA_SHELL override {value:?}: {reason}")
+                write!(
+                    formatter,
+                    "invalid RISSO_SHELL (or ORCA_SHELL) override {value:?}: {reason}"
+                )
             }
             Self::InvalidPathIdentity { path, reason } => {
                 write!(

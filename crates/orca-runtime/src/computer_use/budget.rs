@@ -105,7 +105,7 @@ pub(crate) fn raw_app(raw_arguments: Option<&str>) -> Option<String> {
 
 fn stop_message(app: &str) -> String {
     format!(
-        "Orca stopped computer use on {app} for this turn after {STOP_AT} failures in a row. Tell the user what failed and what you tried."
+        "Risso stopped computer use on {app} for this turn after {STOP_AT} failures in a row. Tell the user what failed and what you tried."
     )
 }
 
@@ -139,7 +139,7 @@ mod tests {
         let stop = budget.record("com.apple.systempreferences", true).unwrap();
         assert_eq!(
             stop,
-            "Orca stopped computer use on com.apple.systempreferences for this turn after 6 failures in a row. Tell the user what failed and what you tried."
+            "Risso stopped computer use on com.apple.systempreferences for this turn after 6 failures in a row. Tell the user what failed and what you tried."
         );
         assert_eq!(budget.stopped("com.apple.systempreferences"), Some(stop));
     }
@@ -155,7 +155,7 @@ mod tests {
         let stop = budget.record("com.apple.TextEdit", true);
         assert!(
             stop.as_deref().is_some_and(
-                |stop| stop.starts_with("Orca stopped computer use on com.apple.TextEdit")
+                |stop| stop.starts_with("Risso stopped computer use on com.apple.TextEdit")
             ),
             "{stop:?}"
         );

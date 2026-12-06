@@ -46,33 +46,33 @@ pub fn run_with_stdin(
     if request.no_history
         && (request.resume.is_some() || request.fork.is_some() || request.continue_latest)
     {
-        eprintln!("orca: --resume/--fork/--continue cannot be combined with --no-history");
+        eprintln!("risso: --resume/--fork/--continue cannot be combined with --no-history");
         return 1;
     }
     if request.no_history && request.save_history {
-        eprintln!("orca: --save-history cannot be combined with --no-history");
+        eprintln!("risso: --save-history cannot be combined with --no-history");
         return 1;
     }
     let resume_like = request.resume.is_some() as u8
         + request.fork.is_some() as u8
         + request.continue_latest as u8;
     if resume_like > 1 {
-        eprintln!("orca: --resume, --fork, and --continue are mutually exclusive");
+        eprintln!("risso: --resume, --fork, and --continue are mutually exclusive");
         return 1;
     }
     if request.resume_at.is_some() && request.fork.is_some() {
-        eprintln!("orca: --resume-at cannot be combined with --fork");
+        eprintln!("risso: --resume-at cannot be combined with --fork");
         return 1;
     }
     if request.resume_at.is_some() && request.resume.is_none() && !request.continue_latest {
-        eprintln!("orca: --resume-at requires --resume, --continue, or the resume subcommand");
+        eprintln!("risso: --resume-at requires --resume, --continue, or the resume subcommand");
         return 1;
     }
 
     let budget = match cli_budget(&request) {
         Ok(budget) => budget,
         Err(error) => {
-            eprintln!("orca: {error}");
+            eprintln!("risso: {error}");
             return 1;
         }
     };
@@ -80,7 +80,7 @@ pub fn run_with_stdin(
     let prompt = match resolve_prompt(request.prompt, stdin_is_terminal, stdin) {
         Ok(prompt) => prompt,
         Err(error) => {
-            eprintln!("orca: {error}");
+            eprintln!("risso: {error}");
             return 1;
         }
     };
@@ -121,7 +121,7 @@ pub fn run_with_stdin(
     match build_run_config(config_request) {
         Ok(config) => crate::controller::run(config),
         Err(error) => {
-            eprintln!("orca: {error}");
+            eprintln!("risso: {error}");
             1
         }
     }

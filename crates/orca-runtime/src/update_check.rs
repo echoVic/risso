@@ -155,10 +155,10 @@ fn windows_standalone_update_command(install_dir: Option<PathBuf>) -> UpdateComm
     );
     let display = match install_dir {
         Some(path) => format!(
-            "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <downloaded install.ps1> -InstallDir {} -WaitForPid <orca-pid> -NonInteractive",
+            "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <downloaded install.ps1> -InstallDir {} -WaitForPid <risso-pid> -NonInteractive",
             path.display()
         ),
-        None => "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <downloaded install.ps1> -WaitForPid <orca-pid> -NonInteractive"
+        None => "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <downloaded install.ps1> -WaitForPid <risso-pid> -NonInteractive"
             .to_string(),
     };
 
@@ -420,7 +420,7 @@ fn read_update_cache() -> UpdatePromptCache {
 
 fn write_update_cache(cache: &UpdatePromptCache) -> Result<(), String> {
     let Some(path) = update_cache_path() else {
-        return Err("cannot determine ORCA_HOME or home directory".to_string());
+        return Err("cannot determine RISSO_HOME (or ORCA_HOME) or home directory".to_string());
     };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)

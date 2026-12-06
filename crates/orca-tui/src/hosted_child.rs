@@ -5433,7 +5433,7 @@ pub(crate) mod tests {
             .unwrap();
     }
 
-    const CONVERSATION_STOP: &str = "the person using Orca stopped this subagent from its conversation; it was not stopped by you and it did not fail. Do not start it again unless they ask.";
+    const CONVERSATION_STOP: &str = "the person using Risso stopped this subagent from its conversation; it was not stopped by you and it did not fail. Do not start it again unless they ask.";
 
     fn type_stop(
         visit: &mut AgentVisit,
@@ -9154,7 +9154,7 @@ pub(crate) mod tests {
         let restored = reopened.schedules().unwrap();
         let runs = restored.runs(&task.id, 5).unwrap();
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].reason.as_deref(), Some("Orca quit during the run"));
+        assert_eq!(runs[0].reason.as_deref(), Some("Risso quit during the run"));
         assert!(visit.state.schedules.as_ref().unwrap().live.is_empty());
         visit.state.show_agents();
         let frame = crate::test_support::frame_string(&mut visit.state, 145, 40);

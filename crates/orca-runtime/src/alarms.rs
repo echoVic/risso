@@ -77,7 +77,7 @@ impl fmt::Display for AlarmError {
             Self::EmptyNote => f.write_str("An alarm needs a note saying what to do when it is due."),
             Self::NoteTooLong => f.write_str("An alarm's note can be at most 500 characters."),
             Self::UnknownId(id) => write!(f, "No pending alarm has the id {id}."),
-            Self::NewerVersion => f.write_str("This conversation's alarms were saved by a newer version of Orca and cannot be changed here."),
+            Self::NewerVersion => f.write_str("This conversation's alarms were saved by a newer version of Risso and cannot be changed here."),
             Self::RuntimeUnavailable => f.write_str("Alarms are unavailable on this thread."),
             Self::NotSaved(error) => write!(f, "The alarm could not be saved: {error}"),
         }
@@ -129,7 +129,7 @@ impl AlarmStore {
             .map(SessionWriter::read_alarms_snapshot)
             .transpose()
             .unwrap_or_else(|error| {
-                eprintln!("orca: failed to restore alarms: {error}");
+                eprintln!("risso: failed to restore alarms: {error}");
                 None
             })
             .flatten()
@@ -679,7 +679,7 @@ mod tests {
             assert_eq!(error, AlarmError::NewerVersion);
             assert_eq!(
                 error.to_string(),
-                "This conversation's alarms were saved by a newer version of Orca and cannot be changed here."
+                "This conversation's alarms were saved by a newer version of Risso and cannot be changed here."
             );
         }
         assert_eq!(fs::read(file.path()).unwrap(), bytes);

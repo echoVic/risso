@@ -2,7 +2,7 @@
 name = "orca-windows-runner"
 version = "0.1.0"
 edition = "2024"
-description = "Native Windows process-tree runner for Orca"
+description = "Native Windows process-tree runner for Risso"
 license = "MIT"
 
 [[bin]]

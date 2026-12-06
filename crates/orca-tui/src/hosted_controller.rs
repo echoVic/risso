@@ -1038,7 +1038,7 @@ pub(crate) fn hosted_tui_controller_loop(
                             attachment: session_attachment,
                             reason: orca_runtime::recap::RecapSkipReason::Ineligible,
                         });
-                        eprintln!("orca: unable to read recap source snapshot: {error}");
+                        eprintln!("risso: unable to read recap source snapshot: {error}");
                         continue;
                     }
                 };

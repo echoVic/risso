@@ -39,12 +39,12 @@ impl ThreadActor {
             return;
         };
         if let Err(error) = registry.prune_detached_permission_requests() {
-            eprintln!("orca: detached permission mailbox compaction failed: {error}");
+            eprintln!("risso: detached permission mailbox compaction failed: {error}");
         }
         let requests = match registry.detached_permission_requests() {
             Ok(requests) => requests,
             Err(error) => {
-                eprintln!("orca: detached permission mailbox scan failed: {error}");
+                eprintln!("risso: detached permission mailbox scan failed: {error}");
                 return;
             }
         };
@@ -65,7 +65,7 @@ impl ThreadActor {
                     // Persisting a deny wakes the child and prevents an
                     // unbounded mailbox entry from blocking thread close.
                     eprintln!(
-                        "orca: denying detached permission request {}: {reason}",
+                        "risso: denying detached permission request {}: {reason}",
                         request.key
                     );
                     if let Err(error) = resolve_detached_permission_deny(
@@ -75,7 +75,7 @@ impl ThreadActor {
                         &reason,
                     ) {
                         eprintln!(
-                            "orca: detached permission denial remains pending for {}: {error}",
+                            "risso: detached permission denial remains pending for {}: {error}",
                             request.key
                         );
                     }
@@ -162,7 +162,7 @@ impl ThreadActor {
                         }
                     } else {
                         eprintln!(
-                            "orca: detached permission response settlement deferred for {key}: {error}"
+                            "risso: detached permission response settlement deferred for {key}: {error}"
                         );
                     }
                 }
@@ -2867,7 +2867,7 @@ impl ThreadActor {
                     .commit_actor_generation_permission_resolution_batch(fence.clone(), &batch)
                     .map(|_| ())
                     .map_err(|error| {
-                        eprintln!("orca: session permission atomic commit failed: {error:?}");
+                        eprintln!("risso: session permission atomic commit failed: {error:?}");
                         ()
                     })
             }
@@ -2879,7 +2879,7 @@ impl ThreadActor {
                 .map_err(|_| ()),
         };
         if let Err(error) = resolution {
-            eprintln!("orca: typed interaction resolution commit failed: {error:?}");
+            eprintln!("risso: typed interaction resolution commit failed: {error:?}");
             self.resident_surface
                 .interactions
                 .get_mut(&interaction_id)
@@ -3004,7 +3004,7 @@ impl ThreadActor {
             };
             let operation_id = pending.fence.operation_id.clone();
             if let Err(error) = self.settle_background_approval_resolution(&mut pending) {
-                eprintln!("orca: background approval settlement deferred: {error}");
+                eprintln!("risso: background approval settlement deferred: {error}");
                 self.background_controller
                     .retain_approval_resolution(operation_id, pending);
             }
@@ -3136,7 +3136,7 @@ impl ThreadActor {
                             detached_resolution_persisted = true;
                         } else {
                             eprintln!(
-                                "orca: failed to persist detached permission resolution; waiter retained for retry: {error}"
+                                "risso: failed to persist detached permission resolution; waiter retained for retry: {error}"
                             );
                         }
                     } else {
@@ -3259,7 +3259,7 @@ impl ThreadActor {
             .cold_recovery_owners
             .remove(interaction_id);
         if let Err(error) = dispatch {
-            eprintln!("orca: recovered ToolApproval dispatch failed closed: {error}");
+            eprintln!("risso: recovered ToolApproval dispatch failed closed: {error}");
         }
         if let Err(error) = self.terminalize_cold_recovery_tool_approval(&owner) {
             self.operation_recovery.terminal_blocked = Some(format!(
@@ -3354,7 +3354,7 @@ impl ThreadActor {
             .cold_recovery_permission_owners
             .remove(interaction_id);
         if let Err(error) = dispatch {
-            eprintln!("orca: recovered PermissionRequest dispatch failed closed: {error}");
+            eprintln!("risso: recovered PermissionRequest dispatch failed closed: {error}");
         }
         if let Err(error) = self.terminalize_cold_recovery_permission(&owner) {
             self.operation_recovery.terminal_blocked = Some(format!(
@@ -5926,7 +5926,7 @@ impl ThreadActor {
                             "permission request was cancelled before resolution",
                         ) {
                             eprintln!(
-                                "orca: detached cancellation denial remains pending for {key}: {error}"
+                                "risso: detached cancellation denial remains pending for {key}: {error}"
                             );
                         }
                     }
@@ -6183,7 +6183,7 @@ impl ThreadActor {
                         "permission capability became unavailable",
                     ) {
                         eprintln!(
-                            "orca: detached capability-loss denial remains pending for {key}: {error}"
+                            "risso: detached capability-loss denial remains pending for {key}: {error}"
                         );
                     }
                 }
@@ -6283,7 +6283,7 @@ impl ThreadActor {
                     .commit_generation_batch(transition.fence.clone(), &transition.batch)
             };
             if committed.is_err() {
-                eprintln!("orca: typed interaction capability-loss commit failed");
+                eprintln!("risso: typed interaction capability-loss commit failed");
                 self.resident_surface
                     .interactions
                     .pending_capability_losses

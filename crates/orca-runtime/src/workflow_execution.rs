@@ -1627,7 +1627,7 @@ export const meta = {
         assert_eq!(
             result.unwrap_err().to_string(),
             format!(
-                "workspace path changed while Orca was running: {}",
+                "workspace path changed while Risso was running: {}",
                 user.display()
             )
         );

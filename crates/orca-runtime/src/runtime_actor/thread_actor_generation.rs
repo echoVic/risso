@@ -659,12 +659,12 @@ impl ThreadActor {
             causative_generation,
         ) {
             Ok(true) => eprintln!(
-                "orca: subagent relay lifecycle fault recorded for {task_id} ({:?}): {error}",
+                "risso: subagent relay lifecycle fault recorded for {task_id} ({:?}): {error}",
                 error.kind()
             ),
             Ok(false) => {}
             Err(record_error) => eprintln!(
-                "orca: subagent relay lifecycle fault for {task_id} ({:?}): {error}; \
+                "risso: subagent relay lifecycle fault for {task_id} ({:?}): {error}; \
                  diagnostic persistence failed: {record_error}",
                 error.kind()
             ),
@@ -6785,7 +6785,7 @@ mod task_transcript_query_tests {
             (
                 Some(TaskStatus::Stopped),
                 Some(
-                    "the person using Orca stopped this subagent from its conversation; it was not stopped by you and it did not fail. Do not start it again unless they ask.",
+                    "the person using Risso stopped this subagent from its conversation; it was not stopped by you and it did not fail. Do not start it again unless they ask.",
                 ),
                 Task::Stopped,
                 Agent::Cancelled,

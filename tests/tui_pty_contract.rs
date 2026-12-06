@@ -420,7 +420,7 @@ fn tui_permission_round_trips_through_the_runtime_surface() {
 /// details" under the notice. The next prompt then runs as usual.
 #[test]
 fn tui_denied_approval_ends_the_turn_with_the_notice_and_no_failure_line() {
-    const NOTICE: &str = "Denied. Tell Orca what to do instead.";
+    const NOTICE: &str = "Denied. Tell Risso what to do instead.";
     let home = tempfile::tempdir().expect("temporary ORCA_HOME");
     let cwd = tempfile::tempdir().expect("temporary workspace");
     std::fs::write(home.path().join("config.toml"), "mode = \"suggest\"\n")
@@ -733,7 +733,7 @@ fn stop_one_subagent_without_terminal_spam(from_conversation: bool) {
             saved
                 .iter()
                 .map(|file| file
-                    .matches("the person using Orca stopped this subagent from its conversation;")
+                    .matches("the person using Risso stopped this subagent from its conversation;")
                     .count())
                 .sum::<usize>(),
             1,
@@ -1546,7 +1546,7 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
         assert_screen_has_text(
             &process,
             &mut output,
-            "Denied. Tell Orca what to do instead.",
+            "Denied. Tell Risso what to do instead.",
             "returned approval did not take the answer",
         );
         std::fs::write(&marker, b"").unwrap();
@@ -3116,7 +3116,7 @@ fn sigtstp_stops_the_tui_under_a_job_control_shell_and_fg_brings_it_back() {
     receive_until(
         &process,
         &mut output,
-        "Message Orca",
+        "Message Risso",
         Duration::from_secs(10),
         "the TUI did not open its composer",
     );
@@ -3140,7 +3140,7 @@ fn sigtstp_stops_the_tui_under_a_job_control_shell_and_fg_brings_it_back() {
     process.write(b"fg\r").expect("bring orca back");
     wait_for_process_state(pid, |state| !state.contains('T'), "continued");
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !contains_rendered_text(&output[continued_at..], "Message Orca") {
+    while !contains_rendered_text(&output[continued_at..], "Message Risso") {
         assert!(
             Instant::now() < deadline,
             "the TUI did not come back; output={}",
@@ -3394,7 +3394,7 @@ fn tui_sigterm_during_a_turn_interrupts_it() {
     );
     // The terminal is still there: the exit tells how to resume.
     assert!(
-        contains_rendered_text(&output[signalled_at..], "orca --resume"),
+        contains_rendered_text(&output[signalled_at..], "risso --resume"),
         "no resume hint after the signal; output={}",
         String::from_utf8_lossy(&output[signalled_at..])
     );
@@ -3781,7 +3781,7 @@ fn surface_terminal(
     let ready = if prompt.is_some() {
         ASSISTANT_SENTINEL
     } else {
-        "Message Orca"
+        "Message Risso"
     };
     assert_screen_shows(&process, &mut output, ready, "composer ready");
     (process, output, home, cwd)
@@ -3978,7 +3978,7 @@ fn review_editor_command(
 
 fn open_editor_review(process: &mut PtyProcess, output: &mut Vec<u8>) {
     accept_new_workspace(process, output);
-    assert_screen_shows(process, output, "Message Orca", "composer ready");
+    assert_screen_shows(process, output, "Message Risso", "composer ready");
     resize_console_wide(process, output);
     process.write(b"\x14").unwrap();
     assert_screen_shows(process, output, "Overview", "open the console");
@@ -4072,14 +4072,14 @@ fn ctrl_c_in_the_review_editor_returns_to_orca() {
         &process,
         &mut output,
         "Could not start edit:",
-        "Orca returns from the interrupted editor",
+        "Risso returns from the interrupted editor",
     );
     process.write(b"\r").unwrap();
     assert_screen_shows(
         &process,
         &mut output,
         "new line",
-        "Orca still accepts input",
+        "Risso still accepts input",
     );
 }
 
@@ -4246,7 +4246,7 @@ fn tui_console_ctrl_t_opens_and_closes() {
     wait_for_screen(
         &process,
         &mut output,
-        |screen| !screen.contains("Threads") && screen.contains("Message Orca"),
+        |screen| !screen.contains("Threads") && screen.contains("Message Risso"),
         "Ctrl+T returns to the conversation",
     );
     arm_idle_exit(&mut process, &mut output);
@@ -4283,7 +4283,7 @@ fn tui_console_ctrl_o_expands_mcp_and_back() {
         "Ctrl+O returns MCP to the panel",
     );
     process.write(b"\x1b").unwrap();
-    assert_screen_shows(&process, &mut output, "Message Orca", "composer restored");
+    assert_screen_shows(&process, &mut output, "Message Risso", "composer restored");
     arm_idle_exit(&mut process, &mut output);
     assert_eq!(
         process.wait_for_exit(Duration::from_secs(5)).code(),
@@ -4301,7 +4301,7 @@ fn tui_console_falls_back_below_100_columns_and_returns() {
     wait_for_screen(
         &process,
         &mut output,
-        |screen| !screen.contains("Threads") && screen.contains("Message Orca"),
+        |screen| !screen.contains("Threads") && screen.contains("Message Risso"),
         "narrow conversation fallback",
     );
     process.resize(120, 34).unwrap();
@@ -4331,7 +4331,7 @@ fn tui_console_ctrl_s_search_opens_the_exact_match_and_restores_threads() {
     assert_eq!(
         unsafe { settings.assume_init() }.c_iflag & libc::IXON,
         0,
-        "Ctrl+S must reach Orca"
+        "Ctrl+S must reach Risso"
     );
 
     let catalog = home.path().join("sessions");
@@ -4561,7 +4561,7 @@ fn tui_resume_surface_searches_and_esc_restores_the_draft() {
         &mut output,
         |screen| {
             !screen.contains("Search saved conversations")
-                && screen.contains("Message Orca")
+                && screen.contains("Message Risso")
                 && !screen.contains("⌕ Parser")
         },
         "second Esc returns to the empty draft",
@@ -4663,7 +4663,7 @@ fn tui_rewind_empty_state_is_a_sentence() {
     assert_screen_shows(
         &process,
         &mut output,
-        "No checkpoints yet. They appear after Orca edits files.",
+        "No checkpoints yet. They appear after Risso edits files.",
         "rewind empty state",
     );
     for forbidden in ["Runtime error", "runtime.failed"] {
@@ -4888,7 +4888,7 @@ fn set_schedule_fixture_alarm(process: &mut PtyProcess, output: &mut Vec<u8>) {
             screen
                 .lines()
                 .any(|line| line.contains("◷") && line.contains("Check the build"))
-                && screen.contains("Message Orca")
+                && screen.contains("Message Risso")
         },
         "the scripted alarm call adds a dock row and the turn ends",
     );
@@ -4925,7 +4925,7 @@ fn tui_launch_resume_empty_catalog_leaves_the_welcome_composer_ready() {
     assert_screen_shows(
         &process,
         &mut output,
-        "Message Orca",
+        "Message Risso",
         "empty catalog welcome composer",
     );
     process.write(b"welcome composer prompt\r").unwrap();
@@ -5081,7 +5081,7 @@ done
         &mut output,
         |screen| {
             screen.contains("Started a new conversation.")
-                && screen.contains("Message Orca")
+                && screen.contains("Message Risso")
                 && !screen.contains("mock_offered_tools")
         },
         "new conversation started and composer ready",
@@ -5822,7 +5822,7 @@ fn resume_delivers_an_overdue_alarm_after_the_history(at_launch: bool) {
         PtyProcess::spawn_resumed_without_prompt(home.path(), cwd.path(), &id).unwrap()
     } else {
         let mut process = PtyProcess::spawn_without_prompt(home.path(), cwd.path()).unwrap();
-        assert_screen_has_text(&process, &mut output, "Message Orca", "composer ready");
+        assert_screen_has_text(&process, &mut output, "Message Risso", "composer ready");
         process.write(b"/resume\r").unwrap();
         assert_screen_has_text(
             &process,
@@ -5984,7 +5984,7 @@ fn assert_exit_alarm_pause_notice(process: &mut PtyProcess, output: &mut Vec<u8>
     process.drain_output(output);
     let rendered = String::from_utf8_lossy(output);
     let hint = rendered
-        .find(&format!("orca --resume {id}"))
+        .find(&format!("risso --resume {id}"))
         .unwrap_or_else(|| panic!("resume hint must name main ({id})"));
     assert_eq!(
         rendered.matches(ALARM_PAUSES_ON_EXIT).count(),
@@ -6028,7 +6028,7 @@ fn tui_quitting_from_an_agent_says_mains_alarm_pauses() {
     wait_for_screen(
         &process,
         &mut output,
-        |screen| screen.contains("Agent completed: mock_usage") && screen.contains("Message Orca"),
+        |screen| screen.contains("Agent completed: mock_usage") && screen.contains("Message Risso"),
         "main finished delegating",
     );
     process.write(b"/agents\r").unwrap();

@@ -106,7 +106,7 @@ pub fn execute_or_cancel(
         return ToolResult::failed(
             request,
             format!(
-                "{} is {kind} file; Orca reads these through DeepSeek's OCR API, which needs the official DeepSeek endpoint (https://api.deepseek.com) with an API key and [tools] deepseek_web on.",
+                "{} is {kind} file; Risso reads these through DeepSeek's OCR API, which needs the official DeepSeek endpoint (https://api.deepseek.com) with an API key and [tools] deepseek_web on.",
                 path.display()
             ),
             None,
@@ -1224,7 +1224,7 @@ mod tests {
         let error = result.error.as_deref().unwrap_or_default();
         assert!(
             error.ends_with(
-                "scan.png is an image file; Orca reads these through DeepSeek's OCR API, which needs the official DeepSeek endpoint (https://api.deepseek.com) with an API key and [tools] deepseek_web on."
+                "scan.png is an image file; Risso reads these through DeepSeek's OCR API, which needs the official DeepSeek endpoint (https://api.deepseek.com) with an API key and [tools] deepseek_web on."
             ),
             "{error}"
         );

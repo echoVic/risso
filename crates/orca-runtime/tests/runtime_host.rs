@@ -5162,7 +5162,7 @@ mod scheduled_runs {
                 assert_eq!(recovered.outcome, Outcome::Interrupted);
                 assert_eq!(
                     recovered.reason.as_deref(),
-                    Some("Orca quit during the run")
+                    Some("Risso quit during the run")
                 );
                 host.shutdown().unwrap();
             }
@@ -6439,7 +6439,7 @@ mod scheduled_runs {
             assert_eq!(runs.len(), 1);
             let run = &runs[0];
             assert_eq!(run.outcome, Outcome::Interrupted);
-            assert_eq!(run.reason.as_deref(), Some("Orca quit during the run"));
+            assert_eq!(run.reason.as_deref(), Some("Risso quit during the run"));
             assert_eq!(
                 (run.tokens, run.cost, run.run_session.as_deref()),
                 (0, 0.0, None)
@@ -6513,7 +6513,7 @@ mod scheduled_runs {
                 assert!(
                     report.reason.as_deref() == Some(expected)
                         || (reason == "shutdown"
-                            && report.reason.as_deref() == Some("Orca quit during the run"))
+                            && report.reason.as_deref() == Some("Risso quit during the run"))
                 );
                 host.shutdown().unwrap();
             }

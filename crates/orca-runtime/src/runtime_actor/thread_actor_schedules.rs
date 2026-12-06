@@ -138,7 +138,7 @@ impl ScheduleRuns {
             && !matches!(error, ScheduleError::NotFound(_))
         {
             if !run.logged_settle_error {
-                eprintln!("orca: could not record the end of recurring run {id}: {error}");
+                eprintln!("risso: could not record the end of recurring run {id}: {error}");
                 run.logged_settle_error = true;
             }
             return outcome.map(|_| ());
@@ -249,7 +249,7 @@ impl ThreadActor {
                 && let Err(error) = store.recompute_at_rules(&Local)
                 && error != ScheduleError::ReadOnly
             {
-                eprintln!("orca: could not recompute recurring tasks: {error}");
+                eprintln!("risso: could not recompute recurring tasks: {error}");
             }
         }
         if self.schedule_surface_ready() {
@@ -285,7 +285,10 @@ impl ThreadActor {
         let (agent, prepared) = match admitted {
             Ok(None) => {
                 if let Err(error) = store.skip(&run, "no agent slot was free", &Local) {
-                    eprintln!("orca: could not skip recurring run {}: {error}", run.run_id);
+                    eprintln!(
+                        "risso: could not skip recurring run {}: {error}",
+                        run.run_id
+                    );
                 }
                 return Ok(RunNowOutcome::Skipped { run_id: run.run_id });
             }
@@ -526,7 +529,7 @@ fn close_ended_thread(controller: &AgentController, thread_id: String) {
         Ok(())
         | Err(RuntimeHostError::ThreadUnavailable | RuntimeHostError::HostUnavailable)
         | Err(RuntimeHostError::ResponseChannelClosed { .. }) => {}
-        Err(error) => eprintln!("orca: could not close ended recurring run {thread_id}: {error}"),
+        Err(error) => eprintln!("risso: could not close ended recurring run {thread_id}: {error}"),
     }
 }
 
@@ -569,7 +572,7 @@ fn settle_registry(
         (_, Err(error)) => registry.fail_with_usage(id, error.clone(), Some(Default::default())),
     };
     if let Err(error) = settled {
-        eprintln!("orca: could not settle recurring agent {id}: {error}");
+        eprintln!("risso: could not settle recurring agent {id}: {error}");
     }
 }
 

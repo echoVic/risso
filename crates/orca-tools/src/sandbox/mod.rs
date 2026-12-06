@@ -321,7 +321,7 @@ pub fn enforcement_unavailable_remediation(evidence: &[SandboxProbeEvidence]) ->
         .iter()
         .any(|probe| probe.status == SandboxProbeStatus::ProbeDenied)
     {
-        return "run Orca on a host that permits OS sandbox enforcement; a parent sandbox or container may forbid nested profiles, and /trust does not change that boundary".to_string();
+        return "run Risso on a host that permits OS sandbox enforcement; a parent sandbox or container may forbid nested profiles, and /trust does not change that boundary".to_string();
     }
     if evidence
         .iter()

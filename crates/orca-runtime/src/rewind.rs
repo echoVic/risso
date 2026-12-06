@@ -916,12 +916,12 @@ pub(crate) fn apply_rewind(
             kind: "pending_journal".to_string(),
             paths: Vec::new(),
             detail: Some(format!(
-                "an unfinished rewind operation ({op_id}) must be resolved first; run                  `orca rewind --rollback {op_id}` or remove its journal"
+                "an unfinished rewind operation ({op_id}) must be resolved first; run                  `risso rewind --rollback {op_id}` or remove its journal"
             )),
         });
         if !dry_run && mode.includes_files() {
             return Err(io::Error::other(format!(
-                "an unfinished rewind operation ({op_id}) is pending; resolve it with                  `orca rewind --rollback {op_id}` before restoring files"
+                "an unfinished rewind operation ({op_id}) is pending; resolve it with                  `risso rewind --rollback {op_id}` before restoring files"
             )));
         }
     }
@@ -1006,7 +1006,7 @@ pub(crate) fn apply_rewind(
             snapshot.session_id.clone()
         };
         let store_dir = orca_core::home::orca_home()
-            .ok_or_else(|| io::Error::other("the Orca home directory is unavailable"))?
+            .ok_or_else(|| io::Error::other("the Risso home directory is unavailable"))?
             .join("rewind")
             .join("sessions")
             .join(&store_session_id);
@@ -1233,7 +1233,7 @@ pub(crate) fn apply_rewind(
 /// Rewind blob store directory for a session.
 fn session_rewind_store_dir(session_id: Option<&str>) -> io::Result<PathBuf> {
     Ok(orca_core::home::orca_home()
-        .ok_or_else(|| io::Error::other("the Orca home directory is unavailable"))?
+        .ok_or_else(|| io::Error::other("the Risso home directory is unavailable"))?
         .join("rewind")
         .join("sessions")
         .join(session_id.unwrap_or_default()))

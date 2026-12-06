@@ -488,7 +488,7 @@ mod tests {
 
             surface_key(&mut fixture, KeyCode::Up, KeyModifiers::NONE);
             let screen = draw_surface_fixture(&mut fixture, 120, 30);
-            assert!(screen.contains("Message Orca"), "{screen}");
+            assert!(screen.contains("Message Risso"), "{screen}");
         }
     }
 
@@ -2654,7 +2654,7 @@ mod tests {
         surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
         let opened = draw_surface_fixture(&mut fixture, 160, 40);
         assert!(
-            opened.contains("Open Orca in /work/tools to work there"),
+            opened.contains("Open Risso in /work/tools to work there"),
             "{opened}"
         );
 
@@ -2837,7 +2837,7 @@ mod tests {
             (
                 "other",
                 "Other project task",
-                "Open Orca in /work/tools to work there",
+                "Open Risso in /work/tools to work there",
             ),
         ] {
             let mut fixture = console_threads_fixture();
@@ -3658,7 +3658,7 @@ mod tests {
         );
         let frame = draw_surface_fixture(&mut fixture, 160, 40);
         assert!(
-            frame.contains("Preview · Open Orca in /work/tools to work there"),
+            frame.contains("Preview · Open Risso in /work/tools to work there"),
             "{frame}"
         );
         assert!(
@@ -3746,7 +3746,7 @@ mod tests {
             select_saved_preview(&mut fixture, "saved project");
             let preview = draw_surface_fixture(&mut fixture, 160, 40);
             assert!(
-                preview.contains(&format!("Preview · Open Orca in {display}")),
+                preview.contains(&format!("Preview · Open Risso in {display}")),
                 "{preview}"
             );
             if cfg!(windows) {
@@ -3790,7 +3790,7 @@ mod tests {
         assert!(fixture.action_rx.is_empty());
         let frame = draw_surface_fixture(&mut fixture, 160, 40);
         assert!(
-            frame.contains("Preview · Open Orca in /work/tools to work there"),
+            frame.contains("Preview · Open Risso in /work/tools to work there"),
             "{frame}"
         );
     }
@@ -4884,7 +4884,7 @@ mod tests {
         surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
         let preview = draw_surface_fixture(&mut fixture, 160, 40);
         assert!(
-            preview.contains("Open Orca in /work/tools to work there"),
+            preview.contains("Open Risso in /work/tools to work there"),
             "{preview}"
         );
 
@@ -4899,7 +4899,7 @@ mod tests {
         assert!(textarea_text(&fixture.textarea).contains("+new parser"));
         let conversation = draw_surface_fixture(&mut fixture, 160, 40);
         assert!(conversation.contains("+new parser"), "{conversation}");
-        assert!(!conversation.contains("Open Orca in /work/tools to work there"));
+        assert!(!conversation.contains("Open Risso in /work/tools to work there"));
     }
 
     #[test]
@@ -7309,7 +7309,7 @@ mod tests {
         fixture.state.update(TuiEvent::AlarmsUpdated(Some(view)));
         let frame = draw_surface_fixture(&mut fixture, 120, 34);
         assert!(
-            frame.contains("This conversation's alarms were saved by a newer version of Orca."),
+            frame.contains("This conversation's alarms were saved by a newer version of Risso."),
             "{frame}"
         );
         assert!(!frame.contains("Ctrl+D"), "{frame}");
@@ -8039,7 +8039,7 @@ mod tests {
         submit_slash(&mut fixture, "/mcp");
         let frame = draw_surface_fixture(&mut fixture, 120, 34);
         assert!(
-            frame.contains("+ Add a server") && !frame.contains("orca mcp add"),
+            frame.contains("+ Add a server") && !frame.contains("risso mcp add"),
             "{frame}"
         );
         assert!(fixture.state.transcript.messages.is_empty());

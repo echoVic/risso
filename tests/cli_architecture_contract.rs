@@ -4,7 +4,7 @@ fn run_orca(argument: &str) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_risso"))
         .arg(argument)
         .output()
-        .expect("run Orca binary")
+        .expect("run Risso binary")
 }
 
 #[test]

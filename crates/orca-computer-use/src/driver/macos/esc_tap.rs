@@ -30,7 +30,7 @@ pub(super) fn parameters() -> (
     )
 }
 fn install_error(listening_access: bool) -> DriverError {
-    let mut message = "Could not install the Esc listener; open System Settings → Privacy & Security → Accessibility and allow the terminal running Orca".to_owned();
+    let mut message = "Could not install the Esc listener; open System Settings → Privacy & Security → Accessibility and allow the terminal running Risso".to_owned();
     if !listening_access {
         message.push_str(
             "; also enable Privacy & Security → Input Monitoring for keyboard event listening",

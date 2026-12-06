@@ -247,7 +247,7 @@ fn run_call(
             if error.kind == ErrorKind::NeedsSecureApproval {
                 return ToolResult::failed(
                     request,
-                    noted("The driver detected text entry into a password field that was not separately approved. Observe the app again, then target the secure field by element number so Orca can ask for separate approval; no text was entered.".into()),
+                    noted("The driver detected text entry into a password field that was not separately approved. Observe the app again, then target the secure field by element number so Risso can ask for separate approval; no text was entered.".into()),
                     None,
                 );
             }
@@ -1021,7 +1021,7 @@ mod tests {
                 fresh.effective.target.as_deref(),
                 Some("com.apple.TextEdit")
             );
-        } // The turn ends: its last snapshot makes window 2 Orca's.
+        } // The turn ends: its last snapshot makes window 2 Risso's.
         let turn = ExtensionData::new("turn-2");
         for (window, target) in [
             (2, "com.apple.TextEdit"),
@@ -1217,7 +1217,7 @@ mod tests {
                 .error
                 .as_deref()
                 .unwrap()
-                .contains("Orca stopped computer use on com.apple.TextEdit"),
+                .contains("Risso stopped computer use on com.apple.TextEdit"),
             "{:?}",
             results[5].error
         );
@@ -1230,7 +1230,7 @@ mod tests {
                 .error
                 .as_deref()
                 .unwrap()
-                .contains("Orca stopped computer use"),
+                .contains("Risso stopped computer use"),
             "{:?}",
             refused.error
         );
@@ -1344,7 +1344,7 @@ mod tests {
                 .error
                 .as_deref()
                 .unwrap()
-                .contains("Orca stopped computer use on TextEdit"),
+                .contains("Risso stopped computer use on TextEdit"),
             "{:?}",
             refused.error
         );
@@ -1961,7 +1961,7 @@ mod tests {
         assert_eq!(
             result.error.as_deref(),
             Some(
-                "The driver detected text entry into a password field that was not separately approved. Observe the app again, then target the secure field by element number so Orca can ask for separate approval; no text was entered."
+                "The driver detected text entry into a password field that was not separately approved. Observe the app again, then target the secure field by element number so Risso can ask for separate approval; no text was entered."
             )
         );
     }

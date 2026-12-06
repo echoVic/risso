@@ -1156,7 +1156,7 @@ fn ensure_shell_sandbox_supported(shell: ShellKind, sandbox: ShellSandboxMode) -
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Windows PowerShell 5.1 runs in ConstrainedLanguage inside the AppContainer sandbox and cannot satisfy Orca's shell contract; install PowerShell 7 (pwsh.exe) or use cmd.exe",
+                "Windows PowerShell 5.1 runs in ConstrainedLanguage inside the AppContainer sandbox and cannot satisfy Risso's shell contract; install PowerShell 7 (pwsh.exe) or use cmd.exe",
             ));
         }
         if !matches!(sandbox, ShellSandboxMode::DangerFullAccess)

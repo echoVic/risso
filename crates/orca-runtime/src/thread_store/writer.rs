@@ -692,7 +692,7 @@ impl std::fmt::Display for StoredSessionHealthError {
         if self.health == StoredSessionHealth::NewerVersion {
             write!(
                 formatter,
-                "stored session {} was written by a newer version of Orca",
+                "stored session {} was written by a newer version of Risso",
                 self.path.display()
             )?;
             if let Some(record_type) = self
@@ -705,7 +705,7 @@ impl std::fmt::Display for StoredSessionHealthError {
                     " (it contains a {record_type:?} record this version does not know)"
                 )?;
             }
-            return write!(formatter, ", please upgrade Orca to open it");
+            return write!(formatter, ", please upgrade Risso to open it");
         }
         let detail = self
             .issue

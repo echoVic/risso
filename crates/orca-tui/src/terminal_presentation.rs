@@ -125,13 +125,13 @@ impl TerminalPresentation {
     pub(crate) fn title(&self, status: AppStatus) -> String {
         let spinner = SPINNER_FRAMES[self.animation_tick as usize % SPINNER_FRAMES.len()];
         match status {
-            AppStatus::Running => format!("{spinner} Orca"),
-            AppStatus::Compacting => format!("{spinner} Orca · compacting"),
+            AppStatus::Running => format!("{spinner} Risso"),
+            AppStatus::Compacting => format!("{spinner} Risso · compacting"),
             AppStatus::WaitingApproval if (self.animation_tick / 6).is_multiple_of(2) => {
-                "[!] Orca".to_string()
+                "[!] Risso".to_string()
             }
-            AppStatus::WaitingUserInput => "[?] Orca".to_string(),
-            AppStatus::Setup | AppStatus::Idle | AppStatus::WaitingApproval => "Orca".to_string(),
+            AppStatus::WaitingUserInput => "[?] Risso".to_string(),
+            AppStatus::Setup | AppStatus::Idle | AppStatus::WaitingApproval => "Risso".to_string(),
         }
     }
 
@@ -181,9 +181,9 @@ impl TerminalPresentation {
             return Ok(0);
         }
         let result = (|| {
-            writer.write_all(&encode_title("Orca", self.profile))?;
+            writer.write_all(&encode_title("Risso", self.profile))?;
             writer.flush()?;
-            self.last_title = Some("Orca".to_string());
+            self.last_title = Some("Risso".to_string());
             Ok(1)
         })();
         if result.is_err() {
@@ -312,8 +312,8 @@ mod tests {
             b"\x07".to_vec()
         );
         assert_eq!(
-            encode_title("Orca", direct_profile()),
-            b"\x1b]0;Orca\x1b\\".to_vec()
+            encode_title("Risso", direct_profile()),
+            b"\x1b]0;Risso\x1b\\".to_vec()
         );
 
         let tmux = TerminalPresentationProfile {
@@ -325,8 +325,8 @@ mod tests {
             b"\x1bPtmux;\x1b\x1b]9;done\x1b\x1b\\\x1b\\".to_vec()
         );
         assert_eq!(
-            encode_title("Orca", tmux),
-            b"\x1bPtmux;\x1b\x1b]0;Orca\x1b\x1b\\\x1b\\".to_vec()
+            encode_title("Risso", tmux),
+            b"\x1bPtmux;\x1b\x1b]0;Risso\x1b\x1b\\\x1b\\".to_vec()
         );
     }
 
@@ -347,21 +347,21 @@ mod tests {
         let mut presentation = presentation(direct_profile());
 
         for status in [AppStatus::Setup, AppStatus::Idle] {
-            assert_eq!(presentation.title(status), "Orca");
+            assert_eq!(presentation.title(status), "Risso");
         }
-        assert_eq!(presentation.title(AppStatus::Running), "⠋ Orca");
+        assert_eq!(presentation.title(AppStatus::Running), "⠋ Risso");
         assert_eq!(
             presentation.title(AppStatus::Compacting),
-            "⠋ Orca · compacting"
+            "⠋ Risso · compacting"
         );
-        assert_eq!(presentation.title(AppStatus::WaitingApproval), "[!] Orca");
-        assert_eq!(presentation.title(AppStatus::WaitingUserInput), "[?] Orca");
+        assert_eq!(presentation.title(AppStatus::WaitingApproval), "[!] Risso");
+        assert_eq!(presentation.title(AppStatus::WaitingUserInput), "[?] Risso");
 
         for _ in 0..6 {
             presentation.advance_tick();
         }
-        assert_eq!(presentation.title(AppStatus::WaitingApproval), "Orca");
-        assert_eq!(presentation.title(AppStatus::Running), "⠦ Orca");
+        assert_eq!(presentation.title(AppStatus::WaitingApproval), "Risso");
+        assert_eq!(presentation.title(AppStatus::Running), "⠦ Risso");
         assert!(presentation.animation_active(AppStatus::Running));
         assert!(presentation.animation_active(AppStatus::Compacting));
         assert!(presentation.animation_active(AppStatus::WaitingApproval));
@@ -513,7 +513,7 @@ mod tests {
         assert_eq!(presentation.write_reset_title(&mut output).unwrap(), 1);
         assert_eq!(
             &output[before_reset..],
-            b"\x1b]0;Orca\x1b\\",
+            b"\x1b]0;Risso\x1b\\",
             "orderly exit always reasserts the safe title"
         );
     }

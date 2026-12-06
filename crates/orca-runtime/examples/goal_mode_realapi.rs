@@ -724,9 +724,8 @@ fn print_audit(scenario: &str, audit: &ScenarioAudit) {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let max_budget = parse_max_budget().map_err(fail)?;
-    let api_key = load_api_key().ok_or_else(|| {
-        fail("DEEPSEEK_API_KEY not found in the environment or ORCA_HOME/auth.json")
-    })?;
+    let api_key = load_api_key()
+        .ok_or_else(|| fail("API key not found in the environment or ~/.risso/auth.json"))?;
     let config = real_api_config(api_key, max_budget).map_err(fail)?;
     let host = RuntimeHost::start().map_err(|error| fail(error.to_string()))?;
 

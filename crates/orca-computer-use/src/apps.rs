@@ -39,7 +39,7 @@ pub fn risk_tier(
         return RiskTier::Forbidden;
     }
     if runs_commands(bundle_id) {
-        return RiskTier::Warning("can run any command, outside Orca's sandbox");
+        return RiskTier::Warning("can run any command, outside Risso's sandbox");
     }
     match bundle_id.to_ascii_lowercase().as_str() {
         "com.apple.finder" => RiskTier::Warning("can read and write any file"),
@@ -170,7 +170,7 @@ mod tests {
             );
             assert_eq!(
                 risk_tier(id, None, Some("other")),
-                RiskTier::Warning("can run any command, outside Orca's sandbox"),
+                RiskTier::Warning("can run any command, outside Risso's sandbox"),
                 "{id}"
             );
         }
@@ -183,7 +183,7 @@ mod tests {
         ] {
             assert_eq!(
                 risk_tier(id, None, None),
-                RiskTier::Warning("can run any command, outside Orca's sandbox"),
+                RiskTier::Warning("can run any command, outside Risso's sandbox"),
                 "{id}"
             );
         }

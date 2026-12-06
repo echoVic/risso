@@ -39,7 +39,7 @@ where
                     .into_string()
                     .map_err(|_| PlatformError::InvalidShellOverride {
                         value: "<non-utf8>".to_string(),
-                        reason: "ORCA_SHELL must be valid UTF-8".to_string(),
+                        reason: "RISSO_SHELL (or ORCA_SHELL) must be valid UTF-8".to_string(),
                     })
             })
             .transpose()?;

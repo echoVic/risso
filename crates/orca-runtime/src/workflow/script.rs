@@ -369,7 +369,7 @@ fn find_saved_workflow_in(
             io::ErrorKind::NotFound,
             format!(
                 "workflow script `{name}` exists at {} but that workspace is not trusted \
-                 (run `orca trust add --cwd {}`)",
+                 (run `risso trust add --cwd {}`)",
                 path.display(),
                 path.parent()
                     .and_then(|workflows| workflows.parent())
@@ -1351,7 +1351,7 @@ mod tests {
         assert_eq!(
             prepare().unwrap_err().to_string(),
             format!(
-                "workspace path changed while Orca was running: {}",
+                "workspace path changed while Risso was running: {}",
                 user.display()
             )
         );
@@ -1581,7 +1581,7 @@ mod tests {
         .expect_err("an untrusted project workflow must not resolve");
         let message = error.to_string();
         assert!(
-            message.contains("is not trusted") && message.contains("orca trust add"),
+            message.contains("is not trusted") && message.contains("risso trust add"),
             "unhelpful error: {message}"
         );
         assert!(

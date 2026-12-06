@@ -71,7 +71,7 @@ fn resume_writer_refuses_a_later_schema_two_meta() {
         let error = SessionWriter::append_to_existing(compressed.clone())
             .err()
             .expect("resume must reject the newer transcript before restoring it");
-        assert!(error.to_string().contains("upgrade Orca"), "{error}");
+        assert!(error.to_string().contains("upgrade Risso"), "{error}");
         assert!(!path.exists());
         assert_eq!(fs::read(compressed).unwrap(), original);
     });
@@ -86,7 +86,7 @@ fn rename_refuses_a_later_schema_two_meta() {
         let error = JsonlThreadStore::new()
             .rename_session("compat", "new title")
             .unwrap_err();
-        assert!(error.to_string().contains("upgrade Orca"), "{error}");
+        assert!(error.to_string().contains("upgrade Risso"), "{error}");
         assert_eq!(fs::read(path).unwrap(), original);
     });
 }
@@ -101,7 +101,7 @@ fn export_refuses_a_later_schema_two_meta() {
         let error = JsonlThreadStore::new()
             .export_session("compat", &target)
             .unwrap_err();
-        assert!(error.to_string().contains("upgrade Orca"), "{error}");
+        assert!(error.to_string().contains("upgrade Risso"), "{error}");
         assert!(!target.exists());
         assert_eq!(fs::read(path).unwrap(), original);
     });
@@ -117,7 +117,7 @@ fn an_unknown_record_type_reports_newer_version() {
     assert_eq!(issue.code, "unknown_record_type");
     assert_eq!(issue.record_type.as_deref(), Some("future.thing"));
     let error = read_transcript(&path).unwrap_err().to_string();
-    for text in ["newer version of Orca", "future.thing", "upgrade"] {
+    for text in ["newer version of Risso", "future.thing", "upgrade"] {
         assert!(error.contains(text), "{error}");
     }
 }
@@ -412,7 +412,7 @@ fn listing_reports_newer_version() {
         let error = store
             .export_session(&summary.storage_identity, &target)
             .unwrap_err();
-        assert!(error.to_string().contains("upgrade Orca"));
+        assert!(error.to_string().contains("upgrade Risso"));
         assert!(!target.exists());
     });
 }
@@ -432,7 +432,7 @@ fn resume_of_a_newer_session_is_refused_with_the_upgrade_message() {
             store.load_session("compat").unwrap_err(),
             store.rename_session("compat", "new title").unwrap_err(),
         ] {
-            assert!(error.to_string().contains("upgrade Orca"), "{error}");
+            assert!(error.to_string().contains("upgrade Risso"), "{error}");
         }
         assert_eq!(fs::read(path).unwrap(), before);
     });

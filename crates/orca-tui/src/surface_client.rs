@@ -5461,7 +5461,7 @@ mod tests {
             matches!(
                 messages.last(),
                 Some(crate::transcript_state::ChatMessage::System { text, .. })
-                    if text == "Denied. Tell Orca what to do instead."
+                    if text == "Denied. Tell Risso what to do instead."
             ),
             "{messages:?}"
         );

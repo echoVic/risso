@@ -3151,11 +3151,11 @@ mod tests {
 
         assert_eq!(
             error,
-            "MCP server 'future' requires protocol version 1999-01-01, which Orca does not support"
+            "MCP server 'future' requires protocol version 1999-01-01, which Risso does not support"
         );
         assert!(
             server.requests_for("notifications/initialized").is_empty(),
-            "Orca went on with a protocol version it does not speak"
+            "Risso went on with a protocol version it does not speak"
         );
     }
 
@@ -3340,7 +3340,7 @@ mod tests {
             assert_eq!(
                 server.trail(),
                 ["GET /sse"],
-                "Orca sent a message to {sent}"
+                "Risso sent a message to {sent}"
             );
         }
     }

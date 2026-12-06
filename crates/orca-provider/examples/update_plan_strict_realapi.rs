@@ -30,7 +30,7 @@ use serde_json::Value;
 const MODEL: &str = "deepseek-flash";
 const DEFAULT_URL: &str = "https://api.deepseek.com";
 const BETA_URL: &str = "https://api.deepseek.com/beta";
-const SYSTEM_PROMPT: &str = "You are Orca, a terminal coding agent. When given a multi-step task you MUST record the plan by calling the update_plan tool before writing any prose.";
+const SYSTEM_PROMPT: &str = "You are Risso, a terminal coding agent. When given a multi-step task you MUST record the plan by calling the update_plan tool before writing any prose.";
 const USER_PROMPT: &str = "Task: add a /health endpoint to the API server. Record a 3-step plan now via update_plan: 'Design the endpoint contract' (in_progress), 'Implement the handler' (pending), 'Write integration tests' (pending). Call the tool, do not answer in prose.";
 
 fn load_api_key() -> Option<String> {
@@ -244,7 +244,7 @@ fn verdict(name: &str, pass: bool, detail: &str) {
 
 fn main() {
     let Some(api_key) = load_api_key() else {
-        eprintln!("DEEPSEEK_API_KEY not found (env or ~/.orca/auth.json); skipping real-API eval.");
+        eprintln!("API key not found (environment or ~/.risso/auth.json); skipping real-API eval.");
         std::process::exit(1);
     };
 

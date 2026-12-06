@@ -469,13 +469,13 @@ fn load_layered_config_from_optional_paths(
         Err(error) => match user_layer.and_then(|user| file_config_from_value(user).ok()) {
             Some(config) => {
                 eprintln!(
-                    "orca: warning: project config parse error in {}, ignoring it: {error}",
+                    "risso: warning: project config parse error in {}, ignoring it: {error}",
                     project_path.display()
                 );
                 config
             }
             None => {
-                eprintln!("orca: warning: config parse error, using defaults: {error}");
+                eprintln!("risso: warning: config parse error, using defaults: {error}");
                 FileConfig::default()
             }
         },
@@ -501,7 +501,7 @@ fn file_config_from_value(value: Value) -> Result<FileConfig, String> {
 /// cannot be read, or is not TOML, is left out, with a warning.
 fn load_toml_value(path: &Path) -> Option<Value> {
     read_toml_value(path).unwrap_or_else(|warning| {
-        eprintln!("orca: warning: {warning}");
+        eprintln!("risso: warning: {warning}");
         None
     })
 }
@@ -690,7 +690,7 @@ pub fn save_api_key(api_key: &str) {
 
 pub fn save_api_key_checked(api_key: &str) -> io::Result<PathBuf> {
     let dir = config_dir()
-        .ok_or_else(|| io::Error::other("could not resolve the Orca configuration directory"))?;
+        .ok_or_else(|| io::Error::other("could not resolve the Risso configuration directory"))?;
     save_api_key_checked_to_dir(&dir, api_key)
 }
 
@@ -727,7 +727,7 @@ pub fn persist_user_model_settings(
     reasoning_effort: Option<ReasoningEffort>,
 ) -> io::Result<PathBuf> {
     let dir = config_dir()
-        .ok_or_else(|| io::Error::other("could not resolve the Orca configuration directory"))?;
+        .ok_or_else(|| io::Error::other("could not resolve the Risso configuration directory"))?;
     persist_user_model_settings_to_dir(&dir, model, reasoning_effort)
 }
 

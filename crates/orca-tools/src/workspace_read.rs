@@ -15,7 +15,7 @@ pub fn open_root(root: &Path) -> io::Result<VerifiedDirectory> {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
-                    "workspace path changed while Orca was running: {}",
+                    "workspace path changed while Risso was running: {}",
                     root.display()
                 ),
             )

@@ -1037,7 +1037,7 @@ impl ThreadTurnCompletion {
                 .unwrap()
                 .remove("resume_unavailable_reason");
             draft.payload["resume"] = serde_json::json!({
-                "session_id": session.session_id(), "command": "orca exec resume",
+                "session_id": session.session_id(), "command": "risso exec resume",
             });
         } else {
             draft.payload["resume_unavailable_reason"] =
@@ -1170,7 +1170,7 @@ impl ThreadTurnCompletion {
                 request.turn_id().as_str(),
                 cancel,
             ) {
-                eprintln!("orca: warning: automatic memory extraction failed: {error}");
+                eprintln!("risso: warning: automatic memory extraction failed: {error}");
             }
         }
         Ok(self.status)
@@ -1597,7 +1597,7 @@ impl TerminationSignalHandler {
                 interrupted.store(signal.number(), Ordering::SeqCst);
                 let _ = writeln!(
                     io::stderr(),
-                    "orca: received {}; stopping the running operation",
+                    "risso: received {}; stopping the running operation",
                     signal.name()
                 );
                 let attached = std::mem::replace(
@@ -1708,7 +1708,7 @@ pub fn run(config: RunConfig) -> i32 {
     match run_inner(config, stdout.lock(), options, None, true) {
         Ok(exit_code) => exit_code,
         Err(error) => {
-            eprintln!("orca: {error}");
+            eprintln!("risso: {error}");
             RunStatus::Failed.exit_code()
         }
     }
@@ -1727,7 +1727,7 @@ pub fn run_to_writer_with_options<W: io::Write>(
     match run_inner(config, writer, options, None, false) {
         Ok(exit_code) => exit_code,
         Err(error) => {
-            eprintln!("orca: {error}");
+            eprintln!("risso: {error}");
             RunStatus::Failed.exit_code()
         }
     }
@@ -1744,7 +1744,7 @@ pub fn run_to_writer_with_headless_transport<W: io::Write>(
     match run_inner(config, writer, options, Some(transport), false) {
         Ok(exit_code) => exit_code,
         Err(error) => {
-            eprintln!("orca: {error}");
+            eprintln!("risso: {error}");
             RunStatus::Failed.exit_code()
         }
     }
@@ -1812,7 +1812,7 @@ fn run_headless<W: io::Write>(
             if let Err(error) = thread.interrupt_active() {
                 let _ = writeln!(
                     io::stderr(),
-                    "orca: could not stop the running operation: {error}"
+                    "risso: could not stop the running operation: {error}"
                 );
             }
         }
@@ -1826,7 +1826,7 @@ fn run_headless<W: io::Write>(
     // (the ACP surface surfaces the same list). Text mode keeps them on stderr.
     if config.output_format != OutputFormat::Jsonl {
         for error in thread.startup_warnings() {
-            eprintln!("orca: warning: {error}");
+            eprintln!("risso: warning: {error}");
         }
         // Wait before attaching the reporter so startup warnings print first.
         if thread
@@ -1835,7 +1835,7 @@ fn run_headless<W: io::Write>(
         {
             thread.on_mcp_warnings(|warnings| {
                 for warning in warnings {
-                    eprintln!("orca: warning: {warning}");
+                    eprintln!("risso: warning: {warning}");
                 }
             });
         }
@@ -1878,7 +1878,7 @@ fn run_headless<W: io::Write>(
         .unwrap_or_else(|| headless_operation_exit_code(&terminal));
     shutdown?;
     if config.desktop_notifications {
-        let _ = crate::notify::notify("Orca", &format!("Session {}", status.as_str()));
+        let _ = crate::notify::notify("Risso", &format!("Session {}", status.as_str()));
     }
     if config.output_format == OutputFormat::Text
         && status != RunStatus::Success
@@ -1892,7 +1892,7 @@ fn run_headless<W: io::Write>(
         };
         writeln!(
             writer,
-            "To continue this session, run: orca exec resume {session_id}{answer}"
+            "To continue this session, run: risso exec resume {session_id}{answer}"
         )?;
     }
     Ok(exit_code)
@@ -1946,7 +1946,7 @@ fn stop_before_the_turn<W: io::Write>(
     {
         writeln!(
             writer,
-            "To continue this session, run: orca exec resume {session_id}"
+            "To continue this session, run: risso exec resume {session_id}"
         )?;
     }
     Ok(exit_code)
@@ -6383,7 +6383,7 @@ while IFS= read -r line; do
         let output = String::from_utf8(output).expect("utf8 output");
         assert!(
             output.contains(&format!(
-                "To continue this session, run: orca exec resume {session_id}"
+                "To continue this session, run: risso exec resume {session_id}"
             )),
             "{output}"
         );

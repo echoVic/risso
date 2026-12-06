@@ -207,7 +207,7 @@ pub(crate) fn reap_hosted_thread(thread: RuntimeThreadHandle) {
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 if remaining.is_zero() {
                     eprintln!(
-                        "orca: runtime session reaper exhausted its 5-second shutdown budget"
+                        "risso: runtime session reaper exhausted its 5-second shutdown budget"
                     );
                     return;
                 }
@@ -216,7 +216,7 @@ pub(crate) fn reap_hosted_thread(thread: RuntimeThreadHandle) {
             }
         });
     if result.is_err() {
-        eprintln!("orca: failed to start runtime session reaper; shutting down inline");
+        eprintln!("risso: failed to start runtime session reaper; shutting down inline");
         let _ = fallback.shutdown();
     }
 }

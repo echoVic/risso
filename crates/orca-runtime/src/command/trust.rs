@@ -42,14 +42,14 @@ pub fn run_with_writers(
         TrustAction::Add => match folder_trust::set_trust(&cwd, TrustLevel::Trusted) {
             Ok(()) => write_success(stdout, format_args!("trusted {}", cwd.display())),
             Err(error) => {
-                let _ = writeln!(stderr, "orca: failed to trust folder: {error}");
+                let _ = writeln!(stderr, "risso: failed to trust folder: {error}");
                 1
             }
         },
         TrustAction::Remove => match folder_trust::set_trust(&cwd, TrustLevel::Untrusted) {
             Ok(()) => write_success(stdout, format_args!("marked {} untrusted", cwd.display())),
             Err(error) => {
-                let _ = writeln!(stderr, "orca: failed to update folder trust: {error}");
+                let _ = writeln!(stderr, "risso: failed to update folder trust: {error}");
                 1
             }
         },

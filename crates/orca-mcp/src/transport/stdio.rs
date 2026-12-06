@@ -1901,7 +1901,7 @@ while IFS= read -r line; do :; done
 
         assert_eq!(
             error,
-            "MCP server 'future-stdio' requires protocol version 1999-01-01, which Orca does not support"
+            "MCP server 'future-stdio' requires protocol version 1999-01-01, which Risso does not support"
         );
     }
 }

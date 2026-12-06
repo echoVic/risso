@@ -475,11 +475,11 @@ const TUI_ENTRYPOINT_SOURCE_ANCHORS = new Map([
       ],
       [
         "crates/orca-tui/src/hosted_submission.rs",
-        /if\s+cfg\.desktop_notifications\s*\{\s*let\s+_\s*=\s*orca_runtime::notify::notify\("Orca",\s*"Task completed"\)/,
+        /if\s+cfg\.desktop_notifications\s*\{\s*let\s+_\s*=\s*orca_runtime::notify::notify\("Risso",\s*"Task completed"\)/,
       ],
       [
         "crates/orca-tui/src/hosted_workflow.rs",
-        /if\s+cfg\.desktop_notifications\s*\{\s*let\s+_\s*=\s*orca_runtime::notify::notify\("Orca",\s*"Workflow launched"\)/,
+        /if\s+cfg\.desktop_notifications\s*\{\s*let\s+_\s*=\s*orca_runtime::notify::notify\("Risso",\s*"Workflow launched"\)/,
       ],
     ]),
   ],

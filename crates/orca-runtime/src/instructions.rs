@@ -80,7 +80,7 @@ pub fn load_for_cwd_or_default(cwd: &Path) -> ProjectInstructions {
     match load_for_cwd(cwd) {
         Ok(instructions) => instructions,
         Err(error) => {
-            eprintln!("orca: warning: failed to load project instructions: {error}");
+            eprintln!("risso: warning: failed to load project instructions: {error}");
             ProjectInstructions::default()
         }
     }

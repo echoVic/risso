@@ -380,7 +380,7 @@ pub(crate) mod tests {
         let page = display(&state, &surface);
         assert_eq!(
             page.title_note.as_deref(),
-            Some("Saved by a newer version of Orca: read-only")
+            Some("Saved by a newer version of Risso: read-only")
         );
         assert_eq!(page.items.len(), 5);
         assert!(!page.hints.iter().any(|hint| hint.starts_with("Ctrl+D")));
@@ -392,7 +392,7 @@ pub(crate) mod tests {
         let page = display(&state, &surface);
         assert_eq!(
             page.title_note.as_deref(),
-            Some("Waiting for your next message · Saved by a newer version of Orca: read-only")
+            Some("Waiting for your next message · Saved by a newer version of Risso: read-only")
         );
         assert!(matches!(
             on_command(&state, &surface, SurfaceCommand::Primary),
@@ -580,7 +580,7 @@ where
     });
     let read_only = schedules.is_some_and(|view| view.read_only);
     if read_only {
-        let note = "Saved by a newer version of Orca: read-only";
+        let note = "Saved by a newer version of Risso: read-only";
         title_note =
             Some(title_note.map_or_else(|| note.into(), |hold| format!("{hold} · {note}")));
     }
@@ -592,7 +592,7 @@ where
                 "Alarms are available only in the main conversation of the terminal UI."
             }
             Some(view) if view.read_only => {
-                "This conversation's alarms were saved by a newer version of Orca."
+                "This conversation's alarms were saved by a newer version of Risso."
             }
             _ => {
                 "Nothing is scheduled. The agent sets an alarm with its alarm tool and proposes a recurring task with its schedule tool."

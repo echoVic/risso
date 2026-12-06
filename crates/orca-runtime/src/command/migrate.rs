@@ -178,6 +178,7 @@ fn run_with_io(
         step_number: 0,
         counts: (0, 0),
         step_warned: false,
+        stdout_is_terminal: io::stdout().is_terminal(),
         out,
         result: Ok(()),
     };
@@ -249,11 +250,13 @@ impl Operation {
         let to = display_path(account_home, &plan.paths.to);
         let sessions = plan.sessions_to_rewrite;
         let tasks = plan.task_files_to_rewrite;
+        let rows_suffix = plural_suffix(sessions);
+        let files_suffix = plural_suffix(tasks);
         match self {
             Self::Move(direction) => {
                 write!(
                     out,
-                    "Move {from} to {to} (rename, no copy); rewrite {sessions} session index rows and {tasks} task files"
+                    "Move {from} to {to} (rename, no copy); rewrite {sessions} session index row{rows_suffix} and {tasks} task file{files_suffix}"
                 )?;
                 if direction == MigrationDirection::Forward {
                     write!(out, "; link {from} to {to}")?;
@@ -263,7 +266,7 @@ impl Operation {
             Self::Repair => {
                 write!(
                     out,
-                    "Repair {to}: rewrite {sessions} session index rows and {tasks} task files"
+                    "Repair {to}: rewrite {sessions} session index row{rows_suffix} and {tasks} task file{files_suffix}"
                 )?;
                 if !linked {
                     write!(out, "; restore the link from {from} to {to}")?;
@@ -285,8 +288,11 @@ impl Operation {
             Self::Repair => {
                 writeln!(
                     out,
-                    "Repair complete: rewrote {} session index rows and {} task files.",
-                    report.sessions_rewritten, report.task_files_rewritten
+                    "Repair complete: rewrote {} session index row{} and {} task file{}.",
+                    report.sessions_rewritten,
+                    plural_suffix(report.sessions_rewritten),
+                    report.task_files_rewritten,
+                    plural_suffix(report.task_files_rewritten)
                 )?;
                 if report.linked_legacy && !was_linked {
                     writeln!(out, "Legacy link is in place.")?;
@@ -300,6 +306,10 @@ impl Operation {
     }
 }
 
+fn plural_suffix(count: u64) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
 struct Progress<'a> {
     account_home: &'a Path,
     plan_paths: &'a MigrationPaths,
@@ -307,6 +317,7 @@ struct Progress<'a> {
     step_number: u8,
     counts: (u64, u64),
     step_warned: bool,
+    stdout_is_terminal: bool,
     out: &'a mut dyn Write,
     result: io::Result<()>,
 }
@@ -340,7 +351,7 @@ impl Progress<'_> {
             }
             MigrationEvent::Progress { step, done, total } => {
                 self.counts = (done, total);
-                if done < total {
+                if self.stdout_is_terminal && done < total {
                     let label = label(step);
                     writeln!(
                         self.out,
@@ -559,6 +570,106 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn migration_count_grammar_covers_zero_one_and_many() {
+        let account = account();
+        let paths = default_paths(account.path());
+        for (sessions, tasks, expected) in [
+            (0, 0, "0 session index rows and 0 task files"),
+            (1, 0, "1 session index row and 0 task files"),
+            (0, 1, "0 session index rows and 1 task file"),
+            (1, 1, "1 session index row and 1 task file"),
+            (2, 2, "2 session index rows and 2 task files"),
+        ] {
+            let plan = MigrationPlan {
+                paths: paths.clone(),
+                sessions_to_rewrite: sessions,
+                task_files_to_rewrite: tasks,
+            };
+            for operation in [
+                Operation::Move(MigrationDirection::Forward),
+                Operation::Move(MigrationDirection::Rollback),
+                Operation::Repair,
+            ] {
+                let mut out = Vec::new();
+                operation
+                    .write_plan(account.path(), &plan, true, &mut out)
+                    .unwrap();
+                assert!(String::from_utf8(out).unwrap().contains(expected));
+            }
+            let report = MigrationReport {
+                sessions_rewritten: sessions,
+                task_files_rewritten: tasks,
+                linked_legacy: true,
+                warnings: Vec::new(),
+            };
+            let mut out = Vec::new();
+            Operation::Repair
+                .write_report(&report, true, &mut out)
+                .unwrap();
+            assert!(String::from_utf8(out).unwrap().contains(expected));
+        }
+    }
+
+    fn rewrite_progress(terminal: bool) -> String {
+        let account = Path::new("/fixture");
+        let paths = default_paths(account);
+        let mut out = Vec::new();
+        let mut progress = Progress {
+            account_home: account,
+            plan_paths: &paths,
+            total_steps: 6,
+            step_number: 3,
+            counts: (0, 0),
+            step_warned: false,
+            stdout_is_terminal: terminal,
+            out: &mut out,
+            result: Ok(()),
+        };
+        for step in [
+            MigrationStep::RewriteSessionIndex,
+            MigrationStep::RewriteTaskSessions,
+        ] {
+            progress.on_event(MigrationEvent::StepStarted(step));
+            for done in 1..=3 {
+                progress.on_event(MigrationEvent::Progress {
+                    step,
+                    done,
+                    total: 3,
+                });
+            }
+            progress.on_event(MigrationEvent::StepFinished(step));
+        }
+        progress.result.unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn nonterminal_rewrite_progress_prints_only_completed_steps() {
+        assert_eq!(
+            rewrite_progress(false),
+            concat!(
+                "[4/6] Update the session index… ok (3/3)\n",
+                "[5/6] Update task sessions… ok (3/3)\n",
+            )
+        );
+    }
+
+    #[test]
+    fn terminal_rewrite_progress_keeps_per_item_updates() {
+        assert_eq!(
+            rewrite_progress(true),
+            concat!(
+                "[4/6] Update the session index… 1/3\n",
+                "[4/6] Update the session index… 2/3\n",
+                "[4/6] Update the session index… ok (3/3)\n",
+                "[5/6] Update task sessions… 1/3\n",
+                "[5/6] Update task sessions… 2/3\n",
+                "[5/6] Update task sessions… ok (3/3)\n",
+            )
+        );
+    }
+
+    #[test]
     fn dry_run_prints_counts_without_moving_the_home() {
         let home = account();
         let paths = fixture(home.path());
@@ -575,7 +686,7 @@ pub(crate) mod tests {
         assert_eq!(code, 0);
         assert_eq!(
             text,
-            "Move ~/.orca to ~/.risso (rename, no copy); rewrite 1 session index rows and 1 task files; link ~/.orca to ~/.risso\n"
+            "Move ~/.orca to ~/.risso (rename, no copy); rewrite 1 session index row and 1 task file; link ~/.orca to ~/.risso\n"
         );
         assert!(paths.from.is_dir());
         assert!(!paths.to.exists());
@@ -702,7 +813,7 @@ pub(crate) mod tests {
             b"",
         );
         assert_eq!(code, 0);
-        assert!(text.contains("Move ~/.risso to ~/.orca (rename, no copy); rewrite 1 session index rows and 1 task files"));
+        assert!(text.contains("Move ~/.risso to ~/.orca (rename, no copy); rewrite 1 session index row and 1 task file"));
         assert_eq!(
             invoke(home.path(), request, unexpected_process_list, false, b"").0,
             2

@@ -780,7 +780,7 @@ pub fn expand_mentions_for_model(
                     inline_image_bytes.saturating_add(data.len().saturating_mul(3) / 4);
                 if inline_image_bytes > MAX_INLINE_IMAGE_BYTES {
                     return Err(format!(
-                        "attached images exceed Orca's {} MiB inline limit",
+                        "attached images exceed Risso's {} MiB inline limit",
                         MAX_INLINE_IMAGE_BYTES / (1024 * 1024)
                     ));
                 }
@@ -835,7 +835,7 @@ fn image_input_for_target(
         .map_err(|error| format!("failed to inspect bound @{path}: {error}"))?;
     if metadata.len() > MAX_INLINE_IMAGE_BYTES as u64 {
         return Err(format!(
-            "bound image @{path} exceeds Orca's {} MiB inline limit",
+            "bound image @{path} exceeds Risso's {} MiB inline limit",
             MAX_INLINE_IMAGE_BYTES / (1024 * 1024)
         ));
     }

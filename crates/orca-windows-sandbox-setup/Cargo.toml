@@ -2,7 +2,7 @@
 name = "orca-windows-sandbox-setup"
 version = "0.1.0"
 edition = "2024"
-description = "Native Windows sandbox capability setup helper for Orca"
+description = "Native Windows sandbox capability setup helper for Risso"
 license = "MIT"
 
 [[bin]]

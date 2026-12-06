@@ -569,7 +569,7 @@ fn workflow_run_resume_from_run_id_rejects_cross_process_cache_resume() {
     );
     let stderr = String::from_utf8_lossy(&resume.stderr);
     assert!(
-        stderr.contains("only available inside the active Orca session"),
+        stderr.contains("only available inside the active Risso session"),
         "unexpected stderr: {stderr}"
     );
 

@@ -2356,7 +2356,7 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
             let batch = self.capability_recovery_batch(call)?;
             let permit = self.issue_recovery_permit(fence);
             self.commit_batch(&permit, &batch).map_err(|error| {
-                eprintln!("orca: failed to settle {message} capability call: {error:?}");
+                eprintln!("risso: failed to settle {message} capability call: {error:?}");
                 error
             })?;
         }

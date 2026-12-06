@@ -348,7 +348,7 @@ fn acp_initialize_returns_exact_session_and_mcp_capabilities() {
     );
     assert_eq!(
         response.agent_info.as_ref().map(|i| i.name.as_str()),
-        Some("orca")
+        Some("risso")
     );
     assert_eq!(
         response.agent_info.as_ref().map(|i| i.version.as_str()),

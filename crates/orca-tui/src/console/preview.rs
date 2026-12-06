@@ -480,7 +480,7 @@ pub(crate) fn preview_banner(other_project: Option<&str>) -> String {
         || "Preview · Enter to switch".into(),
         |path| {
             let display = crate::display_text::path_for_display(std::path::Path::new(path));
-            format!("Preview · Open Orca in {display} to work there")
+            format!("Preview · Open Risso in {display} to work there")
         },
     )
 }

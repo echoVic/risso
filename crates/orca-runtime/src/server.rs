@@ -398,7 +398,7 @@ pub fn run(config: ServerConfig) -> i32 {
     match run_with_io(config, io::stdin().lock(), io::stdout()) {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("orca: server error: {error}");
+            eprintln!("risso: server error: {error}");
             1
         }
     }

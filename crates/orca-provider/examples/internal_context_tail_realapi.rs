@@ -105,7 +105,7 @@ fn usage(response: &ProviderResponse) -> Usage {
 
 fn main() {
     let Some(api_key) = load_api_key() else {
-        eprintln!("DEEPSEEK_API_KEY not found (env or ~/.orca/auth.json); skipping.");
+        eprintln!("API key not found (environment or ~/.risso/auth.json); skipping.");
         return;
     };
     let config = ProviderConfig {

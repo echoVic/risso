@@ -173,7 +173,7 @@ async fn bound_the_cleanup(
             () = &mut grace => {
                 if !finished.load(Ordering::SeqCst) {
                     exit_with(first.exit_code(), before_exit, format_args!(
-                        "orca: cleanup did not finish within {}s; exiting",
+                        "risso: cleanup did not finish within {}s; exiting",
                         INTERRUPT_GRACE_PERIOD.as_secs()
                     ));
                 }
@@ -186,7 +186,7 @@ async fn bound_the_cleanup(
                 }
                 if first_arrived.elapsed() >= DUPLICATE_DELIVERY_WINDOW {
                     exit_with(second.exit_code(), before_exit, format_args!(
-                        "orca: received a second {}; exiting immediately",
+                        "risso: received a second {}; exiting immediately",
                         second.name()
                     ));
                 }
@@ -504,7 +504,7 @@ mod tests {
             stderr(&child)
         );
         assert!(
-            stderr(&child).contains("orca: received a second SIGINT; exiting immediately"),
+            stderr(&child).contains("risso: received a second SIGINT; exiting immediately"),
             "{}",
             stderr(&child)
         );
@@ -556,7 +556,7 @@ mod tests {
             child.status
         );
         let ran = stderr.find(RAN);
-        let exit_line = stderr.find("orca: received a second SIGTERM; exiting immediately");
+        let exit_line = stderr.find("risso: received a second SIGTERM; exiting immediately");
         assert!(
             ran.is_some() && exit_line.is_some() && ran < exit_line,
             "before_exit did not run before the exit line: {stderr}"
@@ -637,7 +637,7 @@ mod tests {
             child.status
         );
         assert!(
-            stderr.contains("orca: received a second SIGTERM; exiting immediately"),
+            stderr.contains("risso: received a second SIGTERM; exiting immediately"),
             "{stderr}"
         );
         let forced_at = stderr

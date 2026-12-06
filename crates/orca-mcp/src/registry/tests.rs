@@ -2852,7 +2852,7 @@ fn a_call_that_finds_the_login_gone_marks_the_server_as_needing_login() {
 
     assert_eq!(
         error,
-        "MCP server requires login: run 'orca mcp login docs', or log in from /mcp"
+        "MCP server requires login: run 'risso mcp login docs', or log in from /mcp"
     );
     assert_eq!(
         registry.server_statuses(),
@@ -2863,7 +2863,7 @@ fn a_call_that_finds_the_login_gone_marks_the_server_as_needing_login() {
 /// What a request to the OAuth test server, as "docs", fails with once
 /// its login is gone.
 const LOGIN_REQUIRED: &str =
-    "MCP server requires login: run 'orca mcp login docs', or log in from /mcp";
+    "MCP server requires login: run 'risso mcp login docs', or log in from /mcp";
 
 /// Stores a login with `access_token`, and no refresh token, for the
 /// OAuth test server as "docs".

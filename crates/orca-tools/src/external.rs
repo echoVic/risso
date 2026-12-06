@@ -38,7 +38,7 @@ pub fn load_external_tools_dir(dir: &Path) -> Vec<ExternalToolConfig> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(error) => {
             eprintln!(
-                "orca: warning: failed to read external tools directory '{}': {error}",
+                "risso: warning: failed to read external tools directory '{}': {error}",
                 dir.display()
             );
             return Vec::new();
@@ -52,7 +52,7 @@ pub fn load_external_tools_dir(dir: &Path) -> Vec<ExternalToolConfig> {
         .filter_map(|path| {
             let content = fs::read_to_string(&path).ok()?;
             read_external_tool(&path, &content)
-                .map_err(|warning| eprintln!("orca: warning: {warning}"))
+                .map_err(|warning| eprintln!("risso: warning: {warning}"))
                 .ok()
         })
         .collect::<Vec<_>>();
@@ -783,7 +783,7 @@ schema = { env = { type = "string", description = "environment" } }
         std::thread::sleep(Duration::from_millis(700));
         assert!(
             !marker.exists(),
-            "external tool continued running after Orca recorded its terminal result"
+            "external tool continued running after Risso recorded its terminal result"
         );
     }
 }

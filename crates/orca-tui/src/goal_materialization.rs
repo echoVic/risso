@@ -13,7 +13,8 @@ use crate::protocol::GoalDraft;
 pub(crate) const MAX_GOAL_OBJECTIVE_CHARS: usize = 4_000;
 
 const GOAL_ATTACHMENT_DIR: &str = "attachments";
-const GOAL_FILE_PREFIX: &str = "Read the Orca goal objective file at ";
+const GOAL_FILE_PREFIX: &str = "Read the Risso goal objective file at ";
+const LEGACY_GOAL_FILE_PREFIX: &str = "Read the Orca goal objective file at ";
 const GOAL_FILE_SUFFIX: &str = " before continuing.";
 const GOAL_FILE_NAME: &str = "goal-objective.md";
 
@@ -159,7 +160,8 @@ fn materialize_goal_draft_with_id_and_writer(
 
 fn managed_goal_objective_path_in(home: &Path, objective: &str) -> Option<PathBuf> {
     let raw_path = objective
-        .strip_prefix(GOAL_FILE_PREFIX)?
+        .strip_prefix(GOAL_FILE_PREFIX)
+        .or_else(|| objective.strip_prefix(LEGACY_GOAL_FILE_PREFIX))?
         .strip_suffix(GOAL_FILE_SUFFIX)?;
     let path = PathBuf::from(raw_path);
     if !path.is_absolute() {
@@ -198,7 +200,7 @@ fn objective_file_reference(home: &Path, path: &Path) -> io::Result<String> {
     if managed_goal_objective_path_in(home, &reference) != Some(path.to_path_buf()) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Goal objective file reference escapes ORCA_HOME attachments",
+            "Goal objective file reference escapes RISSO_HOME (or ORCA_HOME) attachments",
         ));
     }
     Ok(reference)
@@ -222,7 +224,7 @@ fn ensure_goal_output_dir(
     if !canonical_attachments.starts_with(&canonical_home) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "Goal attachments directory escapes ORCA_HOME",
+            "Goal attachments directory escapes RISSO_HOME (or ORCA_HOME)",
         ));
     }
     set_private_goal_dir_permissions(&canonical_attachments)?;
@@ -330,8 +332,12 @@ fn checked_goal_file_path(output_dir: &Path, file_name: &str) -> io::Result<Path
 }
 
 fn orca_home() -> io::Result<PathBuf> {
-    let home = orca_core::home::orca_home()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "cannot determine ORCA_HOME"))?;
+    let home = orca_core::home::orca_home().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "cannot determine RISSO_HOME (or ORCA_HOME)",
+        )
+    })?;
     absolute_path(&home)
 }
 
@@ -407,6 +413,29 @@ mod tests {
             Some(output_dir.join(GOAL_FILE_NAME))
         );
         materialized.retain();
+    }
+
+    #[test]
+    fn legacy_goal_objective_reference_still_resolves() {
+        let home = tempfile::tempdir().unwrap();
+        let materialized = materialize_goal_draft_with_id(
+            home.path(),
+            fixed_id(),
+            GoalDraft {
+                objective: "x".repeat(MAX_GOAL_OBJECTIVE_CHARS + 1),
+                pending_pastes: Vec::new(),
+            },
+        )
+        .unwrap();
+        let path = materialized.output_dir().unwrap().join(GOAL_FILE_NAME);
+        let legacy = format!(
+            "Read the Orca goal objective file at {} before continuing.",
+            path.display()
+        );
+        assert_eq!(
+            managed_goal_objective_path_in(home.path(), &legacy),
+            Some(path)
+        );
     }
 
     #[cfg(unix)]

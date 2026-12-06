@@ -64,7 +64,7 @@ pub fn inspect_first_run(config: &RunConfig) -> io::Result<FirstRunState> {
     let config_dir = file::config_dir().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            "cannot resolve ORCA_HOME for first-run acknowledgement",
+            "cannot resolve RISSO_HOME (or ORCA_HOME) for first-run acknowledgement",
         )
     })?;
     inspect_first_run_in(config, &config_dir)
@@ -115,7 +115,7 @@ pub fn acknowledge_first_run_in(state: &FirstRunState) -> io::Result<()> {
     if expected_path != state.acknowledgement_path {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "first-run acknowledgement path escaped ORCA_HOME",
+            "first-run acknowledgement path escaped RISSO_HOME (or ORCA_HOME)",
         ));
     }
 
@@ -227,14 +227,14 @@ fn canonicalize_allow_missing(path: &Path) -> io::Result<PathBuf> {
         let name = cursor.file_name().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "ORCA_HOME has no existing ancestor",
+                "RISSO_HOME (or ORCA_HOME) has no existing ancestor",
             )
         })?;
         missing.push(name.to_os_string());
         cursor = cursor.parent().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "ORCA_HOME has no existing ancestor",
+                "RISSO_HOME (or ORCA_HOME) has no existing ancestor",
             )
         })?;
     }

@@ -35,7 +35,7 @@ impl TuiAgentRuntime {
                     crate::acp_client::run(options, cwd, actions, events.clone(), acks, stop)
                 {
                     let _ = events.send(TuiEvent::BackendExited(format!(
-                        "the ACP attachment ended: {error}. Run `orca attach` to connect again."
+                        "the ACP attachment ended: {error}. Run `risso attach` to connect again."
                     )));
                 }
             })?;

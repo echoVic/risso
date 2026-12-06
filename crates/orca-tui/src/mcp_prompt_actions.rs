@@ -195,7 +195,7 @@ fn check_message_limits(text: &str, images: &[ImageInput]) -> Result<(), String>
     }
     if images.len() > MAX_COMPOSER_IMAGE_COUNT {
         return Err(format!(
-            "its {} images exceed Orca's {MAX_COMPOSER_IMAGE_COUNT}-image limit",
+            "its {} images exceed Risso's {MAX_COMPOSER_IMAGE_COUNT}-image limit",
             images.len()
         ));
     }
@@ -204,7 +204,7 @@ fn check_message_limits(text: &str, images: &[ImageInput]) -> Result<(), String>
     });
     if inline_bytes > MAX_COMPOSER_IMAGE_BYTES {
         return Err(format!(
-            "its images exceed Orca's {} MiB inline limit",
+            "its images exceed Risso's {} MiB inline limit",
             MAX_COMPOSER_IMAGE_BYTES / (1024 * 1024)
         ));
     }
@@ -763,20 +763,20 @@ mod tests {
             (
                 (String::new(), vec![png(); MAX_COMPOSER_IMAGE_COUNT + 1]),
                 format!(
-                    "its {} images exceed Orca's {MAX_COMPOSER_IMAGE_COUNT}-image limit",
+                    "its {} images exceed Risso's {MAX_COMPOSER_IMAGE_COUNT}-image limit",
                     MAX_COMPOSER_IMAGE_COUNT + 1
                 ),
             ),
             (
                 ("one screenshot".to_string(), vec![image_of(five_mib + 1)]),
-                "its images exceed Orca's 5 MiB inline limit".to_string(),
+                "its images exceed Risso's 5 MiB inline limit".to_string(),
             ),
             (
                 (
                     "two screenshots".to_string(),
                     vec![image_of(five_mib / 2), image_of(five_mib / 2 + 1)],
                 ),
-                "its images exceed Orca's 5 MiB inline limit".to_string(),
+                "its images exceed Risso's 5 MiB inline limit".to_string(),
             ),
         ] {
             let (mut state, action_rx) = prompt_state();

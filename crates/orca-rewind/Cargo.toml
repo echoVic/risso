@@ -2,7 +2,7 @@
 name = "orca-rewind"
 version = "0.1.0"
 edition = "2024"
-description = "Content-addressed file checkpoints for Orca /rewind: blob store, restore planner and crash-safe applier"
+description = "Content-addressed file checkpoints for Risso /rewind: blob store, restore planner and crash-safe applier"
 license = "MIT"
 
 [dependencies]

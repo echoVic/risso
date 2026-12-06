@@ -6356,7 +6356,7 @@ async fn run_host_supervisor(
                     && let Some(actor) = actors.remove(&thread_id)
                     && let Err(error) = actor.join.await
                 {
-                    eprintln!("orca: runtime actor {thread_id} panicked during reap: {error}");
+                    eprintln!("risso: runtime actor {thread_id} panicked during reap: {error}");
                 }
                 continue;
             }
@@ -9295,7 +9295,7 @@ fn mirror_recovered_typed_provider_outcome(
         }
     };
     if let Err(error) = result {
-        eprintln!("orca: recovered typed provider outcome could not refresh task mirror: {error}");
+        eprintln!("risso: recovered typed provider outcome could not refresh task mirror: {error}");
     }
 }
 
@@ -9680,7 +9680,7 @@ fn reconcile_main_session_task_mirror(task_registry: &TaskRegistry, task: &surfa
             .reconcile_main_session_backgrounded(task.task_id.as_str(), task.backgrounded)
         {
             eprintln!(
-                "orca: durable task ownership could not refresh legacy mirror during startup: {error}"
+                "risso: durable task ownership could not refresh legacy mirror during startup: {error}"
             );
         }
     }
@@ -9754,7 +9754,7 @@ fn reconcile_main_session_task_mirror(task_registry: &TaskRegistry, task: &surfa
     };
     if let Err(error) = result {
         eprintln!(
-            "orca: durable task state could not refresh legacy mirror during startup: {error}"
+            "risso: durable task state could not refresh legacy mirror during startup: {error}"
         );
     }
 }
@@ -9782,7 +9782,7 @@ fn reconcile_main_session_task_mirrors_on_start(
         ) && let Err(error) = task_registry.clear_typed_provider_outcome(task.task_id.as_str())
         {
             eprintln!(
-                "orca: stale typed provider outcome cleanup failed for {}: {error}",
+                "risso: stale typed provider outcome cleanup failed for {}: {error}",
                 task.task_id.as_str()
             );
         }
@@ -12204,7 +12204,7 @@ fn refresh_recovered_context_limit<L: surface::SurfaceCommitLedger>(
                 });
             }
             Err(error) => {
-                eprintln!("orca: failed to refresh the context limit: {error:?}");
+                eprintln!("risso: failed to refresh the context limit: {error:?}");
                 return Ok(());
             }
         }
@@ -18005,7 +18005,7 @@ impl ThreadActor {
             if let Err(error) = store.recompute_at_rules(&chrono::Local)
                 && error != ScheduleError::ReadOnly
             {
-                eprintln!("orca: failed to recompute restored schedules: {error}");
+                eprintln!("risso: failed to recompute restored schedules: {error}");
             }
             thread.thread_extensions().insert(Arc::clone(&store));
             handle.schedules = Some(store);
@@ -18024,7 +18024,7 @@ impl ThreadActor {
             .map(crate::thread_store::read_prompt_queue_snapshot)
             .transpose()
             .unwrap_or_else(|error| {
-                eprintln!("orca: failed to restore prompt queue: {error}");
+                eprintln!("risso: failed to restore prompt queue: {error}");
                 None
             })
             .unwrap_or_default();
@@ -18050,7 +18050,7 @@ impl ThreadActor {
             && let Some(path) = prompt_queue_path.as_deref()
             && let Err(error) = crate::thread_store::write_prompt_queue_snapshot(path, &recovered)
         {
-            eprintln!("orca: failed to persist recovered prompt queue: {error}");
+            eprintln!("risso: failed to persist recovered prompt queue: {error}");
         }
         // The thread's terminal services leave how commands that outlived
         // their calls ended here, for the actor to show on the typed surface.
@@ -18423,7 +18423,7 @@ impl ThreadActor {
         match self.start_runtime_turn_on_surface(prompt, &[], started.clone()) {
             Ok(_) => return,
             Err(error) if follows_surface => {
-                eprintln!("orca: {failure}: {error:?}");
+                eprintln!("risso: {failure}: {error:?}");
                 return;
             }
             Err(_) => {}
@@ -18441,7 +18441,7 @@ impl ThreadActor {
         match receive_reply(reply_rx, "background results turn start") {
             Ok(Ok(_)) => {}
             Ok(Err(error)) | Err(error) => {
-                eprintln!("orca: {failure}: {error}");
+                eprintln!("risso: {failure}: {error}");
             }
         }
     }
@@ -18523,7 +18523,7 @@ impl ThreadActor {
                 chrono::Utc::now().timestamp_millis(),
             );
             if let Err(error) = self.persist_prompt_queue(&snapshot) {
-                eprintln!("orca: could not persist the agent's closed prompt queue: {error}");
+                eprintln!("risso: could not persist the agent's closed prompt queue: {error}");
             }
             self.handle.prompt_queue_updates.send_replace(snapshot);
             let _ = gate.close.send(TaskQueueClosed {
@@ -18673,7 +18673,7 @@ impl ThreadActor {
                     self.fail_task_prompt_queue(error.to_string());
                 } else {
                     self.pause_prompt_queue_for_boundary();
-                    eprintln!("orca: queued prompt mention expansion failed: {error}");
+                    eprintln!("risso: queued prompt mention expansion failed: {error}");
                 }
                 return;
             }
@@ -18752,7 +18752,7 @@ impl ThreadActor {
             self.fail_task_prompt_queue(message);
         } else {
             self.pause_prompt_queue_for_boundary();
-            eprintln!("orca: queued prompt {boundary} failed: {message}");
+            eprintln!("risso: queued prompt {boundary} failed: {message}");
         }
     }
 
@@ -19083,12 +19083,12 @@ impl ThreadActor {
                             active.generation.cancel.cancel();
                         } else {
                             eprintln!(
-                                "orca: goal pause settled after its active operation disappeared"
+                                "risso: goal pause settled after its active operation disappeared"
                             );
                         }
                     } else {
                         eprintln!(
-                            "orca: ignored stale or duplicate goal pause settlement for {operation_id:?}"
+                            "risso: ignored stale or duplicate goal pause settlement for {operation_id:?}"
                         );
                     }
                 }
@@ -19101,7 +19101,7 @@ impl ThreadActor {
                         Self::settle_goal_pause_replies(active, Some(&error));
                     } else {
                         eprintln!(
-                            "orca: goal pause failed after its active operation disappeared: {error}"
+                            "risso: goal pause failed after its active operation disappeared: {error}"
                         );
                     }
                 }
@@ -19169,7 +19169,7 @@ impl ThreadActor {
                 .map(|binding| (binding.task_id.clone(), binding))
                 .collect::<std::collections::HashMap<_, _>>(),
             Err(error) => {
-                eprintln!("orca: detached subagent binding scan failed: {error}");
+                eprintln!("risso: detached subagent binding scan failed: {error}");
                 std::collections::HashMap::new()
             }
         };
@@ -19257,7 +19257,7 @@ impl ThreadActor {
         let bindings = match task_registry.detached_subagent_bindings() {
             Ok(bindings) => bindings,
             Err(error) => {
-                eprintln!("orca: detached subagent binding scan failed: {error}");
+                eprintln!("risso: detached subagent binding scan failed: {error}");
                 return;
             }
         };
@@ -19692,7 +19692,7 @@ impl ThreadActor {
                         && !active.generation.user_interrupted
                         && let Err(error) = self.interrupt_current_generation(&mut active, None, false)
                     {
-                        eprintln!("orca: could not cancel the agent's active operation: {error}");
+                        eprintln!("risso: could not cancel the agent's active operation: {error}");
                     }
                     self.drain_subagent_relays_for_active(&mut active);
                     self.drain_detached_permission_requests(Some(&active));
@@ -20051,7 +20051,7 @@ impl ThreadActor {
                                 )
                                 .await;
                             if let Err(error) = finish_result {
-                                eprintln!("orca: operation finalization failed: {error}");
+                                eprintln!("risso: operation finalization failed: {error}");
                                 std::future::pending::<()>().await;
                             }
                             break;
@@ -20060,7 +20060,7 @@ impl ThreadActor {
                 }
                 result = &mut active.generation.join, if !goal_blocking_in_flight => {
                     if let Err(error) = self.finish_generation(active, result, true) {
-                        eprintln!("orca: operation finalization failed: {error}");
+                        eprintln!("risso: operation finalization failed: {error}");
                         self.operation_recovery.terminal_blocked = Some(error.to_string());
                     }
                 }
@@ -20999,7 +20999,7 @@ impl ThreadActor {
                 if let Some(reply) = reply {
                     let _ = reply.send(result);
                 } else if let Err(error) = result {
-                    eprintln!("orca: provider stream semantic commit failed while idle: {error}");
+                    eprintln!("risso: provider stream semantic commit failed while idle: {error}");
                 }
             }
             ThreadCommand::SurfaceCommitToolResults { reply, .. } => {
@@ -22756,7 +22756,7 @@ impl ThreadActor {
                         .coordinator
                         .commit_actor_generation_interrupt_batch(fence.clone(), &interrupt_batch)
                         .map_err(|error| {
-                            eprintln!("orca: test interrupt commit failed: {error:?}");
+                            eprintln!("risso: test interrupt commit failed: {error:?}");
                             surface::SurfaceClientCommandError::RuntimeUnavailable
                         })?;
                     let batch = self.surface_operation_batch(
@@ -22779,7 +22779,7 @@ impl ThreadActor {
                         .coordinator
                         .commit_live_generation_suspend_batch(fence, &batch)
                         .map_err(|error| {
-                            eprintln!("orca: test suspension commit failed: {error:?}");
+                            eprintln!("risso: test suspension commit failed: {error:?}");
                             surface::SurfaceClientCommandError::RuntimeUnavailable
                         })?;
                     active.surface_operation = None;
@@ -23328,7 +23328,7 @@ impl ThreadActor {
         };
         let operation = follow.operation.clone();
         if let Err(error) = self.interrupt_current_generation(active, Some(&operation), true) {
-            eprintln!("orca: cannot interrupt gapped follow: {error}");
+            eprintln!("risso: cannot interrupt gapped follow: {error}");
         }
         true
     }
@@ -23390,13 +23390,13 @@ impl ThreadActor {
         active.generation.cancel.cancel();
         let root_task_id = active.root_task_id.clone();
         if let Err(error) = active.task_registry.signal_stop_tree(&root_task_id) {
-            eprintln!("orca: failed to signal foreground task tree cancellation: {error}");
+            eprintln!("risso: failed to signal foreground task tree cancellation: {error}");
             return;
         }
         let task_registry = active.task_registry.clone();
         tokio::task::spawn_blocking(move || {
             if let Err(error) = task_registry.request_stop_tree(&root_task_id) {
-                eprintln!("orca: failed to stop foreground task tree: {error}");
+                eprintln!("risso: failed to stop foreground task tree: {error}");
             }
         });
     }
@@ -23586,7 +23586,7 @@ impl ThreadActor {
     ) -> Result<(), RuntimeHostError> {
         if let Err(error) = pending.writer.finish_generation(true) {
             eprintln!(
-                "orca: typed background transfer writer failed after durable handoff: {error}"
+                "risso: typed background transfer writer failed after durable handoff: {error}"
             );
         }
         self.usage_ledger.add(pending.usage_delta);
@@ -23970,7 +23970,7 @@ impl ThreadActor {
                             move |actor, settlement| {
                                 if let Err(error) = settlement {
                                     eprintln!(
-                                        "orca: failed to settle a lost Goal outer turn: {error}"
+                                        "risso: failed to settle a lost Goal outer turn: {error}"
                                     );
                                 }
                                 if let Err(error) = actor.finish_generation_inner(
@@ -24736,7 +24736,7 @@ impl ThreadActor {
                         pause_reason,
                         message,
                     ) {
-                        eprintln!("orca: failed to dispatch rejected Goal pause: {error}");
+                        eprintln!("risso: failed to dispatch rejected Goal pause: {error}");
                         self.operation_recovery.terminal_blocked = Some(error.to_string());
                     }
                     return;
@@ -24780,7 +24780,7 @@ impl ThreadActor {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        eprintln!("orca: rejected Goal pause settlement failed: {error}");
+                        eprintln!("risso: rejected Goal pause settlement failed: {error}");
                         result.outcome = GenerationTaskOutcome::ExecutionFailed {
                             kind: io::ErrorKind::Other,
                             message: error.to_string(),
@@ -37364,7 +37364,7 @@ mod tests {
             .collect();
         assert!(
             told.iter().any(|content| content.contains(
-                "the person using Orca stopped this subagent from the Agents panel; it was not stopped by you and it did not fail. Do not start it again unless they ask."
+                "the person using Risso stopped this subagent from the Agents panel; it was not stopped by you and it did not fail. Do not start it again unless they ask."
             )),
             "{told:?}"
         );
@@ -38468,7 +38468,7 @@ mod tests {
         assert_eq!(
             record.result.as_deref(),
             Some(
-                "the person using Orca stopped this subagent from the Agents panel; it was not stopped by you and it did not fail. Do not start it again unless they ask."
+                "the person using Risso stopped this subagent from the Agents panel; it was not stopped by you and it did not fail. Do not start it again unless they ask."
             )
         );
 
@@ -53220,7 +53220,7 @@ done
                     if broken == "MCP server 'broken': MCP server closed stdout"
                         && gone.starts_with("failed to start MCP server 'gone': ")
                         && remote
-                            == "MCP server requires login: run 'orca mcp login remote', or log in from /mcp"
+                            == "MCP server requires login: run 'risso mcp login remote', or log in from /mcp"
             ),
             "{warnings:?}"
         );

@@ -119,7 +119,7 @@ fn exec_completion_exposes_actual_recovery_and_workspace_observation() {
         assert_eq!(payload["resumable"], save);
         if save {
             assert!(payload["resume"]["session_id"].as_str().is_some());
-            assert_eq!(payload["resume"]["command"], "orca exec resume");
+            assert_eq!(payload["resume"]["command"], "risso exec resume");
         } else {
             assert_eq!(payload["resume_unavailable_reason"], "history_disabled");
             assert!(payload["resume"].is_null());
@@ -261,7 +261,7 @@ fn exec_with_saved_history_can_rewind_its_writes() {
         .arg("edit note.txt :: before => after")
         .stdin(Stdio::null())
         .output()
-        .expect("run orca exec");
+        .expect("run risso exec");
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert_eq!(
         std::fs::read_to_string(workspace.path().join("note.txt")).unwrap(),
@@ -274,7 +274,7 @@ fn exec_with_saved_history_can_rewind_its_writes() {
         .args(["rewind", "--last", "--mode", "both"])
         .stdin(Stdio::null())
         .output()
-        .expect("run orca rewind");
+        .expect("run risso rewind");
 
     assert_eq!(rewind.status.code(), Some(0), "{rewind:?}");
     assert_eq!(
@@ -932,7 +932,7 @@ fn budget_exhausted_text_mode_prints_resume_hint_with_session_id() {
         .to_string();
     assert!(
         stdout.contains(&format!(
-            "To continue this session, run: orca exec resume {session_id}"
+            "To continue this session, run: risso exec resume {session_id}"
         )),
         "headless exit must surface the exact resume command"
     );
@@ -1144,7 +1144,7 @@ fn exec_blocked_text_mode_prints_question_without_resume_line_when_history_is_of
         stdout.contains("blocked: user_decision — need a port\nQuestion: Use port 8080?"),
         "{stdout}"
     );
-    assert!(!stdout.contains("orca exec resume"), "{stdout}");
+    assert!(!stdout.contains("risso exec resume"), "{stdout}");
 }
 
 #[test]
@@ -1190,7 +1190,7 @@ fn exec_blocked_text_mode_prints_answer_resume_hint_with_saved_session_id() {
         .expect("resume hint");
     assert_eq!(
         hint,
-        format!("To continue this session, run: orca exec resume {session_id} \"<your answer>\"")
+        format!("To continue this session, run: risso exec resume {session_id} \"<your answer>\"")
     );
 }
 
@@ -1237,7 +1237,7 @@ fn exec_blocked_text_mode_without_question_keeps_the_plain_resume_hint() {
         .expect("resume hint");
     assert_eq!(
         hint,
-        format!("To continue this session, run: orca exec resume {session_id}")
+        format!("To continue this session, run: risso exec resume {session_id}")
     );
     assert!(!stdout.contains("<your answer>"), "{stdout}");
 }

@@ -80,7 +80,7 @@ fn summary_prompt_tokens(config: &ProviderConfig, collapsed_text: &str) -> (u64,
 
 fn main() {
     let Some(api_key) = load_api_key() else {
-        eprintln!("DEEPSEEK_API_KEY not found (env or ~/.orca/auth.json); skipping real-API eval.");
+        eprintln!("API key not found (environment or ~/.risso/auth.json); skipping real-API eval.");
         std::process::exit(1);
     };
 

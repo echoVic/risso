@@ -218,7 +218,7 @@ pub(crate) fn initialize_params() -> Value {
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "capabilities": {},
         "clientInfo": {
-            "name": "orca",
+            "name": "risso",
             "version": env!("CARGO_PKG_VERSION")
         }
     })
@@ -254,7 +254,7 @@ pub(crate) fn negotiated_protocol_version(
                 .as_str()
                 .map_or_else(|| version.to_string(), str::to_string);
             format!(
-                "MCP server '{server_name}' requires protocol version {version}, which Orca does not support"
+                "MCP server '{server_name}' requires protocol version {version}, which Risso does not support"
             )
         })
 }

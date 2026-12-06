@@ -126,7 +126,7 @@ impl TuiDiagnostic {
             (
                 "shell.sandbox",
                 "Shell sandbox unavailable",
-                "Run `orca doctor` and repair the reported sandbox backend. `/trust` does not enable OS enforcement.",
+                "Run `risso doctor` and repair the reported sandbox backend. `/trust` does not enable OS enforcement.",
             )
         } else if contains_any(
             &lower,
@@ -272,7 +272,7 @@ impl TuiDiagnostic {
                 DiagnosticContext::Runtime => (
                     "runtime.failed",
                     "Runtime error",
-                    "Retry once. If it happens again, run `/status` and `orca doctor`, then report this diagnostic.",
+                    "Retry once. If it happens again, run `/status` and `risso doctor`, then report this diagnostic.",
                 ),
                 DiagnosticContext::Operation => (
                     "operation.rejected",
@@ -313,7 +313,7 @@ impl TuiDiagnostic {
                 "Runtime task panicked",
                 message.as_str(),
                 Some(
-                    "Restart the session. If it recurs, run `orca doctor` and report this diagnostic.",
+                    "Restart the session. If it recurs, run `risso doctor` and report this diagnostic.",
                 ),
             )),
             OperationTerminal::JoinFailed { message } => Some(Self::new(
@@ -376,7 +376,7 @@ impl TuiDiagnostic {
                     "Task stopped during runtime shutdown",
                     "The runtime host shut down before the task completed.",
                     Some(
-                        "Reconnect or restart Orca, inspect the recovered session, and then retry.",
+                        "Reconnect or restart Risso, inspect the recovered session, and then retry.",
                     ),
                 ),
                 SurfaceShutdownReason::ThreadClose => Self::new(
@@ -436,7 +436,7 @@ impl TuiDiagnostic {
                 "Task failed without diagnostic details",
                 "The runtime reported failure without an accompanying cause.",
                 Some(
-                    "Retry once. If it recurs, run `/status` and `orca doctor`, then report this diagnostic.",
+                    "Retry once. If it recurs, run `/status` and `risso doctor`, then report this diagnostic.",
                 ),
             )),
             other => Some(Self::new(
@@ -521,7 +521,7 @@ fn failure_presentation(class: FailureClass) -> (&'static str, &'static str, &'s
         FailureClass::RuntimeInvariant => (
             "runtime.invariant",
             "Runtime consistency check failed",
-            "Reload the session. If it recurs, run `orca doctor` and report this diagnostic.",
+            "Reload the session. If it recurs, run `risso doctor` and report this diagnostic.",
         ),
         FailureClass::Persistence => (
             "runtime.persistence",
@@ -644,7 +644,7 @@ fn not_admitted_diagnostic(reason: NotAdmittedReason) -> TuiDiagnostic {
         ),
         NotAdmittedReason::HostShutdown => (
             "The runtime host shut down before the task could start.",
-            "Restart or reconnect to Orca before retrying.",
+            "Restart or reconnect to Risso before retrying.",
         ),
         NotAdmittedReason::ThreadClose => (
             "The conversation closed before the task could start.",
@@ -677,7 +677,7 @@ fn bounded_detail(detail: String) -> String {
 }
 
 /// What to do about a task whose connection went before its outcome came.
-const LOST_CONNECTION_ACTION: &str = "Reconnect and inspect the restored session before resubmitting; Orca does not automatically resend uncertain prompts.";
+const LOST_CONNECTION_ACTION: &str = "Reconnect and inspect the restored session before resubmitting; Risso does not automatically resend uncertain prompts.";
 
 #[cfg(test)]
 mod tests {

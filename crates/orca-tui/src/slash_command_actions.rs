@@ -565,7 +565,7 @@ fn dispatch_slash_command(
             }
             TrustSlashCommand::Add => match TuiHostActions::set_folder_trust(&cwd, true) {
                 Ok(()) => state.push_action_receipt(&format!(
-                    "Trusted {}. Restart Orca to load project config.",
+                    "Trusted {}. Restart Risso to load project config.",
                     path_for_display(&cwd)
                 )),
                 Err(error) => state.push_message(ChatMessage::Error(format!(

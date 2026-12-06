@@ -57,7 +57,7 @@ pub fn run(request: RewindCommandRequest) -> i32 {
                 match serde_json::to_string_pretty(&report) {
                     Ok(text) => println!("{text}"),
                     Err(error) => {
-                        eprintln!("orca: failed to serialize rewind report: {error}");
+                        eprintln!("risso: failed to serialize rewind report: {error}");
                         return 1;
                     }
                 }
@@ -67,7 +67,7 @@ pub fn run(request: RewindCommandRequest) -> i32 {
             0
         }
         Err(error) => {
-            eprintln!("orca: {error}");
+            eprintln!("risso: {error}");
             if error.kind() == io::ErrorKind::InvalidInput {
                 return 2;
             }
@@ -422,7 +422,7 @@ fn rewind_store_dir(session_id: &str) -> io::Result<PathBuf> {
     let home = orca_core::home::orca_home().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            "cannot resolve the Orca home; set ORCA_HOME",
+            "cannot resolve the Risso home; set RISSO_HOME (or ORCA_HOME)",
         )
     })?;
     Ok(home.join("rewind").join("sessions").join(session_id))
@@ -589,7 +589,7 @@ fn run_rollback(request: &RewindCommandRequest, op_id: &str) -> i32 {
             0
         }
         Err(error) => {
-            eprintln!("orca: {error}");
+            eprintln!("risso: {error}");
             1
         }
     }
@@ -644,7 +644,7 @@ fn run_prune(request: &RewindCommandRequest) -> i32 {
             0
         }
         Err(error) => {
-            eprintln!("orca: {error}");
+            eprintln!("risso: {error}");
             1
         }
     }

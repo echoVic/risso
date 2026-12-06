@@ -1,5 +1,5 @@
 
-  Orca  vtest
+  Risso  vtest
 
   model   deepseek-flash · max · auto-edit
   cwd     /tmp

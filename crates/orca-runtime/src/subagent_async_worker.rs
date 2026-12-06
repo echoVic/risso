@@ -1782,7 +1782,7 @@ fn spawn_async_subagent_worker_via_runner(
 ) -> Result<(Child, ProcessJob), String> {
     let executable_dir = current_exe
         .parent()
-        .ok_or_else(|| "orca executable has no installation directory".to_string())?;
+        .ok_or_else(|| "risso executable has no installation directory".to_string())?;
     let runner = windows_helper_path(executable_dir, "windows-runner").ok_or_else(|| {
         let expected = executable_dir.join(format!("{COMMAND_NAME}-windows-runner.exe"));
         format!(

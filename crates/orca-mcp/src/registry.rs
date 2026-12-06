@@ -715,7 +715,7 @@ fn list_server_tools(
                 && canonical_mcp_name(&tool.name) == "load_tools"
             {
                 warnings.push(format!(
-                    "MCP server '{server_name}': skipping '{}' because Orca reserves load_tools for on-demand loading",
+                    "MCP server '{server_name}': skipping '{}' because Risso reserves load_tools for on-demand loading",
                     tool.name
                 ));
                 return false;

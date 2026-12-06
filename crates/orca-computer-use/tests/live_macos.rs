@@ -1102,7 +1102,7 @@ fn a_second_driver_finds_the_session_lock_held() {
             );
             let error = result.unwrap_err();
             assert_eq!(error.kind, ErrorKind::LockHeld);
-            assert_eq!(error.message, "another Orca session is using the computer");
+            assert_eq!(error.message, "another Risso session is using the computer");
         }
         let error = second
             .handle(Request::Hello { protocol: 1 }, &output)
@@ -1118,7 +1118,7 @@ fn a_second_driver_finds_the_session_lock_held() {
             );
             let error = result.unwrap_err();
             assert_eq!(error.kind, ErrorKind::LockHeld);
-            assert_eq!(error.message, "another Orca session is using the computer");
+            assert_eq!(error.message, "another Risso session is using the computer");
         }
     });
 }
@@ -1184,7 +1184,7 @@ fn list_apps_shows_only_windows_observe_can_use() {
                     Duration::from_secs(30),
                 );
                 assert!(
-                    !matches!(&observed, Err(CallError::Driver(error)) if error.message.contains("that Orca can use")),
+                    !matches!(&observed, Err(CallError::Driver(error)) if error.message.contains("that Risso can use")),
                     "{} window {} was listed but is not usable: {observed:?}",
                     app.bundle_id,
                     window.id
@@ -1322,7 +1322,7 @@ fn cmd_n_reaches_an_app_with_only_the_users_windows() {
         assert!(outcome.foreground_used);
         let observation = outcome
             .observation
-            .expect("Cmd+N should open an observable window of Orca's own");
+            .expect("Cmd+N should open an observable window of Risso's own");
         assert!(!theirs.contains(&observation.window.id));
         live.assert_frontmost_and_pointer_unchanged();
     });

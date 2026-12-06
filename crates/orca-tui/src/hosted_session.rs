@@ -496,7 +496,7 @@ fn start_alarms_watcher(
                         }
                     }
                     if limit_reached && !watcher_stop.load(Ordering::Acquire) {
-                        notify("Orca", ALARM_LIMIT_NOTIFICATION);
+                        notify("Risso", ALARM_LIMIT_NOTIFICATION);
                     }
                 }
                 Ok(false) => {}
@@ -1832,7 +1832,7 @@ mod tests {
         assert_eq!(
             observe_alarm_hold_notifications(None),
             [(
-                "Orca".into(),
+                "Risso".into(),
                 "Alarms are held after 20 wakes without you.".into()
             )]
         );

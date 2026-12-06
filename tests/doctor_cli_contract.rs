@@ -19,7 +19,24 @@ fn run_doctor(
         .args(["doctor", "--cwd", cwd.to_str().expect("cwd is UTF-8")])
         .args(extra)
         .output()
-        .expect("run orca doctor")
+        .expect("run risso doctor")
+}
+
+#[test]
+fn doctor_text_names_risso_and_the_current_key_remedy() {
+    let temp = tempdir().unwrap();
+    let home = temp.path().join("home");
+    let cwd = temp.path().join("workspace");
+    fs::create_dir(&cwd).unwrap();
+    let output = run_doctor(&home, &cwd, &[]);
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.starts_with("Risso doctor "), "{text}");
+    assert!(text.contains("Package: @blade-ai/risso\n"), "{text}");
+    assert!(text.contains("Website: https://rissoagent.dev\n"), "{text}");
+    assert!(
+        text.contains("set RISSO_API_KEY or DEEPSEEK_API_KEY"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -42,8 +59,8 @@ fn doctor_is_a_real_read_only_command_with_stable_json() {
     );
     let report: Value = serde_json::from_slice(&output.stdout).expect("stable doctor JSON");
     assert_eq!(report["schemaVersion"], 1);
-    assert_eq!(report["package"], "@blade-ai/orca");
-    assert_eq!(report["website"], "https://orcaagent.dev");
+    assert_eq!(report["package"], "@blade-ai/risso");
+    assert_eq!(report["website"], "https://rissoagent.dev");
     assert_eq!(report["cwd"]["requested"], cwd.to_str().unwrap());
     let checks = report["checks"].as_array().unwrap();
     let migration = checks
@@ -90,7 +107,7 @@ fn doctor_redacts_environment_credentials_and_reports_their_source() {
         .env("ORCA_API_KEY", secret)
         .args(["doctor", "--cwd", cwd.to_str().unwrap(), "--format", "json"])
         .output()
-        .expect("run orca doctor");
+        .expect("run risso doctor");
 
     // Hosts without an OS sandbox may report a required sandbox failure, but
     // credential detection and redaction must remain deterministic.
@@ -205,7 +222,7 @@ fn doctor_reports_malformed_config_without_starting_the_tui() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("config"));
     assert!(!stdout.contains(secret));
-    assert!(!stdout.contains("Welcome to Orca"));
+    assert!(!stdout.contains("Welcome to Risso"));
 }
 
 #[test]
@@ -351,7 +368,7 @@ fn doctor_online_reports_a_rejected_key_without_echoing_it() {
             cwd.to_str().unwrap(),
         ])
         .output()
-        .expect("run orca doctor --online");
+        .expect("run risso doctor --online");
     doctor_exited.store(true, std::sync::atomic::Ordering::SeqCst);
 
     let request = server

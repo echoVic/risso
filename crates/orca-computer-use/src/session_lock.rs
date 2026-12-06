@@ -9,7 +9,7 @@ pub fn acquire(path: &Path) -> Result<ExclusiveFileLock, DriverError> {
     ExclusiveFileLock::try_acquire(path).map_err(|error| match error {
         PlatformError::LockContended { .. } => DriverError {
             kind: ErrorKind::LockHeld,
-            message: "another Orca session is using the computer".into(),
+            message: "another Risso session is using the computer".into(),
             candidates: vec![],
         },
         error => DriverError {
@@ -31,7 +31,7 @@ mod tests {
             .err()
             .expect("second session must fail");
         assert_eq!(error.kind, crate::protocol::ErrorKind::LockHeld);
-        assert_eq!(error.message, "another Orca session is using the computer");
+        assert_eq!(error.message, "another Risso session is using the computer");
         drop(held);
         assert!(
             super::acquire(&path).is_ok(),

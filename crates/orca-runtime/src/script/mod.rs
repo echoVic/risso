@@ -238,7 +238,7 @@ fn run_script<W: io::Write>(context: RunScriptContext<'_, W>) -> ToolResult {
 /// How many scripts may be left behind at once before no more are started.
 /// Each holds a thread, usually a busy one, and up to the memory limit.
 const MAX_SCRIPTS_LEFT_BEHIND: usize = 2;
-const TOO_MANY_SCRIPTS_LEFT_BEHIND: &str = "run_script cannot start: two earlier scripts were stopped but are still running, each inside a call that has not returned. They end when those calls return or when Orca exits. Call the tools directly instead";
+const TOO_MANY_SCRIPTS_LEFT_BEHIND: &str = "run_script cannot start: two earlier scripts were stopped but are still running, each inside a call that has not returned. They end when those calls return or when Risso exits. Call the tools directly instead";
 
 /// Why no script may start while `left_behind` scripts are still running
 /// after they were stopped, if that is too many.

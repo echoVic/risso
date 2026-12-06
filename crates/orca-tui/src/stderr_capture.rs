@@ -207,9 +207,9 @@ mod tests {
         }
         let (event_tx, event_rx) = crate::channels::tui_event_channel();
         let mut capture = StderrCapture::start_with(event_tx, true);
-        write_to_fd_2(b"orca: failed to stop foreground task tree\n");
+        write_to_fd_2(b"risso: failed to stop foreground task tree\n");
         write_to_fd_2(b"\x1b[31mcoloured\x1b[0m line\r\n");
-        write_to_fd_2(b"orca: failed to stop foreground task tree\n");
+        write_to_fd_2(b"risso: failed to stop foreground task tree\n");
         write_to_fd_2(b"\n");
         let mut notices = Vec::new();
         while let Ok(event) = event_rx.recv_timeout(Duration::from_secs(1)) {
@@ -227,7 +227,10 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             notices,
-            ["orca: failed to stop foreground task tree", "coloured line"]
+            [
+                "risso: failed to stop foreground task tree",
+                "coloured line"
+            ]
         );
     }
 

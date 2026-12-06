@@ -439,7 +439,7 @@ impl DriverLauncher for ProcessLauncher {
         use std::process::{Command, Stdio};
 
         let home = orca_core::home::orca_home()
-            .ok_or_else(|| io::Error::other("Could not locate ORCA_HOME"))?;
+            .ok_or_else(|| io::Error::other("Could not locate RISSO_HOME (or ORCA_HOME)"))?;
         let logs = home.join("logs");
         std::fs::create_dir_all(&logs)?;
         let log = std::fs::File::create(logs.join("computer-use-driver.log"))?;

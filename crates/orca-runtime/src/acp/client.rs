@@ -298,7 +298,7 @@ impl Connection {
                 InitializeRequest::new(ProtocolVersion::V1)
                     .client_capabilities(capabilities)
                     .client_info(Implementation::new(
-                        "orca-hosted-client",
+                        "risso-hosted-client",
                         env!("CARGO_PKG_VERSION"),
                     )),
             ),
@@ -399,10 +399,10 @@ pub fn run_headless(socket: &Path, cwd: &Path, selector: &str, prompt: String) -
             Connection::connect(socket, Rc::new(HeadlessClient), ClientCapabilities::new()).await?;
         let attached = connection.attach_with_metadata(cwd, selector).await?;
         for warning in &attached.startup_warnings {
-            eprintln!("orca: warning: {warning}");
+            eprintln!("risso: warning: {warning}");
         }
         let id = attached.session_id;
-        eprintln!("orca: attached ACP session {id}");
+        eprintln!("risso: attached ACP session {id}");
         let response = connection
             .agent
             .prompt(PromptRequest::new(id, vec![prompt.into()]))
@@ -577,7 +577,7 @@ mod tests {
         assert_eq!(initialize["method"], "initialize");
         assert_eq!(
             initialize["params"]["clientInfo"]["name"],
-            "orca-hosted-client"
+            "risso-hosted-client"
         );
         daemon
             .send(

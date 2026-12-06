@@ -307,7 +307,7 @@ impl AppState {
                 self.set_status(AppStatus::Idle);
             }
             TuiEvent::Attached(_) => {
-                eprintln!("orca: ignored an attached TUI event that bypassed attachment fencing");
+                eprintln!("risso: ignored an attached TUI event that bypassed attachment fencing");
             }
             TuiEvent::SessionAttachmentActivated
             | TuiEvent::SurfaceRequestSettled(_)

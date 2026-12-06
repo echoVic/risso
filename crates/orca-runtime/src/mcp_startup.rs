@@ -84,12 +84,12 @@ pub fn mcp_startup_warnings_with_external_tools(
     if external > 0 && builtin.saturating_add(external).saturating_add(offered) > DEEPSEEK_MAX_TOOLS
     {
         warnings.push(format!(
-            "DeepSeek's tool limit is {DEEPSEEK_MAX_TOOLS}. The startup estimate includes {builtin} Orca tools, {external} configured external tools, and {offered} MCP tools. The tools offered can vary by request."
+            "DeepSeek's tool limit is {DEEPSEEK_MAX_TOOLS}. The startup estimate includes {builtin} Risso tools, {external} configured external tools, and {offered} MCP tools. The tools offered can vary by request."
         ));
     } else if offered > available {
         let max_left_out = offered - available;
         warnings.push(format!(
-            "MCP servers offer {offered} tools. The startup estimate reserves room for all {builtin} Orca tools within DeepSeek's limit of {DEEPSEEK_MAX_TOOLS}, so up to {max_left_out} MCP tools may be left out of a request, depending on which tools it offers. Use disabled_tools or enabled_tools in an MCP server's configuration to choose which are sent."
+            "MCP servers offer {offered} tools. The startup estimate reserves room for all {builtin} Risso tools within DeepSeek's limit of {DEEPSEEK_MAX_TOOLS}, so up to {max_left_out} MCP tools may be left out of a request, depending on which tools it offers. Use disabled_tools or enabled_tools in an MCP server's configuration to choose which are sent."
         ));
     }
     warnings
@@ -444,7 +444,7 @@ done
                         && broken == "MCP server 'broken': MCP server closed stdout"
                         && gone.starts_with("failed to start MCP server 'gone': ")
                         && remote
-                            == "MCP server requires login: run 'orca mcp login remote', or log in from /mcp"
+                            == "MCP server requires login: run 'risso mcp login remote', or log in from /mcp"
             ),
             "{warnings:?}"
         );

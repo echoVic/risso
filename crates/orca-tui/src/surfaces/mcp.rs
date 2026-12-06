@@ -31,7 +31,7 @@ pub(super) const SHORTCUTS: &[(char, &str)] = &[
 const NEW_SESSIONS: &str = "Takes effect in new sessions.";
 const ADD_ID: &str = "+";
 const INVALID_ID: &str = "invalid-config:";
-const ATTACHED: &str = "MCP management is not available in an attached daemon session: run 'orca mcp login <name>' on this machine, then 'orca attach new' for a daemon session that uses the login; this session uses it once the daemon restarts and you reattach.";
+const ATTACHED: &str = "MCP management is not available in an attached daemon session: run 'risso mcp login <name>' on this machine, then 'risso attach new' for a daemon session that uses the login; this session uses it once the daemon restarts and you reattach.";
 
 pub(crate) struct McpSurfaceState {
     config_dir: Option<PathBuf>,

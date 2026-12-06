@@ -127,14 +127,14 @@ fn eight_orca_processes_adding_servers_at_once_lose_none() {
             .collect();
         handles
             .into_iter()
-            .map(|handle| handle.join().expect("join an orca mcp add"))
+            .map(|handle| handle.join().expect("join an risso mcp add"))
             .collect()
     });
     for (index, add) in adds.iter().enumerate() {
         assert_eq!(
             add.code(),
             Some(0),
-            "orca mcp add server{index}: stderr: {}",
+            "risso mcp add server{index}: stderr: {}",
             add.stderr_text()
         );
     }
@@ -283,7 +283,7 @@ fn orca_exec_reports_a_server_that_failed_to_start() {
     let stderr = exec.stderr_text();
     let warnings = stderr
         .lines()
-        .filter(|line| line.starts_with("orca: warning: ") && line.contains("'broken'"))
+        .filter(|line| line.starts_with("risso: warning: ") && line.contains("'broken'"))
         .collect::<Vec<_>>();
     assert!(
         matches!(warnings.as_slice(), [warning] if warning.contains("MCP server closed stdout")),
@@ -421,7 +421,7 @@ impl Fixture {
         assert_eq!(
             add.code(),
             Some(0),
-            "orca mcp add {name}: stderr: {}",
+            "risso mcp add {name}: stderr: {}",
             add.stderr_text()
         );
     }
@@ -433,7 +433,7 @@ impl Fixture {
         assert_eq!(
             add.code(),
             Some(0),
-            "orca mcp add {name}: stderr: {}",
+            "risso mcp add {name}: stderr: {}",
             add.stderr_text()
         );
     }

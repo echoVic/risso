@@ -146,7 +146,7 @@ fn run_tui_backend(config: RunConfig, remote: Option<crate::acp_client::AttachOp
     match run_tui_inner(config, remote) {
         Ok(exit) => {
             if let Some(message) = exit.message.as_deref() {
-                let _ = writeln!(io::stderr(), "orca: {message}");
+                let _ = writeln!(io::stderr(), "risso: {message}");
             }
             if !exit.terminal_lost {
                 let mut stdout = io::stdout().lock();

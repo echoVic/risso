@@ -28,8 +28,8 @@ use crate::command::migrate::{
 use crate::home_migration::{self, MARKER_FILE, MigrationStatus};
 
 pub const DOCTOR_SCHEMA_VERSION: u32 = 1;
-pub const CANONICAL_PACKAGE: &str = "@blade-ai/orca";
-pub const CANONICAL_WEBSITE: &str = "https://orcaagent.dev";
+pub const CANONICAL_PACKAGE: &str = "@blade-ai/risso";
+pub const CANONICAL_WEBSITE: &str = "https://rissoagent.dev";
 
 /// The check `--online` adds.
 const CREDENTIALS_ONLINE: &str = "credentials-online";
@@ -93,7 +93,7 @@ impl DiagnosticReport {
 
     pub fn to_text(&self) -> String {
         let mut output = String::new();
-        let _ = writeln!(output, "Orca doctor {}", self.version);
+        let _ = writeln!(output, "Risso doctor {}", self.version);
         let _ = writeln!(output, "Package: {}", self.package);
         let _ = writeln!(output, "Website: {}", self.website);
         let _ = writeln!(output, "Platform: {}", self.platform);
@@ -221,8 +221,8 @@ fn check_config(cwd: &Path) -> DiagnosticCheck {
     let Some(path) = path else {
         return fail_check(
             "config",
-            "cannot resolve the Orca configuration directory",
-            Some("set ORCA_HOME to a writable configuration directory"),
+            "cannot resolve the Risso configuration directory",
+            Some("set RISSO_HOME to a writable configuration directory"),
         );
     };
     let source = path.to_string_lossy();
@@ -236,7 +236,7 @@ fn check_config(cwd: &Path) -> DiagnosticCheck {
             Err(_) => fail_check(
                 "config",
                 format!("{source} has invalid TOML"),
-                Some("fix the TOML syntax, then rerun `orca doctor`"),
+                Some("fix the TOML syntax, then rerun `risso doctor`"),
             ),
         }
     } else {
@@ -288,7 +288,7 @@ fn check_credentials_with(
                         "{} exists but has no usable DEEPSEEK_API_KEY",
                         path.display()
                     ),
-                    Some("set ORCA_API_KEY or add DEEPSEEK_API_KEY to auth.json"),
+                    Some("set RISSO_API_KEY or add DEEPSEEK_API_KEY to auth.json"),
                 );
             }
         }
@@ -304,7 +304,7 @@ fn check_credentials_with(
     fail_check(
         "credentials",
         "no API key configured",
-        Some("set ORCA_API_KEY or DEEPSEEK_API_KEY"),
+        Some("set RISSO_API_KEY or DEEPSEEK_API_KEY"),
     )
 }
 
@@ -315,7 +315,7 @@ fn check_credentials_online(cwd: &Path, config_is_usable: bool) -> DiagnosticChe
         return warn_check(
             CREDENTIALS_ONLINE,
             "not evaluated because the configuration is invalid",
-            Some("fix the config check first, then rerun `orca doctor --online`"),
+            Some("fix the config check first, then rerun `risso doctor --online`"),
         );
     }
     match file::load_effective_config(cwd, ConfigOverrides::default()) {
@@ -323,7 +323,7 @@ fn check_credentials_online(cwd: &Path, config_is_usable: bool) -> DiagnosticChe
         Err(error) => warn_check(
             CREDENTIALS_ONLINE,
             format!("not evaluated: cannot resolve effective configuration: {error}"),
-            Some("fix configuration errors, then rerun `orca doctor --online`"),
+            Some("fix configuration errors, then rerun `risso doctor --online`"),
         ),
     }
 }
@@ -339,7 +339,7 @@ fn credentials_online_check_for(config: &FileConfig) -> DiagnosticCheck {
         return warn_check(
             CREDENTIALS_ONLINE,
             "skipped: no API key configured",
-            Some("set ORCA_API_KEY or DEEPSEEK_API_KEY, then rerun `orca doctor --online`"),
+            Some("set RISSO_API_KEY or DEEPSEEK_API_KEY, then rerun `risso doctor --online`"),
         );
     };
     let base_url = config.base_url.as_deref();
@@ -360,27 +360,27 @@ fn key_check_result(url: &str, outcome: KeyCheck) -> DiagnosticCheck {
                 "{url} refused the request (HTTP 403): the account may lack access, or a firewall, region block or gateway refused it"
             ),
             Some(
-                "check the key's account and any proxy or gateway in between, then rerun `orca doctor --online`",
+                "check the key's account and any proxy or gateway in between, then rerun `risso doctor --online`",
             ),
         ),
         KeyCheck::Rejected(status) => fail_check(
             CREDENTIALS_ONLINE,
             format!("{url} rejected the API key (HTTP {status})"),
             Some(
-                "replace the key (ORCA_API_KEY, DEEPSEEK_API_KEY, api_key in config.toml, or auth.json), then rerun `orca doctor --online`",
+                "replace the key (RISSO_API_KEY, ORCA_API_KEY, DEEPSEEK_API_KEY, api_key in config.toml, or auth.json), then rerun `risso doctor --online`",
             ),
         ),
         KeyCheck::Unexpected(status) => warn_check(
             CREDENTIALS_ONLINE,
             format!("{url} answered HTTP {status}, which does not tell whether the key works"),
             Some(
-                "the endpoint may not serve /models; if it does, rerun `orca doctor --online` later",
+                "the endpoint may not serve /models; if it does, rerun `risso doctor --online` later",
             ),
         ),
         KeyCheck::Unreachable(reason) => warn_check(
             CREDENTIALS_ONLINE,
             format!("cannot reach {url}: {reason}"),
-            Some("check the network, any proxy and base_url, then rerun `orca doctor --online`"),
+            Some("check the network, any proxy and base_url, then rerun `risso doctor --online`"),
         ),
     }
 }
@@ -390,7 +390,7 @@ fn check_model(cwd: &Path, config_is_usable: bool) -> DiagnosticCheck {
         return warn_check(
             "model",
             "not evaluated because the configuration is invalid",
-            Some("fix the config check first, then rerun `orca doctor`"),
+            Some("fix the config check first, then rerun `risso doctor`"),
         );
     }
     match file::load_effective_config(cwd, ConfigOverrides::default()) {
@@ -414,7 +414,7 @@ fn check_model(cwd: &Path, config_is_usable: bool) -> DiagnosticCheck {
         Err(error) => fail_check(
             "model",
             format!("cannot resolve effective configuration: {error}"),
-            Some("fix configuration errors, then rerun `orca doctor`"),
+            Some("fix configuration errors, then rerun `risso doctor`"),
         ),
     }
 }
@@ -465,7 +465,7 @@ fn check_folder_trust(cwd: &Path) -> DiagnosticCheck {
                 "{} is explicitly untrusted; restricted runs remain fail-closed",
                 cwd.display()
             ),
-            Some("run `orca trust add --cwd <PATH>` only after reviewing the folder"),
+            Some("run `risso trust add --cwd <PATH>` only after reviewing the folder"),
         ),
         None => warn_check(
             "folder-trust",
@@ -473,7 +473,7 @@ fn check_folder_trust(cwd: &Path) -> DiagnosticCheck {
                 "{} has no trust decision; treated as untrusted",
                 cwd.display()
             ),
-            Some("run `orca trust add --cwd <PATH>` only after reviewing the folder"),
+            Some("run `risso trust add --cwd <PATH>` only after reviewing the folder"),
         ),
     }
 }
@@ -566,7 +566,7 @@ fn check_sandbox(cwd: &Path) -> DiagnosticCheck {
         return fail_check(
             "sandbox",
             "cannot resolve the Windows sandbox capability directory",
-            Some("set ORCA_HOME and run the Windows sandbox setup helper"),
+            Some("set RISSO_HOME and run the Windows sandbox setup helper"),
         );
     };
     let store = orca_windows_sandbox::CapabilityStore::new(home.join("windows-capabilities"));
@@ -1024,7 +1024,7 @@ mod tests {
         assert_eq!(
             forbidden.remediation.as_deref(),
             Some(
-                "check the key's account and any proxy or gateway in between, then rerun `orca doctor --online`"
+                "check the key's account and any proxy or gateway in between, then rerun `risso doctor --online`"
             )
         );
     }

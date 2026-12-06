@@ -55,12 +55,12 @@ pub fn run(config: RunConfig) -> i32 {
                 Ok(UpdatePromptChoice::Skip) => {}
                 Ok(UpdatePromptChoice::SkipUntilNext) => {
                     if let Err(error) = dismiss_version(&info.latest) {
-                        eprintln!("orca: warning: failed to save update dismissal: {error}");
+                        eprintln!("risso: warning: failed to save update dismissal: {error}");
                     }
                 }
                 Ok(UpdatePromptChoice::Quit) => return 130,
                 Err(error) => {
-                    eprintln!("orca: warning: failed to read update choice: {error}");
+                    eprintln!("risso: warning: failed to read update choice: {error}");
                 }
             }
         }
@@ -75,7 +75,7 @@ pub fn run_attached(config: RunConfig, socket: std::path::PathBuf, session: Stri
     #[cfg(not(unix))]
     {
         let _ = (config, socket, session);
-        eprintln!("orca: local ACP attachment requires Unix; standalone TUI remains available");
+        eprintln!("risso: local ACP attachment requires Unix; standalone TUI remains available");
         1
     }
     #[cfg(unix)]
@@ -200,19 +200,19 @@ fn run_upgrade_command(action: &UpdateAction) -> i32 {
             0
         }
         UpdateRunOutcome::Started => {
-            println!("Upgrade started. Orca will be replaced after this process exits.");
+            println!("Upgrade started. Risso will be replaced after this process exits.");
             0
         }
         UpdateRunOutcome::Failed(code) => {
             eprintln!(
-                "orca: upgrade failed{}",
+                "risso: upgrade failed{}",
                 code.map(|code| format!(" with exit code {code}"))
                     .unwrap_or_default()
             );
             1
         }
         UpdateRunOutcome::StartFailed(error) => {
-            eprintln!("orca: failed to start upgrade command: {error}");
+            eprintln!("risso: failed to start upgrade command: {error}");
             1
         }
     }

@@ -239,7 +239,8 @@ impl DriverClient {
                 if protocol != PROTOCOL_VERSION {
                     return Err(DriverError {
                         kind: ErrorKind::VersionMismatch,
-                        message: "Orca was updated; start a new session to use computer use".into(),
+                        message: "Risso was updated; start a new session to use computer use"
+                            .into(),
                         candidates: vec![],
                     });
                 }
@@ -521,7 +522,7 @@ mod tests {
         assert_eq!(error.kind, ErrorKind::VersionMismatch);
         assert_eq!(
             error.message,
-            "Orca was updated; start a new session to use computer use"
+            "Risso was updated; start a new session to use computer use"
         );
         assert_eq!(launcher.launches(), 1);
         wait_until(|| launcher.shutdowns() == 1);
