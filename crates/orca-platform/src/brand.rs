@@ -14,7 +14,7 @@ pub const PROJECT_DIR_NAME: &str = ".risso";
 pub const LEGACY_PROJECT_DIR_NAME: &str = ".orca";
 pub const NPM_PACKAGE: &str = "@blade-ai/risso";
 pub const LEGACY_NPM_PACKAGE: &str = "@blade-ai/orca";
-pub const GITHUB_REPO: &str = "echoVic/risso-agent";
+pub const GITHUB_REPO: &str = "echoVic/risso";
 pub const SITE_URL: &str = "https://rissoagent.dev";
 
 const ENV_PREFIX: &str = "RISSO_";

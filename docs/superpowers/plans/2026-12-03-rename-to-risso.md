@@ -45,7 +45,9 @@
 
 ## Rulings
 
-**R1. Repository.** Rename `echoVic/orca-agent` to `echoVic/risso-agent` in GitHub Settings. The rename keeps stars, watchers, issues, PRs and releases, and GitHub redirects the old web, git and API URLs. Never create a new repository named `orca-agent` afterwards; that would break every redirect. Update local remotes with `git remote set-url`.
+**R1. Repository.** Rename `echoVic/orca-agent` to `echoVic/risso` in GitHub Settings. The rename keeps stars, watchers, issues, PRs and releases, and GitHub redirects the old web, git and API URLs. Never create a new repository named `orca-agent` afterwards; that would break every redirect. Update local remotes with `git remote set-url`.
+- 2026-12-06: the user had already renamed the repo, to `echoVic/risso` (not `risso-agent`; this plan now uses `echoVic/risso` throughout). v0.5.34 was tagged after that rename, and two checks refused its npm publish. First, npm's trusted-publisher exchange returned 404, because the OIDC claim names the repo's current name. The user then added `echoVic/risso` to `@blade-ai/orca`'s trusted publishers, keeping `echoVic/orca-agent`. Second, npm rejected the provenance with E422, because `repository.url` in the built package.json still named `orca-agent`. So the repo was renamed back to `orca-agent` for the rerun of v0.5.34's npm job, then renamed to `risso` again.
+- **Rule from that:** every package.json that a release publishes must have a `repository.url` naming the repo's name at the time of the release. Any release cut from `main` before this branch merges needs `npm/orca/package.json` changed to `echoVic/risso` first.
 
 **R2. Home move.** Migration renames `~/.orca` to `~/.risso` within the same parent directory. A rename is atomic and copies nothing (the home is 2.4 GB on the author's machine). It then creates a link at `~/.orca` pointing to `.risso`: a relative symlink on Unix, a junction (`mklink /J`) on Windows. It rewrites the absolute home paths that P3 finds and writes `~/.risso/migrated-from-orca.json`. A journal makes an interrupted migration resumable. `risso migrate --rollback` reverses all of it.
 
@@ -410,7 +412,7 @@ pub const PROJECT_DIR_NAME: &str = ".risso";
 pub const LEGACY_PROJECT_DIR_NAME: &str = ".orca";
 pub const NPM_PACKAGE: &str = "@blade-ai/risso";
 pub const LEGACY_NPM_PACKAGE: &str = "@blade-ai/orca";
-pub const GITHUB_REPO: &str = "echoVic/risso-agent";
+pub const GITHUB_REPO: &str = "echoVic/risso";
 pub const SITE_URL: &str = "https://rissoagent.dev";
 
 const ENV_PREFIX: &str = "RISSO_";
@@ -713,7 +715,7 @@ fn child_environment_scrubs_both_api_key_names() {
 #[test]
 fn npm_channel_is_the_risso_package() {
     assert!(NPM_REGISTRY_URL.ends_with("/@blade-ai/risso/latest"));
-    assert!(RELEASES_URL.contains("/repos/echoVic/risso-agent/"));
+    assert!(RELEASES_URL.contains("/repos/echoVic/risso/"));
     assert!(UpdateAction::NpmGlobalLatest.command_display().contains("@blade-ai/risso@latest"));
 }
 
@@ -761,7 +763,7 @@ for name in orca_core::brand::child_env_names("X") {
 - `update_check.rs`:
 
 ```rust
-const RELEASES_URL: &str = "https://api.github.com/repos/echoVic/risso-agent/releases/latest";
+const RELEASES_URL: &str = "https://api.github.com/repos/echoVic/risso/releases/latest";
 const NPM_REGISTRY_URL: &str = "https://registry.npmjs.org/@blade-ai/risso/latest";
 ```
 
@@ -1516,7 +1518,7 @@ Bridge `npm/orca/package.json`:
   "version": "0.6.0",
   "description": "Orca is now Risso. This package keeps the `orca` command working and installs @blade-ai/risso.",
   "license": "<same as npm/risso>",
-  "repository": { "type": "git", "url": "git+https://github.com/echoVic/risso-agent.git" },
+  "repository": { "type": "git", "url": "git+https://github.com/echoVic/risso.git" },
   "type": "module",
   "bin": { "orca": "bin/orca.js" },
   "files": ["bin", "README.md"],
@@ -1548,7 +1550,7 @@ If P1(d) showed that `require.resolve` fails for a subpath, add `"exports": { ".
 - A version with a `-` (rc) publishes with `--tag next`, so `latest` never moves to an rc.
 
 `install.sh`:
-- Inputs, first set wins: `RISSO_REPO`, then `ORCA_REPO` (default `echoVic/risso-agent`); `RISSO_VERSION`, then `ORCA_VERSION`; `RISSO_NON_INTERACTIVE`, then `ORCA_NON_INTERACTIVE`; `INSTALL_DIR` unchanged.
+- Inputs, first set wins: `RISSO_REPO`, then `ORCA_REPO` (default `echoVic/risso`); `RISSO_VERSION`, then `ORCA_VERSION`; `RISSO_NON_INTERACTIVE`, then `ORCA_NON_INTERACTIVE`; `INSTALL_DIR` unchanged.
 - Download `risso-${target}.tar.gz`.
   - On a 404, fall back to `orca-${target}.tar.gz` (a pre-0.6 release) and install it as `orca`, exactly as before.
   - On success, install `${INSTALL_DIR}/risso` and make `${INSTALL_DIR}/orca` a symlink to `risso`. Replace an existing regular `orca` file there, because that is the old binary being upgraded. Skip the alias when `RISSO_NO_ORCA_ALIAS=1`.
@@ -1644,18 +1646,18 @@ git commit -m "docs: rebrand user-facing text to Risso"
 
 No code. Run the steps in this order; each one leaves old clients working.
 
-- [x] **Step 1a (user):** Buy rissoagent.dev in Cloudflare. Done 2026-12-04 03:08 UTC; RDAP shows it expires 2027-12-04. Leave its DNS empty until Step 7: GitHub Pages serves one custom domain per repo, so adding rissoagent.dev in Pages now would take orcaagent.dev, and with it `orcaagent.dev/install.sh`, offline.- [ ] **Step 2 (user):** Rename the GitHub repo to `echoVic/risso-agent` in Settings → General. Then:
+- [x] **Step 1a (user):** Buy rissoagent.dev in Cloudflare. Done 2026-12-04 03:08 UTC; RDAP shows it expires 2027-12-04. Leave its DNS empty until Step 7: GitHub Pages serves one custom domain per repo, so adding rissoagent.dev in Pages now would take orcaagent.dev, and with it `orcaagent.dev/install.sh`, offline.- [x] **Step 2 (user):** Rename the GitHub repo to `echoVic/risso` in Settings → General. Done by the user before 2026-12-06 (see R1); the local remote still needs the `set-url` below. Then:
 
 ```bash
-git remote set-url origin https://github.com/echoVic/risso-agent.git
+git remote set-url origin https://github.com/echoVic/risso.git
 curl -sI https://github.com/echoVic/orca-agent | grep -i location
 ```
 
-Expect `location: https://github.com/echoVic/risso-agent`.
+Expect `location: https://github.com/echoVic/risso`.
 
 - [ ] **Step 3 (user):** npm trusted publishing.
-  - For the existing `@blade-ai/orca`, edit its trusted publisher to repository `echoVic/risso-agent` and the release workflow. The OIDC claim carries the new repo name, so the bridge publish fails without this edit.
-  - The seven new packages (`@blade-ai/risso` and six platform packages) don't exist yet, so they can't have a trusted publisher. For each one, publish a placeholder from a local checkout: `npm publish --access public --tag bootstrap` with version `0.0.0-bootstrap.0`. Then add the trusted publisher (repo `echoVic/risso-agent`, workflow `release.yml`) and `npm deprecate <pkg>@0.0.0-bootstrap.0 "placeholder"`.
+  - For the existing `@blade-ai/orca`, edit its trusted publisher to repository `echoVic/risso` and the release workflow. The OIDC claim carries the new repo name, so the bridge publish fails without this edit. Done 2026-12-06: the user added `echoVic/risso` beside `echoVic/orca-agent` (R1).
+  - The seven new packages (`@blade-ai/risso` and six platform packages) don't exist yet, so they can't have a trusted publisher. For each one, publish a placeholder from a local checkout: `npm publish --access public --tag bootstrap` with version `0.0.0-bootstrap.0`. Then add the trusted publisher (repo `echoVic/risso`, workflow `release.yml`) and `npm deprecate <pkg>@0.0.0-bootstrap.0 "placeholder"`.
 - [ ] **Step 4:** Merge `feat/rename-risso` to `main` through a PR. Wait for Linux and Windows CI to go green on that SHA (`project_release_process`).
 - [ ] **Step 5:** Release candidate.
   1. Set the version to `0.6.0-rc.1`.

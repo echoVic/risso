@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use orca_platform::host::{HostPlatform, OperatingSystem};
 
-const RELEASES_URL: &str = "https://api.github.com/repos/echoVic/risso-agent/releases/latest";
+const RELEASES_URL: &str = "https://api.github.com/repos/echoVic/risso/releases/latest";
 const NPM_REGISTRY_URL: &str = "https://registry.npmjs.org/@blade-ai/risso/latest";
 const NPM_REGISTRY: &str = "https://registry.npmjs.org";
 const UPDATE_USER_AGENT: &str = "risso-update-check";
@@ -471,7 +471,7 @@ mod tests {
     #[test]
     fn npm_channel_is_the_risso_package() {
         assert!(NPM_REGISTRY_URL.ends_with("/@blade-ai/risso/latest"));
-        assert!(RELEASES_URL.contains("/repos/echoVic/risso-agent/"));
+        assert!(RELEASES_URL.contains("/repos/echoVic/risso/"));
         assert!(
             UpdateAction::NpmGlobalLatest
                 .command_display()
