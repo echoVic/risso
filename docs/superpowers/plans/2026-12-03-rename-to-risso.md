@@ -98,6 +98,12 @@ If either variable names the home, migration is not needed and the prompt never 
 - A session without usable metadata uses the hash as its `session_id`; that moves too, in both the column and the JSON. On the author's machine that was 178 of 6515 rows, all quarantined, and nothing else references them.
 - The release note says: path-derived `storageIdentity` values change once; session UUIDs from metadata do not.
 
+**R12. Working directories stay as recorded (2026-12-06, from Task 5's audit).** Two more fields can hold a path under the old home: `sessions.summary_json.cwd` (with `runtime_workspace_roots` and `additional_working_directories` beside it) and `tasks.json` `<task>.subagent_launch_intent.cwd`. The migration leaves them, and every other field except those R11 names, unchanged.
+- A session's `cwd` comes from the metadata line of its own file, which the migration does not rewrite; `summary_json` only caches it. Rewriting the cache alone would disagree with the file, and index repair would put the old value back.
+- A working directory inside the product home is not a supported workspace: both homes are on the sandbox's denied roots (Task 3). It happens only when a user starts Orca inside `~/.orca` by hand.
+- The legacy link keeps such a path resolvable, so a queued subagent recovered after the migration still loads its instructions and memory from it.
+- Known effect: after the migration, `--resume` filtered by the current directory doesn't list a session started inside `~/.orca/…` when the user now stands in `~/.risso/…`. The unfiltered list still shows it.
+
 **R12. Rebrand scope.**
 - Change user-facing text: CLI help and errors, TUI copy, the system prompt identity, READMEs in all languages, the site, user docs, the changelog, `docs/public-cli-manifest.json`, and the ACP `agent_info` and MCP `clientInfo` names.
 - Leave the frozen identifiers and historical plans and specs alone.
