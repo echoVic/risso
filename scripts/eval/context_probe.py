@@ -71,6 +71,7 @@ def main() -> int:
             )
             env = dict(os.environ)
             env["ORCA_HOME"] = home
+            env.pop("RISSO_HOME", None)
             env["PATH"] = f"{Path(binary).parent}{os.pathsep}{env.get('PATH','')}"
             env.pop("DEEPSEEK_API_KEY", None)
             completed = subprocess.run(

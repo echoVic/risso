@@ -167,6 +167,7 @@ def main() -> int:
     server = mock_provider.serve(port, f"{args.out}-requests.jsonl")
     env = dict(os.environ)
     env["ORCA_HOME"] = tempfile.mkdtemp()
+    env.pop("RISSO_HOME", None)
     env.pop("DEEPSEEK_API_KEY", None)
     cwd = tempfile.mkdtemp()
     client = Server(binary, port, cwd, env)

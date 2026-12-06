@@ -334,6 +334,7 @@ impl FinishedProcess {
 fn run_orca(home: &Path, workspace: &Path, args: &[&str]) -> FinishedProcess {
     let mut child = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home)
+        .env_remove("RISSO_HOME")
         .current_dir(workspace)
         .args(args)
         .stdin(Stdio::null())

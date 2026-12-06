@@ -118,6 +118,7 @@ def main() -> int:
     work = tempfile.mkdtemp(prefix="orca-restart-work-")
     env = dict(os.environ)
     env["ORCA_HOME"] = home
+    env.pop("RISSO_HOME", None)
     env.pop("DEEPSEEK_API_KEY", None)
 
     checks: list[tuple[str, bool, str, str]] = []

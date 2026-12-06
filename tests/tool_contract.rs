@@ -182,6 +182,7 @@ fn full_auto_allows_bash_tool() {
     let home = make_temp_workspace("bash-home");
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -227,6 +228,7 @@ fn full_auto_bash_tool_events_include_shell_task_lifecycle() {
     let home = make_temp_workspace("bash-lifecycle-home");
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -264,6 +266,7 @@ fn full_auto_bash_persists_runtime_shell_task_record() {
     let home = make_temp_workspace("bash-shell-task-home");
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -342,6 +345,7 @@ output_truncation = { mode = "tokens", limit = 12 }
 
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -430,6 +434,7 @@ command = "printf '%s' '{\"action\":\"modify\",\"modified_target\":\"printf sani
 
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -474,6 +479,7 @@ command = "printf '%s' '{\"action\":\"deny\",\"reason\":\"blocked by hook\"}'"
 
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -834,6 +840,7 @@ fn external_tool_descriptor_runs_from_orca_tools_dir() {
 
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",

@@ -1515,6 +1515,7 @@ fn cold_recovery_discards_durable_partial_assistant_stream() {
             .arg("--test-threads=1")
             .env(ASSISTANT_STREAM_RESTART_CHILD, "1")
             .env("ORCA_HOME", home)
+            .env_remove("RISSO_HOME")
             .status()
             .expect("start partial assistant restart fixture");
         assert!(status.success(), "partial assistant restart child failed");
@@ -1738,6 +1739,7 @@ fn completed_tool_lifecycle_recovers_without_generation_reexecution() {
             .arg("--test-threads=1")
             .env(TOOL_COMPLETION_RESTART_CHILD, "1")
             .env("ORCA_HOME", home)
+            .env_remove("RISSO_HOME")
             .status()
             .expect("start completed tool restart fixture");
         assert!(status.success(), "completed tool restart child failed");
@@ -2468,6 +2470,7 @@ fn cold_recovery_cancels_unavailable_interaction_before_failing_operation() {
             .arg("--test-threads=1")
             .env(INTERACTION_RESTART_CHILD, "1")
             .env("ORCA_HOME", home)
+            .env_remove("RISSO_HOME")
             .status()
             .expect("start abrupt interaction owner-loss fixture");
         assert!(status.success(), "interaction restart child failed");
@@ -2539,6 +2542,7 @@ fn cold_recovery_fails_operation_when_resolved_live_only_payload_is_lost() {
             .arg("--test-threads=1")
             .env(RESOLVED_INTERACTION_RESTART_CHILD, "1")
             .env("ORCA_HOME", home)
+            .env_remove("RISSO_HOME")
             .status()
             .expect("start resolved LiveOnly owner-loss fixture");
         assert!(
@@ -2611,6 +2615,7 @@ fn cold_recovery_rematerializes_provider_tool_before_cancelling_unavailable_appr
             .arg("--test-threads=1")
             .env(EFFECT_APPROVAL_RESTART_CHILD, "1")
             .env("ORCA_HOME", home)
+            .env_remove("RISSO_HOME")
             .status()
             .expect("start pending effect approval restart fixture");
         assert!(status.success());
@@ -2679,6 +2684,7 @@ fn cold_recovery_fails_closed_after_effect_allow_loses_live_only_waiter() {
             .arg("--test-threads=1")
             .env(RESOLVED_EFFECT_APPROVAL_RESTART_CHILD, "1")
             .env("ORCA_HOME", home)
+            .env_remove("RISSO_HOME")
             .status()
             .expect("start resolved effect approval restart fixture");
         assert!(status.success());
@@ -2736,6 +2742,7 @@ fn cold_recovery_rematerializes_provider_tool_before_cancelling_unavailable_perm
             .arg("--test-threads=1")
             .env(EFFECT_PERMISSION_RESTART_CHILD, "1")
             .env("ORCA_HOME", home)
+            .env_remove("RISSO_HOME")
             .status()
             .expect("start pending effect permission restart fixture");
         assert!(status.success());
@@ -2804,6 +2811,7 @@ fn cold_recovery_fails_closed_after_permission_allow_loses_live_only_waiter() {
             .arg("--test-threads=1")
             .env(RESOLVED_EFFECT_PERMISSION_RESTART_CHILD, "1")
             .env("ORCA_HOME", home)
+            .env_remove("RISSO_HOME")
             .status()
             .expect("start resolved effect permission restart fixture");
         assert!(status.success());

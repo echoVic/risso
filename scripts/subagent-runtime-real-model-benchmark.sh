@@ -49,7 +49,8 @@ EOF
   local start end status
   start="$(date +%s)"
   set +e
-  ORCA_HOME="$case_dir/home" python3 - \
+  env -u RISSO_HOME \
+    ORCA_HOME="$case_dir/home" python3 - \
     "$BENCH_TIMEOUT_SECONDS" \
     "$case_dir/events.jsonl" \
     "$case_dir/stderr.txt" \

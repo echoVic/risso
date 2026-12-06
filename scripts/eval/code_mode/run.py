@@ -74,6 +74,7 @@ def without_script_table(text: str) -> str:
 
 def run_once(binary: str, home: Path, cwd: str, mode: str, prompt: str, timeout: float) -> dict:
     env = dict(os.environ, ORCA_HOME=str(home))
+    env.pop("RISSO_HOME", None)
     started = time.time()
     try:
         done = subprocess.run(

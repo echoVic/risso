@@ -60,6 +60,7 @@ fn workflow_run_named_script_resolves_project_workflow() {
 
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args([
             "workflow",
             "run",
@@ -91,6 +92,7 @@ fn disable_workflows_setting_blocks_launch() {
 
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", temp.path())
+        .env_remove("RISSO_HOME")
         .args(["workflow", "run", script.to_str().unwrap()])
         .output()
         .expect("run workflow");
@@ -112,6 +114,7 @@ fn workflow_list_and_show_inspect_persisted_runs() {
     let run = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", temp.path().join("home"))
+        .env_remove("RISSO_HOME")
         .args([
             "workflow",
             "run",
@@ -134,6 +137,7 @@ fn workflow_list_and_show_inspect_persisted_runs() {
     let list = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args(["workflow", "list"])
         .output()
         .expect("list workflows");
@@ -150,6 +154,7 @@ fn workflow_list_and_show_inspect_persisted_runs() {
     let show = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args(["workflow", "show", task_id])
         .output()
         .expect("show workflow");
@@ -177,6 +182,7 @@ fn workflow_source_command_prints_saved_workflow_source() {
         .current_dir(temp.path())
         .env("HOME", &home)
         .env("ORCA_HOME", home.join(".orca"))
+        .env_remove("RISSO_HOME")
         .args(["workflow", "source", "audit"])
         .output()
         .unwrap();
@@ -218,6 +224,7 @@ fn workflow_run_returns_before_slow_workflow_completes() {
     let run = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args([
             "workflow",
             "run",
@@ -279,6 +286,7 @@ fn workflow_stop_requests_real_background_stop() {
     let run = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args([
             "workflow",
             "run",
@@ -301,6 +309,7 @@ fn workflow_stop_requests_real_background_stop() {
     let stop = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args(["workflow", "stop", task_id])
         .output()
         .expect("stop workflow");
@@ -338,6 +347,7 @@ fn workflow_pause_resume_and_clone_control_persisted_run() {
     let run = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args([
             "workflow",
             "run",
@@ -361,6 +371,7 @@ fn workflow_pause_resume_and_clone_control_persisted_run() {
     let pause = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args(["workflow", "pause", task_id])
         .output()
         .expect("pause workflow");
@@ -379,6 +390,7 @@ fn workflow_pause_resume_and_clone_control_persisted_run() {
     let list = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args([
             "workflow", "list", "--name", "pausable", "--status", "paused",
         ])
@@ -391,6 +403,7 @@ fn workflow_pause_resume_and_clone_control_persisted_run() {
     let clone = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args(["workflow", "clone", run_id])
         .output()
         .expect("clone workflow");
@@ -402,6 +415,7 @@ fn workflow_pause_resume_and_clone_control_persisted_run() {
     let resume = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args(["workflow", "resume", run_id])
         .output()
         .expect("resume workflow");
@@ -438,6 +452,7 @@ fn workflow_restart_commands_launch_from_persisted_run_record() {
     let run = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args([
             "workflow",
             "run",
@@ -468,6 +483,7 @@ fn workflow_restart_commands_launch_from_persisted_run_record() {
     let restart_failed = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args(["workflow", "restart-failed", run_id])
         .output()
         .expect("restart failed workflow agents");
@@ -495,6 +511,7 @@ fn workflow_restart_commands_launch_from_persisted_run_record() {
     let restart_phase = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
         .args(["workflow", "restart-phase", run_id, "review"])
         .output()
         .expect("restart workflow phase");
@@ -580,7 +597,7 @@ fn workflow_show(cwd: &std::path::Path, home: Option<&std::path::Path>, task_id:
     let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     command.current_dir(cwd);
     if let Some(home) = home {
-        command.env("ORCA_HOME", home);
+        command.env_remove("RISSO_HOME").env("ORCA_HOME", home);
     }
     let output = command
         .args(["workflow", "show", task_id])

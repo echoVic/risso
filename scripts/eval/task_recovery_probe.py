@@ -63,6 +63,7 @@ def main() -> int:
         "ORCA_API_KEY": "task-recovery-probe",
         "ORCA_BASE_URL": f"http://127.0.0.1:{port}",
     })
+    env.pop("RISSO_HOME", None)
     env.pop("DEEPSEEK_API_KEY", None)
 
     checks: list[tuple[str, bool, str, str]] = []

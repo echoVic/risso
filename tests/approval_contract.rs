@@ -34,6 +34,7 @@ fn yolo_runs_a_host_shell_without_approval_despite_suggest_config() {
     for args in [vec!["exec", "--yolo"], vec!["--yolo", "exec"]] {
         let output = Command::new(env!("CARGO_BIN_EXE_risso"))
             .env("ORCA_HOME", home.path())
+            .env_remove("RISSO_HOME")
             .env("ORCA_MODE", "suggest")
             .env_remove("ORCA_SHELL")
             .args(args)
@@ -73,6 +74,7 @@ fn yolo_resumes_a_saved_suggest_session_with_host_access() {
     .expect("trust workspace");
     let seed = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .env_remove("ORCA_SHELL")
         .args(["exec", "--provider", "mock", "--mode", "suggest", "--cwd"])
         .arg(cwd.path())
@@ -87,6 +89,7 @@ fn yolo_resumes_a_saved_suggest_session_with_host_access() {
     );
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .env("ORCA_MODE", "suggest")
         .env_remove("ORCA_SHELL")
         .args([
@@ -127,6 +130,7 @@ fn yolo_preserves_an_explicit_shell_deny_rule() {
     .expect("deny rule");
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .env_remove("ORCA_SHELL")
         .args(["exec", "--yolo", "--output-format", "jsonl"])
         .args(["--provider", "mock", "--cwd"])
@@ -190,6 +194,7 @@ fn auto_edit_allows_sandboxed_shell_in_jsonl_mode() {
     let home = TempDir::new().expect("temp home");
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -245,6 +250,7 @@ decision = "allow"
     .expect("trust approval contract workspace");
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -287,6 +293,7 @@ decision = "deny"
 
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",

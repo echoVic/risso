@@ -69,6 +69,7 @@ fn exec_truncated_history_never_advertises_recoverability() {
     platform_configure_fixture_shell(&mut command);
     let output = command
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .current_dir(cwd.path())
         .args([
             "exec",
@@ -102,6 +103,7 @@ fn exec_completion_exposes_actual_recovery_and_workspace_observation() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
         command
             .env("ORCA_HOME", home.path())
+            .env_remove("RISSO_HOME")
             .current_dir(cwd.path())
             .args(["exec", "--json", "--provider", "mock", "--yolo"]);
         if save {
@@ -187,6 +189,7 @@ fn exec_observes_shell_write_from_preexisting_dirty_content_without_write_receip
     platform_configure_fixture_shell(&mut command);
     let output = command
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .current_dir(cwd.path())
         .args([
             "exec",
@@ -218,6 +221,7 @@ fn exec_session_completed_reports_writes_applied_false_without_writes() {
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(workspace.path())
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -246,6 +250,7 @@ fn exec_session_completed_reports_writes_applied_true_after_a_write() {
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(workspace.path())
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -296,6 +301,7 @@ fn exec_with_saved_history_can_rewind_its_writes() {
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(home.path())
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -321,6 +327,7 @@ fn exec_with_saved_history_can_rewind_its_writes() {
     let rewind = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(workspace.path())
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .args(["rewind", "--last", "--mode", "both"])
         .stdin(Stdio::null())
         .output()
@@ -359,6 +366,7 @@ fn exec_session_completed_includes_subagent_writes() {
         let output = Command::new(env!("CARGO_BIN_EXE_risso"))
             .current_dir(workspace.path())
             .env("ORCA_HOME", home.path())
+            .env_remove("RISSO_HOME")
             .args([
                 "exec",
                 "--output-format",
@@ -396,6 +404,7 @@ fn exec_session_completed_does_not_count_readonly_or_failed_subagent_writes() {
             let output = Command::new(env!("CARGO_BIN_EXE_risso"))
                 .current_dir(workspace.path())
                 .env("ORCA_HOME", home.path())
+                .env_remove("RISSO_HOME")
                 .args([
                     "exec",
                     "--output-format",
@@ -609,6 +618,7 @@ command = "printf '%s' '{\"action\":\"inject\",\"context\":\"hooked policy conte
 
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -648,6 +658,7 @@ command = "printf '%s' '{\"action\":\"injcet\",\"context\":\"typo should fail\"}
 
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -707,6 +718,7 @@ command = {}
 
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -731,6 +743,7 @@ fn exec_auto_model_defaults_to_flash() {
     let home = TempDir::new().expect("temporary ORCA_HOME");
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -834,6 +847,7 @@ mode = "auto-edit"
 
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .env("ORCA_MODEL", "deepseek-flash")
         .env("ORCA_MODE", "full-auto")
         .args([
@@ -901,6 +915,7 @@ fn session_completed_carries_durable_session_id_when_history_is_recorded() {
     let home = TempDir::new().expect("temporary ORCA_HOME");
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -958,6 +973,7 @@ fn budget_exhausted_text_mode_prints_resume_hint_with_session_id() {
     let home = TempDir::new().expect("temporary ORCA_HOME");
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--provider",
@@ -993,6 +1009,7 @@ fn successful_text_mode_does_not_print_resume_hint() {
     let home = TempDir::new().expect("temporary ORCA_HOME");
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .args(["exec", "--provider", "mock", "mock_usage"])
         .output()
         .expect("run orca");
@@ -1080,6 +1097,7 @@ fn exec_blocked_jsonl_resume_uses_advertised_durable_session() {
     let cwd = TempDir::new().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .current_dir(cwd.path())
         .args([
             "exec",
@@ -1098,6 +1116,7 @@ fn exec_blocked_jsonl_resume_uses_advertised_durable_session() {
     let session_id = payload["resume"]["session_id"].as_str().unwrap();
     let resumed = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .current_dir(cwd.path())
         .args([
             "exec",
@@ -1141,6 +1160,7 @@ fn exec_report_blocker_carries_question() {
     let cwd = TempDir::new().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .current_dir(cwd.path())
         .args([
             "exec",
@@ -1171,6 +1191,7 @@ fn exec_blocked_text_mode_prints_question_without_resume_line_when_history_is_of
     let cwd = TempDir::new().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .current_dir(cwd.path())
         .args([
             "exec",
@@ -1203,6 +1224,7 @@ fn exec_blocked_text_mode_prints_answer_resume_hint_with_saved_session_id() {
     let cwd = TempDir::new().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .current_dir(cwd.path())
         .args([
             "exec",
@@ -1250,6 +1272,7 @@ fn exec_blocked_text_mode_without_question_keeps_the_plain_resume_hint() {
     let cwd = TempDir::new().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .current_dir(cwd.path())
         .args([
             "exec",
@@ -1298,6 +1321,7 @@ fn exec_report_blocker_text_mode_prints_the_reason() {
     let cwd = TempDir::new().expect("temporary workspace");
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .current_dir(cwd.path())
         .args([
             "exec",
@@ -1330,6 +1354,7 @@ fn assert_exec_report_blocker(with_verifier: bool) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     command
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .current_dir(cwd.path())
         .args([
             "exec",
@@ -1375,6 +1400,7 @@ fn exec_subagent_report_blocker_reports_blocked_to_parent() {
     let cwd = TempDir::new().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .current_dir(cwd.path())
         .args([
             "exec",
@@ -1474,6 +1500,7 @@ fn exec_subagent_report_blocker_carries_its_question_to_parent() {
     let cwd = TempDir::new().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .current_dir(cwd.path())
         .args([
             "exec",
@@ -1563,6 +1590,7 @@ fn exec_subagent_report_blocker_carries_its_question_to_parent() {
 fn blocker_task_view(home: &std::path::Path, cwd: &std::path::Path, task_id: &str) -> Value {
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home)
+        .env_remove("RISSO_HOME")
         .current_dir(cwd)
         .args([
             "exec",
@@ -1600,6 +1628,7 @@ fn exec_async_subagent_report_blocker_persists_blocked() {
         let cwd = TempDir::new().unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_risso"))
             .env("ORCA_HOME", home.path())
+            .env_remove("RISSO_HOME")
             .current_dir(cwd.path())
             .args([
                 "exec",
@@ -1667,6 +1696,7 @@ fn root_exec_mode_json_and_common_options_reach_the_runtime() {
         std::fs::write(cwd.path().join("note.txt"), "before").unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_risso"))
             .env("ORCA_HOME", home.path())
+            .env_remove("RISSO_HOME")
             .env("ORCA_MODE", "suggest")
             .args([
                 "--mode",
@@ -1710,6 +1740,7 @@ fn exec_last_multiword_prompt_resumes_the_saved_session_with_an_explicit_mode() 
     let cwd = TempDir::new().unwrap();
     let initial = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .current_dir(cwd.path())
         .args([
             "exec",
@@ -1730,6 +1761,7 @@ fn exec_last_multiword_prompt_resumes_the_saved_session_with_an_explicit_mode() 
         .unwrap();
     let resumed = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .current_dir(cwd.path())
         .args([
             "--plan",

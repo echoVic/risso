@@ -61,6 +61,7 @@ def main() -> int:
         home = tempfile.mkdtemp(prefix="orca-trust-race-home-")
         env = dict(os.environ)
         env["ORCA_HOME"] = home
+        env.pop("RISSO_HOME", None)
         return env
 
     # 1. Concurrent adds: every command must survive, not just the last one.

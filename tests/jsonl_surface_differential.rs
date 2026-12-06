@@ -177,6 +177,7 @@ impl ChildGuard {
     fn spawn(home: &Path, workspace: &Path) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_risso"))
             .env("ORCA_HOME", home)
+            .env_remove("RISSO_HOME")
             .current_dir(workspace)
             .args(["--mode", "server", "--provider", "mock"])
             .stdin(Stdio::piped())

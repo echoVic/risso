@@ -129,6 +129,7 @@ def run_case(binary: str, port: int, case: dict, timeout: float, out_file: Path)
     with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as cwd:
         env = dict(os.environ)
         env["ORCA_HOME"] = home
+        env.pop("RISSO_HOME", None)
         env.pop("DEEPSEEK_API_KEY", None)
         command = [
             binary,

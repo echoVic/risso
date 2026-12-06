@@ -194,6 +194,7 @@ fn exec_deepseek_requested_events_report_canonical_action_and_target() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(cwd.path())
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .env("ORCA_API_KEY", "local-contract-fixture")
         .env("DEEPSEEK_API_KEY", "local-contract-fixture")
         .env("NO_PROXY", "127.0.0.1,localhost")

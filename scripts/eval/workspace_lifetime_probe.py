@@ -50,6 +50,7 @@ def run_case(binary: str, port: int, lifetime: str | None) -> dict:
     marker = Path(work) / "ticks"
     env = dict(os.environ)
     env["ORCA_HOME"] = tempfile.mkdtemp()
+    env.pop("RISSO_HOME", None)
     env.pop("DEEPSEEK_API_KEY", None)
     command = SERVICE.format(marker=marker)
     tokens = [

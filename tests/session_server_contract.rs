@@ -124,7 +124,9 @@ fn orca_command() -> OrcaCommand {
         .tempdir()
         .expect("create isolated ORCA_HOME");
     trust_all_test_folders(home.path());
-    command.env("ORCA_HOME", home.path());
+    command
+        .env_remove("RISSO_HOME")
+        .env("ORCA_HOME", home.path());
     let trust_config_dir = home.path().to_path_buf();
     let current_dir = std::env::current_dir().expect("current test directory");
     trust_test_folder(&current_dir, &trust_config_dir);

@@ -142,6 +142,7 @@ def main() -> int:
     tmp = tempfile.mkdtemp(prefix="orca-wire-probe-")
     env = dict(os.environ)
     env["ORCA_HOME"] = os.path.join(tmp, "home")
+    env.pop("RISSO_HOME", None)
     os.makedirs(env["ORCA_HOME"], exist_ok=True)
     server = Server(binary, port, tmp, env)
 

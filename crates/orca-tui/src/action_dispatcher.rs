@@ -1959,6 +1959,7 @@ pub(crate) mod tests {
                 ])
                 .env(CHILD_ENV, "1")
                 .env("ORCA_HOME", home.path())
+                .env_remove("RISSO_HOME")
                 .output()
                 .expect("run isolated surface cancel test");
             assert!(

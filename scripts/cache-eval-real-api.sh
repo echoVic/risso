@@ -82,7 +82,8 @@ run_orca() {
 
   set +e
   if [[ -n "$input_file" ]]; then
-    ORCA_HOME="$EVAL_ROOT/orca" ORCA_SUMMARY_DEBUG=1 "$ORCA_BIN" exec \
+    env -u RISSO_HOME \
+      ORCA_HOME="$EVAL_ROOT/orca" ORCA_SUMMARY_DEBUG=1 "$ORCA_BIN" exec \
       --cwd "$EMPTY_CWD" \
       --output-format jsonl \
       --save-history \
@@ -92,7 +93,8 @@ run_orca() {
       "$prompt" \
       < "$input_file" > "$output_file" 2> "$err_file"
   else
-    ORCA_HOME="$EVAL_ROOT/orca" ORCA_SUMMARY_DEBUG=1 "$ORCA_BIN" exec \
+    env -u RISSO_HOME \
+      ORCA_HOME="$EVAL_ROOT/orca" ORCA_SUMMARY_DEBUG=1 "$ORCA_BIN" exec \
       --cwd "$EMPTY_CWD" \
       --output-format jsonl \
       --save-history \

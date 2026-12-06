@@ -90,6 +90,7 @@ fn headless_unlimited_run_completes_128_tool_cycles() {
     let home = tempdir().expect("temporary ORCA_HOME");
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -165,6 +166,7 @@ fn headless_explicit_three_turn_budget_stops_with_typed_terminal() {
         .expect("write budget config");
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -237,6 +239,7 @@ fn synchronous_subagent_batch_has_one_terminal_per_assistant_call() {
     let home = tempdir().expect("temporary ORCA_HOME");
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -384,6 +387,7 @@ fn headless_budget_stop_skips_verifier_and_keeps_stopped_terminal() {
         .expect("write budget config");
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",

@@ -78,6 +78,7 @@ impl Fixture {
         let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
         command
             .env("ORCA_HOME", &self.home)
+            .env_remove("RISSO_HOME")
             .env_remove("ORCA_API_KEY")
             .env_remove("DEEPSEEK_API_KEY")
             .current_dir(&self.cwd)

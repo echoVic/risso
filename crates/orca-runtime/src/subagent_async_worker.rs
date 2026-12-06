@@ -2382,6 +2382,7 @@ mod tests {
                 "--nocapture",
             ])
             .env("ORCA_HOME", home.path())
+            .env_remove("RISSO_HOME")
             .env("ORCA_CUSTOM_AGENT_WORKER_FIXTURE", &fixture)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

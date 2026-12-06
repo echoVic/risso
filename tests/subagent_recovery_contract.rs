@@ -361,6 +361,7 @@ fn run_cli(home: &Path, cwd: &Path, endpoint: &str, extra: &[&str]) -> Output {
     command
         .current_dir(cwd)
         .env("ORCA_HOME", home)
+        .env_remove("RISSO_HOME")
         .env("ORCA_API_KEY", "local-recovery-fixture")
         .env("DEEPSEEK_API_KEY", "local-recovery-fixture")
         .env("NO_PROXY", "127.0.0.1,localhost")

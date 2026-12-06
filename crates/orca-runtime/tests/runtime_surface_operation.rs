@@ -1540,6 +1540,7 @@ fn tui_foreground_restart_reconciles_requested_and_started_states() {
                 .arg("--test-threads=1")
                 .env(RESTART_CHILD_ENV, phase)
                 .env("ORCA_HOME", home)
+                .env_remove("RISSO_HOME")
                 .status()
                 .expect("start abrupt-owner-loss fixture");
             assert!(status.success(), "restart child failed for {phase}");

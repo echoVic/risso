@@ -6102,6 +6102,7 @@ while IFS= read -r line; do
             .args(["--nocapture", "--test-threads=1"])
             .env(CHILD_ENV, "1")
             .env("ORCA_HOME", home.path())
+            .env_remove("RISSO_HOME")
             .output()
             .expect("run the test in a process of its own");
         assert!(

@@ -181,6 +181,7 @@ def run_scenario(binary: str, port: int, scenario: dict, timeout: float, out_fil
     with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as cwd:
         env = dict(os.environ)
         env["ORCA_HOME"] = home
+        env.pop("RISSO_HOME", None)
         env.pop("DEEPSEEK_API_KEY", None)
         command = [
             binary,

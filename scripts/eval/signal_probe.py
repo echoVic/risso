@@ -59,6 +59,7 @@ def main() -> int:
             home, work = tempfile.mkdtemp(), tempfile.mkdtemp()
             env = dict(os.environ)
             env["ORCA_HOME"] = home
+            env.pop("RISSO_HOME", None)
             env.pop("DEEPSEEK_API_KEY", None)
             process = subprocess.Popen(
                 [

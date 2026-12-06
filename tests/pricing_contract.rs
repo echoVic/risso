@@ -13,6 +13,7 @@ use serde_json::Value;
 fn mock_usage_cost(home: &Path) -> f64 {
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home)
+        .env_remove("RISSO_HOME")
         .args([
             "exec",
             "--output-format",
@@ -91,6 +92,7 @@ fn cargo_spawned_exec_inherits_offline_pricing_without_writing_a_cache() {
     let home = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .current_dir(home.path())
         .args(["exec", "--provider", "mock", "mock_usage"])
         .stdin(Stdio::null())
