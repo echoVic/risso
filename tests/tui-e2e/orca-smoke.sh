@@ -79,7 +79,7 @@ tt wait idle --timeout 15000 >/dev/null 2>&1
 check "version in splash"             expect_within 10 expect text "v[0-9]+\.[0-9]+\.[0-9]+" --regex
 check "model in splash"               tt expect text "deepseek-flash"
 check "cwd in splash"                 tt expect text "$WSREAL"
-check "composer visible"              tt expect text "Message Orca"
+check "composer visible"              tt expect text "Message Risso"
 check "composer cursor visible"       tt expect cursor --visible
 tt screenshot -o "$SHOT/02-chat.png" >/dev/null 2>&1
 
@@ -92,7 +92,7 @@ tt screenshot -o "$SHOT/03-help.png" >/dev/null 2>&1
 [ "${SNAPSHOT:-0}" = "1" ] && check "help surface snapshot" tt expect snapshot help-overlay
 tt key press Ctrl+u >/dev/null 2>&1
 tt key press Escape >/dev/null 2>&1
-check "help Esc returns to composer" tt expect text "Message Orca"
+check "help Esc returns to composer" tt expect text "Message Risso"
 
 # 4. command palette (/)
 tt type '/' >/dev/null 2>&1
@@ -122,14 +122,14 @@ check "status shows cwd"              tt expect text "Working directory $WSREAL"
 tt key press Ctrl+u >/dev/null 2>&1
 tt key press Escape >/dev/null 2>&1
 check "Esc closes status"             tt expect text "Usage & status" --not
-check "composer returns after status" tt expect text "Message Orca"
+check "composer returns after status" tt expect text "Message Risso"
 
 # 6. resize down and back
 tt key press Ctrl+t >/dev/null 2>&1
 check "Threads before resize"         tt expect text "Threads"
 tt resize 60 20 >/dev/null 2>&1
 check "narrow layout hides Threads"   tt expect text "Threads" --not
-check "narrow layout renders"         tt expect text "Message Orca"
+check "narrow layout renders"         tt expect text "Message Risso"
 tt resize 100 30 >/dev/null 2>&1
 check "restored layout shows Threads" tt expect text "Threads"
 

@@ -173,7 +173,7 @@ class Tui:
                 self.tmux.call("send-keys", "-t", self.pane, "Enter")
                 time.sleep(1.2)
                 continue
-            if "Message Orca" in pane:
+            if "Message Risso" in pane:
                 return
             time.sleep(0.3)
         raise RuntimeError(f"TUI did not become ready:\n{self.capture()[-1500:]}")

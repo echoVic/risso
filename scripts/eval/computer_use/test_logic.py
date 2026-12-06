@@ -218,7 +218,7 @@ class ApprovalTests(unittest.TestCase):
         self.assertEqual(decide(parse_panel((DATA / 'file.txt').read_text()), [])['chosen'], 'Allow once')
 
     def test_no_active_panel_and_unknown_app_fail_closed(self):
-        self.assertIsNone(parse_panel('old Approve · computer\nMessage Orca'))
+        self.assertIsNone(parse_panel('old Approve · computer\nMessage Risso'))
         text = (DATA / 'computer-once.txt').read_text().replace(' (com.apple.calculator)', '')
         self.assertEqual(decide(parse_panel(text), ['com.apple.calculator'])['chosen'], 'Deny')
         transcript = '\n'.join('    ' + line for line in (DATA / 'computer-once.txt').read_text().splitlines())

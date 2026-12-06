@@ -97,7 +97,7 @@ class TUI:
             if not self.tmux.alive(self.pane):
                 (self.evidence / 'startup-failure.txt').write_text(pane)
                 raise RuntimeError('Orca exited during startup; see startup-failure.txt')
-            if 'Message Orca' in pane:
+            if 'Message Risso' in pane:
                 (self.evidence / 'ready.txt').write_text(pane)
                 return
             if '╭ Welcome' in pane:

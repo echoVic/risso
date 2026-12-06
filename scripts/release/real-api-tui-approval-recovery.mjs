@@ -259,7 +259,7 @@ async function runReal(args) {
         console.log("TUI welcome acknowledged without trusting the workspace");
         break;
       }
-      if (screen.includes("Message Orca")) break;
+      if (screen.includes("Message Risso")) break;
       if (Date.now() >= readyDeadline) throw new Error("TUI did not reach welcome or main UI");
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
