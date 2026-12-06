@@ -60,7 +60,7 @@ End with a final message that has:
    - `crates/orca-runtime/src/rewind.rs` `DISABLE_ENV`, `DISABLE_OBSERVE_ENV`
    - `crates/orca-runtime/src/pricing/refresh.rs` `URL_ENV`
    - `crates/orca-runtime/src/update_check.rs:90` `get_env("ORCA_MANAGED_BY_NPM")`. Keep the injected getter: use `env_var_os_with("MANAGED_BY_NPM", &get_env)` or the equivalent, so its tests still inject. Task 4 adds the bridge logic later; don't add it now.
-   
+
    Where a constant names the variable in a user-facing message, keep the message as it is (Task 10 changes copy).
 3. **Not in Task 2, leave them alone:**
    - `env_remove("ORCA_API_KEY")` in `subagent_async_worker.rs` (about lines 1740 and 1798): Task 4, the scrub.

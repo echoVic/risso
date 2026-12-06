@@ -21,7 +21,7 @@ Do **Task 3 only**: write the failing tests first, then the implementation, then
    - **account home** (`home_dir().join(".orca")`, or anything that builds the user home path without going through `orca_core::home`): Task 3. Route it through `orca_core::home` / `default_home_in`. If a site can't be routed (for example a crate that must not depend on `orca-core`), use `orca_platform::brand` and say so in the report.
    - **user-visible text** (messages, help, docs strings that mention `.orca/` or `~/.orca`): Task 10. Leave it.
    - **test code** (inside `#[cfg(test)]` modules, fixtures, goldens): leave it.
-   
+
    Put the full classification in the report as a table: file:line, class, and what you did.
 2. `crates/orca-runtime/src/tasks.rs` `legacy_project_task_sessions_root` (`cwd.join(".orca").join("task-sessions")`) reads an old Orca layout so it can be moved into the home. No `.risso/task-sessions` ever existed. Leave it as it is.
 3. Sandbox: P4 found that Seatbelt matches the path as written, so deny both homes as Task 3 shows, with the comment it asks for. Find the other deny lists with `git grep -n '\.ssh' -- crates/orca-tools/src/sandbox crates/orca-windows-sandbox/src` (Linux/landlock, Windows). Every list that denies the Orca home gets the Risso home too. Don't change the Windows frozen identifiers (see Global Constraints).
