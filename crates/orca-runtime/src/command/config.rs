@@ -1,3 +1,4 @@
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use orca_core::approval_types::ApprovalMode;
@@ -109,6 +110,20 @@ pub(crate) fn canonicalize_config_path(path: &Path) -> std::io::Result<PathBuf> 
 pub(crate) fn accept_workspace(config: &mut RunConfig, cwd: &Path) -> std::io::Result<()> {
     config.tools.workspace_read_root = Some(cwd.canonicalize()?);
     Ok(())
+}
+
+/// The settings of a conversation that works in `folder`, as if Orca had
+/// been launched there with `--cwd`. Everything else is kept.
+pub fn config_for_folder(config: &RunConfig, folder: &Path) -> io::Result<RunConfig> {
+    if !folder.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+
+    let mut config = config.clone();
+    accept_workspace(&mut config, folder)?;
+    config.cwd.clone_from(&config.tools.workspace_read_root);
+    config.runtime_workspace_roots = None;
+    Ok(config)
 }
 
 pub(crate) fn inherit_workspace(
@@ -473,6 +488,44 @@ output = 2.0
                 .unwrap()
                 .pricing_refresh
         );
+    }
+
+    #[test]
+    fn config_for_folder_works_there_like_launching_with_cwd() {
+        let workspace = tempfile::tempdir().unwrap();
+        let folder = workspace.path().join("worktree");
+        std::fs::create_dir(&folder).unwrap();
+        let spelled = folder.join("..").join("worktree");
+        let canonical = folder.canonicalize().unwrap();
+        let mut config = RunConfig {
+            cwd: Some(workspace.path().to_path_buf()),
+            runtime_workspace_roots: Some(vec![workspace.path().to_path_buf()]),
+            model: ModelSelection::from_unchecked(Some("deepseek-reasoner".to_owned())),
+            approval_mode: ApprovalMode::Plan,
+            ..RunConfig::default()
+        };
+        accept_workspace(&mut config, workspace.path()).unwrap();
+
+        let next = config_for_folder(&config, &spelled).unwrap();
+
+        assert_eq!(next.cwd.as_deref(), Some(canonical.as_path()));
+        assert_eq!(
+            next.tools.workspace_read_root.as_deref(),
+            Some(canonical.as_path())
+        );
+        assert_eq!(next.runtime_workspace_roots, None);
+        assert_eq!(next.model.as_deref(), config.model.as_deref());
+        assert_eq!(next.approval_mode, config.approval_mode);
+    }
+
+    #[test]
+    fn config_for_folder_fails_for_a_missing_folder() {
+        let workspace = tempfile::tempdir().unwrap();
+        let missing = workspace.path().join("missing");
+
+        let error = config_for_folder(&RunConfig::default(), &missing).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

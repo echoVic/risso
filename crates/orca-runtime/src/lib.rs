@@ -29,6 +29,7 @@ pub mod child_budget_ledger;
 mod child_permission;
 mod child_refusal;
 pub mod command;
+pub use command::config::config_for_folder;
 pub mod compaction;
 mod computer_use;
 mod workspace_observation;
