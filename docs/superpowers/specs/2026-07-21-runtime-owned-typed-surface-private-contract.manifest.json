@@ -4963,16 +4963,11 @@
         "crates/orca-tui/src/hosted_controller.rs:1204"
       ],
       "authoritative_read",
-      "UserAction::ReadTerminal(TerminalReadRequest{token,task_id,offset})",
+      "UserAction::ReadTerminal(TerminalReadRequest{token,task_id,offset,list})",
       "terminal_tasks() and read_terminal_output(task_id, offset, max_bytes)",
       "RuntimeThreadHandle::terminal_tasks and RuntimeThreadHandle::read_terminal_output",
-      [
-        "ReadSnapshot"
-      ],
-      [
-        "task_id",
-        "output_offset"
-      ],
+      [],
+      [],
       "TerminalRead{request,result}",
       "the console's terminal drawer shows main's background commands and pages of their output; a failed read keeps what was shown",
       "uses_runtime_authority"
@@ -4990,12 +4985,8 @@
       "UserAction::StopTerminalTask{task_id}",
       "stop_terminal_task(task_id)",
       "RuntimeThreadHandle::stop_terminal_task",
-      [
-        "ManageTask"
-      ],
-      [
-        "task_id"
-      ],
+      [],
+      [],
       "TerminalStopped{task_id,result}",
       "the terminal drawer says whether the command was stopped or had already ended",
       "uses_runtime_authority"
