@@ -25,6 +25,12 @@ use crate::types::AppState;
 /// earlier drawer never matches a new one's read.
 static NEXT_READ_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[cfg(test)]
+thread_local! {
+    /// How many times the output rows were built from a buffer.
+    static ROW_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// How often the console asks for main's background commands.
 pub(crate) const LIST_INTERVAL: Duration = Duration::from_secs(1);
 /// How often an open drawer asks for a running command's new output.
@@ -65,6 +71,7 @@ pub(crate) struct TerminalDrawer {
     next_page_at: Option<Instant>,
     /// Where the last frame drew the drawer, for the mouse.
     pub(crate) painted: TerminalHits,
+    rows: RowsCache,
 }
 
 /// The drawer's clickable areas, as last painted.
@@ -80,8 +87,24 @@ pub(crate) struct TerminalHits {
     lines: usize,
     start: usize,
     rows: usize,
-    /// Which output line each drawn row shows.
+}
+
+/// The drawer's rows as last built, kept while the output and width stay the
+/// same, so a frame with nothing new does not rebuild them.
+#[derive(Default)]
+struct RowsCache {
+    key: Option<RowKey>,
+    lines: Vec<Line<'static>>,
+    /// Which output line each row shows.
     anchors: Vec<Option<RowAnchor>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RowKey {
+    id: String,
+    epoch: u64,
+    revision: u64,
+    width: u16,
 }
 
 /// An output row by the line it shows: the line's number since the command
@@ -114,6 +137,8 @@ struct TerminalBuffer {
     dropped_lines: usize,
     /// Bumped when the kept text restarts, which renumbers the lines.
     epoch: u64,
+    /// Bumped on every change, so built rows can be reused until then.
+    revision: u64,
 }
 
 impl TerminalBuffer {
@@ -139,6 +164,7 @@ impl TerminalBuffer {
             self.epoch += 1;
         }
         self.read = true;
+        self.revision += 1;
         let mut text = page.text.as_str();
         if std::mem::take(&mut self.mid_line)
             && let Some(line_end) = text.find('\n')
@@ -275,7 +301,7 @@ fn scroll_by(drawer: &mut TerminalDrawer, delta: isize) {
         drawer.painted.start.min(bottom)
     };
     let next = current.saturating_add_signed(delta).min(bottom);
-    drawer.anchor = drawer.painted.anchors.get(next).copied().flatten();
+    drawer.anchor = drawer.rows.anchors.get(next).copied().flatten();
     drawer.follow = next >= bottom;
 }
 
@@ -621,6 +647,8 @@ fn output_rows(
     if buffer.dropped {
         lines.push((Line::styled(DROPPED_LINE, theme.muted_style()), None));
     }
+    #[cfg(test)]
+    ROW_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let text = crate::terminal_output::printable_output(&buffer.raw);
     for (index, line) in text.lines().enumerate() {
         let wrapped = crate::transcript_view::wrap_styled_line(Line::raw(line.to_owned()), width);
@@ -879,18 +907,46 @@ pub(crate) fn render_drawer(
             Rect::new(body.x, body.bottom(), body.width, 1),
         );
     }
-    let (lines, anchors): (Vec<_>, Vec<_>) =
-        output_rows(state, theme, body.width).into_iter().unzip();
+    let key = row_key(state, body.width);
+    let fresh = key.is_some()
+        && state
+            .console
+            .as_ref()
+            .expect("console is open")
+            .terminal
+            .rows
+            .key
+            == key;
+    if !fresh {
+        let (lines, anchors) = output_rows(state, theme, body.width).into_iter().unzip();
+        state
+            .console
+            .as_mut()
+            .expect("console is open")
+            .terminal
+            .rows = RowsCache {
+            key,
+            lines,
+            anchors,
+        };
+    }
     let drawer = &mut state.console.as_mut().expect("console is open").terminal;
     let rows = usize::from(body.height);
-    let bottom = lines.len().saturating_sub(rows);
+    let count = drawer.rows.lines.len();
+    let bottom = count.saturating_sub(rows);
     let start = if drawer.follow {
         bottom
     } else {
-        anchored_row(&anchors, drawer.anchor).min(bottom)
+        anchored_row(&drawer.rows.anchors, drawer.anchor).min(bottom)
     };
-    let count = lines.len();
-    let visible: Vec<_> = lines.into_iter().skip(start).take(rows).collect();
+    let visible: Vec<_> = drawer
+        .rows
+        .lines
+        .iter()
+        .skip(start)
+        .take(rows)
+        .cloned()
+        .collect();
     if body.height > 0 {
         frame.render_widget(Paragraph::new(visible), body);
     }
@@ -909,8 +965,24 @@ pub(crate) fn render_drawer(
         lines: count,
         start,
         rows,
-        anchors,
     };
+}
+
+/// What the built rows depend on, when they come from kept output. Other
+/// rows (reading, or the recorded fallback) are cheap and built each frame.
+fn row_key(state: &AppState, width: u16) -> Option<RowKey> {
+    let drawer = &state.console.as_ref()?.terminal;
+    let id = drawer.selected.as_deref()?;
+    let buffer = drawer
+        .buffers
+        .get(id)
+        .filter(|buffer| buffer.read && !buffer.gone)?;
+    Some(RowKey {
+        id: id.to_owned(),
+        epoch: buffer.epoch,
+        revision: buffer.revision,
+        width,
+    })
 }
 
 /// The row an anchor is on now: the first row at or after its line. An
@@ -1615,5 +1687,47 @@ mod tests {
         let theme = Theme::named(orca_core::config::ThemeName::Dark);
         let header = line_text(&header_line(&state, &theme, 160, 0));
         assert!(header.contains("disk full"), "{header}");
+    }
+
+    #[test]
+    fn an_unchanged_drawer_reuses_its_rows() {
+        let (mut state, actions) = console_state();
+        open_on(&mut state, "a");
+        let now = Instant::now();
+        let read = sent_after_tick(&mut state, &actions, now).unwrap();
+        let tasks = vec![task("a", TerminalTaskState::Running)];
+        answer(
+            &mut state,
+            read,
+            tasks,
+            Some(page("a", 0, "one\ntwo\n", false)),
+        );
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 12)).unwrap();
+        let mut draw = |state: &mut AppState| {
+            terminal
+                .draw(|frame| render_drawer(frame, Rect::new(0, 0, 80, 12), state, &theme, 0))
+                .unwrap();
+        };
+        let builds = || ROW_BUILDS.with(std::cell::Cell::get);
+        let before = builds();
+        draw(&mut state);
+        draw(&mut state);
+        assert_eq!(
+            builds() - before,
+            1,
+            "a frame with nothing new reuses the rows"
+        );
+        let read = sent_after_tick(&mut state, &actions, now + PAGE_INTERVAL).unwrap();
+        let tasks = vec![task("a", TerminalTaskState::Running)];
+        answer(
+            &mut state,
+            read,
+            tasks,
+            Some(page("a", 8, "three\n", false)),
+        );
+        draw(&mut state);
+        assert_eq!(builds() - before, 2, "new output builds them again");
     }
 }
