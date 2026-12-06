@@ -70,8 +70,12 @@ Keep using `--verifier` to check the task outcome.
 When a run ends blocked (exit 5), `report_blocker` may include one question
 whose answer would let it continue. With history recorded, answer using
 `risso exec resume <session-id> "<your answer>"`. For JSONL runs, pass
-`--save-history` so `session.completed` includes the resumable `session_id`;
-the question is in `payload.terminal.blocked.blocker.question`.
+`--save-history` so `session.completed` includes `resume.session_id` and
+`resume.command`. The command is `risso exec resume`, or `orca exec resume`
+when launched as `orca`. Harnesses run the command as given and pass the
+session ID and answer as separate arguments. The text hint
+`To continue this session, run: …` uses the same launch name. The question is
+in `payload.terminal.blocked.blocker.question`.
 
 ## Stopping a run
 

@@ -174,7 +174,9 @@ Shell 命令不能联网。`full-auto` 有完整访问权限，卡片上会单�
 
 ### 在 Pilion Browser 中使用 Risso
 
-[Pilion Browser](https://github.com/echoVic/pilion-browser) 是一个作为 ACP 客户端的桌面浏览器。在它的 Agent 面板中选择 **Orca**，Pilion 会以 `orca --mode=acp` 启动 Risso、转发 `DEEPSEEK_API_KEY`，并把自己的标签页作为 MCP 工具（`browser_snapshot`、`browser_screenshot`、导航、点击、输入）交给 Risso 操作，支持操作前确认和人工接管。macOS、Windows、Linux 安装包见 [Pilion Releases](https://github.com/echoVic/pilion-browser/releases)。
+[Pilion Browser](https://github.com/echoVic/pilion-browser) 是一个作为 ACP 客户端的桌面浏览器。预设会转发 `DEEPSEEK_API_KEY`，并把自己的标签页作为 MCP 工具（`browser_snapshot`、`browser_screenshot`、导航、点击、输入）交给 Risso 操作，支持操作前确认和人工接管。macOS、Windows、Linux 安装包见 [Pilion Releases](https://github.com/echoVic/pilion-browser/releases)。
+
+Pilion 内置的 **Orca** 预设仍运行 `orca --mode=acp`，因此需要 `orca` 命令。原生安装脚本会创建这个别名。`@blade-ai/risso` 只安装 `risso`，上面的 npm 切换命令会移除 `@blade-ai/orca` 过渡包。切换后，在 Pilion 的 Agent 设置中添加自定义本地命令 `risso --mode=acp`。命令填 `risso`（或它的绝对路径），启动参数填 `["--mode=acp"]`。
 
 ## 核心能力
 

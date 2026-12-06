@@ -50,10 +50,8 @@ this order.
 
 ## Persistence And Recovery
 
-SQLite is authoritative:
-
-- `$RISSO_HOME/goals.sqlite3` when `RISSO_HOME` is set
-- `~/.risso/goals.sqlite3` otherwise
+The SQLite database at `<home>/goals.sqlite3` is authoritative. Risso resolves
+`<home>` as described in [Configuration](harness-contract.md#configuration).
 
 The database uses WAL mode, foreign keys, a busy timeout, schema versioning,
 transactional transitions, and idempotent usage-event ids. It records goals,

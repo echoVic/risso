@@ -147,7 +147,7 @@ For a safe full project-memory deletion:
 1. set `auto_memory = false` and exit all Risso processes using the project;
 2. inspect `project.json` to confirm the exact hashed directory;
 3. move that one project directory to Trash or another recoverable location;
-4. restart Orca.
+4. restart Risso.
 
 Deleting only `auto-memory.md` or `index.sqlite3` does not clear memory because
 both are derived from `candidates.jsonl`. Deleting only `candidates.jsonl`

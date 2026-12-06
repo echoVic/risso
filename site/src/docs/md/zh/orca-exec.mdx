@@ -60,7 +60,7 @@ risso exec \
 
 自动化应使用进程退出状态和验证器输出作为门槛。已公开的退出码为 0（成功）、1（失败）、2（验证失败）、3（需要批准或被拒绝）、4（预算耗尽）、5（受阻）和 130（已取消）。具体约定见 `docs/harness-contract.md` 的 “Exit Codes” 部分。继续使用 `--verifier` 检查任务结果。
 
-运行受阻（退出码 5）时，`report_blocker` 可以附带一个回答后便能继续工作的问题。记录了历史的会话可用 `risso exec resume <session-id> "<你的回答>"` 继续，回答会作为恢复运行的提示词。JSONL 运行需加 `--save-history`，才能在 `session.completed` 中取得可恢复的 `session_id`；问题位于 `payload.terminal.blocked.blocker.question`。
+运行受阻（退出码 5）时，`report_blocker` 可以附带一个回答后便能继续工作的问题。记录了历史的会话可用 `risso exec resume <session-id> "<你的回答>"` 继续，回答会作为恢复运行的提示词。JSONL 运行需加 `--save-history`，才能在 `session.completed` 中取得 `resume.session_id` 和 `resume.command`。恢复命令是 `risso exec resume`，通过 `orca` 启动时则是 `orca exec resume`。Harness 应按返回值执行命令，并将会话 ID 和回答作为单独的参数传入。文本提示 `To continue this session, run: …` 也沿用启动时的命令名。问题位于 `payload.terminal.blocked.blocker.question`。
 
 ## 中止运行
 

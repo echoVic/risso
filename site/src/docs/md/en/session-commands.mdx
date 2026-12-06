@@ -74,8 +74,8 @@ Archive moves the assets with the transcript; compression keeps the same
 asset directory. Fork owns an independent copy, so deleting its parent does
 not remove its images. Raw backups must include both the JSONL (or JSONL.zst)
 and its assets. The runtime `JsonlThreadStore::export_session` API instead
-writes portable JSONL with images included. Older Risso versions cannot read
-the new asset envelopes.
+writes portable JSONL with images included. Orca versions before 0.4.26 cannot
+read the new asset envelopes.
 
 Disk retention is explicit and separate from transcript validity:
 

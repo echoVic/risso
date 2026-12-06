@@ -83,7 +83,9 @@ para ver la pantalla y todas las teclas.
 
 ### Usar Risso desde Pilion Browser
 
-[Pilion Browser](https://github.com/echoVic/pilion-browser) es un navegador de escritorio que funciona como cliente ACP. Elige **Orca** en su panel de Agent: Pilion inicia `orca --mode=acp`, reenvía `DEEPSEEK_API_KEY` y expone sus propias pestañas a Risso como herramientas MCP (`browser_snapshot`, `browser_screenshot`, navegar, hacer clic, escribir), con aprobación previa a cada acción y control humano. Los instaladores para macOS, Windows y Linux están en la [página de versiones de Pilion](https://github.com/echoVic/pilion-browser/releases).
+[Pilion Browser](https://github.com/echoVic/pilion-browser) es un navegador de escritorio que funciona como cliente ACP. El preajuste reenvía `DEEPSEEK_API_KEY` y expone sus propias pestañas a Risso como herramientas MCP (`browser_snapshot`, `browser_screenshot`, navegar, hacer clic, escribir), con aprobación previa a cada acción y control humano. Los instaladores para macOS, Windows y Linux están en la [página de versiones de Pilion](https://github.com/echoVic/pilion-browser/releases).
+
+El preajuste **Orca** sigue ejecutando `orca --mode=acp`. Requiere el comando `orca`, que los instaladores nativos crean como alias. El paquete `@blade-ai/risso` solo instala `risso`, y el cambio de paquete con npm descrito arriba elimina el puente `@blade-ai/orca`. Después del cambio, agrega un comando local personalizado para `risso --mode=acp` en la configuración de Agent de Pilion. Escribe `risso` (o su ruta absoluta) como comando y `["--mode=acp"]` como argumentos.
 
 ## Funciones principales
 

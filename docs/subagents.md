@@ -45,10 +45,11 @@ including Chinese descriptions and instructions, does not need to be ASCII.
 
 ## Discovery And Precedence
 
-1. User definitions are direct `*.md` files in `$RISSO_HOME/agents`, or
-   `~/.risso/agents` when `RISSO_HOME` is unset. Risso's scoped home override is
-   honored by embedded hosts and tests.
-2. Project definitions are direct `*.md` files in `<project>/.risso/agents`.
+1. User definitions are direct `*.md` files in `<home>/agents`. Risso resolves
+   `<home>` as described in [Configuration](harness-contract.md#configuration).
+   Risso's scoped home override is honored by embedded hosts and tests.
+2. Project definitions are direct `*.md` files in `<project>/.risso/agents`
+   (or `<project>/.orca/agents`).
    The project is the nearest ancestor with `.git`, or the current directory
    when no Git root exists. Both the current directory and the project root
    must be trusted in the user-owned folder trust store. An explicitly
@@ -260,7 +261,7 @@ Forks in the TUI and app server use the parent's completed history, including
 queued forks recovered after a restart. If saved history is damaged, Risso can
 still open the session and run other tasks. You can retry the affected child
 after repairing its history. If an inherited instruction source loses trust,
-the child continues from its own history with a rebuilt prompt. In Risso
+the child continues from its own history with a rebuilt prompt. In Orca
 0.5.25, a fork child resumes from its own transcript without the inherited
 history. A newer build can restore the saved prefix again after upgrading.
 

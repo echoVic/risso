@@ -80,7 +80,9 @@ TUI では `@` でファイル、Skills、Plugins、MCP Resources を検索で�
 
 ### Pilion Browser から Risso を使う
 
-[Pilion Browser](https://github.com/echoVic/pilion-browser) は ACP クライアントとして動作するデスクトップブラウザーです。Agent パネルで **Orca** を選ぶと、Pilion は `orca --mode=acp` を起動し、`DEEPSEEK_API_KEY` を転送し、自身のタブを MCP ツール（`browser_snapshot`、`browser_screenshot`、ナビゲート、クリック、入力）として Risso に公開します。操作前の承認と人間による引き継ぎに対応しています。macOS、Windows、Linux のインストーラーは [Pilion のリリースページ](https://github.com/echoVic/pilion-browser/releases) にあります。
+[Pilion Browser](https://github.com/echoVic/pilion-browser) は ACP クライアントとして動作するデスクトップブラウザーです。プリセットは `DEEPSEEK_API_KEY` を転送し、自身のタブを MCP ツール（`browser_snapshot`、`browser_screenshot`、ナビゲート、クリック、入力）として Risso に公開します。操作前の承認と人間による引き継ぎに対応しています。macOS、Windows、Linux のインストーラーは [Pilion のリリースページ](https://github.com/echoVic/pilion-browser/releases) にあります。
+
+組み込みの **Orca** プリセットは引き続き `orca --mode=acp` を実行します。`orca` コマンドが必要で、ネイティブインストーラーはこのエイリアスを作成します。`@blade-ai/risso` がインストールするのは `risso` のみで、上の npm 切り替え手順では移行用の `@blade-ai/orca` パッケージが削除されます。切り替え後は、Pilion の Agent 設定で `risso --mode=acp` をカスタムローカルコマンドとして追加してください。コマンドには `risso`（またはその絶対パス）、引数には `["--mode=acp"]` を指定します。
 
 ## 主な機能
 

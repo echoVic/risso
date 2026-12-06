@@ -279,12 +279,14 @@ not affect the status or exit code.
 
 The event explicitly reports `resumable`. It is true only after the completion
 record has been successfully synced to saved history and a `session_id` is
-available. `resume` then contains `session_id` and the command prefix
-`risso exec resume`; pass the id as a separate argument and, when needed, the
-answer as the following prompt. Otherwise `resume_unavailable_reason` explains
+available. `resume` then contains `session_id` and `command`. The command is
+`risso exec resume`, or `orca exec resume` when launched as `orca`. Harnesses
+run the command as given, passing the session ID as a separate argument and
+the answer as the next argument when needed. Otherwise `resume_unavailable_reason` explains
 `history_disabled`, `history_write_failed`, or `history_not_confirmed` for a
 completion emitted outside the normal turn commit path. An allocated id alone
-is not recovery evidence. In text mode, a non-success exit prints the resume command:
+is not recovery evidence. In text mode, a non-success exit with a session ID
+prints the same command for the launch name:
 
 ```text
 To continue this session, run: risso exec resume <session-id>
@@ -292,7 +294,7 @@ To continue this session, run: risso exec resume <session-id>
 
 A blocker can include one concrete question (at most 1,000 characters) in
 `payload.terminal.blocked.blocker.question`. Answer it with
-`risso exec resume <session-id> "<your answer>"`; the answer becomes the resumed
+the advertised command followed by `<session-id> "<your answer>"`. The answer becomes the resumed
 run's prompt, alongside the recorded `report_blocker` call. JSONL runs need
 `--save-history` to record a resumable session and include its `session_id` in
 `session.completed`. Text output prints `Question: <question>` after the
@@ -338,6 +340,9 @@ closed before the provider is called:
 risso exec resume <session-id> --resume-at <message-id> "continue"
 ```
 
+When launched as `orca`, use the advertised `orca exec resume` prefix with
+the same arguments.
+
 When a headless session stops at `budget_exhausted`, the runtime also appends
 a typed `session.checkpoint` record to the transcript before the terminal
 projection:
@@ -358,8 +363,8 @@ exactly-once (restore repairs them as indeterminate).
 When a session records history, the runtime captures one file checkpoint per
 turn. Before a write-class tool (`edit`, `write_file`) applies a change, the
 pre-image of the target file is stored as a content-addressed blob under
-`$RISSO_HOME/rewind/sessions/<session_id>/objects/<sha256>`; when the turn ends,
-the runtime appends a `session.snapshot` transcript record. Bash commands,
+`<home>/rewind/sessions/<session_id>/objects/<sha256>` in the resolved home.
+When the turn ends, the runtime appends a `session.snapshot` transcript record. Bash commands,
 external tools and other processes that edit the workspace are not captured:
 the bounded workspace observation reports them as untracked paths, and a
 rewind never restores them.
@@ -377,7 +382,9 @@ max_checkpoints = 100     # snapshots retained per session (minimum 1)
 The environment kill switches still win over the file:
 `RISSO_DISABLE_FILE_HISTORY` (a non-empty value other than `0`) disables
 capture, and `RISSO_REWIND_DISABLE_OBSERVE` (any value) disables the
-turn-boundary workspace observation. A configuration error falls back to these
+turn-boundary workspace observation. Through 0.6.x, `ORCA_DISABLE_FILE_HISTORY`
+and `ORCA_REWIND_DISABLE_OBSERVE` remain readable, and the corresponding `RISSO_*`
+value wins when set, even if it is empty. A configuration error falls back to these
 documented defaults.
 
 A `session.snapshot` record carries the turn's user message id
@@ -440,7 +447,7 @@ message on resume. Its usage is priced for the model that served the summary
 request into `summary_usage.estimated_cost_usd`. A failed summary leaves the
 transcript untouched.
 Transcripts that contain `session.snapshot` or `session.rewind` records are not
-readable by Risso versions that predate them.
+readable by Orca versions that predate them.
 
 ## Exit Codes
 
@@ -484,7 +491,7 @@ Built-in tools:
 
 To decide whether an outside Git directory belongs to the workspace, Risso reads the workspace's `.git` pointer and checks the candidate `worktrees/<name>/gitdir` backlink or the candidate Git directory's own `config` for `core.worktree`. `config` can therefore be read before the association is established. The backlink must point to the workspace's `.git` file, or `core.worktree` must resolve to the workspace. The association gates `info/exclude`. System, global and XDG Git configuration can supply `core.excludesFile`. All these reads affect filtering only. Risso never returns their content to the model through search discovery.
 
-The model's `Workflow` tool accepts a saved workflow `name` without path separators. `.` and `..` are invalid names. A model-supplied `scriptPath` must resolve inside the workspace, a trusted ancestor's `.risso/workflows`, or your user workflows directory. You can still pass a path directly to `risso workflow run`. Draft IDs must be a single component. Risso reads drafts and resume artifacts from the verified session directory. The host receives the prepared script bytes directly.
+The model's `Workflow` tool accepts a saved workflow `name` without path separators. `.` and `..` are invalid names. A model-supplied `scriptPath` must resolve inside the workspace, a trusted ancestor's `.risso/workflows` (or `.orca/workflows`), or your user workflows directory. You can still pass a path directly to `risso workflow run`. Draft IDs must be a single component. Risso reads drafts and resume artifacts from the verified session directory. The host receives the prepared script bytes directly.
 
 Tools are registered through a canonical registry. Each tool spec declares its capability set, renderer hint, exposure, aliases, and concurrent-safety flag. Runtime approval derives from the resolved tool spec instead of a separate hard-coded name list. Tool arguments are validated before execution with common JSON Schema object keywords, enums, arrays, and `oneOf` / `anyOf` composition.
 
@@ -525,7 +532,7 @@ and cannot match any pattern-based permission rule, including wildcards;
 whole-tool rules keep their scope.
 
 External tools:
-- Risso loads `~/.risso/tools/*.toml` at startup.
+- Risso loads `<home>/tools/*.toml` at startup.
 - Each descriptor defines `name`, `description`, `action_kind`, `command`, and `schema`.
 - Descriptors are advertised to the model as function tools.
 - Commands run from the workspace directory with raw JSON arguments always on
@@ -551,7 +558,7 @@ Subagent events:
 
 Persistent goal mode:
 - `/goal` is a TUI feature, not a headless `risso exec` contract.
-- Goals are keyed by saved TUI session id and stored transactionally in `$RISSO_HOME/goals.sqlite3` or `~/.risso/goals.sqlite3`. A validated `goals_1.json` is migrated once and backed up only after commit.
+- Goals are keyed by saved TUI session id and stored transactionally in `<home>/goals.sqlite3`. A validated `goals_1.json` is migrated once and backed up only after commit.
 - One runtime `GoalActor` owns state, outer-turn accounting, terminal intents, usage, and recovery. `RuntimeHost` owns the composite GoalRun and continuation admission; the TUI does not run a continuation loop.
 - Runtime owners share one in-process lease and use an exclusive cross-process `flock`. Only the first owner recovers stale in-flight runs; opening a `GoalStore` reader has no recovery side effect.
 - `get_goal`, `create_goal`, and `update_goal` are advertised only while a live Goal turn carries an explicit `GoalTurnContext`. Outside Goal mode they return failed tool results instead of creating hidden state.
@@ -597,7 +604,9 @@ The default (and only production) provider is DeepSeek. Internal test providers 
 - Default base URL: `https://api.deepseek.com`
 - Transport: OpenAI-compatible Chat Completions (the Responses API is not required by the runtime)
 - Thinking mode: explicitly enabled on every request with `thinking.type = "enabled"`
-- Default reasoning effort: `max`; supported values are `low`, `high`, and `max` via `reasoning_effort`, `RISSO_REASONING_EFFORT`, or `DEEPSEEK_REASONING_EFFORT`
+- Default reasoning effort: `max`. Set `low`, `high`, or `max` with `reasoning_effort`, `RISSO_REASONING_EFFORT`, or `DEEPSEEK_REASONING_EFFORT`.
+  `ORCA_REASONING_EFFORT` is still read through 0.6.x, and `RISSO_REASONING_EFFORT`
+  wins when set, even if it is empty.
 - Model limits: 1M-token context window and 384K maximum output for
   `deepseek-flash` and `deepseek-v4-pro`. Retired aliases
   `deepseek-v4-flash` and `deepseek-v4-flash-vision-exp` normalize to
@@ -662,6 +671,6 @@ Context window management:
 
 CLI arguments take precedence over environment variables, followed by trusted project configuration, user configuration, and defaults.
 
-The user `config.toml` lives in the resolved home. Risso checks `RISSO_HOME`, then `ORCA_HOME` when `RISSO_HOME` is unset. A blank override uses the account default. For the account default, Risso uses `~/.risso` if it exists, falls back to a `~/.orca` directory, and uses `~/.risso` for fresh installs. In a trusted workspace, `.risso/config.toml` takes precedence over `.orca/config.toml`.
+`<home>` denotes the resolved Risso home, which contains the user `config.toml`. Risso checks `RISSO_HOME`, then `ORCA_HOME` when `RISSO_HOME` is unset. A blank override uses the account default. For the account default, Risso uses `~/.risso` if it exists, falls back to a `~/.orca` directory, and uses `~/.risso` for fresh installs. In a trusted workspace, `.risso/config.toml` takes precedence over `.orca/config.toml`.
 
 Config file fields include `model`, `api_key`, `base_url`, `approval_mode`, permission rules, hooks, MCP servers, and related runtime settings.

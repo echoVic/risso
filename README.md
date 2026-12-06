@@ -274,7 +274,9 @@ in `risso exec`, the app server, ACP, and the daemon.
 
 ### Use Risso from Pilion Browser
 
-[Pilion Browser](https://github.com/echoVic/pilion-browser) is a desktop browser that works as an ACP client. Choose **Orca** in its Agent panel: Pilion launches `orca --mode=acp`, forwards `DEEPSEEK_API_KEY`, and exposes its own tabs to Risso as MCP tools (`browser_snapshot`, `browser_screenshot`, navigate, click, type) with approval-before-action and human takeover. Installers for macOS, Windows and Linux are on the [Pilion releases page](https://github.com/echoVic/pilion-browser/releases).
+[Pilion Browser](https://github.com/echoVic/pilion-browser) is a desktop browser that works as an ACP client. The preset forwards `DEEPSEEK_API_KEY`, and exposes its own tabs to Risso as MCP tools (`browser_snapshot`, `browser_screenshot`, navigate, click, type) with approval-before-action and human takeover. Installers for macOS, Windows and Linux are on the [Pilion releases page](https://github.com/echoVic/pilion-browser/releases).
+
+The built-in **Orca** preset still runs `orca --mode=acp`. It needs the `orca` command, which the native installers provide as an alias. The `@blade-ai/risso` package installs only `risso`, and the npm switch above removes the `@blade-ai/orca` bridge. After switching, in Pilion’s Agent settings, add a custom local command for `risso --mode=acp`: set the command to `risso` (or its absolute path) and the arguments to `["--mode=acp"]`.
 
 ## What it does
 

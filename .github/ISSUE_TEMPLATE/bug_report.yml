@@ -1,16 +1,16 @@
 name: Bug report
-description: Report a reproducible problem in Orca
+description: Report a reproducible problem in Risso
 title: "[Bug]: "
 body:
   - type: markdown
     attributes:
       value: |
-        Security vulnerabilities must be reported privately through [GitHub Security Advisories](https://github.com/echoVic/blade-deepseek/security/advisories/new), not public Issues.
+        Security vulnerabilities must be reported privately through [GitHub Security Advisories](https://github.com/echoVic/risso/security/advisories/new), not public Issues.
   - type: input
     id: version
     attributes:
-      label: Orca version
-      description: Provide the exact Orca version or commit.
+      label: Risso version
+      description: Provide the exact Risso version or commit.
     validations:
       required: true
   - type: dropdown
@@ -37,7 +37,7 @@ body:
       label: Mode
       options:
         - TUI
-        - orca exec
+        - risso exec
         - Embedded server
         - Other
     validations:

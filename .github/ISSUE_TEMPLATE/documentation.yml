@@ -1,5 +1,5 @@
 name: Documentation improvement
-description: Report missing, unclear, or incorrect Orca documentation
+description: Report missing, unclear, or incorrect Risso documentation
 title: "[Docs]: "
 body:
   - type: input
