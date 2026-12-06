@@ -1122,6 +1122,11 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
   ["crates/orca-tui/src/surfaces/rewind.rs:request_preview:user_action.route", 1],
   ["crates/orca-tui/src/surfaces/rewind.rs:request_list_when_idle:user_action.route", 1],
   ["crates/orca-tui/src/console/terminal.rs:tick:user_action.route", 1],
+  ["crates/orca-tui/src/action_dispatcher.rs:enqueue_action:user_action.route", 1],
+  ["crates/orca-tui/src/composer_image_actions.rs:begin_image_paste:user_action.route", 1],
+  ["crates/orca-tui/src/queued_input_actions.rs:dispatch_follow_up:user_action.route", 1],
+  ["crates/orca-tui/src/queued_input_actions.rs:restore_latest_queued_message:user_action.route", 1],
+  ["crates/orca-tui/src/renderer_input_router.rs:route:user_action.route", 1],
   ["crates/orca-tui/src/hosted_controller.rs:hosted_tui_controller_loop:thread.tool_result_images", 1],
   ["crates/orca-tui/src/action_dispatcher.rs:route_action:controller.control", 3],
   ["crates/orca-tui/src/action_dispatcher.rs:drop:controller.control", 1],
@@ -4399,7 +4404,10 @@ function scanTuiMutationSurface({ repoRoot, sourceOverrides, sourcePaths: suppli
       }
     }
     const actionAliases = userActionAliases(source);
-    for (const match of source.matchAll(/\.\s*send\s*\(/g)) {
+    // `try_send` routes a UserAction just as `send` does. Only a `try_send`
+    // whose argument is plainly a UserAction is recorded; one the scan can't
+    // resolve (a dispatcher forwarding queued actions) stays out, as before.
+    for (const match of source.matchAll(/\.\s*(try_)?send\s*\(/g)) {
       const receiver = receiverExpressionBefore(source, match.index);
       const functionInfo = containingFunction(source, match.index, relativePath);
       const flow = simpleFlowVariables(source, functionInfo, match.index, actionAliases);
@@ -4407,7 +4415,7 @@ function scanTuiMutationSurface({ repoRoot, sourceOverrides, sourcePaths: suppli
       const argument = firstCallArgument(source, openParenthesis);
       if (userActionExpressionState(argument, flow.variables, actionAliases)) {
         recordSite(functionInfo.name, "user_action.route");
-      } else if (possibleUserActionSender(receiver, flow.userActionSenders)) {
+      } else if (!match[1] && possibleUserActionSender(receiver, flow.userActionSenders)) {
         const key = `${relativePath}:${functionInfo.name}:${receiver.replace(/\s/g, "")}.send`;
         unresolvedUserActionSendSites.set(
           key,

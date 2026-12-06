@@ -2855,6 +2855,7 @@ for (const [family, functionName, body] of [
   ["memory store mutation", "synthetic_memory_mutation", "orca_runtime::memory::remember_user(&note);"],
   ["credential store mutation", "synthetic_credential_mutation", "save_api_key(&key);"],
   ["UserAction mutation routing", "synthetic_user_action_route", "action_tx.send(UserAction::GoalPause);"],
+  ["UserAction try_send routing", "synthetic_user_action_try_send", "action_tx.try_send(UserAction::GoalPause);"],
   ["operation handle control", "synthetic_operation_interrupt", "operation.interrupt();"],
   ["operation UFCS control", "synthetic_operation_ufcs_interrupt", "OperationHandle::interrupt(operation);"],
   ["controller control", "synthetic_controller_interrupt", "controller.interrupt_current();"],
