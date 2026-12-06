@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { sourceHome } from "./source-home.mjs";
 import { spawn } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
@@ -68,12 +69,11 @@ async function runFake(args) {
 
 function isolatedHome() {
   const home = mkdtempSync(path.join(os.tmpdir(), "orca-real-acp-home-"));
-  const sourceHome = process.env.ORCA_HOME ?? path.join(os.homedir(), ".orca");
-  const sourceAuth = path.join(sourceHome, "auth.json");
+  const sourceAuth = path.join(sourceHome(), "auth.json");
   if (existsSync(sourceAuth)) copyFileSync(sourceAuth, path.join(home, "auth.json"));
   if (!process.env.ORCA_API_KEY && !existsSync(path.join(home, "auth.json"))) {
     rmSync(home, { recursive: true, force: true });
-    throw new Error("DeepSeek credentials are required through ORCA_API_KEY or ORCA_HOME/auth.json");
+    throw new Error("DeepSeek credentials are required through ORCA_API_KEY or auth.json in the Risso/Orca home");
   }
   return home;
 }
@@ -141,7 +141,7 @@ async function runReal(args) {
   const home = isolatedHome();
   const cwd = path.join(home, "workspace");
   mkdirSync(cwd);
-  const env = { ...process.env, ORCA_HOME: home };
+  const env = { ...process.env, RISSO_HOME: home, ORCA_HOME: home };
   const token = `ORCA_ACP_RECOVERY_${Date.now()}_${process.pid}`;
   let sessionId;
   const activeRuns = new Set();

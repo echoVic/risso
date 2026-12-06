@@ -303,7 +303,14 @@ def agent_invocation(
 
 
 def api_key() -> str | None:
-    auth = Path.home() / ".orca" / "auth.json"
+    override = os.environ.get("RISSO_HOME", os.environ.get("ORCA_HOME", ""))
+    home = Path.home() / ".risso"
+    legacy = home.with_name(".orca")
+    if override.strip():
+        home = Path(override)
+    elif not home.exists() and legacy.is_dir():
+        home = legacy
+    auth = home / "auth.json"
     if not auth.exists():
         return None
     try:

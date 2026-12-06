@@ -291,7 +291,7 @@ fn account_home<'a>(from: &'a Path, to: &'a Path) -> &'a Path {
 }
 
 /// Return an exit code to stop startup, or `None` to open the interactive TUI.
-pub fn run_before_launch() -> Option<i32> {
+pub fn run_before_launch(app_version: &str) -> Option<i32> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return None;
     }
@@ -309,7 +309,7 @@ pub fn run_before_launch() -> Option<i32> {
 
     #[cfg(unix)]
     let _signals = crate::cli::quit_before_the_tui_on_termination_signals();
-    match interact(&paths, resume) {
+    match interact(&paths, resume, app_version) {
         Ok(code) => code,
         Err(error) => {
             eprintln!(
@@ -321,7 +321,11 @@ pub fn run_before_launch() -> Option<i32> {
     }
 }
 
-fn interact(paths: &MigrationPaths, resume: Option<MigrationDirection>) -> io::Result<Option<i32>> {
+fn interact(
+    paths: &MigrationPaths,
+    resume: Option<MigrationDirection>,
+    app_version: &str,
+) -> io::Result<Option<i32>> {
     let mut prompt = Prompt::new()?;
     let MigrationPaths { from, to } = paths;
     if resume.is_none() {
@@ -346,7 +350,10 @@ fn interact(paths: &MigrationPaths, resume: Option<MigrationDirection>) -> io::R
     }
 
     let switch_npm = resume != Some(MigrationDirection::Rollback)
-        && current_update_action() == UpdateAction::SwitchNpmPackage;
+        && matches!(
+            current_update_action(),
+            UpdateAction::SwitchNpmPackage { .. }
+        );
     loop {
         let mut view = ProgressView::new(switch_npm);
         view.resume = resume;
@@ -371,7 +378,7 @@ fn interact(paths: &MigrationPaths, resume: Option<MigrationDirection>) -> io::R
             return Ok(Some(QUIT));
         }
         match result {
-            Ok(_) => return finish_migration(&mut prompt, paths, &mut view),
+            Ok(_) => return finish_migration(&mut prompt, paths, &mut view, app_version),
             Err(MigrationError::Running(processes)) => {
                 let key = prompt.read_key(
                     |out| write_blocked(out, &processes),
@@ -537,6 +544,7 @@ fn finish_migration(
     prompt: &mut Prompt,
     paths: &MigrationPaths,
     view: &mut ProgressView,
+    app_version: &str,
 ) -> io::Result<Option<i32>> {
     let MigrationPaths { from, to } = paths;
     if view.is_rollback() {
@@ -548,7 +556,9 @@ fn finish_migration(
         view.npm_switch = StepState::Running { done: 0, total: 0 };
         prompt.draw(|out| write_progress(out, from, to, view))?;
         prompt.leave_raw_mode()?;
-        let action = UpdateAction::SwitchNpmPackage;
+        let action = UpdateAction::SwitchNpmPackage {
+            version: app_version.into(),
+        };
         match run_update(&action) {
             UpdateRunOutcome::Updated => {
                 writeln!(prompt.out, "Done. Start Risso with `risso`.")?;

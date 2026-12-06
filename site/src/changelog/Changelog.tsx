@@ -78,6 +78,7 @@ const copy = {
       ],
     },
     summaries: {
+      "v0.6.0": "Orca is now Risso; existing installs move over on first launch.",
       "v0.5.34":
         "Ask Orca to run a recurring task and confirm its timetable, mode, and prompt. Each run starts a fresh agent while its conversation is open in the terminal UI. Reports appear as notes, and /schedule lets you pause, resume, run, or delete a task. You can continue a conversation after /compact and reopen a compressed archive with --resume <id>.",
       "v0.5.33":
@@ -742,6 +743,7 @@ const copy = {
       ],
     },
     summaries: {
+      "v0.6.0": "Orca 已更名为 Risso，现有安装会在首次启动时迁移。",
       "v0.5.34":
         "可以请 Orca 定期做一件事，在卡片上确认执行时间、权限模式和提示词。只要会话开在终端界面里，每次运行都会启动一个新代理，报告会以备注的形式出现在会话里。用 /schedule 暂停、恢复、立即运行或删除任务。现在执行 /compact 后可以继续对话，也能用 --resume <id> 打开压缩归档。",
       "v0.5.33":

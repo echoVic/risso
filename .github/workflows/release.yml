@@ -239,28 +239,46 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          mkdir -p "dist/orca-${{ matrix.target }}"
-          cp "target/${{ matrix.target }}/release/risso" "dist/orca-${{ matrix.target }}/orca"
-          tar -C "dist/orca-${{ matrix.target }}" -czf "dist/orca-${{ matrix.target }}.tar.gz" orca
-          shasum -a 256 "dist/orca-${{ matrix.target }}.tar.gz" > "dist/orca-${{ matrix.target }}.tar.gz.sha256"
+          build="target/${{ matrix.target }}/release/risso"
+          for name in risso orca; do
+            stage="dist/${name}-${{ matrix.target }}"
+            archive="$stage.tar.gz"
+            mkdir -p "$stage"
+            cp "$build" "$stage/$name"
+            cp LICENSE "$stage/LICENSE"
+            COPYFILE_DISABLE=1 tar -C "$stage" -czf "$archive" "$name" LICENSE
+            shasum -a 256 "$archive" > "$archive.sha256"
+          done
       - name: Package Windows
         if: runner.os == 'Windows'
         shell: powershell
         run: |
-          $stage = "dist/orca-${{ matrix.target }}"
-          $archive = "dist/orca-${{ matrix.target }}.zip"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/risso.exe" "$stage/orca.exe"
-          Copy-Item "target/${{ matrix.target }}/release/risso-windows-runner.exe" "$stage/orca-windows-runner.exe"
-          Copy-Item "target/${{ matrix.target }}/release/risso-windows-sandbox-setup.exe" "$stage/orca-windows-sandbox-setup.exe"
-          Copy-Item "LICENSE" "$stage/LICENSE"
-          Compress-Archive -Path "$stage/*" -DestinationPath $archive -Force
-          $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
-          "$hash  orca-${{ matrix.target }}.zip" | Set-Content -Encoding ascii "$archive.sha256"
+          $build = "target/${{ matrix.target }}/release"
+          $members = @{
+            "risso.exe" = "orca.exe"
+            "risso-windows-runner.exe" = "orca-windows-runner.exe"
+            "risso-windows-sandbox-setup.exe" = "orca-windows-sandbox-setup.exe"
+          }
+          foreach ($name in @("risso", "orca")) {
+            $stage = "dist/$name-${{ matrix.target }}"
+            $archive = "$stage.zip"
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            foreach ($member in $members.Keys) {
+              $dest = if ($name -eq "risso") { $member } else { $members[$member] }
+              Copy-Item "$build/$member" "$stage/$dest"
+            }
+            Copy-Item "LICENSE" "$stage/LICENSE"
+            Compress-Archive -Path "$stage/*" -DestinationPath $archive -Force
+            $hash = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+            "$hash  $(Split-Path -Leaf $archive)" | Set-Content -Encoding ascii "$archive.sha256"
+          }
       - uses: actions/upload-artifact@v5
         with:
-          name: orca-${{ matrix.target }}
+          name: risso-${{ matrix.target }}
           path: |
+            dist/risso-${{ matrix.target }}/*
+            dist/risso-${{ matrix.target }}.${{ matrix.archive }}
+            dist/risso-${{ matrix.target }}.${{ matrix.archive }}.sha256
             dist/orca-${{ matrix.target }}/*
             dist/orca-${{ matrix.target }}.${{ matrix.archive }}
             dist/orca-${{ matrix.target }}.${{ matrix.archive }}.sha256
@@ -279,17 +297,19 @@ jobs:
           id_token="$(curl -fsS -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
             "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=npm:registry.npmjs.org" | jq -r '.value // empty')"
           test -n "$id_token" || { echo "GitHub did not issue an OIDC token" >&2; exit 1; }
-          status="$(curl -sS -o exchange.json -w '%{http_code}' -X POST \
-            -H "Authorization: Bearer ${id_token}" \
-            "https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/@blade-ai%2forca")"
-          # npm answers a successful exchange with 201 Created.
-          if [[ ! "$status" =~ ^2[0-9][0-9]$ ]] || ! jq -e '(.token // "") | length > 0' exchange.json >/dev/null; then
-            echo "npm refused the trusted-publishing exchange (HTTP ${status}): $(jq -r '.message // .error // empty' exchange.json 2>/dev/null)" >&2
-            echo "Configure a trusted publisher for @blade-ai/orca: GitHub Actions, echoVic/orca-agent, workflow release.yml." >&2
+          for name in risso orca; do
+            status="$(curl -sS -o exchange.json -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer ${id_token}" \
+              "https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/@blade-ai%2f${name}")"
+            # npm answers a successful exchange with 201 Created.
+            if [[ ! "$status" =~ ^2[0-9][0-9]$ ]] || ! jq -e '(.token // "") | length > 0' exchange.json >/dev/null; then
+              echo "npm refused the trusted-publishing exchange (HTTP ${status}): $(jq -r '.message // .error // empty' exchange.json 2>/dev/null)" >&2
+              echo "Configure a trusted publisher for @blade-ai/${name}: GitHub Actions, echoVic/risso, workflow release.yml." >&2
+              rm -f exchange.json
+              exit 1
+            fi
             rm -f exchange.json
-            exit 1
-          fi
-          rm -f exchange.json
+          done
 
   release:
     if: github.ref_type == 'tag'
@@ -312,7 +332,9 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
-          name: Orca ${{ github.ref_name }}
+          name: Risso ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}
           generate_release_notes: true
           files: dist/release/*
 
@@ -363,23 +385,30 @@ jobs:
         shell: bash
         run: |
           version="${{ needs.version.outputs.version }}"
-          tarballs=(
-            "dist/npm/tarballs/blade-ai-orca-${version}-darwin-arm64.tgz" \
-            "dist/npm/tarballs/blade-ai-orca-${version}-darwin-x64.tgz" \
-            "dist/npm/tarballs/blade-ai-orca-${version}-linux-arm64.tgz" \
-            "dist/npm/tarballs/blade-ai-orca-${version}-linux-x64.tgz" \
-            "dist/npm/tarballs/blade-ai-orca-${version}-win32-arm64.tgz" \
-            "dist/npm/tarballs/blade-ai-orca-${version}-win32-x64.tgz" \
-            "dist/npm/tarballs/blade-ai-orca-${version}.tgz"
-          )
-          declare -A existing
+          tarballs=()
+          for platform in darwin-arm64 darwin-x64 linux-arm64 linux-x64 win32-arm64 win32-x64; do
+            tarballs+=("dist/npm/tarballs/blade-ai-risso-${version}-${platform}.tgz")
+          done
+          tarballs+=("dist/npm/tarballs/blade-ai-risso-${version}.tgz" "dist/npm/tarballs/blade-ai-orca-${version}.tgz")
+          declare -A package_specs tags existing
           for tarball in "${tarballs[@]}"; do
             test -f "$tarball"
-            package_version="$(tar -xOf "$tarball" package/package.json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).version))')"
+            manifest="$(tar -xOf "$tarball" package/package.json)"
+            package_name="$(jq -er '.name' <<< "$manifest")"
+            package_version="$(jq -er '.version' <<< "$manifest")"
+            spec="${package_name}@${package_version}"
+            package_specs["$tarball"]="$spec"
+            if [[ "$package_version" != "$version" ]]; then
+              tags["$tarball"]=native
+            elif [[ "$version" == *-* ]]; then
+              tags["$tarball"]=next
+            else
+              tags["$tarball"]=latest
+            fi
             local_integrity="sha512-$(node -e 'const fs=require("fs"),c=require("crypto");process.stdout.write(c.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64"))' "$tarball")"
             set +e
             registry_stderr="$(mktemp)"
-            registry_output="$(npm view "@blade-ai/orca@${package_version}" dist.integrity --json 2>"$registry_stderr")"
+            registry_output="$(npm view "$spec" dist.integrity --json 2>"$registry_stderr")"
             registry_status=$?
             set -e
             registry_error="$(cat "$registry_stderr")"
@@ -388,23 +417,22 @@ jobs:
               # npm prints its warnings on stderr; only its answer is parsed.
               registry_integrity="$(node -e 'process.stdout.write(JSON.parse(process.argv[1]))' "$registry_output")"
               if [[ "$registry_integrity" != "$local_integrity" ]]; then
-                echo "@blade-ai/orca@${package_version} exists with different registry integrity" >&2
+                echo "$spec exists with different registry integrity" >&2
                 exit 1
               fi
-              existing["$package_version"]=1
+              existing["$spec"]=1
             elif [[ "$registry_output$registry_error" != *E404* ]]; then
               printf '%s\n' "$registry_output$registry_error" >&2
               exit "$registry_status"
             fi
           done
           for tarball in "${tarballs[@]}"; do
-            package_version="$(tar -xOf "$tarball" package/package.json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).version))')"
-            if [[ "${existing[$package_version]:-}" = 1 ]]; then
-              echo "@blade-ai/orca@${package_version} already published with identical integrity"
+            spec="${package_specs[$tarball]}"
+            if [[ "${existing[$spec]:-}" = 1 ]]; then
+              echo "$spec already published with identical integrity"
               continue
             fi
-            tag=latest
-            [[ "$package_version" == *-* ]] && tag=native
+            tag="${tags[$tarball]}"
             if ! publish_log="$(npm publish "$tarball" --access public --tag "$tag" 2>&1)"; then
               printf '%s\n' "$publish_log" >&2
               # npm can retry a publish inside one process and sign the same
@@ -413,7 +441,7 @@ jobs:
               if [[ "$publish_log" != *TLOG_CREATE_ENTRY_ERROR* ]]; then
                 exit 1
               fi
-              echo "retrying @blade-ai/orca@${package_version}: the transparency log already has that entry" >&2
+              echo "retrying $spec: the transparency log already has that entry" >&2
               npm publish "$tarball" --access public --tag "$tag"
             else
               printf '%s\n' "$publish_log"
@@ -435,6 +463,8 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ github.ref_name }}
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          make_latest: ${{ !contains(github.ref_name, '-') }}
           files: dist/npm/tarballs/*.tgz
 
   verify:
@@ -466,9 +496,7 @@ jobs:
         run: |
           node scripts/release/verify-published.mjs \
             --version "${{ needs.version.outputs.version }}" \
-            --repo "${{ github.repository }}" \
-            --package "@blade-ai/orca" \
-            --bin "orca"
+            --repo "${{ github.repository }}"
 
   verify-windows:
     if: ${{ always() && github.ref_type == 'tag' && needs.npm.result == 'success' && needs['npm-release-assets'].result == 'success' }}
@@ -479,10 +507,8 @@ jobs:
         include:
           - runner: windows-latest
             target: x86_64-pc-windows-msvc
-            npm_alias: "@blade-ai/orca-win32-x64"
           - runner: windows-11-arm
             target: aarch64-pc-windows-msvc
-            npm_alias: "@blade-ai/orca-win32-arm64"
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -501,20 +527,24 @@ jobs:
           New-Item -ItemType Directory -Force -Path $root | Out-Null
           Set-Content -Path (Join-Path $root "package.json") -Value '{"private":true}'
           Push-Location $root
-          # npm can take minutes after a publish to serve the new version, and
-          # until it serves this runner's platform package it installs the main
-          # one without it, so wait for both.
-          $platform = Join-Path $root "node_modules/${{ matrix.npm_alias }}/package.json"
+          # npm can serve the main package before the runner's optional payload.
           $attempts = 60
+          $packages = @("@blade-ai/risso@${{ needs.version.outputs.version }}", "@blade-ai/orca@${{ needs.version.outputs.version }}")
           for ($attempt = 1; $attempt -le $attempts; $attempt++) {
-            npm install --ignore-scripts --save-exact --prefer-online "@blade-ai/orca@${{ needs.version.outputs.version }}"
-            if ($LASTEXITCODE -eq 0 -and (Test-Path $platform)) { break }
-            if ($attempt -eq $attempts) { throw "npm install did not bring ${{ matrix.npm_alias }} in $attempts attempts" }
-            Write-Host "npm install attempt $attempt/$attempts failed or lacked ${{ matrix.npm_alias }}; retrying in 15s"
+            npm install --ignore-scripts --save-exact --prefer-online @packages
+            if ($LASTEXITCODE -eq 0) {
+              $risso = & node "node_modules/@blade-ai/risso/bin/risso.js" --version
+              $rissoExit = $LASTEXITCODE
+              $orca = & node "node_modules/@blade-ai/orca/bin/orca.js" --version
+              if ($rissoExit -eq 0 -and $LASTEXITCODE -eq 0 -and $risso -eq "risso ${{ needs.version.outputs.version }}" -and $orca -eq $risso) {
+                Write-Host "risso and orca: $risso"
+                break
+              }
+            }
+            if ($attempt -eq $attempts) { throw "npm smoke did not pass in $attempts attempts" }
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $root "node_modules"), (Join-Path $root "package-lock.json")
             Start-Sleep -Seconds 15
           }
-          node (Join-Path $root "node_modules/@blade-ai/orca/bin/orca.js") --version
           Pop-Location
       - name: Smoke the published PowerShell installer
         shell: powershell
@@ -525,13 +555,17 @@ jobs:
             -Version "${{ needs.version.outputs.version }}" `
             -InstallDir (Join-Path $root "bin") `
             -NonInteractive
+          foreach ($name in @("risso.exe", "orca.exe")) {
+            $output = & (Join-Path $root "bin/$name") --version
+            if ($LASTEXITCODE -ne 0 -or $output -ne "risso ${{ needs.version.outputs.version }}") { throw "Unexpected $name version: $output" }
+          }
       - name: Smoke the installed native Windows runner and sandbox lifecycle
         shell: pwsh
         run: |
           $root = Join-Path $env:RUNNER_TEMP "orca-native-helper-smoke"
           $installDir = Join-Path (Join-Path $env:RUNNER_TEMP "orca-installer-smoke") "bin"
-          $runner = Join-Path $installDir "orca-windows-runner.exe"
-          $setup = Join-Path $installDir "orca-windows-sandbox-setup.exe"
+          $runner = Join-Path $installDir "risso-windows-runner.exe"
+          $setup = Join-Path $installDir "risso-windows-sandbox-setup.exe"
           $workspace = Join-Path $root "workspace"
           $stateDir = Join-Path $root "state"
           New-Item -ItemType Directory -Force -Path $workspace | Out-Null
@@ -607,21 +641,31 @@ jobs:
         run: |
           $root = Join-Path $env:RUNNER_TEMP "orca-release-smoke"
           New-Item -ItemType Directory -Force -Path $root | Out-Null
-          gh release download "${{ github.ref_name }}" --repo "${{ github.repository }}" --pattern "orca-${{ matrix.target }}.zip" --pattern "orca-${{ matrix.target }}.zip.sha256" --dir $root
-          $archive = Join-Path $root "orca-${{ matrix.target }}.zip"
-          $expected = ((Get-Content ("$archive.sha256") -Raw).Trim() -split "\s+")[0].ToLowerInvariant()
-          $actual = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
-          if ($expected -ne $actual) { throw "Windows release checksum mismatch" }
-          Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $root "extract") -Force
-          foreach ($member in @("orca-windows-runner.exe", "orca-windows-sandbox-setup.exe", "LICENSE")) {
-            if (-not (Test-Path (Join-Path $root "extract/$member") -PathType Leaf)) {
-              throw "Windows release bundle is missing $member"
-            }
+          $bundles = @{
+            risso = @("risso.exe", "risso-windows-runner.exe", "risso-windows-sandbox-setup.exe", "LICENSE")
+            orca = @("orca.exe", "orca-windows-runner.exe", "orca-windows-sandbox-setup.exe", "LICENSE")
           }
-          & (Join-Path $root "extract/orca.exe") --version
+          foreach ($name in @("risso", "orca")) {
+            $archiveName = "$name-${{ matrix.target }}.zip"
+            gh release download "${{ github.ref_name }}" --repo "${{ github.repository }}" --pattern $archiveName --pattern "$archiveName.sha256" --dir $root
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download $archiveName" }
+            $archive = Join-Path $root $archiveName
+            $expected = ((Get-Content ("$archive.sha256") -Raw).Trim() -split "\s+")[0].ToLowerInvariant()
+            $actual = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+            if ($expected -ne $actual) { throw "$archiveName checksum mismatch" }
+            $extract = Join-Path $root $name
+            Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
+            foreach ($member in $bundles[$name]) {
+              if (-not (Test-Path (Join-Path $extract $member) -PathType Leaf)) {
+                throw "$archiveName is missing $member"
+              }
+            }
+            $output = & (Join-Path $extract "$name.exe") --version
+            if ($LASTEXITCODE -ne 0 -or $output -ne "risso ${{ needs.version.outputs.version }}") { throw "Unexpected $name.exe version: $output" }
+          }
 
   pages:
-    if: ${{ github.ref_type == 'tag' && needs.verify.result == 'success' && needs.verify-windows.result == 'success' }}
+    if: ${{ github.ref_type == 'tag' && !contains(github.ref_name, '-') && needs.verify.result == 'success' && needs.verify-windows.result == 'success' }}
     needs: [verify, verify-windows]
     runs-on: ubuntu-latest
     permissions:

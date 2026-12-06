@@ -7,18 +7,18 @@ import os from "node:os";
 import path from "node:path";
 
 const TARGETS = [
-  ["darwin-arm64", "aarch64-apple-darwin", "orca", "tar.gz"],
-  ["darwin-x64", "x86_64-apple-darwin", "orca", "tar.gz"],
-  ["linux-arm64", "aarch64-unknown-linux-gnu", "orca", "tar.gz"],
-  ["linux-x64", "x86_64-unknown-linux-gnu", "orca", "tar.gz"],
-  ["win32-arm64", "aarch64-pc-windows-msvc", "orca.exe", "zip", ["orca-windows-runner.exe", "orca-windows-sandbox-setup.exe"]],
-  ["win32-x64", "x86_64-pc-windows-msvc", "orca.exe", "zip", ["orca-windows-runner.exe", "orca-windows-sandbox-setup.exe"]],
+  ["darwin-arm64", "aarch64-apple-darwin", "risso", "tar.gz"],
+  ["darwin-x64", "x86_64-apple-darwin", "risso", "tar.gz"],
+  ["linux-arm64", "aarch64-unknown-linux-gnu", "risso", "tar.gz"],
+  ["linux-x64", "x86_64-unknown-linux-gnu", "risso", "tar.gz"],
+  ["win32-arm64", "aarch64-pc-windows-msvc", "risso.exe", "zip", ["risso-windows-runner.exe", "risso-windows-sandbox-setup.exe"]],
+  ["win32-x64", "x86_64-pc-windows-msvc", "risso.exe", "zip", ["risso-windows-runner.exe", "risso-windows-sandbox-setup.exe"]],
 ];
 
 function parseArgs(argv) {
   // npm can take over ten minutes after a publish to serve every version to
   // `npm view`, `npm pack`, and `npm install` alike, so wait up to 15 minutes.
-  const args = { version: null, repo: "echoVic/orca-agent", packageName: "@blade-ai/orca", bin: "orca", retries: 60, retryDelayMs: 15000 };
+  const args = { version: null, repo: "echoVic/risso", packageName: "@blade-ai/risso", bin: "risso", retries: 60, retryDelayMs: 15000 };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--version") args.version = argv[++index];
@@ -74,7 +74,9 @@ async function main() {
   const tempDir = mkdtempSync(path.join(os.tmpdir(), "orca-verify-published-"));
   try {
     const release = await retry("GitHub Release verification", args, () => json("gh", ["release", "view", tag, "--repo", args.repo, "--json", "tagName,url,isDraft,isPrerelease,assets"], "GitHub Release"));
-    if (release.tagName !== tag || release.isDraft) throw new Error(`GitHub Release ${tag} is missing, mismatched, or draft`);
+    if (release.tagName !== tag || release.isDraft || release.isPrerelease !== version.includes("-")) {
+      throw new Error(`GitHub Release ${tag} has the wrong tag, draft, or prerelease state`);
+    }
     const tagSha = run("gh", ["api", `repos/${args.repo}/commits/${tag}`, "--jq", ".sha"]);
     // The release job already required the tag to be main's head. Main may
     // gain commits before this check runs or is rerun, so here the tag only
@@ -82,16 +84,22 @@ async function main() {
     const relation = run("gh", ["api", `repos/${args.repo}/compare/${tagSha}...main`, "--jq", ".status"]);
     if (relation !== "identical" && relation !== "ahead") throw new Error(`Release tag target ${tagSha} is not in the history of main (${relation})`);
 
+    const archives = TARGETS.flatMap(([, triple, , extension]) =>
+      ["risso", "orca"].map((name) => `${name}-${triple}.${extension}`));
+    const packages = [
+      ...TARGETS.map(([suffix]) => ["@blade-ai/risso", `${version}-${suffix}`]),
+      ["@blade-ai/risso", version],
+      ["@blade-ai/orca", version],
+    ];
     const expectedAssets = [
-      ...TARGETS.flatMap(([, triple, , extension]) => [`orca-${triple}.${extension}`, `orca-${triple}.${extension}.sha256`]),
-      ...TARGETS.map(([suffix]) => `blade-ai-orca-${version}-${suffix}.tgz`),
-      `blade-ai-orca-${version}.tgz`,
+      ...archives.flatMap((name) => [name, `${name}.sha256`]),
+      ...packages.map(([name, packageVersion]) => `${name.slice(1).replace("/", "-")}-${packageVersion}.tgz`),
     ];
     const assetNames = new Set((release.assets ?? []).map((asset) => asset.name));
     for (const name of expectedAssets) if (!assetNames.has(name)) throw new Error(`GitHub Release missing asset ${name}`);
     run("gh", ["release", "download", tag, "--repo", args.repo, "--dir", tempDir]);
-    for (const [, triple, , extension] of TARGETS) {
-      const archive = path.join(tempDir, `orca-${triple}.${extension}`);
+    for (const name of archives) {
+      const archive = path.join(tempDir, name);
       const checksum = readFileSync(`${archive}.sha256`, "utf8").trim().split(/\s+/)[0];
       if (checksum !== digest(archive)) throw new Error(`Checksum failure for ${path.basename(archive)}`);
     }
@@ -99,19 +107,21 @@ async function main() {
     const npmDir = path.join(tempDir, "npm");
     mkdirSync(npmDir);
     const packed = new Map();
-    for (const [suffix] of [...TARGETS, [null]]) {
-      const packageVersion = suffix ? `${version}-${suffix}` : version;
-      const spec = `${args.packageName}@${packageVersion}`;
+    for (const [packageName, packageVersion] of packages) {
+      const spec = `${packageName}@${packageVersion}`;
       const metadata = await retry(`npm metadata ${spec}`, args, () => json("npm", ["view", spec, "--json"], `npm metadata ${spec}`));
-      if (metadata.name !== args.packageName || metadata.version !== packageVersion) throw new Error(`npm version mismatch for ${spec}`);
+      if (metadata.name !== packageName || metadata.version !== packageVersion) throw new Error(`npm version mismatch for ${spec}`);
       if (!metadata.dist?.integrity?.startsWith("sha512-")) throw new Error(`npm registry integrity missing for ${spec}`);
-      if (!suffix) {
-        const expectedAliases = Object.fromEntries(TARGETS.map(([alias]) => [`@blade-ai/orca-${alias}`, `npm:@blade-ai/orca@${version}-${alias}`]));
+      if (packageName === "@blade-ai/risso" && packageVersion === version) {
+        const expectedAliases = Object.fromEntries(TARGETS.map(([alias]) => [`@blade-ai/risso-${alias}`, `npm:@blade-ai/risso@${version}-${alias}`]));
         // The registry does not keep key order (it returns keys by length, then bytes), so compare as a map.
         const aliases = metadata.optionalDependencies ?? {};
         const sameAliases = Object.keys(aliases).length === Object.keys(expectedAliases).length
           && Object.entries(expectedAliases).every(([alias, target]) => aliases[alias] === target);
         if (!sameAliases) throw new Error(`wrong optional-dependency aliases for ${spec}`);
+      }
+      if (packageName === "@blade-ai/orca" && metadata.dependencies?.["@blade-ai/risso"] !== version) {
+        throw new Error(`wrong Risso dependency pin for ${spec}`);
       }
       const fileName = await retry(`npm pack ${spec}`, args, () => run("npm", ["pack", spec, "--pack-destination", npmDir]));
       const tarball = path.join(npmDir, fileName.split(/\r?\n/).at(-1));
@@ -121,38 +131,50 @@ async function main() {
       if (!existsSync(releaseTarball) || digest(releaseTarball) !== digest(tarball)) {
         throw new Error(`GitHub/npm tarball mismatch for ${spec}`);
       }
-      packed.set(packageVersion, tarball);
+      packed.set(spec, tarball);
     }
 
     for (const [suffix, triple, binaryName, extension, helpers = []] of TARGETS) {
       const releaseExtract = path.join(tempDir, `release-${suffix}`);
+      const legacyExtract = path.join(tempDir, `legacy-${suffix}`);
       const npmExtract = path.join(tempDir, `npm-${suffix}`);
-      extract(path.join(tempDir, `orca-${triple}.${extension}`), releaseExtract, extension);
-      extract(packed.get(`${version}-${suffix}`), npmExtract, "tar.gz");
-      const releaseBinary = path.join(releaseExtract, binaryName);
-      const npmBinary = path.join(npmExtract, "package", "vendor", triple, "bin", binaryName);
-      if (!existsSync(npmBinary) || digest(releaseBinary) !== digest(npmBinary)) throw new Error(`package/archive binary mismatch for ${triple}`);
-      for (const helper of helpers) {
-        const releaseHelper = path.join(releaseExtract, helper);
-        const npmHelper = path.join(npmExtract, "package", "vendor", triple, "bin", helper);
-        if (!existsSync(releaseHelper) || !existsSync(npmHelper) || digest(releaseHelper) !== digest(npmHelper)) {
-          throw new Error(`package/archive helper mismatch for ${triple}: ${helper}`);
+      extract(path.join(tempDir, `risso-${triple}.${extension}`), releaseExtract, extension);
+      extract(path.join(tempDir, `orca-${triple}.${extension}`), legacyExtract, extension);
+      extract(packed.get(`@blade-ai/risso@${version}-${suffix}`), npmExtract, "tar.gz");
+      for (const member of [binaryName, ...helpers, "LICENSE"]) {
+        const releaseFile = path.join(releaseExtract, member);
+        const legacyFile = path.join(legacyExtract, member.replace(/^risso/, "orca"));
+        if (!existsSync(releaseFile) || !existsSync(legacyFile) || digest(releaseFile) !== digest(legacyFile)) {
+          throw new Error(`Risso/Orca archive member mismatch for ${triple}: ${member}`);
         }
-      }
-      if (helpers.length > 0 && !existsSync(path.join(releaseExtract, "LICENSE"))) {
-        throw new Error(`Windows bundle for ${triple} is missing LICENSE`);
+        if (member === "LICENSE") continue;
+        const npmFile = path.join(npmExtract, "package", "vendor", triple, "bin", member);
+        const kind = member === binaryName ? "binary" : "helper";
+        if (!existsSync(npmFile) || digest(releaseFile) !== digest(npmFile)) {
+          throw new Error(`package/archive ${kind} mismatch for ${triple}: ${member}`);
+        }
       }
     }
 
-    const installDir = path.join(tempDir, "install");
-    mkdirSync(installDir);
-    writeFileSync(path.join(installDir, "package.json"), `${JSON.stringify({ private: true }, null, 2)}\n`);
-    await retry(`npm install ${args.packageName}@${version}`, args, () => run("npm", ["install", "--save-exact", `${args.packageName}@${version}`], { cwd: installDir }));
-    const installed = JSON.parse(readFileSync(path.join(installDir, "node_modules", "@blade-ai", "orca", "package.json"), "utf8"));
-    if (installed.version !== version) throw new Error(`clean install resolved ${installed.version}, expected ${version}`);
-    const smoke = run(path.join(installDir, "node_modules", ".bin", args.bin), ["--version"], { cwd: installDir });
-    if (smoke !== `risso ${version}` && smoke !== `${args.bin} ${version}`) {
-      throw new Error(`Unexpected installed binary output: ${smoke}`);
+    const smokePackages = new Map([[args.packageName, args.bin]]);
+    for (const bin of ["risso", "orca"]) {
+      const packageName = `@blade-ai/${bin}`;
+      if (!smokePackages.has(packageName)) smokePackages.set(packageName, bin);
+    }
+    for (const [packageName, bin] of smokePackages) {
+      const installDir = path.join(tempDir, `install-${bin}`);
+      mkdirSync(installDir);
+      writeFileSync(path.join(installDir, "package.json"), '{"private":true}\n');
+      const spec = `${packageName}@${version}`;
+      await retry(`npm install ${spec}`, args, () => {
+        rmSync(path.join(installDir, "node_modules"), { recursive: true, force: true });
+        rmSync(path.join(installDir, "package-lock.json"), { force: true });
+        run("npm", ["install", "--ignore-scripts", "--save-exact", "--prefer-online", spec], { cwd: installDir });
+        const installed = JSON.parse(readFileSync(path.join(installDir, "node_modules", packageName, "package.json"), "utf8"));
+        if (installed.version !== version) throw new Error(`clean install resolved ${installed.version}, expected ${version}`);
+        const smoke = run(path.join(installDir, "node_modules", ".bin", bin), ["--version"], { cwd: installDir });
+        if (smoke !== `risso ${version}`) throw new Error(`Unexpected ${bin} version output: ${smoke}`);
+      });
     }
     console.log(`Published release verified: ${tag} ${tagSha}`);
   } finally {

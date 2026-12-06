@@ -4,9 +4,16 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://orcaagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/orca-social.png`;
 
-export const releaseVersion = "v0.5.34";
+export const releaseVersion = "v0.6.0";
 
 export const releases = [
+  {
+    version: "v0.6.0",
+    date: "2026-12-06",
+    title: "Orca is now Risso",
+    body: "Orca is now Risso; existing installs move over on first launch.",
+    url: "https://github.com/echoVic/risso/releases/tag/v0.6.0",
+  },
   {
     version: "v0.5.34",
     date: "2026-12-06",

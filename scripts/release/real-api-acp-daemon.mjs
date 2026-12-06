@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { sourceHome } from "./source-home.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
@@ -143,10 +144,10 @@ function messages(frames, kind = "agent_message_chunk") {
 
 async function main() {
   assert.notEqual(process.platform, "win32", "local ACP daemon is currently Unix-only");
-  const sourceHome = process.env.ORCA_HOME ?? path.join(os.homedir(), ".orca");
   let key = process.env.ORCA_API_KEY ?? process.env.DEEPSEEK_API_KEY;
-  if (!key && existsSync(path.join(sourceHome, "auth.json"))) {
-    key = JSON.parse(readFileSync(path.join(sourceHome, "auth.json"), "utf8")).DEEPSEEK_API_KEY;
+  const sourceAuth = path.join(sourceHome(), "auth.json");
+  if (!key && existsSync(sourceAuth)) {
+    key = JSON.parse(readFileSync(sourceAuth, "utf8")).DEEPSEEK_API_KEY;
   }
   assert.ok(key, "DeepSeek credential is required; missing credentials are not a pass");
   root = realpathSync(mkdtempSync("/tmp/orca-acp-acceptance-"));
@@ -156,7 +157,7 @@ async function main() {
   mkdirSync(cwd, { mode: 0o700 });
   writeFileSync(path.join(root, "ownership.json"), JSON.stringify({ purpose: "ACP acceptance", root, process: process.pid }), { mode: 0o600 });
   writeFileSync(path.join(home, "config.toml"), "update_check = false\nauto_memory = false\n", { mode: 0o600 });
-  const env = { ...process.env, ORCA_HOME: home, ORCA_API_KEY: key };
+  const env = { ...process.env, RISSO_HOME: home, ORCA_HOME: home, ORCA_API_KEY: key };
   const socket = path.join(root, "daemon.sock");
   const daemonArgs = ["--model", "deepseek-flash", "daemon", "--cwd", cwd, "--socket", socket];
   let daemon = start(daemonArgs, env);

@@ -634,6 +634,7 @@ assert.ok(push, "Windows CI must validate relevant main-branch pushes");
 for (const marker of [
   "branches: [main]",
   '"npm/orca/**"',
+  '"npm/risso/**"',
   '"install.ps1"',
   '"scripts/release/**"',
   '".github/workflows/release.yml"',
@@ -646,6 +647,7 @@ for (const marker of [
 }
 for (const marker of [
   '"npm/orca/**"',
+  '"npm/risso/**"',
   '"install.ps1"',
   '"scripts/release/**"',
   '".github/workflows/release.yml"',
@@ -670,6 +672,8 @@ for (const trigger of [linuxPullRequest[1], linuxPush[1]]) {
     '"crates/**"',
     '"tests/**"',
     '"terminal_bench/**"',
+    '"npm/orca/**"',
+    '"npm/risso/**"',
     '"scripts/**"',
     '".config/nextest.toml"',
     '".github/workflows/release.yml"',
@@ -1114,6 +1118,8 @@ assert.ok(
   "tag releases must verify successful main checks for the exact tagged commit",
 );
 for (const marker of [
+  "risso-windows-runner.exe",
+  "risso-windows-sandbox-setup.exe",
   "orca-windows-runner.exe",
   "orca-windows-sandbox-setup.exe",
   'Copy-Item "LICENSE"',
@@ -1121,14 +1127,20 @@ for (const marker of [
 ]) {
   assert.ok(releaseWorkflow.includes(marker), `release workflow must package ${marker}`);
 }
+const verifyReleaseWorkflow = readFileSync(path.join(repoRoot, ".github/workflows/verify-release.yml"), "utf8");
+for (const [source, label] of [[releaseWorkflow, "Release"], [verifyReleaseWorkflow, "Verify release"]]) {
+  for (const member of ["risso.exe", "risso-windows-runner.exe", "risso-windows-sandbox-setup.exe", "orca.exe", "orca-windows-runner.exe", "orca-windows-sandbox-setup.exe", "LICENSE"]) {
+    assert.ok(source.includes(`"${member}"`), `${label} must check Windows archive member ${member}`);
+  }
+}
 for (const marker of [
-  "orca-windows-runner.exe",
+  "risso-windows-sandbox-setup.exe",
   "orca-windows-sandbox-setup.exe",
   '"LICENSE"',
   "SetupSandbox",
   "RepairSandbox",
   "RemoveSandbox",
-  "echoVic/orca-agent",
+  "echoVic/risso",
 ]) {
   assert.ok(installerSource.includes(marker), `Windows installer must handle ${marker}`);
 }

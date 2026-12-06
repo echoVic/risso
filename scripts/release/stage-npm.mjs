@@ -13,52 +13,52 @@ const repoRoot = path.resolve(path.dirname(__filename), "..", "..");
 
 const TARGETS = [
   {
-    aliasName: "@blade-ai/orca-darwin-arm64",
+    aliasName: "@blade-ai/risso-darwin-arm64",
     versionSuffix: "darwin-arm64",
     targetTriple: "aarch64-apple-darwin",
     os: "darwin",
     cpu: "arm64"
   },
   {
-    aliasName: "@blade-ai/orca-darwin-x64",
+    aliasName: "@blade-ai/risso-darwin-x64",
     versionSuffix: "darwin-x64",
     targetTriple: "x86_64-apple-darwin",
     os: "darwin",
     cpu: "x64"
   },
   {
-    aliasName: "@blade-ai/orca-linux-arm64",
+    aliasName: "@blade-ai/risso-linux-arm64",
     versionSuffix: "linux-arm64",
     targetTriple: "aarch64-unknown-linux-gnu",
     os: "linux",
     cpu: "arm64"
   },
   {
-    aliasName: "@blade-ai/orca-linux-x64",
+    aliasName: "@blade-ai/risso-linux-x64",
     versionSuffix: "linux-x64",
     targetTriple: "x86_64-unknown-linux-gnu",
     os: "linux",
     cpu: "x64"
   },
   {
-    aliasName: "@blade-ai/orca-win32-arm64",
+    aliasName: "@blade-ai/risso-win32-arm64",
     versionSuffix: "win32-arm64",
     targetTriple: "aarch64-pc-windows-msvc",
     os: "win32",
     cpu: "arm64",
-    binaryName: "orca.exe",
+    binaryName: "risso.exe",
     archiveExtension: "zip",
-    helperNames: ["orca-windows-runner.exe", "orca-windows-sandbox-setup.exe"]
+    helperNames: ["risso-windows-runner.exe", "risso-windows-sandbox-setup.exe"]
   },
   {
-    aliasName: "@blade-ai/orca-win32-x64",
+    aliasName: "@blade-ai/risso-win32-x64",
     versionSuffix: "win32-x64",
     targetTriple: "x86_64-pc-windows-msvc",
     os: "win32",
     cpu: "x64",
-    binaryName: "orca.exe",
+    binaryName: "risso.exe",
     archiveExtension: "zip",
-    helperNames: ["orca-windows-runner.exe", "orca-windows-sandbox-setup.exe"]
+    helperNames: ["risso-windows-runner.exe", "risso-windows-sandbox-setup.exe"]
   }
 ];
 
@@ -123,10 +123,10 @@ function sha256(filePath) {
 }
 
 function findBinaryForTarget(artifactsDir, target) {
-  const binaryName = target.binaryName ?? "orca";
+  const binaryName = target.binaryName ?? "risso";
   const archiveExtension = target.archiveExtension ?? "tar.gz";
-  const directBinary = path.join(artifactsDir, `orca-${target.targetTriple}`, binaryName);
-  const archive = path.join(artifactsDir, `orca-${target.targetTriple}.${archiveExtension}`);
+  const directBinary = path.join(artifactsDir, `risso-${target.targetTriple}`, binaryName);
+  const archive = path.join(artifactsDir, `risso-${target.targetTriple}.${archiveExtension}`);
   const checksum = `${archive}.sha256`;
   for (const [filePath, label] of [
     [directBinary, "binary"],
@@ -141,7 +141,7 @@ function findBinaryForTarget(artifactsDir, target) {
   if (!/^[0-9a-f]{64}$/i.test(expectedArchiveHash) || expectedArchiveHash.toLowerCase() !== actualArchiveHash) {
     throw new Error(`Checksum mismatch for ${target.targetTriple}: expected ${expectedArchiveHash}, got ${actualArchiveHash}`);
   }
-  const tempDir = mkdtempSync(path.join(os.tmpdir(), `orca-${target.targetTriple}-`));
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), `risso-${target.targetTriple}-`));
   try {
     if (archiveExtension === "zip") {
       execFileSync("unzip", ["-q", archive, "-d", tempDir], { stdio: "inherit" });
@@ -149,7 +149,7 @@ function findBinaryForTarget(artifactsDir, target) {
       execFileSync("tar", ["-xzf", archive, "-C", tempDir], { stdio: "inherit" });
     }
     const extracted = path.join(tempDir, binaryName);
-    if (!existsSync(extracted)) throw new Error(`Archive ${archive} did not contain orca`);
+    if (!existsSync(extracted)) throw new Error(`Archive ${archive} did not contain ${binaryName}`);
     if (sha256(extracted) !== sha256(directBinary)) {
       throw new Error(`Package/archive binary mismatch for ${target.targetTriple}`);
     }
@@ -165,11 +165,11 @@ async function stagePlatformPackage(target, version, artifactsDir, stageRoot) {
   mkdirSync(vendorBin, { recursive: true });
 
   const binary = findBinaryForTarget(artifactsDir, target);
-  const dest = path.join(vendorBin, target.binaryName ?? "orca");
+  const dest = path.join(vendorBin, target.binaryName ?? "risso");
   copyFileSync(binary, dest);
   if (target.helperNames) {
-    const archive = path.join(artifactsDir, `orca-${target.targetTriple}.${target.archiveExtension}`);
-    const tempDir = mkdtempSync(path.join(os.tmpdir(), `orca-${target.targetTriple}-bundle-`));
+    const archive = path.join(artifactsDir, `risso-${target.targetTriple}.${target.archiveExtension}`);
+    const tempDir = mkdtempSync(path.join(os.tmpdir(), `risso-${target.targetTriple}-bundle-`));
     try {
       execFileSync("unzip", ["-q", archive, "-d", tempDir], { stdio: "inherit" });
       for (const helperName of target.helperNames) {
@@ -186,9 +186,9 @@ async function stagePlatformPackage(target, version, artifactsDir, stageRoot) {
   const template = readJson(path.join(repoRoot, "npm", "platform-package.json"));
   writeJson(path.join(packageDir, "package.json"), {
     ...template,
-    name: "@blade-ai/orca",
+    name: "@blade-ai/risso",
     version: `${version}-${target.versionSuffix}`,
-    description: `Native Orca binary for ${target.os}/${target.cpu}.`,
+    description: `Native Risso binary for ${target.os}/${target.cpu}.`,
     os: [target.os],
     cpu: [target.cpu]
   });
@@ -199,8 +199,8 @@ async function stagePlatformPackage(target, version, artifactsDir, stageRoot) {
 }
 
 async function stageMainPackage(version, stageRoot) {
-  const packageDir = path.join(stageRoot, "orca");
-  await cp(path.join(repoRoot, "npm", "orca"), packageDir, { recursive: true });
+  const packageDir = path.join(stageRoot, "risso");
+  await cp(path.join(repoRoot, "npm", "risso"), packageDir, { recursive: true });
   await cp(path.join(repoRoot, "README.md"), path.join(packageDir, "README.md"));
   copyFileSync(path.join(repoRoot, "LICENSE"), path.join(packageDir, "LICENSE"));
 
@@ -210,9 +210,21 @@ async function stageMainPackage(version, stageRoot) {
   packageJson.optionalDependencies = Object.fromEntries(
     TARGETS.map((target) => [
       target.aliasName,
-      `npm:@blade-ai/orca@${version}-${target.versionSuffix}`
+      `npm:@blade-ai/risso@${version}-${target.versionSuffix}`
     ])
   );
+  writeJson(packageJsonPath, packageJson);
+  return packageDir;
+}
+
+async function stageBridgePackage(version, stageRoot) {
+  const packageDir = path.join(stageRoot, "orca");
+  await cp(path.join(repoRoot, "npm", "orca"), packageDir, { recursive: true });
+  copyFileSync(path.join(repoRoot, "LICENSE"), path.join(packageDir, "LICENSE"));
+  const packageJsonPath = path.join(packageDir, "package.json");
+  const packageJson = readJson(packageJsonPath);
+  packageJson.version = version;
+  packageJson.dependencies["@blade-ai/risso"] = version;
   writeJson(packageJsonPath, packageJson);
   return packageDir;
 }
@@ -241,6 +253,7 @@ async function main() {
     packageDirs.push(await stagePlatformPackage(target, args.version, args.artifactsDir, stageRoot));
   }
   packageDirs.push(await stageMainPackage(args.version, stageRoot));
+  packageDirs.push(await stageBridgePackage(args.version, stageRoot));
 
   if (args.pack) {
     for (const packageDir of packageDirs) {

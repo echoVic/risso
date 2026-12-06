@@ -6,10 +6,10 @@ import os from "node:os";
 import path from "node:path";
 
 const TARGETS = {
-  "darwin:arm64": "orca-darwin-arm64",
-  "darwin:x64": "orca-darwin-x64",
-  "linux:arm64": "orca-linux-arm64",
-  "linux:x64": "orca-linux-x64"
+  "darwin:arm64": "risso-darwin-arm64",
+  "darwin:x64": "risso-darwin-x64",
+  "linux:arm64": "risso-linux-arm64",
+  "linux:x64": "risso-linux-x64"
 };
 
 function parseArgs(argv) {
@@ -69,7 +69,7 @@ async function main() {
     throw new Error(`Unsupported platform: ${targetKey}`);
   }
 
-  const mainPackageDir = path.join(args.stageDir, "orca");
+  const mainPackageDir = path.join(args.stageDir, "risso");
   const platformPackageDir = path.join(args.stageDir, targetPackage);
   ensurePackageExists(mainPackageDir, "main");
   ensurePackageExists(platformPackageDir, "platform");
@@ -83,7 +83,7 @@ async function main() {
   const platformPackageSpec = args.tarballsDir
     ? `file:${packageTarballPath(platformPackage.name, platformPackage.version, args.tarballsDir)}`
     : `file:${platformPackageDir}`;
-  const tempDir = mkdtempSync(path.join(os.tmpdir(), "orca-npm-smoke-"));
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "risso-npm-smoke-"));
   writeFileSync(path.join(tempDir, "package.json"), JSON.stringify({
     private: true,
     dependencies: {
@@ -101,7 +101,7 @@ async function main() {
     "node",
     [
       "--preserve-symlinks-main",
-      path.join(tempDir, "node_modules", ".bin", "orca"),
+      path.join(tempDir, "node_modules", ".bin", "risso"),
       "--version"
     ],
     {
@@ -110,7 +110,7 @@ async function main() {
     }
   ).trim();
 
-  if (output !== `risso ${args.version}` && output !== `orca ${args.version}`) {
+  if (output !== `risso ${args.version}`) {
     throw new Error(`Unexpected installed version output: ${output}`);
   }
 

@@ -2,9 +2,12 @@
 
 Run with: python3 -m unittest scripts/eval/test_repo_task.py
 """
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -15,6 +18,15 @@ NEXTEST_OUTPUT = """
         FAIL [   0.233s] (2/3) blade-deepseek::acp_daemon endpoint_is_private_singleton
         PASS [   0.101s] (3/3) orca-runtime server::tests::unit_level_test
 """
+
+
+class AuthHomeTest(unittest.TestCase):
+    def test_reads_auth_from_a_risso_only_home(self):
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}, clear=True):
+            risso = Path(home) / ".risso"
+            risso.mkdir()
+            (risso / "auth.json").write_text('{"DEEPSEEK_API_KEY":"fixture-key"}', encoding="utf-8")
+            self.assertEqual(repo_task.api_key(), "fixture-key")
 
 
 class NextestParsingTest(unittest.TestCase):

@@ -97,8 +97,15 @@ DEFAULT_SETUP_TIMEOUT_SEC = 900
 
 
 def _load_api_key() -> str:
-    """Read DEEPSEEK_API_KEY from ~/.orca/auth.json, fall back to env."""
-    auth_file = Path.home() / ".orca" / "auth.json"
+    """Read DEEPSEEK_API_KEY from the Risso or Orca home, fall back to env."""
+    override = os.environ.get("RISSO_HOME", os.environ.get("ORCA_HOME", ""))
+    home = Path.home() / ".risso"
+    legacy = home.with_name(".orca")
+    if override.strip():
+        home = Path(override)
+    elif not home.exists() and legacy.is_dir():
+        home = legacy
+    auth_file = home / "auth.json"
     if auth_file.exists():
         data = json.loads(auth_file.read_text())
         if key := data.get("DEEPSEEK_API_KEY"):

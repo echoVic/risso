@@ -1,5 +1,5 @@
 // Reproduces the npm wrapper's launch behavior against the locally-built
-// debug binary. Same mechanism as npm/orca/bin/orca.js:78 — spawn with
+// debug binary. Same mechanism as npm/risso/bin/risso.js — spawn with
 // stdio:"inherit" — which is what flips O_NONBLOCK onto the inherited tty
 // fds and triggers `os error 35` (EAGAIN) during resize redraw storms.
 //

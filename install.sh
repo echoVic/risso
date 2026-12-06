@@ -1,8 +1,10 @@
 #!/usr/bin/env sh
 set -eu
 
-ORCA_REPO="${ORCA_REPO:-echoVic/orca-agent}"
-ORCA_VERSION="${ORCA_VERSION:-latest}"
+repo="${RISSO_REPO-${ORCA_REPO-echoVic/risso}}"
+version="${RISSO_VERSION-${ORCA_VERSION-latest}}"
+# Both modes use the same prompt-free installer.
+non_interactive="${RISSO_NON_INTERACTIVE-${ORCA_NON_INTERACTIVE-}}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
 
 say() {
@@ -10,7 +12,7 @@ say() {
 }
 
 err() {
-  printf 'orca install: %s\n' "$*" >&2
+  printf 'risso install: %s\n' "$*" >&2
 }
 
 need_cmd() {
@@ -50,13 +52,17 @@ download() {
   out="$2"
 
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$url" -o "$out"
+    if curl -fsSL "$url" -o "$out"; then return 0; else status=$?; fi
+    [ "$status" -ne 22 ] || return 2
   elif command -v wget >/dev/null 2>&1; then
-    wget -q "$url" -O "$out"
+    if wget -q "$url" -O "$out"; then return 0; else status=$?; fi
+    [ "$status" -ne 8 ] || return 2
   else
     err "missing required command: curl or wget"
-    exit 1
+    return 1
   fi
+  err "download failed for $url (exit $status)"
+  return 1
 }
 
 sha256_file() {
@@ -72,14 +78,26 @@ sha256_file() {
 }
 
 version_path() {
-  if [ "$ORCA_VERSION" = "latest" ]; then
+  if [ "$version" = "latest" ]; then
     printf 'latest/download'
   else
-    case "$ORCA_VERSION" in
-      v*) printf 'download/%s' "$ORCA_VERSION" ;;
-      *) printf 'download/v%s' "$ORCA_VERSION" ;;
+    case "$version" in
+      v*) printf 'download/%s' "$version" ;;
+      *) printf 'download/v%s' "$version" ;;
     esac
   fi
+}
+
+replace_file() {
+  if [ -d "$2" ] && [ ! -L "$2" ]; then
+    err "cannot replace directory: $2"
+    return 1
+  fi
+  # Replace a symlink itself even when it points to a directory.
+  case "$target" in
+    *-apple-darwin) mv -fh "$1" "$2" ;;
+    *) mv -fT "$1" "$2" ;;
+  esac
 }
 
 main() {
@@ -89,22 +107,42 @@ main() {
   need_cmd mktemp
 
   target="$(detect_target)"
-  archive="orca-${target}.tar.gz"
-  checksum="${archive}.sha256"
+  binary=risso
+  archive="${binary}-${target}.tar.gz"
   release_path="$(version_path)"
-  base_url="https://github.com/${ORCA_REPO}/releases/${release_path}"
+  base_url="https://github.com/${repo}/releases/${release_path}"
   tmp_dir="$(mktemp -d)"
 
+  staged_binary=""
+  alias_dir=""
   cleanup() {
     rm -rf "$tmp_dir"
+    if [ -n "$staged_binary" ]; then rm -f "$staged_binary"; fi
+    if [ -n "$alias_dir" ]; then rm -rf "$alias_dir"; fi
   }
-  trap cleanup EXIT INT TERM
+  trap cleanup EXIT
+  trap 'exit 1' INT TERM
 
-  say "Installing Orca for ${target}"
+  say "Installing Risso for ${target}"
   say "Downloading ${base_url}/${archive}"
-
-  download "${base_url}/${archive}" "${tmp_dir}/${archive}"
-  download "${base_url}/${checksum}" "${tmp_dir}/${checksum}"
+  if download "${base_url}/${archive}" "${tmp_dir}/${archive}"; then
+    :
+  elif [ "$?" -eq 2 ]; then
+    binary=orca
+    archive="${binary}-${target}.tar.gz"
+    say "Downloading legacy archive ${base_url}/${archive}"
+    if ! download "${base_url}/${archive}" "${tmp_dir}/${archive}"; then
+      err "could not download ${archive}"
+      exit 1
+    fi
+  else
+    exit 1
+  fi
+  checksum="${archive}.sha256"
+  if ! download "${base_url}/${checksum}" "${tmp_dir}/${checksum}"; then
+    err "could not download ${checksum}"
+    exit 1
+  fi
 
   expected="$(awk '{print $1}' "${tmp_dir}/${checksum}")"
   actual="$(sha256_file "${tmp_dir}/${archive}")"
@@ -119,26 +157,42 @@ main() {
   mkdir -p "$INSTALL_DIR"
   tar -xzf "${tmp_dir}/${archive}" -C "$tmp_dir"
 
-  if [ ! -f "${tmp_dir}/orca" ]; then
-    err "archive did not contain orca binary"
+  if [ ! -f "${tmp_dir}/${binary}" ]; then
+    err "archive did not contain ${binary} binary"
     exit 1
   fi
 
-  install_path="${INSTALL_DIR}/orca"
-  mv "${tmp_dir}/orca" "$install_path"
-  chmod +x "$install_path"
+  install_path="${INSTALL_DIR}/${binary}"
+  staged_binary="$(mktemp "${INSTALL_DIR}/.${binary}.XXXXXX")"
+  cp "${tmp_dir}/${binary}" "$staged_binary"
+  chmod 755 "$staged_binary"
+  replace_file "$staged_binary" "$install_path"
+  staged_binary=""
+
+  if [ "$binary" = risso ] && [ "${RISSO_NO_ORCA_ALIAS-}" != 1 ]; then
+    alias_path="${INSTALL_DIR}/orca"
+    if [ -d "$alias_path" ] && [ ! -L "$alias_path" ]; then
+      err "skipping orca alias: ${alias_path} is a directory"
+    else
+      alias_dir="$(mktemp -d "${INSTALL_DIR}/.risso-alias.XXXXXX")"
+      ln -s risso "$alias_dir/orca"
+      replace_file "$alias_dir/orca" "$alias_path"
+    fi
+  fi
 
   say "Installed ${install_path}"
 
   case ":$PATH:" in
     *":$INSTALL_DIR:"*) ;;
     *)
-      say "Add ${INSTALL_DIR} to your PATH to run orca from any directory."
+      say "Add ${INSTALL_DIR} to your PATH to run ${binary} from any directory."
       ;;
   esac
 
-  if "$install_path" --version >/dev/null 2>&1; then
-    "$install_path" --version
+  if [ "$non_interactive" = 1 ]; then
+    "$install_path" --version </dev/null || :
+  else
+    "$install_path" --version || :
   fi
 }
 

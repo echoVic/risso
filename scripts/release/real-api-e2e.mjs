@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { sourceHome } from "./source-home.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import {
   copyFileSync,
@@ -184,8 +185,7 @@ function runGoalMode(args) {
   }
 
   const home = mkdtempSync(path.join(os.tmpdir(), "orca-goal-mode-e2e-"));
-  const sourceHome = process.env.ORCA_HOME ?? path.join(os.homedir(), ".orca");
-  const sourceAuthPath = path.join(sourceHome, "auth.json");
+  const sourceAuthPath = path.join(sourceHome(), "auth.json");
   if (existsSync(sourceAuthPath)) {
     copyFileSync(sourceAuthPath, path.join(home, "auth.json"));
   }
@@ -203,7 +203,7 @@ function runGoalMode(args) {
         "--max-budget",
         args.maxBudget,
       ],
-      { env: { ...process.env, ORCA_HOME: home }, timeoutMs: args.timeoutMs },
+      { env: { ...process.env, RISSO_HOME: home, ORCA_HOME: home }, timeoutMs: args.timeoutMs },
     );
     const lines = output.split(/\r?\n/);
     const scenarioLines = lines.filter((line) =>
@@ -405,8 +405,7 @@ function runHistoryReplay(args) {
   }
 
   const home = mkdtempSync(path.join(os.tmpdir(), "orca-history-replay-e2e-"));
-  const sourceHome = process.env.ORCA_HOME ?? path.join(os.homedir(), ".orca");
-  const sourceAuthPath = path.join(sourceHome, "auth.json");
+  const sourceAuthPath = path.join(sourceHome(), "auth.json");
   if (existsSync(sourceAuthPath)) {
     copyFileSync(sourceAuthPath, path.join(home, "auth.json"));
   }
@@ -476,7 +475,7 @@ function runHistoryReplay(args) {
         `Do not call tools or retry prior work. Reply with exactly: ${historyReplaySentinel}`,
       ],
       {
-        env: { ...process.env, ORCA_HOME: home },
+        env: { ...process.env, RISSO_HOME: home, ORCA_HOME: home },
         timeoutMs: args.timeoutMs,
       },
     );
@@ -512,7 +511,7 @@ function runHistoryReplay(args) {
       },
     });
     const inspectOutput = run(args.orcaBin, ["--mode", "server"], {
-      env: { ...process.env, ORCA_HOME: home },
+      env: { ...process.env, RISSO_HOME: home, ORCA_HOME: home },
       input: `${inspectRequest}\n`,
       stdio: ["pipe", "pipe", "pipe"],
       timeoutMs: args.timeoutMs,
@@ -558,7 +557,7 @@ function readStableThreadProjection(args, home, threadId, label) {
     },
   ];
   const output = run(args.orcaBin, ["--mode", "server"], {
-    env: { ...process.env, ORCA_HOME: home },
+    env: { ...process.env, RISSO_HOME: home, ORCA_HOME: home },
     input: `${requests.map((request) => JSON.stringify(request)).join("\n")}\n`,
     stdio: ["pipe", "pipe", "pipe"],
     timeoutMs: args.timeoutMs,
@@ -664,12 +663,11 @@ function runStableThreadIdentityResume(args) {
   }
 
   const home = mkdtempSync(path.join(os.tmpdir(), "orca-stable-thread-identity-e2e-"));
-  const sourceHome = process.env.ORCA_HOME ?? path.join(os.homedir(), ".orca");
-  const sourceAuthPath = path.join(sourceHome, "auth.json");
+  const sourceAuthPath = path.join(sourceHome(), "auth.json");
   if (existsSync(sourceAuthPath)) {
     copyFileSync(sourceAuthPath, path.join(home, "auth.json"));
   }
-  const env = { ...process.env, ORCA_HOME: home };
+  const env = { ...process.env, RISSO_HOME: home, ORCA_HOME: home };
 
   try {
     const firstOutput = run(

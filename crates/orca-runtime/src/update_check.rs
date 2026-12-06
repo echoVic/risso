@@ -31,7 +31,7 @@ pub enum UpdatePreflight {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UpdateAction {
     NpmGlobalLatest,
-    SwitchNpmPackage,
+    SwitchNpmPackage { version: String },
     StandaloneInstaller { install_dir: Option<PathBuf> },
 }
 
@@ -57,8 +57,8 @@ impl UpdateAction {
 
     fn command_for_os(&self, os: OperatingSystem) -> UpdateCommand {
         match self {
-            Self::NpmGlobalLatest => npm_update_command(os, false),
-            Self::SwitchNpmPackage => npm_update_command(os, true),
+            Self::NpmGlobalLatest => npm_update_command(os, "latest", false),
+            Self::SwitchNpmPackage { version } => npm_update_command(os, version, true),
             Self::StandaloneInstaller { install_dir } => {
                 standalone_update_command_for_os(install_dir.clone(), os)
             }
@@ -81,7 +81,9 @@ fn update_action_from_env_and_exe(
 ) -> UpdateAction {
     if brand::env_var_os_with("MANAGED_BY_NPM", &get_env).is_some() {
         if brand::env_var_os_with("NPM_BRIDGE", &get_env).is_some_and(|value| value == "1") {
-            UpdateAction::SwitchNpmPackage
+            UpdateAction::SwitchNpmPackage {
+                version: "latest".into(),
+            }
         } else {
             UpdateAction::NpmGlobalLatest
         }
@@ -167,8 +169,8 @@ fn windows_standalone_update_command(install_dir: Option<PathBuf>) -> UpdateComm
     }
 }
 
-fn npm_update_command(os: OperatingSystem, switch_package: bool) -> UpdateCommand {
-    let package = format!("{NPM_PACKAGE}@latest");
+fn npm_update_command(os: OperatingSystem, version: &str, switch_package: bool) -> UpdateCommand {
+    let package = format!("{NPM_PACKAGE}@{version}");
     let mut display = format!("npm install -g {package} --registry {NPM_REGISTRY}");
     if switch_package {
         display.push_str(&format!(" && npm uninstall -g {LEGACY_NPM_PACKAGE}"));
@@ -492,28 +494,47 @@ mod tests {
     #[test]
     fn bridge_installs_switch_packages() {
         let action = npm_bridge_action();
-        assert_eq!(action, UpdateAction::SwitchNpmPackage);
+        assert_eq!(
+            action,
+            UpdateAction::SwitchNpmPackage {
+                version: "latest".into()
+            }
+        );
+        assert!(
+            action
+                .command_display()
+                .contains("install -g @blade-ai/risso@latest")
+        );
+        let action = UpdateAction::SwitchNpmPackage {
+            version: "0.6.0-rc.1".into(),
+        };
         let display = action.command_display();
-        let install = display.find("install -g @blade-ai/risso@latest").unwrap();
+        let install = display
+            .find("install -g @blade-ai/risso@0.6.0-rc.1")
+            .unwrap();
         let uninstall = display.find("uninstall -g @blade-ai/orca").unwrap();
         assert!(install < uninstall);
         assert_eq!(
             action.command_for_os(OperatingSystem::Linux).args,
             [
                 "-c",
-                "npm install -g @blade-ai/risso@latest --registry https://registry.npmjs.org && npm uninstall -g @blade-ai/orca"
+                "npm install -g @blade-ai/risso@0.6.0-rc.1 --registry https://registry.npmjs.org && npm uninstall -g @blade-ai/orca"
             ]
         );
     }
 
     #[test]
     fn windows_npm_bridge_waits_and_uninstalls_only_after_successful_install() {
-        let command = npm_bridge_action().command_for_os(OperatingSystem::Windows);
+        let action = UpdateAction::SwitchNpmPackage {
+            version: "0.6.0-rc.1".into(),
+        };
+        let command = action.command_for_os(OperatingSystem::Windows);
+        assert!(command.display.contains("@blade-ai/risso@0.6.0-rc.1"));
         assert_eq!(command.program, "powershell.exe");
         let script = command.args.last().unwrap();
         let wait = script.find("Wait-Process -Id").unwrap();
         let install = script
-            .find("npm install -g '@blade-ai/risso@latest' --registry 'https://registry.npmjs.org'")
+            .find("npm install -g '@blade-ai/risso@0.6.0-rc.1' --registry 'https://registry.npmjs.org'")
             .unwrap();
         let uninstall = script
             .find("if ($LASTEXITCODE -eq 0) { npm uninstall -g '@blade-ai/orca' }")

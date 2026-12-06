@@ -1,13 +1,13 @@
 [CmdletBinding()]
 param(
-    [string]$Repo = $(if ($env:ORCA_REPO) { $env:ORCA_REPO } else { "echoVic/orca-agent" }),
-    [string]$Version = $(if ($env:ORCA_VERSION) { $env:ORCA_VERSION } else { "latest" }),
-    [string]$InstallDir = $(if ($env:INSTALL_DIR) { $env:INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\Orca\bin" }),
+    [string]$Repo = $(if ($null -ne $env:RISSO_REPO) { $env:RISSO_REPO } elseif ($null -ne $env:ORCA_REPO) { $env:ORCA_REPO } else { "echoVic/risso" }),
+    [string]$Version = $(if ($null -ne $env:RISSO_VERSION) { $env:RISSO_VERSION } elseif ($null -ne $env:ORCA_VERSION) { $env:ORCA_VERSION } else { "latest" }),
+    [string]$InstallDir = $env:INSTALL_DIR,
     [int]$WaitForPid = 0,
     [switch]$SetupSandbox,
     [switch]$RepairSandbox,
     [switch]$RemoveSandbox,
-    [switch]$NonInteractive
+    [switch]$NonInteractive = $(if ($null -ne $env:RISSO_NON_INTERACTIVE) { $env:RISSO_NON_INTERACTIVE -eq "1" } else { $env:ORCA_NON_INTERACTIVE -eq "1" })
 )
 
 $ErrorActionPreference = "Stop"
@@ -31,14 +31,39 @@ function Get-ReleasePath([string]$RequestedVersion) {
     return "download/v$RequestedVersion"
 }
 
-function Install-OrcaBinary([string]$Source, [string]$Destination) {
+function Resolve-RissoHome([string]$AccountHome) {
+    $override = if ($null -ne $env:RISSO_HOME) { $env:RISSO_HOME } else { $env:ORCA_HOME }
+    if (-not [string]::IsNullOrWhiteSpace($override)) { return $override }
+    $rissoHome = Join-Path $AccountHome ".risso"
+    if (Test-Path -LiteralPath $rissoHome) { return $rissoHome }
+    $legacyHome = Join-Path $AccountHome ".orca"
+    if (Test-Path -LiteralPath $legacyHome -PathType Container) { return $legacyHome }
+    return $rissoHome
+}
+
+function Resolve-InstallDir([string]$LocalAppData) {
+    $legacyDir = Join-Path $LocalAppData "Programs/Orca/bin"
+    if (Test-Path -LiteralPath (Join-Path $legacyDir "orca.exe") -PathType Leaf) { return $legacyDir }
+    return Join-Path $LocalAppData "Programs/Risso/bin"
+}
+
+function Install-OrcaBinary([string]$Source, [string]$Destination, [switch]$Alias) {
     $backup = "$Destination.previous"
     Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $Destination) {
         Move-Item -LiteralPath $Destination -Destination $backup -Force
     }
     try {
-        Move-Item -LiteralPath $Source -Destination $Destination -Force
+        if ($Alias) {
+            try {
+                New-Item -ItemType HardLink -Path $Destination -Target $Source -ErrorAction Stop | Out-Null
+            }
+            catch {
+                Copy-Item -LiteralPath $Source -Destination $Destination
+            }
+        } else {
+            Move-Item -LiteralPath $Source -Destination $Destination -Force
+        }
         Remove-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue
     }
     catch {
@@ -57,9 +82,12 @@ if (($SetupSandbox -and $RepairSandbox) -or ($SetupSandbox -and $RemoveSandbox) 
     throw "SetupSandbox, RepairSandbox, and RemoveSandbox are mutually exclusive"
 }
 
-$orcaHome = if ($env:ORCA_HOME) { $env:ORCA_HOME } else { Join-Path $env:USERPROFILE ".orca" }
-$stateDir = Join-Path $orcaHome "windows-capabilities"
-$setupHelperPath = Join-Path $InstallDir "orca-windows-sandbox-setup.exe"
+if (-not $InstallDir) { $InstallDir = Resolve-InstallDir $env:LOCALAPPDATA }
+$stateDir = Join-Path (Resolve-RissoHome $env:USERPROFILE) "windows-capabilities"
+$setupHelperPath = Join-Path $InstallDir "risso-windows-sandbox-setup.exe"
+if (-not (Test-Path -LiteralPath $setupHelperPath -PathType Leaf)) {
+    $setupHelperPath = Join-Path $InstallDir "orca-windows-sandbox-setup.exe"
+}
 
 if ($RemoveSandbox) {
     if (-not (Test-Path -LiteralPath $setupHelperPath -PathType Leaf)) {
@@ -93,19 +121,30 @@ if ($RemoveSandbox) {
 }
 
 $target = Get-OrcaTarget
-$archiveName = "orca-$target.zip"
-$checksumName = "$archiveName.sha256"
+$prefix = "risso"
+$archiveName = "$prefix-$target.zip"
 $releasePath = Get-ReleasePath $Version
 $baseUrl = "https://github.com/$Repo/releases/$releasePath"
-$tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("orca-install-" + [guid]::NewGuid().ToString("N"))
+$tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("risso-install-" + [guid]::NewGuid().ToString("N"))
 $archivePath = Join-Path $tempDir $archiveName
-$checksumPath = Join-Path $tempDir $checksumName
 $extractDir = Join-Path $tempDir "extract"
 
 New-Item -ItemType Directory -Path $tempDir | Out-Null
 try {
-    Write-Host "Installing Orca for $target"
-    Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/$archiveName" -OutFile $archivePath
+    Write-Host "Installing Risso for $target"
+    try {
+        Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/$archiveName" -OutFile $archivePath
+    }
+    catch {
+        if ($_.Exception.Response.StatusCode -ne 404) { throw }
+        $prefix = "orca"
+        $archiveName = "$prefix-$target.zip"
+        $archivePath = Join-Path $tempDir $archiveName
+        Write-Host "Downloading legacy archive $archiveName"
+        Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/$archiveName" -OutFile $archivePath
+    }
+    $checksumName = "$archiveName.sha256"
+    $checksumPath = Join-Path $tempDir $checksumName
     Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/$checksumName" -OutFile $checksumPath
 
     $expected = ((Get-Content -LiteralPath $checksumPath -Raw).Trim() -split "\s+")[0].ToLowerInvariant()
@@ -119,9 +158,9 @@ try {
 
     Expand-Archive -LiteralPath $archivePath -DestinationPath $extractDir -Force
     $bundleMembers = @(
-        "orca.exe",
-        "orca-windows-runner.exe",
-        "orca-windows-sandbox-setup.exe",
+        "$prefix.exe",
+        "$prefix-windows-runner.exe",
+        "$prefix-windows-sandbox-setup.exe",
         "LICENSE"
     )
     foreach ($member in $bundleMembers) {
@@ -137,11 +176,14 @@ try {
         $destinationPath = Join-Path $InstallDir $member
         Install-OrcaBinary $sourcePath $destinationPath
     }
-    $installPath = Join-Path $InstallDir "orca.exe"
+    $installPath = Join-Path $InstallDir "$prefix.exe"
+    if ($prefix -eq "risso" -and $env:RISSO_NO_ORCA_ALIAS -ne "1") {
+        Install-OrcaBinary $installPath (Join-Path $InstallDir "orca.exe") -Alias
+    }
     Write-Host "Installed $installPath and native Windows helpers"
 
     if ($SetupSandbox -or $RepairSandbox) {
-        $stateDir = Join-Path $orcaHome "windows-capabilities"
+        $setupHelperPath = Join-Path $InstallDir "$prefix-windows-sandbox-setup.exe"
         New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
         $setupRequest = @{
             version = 1
@@ -162,7 +204,7 @@ try {
 
     $pathEntries = $env:PATH -split ";"
     if ($pathEntries -notcontains $InstallDir) {
-        Write-Host "Add $InstallDir to PATH to run orca from any directory."
+        Write-Host "Add $InstallDir to PATH to run $prefix from any directory."
     }
     & $installPath --version
 }

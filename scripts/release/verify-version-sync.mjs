@@ -20,9 +20,12 @@ function capture(relative, pattern, label) {
 }
 
 const cargoVersion = capture("Cargo.toml", /^version\s*=\s*"([^"]+)"/m, "Cargo version");
+const bridge = JSON.parse(read("npm/orca/package.json"));
 const checks = [
   ["Cargo.lock root package", capture("Cargo.lock", /name = "orca-agent"\nversion = "([^"]+)"/, "Cargo.lock root version")],
-  ["npm/orca package", JSON.parse(read("npm/orca/package.json")).version],
+  ["npm/risso package", JSON.parse(read("npm/risso/package.json")).version],
+  ["npm/orca package", bridge.version],
+  ["npm/orca @blade-ai/risso pin", bridge.dependencies?.["@blade-ai/risso"]],
   ["site releaseVersion", capture("site/src/shared.ts", /releaseVersion = "v([^"]+)"/, "site releaseVersion")],
   ["site latest release entry", capture("site/src/shared.ts", /version: "v([^"]+)"/, "site latest release")],
 ];

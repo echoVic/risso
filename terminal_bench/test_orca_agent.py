@@ -625,6 +625,13 @@ class OrcaInstalledAgentTests(unittest.TestCase):
             self.assertEqual(json.loads(auth.read_text()), {"DEEPSEEK_API_KEY": "sk-test-key-178"})
             self.assertEqual(auth.stat().st_mode & 0o777, 0o600)
 
+    def test_load_api_key_reads_a_risso_only_home(self) -> None:
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}, clear=True):
+            risso = Path(home) / ".risso"
+            risso.mkdir()
+            (risso / "auth.json").write_text('{"DEEPSEEK_API_KEY":"fixture-key"}', encoding="utf-8")
+            self.assertEqual(orca_agent._load_api_key(), "fixture-key")
+
     def test_run_redacts_the_key_from_persisted_artifacts(self) -> None:
         leaked = 'tool output: DEEPSEEK_API_KEY=sk-test-key-178\n'
 

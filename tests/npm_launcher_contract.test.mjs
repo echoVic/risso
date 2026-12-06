@@ -1,14 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { signalDispositions } from "../npm/orca/bin/signals.js";
+import { signalDispositions } from "../npm/risso/bin/signals.js";
 
 const root = path.resolve(import.meta.dirname, "..");
-const packageRoot = path.join(root, "npm", "orca");
+const packageRoot = path.join(root, "npm", "risso");
 
 test("on macOS and Linux the launcher passes every stop signal on to the binary", () => {
   for (const platform of ["darwin", "linux"]) {
@@ -21,8 +21,8 @@ test("on macOS and Linux the launcher passes every stop signal on to the binary"
 });
 
 // On Windows child.kill() is TerminateProcess whatever the signal: passing
-// Ctrl+C on would end orca.exe before it can stop its run and exit with 130.
-// The console gives orca.exe the Ctrl+C itself; the launcher only stays up.
+// Ctrl+C on would end risso.exe before it can stop its run and exit with 130.
+// The console gives risso.exe the Ctrl+C itself; the launcher only stays up.
 test("on Windows the launcher leaves Ctrl+C to the binary and still passes SIGTERM on", () => {
   assert.deepEqual(signalDispositions("win32"), { SIGINT: "ignore", SIGTERM: "forward" });
 });
@@ -56,7 +56,7 @@ test(
         "aarch64-unknown-linux-gnu",
         "x86_64-unknown-linux-gnu",
       ]) {
-        const binary = path.join(installed, "vendor", triple, "bin", "orca");
+        const binary = path.join(installed, "vendor", triple, "bin", "risso");
         mkdirSync(path.dirname(binary), { recursive: true });
         writeFileSync(
           binary,
@@ -73,7 +73,7 @@ test(
         chmodSync(binary, 0o755);
       }
 
-      const launcher = spawn(process.execPath, [path.join(installed, "bin", "orca.js")], {
+      const launcher = spawn(process.execPath, [path.join(installed, "bin", "risso.js")], {
         stdio: ["ignore", "pipe", "inherit"],
       });
       let output = "";
@@ -113,16 +113,16 @@ test(
   { skip: process.platform === "win32" },
   async () => {
     const platformPackages = {
-      "darwin:arm64": ["@blade-ai/orca-darwin-arm64", "aarch64-apple-darwin"],
-      "darwin:x64": ["@blade-ai/orca-darwin-x64", "x86_64-apple-darwin"],
-      "linux:arm64": ["@blade-ai/orca-linux-arm64", "aarch64-unknown-linux-gnu"],
-      "linux:x64": ["@blade-ai/orca-linux-x64", "x86_64-unknown-linux-gnu"],
+      "darwin:arm64": ["@blade-ai/risso-darwin-arm64", "aarch64-apple-darwin"],
+      "darwin:x64": ["@blade-ai/risso-darwin-x64", "x86_64-apple-darwin"],
+      "linux:arm64": ["@blade-ai/risso-linux-arm64", "aarch64-unknown-linux-gnu"],
+      "linux:x64": ["@blade-ai/risso-linux-x64", "x86_64-unknown-linux-gnu"],
     };
     const [platformPackage, triple] = platformPackages[`${process.platform}:${process.arch}`];
     const project = mkdtempSync(path.join(os.tmpdir(), "orca-launcher-link-test-"));
     try {
       const modules = path.join(project, "node_modules");
-      const main = path.join(modules, "@blade-ai", "orca");
+      const main = path.join(modules, "@blade-ai", "risso");
       cpSync(path.join(packageRoot, "bin"), path.join(main, "bin"), { recursive: true });
       cpSync(path.join(packageRoot, "package.json"), path.join(main, "package.json"));
       const platform = path.join(modules, ...platformPackage.split("/"));
@@ -131,13 +131,16 @@ test(
         path.join(platform, "package.json"),
         JSON.stringify({ name: platformPackage, version: "0.0.0" }),
       );
-      const binary = path.join(platform, "vendor", triple, "bin", "orca");
+      const binary = path.join(platform, "vendor", triple, "bin", "risso");
       mkdirSync(path.dirname(binary), { recursive: true });
       writeFileSync(
         binary,
         [
           "#!/bin/sh",
           "trap 'echo got SIGINT; exit 130' INT",
+          'printf "%s\\n" "managed=$RISSO_MANAGED_BY_NPM/$ORCA_MANAGED_BY_NPM"',
+          'printf "%s\\n" "root=$RISSO_MANAGED_PACKAGE_ROOT" "legacy_root=$ORCA_MANAGED_PACKAGE_ROOT"',
+          'printf "%s\\n" "node=$RISSO_NODE_PATH/$ORCA_NODE_PATH"',
           "echo ready",
           "i=0",
           'while [ "$i" -lt 400 ]; do sleep 0.05; i=$((i + 1)); done',
@@ -146,12 +149,13 @@ test(
         ].join("\n"),
       );
       chmodSync(binary, 0o755);
-      const link = path.join(modules, ".bin", "orca");
+      const link = path.join(modules, ".bin", "risso");
       mkdirSync(path.dirname(link), { recursive: true });
-      symlinkSync(path.join("..", "@blade-ai", "orca", "bin", "orca.js"), link);
+      symlinkSync(path.join("..", "@blade-ai", "risso", "bin", "risso.js"), link);
 
       const launcher = spawn(process.execPath, ["--preserve-symlinks-main", link], {
         cwd: project,
+        env: { ...process.env, RISSO_NODE_PATH: "risso-node", ORCA_NODE_PATH: "orca-node" },
         stdio: ["ignore", "pipe", "pipe"],
       });
       let output = "";
@@ -181,6 +185,10 @@ test(
       launcher.kill("SIGINT");
       const { code, signal } = await exited;
 
+      assert.ok(output.includes("managed=1/1"));
+      assert.ok(output.includes(`root=${realpathSync(main)}\n`));
+      assert.ok(output.includes(`legacy_root=${realpathSync(main)}\n`));
+      assert.ok(output.includes("node=risso-node/risso-node"));
       assert.match(output, /got SIGINT/);
       assert.deepEqual({ code, signal }, { code: 130, signal: null });
     } finally {
