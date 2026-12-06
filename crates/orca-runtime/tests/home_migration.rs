@@ -167,6 +167,7 @@ fn pending_until_migrated_then_not_needed() {
 fn migrate_moves_links_rewrites_and_marks() {
     let account = account_home();
     let paths = fixture(account.path());
+    dismiss(&paths).unwrap();
     let config = fs::read(paths.from.join("config.toml")).unwrap();
     let history = fs::read(paths.from.join("history.jsonl")).unwrap();
     let transcript = fs::read(paths.from.join(SESSION_FILE)).unwrap();
@@ -206,6 +207,7 @@ fn migrate_moves_links_rewrites_and_marks() {
     assert_eq!(marker["state"], "done");
     assert!(marker["migratedAtMs"].as_u64().unwrap() >= marker["startedAtMs"].as_u64().unwrap());
     assert!(!paths.to.join(JOURNAL_FILE).exists());
+    assert!(!paths.to.join(DISMISSED_FILE).exists());
     assert_eq!(
         (report.sessions_rewritten, report.task_files_rewritten),
         (1, 1)

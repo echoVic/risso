@@ -68,8 +68,10 @@ pub struct Cli {
 enum Command {
     #[command(hide = true)]
     ComputerUseDriver,
-    /// Inspect local configuration, trust, and sandbox readiness without network access.
+    /// Inspect local configuration, trust, home migration, and sandbox readiness without network access.
     Doctor(DoctorArgs),
+    /// Move the default Orca home to Risso, repair it, or roll back the move.
+    Migrate(MigrateArgs),
     /// Inspect disk usage and optionally prune archived sessions.
     Storage(StorageArgs),
     /// Restore files and/or the conversation of a saved session to an earlier turn.
@@ -265,6 +267,31 @@ struct DoctorArgs {
 enum DoctorFormatArg {
     Json,
     Text,
+}
+
+#[derive(Debug, Parser)]
+struct MigrateArgs {
+    /// Proceed without asking for confirmation.
+    #[arg(long)]
+    yes: bool,
+
+    /// Preview the plan without changing either home.
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Move the home back to ~/.orca.
+    #[arg(long)]
+    rollback: bool,
+}
+
+impl From<MigrateArgs> for orca_runtime::command::migrate::MigrateRequest {
+    fn from(args: MigrateArgs) -> Self {
+        Self {
+            yes: args.yes,
+            dry_run: args.dry_run,
+            rollback: args.rollback,
+        }
+    }
 }
 
 #[derive(Debug, Parser)]
@@ -1346,6 +1373,7 @@ pub fn run() -> i32 {
                 },
             })
         }
+        Some(Command::Migrate(args)) => orca_runtime::command::migrate::run(args.into()),
         Some(Command::Exec(args)) => match args.into_request() {
             Ok(request) => orca_runtime::command::exec::run(request),
             Err(message) => {
@@ -1842,6 +1870,27 @@ mod tests {
             panic!("doctor");
         };
         assert!(args.online);
+    }
+
+    #[test]
+    fn migrate_flags_parse_into_request() {
+        for (flags, expected) in [
+            (&[][..], (false, false, false)),
+            (&["--dry-run"][..], (false, true, false)),
+            (&["--yes"][..], (true, false, false)),
+            (&["--rollback"][..], (false, false, true)),
+            (&["--rollback", "--dry-run"][..], (false, true, true)),
+        ] {
+            let mut cli =
+                Cli::try_parse_from(["orca", "migrate"].into_iter().chain(flags.iter().copied()))
+                    .unwrap();
+            cli.normalize_options().unwrap();
+            let Some(Command::Migrate(args)) = cli.command else {
+                panic!("migrate");
+            };
+            let request: orca_runtime::command::migrate::MigrateRequest = args.into();
+            assert_eq!((request.yes, request.dry_run, request.rollback), expected);
+        }
     }
 
     #[test]

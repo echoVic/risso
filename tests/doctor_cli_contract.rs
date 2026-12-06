@@ -4,13 +4,18 @@ use std::process::Command;
 use serde_json::Value;
 use tempfile::tempdir;
 
+fn doctor_command(home: &std::path::Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    command.env_remove("RISSO_HOME").env("ORCA_HOME", home);
+    command
+}
+
 fn run_doctor(
     home: &std::path::Path,
     cwd: &std::path::Path,
     extra: &[&str],
 ) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_orca"))
-        .env("ORCA_HOME", home)
+    doctor_command(home)
         .args(["doctor", "--cwd", cwd.to_str().expect("cwd is UTF-8")])
         .args(extra)
         .output()
@@ -40,6 +45,16 @@ fn doctor_is_a_real_read_only_command_with_stable_json() {
     assert_eq!(report["package"], "@blade-ai/orca");
     assert_eq!(report["website"], "https://orcaagent.dev");
     assert_eq!(report["cwd"]["requested"], cwd.to_str().unwrap());
+    let checks = report["checks"].as_array().unwrap();
+    let migration = checks
+        .windows(2)
+        .find(|pair| pair[0]["id"] == "folder-trust" && pair[1]["id"] == "home-migration")
+        .expect("home-migration follows folder-trust");
+    assert_eq!(migration[1]["status"], "pass");
+    assert_eq!(
+        migration[1]["detail"],
+        format!("home {} (set by ORCA_HOME)", home.display())
+    );
     assert!(
         report["checks"]
             .as_array()
@@ -71,8 +86,7 @@ fn doctor_redacts_environment_credentials_and_reports_their_source() {
     fs::create_dir_all(&cwd).unwrap();
     let secret = "sk-test-doctor-secret";
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
-        .env("ORCA_HOME", &home)
+    let output = doctor_command(&home)
         .env("ORCA_API_KEY", secret)
         .args(["doctor", "--cwd", cwd.to_str().unwrap(), "--format", "json"])
         .output()
@@ -266,8 +280,7 @@ fn doctor_json_shorthand_and_directory_alias_produce_the_stable_report() {
     let cwd = temp.path().join("workspace");
     fs::create_dir(&cwd).unwrap();
     let legacy = run_doctor(&home, &cwd, &["--format", "json"]);
-    let short = Command::new(env!("CARGO_BIN_EXE_orca"))
-        .env("ORCA_HOME", &home)
+    let short = doctor_command(&home)
         .args(["doctor", "--json", "--cd", cwd.to_str().unwrap()])
         .output()
         .unwrap();
@@ -326,8 +339,7 @@ fn doctor_online_reports_a_rejected_key_without_echoing_it() {
         Some(String::from_utf8_lossy(&request[..read]).into_owned())
     });
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
-        .env("ORCA_HOME", &home)
+    let output = doctor_command(&home)
         .env("ORCA_API_KEY", secret)
         .env("ORCA_BASE_URL", &base_url)
         .env("NO_PROXY", "127.0.0.1,localhost")

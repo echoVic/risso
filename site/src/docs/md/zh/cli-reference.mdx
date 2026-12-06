@@ -26,7 +26,8 @@ orca [OPTIONS] COMMAND
 
 | 命令 | 用途 |
 | --- | --- |
-| `orca doctor` | 检查本地配置、凭据、目录信任和沙箱就绪状态。 |
+| `orca doctor` | 检查本地配置、凭据、目录信任、数据目录迁移和沙箱就绪状态。 |
+| `orca migrate` | 把 Orca 的默认数据目录迁移到 Risso，也可修复或撤销迁移。 |
 | `orca storage` | 检查会话磁盘占用，预览或执行归档清理策略。 |
 | `orca exec` | 非交互执行任务，输出文本或 JSONL 事件。 |
 | `orca app-server` | 通过标准输入输出提供 JSON-RPC app 协议。 |
@@ -65,6 +66,7 @@ orca doctor [--cwd PATH] [--json | --format text|json] [--online]
 - 凭据是否存在及其来源（绝不输出凭据值）；
 - 生效模型和 endpoint 配置；
 - 最近的目录信任决策；
+- `home-migration` 检查，报告数据目录是否待迁移、迁移中断或已完成，以及是否需要修复；
 - 当前平台的沙箱后端。
 
 `--online` 会多一项 `credentials-online` 检查：用配置的 key 向配置的 endpoint
@@ -81,6 +83,27 @@ orca doctor
 orca doctor --cd ./project --json
 orca doctor --online
 ```
+
+## `orca migrate`
+
+```text
+orca migrate [--yes] [--dry-run] [--rollback]
+```
+
+命令会就地把 `~/.orca` 重命名为 `~/.risso`，在原路径创建指向新目录的链接，
+供旧版 Orca 使用，并更新已保存的会话和任务路径。显式设置 `RISSO_HOME` 或
+`ORCA_HOME` 时，继续使用指定的数据目录。
+
+用 `--dry-run` 预览迁移计划和需要更新的路径数量。在终端里运行时，命令会询问
+`Proceed? [y/N]`。用 `--yes` 跳过确认，也可在没有终端的情况下执行。加上
+`--rollback` 可把迁移过的默认数据目录移回 `~/.orca`，预览和确认方式相同。
+
+迁移中断后，再运行 `orca migrate` 即可继续。迁移完成后再次运行，也可以补建缺失的旧目录链接，
+并更新旧版 Orca 通过 `~/.orca` 写入的路径。如果两个目录都有数据，Risso 会使用 `~/.risso`，
+需要先处理目录冲突才能继续迁移。
+
+成功、预览、取消或无需操作时，退出码为 `0`；其他错误为 `1`；需要加 `--yes` 确认时为 `2`；
+需要先退出其他 Orca 或 Risso 进程时为 `3`。
 
 ## `orca storage`
 

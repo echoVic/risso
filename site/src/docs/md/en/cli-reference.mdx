@@ -27,7 +27,8 @@ as positional text. The visible root commands are:
 
 | Command | Purpose |
 | --- | --- |
-| `orca doctor` | Inspect local configuration, credentials, folder trust, and sandbox readiness. |
+| `orca doctor` | Inspect local configuration, credentials, folder trust, home migration, and sandbox readiness. |
+| `orca migrate` | Move the default Orca home to Risso, repair it, or roll back the move. |
 | `orca storage` | Inspect session disk usage and preview or apply archive retention. |
 | `orca exec` | Run a non-interactive task and emit text or JSONL events. |
 | `orca app-server` | Serve the JSON-RPC app protocol on stdio. |
@@ -69,7 +70,8 @@ the provider only with `--online`. It reports typed `pass`, `warn`, and
 - configuration syntax and source paths;
 - credential presence and source (never the credential value);
 - effective model and endpoint configuration;
-- the nearest folder-trust decision; and
+- the nearest folder-trust decision;
+- the `home-migration` check for a pending, interrupted, or completed home move, including any repair needed; and
 - the platform sandbox backend.
 
 `--online` adds a `credentials-online` check: one `GET /models` request to
@@ -90,6 +92,31 @@ orca doctor
 orca doctor --cd ./project --json
 orca doctor --online
 ```
+
+## `orca migrate`
+
+```text
+orca migrate [--yes] [--dry-run] [--rollback]
+```
+
+This command renames `~/.orca` to `~/.risso` in place, links `~/.orca` to
+the new location for older Orca versions, and updates stored session and task
+paths. An explicit `RISSO_HOME` or `ORCA_HOME` keeps your configured home in use.
+
+Use `--dry-run` to preview the plan and rewrite counts. In a terminal, the
+command asks `Proceed? [y/N]`. Use `--yes` to skip confirmation or run without
+a terminal. Add `--rollback` to move a migrated default home back to `~/.orca`
+with the same preview and confirmation options.
+
+Run `orca migrate` again to finish an interrupted operation. After a successful
+move, rerunning it also repairs a missing legacy link and updates any paths
+written through `~/.orca` by an older Orca version. If both home directories
+contain data, Risso uses `~/.risso` and asks you to resolve the conflict before
+migration can proceed.
+
+The exit code is `0` for success, preview, cancellation, or no work, `1` for
+other errors, `2` when confirmation requires `--yes`, and `3` when other Orca
+or Risso processes must be closed.
 
 ## `orca storage`
 

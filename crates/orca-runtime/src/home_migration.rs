@@ -446,6 +446,7 @@ fn finish(journal: &Journal) -> io::Result<()> {
     let marker = journal.to.join(MARKER_FILE);
     match journal.direction {
         MigrationDirection::Forward => {
+            optional(fs::remove_file(journal.to.join(DISMISSED_FILE)))?;
             let complete = Marker {
                 journal,
                 state: "done",

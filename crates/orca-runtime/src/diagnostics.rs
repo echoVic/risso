@@ -17,9 +17,15 @@ use orca_core::capability::{EnforcementState, SandboxEnforcementDecision};
 use orca_core::config::file::{self, ConfigOverrides, FileConfig};
 use orca_core::config::folder_trust::{self, TrustLevel};
 use orca_core::config::toml_text::crlf_to_lf;
+use orca_core::home::default_home_in;
 use orca_platform::host::HostPlatform;
 use orca_provider::key_check::{self, KeyCheck};
 use serde::Serialize;
+
+use crate::command::migrate::{
+    HOME_CONFLICT, default_paths, display_path, home_override, legacy_link_in_place, migration_date,
+};
+use crate::home_migration::{self, MARKER_FILE, MigrationStatus};
 
 pub const DOCTOR_SCHEMA_VERSION: u32 = 1;
 pub const CANONICAL_PACKAGE: &str = "@blade-ai/orca";
@@ -195,6 +201,8 @@ pub fn collect_doctor_with_version(
     checks.push(check_model(effective_cwd, config_is_usable));
     checks.push(check_pricing(effective_cwd, config_is_usable));
     checks.push(check_folder_trust(effective_cwd));
+    #[cfg(not(test))]
+    checks.push(check_home_migration());
     checks.push(check_sandbox(effective_cwd));
 
     DiagnosticReport {
@@ -470,6 +478,88 @@ fn check_folder_trust(cwd: &Path) -> DiagnosticCheck {
     }
 }
 
+const HOME_MIGRATION: &str = "home-migration";
+
+#[cfg(not(test))]
+fn check_home_migration() -> DiagnosticCheck {
+    let env = |name: &str| std::env::var_os(name);
+    if let Some(account_home) = dirs::home_dir() {
+        check_home_migration_in(&account_home, &env)
+    } else if let Some((name, home)) = home_override(&env) {
+        pass_check(
+            HOME_MIGRATION,
+            format!("home {} (set by {name})", home.display()),
+        )
+    } else {
+        warn_check(HOME_MIGRATION, "cannot resolve the account home", None)
+    }
+}
+
+pub fn check_home_migration_in(
+    account_home: &Path,
+    env: &dyn Fn(&str) -> Option<OsString>,
+) -> DiagnosticCheck {
+    if let Some((name, home)) = home_override(env) {
+        let home = display_path(account_home, &home);
+        return pass_check(HOME_MIGRATION, format!("home {home} (set by {name})"));
+    }
+    match home_migration::migration_status_in(account_home, env) {
+        MigrationStatus::Pending(_) | MigrationStatus::Dismissed(_) => warn_check(
+            HOME_MIGRATION,
+            "Orca data is still in ~/.orca; run `risso migrate`",
+            None,
+        ),
+        MigrationStatus::Incomplete { .. } => fail_check(
+            HOME_MIGRATION,
+            "a migration stopped part-way; run `risso migrate` to finish",
+            None,
+        ),
+        MigrationStatus::Conflict(_) => warn_check(HOME_MIGRATION, HOME_CONFLICT, None),
+        MigrationStatus::NotNeeded => {
+            let home = default_home_in(account_home);
+            if !home.join(MARKER_FILE).is_file() {
+                return pass_check(
+                    HOME_MIGRATION,
+                    format!("home {}", display_path(account_home, &home)),
+                );
+            }
+            let paths = default_paths(account_home);
+            if !legacy_link_in_place(&paths) {
+                return warn_check(
+                    HOME_MIGRATION,
+                    "~/.orca link is missing; Orca 0.5.x will not find your data. Run `risso migrate` to recreate it",
+                    None,
+                );
+            }
+            match home_migration::plan(&paths) {
+                Ok(plan) if plan.sessions_to_rewrite > 0 => warn_check(
+                    HOME_MIGRATION,
+                    format!(
+                        "{} sessions were recorded through ~/.orca by an older Orca; run `risso migrate` to update them",
+                        plan.sessions_to_rewrite
+                    ),
+                    None,
+                ),
+                Ok(_) => match migration_date(&home) {
+                    Ok(date) => {
+                        pass_check(HOME_MIGRATION, format!("migrated from ~/.orca on {date}"))
+                    }
+                    Err(_) => warn_check(
+                        HOME_MIGRATION,
+                        "cannot read the migration date from the home marker",
+                        None,
+                    ),
+                },
+                Err(_) => warn_check(
+                    HOME_MIGRATION,
+                    "cannot read the migration plan for ~/.risso",
+                    None,
+                ),
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 fn check_sandbox(cwd: &Path) -> DiagnosticCheck {
     let Some(home) = folder_trust::config_dir() else {
@@ -607,6 +697,136 @@ fn fail_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::migrate::tests::{account, add_session, no_processes, write_journal};
+    use crate::home_migration::{DISMISSED_FILE, MARKER_FILE, MigrationPaths, migrate};
+
+    fn no_home_env(_: &str) -> Option<OsString> {
+        None
+    }
+
+    #[test]
+    fn check_home_migration_defaults_to_risso_or_reports_an_override() {
+        let home = account();
+        let check = check_home_migration_in(home.path(), &no_home_env);
+        assert_eq!(check.id, "home-migration");
+        assert_eq!(check.status, DiagnosticStatus::Pass);
+        assert_eq!(check.detail, "home ~/.risso");
+
+        let legacy = home.path().join(".orca");
+        fs::create_dir(&legacy).unwrap();
+        let outside = account();
+        for (name, path, expected) in [
+            (
+                "RISSO_HOME",
+                home.path().join("custom"),
+                "home ~/custom (set by RISSO_HOME)".to_string(),
+            ),
+            (
+                "ORCA_HOME",
+                outside.path().join("custom"),
+                format!(
+                    "home {} (set by ORCA_HOME)",
+                    outside.path().join("custom").display()
+                ),
+            ),
+        ] {
+            let check = check_home_migration_in(home.path(), &|candidate| {
+                (candidate == name).then(|| path.clone().into_os_string())
+            });
+            assert_eq!(check.status, DiagnosticStatus::Pass);
+            assert_eq!(check.detail, expected);
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn check_home_migration_reports_pending_dismissed_and_conflict() {
+        let home = account();
+        let legacy = home.path().join(".orca");
+        fs::create_dir(&legacy).unwrap();
+        let detail = "Orca data is still in ~/.orca; run `risso migrate`";
+        for dismissed in [false, true] {
+            if dismissed {
+                fs::write(legacy.join(DISMISSED_FILE), b"").unwrap();
+            }
+            let check = check_home_migration_in(home.path(), &no_home_env);
+            assert_eq!(check.status, DiagnosticStatus::Warn);
+            assert_eq!(check.detail, detail);
+        }
+        let risso = home.path().join(".risso");
+        fs::create_dir(&risso).unwrap();
+        fs::write(risso.join("config.toml"), b"# Existing home").unwrap();
+        let check = check_home_migration_in(home.path(), &no_home_env);
+        assert_eq!(check.status, DiagnosticStatus::Warn);
+        assert_eq!(
+            check.detail,
+            "both ~/.orca and ~/.risso exist; Risso uses ~/.risso and leaves ~/.orca untouched"
+        );
+    }
+
+    #[test]
+    fn check_home_migration_reports_both_incomplete_directions_as_errors() {
+        for rollback in [false, true] {
+            let home = account();
+            write_journal(home.path(), rollback);
+            let check = check_home_migration_in(home.path(), &no_home_env);
+            assert_eq!(check.status, DiagnosticStatus::Fail);
+            assert_eq!(
+                check.detail,
+                "a migration stopped part-way; run `risso migrate` to finish"
+            );
+        }
+    }
+
+    #[test]
+    fn check_home_migration_reports_marker_date_legacy_rows_and_missing_link() {
+        let home = account();
+        let paths = MigrationPaths {
+            from: home.path().join(".orca"),
+            to: home.path().join(".risso"),
+        };
+        fs::create_dir(&paths.from).unwrap();
+        migrate(&paths, no_processes, &mut |_| {}).unwrap();
+        let marker = paths.to.join(MARKER_FILE);
+        let time = chrono::DateTime::parse_from_rfc3339("2026-12-06T23:30:00Z").unwrap();
+        fs::write(
+            &marker,
+            format!(r#"{{"migratedAtMs":{}}}"#, time.timestamp_millis()),
+        )
+        .unwrap();
+        let before = fs::read(&marker).unwrap();
+
+        let check = check_home_migration_in(home.path(), &no_home_env);
+        assert_eq!(check.status, DiagnosticStatus::Pass);
+        assert_eq!(
+            check.detail,
+            format!(
+                "migrated from ~/.orca on {}",
+                time.with_timezone(&chrono::Local).format("%Y-%m-%d")
+            )
+        );
+
+        add_session(&paths.from);
+        let check = check_home_migration_in(home.path(), &no_home_env);
+        assert_eq!(check.status, DiagnosticStatus::Warn);
+        assert_eq!(
+            check.detail,
+            "1 sessions were recorded through ~/.orca by an older Orca; run `risso migrate` to update them"
+        );
+
+        #[cfg(unix)]
+        fs::remove_file(&paths.from).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(&paths.from).unwrap();
+        let check = check_home_migration_in(home.path(), &no_home_env);
+        assert_eq!(check.status, DiagnosticStatus::Warn);
+        assert_eq!(
+            check.detail,
+            "~/.orca link is missing; Orca 0.5.x will not find your data. Run `risso migrate` to recreate it"
+        );
+        assert!(!paths.from.exists());
+        assert_eq!(fs::read(marker).unwrap(), before);
+    }
 
     #[test]
     fn credentials_choose_the_first_non_empty_environment_key() {
