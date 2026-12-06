@@ -1,27 +1,39 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { createServer } from "node:http";
-import { spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { once } from "node:events";
 import test from "node:test";
 
 const root = path.resolve(import.meta.dirname, "..");
 const installScript = path.join(root, "install.sh");
-const scratchRoot = "/Users/qingyun/Library/Caches/risso-verify/task9-fix1";
-const target = "aarch64-apple-darwin";
+const kernel = execFileSync("uname", ["-s"], { encoding: "utf8" }).trim();
+const machine = execFileSync("uname", ["-m"], { encoding: "utf8" }).trim();
+const osPart = { Darwin: "apple-darwin", Linux: "unknown-linux-gnu" }[kernel];
+const archPart = { arm64: "aarch64", aarch64: "aarch64", x86_64: "x86_64", amd64: "x86_64" }[machine];
+assert.ok(osPart, `unsupported operating system: ${kernel}`);
+assert.ok(archPart, `unsupported architecture: ${machine}`);
+const target = `${archPart}-${osPart}`;
 const version = "v0.6.0";
+
+function findCommand(command) {
+  const resolved = execFileSync("/bin/sh", ["-c", 'command -v "$1" || :', "sh", command], { encoding: "utf8" }).trim();
+  return resolved && path.resolve(resolved);
+}
 
 function archiveFixture(directory, binary, filename) {
   const stage = path.join(directory, `${binary}-stage`);
@@ -38,34 +50,32 @@ function archiveFixture(directory, binary, filename) {
   writeFileSync(`${archive}.sha256`, `${digest}  ${filename}\n`);
 }
 
-function writeWrapper(directory, tool, serverBase, realTool) {
+function writeWrapper(directory, tool) {
   const wrapper = path.join(directory, tool);
   writeFileSync(
     wrapper,
     `#!/bin/sh
 set -eu
-rewritten=""
-for argument in "$@"; do
+for argument do
   case "$argument" in
-    https://github.com/*) argument="${serverBase}\${argument#https://github.com}" ;;
+    https://github.com/*) argument="$RISSO_TEST_SERVER\${argument#https://github.com}" ;;
   esac
-  if [ -n "$rewritten" ]; then rewritten="$rewritten\n"; fi
-  rewritten="$rewritten$argument"
+  set -- "$@" "$argument"
+  shift
 done
-exec ${realTool} $(printf '%s\\n' "$rewritten")
+exec "$RISSO_TEST_DOWNLOADER" "$@"
 `,
   );
   chmodSync(wrapper, 0o755);
 }
 
-function makeSystemPath(directory, includeWget) {
+function makeSystemPath(directory) {
   mkdirSync(directory, { recursive: true });
-  const commands = ["uname", "tar", "awk", "mktemp", "shasum", "sha256sum", "mkdir", "rm", "cp", "chmod", "ln", "mv", "cat"];
+  const commands = ["uname", "tar", "gzip", "awk", "mktemp", "shasum", "sha256sum", "mkdir", "rm", "cp", "chmod", "ln", "mv", "cat"];
   for (const command of commands) {
-    const source = ["/usr/bin", "/bin", "/opt/homebrew/bin"].map((prefix) => path.join(prefix, command)).find(existsSync);
+    const source = findCommand(command);
     if (source) symlinkSync(source, path.join(directory, command));
   }
-  if (includeWget) symlinkSync("/opt/homebrew/bin/wget", path.join(directory, "wget"));
 }
 
 async function startServer(fixtureDir, mode) {
@@ -100,7 +110,7 @@ async function startServer(fixtureDir, mode) {
   return { server, requests, base: `http://127.0.0.1:${address.port}` };
 }
 
-function runInstall({ wrapperDir, systemDir, home, installDir, base, extraEnv = {} }) {
+function runInstall({ wrapperDir, systemDir, home, installDir, base, toolPath, extraEnv = {} }) {
   const pathValue = `${wrapperDir}:${systemDir}`;
   return new Promise((resolve, reject) => {
     const child = spawn("/bin/sh", [installScript], {
@@ -109,11 +119,13 @@ function runInstall({ wrapperDir, systemDir, home, installDir, base, extraEnv = 
         ...process.env,
         NODE_OPTIONS: undefined,
         HOME: home,
+        TMPDIR: path.dirname(home),
         INSTALL_DIR: installDir,
         RISSO_VERSION: version,
         RISSO_NON_INTERACTIVE: "1",
         PATH: pathValue,
         RISSO_TEST_SERVER: base,
+        RISSO_TEST_DOWNLOADER: toolPath,
         ...extraEnv,
       },
     });
@@ -133,11 +145,8 @@ function assertInstalled(directory, name) {
 }
 
 async function runCases(t, tool) {
-  const toolPath = tool === "curl" ? "/usr/bin/curl" : "/opt/homebrew/bin/wget";
-  if (!existsSync(toolPath)) {
-    t.skip(`${tool} is not installed`);
-    return;
-  }
+  const toolPath = findCommand(tool);
+  if (tool === "curl") assert.ok(toolPath, "curl is required for the installer contract");
   const scenarios = [
     "modern archive installs risso and relative orca alias",
     "404 falls back to the legacy orca archive",
@@ -148,8 +157,8 @@ async function runCases(t, tool) {
     "RISSO_NO_ORCA_ALIAS disables the alias",
   ];
   for (const scenario of scenarios) {
-    await t.test(`${tool}: ${scenario}`, async () => {
-      const testDir = mkdtempSync(path.join(scratchRoot, `install-${tool}-`));
+    await t.test(`${tool}: ${scenario}`, { skip: !toolPath && "wget is not installed" }, async () => {
+      const testDir = realpathSync(mkdtempSync(path.join(os.tmpdir(), `install-${tool}-`)));
       const fixtureDir = path.join(testDir, "fixtures");
       const wrapperDir = path.join(testDir, "bin");
       const systemDir = path.join(testDir, "system");
@@ -157,7 +166,7 @@ async function runCases(t, tool) {
       const installDir = path.join(testDir, "install");
       mkdirSync(fixtureDir, { recursive: true });
       mkdirSync(wrapperDir, { recursive: true });
-      makeSystemPath(systemDir, tool === "wget");
+      makeSystemPath(systemDir);
       mkdirSync(home, { recursive: true });
       mkdirSync(installDir, { recursive: true });
       archiveFixture(fixtureDir, "risso", `risso-${target}.tar.gz`);
@@ -165,7 +174,7 @@ async function runCases(t, tool) {
       const mode = scenario.includes("404") ? "404" : scenario.includes("500") ? "500" : "200";
       const serverInfo = scenario.includes("connection refused") ? null : await startServer(fixtureDir, mode);
       const base = serverInfo?.base ?? "http://127.0.0.1:1";
-      writeWrapper(wrapperDir, tool, base, toolPath);
+      writeWrapper(wrapperDir, tool);
       try {
         if (scenario.includes("regular orca")) writeFileSync(path.join(installDir, "orca"), "old\n");
         if (scenario.includes("orca directory")) mkdirSync(path.join(installDir, "orca"));
@@ -175,11 +184,13 @@ async function runCases(t, tool) {
           home,
           installDir,
           base,
+          toolPath,
           extraEnv: scenario.includes("NO_ORCA") ? { RISSO_NO_ORCA_ALIAS: "1" } : {},
         });
         if (scenario.includes("modern archive") || scenario.includes("regular orca")) {
           assert.equal(result.status, 0, result.output);
           assertInstalled(installDir, "risso");
+          assert.equal(readlinkSync(path.join(installDir, "orca")), "risso");
           assert.equal(realpathSync(path.join(installDir, "orca")), realpathSync(path.join(installDir, "risso")));
           assert.equal(readFileSync(path.join(installDir, "orca"), "utf8"), readFileSync(path.join(installDir, "risso"), "utf8"));
         } else if (scenario.includes("404")) {
