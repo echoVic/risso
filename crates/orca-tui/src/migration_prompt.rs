@@ -732,7 +732,7 @@ mod tests {
         assert!(text.contains("> 1. Migrate now"));
         assert!(text.contains("  2. Remind me next time"));
         assert!(text.contains("  3. Don't ask again (run `risso migrate` any time)"));
-        assert!(text.lines().all(|line| !line.contains('\n')));
+        assert!(!text.replace("\r\n", "").contains('\n'));
         assert!(text.contains("\r\n"));
     }
 
@@ -756,6 +756,7 @@ mod tests {
         assert!(text.contains("▸ Update the session index"));
         assert!(text.contains("812/1630"));
         assert!(!text.contains("Switch npm package"));
+        assert!(!text.replace("\r\n", "").contains('\n'));
     }
 
     #[test]
@@ -763,11 +764,9 @@ mod tests {
         let view = ProgressView::new(true);
         let mut out = Vec::new();
         write_progress(&mut out, Path::new("~/.orca"), Path::new("~/.risso"), &view).unwrap();
-        assert!(
-            String::from_utf8(out)
-                .unwrap()
-                .contains("Switch npm package to @blade-ai/risso")
-        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Switch npm package to @blade-ai/risso"));
+        assert!(!text.replace("\r\n", "").contains('\n'));
     }
 
     #[test]
@@ -791,6 +790,7 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("4182  orca"));
         assert!(text.contains("press r to retry or l to do it later"));
+        assert!(!text.replace("\r\n", "").contains('\n'));
     }
 
     #[test]
@@ -818,6 +818,7 @@ mod tests {
         assert!(text.contains("Warning: could not link ~/.orca to ~/.risso"));
         assert!(!text.contains("/account/"));
         assert!(!text.contains("0/0"));
+        assert!(!text.replace("\r\n", "").contains('\n'));
     }
 
     #[test]
@@ -831,6 +832,7 @@ mod tests {
         assert!(text.contains("Move ~/.risso to ~/.orca"));
         assert!(!text.contains("Link ~/."));
         assert!(!text.contains("Switch npm package"));
+        assert!(!text.replace("\r\n", "").contains('\n'));
     }
 
     #[test]

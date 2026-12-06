@@ -18,10 +18,18 @@ case "$ORCA" in
   */*) ORCA=$(cd "$(dirname "$ORCA")" && pwd -P)/$(basename "$ORCA") ;;
 esac
 
-# Isolated Orca state: never touch the developer's (or CI runner's) ~/.orca.
-# LIVE runs use the real ~/.orca (or an explicit ORCA_HOME) so a logged-in
-# configuration can reach the provider.
-if [ "${LIVE:-0}" != "1" ] && [ -z "${ORCA_HOME:-}" ]; then
+# LIVE runs need the logged-in configuration. Pin its home to suppress the
+# startup migration offer before the test sends any keystrokes.
+# UI-only runs use a temporary home unless ORCA_HOME is supplied.
+if [ "${LIVE:-0}" = "1" ]; then
+  if [ -z "${RISSO_HOME:-}" ] && [ -z "${ORCA_HOME:-}" ]; then
+    if [ -d "$HOME/.risso" ]; then
+      export ORCA_HOME="$HOME/.risso"
+    else
+      export ORCA_HOME="$HOME/.orca"
+    fi
+  fi
+elif [ -z "${ORCA_HOME:-}" ]; then
   ORCA_HOME=$(mktemp -d "${TMPDIR:-/tmp}/orca-e2e-home.XXXXXX")
   export ORCA_HOME
   ORCA_E2E_HOME_CREATED=1
