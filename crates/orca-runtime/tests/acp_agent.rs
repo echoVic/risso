@@ -57,7 +57,7 @@ impl OrcaHomeGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let home = tempfile::tempdir().expect("create temporary ORCA_HOME");
-        let risso_home = orca_core::home::TestRissoHomeGuard::new();
+        let risso_home = orca_core::home::TestRissoHomeGuard::clear();
         let previous = std::env::var_os("ORCA_HOME");
         // This guard serializes environment mutation until the host shuts down.
         unsafe {

@@ -162,7 +162,7 @@ pub(crate) fn isolated_test_orca_home() -> &'static std::path::Path {
     let home = isolated_test_orca_home_dir();
     static RISSO_HOME_TEST_GUARD: std::sync::OnceLock<orca_core::home::TestRissoHomeGuard> =
         std::sync::OnceLock::new();
-    RISSO_HOME_TEST_GUARD.get_or_init(orca_core::home::TestRissoHomeGuard::new);
+    RISSO_HOME_TEST_GUARD.get_or_init(orca_core::home::TestRissoHomeGuard::clear);
     // edition 2024: set_var is unsafe.
     unsafe {
         std::env::set_var("ORCA_HOME", home);

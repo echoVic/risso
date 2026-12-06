@@ -14,7 +14,7 @@ struct ProcessOrcaHomeGuard {
 impl ProcessOrcaHomeGuard {
     fn new() -> Self {
         let lock = ORCA_HOME_LOCK.lock().expect("ORCA_HOME lock");
-        let risso_home = orca_core::home::TestRissoHomeGuard::new();
+        let risso_home = orca_core::home::TestRissoHomeGuard::clear();
         Self {
             _risso_home: risso_home,
             _lock: lock,

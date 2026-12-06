@@ -137,7 +137,7 @@ pub struct TestRissoHomeGuard {
 
 #[cfg(any(test, feature = "test-utils"))]
 impl TestRissoHomeGuard {
-    pub fn new() -> Self {
+    pub fn clear() -> Self {
         let original = std::env::var_os(RISSO_HOME_ENV);
         unsafe { std::env::remove_var(RISSO_HOME_ENV) };
         Self { original }

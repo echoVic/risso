@@ -766,7 +766,7 @@ mod tests {
 
     fn lock_effective_config_env() -> EffectiveConfigEnvGuard {
         EffectiveConfigEnvGuard {
-            _risso_home: crate::home::TestRissoHomeGuard::new(),
+            _risso_home: crate::home::TestRissoHomeGuard::clear(),
             _lock: EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap(),
         }
     }

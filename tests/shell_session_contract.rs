@@ -40,7 +40,7 @@ impl WindowsSandboxTestHome {
             .prefix("orca-shell-session-contract-")
             .tempdir()
             .expect("create isolated ORCA_HOME");
-        let risso_home = orca_core::home::TestRissoHomeGuard::new();
+        let risso_home = orca_core::home::TestRissoHomeGuard::clear();
         let previous_home = std::env::var_os("ORCA_HOME");
         unsafe { std::env::set_var("ORCA_HOME", home.path()) };
         orca_windows_sandbox::CapabilityStore::new(home.path().join("windows-capabilities"))

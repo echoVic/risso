@@ -39,7 +39,7 @@ struct OrcaHomeGuard {
 impl OrcaHomeGuard {
     fn new(home: &std::path::Path) -> Self {
         let lock = ORCA_HOME_TEST_LOCK.lock().unwrap();
-        let risso_home = orca_core::home::TestRissoHomeGuard::new();
+        let risso_home = orca_core::home::TestRissoHomeGuard::clear();
         let previous = std::env::var_os("ORCA_HOME");
         unsafe { std::env::set_var("ORCA_HOME", home) };
         Self {

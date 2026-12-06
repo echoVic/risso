@@ -8238,7 +8238,7 @@ fn test_home_uses_the_same_directory_as_runtime_startup() {
 fn isolated_orca_home() -> &'static std::path::Path {
     let home = orca_core::home::process_temp_home();
     static RISSO_HOME_TEST_GUARD: OnceLock<orca_core::home::TestRissoHomeGuard> = OnceLock::new();
-    RISSO_HOME_TEST_GUARD.get_or_init(orca_core::home::TestRissoHomeGuard::new);
+    RISSO_HOME_TEST_GUARD.get_or_init(orca_core::home::TestRissoHomeGuard::clear);
     ORCA_HOME_TEST_HOME.get_or_init(|| {
         // A host can start before test_config, concurrently adopting the core
         // test fallback as ORCA_HOME. Publish that same directory here rather

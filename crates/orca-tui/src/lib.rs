@@ -404,7 +404,7 @@ pub(crate) mod test_support {
         let lock = PROCESS_ENV_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let risso_home = orca_core::home::TestRissoHomeGuard::new();
+        let risso_home = orca_core::home::TestRissoHomeGuard::clear();
         ProcessEnvGuard {
             _risso_home: risso_home,
             _lock: lock,
