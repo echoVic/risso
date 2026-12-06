@@ -394,14 +394,24 @@ pub(crate) mod test_support {
 
     static PROCESS_ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    pub(crate) fn lock_process_env() -> MutexGuard<'static, ()> {
-        PROCESS_ENV_LOCK
+    pub(crate) struct ProcessEnvGuard {
+        _lock: MutexGuard<'static, ()>,
+        _risso_home: orca_core::home::TestRissoHomeGuard,
+    }
+
+    pub(crate) fn lock_process_env() -> ProcessEnvGuard {
+        let lock = PROCESS_ENV_LOCK
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let risso_home = orca_core::home::TestRissoHomeGuard::new();
+        ProcessEnvGuard {
+            _lock: lock,
+            _risso_home: risso_home,
+        }
     }
 
     pub(crate) struct OrcaHomeGuard {
-        _lock: MutexGuard<'static, ()>,
+        _lock: ProcessEnvGuard,
         home: tempfile::TempDir,
         previous: Option<OsString>,
     }

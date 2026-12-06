@@ -11,6 +11,7 @@ static ORCA_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// reading or mutating ORCA_HOME.
 fn with_process_orca_home<T>(home: &Path, run: impl FnOnce() -> T) -> T {
     let _guard = ORCA_HOME_LOCK.lock().expect("ORCA_HOME lock");
+    let _risso_home = orca_core::home::TestRissoHomeGuard::new();
     let previous = std::env::var_os("ORCA_HOME");
     unsafe {
         std::env::set_var("ORCA_HOME", home);

@@ -758,6 +758,18 @@ mod tests {
     // Shared with the `home` tests: both change the process-wide `ORCA_HOME`.
     use crate::home::ENV_LOCK as EFFECTIVE_CONFIG_ENV_LOCK;
 
+    struct EffectiveConfigEnvGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        _risso_home: crate::home::TestRissoHomeGuard,
+    }
+
+    fn lock_effective_config_env() -> EffectiveConfigEnvGuard {
+        EffectiveConfigEnvGuard {
+            _lock: EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap(),
+            _risso_home: crate::home::TestRissoHomeGuard::new(),
+        }
+    }
+
     /// Runs `test` with `ORCA_BASE_URL` set to `value` and the legacy
     /// `DEEPSEEK_BASE_URL` cleared, restoring both afterwards.
     fn with_base_url_env<T>(value: &str, test: impl FnOnce() -> T) -> T {
@@ -779,7 +791,7 @@ mod tests {
                 }
             }
         }
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let _restore = Restore {
             orca: std::env::var("ORCA_BASE_URL").ok(),
             deepseek: std::env::var("DEEPSEEK_BASE_URL").ok(),
@@ -918,7 +930,7 @@ mod tests {
 
     #[test]
     fn effective_config_applies_file_environment_and_cli_in_order() {
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("config.toml"), "model = 'file-model'\n").unwrap();
         unsafe {
@@ -959,7 +971,7 @@ mod tests {
             }
         }
 
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let names = ["RISSO_MODEL", "ORCA_MODEL", "DEEPSEEK_MODEL"];
         let _restore = Restore(names.map(|name| (name, std::env::var_os(name))));
         for (name, value) in names.into_iter().zip(["a", "b", "c"]) {
@@ -975,7 +987,7 @@ mod tests {
 
     #[test]
     fn effective_config_rejects_invalid_environment_mode() {
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let temp = tempfile::tempdir().unwrap();
         unsafe {
             std::env::set_var("ORCA_HOME", temp.path());
@@ -2790,7 +2802,7 @@ workflowKeywordTriggerEnabled = true
 
     #[test]
     fn persist_user_model_settings_writes_values_preserving_other_keys() {
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let temp = tempfile::tempdir().unwrap();
         unsafe {
             std::env::set_var(ORCA_HOME_ENV, temp.path());
@@ -2819,7 +2831,7 @@ workflowKeywordTriggerEnabled = true
 
     #[test]
     fn persist_user_model_settings_preserves_comments_and_formatting() {
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let temp = tempfile::tempdir().unwrap();
         unsafe {
             std::env::set_var(ORCA_HOME_ENV, temp.path());
@@ -2860,7 +2872,7 @@ workflowKeywordTriggerEnabled = true
 
     #[test]
     fn persist_user_model_settings_creates_config_when_missing() {
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let temp = tempfile::tempdir().unwrap();
         unsafe {
             std::env::set_var(ORCA_HOME_ENV, temp.path());
@@ -3008,7 +3020,7 @@ workflowKeywordTriggerEnabled = true
 
     #[test]
     fn persist_user_model_settings_rejects_unparseable_existing_config() {
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let temp = tempfile::tempdir().unwrap();
         unsafe {
             std::env::set_var(ORCA_HOME_ENV, temp.path());
@@ -3046,7 +3058,7 @@ workflowKeywordTriggerEnabled = true
 
     #[test]
     fn persist_user_model_settings_leaves_fields_untouched_when_none() {
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let temp = tempfile::tempdir().unwrap();
         unsafe {
             std::env::set_var(ORCA_HOME_ENV, temp.path());
@@ -3071,7 +3083,7 @@ workflowKeywordTriggerEnabled = true
 
     #[test]
     fn persist_user_model_settings_does_not_create_a_missing_file_for_noop() {
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let temp = tempfile::tempdir().unwrap();
         unsafe {
             std::env::set_var(ORCA_HOME_ENV, temp.path());

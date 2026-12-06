@@ -46,6 +46,7 @@ static ORCA_HOME_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct OrcaHomeGuard {
     previous: Option<OsString>,
+    _risso_home: orca_core::home::TestRissoHomeGuard,
     _lock: MutexGuard<'static, ()>,
     _home: tempfile::TempDir,
 }
@@ -56,6 +57,7 @@ impl OrcaHomeGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let home = tempfile::tempdir().expect("create temporary ORCA_HOME");
+        let risso_home = orca_core::home::TestRissoHomeGuard::new();
         let previous = std::env::var_os("ORCA_HOME");
         // This guard serializes environment mutation until the host shuts down.
         unsafe {
@@ -63,6 +65,7 @@ impl OrcaHomeGuard {
         }
         Self {
             previous,
+            _risso_home: risso_home,
             _lock: lock,
             _home: home,
         }

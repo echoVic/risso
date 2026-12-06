@@ -10560,6 +10560,7 @@ fn parse_jsonl(stdout: &[u8]) -> Vec<Value> {
 
 fn with_orca_home<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
     let _guard = lock_env();
+    let _risso_home = orca_core::home::TestRissoHomeGuard::new();
     let home = tempdir().expect("temp home");
     let previous = std::env::var_os("ORCA_HOME");
     unsafe {

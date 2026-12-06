@@ -127,6 +127,35 @@ fn default_orca_home() -> Option<PathBuf> {
 #[cfg(any(test, feature = "test-utils"))]
 const CARGO_MANIFEST_DIR_ENV: &str = "CARGO_MANIFEST_DIR";
 
+/// Clears an inherited `RISSO_HOME` for an in-process test that temporarily
+/// sets `ORCA_HOME`, restoring the caller's environment when dropped.
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub struct TestRissoHomeGuard {
+    original: Option<std::ffi::OsString>,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl TestRissoHomeGuard {
+    pub fn new() -> Self {
+        let original = std::env::var_os(RISSO_HOME_ENV);
+        unsafe { std::env::remove_var(RISSO_HOME_ENV) };
+        Self { original }
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl Drop for TestRissoHomeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match self.original.take() {
+                Some(value) => std::env::set_var(RISSO_HOME_ENV, value),
+                None => std::env::remove_var(RISSO_HOME_ENV),
+            }
+        }
+    }
+}
+
 /// What a `test-utils` build falls back to when nothing names a home: the
 /// process's temporary home, but only while cargo or nextest is running it.
 ///

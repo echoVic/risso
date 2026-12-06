@@ -127,6 +127,7 @@ fn server_deepseek_requested_events_report_canonical_action_and_target() {
     use orca_runtime::server::JsonlSurfaceAdapter;
 
     let home = tempfile::tempdir().unwrap();
+    let _risso_home = orca_core::home::TestRissoHomeGuard::new();
     let previous_home = std::env::var_os("ORCA_HOME");
     unsafe { std::env::set_var("ORCA_HOME", home.path()) };
     let cwd = tempfile::tempdir().unwrap();

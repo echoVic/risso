@@ -34,12 +34,14 @@ fn load_api_key() -> Option<String> {
 
 struct IsolatedCache {
     previous: Option<std::ffi::OsString>,
+    _risso_home: orca_core::home::TestRissoHomeGuard,
     _directory: tempfile::TempDir,
 }
 
 impl IsolatedCache {
     fn new() -> Self {
         let directory = tempfile::tempdir().expect("isolated summary cache");
+        let risso_home = orca_core::home::TestRissoHomeGuard::new();
         let previous = std::env::var_os("ORCA_HOME");
         // This example sets the environment before starting provider workers.
         unsafe {
@@ -47,6 +49,7 @@ impl IsolatedCache {
         }
         Self {
             previous,
+            _risso_home: risso_home,
             _directory: directory,
         }
     }

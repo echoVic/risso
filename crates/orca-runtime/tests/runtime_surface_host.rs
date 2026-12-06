@@ -52,6 +52,7 @@ static ORCA_HOME_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// rest.
 struct OrcaHomeGuard {
     previous: Option<std::ffi::OsString>,
+    _risso_home: orca_core::home::TestRissoHomeGuard,
     _home: Option<tempfile::TempDir>,
     _lock: std::sync::MutexGuard<'static, ()>,
 }
@@ -70,10 +71,12 @@ impl OrcaHomeGuard {
         let lock = ORCA_HOME_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let risso_home = orca_core::home::TestRissoHomeGuard::new();
         let previous = std::env::var_os("ORCA_HOME");
         unsafe { std::env::set_var("ORCA_HOME", home) };
         Self {
             previous,
+            _risso_home: risso_home,
             _home: None,
             _lock: lock,
         }
@@ -2126,6 +2129,7 @@ fn typed_workflow_crash_fixture() {
     let output_path = std::path::PathBuf::from(
         std::env::var_os("ORCA_WORKFLOW_CRASH_OUTPUT").expect("fixture output"),
     );
+    let _risso_home = orca_core::home::TestRissoHomeGuard::new();
     unsafe { std::env::set_var("ORCA_HOME", &home) };
     let mut config = test_config(cwd);
     config.approval_mode = ApprovalMode::FullAuto;

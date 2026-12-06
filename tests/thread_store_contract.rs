@@ -1787,6 +1787,7 @@ fn session_store_paginates_thread_turns_and_items_with_cursors() {
 
 fn with_orca_home<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
     let _guard = ENV_LOCK.lock().expect("env lock");
+    let _risso_home = orca_core::home::TestRissoHomeGuard::new();
     let home = tempdir().expect("temp home");
     let previous = std::env::var_os("ORCA_HOME");
     unsafe {
