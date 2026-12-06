@@ -2558,7 +2558,7 @@ pub(crate) mod tests {
                 }
             }
         }
-        let mut release = Release(Some(release_tx));
+        let release = Release(Some(release_tx));
         raw_tx
             .send(UserAction::StopTerminalTask {
                 task_id: "slow".into(),
@@ -2580,7 +2580,8 @@ pub(crate) mod tests {
             matches!(&event, TuiEvent::TerminalRead { request, .. } if request.token == 3),
             "{event:?}"
         );
-        drop(release.0.take().map(|release| release.send(())));
+        // Let the stop go.
+        drop(release);
         let event = next_terminal_event(&event_rx);
         assert!(
             matches!(&event, TuiEvent::TerminalStopped { task_id, .. } if task_id == "slow"),
