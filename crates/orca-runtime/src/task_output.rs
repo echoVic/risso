@@ -207,6 +207,15 @@ impl TaskOutputStore {
         inner.read_cached(task_id, from_offset, max_bytes)
     }
 
+    /// Fails every later read, as a failed archive does.
+    #[cfg(test)]
+    pub(crate) fn fail_archive_for_test(&self, message: &str) {
+        self.inner
+            .lock()
+            .expect("task output store poisoned")
+            .archive_error = Some(message.to_owned());
+    }
+
     pub(crate) fn read_cached(&self, task_id: &str) -> io::Result<TaskOutputRead> {
         self.read_cached_delta(task_id, 0, DEFAULT_TASK_OUTPUT_RETAINED_BYTES)
     }

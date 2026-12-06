@@ -1238,11 +1238,13 @@ impl TerminalServiceState {
                     && (terminal.deadline_reached
                         || terminal.termination == "timed_out"
                         || deadline_expired),
+                // A command whose output can't be read is still listed; reading
+                // its output reports the error.
                 output_bytes_total: self
                     .manager
                     .output_store()
-                    .tail(&session.task_id, 0)?
-                    .bytes_total,
+                    .tail(&session.task_id, 0)
+                    .map_or(0, |read| read.bytes_total),
             });
         }
         tasks.sort_by(|left, right| {
@@ -4117,5 +4119,27 @@ mod tests {
             "the end's notice stays: {completions:?}"
         );
         assert_eq!(completions[0].exit_code, Some(3));
+    }
+
+    #[test]
+    fn a_listed_command_survives_an_output_read_error() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let registry = TaskRegistry::new_persistent(
+            format!("failing-{}", uuid::Uuid::new_v4()),
+            temp.path().join("tasks"),
+        )
+        .unwrap();
+        let mut state = TerminalServiceState::new(registry, None);
+        let handle = start_gated_command(&mut state, temp.path());
+        state.mark_background(&handle.id);
+        state
+            .manager
+            .output_store()
+            .fail_archive_for_test("task output persistence failed: disk full");
+        let service = service_around(state);
+        let tasks = service.background_tasks().expect("the list still answers");
+        assert_eq!(tasks.len(), 1, "{tasks:?}");
+        assert_eq!(tasks[0].task_id, handle.task_id);
+        assert_eq!(tasks[0].output_bytes_total, 0);
     }
 }
