@@ -17,6 +17,8 @@ impl Driver {
             .arg("computer-use-driver")
             .env("ORCA_HOME", home)
             .env_remove("RISSO_HOME")
+            .env_remove("RISSO_INVOKED_AS")
+            .env_remove("RISSO_NPM_BRIDGE")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

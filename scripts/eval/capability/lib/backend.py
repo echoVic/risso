@@ -104,6 +104,8 @@ def agent_env(home: Path, provider: str, mock: MockProvider | None, extra_path: 
     }
     env.update(ORCA_HOME=str(home), TERM="xterm-256color", PYTHONDONTWRITEBYTECODE="1")
     env.pop("RISSO_HOME", None)
+    env.pop("RISSO_INVOKED_AS", None)
+    env.pop("RISSO_NPM_BRIDGE", None)
     if extra_path is not None and extra_path.is_dir():
         env["PATH"] = f"{extra_path}:{env.get('PATH', '')}"
     if provider == "mock":

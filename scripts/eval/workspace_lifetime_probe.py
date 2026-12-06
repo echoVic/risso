@@ -51,6 +51,8 @@ def run_case(binary: str, port: int, lifetime: str | None) -> dict:
     env = dict(os.environ)
     env["ORCA_HOME"] = tempfile.mkdtemp()
     env.pop("RISSO_HOME", None)
+    env.pop("RISSO_INVOKED_AS", None)
+    env.pop("RISSO_NPM_BRIDGE", None)
     env.pop("DEEPSEEK_API_KEY", None)
     command = SERVICE.format(marker=marker)
     tokens = [

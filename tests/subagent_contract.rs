@@ -93,6 +93,8 @@ fn async_subagent_launches_without_blocking_parent_tool() {
         .current_dir(cwd.path())
         .env("ORCA_HOME", orca_home.path())
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -167,6 +169,8 @@ fn task_read_output_can_read_a_persisted_async_handle() {
         .current_dir(cwd.path())
         .env("ORCA_HOME", orca_home.path())
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -220,6 +224,8 @@ fn async_subagent_completes_after_launching_exec_process_exits() {
         .current_dir(cwd.path())
         .env("ORCA_HOME", orca_home.path())
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -378,6 +384,8 @@ fn async_subagent_schema_failure_persists_failed_task() {
         .current_dir(cwd.path())
         .env("ORCA_HOME", orca_home.path())
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -423,6 +431,8 @@ fn nested_subagent_rejection_returns_to_parent_model() {
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", orca_home.path())
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -640,6 +650,8 @@ fn read_persisted_task(
         .current_dir(cwd)
         .env("ORCA_HOME", orca_home)
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",

@@ -49,6 +49,8 @@ pub(crate) mod tests {
             .env(CHILD_ENV, name)
             .env("ORCA_HOME", home.path())
             .env_remove("RISSO_HOME")
+            .env_remove("RISSO_INVOKED_AS")
+            .env_remove("RISSO_NPM_BRIDGE")
             .output()
             .expect("isolated pricing test");
         assert!(

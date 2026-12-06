@@ -10,6 +10,8 @@ def environment(base, provider):
            if not k.startswith(('ORCA_', 'DEEPSEEK_', 'OPENAI_', 'ANTHROPIC_')) and k != 'NODE_OPTIONS'}
     env.update(ORCA_HOME=str(base / 'home'), TERM='xterm-256color')
     env.pop('RISSO_HOME', None)
+    env.pop('RISSO_INVOKED_AS', None)
+    env.pop('RISSO_NPM_BRIDGE', None)
     if provider == 'mock':
         env['DEEPSEEK_API_KEY'] = 'mock-no-network'
     elif provider == 'deepseek':

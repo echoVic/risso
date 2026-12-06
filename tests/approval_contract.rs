@@ -35,6 +35,8 @@ fn yolo_runs_a_host_shell_without_approval_despite_suggest_config() {
         let output = Command::new(env!("CARGO_BIN_EXE_risso"))
             .env("ORCA_HOME", home.path())
             .env_remove("RISSO_HOME")
+            .env_remove("RISSO_INVOKED_AS")
+            .env_remove("RISSO_NPM_BRIDGE")
             .env("ORCA_MODE", "suggest")
             .env_remove("ORCA_SHELL")
             .args(args)
@@ -75,6 +77,8 @@ fn yolo_resumes_a_saved_suggest_session_with_host_access() {
     let seed = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .env_remove("ORCA_SHELL")
         .args(["exec", "--provider", "mock", "--mode", "suggest", "--cwd"])
         .arg(cwd.path())
@@ -90,6 +94,8 @@ fn yolo_resumes_a_saved_suggest_session_with_host_access() {
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .env("ORCA_MODE", "suggest")
         .env_remove("ORCA_SHELL")
         .args([
@@ -131,6 +137,8 @@ fn yolo_preserves_an_explicit_shell_deny_rule() {
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .env_remove("ORCA_SHELL")
         .args(["exec", "--yolo", "--output-format", "jsonl"])
         .args(["--provider", "mock", "--cwd"])
@@ -195,6 +203,8 @@ fn auto_edit_allows_sandboxed_shell_in_jsonl_mode() {
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -251,6 +261,8 @@ decision = "allow"
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -294,6 +306,8 @@ decision = "deny"
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",

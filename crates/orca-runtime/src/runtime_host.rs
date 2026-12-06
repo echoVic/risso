@@ -32424,6 +32424,8 @@ mod tests {
                     .env(SUSPENDED_OPERATION_RECOVERY_CHILD_ENV, phase)
                     .env("ORCA_HOME", home.path())
                     .env_remove("RISSO_HOME")
+                    .env_remove("RISSO_INVOKED_AS")
+                    .env_remove("RISSO_NPM_BRIDGE")
                     .status()
                     .expect("start suspended-operation recovery child");
                 assert!(
@@ -32812,6 +32814,8 @@ mod tests {
                 .env(BACKGROUND_PROVIDER_RECOVERY_CHILD_ENV, phase)
                 .env("ORCA_HOME", home.path())
                 .env_remove("RISSO_HOME")
+                .env_remove("RISSO_INVOKED_AS")
+                .env_remove("RISSO_NPM_BRIDGE")
                 .status()
                 .expect("start provider recovery child");
             assert!(
@@ -33526,6 +33530,8 @@ mod tests {
                     .env(DURABLE_PROVIDER_OUTCOME_RECOVERY_CHILD_ENV, &phase)
                     .env("ORCA_HOME", home.path())
                     .env_remove("RISSO_HOME")
+                    .env_remove("RISSO_INVOKED_AS")
+                    .env_remove("RISSO_NPM_BRIDGE")
                     .status()
                     .expect("start durable provider outcome recovery child");
                 assert!(
@@ -38301,6 +38307,8 @@ mod tests {
                     .env(PHASE, phase)
                     .env("ORCA_HOME", home.path())
                     .env_remove("RISSO_HOME")
+                    .env_remove("RISSO_INVOKED_AS")
+                    .env_remove("RISSO_NPM_BRIDGE")
                     .status()
                     .unwrap();
                 assert!(status.success(), "{phase} child: {status}");
@@ -43230,6 +43238,8 @@ mod tests {
                 .env(TERMINAL_FAILURE_CHILD_ENV, phase)
                 .env("ORCA_HOME", home.path())
                 .env_remove("RISSO_HOME")
+                .env_remove("RISSO_INVOKED_AS")
+                .env_remove("RISSO_NPM_BRIDGE")
                 .status()
                 .expect("start terminal append failure child");
             assert!(
@@ -43261,6 +43271,8 @@ mod tests {
                 .env(PREPARED_TERMINAL_CHILD_ENV, phase)
                 .env("ORCA_HOME", home.path())
                 .env_remove("RISSO_HOME")
+                .env_remove("RISSO_INVOKED_AS")
+                .env_remove("RISSO_NPM_BRIDGE")
                 .status()
                 .expect("start prepared Terminal recovery child");
             assert!(
@@ -43287,6 +43299,8 @@ mod tests {
             .env(EMPTY_THREAD_OWNER_RECOVERY_CHILD_ENV, "1")
             .env("ORCA_HOME", home.path())
             .env_remove("RISSO_HOME")
+            .env_remove("RISSO_INVOKED_AS")
+            .env_remove("RISSO_NPM_BRIDGE")
             .status()
             .expect("start empty thread owner recovery child");
         assert!(status.success(), "empty thread owner recovery child failed");
@@ -43390,6 +43404,8 @@ mod tests {
                 .env(RESERVATION_TERMINAL_FAILURE_CHILD_ENV, phase)
                 .env("ORCA_HOME", home.path())
                 .env_remove("RISSO_HOME")
+                .env_remove("RISSO_INVOKED_AS")
+                .env_remove("RISSO_NPM_BRIDGE")
                 .status()
                 .expect("start reservation terminal failure child");
             assert!(
@@ -44846,6 +44862,8 @@ mod tests {
                 .env(PREPARED_TERMINALIZATION_RESTART_CHILD_ENV, phase)
                 .env("ORCA_HOME", home.path())
                 .env_remove("RISSO_HOME")
+                .env_remove("RISSO_INVOKED_AS")
+                .env_remove("RISSO_NPM_BRIDGE")
                 .status()
                 .expect("start prepared terminalization restart child");
             assert!(
@@ -48958,6 +48976,8 @@ mod tests {
                 .env(SEED, cwd.path())
                 .env("ORCA_HOME", home)
                 .env_remove("RISSO_HOME")
+                .env_remove("RISSO_INVOKED_AS")
+                .env_remove("RISSO_NPM_BRIDGE")
                 .status()
                 .unwrap();
             assert!(status.success(), "seed pending tool approval");

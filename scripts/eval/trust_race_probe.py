@@ -62,6 +62,8 @@ def main() -> int:
         env = dict(os.environ)
         env["ORCA_HOME"] = home
         env.pop("RISSO_HOME", None)
+        env.pop("RISSO_INVOKED_AS", None)
+        env.pop("RISSO_NPM_BRIDGE", None)
         return env
 
     # 1. Concurrent adds: every command must survive, not just the last one.

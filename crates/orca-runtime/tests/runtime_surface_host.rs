@@ -161,6 +161,8 @@ fn explicit_history_disabled_one_shot_starts_an_ephemeral_typed_surface() {
             .env(EPHEMERAL_CONFIG_CWD_ENV, cwd.path())
             .env("ORCA_HOME", home.path())
             .env_remove("RISSO_HOME")
+            .env_remove("RISSO_INVOKED_AS")
+            .env_remove("RISSO_NPM_BRIDGE")
             .output()
             .expect("run isolated ephemeral runtime test");
         assert!(

@@ -82,7 +82,7 @@ run_orca() {
 
   set +e
   if [[ -n "$input_file" ]]; then
-    env -u RISSO_HOME \
+    env -u RISSO_HOME -u RISSO_INVOKED_AS -u RISSO_NPM_BRIDGE \
       ORCA_HOME="$EVAL_ROOT/orca" ORCA_SUMMARY_DEBUG=1 "$ORCA_BIN" exec \
       --cwd "$EMPTY_CWD" \
       --output-format jsonl \
@@ -93,7 +93,7 @@ run_orca() {
       "$prompt" \
       < "$input_file" > "$output_file" 2> "$err_file"
   else
-    env -u RISSO_HOME \
+    env -u RISSO_HOME -u RISSO_INVOKED_AS -u RISSO_NPM_BRIDGE \
       ORCA_HOME="$EVAL_ROOT/orca" ORCA_SUMMARY_DEBUG=1 "$ORCA_BIN" exec \
       --cwd "$EMPTY_CWD" \
       --output-format jsonl \

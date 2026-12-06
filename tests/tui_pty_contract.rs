@@ -183,6 +183,8 @@ fn exec_yolo_overrides_saved_runtime_settings_on_resume() {
         .env_remove("ORCA_SHELL")
         .env("ORCA_HOME", home.path())
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "resume",
@@ -5217,6 +5219,8 @@ impl PtyProcess {
         let child = command
             .env("ORCA_HOME", home)
             .env_remove("RISSO_HOME")
+            .env_remove("RISSO_INVOKED_AS")
+            .env_remove("RISSO_NPM_BRIDGE")
             .env("ORCA_API_KEY", "pty-test-key")
             .env("TERM", "xterm-256color")
             .stdin(Stdio::from(stdin))

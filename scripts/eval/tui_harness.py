@@ -89,6 +89,8 @@ class TuiFixture:
         }
         self.env.update(ORCA_HOME=str(self.home), TERM="xterm-256color", DEEPSEEK_API_KEY="mock")
         self.env.pop("RISSO_HOME", None)
+        self.env.pop("RISSO_INVOKED_AS", None)
+        self.env.pop("RISSO_NPM_BRIDGE", None)
         subprocess.run(
             [str(self.binary), "trust", "add", "--cwd", str(self.ws)],
             env=self.env,
@@ -115,7 +117,7 @@ class TuiFixture:
         self.launcher = self.base / "launch.py"
         self.launcher.write_text(
             "import os, shlex\n"
-            f"env = dict(os.environ); env.update(ORCA_HOME={str(self.home)!r}, TERM='xterm-256color', DEEPSEEK_API_KEY='mock'); env.pop('RISSO_HOME', None)\n"
+            f"env = dict(os.environ); env.update(ORCA_HOME={str(self.home)!r}, TERM='xterm-256color', DEEPSEEK_API_KEY='mock'); env.pop('RISSO_HOME', None); env.pop('RISSO_INVOKED_AS', None); env.pop('RISSO_NPM_BRIDGE', None)\n"
             f"os.chdir({str(self.ws)!r})\n"
             f"argv = [{str(self.binary)!r}, '--provider', 'deepseek', '--base-url', 'http://127.0.0.1:{self.port}',"
             " '--api-key', 'mock', '--model', 'auto', '--mode', 'auto-edit',"

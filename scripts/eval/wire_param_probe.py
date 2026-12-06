@@ -143,6 +143,8 @@ def main() -> int:
     env = dict(os.environ)
     env["ORCA_HOME"] = os.path.join(tmp, "home")
     env.pop("RISSO_HOME", None)
+    env.pop("RISSO_INVOKED_AS", None)
+    env.pop("RISSO_NPM_BRIDGE", None)
     os.makedirs(env["ORCA_HOME"], exist_ok=True)
     server = Server(binary, port, tmp, env)
 

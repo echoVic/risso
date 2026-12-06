@@ -134,6 +134,8 @@ fn run_exec(format: &str, failures: usize) -> String {
         .current_dir(cwd.path())
         .env("ORCA_HOME", home.path())
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .env("ORCA_API_KEY", "local-contract-fixture")
         .env("DEEPSEEK_API_KEY", "local-contract-fixture")
         .env("NO_PROXY", "127.0.0.1,localhost")

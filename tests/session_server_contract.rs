@@ -126,6 +126,8 @@ fn orca_command() -> OrcaCommand {
     trust_all_test_folders(home.path());
     command
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .env("ORCA_HOME", home.path());
     let trust_config_dir = home.path().to_path_buf();
     let current_dir = std::env::current_dir().expect("current test directory");

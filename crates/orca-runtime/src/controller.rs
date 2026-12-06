@@ -6103,6 +6103,8 @@ while IFS= read -r line; do
             .env(CHILD_ENV, "1")
             .env("ORCA_HOME", home.path())
             .env_remove("RISSO_HOME")
+            .env_remove("RISSO_INVOKED_AS")
+            .env_remove("RISSO_NPM_BRIDGE")
             .output()
             .expect("run the test in a process of its own");
         assert!(
@@ -6396,7 +6398,8 @@ while IFS= read -r line; do
         let output = String::from_utf8(output).expect("utf8 output");
         assert!(
             output.contains(&format!(
-                "To continue this session, run: risso exec resume {session_id}"
+                "To continue this session, run: {} {session_id}",
+                exec_resume_command()
             )),
             "{output}"
         );

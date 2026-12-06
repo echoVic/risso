@@ -60,6 +60,8 @@ def main() -> int:
             env = dict(os.environ)
             env["ORCA_HOME"] = home
             env.pop("RISSO_HOME", None)
+            env.pop("RISSO_INVOKED_AS", None)
+            env.pop("RISSO_NPM_BRIDGE", None)
             env.pop("DEEPSEEK_API_KEY", None)
             process = subprocess.Popen(
                 [

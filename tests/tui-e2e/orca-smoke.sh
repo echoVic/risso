@@ -26,6 +26,7 @@ if [[ "${RISSO_HOME-${ORCA_HOME-}}" != *[![:space:]]* ]]; then
   export ORCA_HOME
   ORCA_E2E_HOME_CREATED=1
 fi
+unset RISSO_INVOKED_AS RISSO_NPM_BRIDGE
 # A placeholder key keeps the first-run Setup screen out of the way; the default
 # suite never calls the model.
 if [ -z "${RISSO_API_KEY-${ORCA_API_KEY-}}" ] && [ -z "${DEEPSEEK_API_KEY:-}" ]; then

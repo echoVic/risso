@@ -168,6 +168,8 @@ def main() -> int:
     env = dict(os.environ)
     env["ORCA_HOME"] = tempfile.mkdtemp()
     env.pop("RISSO_HOME", None)
+    env.pop("RISSO_INVOKED_AS", None)
+    env.pop("RISSO_NPM_BRIDGE", None)
     env.pop("DEEPSEEK_API_KEY", None)
     cwd = tempfile.mkdtemp()
     client = Server(binary, port, cwd, env)

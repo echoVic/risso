@@ -369,6 +369,8 @@ mod tests {
             .env(CHILD_ENV, "1")
             .env("ORCA_HOME", home.path())
             .env_remove("RISSO_HOME")
+            .env_remove("RISSO_INVOKED_AS")
+            .env_remove("RISSO_NPM_BRIDGE")
             .output()
             .expect("run the test in a process of its own");
         Some(output)
@@ -699,6 +701,8 @@ mod windows_tests {
             .env(CHILD_ENV, "1")
             .env("ORCA_HOME", home.path())
             .env_remove("RISSO_HOME")
+            .env_remove("RISSO_INVOKED_AS")
+            .env_remove("RISSO_NPM_BRIDGE")
             .creation_flags(CREATE_NEW_PROCESS_GROUP)
             .output()
             .expect("run the test in a process group of its own");

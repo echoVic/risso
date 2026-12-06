@@ -183,6 +183,8 @@ fn full_auto_allows_bash_tool() {
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -229,6 +231,8 @@ fn full_auto_bash_tool_events_include_shell_task_lifecycle() {
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -267,6 +271,8 @@ fn full_auto_bash_persists_runtime_shell_task_record() {
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -346,6 +352,8 @@ output_truncation = { mode = "tokens", limit = 12 }
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -435,6 +443,8 @@ command = "printf '%s' '{\"action\":\"modify\",\"modified_target\":\"printf sani
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -480,6 +490,8 @@ command = "printf '%s' '{\"action\":\"deny\",\"reason\":\"blocked by hook\"}'"
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -841,6 +853,8 @@ fn external_tool_descriptor_runs_from_orca_tools_dir() {
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",

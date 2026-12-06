@@ -6,7 +6,11 @@ use tempfile::tempdir;
 
 fn doctor_command(home: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
-    command.env_remove("RISSO_HOME").env("ORCA_HOME", home);
+    command
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
+        .env("ORCA_HOME", home);
     command
 }
 

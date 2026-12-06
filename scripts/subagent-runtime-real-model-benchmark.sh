@@ -49,7 +49,7 @@ EOF
   local start end status
   start="$(date +%s)"
   set +e
-  env -u RISSO_HOME \
+  env -u RISSO_HOME -u RISSO_INVOKED_AS -u RISSO_NPM_BRIDGE \
     ORCA_HOME="$case_dir/home" python3 - \
     "$BENCH_TIMEOUT_SECONDS" \
     "$case_dir/events.jsonl" \

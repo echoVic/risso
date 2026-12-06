@@ -87,6 +87,8 @@ def run_case(binary: str, port: int, case: dict, timeout: float, out_dir: Path) 
         env = dict(os.environ)
         env["ORCA_HOME"] = home
         env.pop("RISSO_HOME", None)
+        env.pop("RISSO_INVOKED_AS", None)
+        env.pop("RISSO_NPM_BRIDGE", None)
         env["PATH"] = f"{Path(binary).parent}{os.pathsep}{env.get('PATH','')}"
         env.pop("DEEPSEEK_API_KEY", None)
         started = time.time()

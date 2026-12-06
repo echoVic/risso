@@ -79,6 +79,8 @@ impl Fixture {
         command
             .env("ORCA_HOME", &self.home)
             .env_remove("RISSO_HOME")
+            .env_remove("RISSO_INVOKED_AS")
+            .env_remove("RISSO_NPM_BRIDGE")
             .env_remove("ORCA_API_KEY")
             .env_remove("DEEPSEEK_API_KEY")
             .current_dir(&self.cwd)

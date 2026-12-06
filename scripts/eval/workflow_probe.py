@@ -95,6 +95,8 @@ def main() -> int:
         "ORCA_BASE_URL": f"http://127.0.0.1:{port}",
     })
     env.pop("RISSO_HOME", None)
+    env.pop("RISSO_INVOKED_AS", None)
+    env.pop("RISSO_NPM_BRIDGE", None)
     env.pop("DEEPSEEK_API_KEY", None)
     # The project workflow only resolves in a trusted workspace.
     subprocess.run([binary, "trust", "add", "--cwd", work], capture_output=True, env=env, cwd=work)
