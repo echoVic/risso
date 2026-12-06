@@ -1049,15 +1049,16 @@ mod tests {
     #[test]
     fn apply_patch_flag_off_preserves_the_serialized_provider_prefix() {
         // Includes byte paging for saved read_file results and background command notices.
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src/golden/apply-patch-provider-prefix.txt");
-        let actual = format!("{}\n", patch_prefix_digests().join("\n"));
-        if std::env::var_os("ORCA_UPDATE_GOLDEN").is_some() {
-            std::fs::write(&path, &actual).unwrap();
-        }
-        let expected = std::fs::read_to_string(path)
-            .expect("provider prefix golden is missing; rerun with ORCA_UPDATE_GOLDEN=1");
-        assert_eq!(actual, expected);
+        // A new digest means the serialized provider prefix changed, costing one prompt-cache miss per session. Update only for intended prompt or tool changes.
+        assert_eq!(
+            patch_prefix_digests(),
+            [
+                "beb9aacb14be6c6679598d72542db098db15beb08dc3b881be6e837e3b40ef0d",
+                "4ced426ac8fe55439177b2517e95fc1a096b4ba4abff27a12fa28751bb4e1601",
+                "720e84229acd2ce54ec5c51b1a211a39ebb09ce53b7a67ecd5a95d33cd5fc832",
+                "fe1beba9f656d975ba26a2d1e1040447ad651e3a1432cacb7a463631d823a12d",
+            ]
+        );
     }
 
     #[test]
