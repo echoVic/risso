@@ -827,9 +827,10 @@ async fn request_chat_streaming_with_budget(
     on_step: &mut impl FnMut(&ProviderStep),
     retry_budget: &RetryBudget,
 ) -> Result<ProviderResponse, DeepSeekRequestError> {
-    let api_key = config.api_key.as_deref().ok_or_else(|| {
-        "An API key is required (set RISSO_API_KEY or DEEPSEEK_API_KEY, or add it to ~/.risso/auth.json)".to_string()
-    })?;
+    let api_key = config
+        .api_key
+        .as_deref()
+        .ok_or_else(missing_api_key_message)?;
     let base_url = config.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL);
     let model = replay_prefix::model(config);
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
@@ -1148,13 +1149,21 @@ fn stream_step_belongs_in_response_steps(step: &ProviderStep) -> bool {
     !matches!(step, ProviderStep::ToolCallProgress(_))
 }
 
+fn missing_api_key_message() -> String {
+    let path = orca_core::config::file::auth_path()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "~/.risso/auth.json".to_owned());
+    format!("An API key is required (set RISSO_API_KEY or DEEPSEEK_API_KEY, or add it to {path})")
+}
+
 fn request_chat(
     conversation: &Conversation,
     config: &ProviderConfig,
 ) -> Result<ProviderResponse, DeepSeekRequestError> {
-    let api_key = config.api_key.as_deref().ok_or_else(|| {
-        "An API key is required (set RISSO_API_KEY or DEEPSEEK_API_KEY, or add it to ~/.risso/auth.json)".to_string()
-    })?;
+    let api_key = config
+        .api_key
+        .as_deref()
+        .ok_or_else(missing_api_key_message)?;
     let base_url = config.base_url.as_deref().unwrap_or(DEFAULT_BASE_URL);
     let model = replay_prefix::model(config);
     let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
@@ -1693,6 +1702,34 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[cfg(unix)]
+    #[test]
+    fn missing_api_key_names_the_resolved_auth_path() {
+        let home = tempfile::tempdir().unwrap();
+        let legacy_home = home.path().join(".orca");
+        std::fs::create_dir(&legacy_home).unwrap();
+        let previous = orca_core::home::current_test_orca_home();
+        orca_core::home::install_test_orca_home(Some(legacy_home.clone()));
+        let config = ProviderConfig {
+            api_key: None,
+            base_url: None,
+            model: None,
+            reasoning_effort: Default::default(),
+            tools_override: None,
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let response = request_chat(&Conversation::new(), &config);
+        orca_core::home::install_test_orca_home(previous);
+        assert_eq!(
+            response.err().unwrap().to_string(),
+            format!(
+                "An API key is required (set RISSO_API_KEY or DEEPSEEK_API_KEY, or add it to {})",
+                legacy_home.join("auth.json").display()
+            )
+        );
+    }
+
     #[test]
     fn a_fork_child_sees_mcp_tools_it_loads() {
         use crate::tool_schema::ProviderToolDefinition;
