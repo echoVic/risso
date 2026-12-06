@@ -1496,6 +1496,7 @@ fn console_threads_fixture() -> Fixture {
     use crate::session_catalog::SessionCatalog;
     let mut fixture = console_conversation_fixture();
     fixture.state.workspace_path = "/work/demo-app".into();
+    fixture.state.project_path = "/work/demo-app".into();
     fixture.state.replace_session_identity_for_test(
         Some("current".into()),
         Some("Current conversation".into()),
@@ -1524,10 +1525,8 @@ fn console_threads_fixture() -> Fixture {
     page.sessions[3].parent_id = Some("saved".into());
     draw_surface_fixture(&mut fixture, 160, 40);
     console_key(&mut fixture, 't');
-    fixture.state.console.as_mut().unwrap().threads.catalog = Some(SessionCatalog::from_page(
-        &fixture.state.workspace_path,
-        page,
-    ));
+    fixture.state.console.as_mut().unwrap().threads.catalog =
+        Some(SessionCatalog::from_page(&fixture.state.project_path, page));
     draw_surface_fixture(&mut fixture, 160, 40);
     surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
     surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
@@ -1535,9 +1534,121 @@ fn console_threads_fixture() -> Fixture {
 }
 
 #[test]
+fn threads_group_by_the_project_not_the_folder() {
+    use crate::console::threads::{ThreadRow, thread_rows};
+
+    let mut fixture = Fixture::new();
+    let project = fixture.state.project_path.clone();
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 't');
+    let threads = &fixture.state.console.as_ref().unwrap().threads;
+    let before = thread_rows(&fixture.state, threads);
+
+    fixture.state.workspace_path = "/another/.orca/worktrees/wt-1207-aaaa".into();
+    let after = thread_rows(&fixture.state, threads);
+    assert!(after.iter().any(|row| matches!(
+        row, ThreadRow::Project { label, current: true, .. } if label == &project
+    )));
+    assert!(Arc::ptr_eq(&before, &after));
+}
+
+#[test]
+fn the_console_resumes_a_conversation_from_an_orca_worktree() {
+    use crate::session_catalog::SessionCatalog;
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let worktree = project.join(".orca/worktrees/wt-1207-aaaa");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let folder = worktree.to_str().unwrap();
+    for searching in [false, true] {
+        let mut fixture = console_threads_fixture();
+        fixture.state.project_path = project.display().to_string();
+        let catalog = SessionCatalog::from_page(
+            &fixture.state.project_path,
+            paged_sessions(&[("saved-in-worktree", folder)], None, true),
+        );
+        if searching {
+            crate::console::actions::start_resume_search(
+                &mut fixture.state,
+                "saved-in-worktree".into(),
+            );
+            let threads = &mut fixture.state.console.as_mut().unwrap().threads;
+            threads.search.as_mut().unwrap().catalog = Some(catalog);
+        } else {
+            let threads = &mut fixture.state.console.as_mut().unwrap().threads;
+            threads.expanded.insert(catalog.key(folder).into_owned());
+            threads.catalog = Some(catalog);
+            click_console_row(&mut fixture, "saved-in-worktree", 2);
+        }
+
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            matches!(
+                fixture.action_rx.try_recv(),
+                Ok(UserAction::ResumeSavedSession { session_id }) if session_id == "saved-in-worktree"
+            ),
+            "searching={searching}"
+        );
+    }
+}
+
+#[test]
+fn threads_and_sessions_rows_name_the_worktree() {
+    use crate::session_catalog::SessionCatalog;
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let worktree = project.join(".orca/worktrees/修复");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let mut fixture = console_threads_fixture();
+    fixture.state.project_path = project.display().to_string();
+    let folder = worktree.to_str().unwrap();
+    let mut page = paged_sessions(&[("Saved in worktree", folder)], None, true);
+    page.sessions[0].updated_at = chrono::Utc::now();
+    let catalog = SessionCatalog::from_page(&fixture.state.project_path, page.clone());
+    let threads = &mut fixture.state.console.as_mut().unwrap().threads;
+    threads.expanded.insert(catalog.key(folder).into_owned());
+    threads.catalog = Some(catalog);
+
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(frame.contains("just now · worktree 修 复"), "{frame}");
+
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(14, 25)).unwrap();
+    terminal
+        .draw(|frame| {
+            crate::console::threads::render(
+                frame,
+                frame.area(),
+                &mut fixture.state,
+                &fixture.theme,
+            );
+        })
+        .unwrap();
+    let narrow_threads = terminal.backend().buffer();
+    assert!((0..25).any(|y| {
+        let line: String = (0..14).map(|x| narrow_threads[(x, y)].symbol()).collect();
+        line.trim() == "just now"
+    }));
+
+    crate::surfaces::sessions::show_session_page(&mut fixture.state, page);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("just now · worktree 修 复"), "{frame}");
+    let surface = fixture.state.command_surface.as_ref().unwrap();
+    let view = crate::surfaces::view(&fixture.state, surface, 120);
+    let item = &view.items[0];
+    assert!(item.meta.iter().any(|field| field.text == "worktree 修复"));
+    let narrow =
+        crate::chrome::item_lines(&fixture.theme, false, None, &item.title, &item.meta, 14);
+    assert_eq!(narrow[1].to_string().trim(), "just now");
+}
+
+#[test]
 fn large_threads_catalog_reuses_its_rows_for_end_and_streaming() {
     let mut fixture = console_threads_fixture();
-    let workspace = fixture.state.workspace_path.clone();
+    let workspace = fixture.state.project_path.clone();
     let names: Vec<_> = (0..5000)
         .map(|index| format!("thread-{index:04}"))
         .collect();
@@ -1946,15 +2057,15 @@ fn threads_refresh_preserves_the_selection_on_an_already_loaded_later_page() {
 fn threads_keeps_the_current_project_header_selected_and_collapsed_after_loading() {
     let workspace = tempfile::tempdir().unwrap();
     let mut fixture = Fixture::new();
-    fixture.state.workspace_path = workspace.path().display().to_string();
+    fixture.state.project_path = workspace.path().display().to_string();
     draw_surface_fixture(&mut fixture, 160, 40);
     console_key(&mut fixture, 't');
     fixture.state.console.as_mut().unwrap().focus = crate::console::ConsoleFocus::Threads;
     surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
     surface_key(&mut fixture, KeyCode::Left, KeyModifiers::NONE);
-    let page = paged_sessions(&[("saved", &fixture.state.workspace_path)], None, true);
+    let page = paged_sessions(&[("saved", &fixture.state.project_path)], None, true);
     fixture.state.console.as_mut().unwrap().threads.catalog = Some(
-        crate::session_catalog::SessionCatalog::from_page(&fixture.state.workspace_path, page),
+        crate::session_catalog::SessionCatalog::from_page(&fixture.state.project_path, page),
     );
     let frame = draw_surface_fixture(&mut fixture, 160, 40);
     assert!(
@@ -1979,7 +2090,7 @@ fn threads_selects_the_nearest_surviving_row_above_a_removed_selection() {
         true,
     );
     fixture.state.console.as_mut().unwrap().threads.catalog = Some(
-        crate::session_catalog::SessionCatalog::from_page(&fixture.state.workspace_path, page),
+        crate::session_catalog::SessionCatalog::from_page(&fixture.state.project_path, page),
     );
     let frame = draw_surface_fixture(&mut fixture, 160, 40);
     assert!(frame.contains("› ● current"), "{frame}");
@@ -2224,7 +2335,7 @@ fn threads_search_stays_open_when_main_is_busy_behind_a_child() {
 #[test]
 fn threads_search_restores_the_parent_row_of_an_opened_child() {
     let mut fixture = console_threads_fixture();
-    let workspace = fixture.state.workspace_path.clone();
+    let workspace = fixture.state.project_path.clone();
     route_surface_event(&mut fixture, Event::Paste("helper".into()));
     let mut page = paged_sessions(
         &[("Saved parent", &workspace), ("Saved helper", &workspace)],
@@ -2253,7 +2364,7 @@ fn threads_search_restores_the_parent_row_of_an_opened_child() {
 #[test]
 fn threads_search_keeps_mains_saved_subagent_in_overview() {
     let mut fixture = console_threads_fixture();
-    let workspace = fixture.state.workspace_path.clone();
+    let workspace = fixture.state.project_path.clone();
     let mut page = paged_sessions(&[("Main’s saved helper", &workspace)], None, true);
     page.sessions[0].parent_id = Some("current".into());
     fixture
@@ -2280,7 +2391,7 @@ fn threads_search_keeps_mains_saved_subagent_in_overview() {
 #[test]
 fn threads_search_offers_an_ordinary_agent_but_not_a_scheduled_run() {
     let mut fixture = console_threads_fixture();
-    let workspace = fixture.state.workspace_path.clone();
+    let workspace = fixture.state.project_path.clone();
     let temp = tempfile::tempdir().unwrap();
     let mut page = paged_sessions(
         &[
@@ -2397,7 +2508,7 @@ fn threads_search_clear_keeps_search_open() {
 #[test]
 fn threads_search_highlights_case_insensitive_wide_matches_and_counts_rows() {
     let mut fixture = console_threads_fixture();
-    let workspace = fixture.state.workspace_path.clone();
+    let workspace = fixture.state.project_path.clone();
     let mut page = paged_sessions(&[("login", &workspace)], None, true);
     page.sessions[0].title = "検証 Login登場".into();
     fixture.state.console.as_mut().unwrap().threads.catalog = Some(
@@ -2420,7 +2531,7 @@ fn threads_search_highlights_case_insensitive_wide_matches_and_counts_rows() {
 #[test]
 fn threads_search_highlights_the_whole_letter_for_a_partial_lowercase_match() {
     let mut fixture = console_threads_fixture();
-    let workspace = fixture.state.workspace_path.clone();
+    let workspace = fixture.state.project_path.clone();
     let page = paged_sessions(&[("İstanbul", &workspace)], None, true);
     fixture.state.console.as_mut().unwrap().threads.catalog = Some(
         crate::session_catalog::SessionCatalog::from_page(&workspace, page),
@@ -2950,7 +3061,7 @@ fn threads_rows_fit_cjk_titles_at_minimum_width() {
     page.sessions[0].model = Some("an-extremely-long-model-name".into());
     page.sessions[0].updated_at = chrono::Utc::now() - chrono::TimeDelta::minutes(5);
     fixture.state.console.as_mut().unwrap().threads.catalog = Some(
-        crate::session_catalog::SessionCatalog::from_page(&fixture.state.workspace_path, page),
+        crate::session_catalog::SessionCatalog::from_page(&fixture.state.project_path, page),
     );
     let buffer = draw_fixture_buffer(&mut fixture, 100, 24);
     let left = (1..24)
@@ -3076,7 +3187,7 @@ fn load_preview(fixture: &mut Fixture, results: &mpsc::Receiver<TuiEvent>, query
 #[test]
 fn threads_previews_each_history_when_two_share_a_session_id() {
     let (mut fixture, results) = preview_fixture();
-    let workspace = fixture.state.workspace_path.clone();
+    let workspace = fixture.state.project_path.clone();
     let mut page = paged_sessions(
         &[("first saved", &workspace), ("second saved", &workspace)],
         None,
@@ -3242,7 +3353,7 @@ fn holding_down_keeps_only_the_latest_large_preview_and_limits_first_paint() {
         true,
     );
     fixture.state.console.as_mut().unwrap().threads.catalog = Some(
-        crate::session_catalog::SessionCatalog::from_page(&fixture.state.workspace_path, page),
+        crate::session_catalog::SessionCatalog::from_page(&fixture.state.project_path, page),
     );
     let (started, starts) = mpsc::unbounded();
     let (release, proceed) = mpsc::unbounded();
@@ -3405,7 +3516,7 @@ fn threads_and_preview_display_readable_windows_project_paths() {
         let page = paged_sessions(&[("saved project", raw)], None, true);
         fixture.state.console.as_mut().unwrap().threads.catalog =
             Some(crate::session_catalog::SessionCatalog::from_page(
-                &fixture.state.workspace_path,
+                &fixture.state.project_path,
                 page,
             ));
         let threads = draw_surface_fixture(&mut fixture, 160, 40);
@@ -3440,7 +3551,7 @@ fn a_forked_conversation_can_switch_from_its_preview() {
     page.sessions[0].parent_id = Some("source".into());
     page.sessions[0].forked = true;
     fixture.state.console.as_mut().unwrap().threads.catalog = Some(
-        crate::session_catalog::SessionCatalog::from_page(&fixture.state.workspace_path, page),
+        crate::session_catalog::SessionCatalog::from_page(&fixture.state.project_path, page),
     );
     load_preview(&mut fixture, &results, "forked parser");
     surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
@@ -4813,6 +4924,7 @@ fn golden_console_pages() {
         ),
     ] {
         fixture.state.workspace_path = "/work/demo-app".into();
+        fixture.state.project_path = "/work/demo-app".into();
         draw_surface_fixture(&mut fixture, width, height);
         console_key(&mut fixture, 'o');
         let frame = draw_surface_fixture(&mut fixture, width, height);
@@ -5922,6 +6034,7 @@ fn console_slash_popup_uses_the_painted_center() {
 fn golden_console_conversation() {
     let mut fixture = console_conversation_fixture();
     fixture.state.workspace_path = "/work/demo-app".into();
+    fixture.state.project_path = "/work/demo-app".into();
     fixture.state.workspace_git =
         Some(crate::workspace_status::GitIdentity::Branch("main".into()));
     draw_surface_fixture(&mut fixture, 160, 40);
@@ -6867,7 +6980,7 @@ fn saved_sessions_fixture() -> Fixture {
 fn saved_sessions_fixture_with_age(age: chrono::TimeDelta) -> Fixture {
     let now = chrono::Utc::now() - age;
     let mut fixture = Fixture::new();
-    fixture.state.workspace_path = "/work/demo-app".into();
+    fixture.state.project_path = "/work/demo-app".into();
     let sessions = [
         ("other", "Other thread", "/work/tools"),
         ("first", "Fix auth refresh", "/work/demo-app"),
@@ -6952,7 +7065,7 @@ fn sessions_show_readable_history_health_labels() {
     use orca_runtime::history::StoredSessionHealth;
 
     let mut fixture = Fixture::new();
-    fixture.state.workspace_path = "/work/demo-app".into();
+    fixture.state.project_path = "/work/demo-app".into();
     for (health, label) in [
         (StoredSessionHealth::Healthy, "Healthy"),
         (StoredSessionHealth::RecoverableTail, "Recoverable tail"),
@@ -7016,7 +7129,7 @@ fn sessions_show_both_spellings_of_a_symlinked_project_in_one_group() {
     let alias = alias.to_str().unwrap();
     for (workspace, saved_cwd) in [(project, alias), (alias, project)] {
         let mut fixture = Fixture::new();
-        fixture.state.workspace_path = workspace.into();
+        fixture.state.project_path = workspace.into();
         crate::surfaces::sessions::show_session_page(
             &mut fixture.state,
             paged_sessions(&[("a-saved-via-alias", saved_cwd)], Some(1), true),
@@ -7058,7 +7171,7 @@ fn sessions_group_missing_projects_by_the_saved_path() {
     let missing = missing.to_str().unwrap();
     let other_spelling = format!("{missing}{}.", std::path::MAIN_SEPARATOR);
     let mut fixture = Fixture::new();
-    fixture.state.workspace_path = missing.into();
+    fixture.state.project_path = missing.into();
     crate::surfaces::sessions::show_session_page(
         &mut fixture.state,
         paged_sessions(
@@ -7092,7 +7205,7 @@ fn sessions_group_missing_projects_by_the_saved_path() {
 #[test]
 fn sessions_wheel_loads_row_21_and_deduplicates_repeated_records() {
     let mut fixture = Fixture::new();
-    fixture.state.workspace_path = "/project".into();
+    fixture.state.project_path = "/project".into();
     let ids: Vec<_> = (1..=20).map(|i| format!("{i:02}")).collect();
     let entries: Vec<_> = ids.iter().map(|id| (id.as_str(), "/project")).collect();
     crate::surfaces::sessions::show_session_page(
@@ -7122,7 +7235,7 @@ fn sessions_wheel_loads_row_21_and_deduplicates_repeated_records() {
 #[test]
 fn sessions_navigation_tracks_the_selected_id_when_a_page_regroups_projects() {
     let mut fixture = Fixture::new();
-    fixture.state.workspace_path = "/project".into();
+    fixture.state.project_path = "/project".into();
     crate::surfaces::sessions::show_session_page(
         &mut fixture.state,
         paged_sessions(&[("a", "/project"), ("b", "/elsewhere")], Some(2), true),
@@ -7145,7 +7258,7 @@ fn sessions_navigation_tracks_the_selected_id_when_a_page_regroups_projects() {
 #[test]
 fn sessions_navigation_retries_backfill_after_a_non_advancing_offset() {
     let mut fixture = Fixture::new();
-    fixture.state.workspace_path = "/project".into();
+    fixture.state.project_path = "/project".into();
     crate::surfaces::sessions::show_session_page(
         &mut fixture.state,
         paged_sessions(&[("a", "/project")], Some(1), false),
@@ -7171,7 +7284,7 @@ fn sessions_navigation_retries_backfill_after_a_non_advancing_offset() {
 #[test]
 fn sessions_keep_selection_beyond_page_one_when_backfill_finishes() {
     let mut fixture = Fixture::new();
-    fixture.state.workspace_path = "/project".into();
+    fixture.state.project_path = "/project".into();
     crate::surfaces::sessions::show_session_page(
         &mut fixture.state,
         paged_sessions(&[("a", "/project"), ("b", "/project")], Some(2), false),
@@ -7228,7 +7341,7 @@ fn sessions_toggle_to_archived_and_unarchive_without_confirmation() {
         );
         page.sessions[1].archived = true;
         page.sessions[1].path = path.into();
-        fixture.state.workspace_path = "/project".into();
+        fixture.state.project_path = "/project".into();
         crate::surfaces::sessions::with_pages([(0, page)], || {
             surface_key(&mut fixture, KeyCode::Char('g'), KeyModifiers::CONTROL);
         });

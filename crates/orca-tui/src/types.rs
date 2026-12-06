@@ -575,7 +575,9 @@ pub struct AppState {
     pub(crate) settings_receipts:
         HashMap<u64, crate::full_access_confirmation_actions::SettingsReceipt>,
     pub cwd: String,
-    /// The workspace's absolute path; `cwd` is how the status bar shows it.
+    /// The launch project's folder. It stays fixed when the conversation changes.
+    pub(crate) project_path: String,
+    /// The conversation's absolute folder. `cwd` is how the status bar shows it.
     pub(crate) workspace_path: String,
     pub(crate) surface_session: SurfaceSessionProjectionState,
     pub(crate) main_session_behind_child: SurfaceSessionProjectionState,
@@ -1186,6 +1188,7 @@ impl AppState {
             approval_mode: ApprovalMode::default(),
             pre_plan_approval_mode: None,
             settings_receipts: HashMap::new(),
+            project_path: cwd.clone(),
             workspace_path: cwd.clone(),
             cwd,
             surface_session: SurfaceSessionProjectionState::default(),

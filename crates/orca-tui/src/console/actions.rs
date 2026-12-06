@@ -214,7 +214,7 @@ fn open_threads_result(state: &mut AppState, action_tx: &Sender<UserAction>) -> 
             console.threads.selected_id = Some(RowIdentity::Saved(selected_id.to_owned()));
             let opened = OpenedResult { summary, row };
             let catalog = console.threads.catalog.get_or_insert_with(|| {
-                crate::session_catalog::SessionCatalog::empty(&state.workspace_path, false)
+                crate::session_catalog::SessionCatalog::empty(&state.project_path, false)
             });
             catalog.insert_threads_summary(&opened.summary);
             if opened.summary.is_child_thread()
@@ -223,7 +223,7 @@ fn open_threads_result(state: &mut AppState, action_tx: &Sender<UserAction>) -> 
                 catalog.insert_threads_summary(row);
             }
             if let Some(row) = &opened.row {
-                if catalog.is_project(row, &state.workspace_path) {
+                if catalog.is_project(row, &state.project_path) {
                     console.threads.current_project_collapsed = false;
                 } else {
                     console
@@ -253,7 +253,7 @@ fn open_search_switch(state: &mut AppState, action_tx: &Sender<UserAction>) -> b
         .console
         .as_ref()
         .and_then(|console| console.threads.visible_catalog())
-        .is_some_and(|catalog| catalog.is_project(&summary, &state.workspace_path));
+        .is_some_and(|catalog| catalog.is_project(&summary, &state.project_path));
     if summary.is_child_thread() {
         preview::open_search_preview(state, &summary, true);
         state.console.as_mut().unwrap().focus = ConsoleFocus::Center;

@@ -770,7 +770,7 @@ mod tests {
             .unwrap();
         let bottom = fixture.state.viewport.scroll_offset;
         fixture.state.toggle_console().unwrap();
-        let cwd = &fixture.state.workspace_path;
+        let cwd = &fixture.state.project_path;
         let sessions = ["saved-a", "saved-b"].into_iter().map(|id| serde_json::from_value(serde_json::json!({
             "session_id": id, "title": id, "cwd": cwd, "provider": "mock",
             "created_at": "2026-11-29T00:00:00Z", "updated_at": "2026-11-29T00:00:00Z", "path": format!("{id}.jsonl"),

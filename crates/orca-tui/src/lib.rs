@@ -143,6 +143,7 @@ mod workflow_panel;
 mod workflow_panel_actions;
 mod workspace_config;
 mod workspace_status;
+mod worktrees;
 
 pub use app::run_tui;
 pub use composer_images::TuiImage;

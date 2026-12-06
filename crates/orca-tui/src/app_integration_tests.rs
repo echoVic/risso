@@ -4,6 +4,22 @@ use orca_core::approval_types::ApprovalMode;
 use orca_core::model::ModelSelection;
 
 #[test]
+fn a_project_launched_inside_an_orca_worktree_uses_the_main_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("project");
+    let project = root.join("packages/app");
+    let worktree = root.join(".orca/worktrees/wt-1207-aaaa/packages/app");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+
+    assert_eq!(
+        launch_project_path(&worktree),
+        project.canonicalize().unwrap().display().to_string()
+    );
+    assert_eq!(launch_project_path(&project), project.display().to_string());
+}
+
+#[test]
 fn exit_resume_hint_matches_claude_code_style() {
     assert_eq!(
         exit_resume_hint("risso", Some("a11864d0-9e08-487a-b148-da0012879b66")),

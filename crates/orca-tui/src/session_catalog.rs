@@ -8,6 +8,7 @@ use orca_runtime::history::{SessionSummary, SessionSummaryPage};
 use orca_runtime::surface::RuntimeSurfaceHostHandle;
 
 use crate::session_picker_actions::{SESSION_PICKER_PAGE_SIZE, session_catalog_identity};
+use crate::worktrees::{orca_worktree_of, project_folder_of};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum ProjectKey {
@@ -17,14 +18,20 @@ pub(crate) enum ProjectKey {
 
 pub(crate) struct CatalogProject<'a> {
     pub key: Cow<'a, ProjectKey>,
-    pub label: &'a str,
+    pub label: Cow<'a, str>,
     pub current: bool,
     pub sessions: Vec<&'a SessionSummary>,
 }
 
 #[derive(Clone, Debug)]
+struct CatalogFolder {
+    key: ProjectKey,
+    worktree_name: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 pub(crate) struct SessionCatalog {
-    workspace_path: String,
+    project_path: String,
     query: Option<String>,
     archived: bool,
     page: SessionSummaryPage,
@@ -33,13 +40,13 @@ pub(crate) struct SessionCatalog {
     children: HashMap<String, Vec<usize>>,
     scheduled_children: HashMap<PathBuf, bool>,
     revision: u64,
-    project_keys: HashMap<String, ProjectKey>,
+    project_keys: HashMap<String, CatalogFolder>,
 }
 
 impl SessionCatalog {
-    pub(crate) fn empty(workspace_path: &str, archived: bool) -> Self {
+    pub(crate) fn empty(project_path: &str, archived: bool) -> Self {
         let mut catalog = Self {
-            workspace_path: workspace_path.into(),
+            project_path: project_path.into(),
             query: None,
             loaded_pages: 0,
             archived,
@@ -54,12 +61,12 @@ impl SessionCatalog {
             revision: 0,
             project_keys: HashMap::new(),
         };
-        cache_project_key(&mut catalog.project_keys, workspace_path);
+        cache_project_key(&mut catalog.project_keys, project_path);
         catalog
     }
 
-    pub(crate) fn from_page(workspace_path: &str, mut page: SessionSummaryPage) -> Self {
-        let mut catalog = Self::empty(workspace_path, false);
+    pub(crate) fn from_page(project_path: &str, mut page: SessionSummaryPage) -> Self {
+        let mut catalog = Self::empty(project_path, false);
         let mut seen = HashSet::new();
         page.sessions.retain(|session| {
             !session.archived && seen.insert(session_catalog_identity(session).to_owned())
@@ -149,17 +156,35 @@ impl SessionCatalog {
     pub(crate) fn key(&self, cwd: &str) -> Cow<'_, ProjectKey> {
         self.project_keys.get(cwd).map_or_else(
             || Cow::Owned(ProjectKey::Saved(cwd.to_owned())),
-            Cow::Borrowed,
+            |folder| Cow::Borrowed(&folder.key),
         )
+    }
+
+    pub(crate) fn project_folder<'a>(&'a self, cwd: &'a str) -> &'a Path {
+        match self.project_keys.get(cwd) {
+            Some(CatalogFolder {
+                key: ProjectKey::Canonical(project),
+                worktree_name: Some(_),
+            }) => project,
+            _ => Path::new(cwd),
+        }
+    }
+
+    pub(crate) fn worktree_label(&self, cwd: &str) -> Option<String> {
+        let name = self.project_keys.get(cwd)?.worktree_name.as_deref()?;
+        Some(format!(
+            "worktree {}",
+            crate::command_surface::single_line(name)
+        ))
     }
 
     #[cfg(test)]
     pub(crate) fn is_current_project(&self, session: &SessionSummary) -> bool {
-        self.is_project(session, &self.workspace_path)
+        self.is_project(session, &self.project_path)
     }
 
-    pub(crate) fn is_project(&self, session: &SessionSummary, workspace_path: &str) -> bool {
-        self.key(&session.cwd) == self.key(workspace_path)
+    pub(crate) fn is_project(&self, session: &SessionSummary, project_path: &str) -> bool {
+        self.key(&session.cwd) == self.key(project_path)
     }
 
     pub(crate) fn insert_threads_summary(&mut self, summary: &SessionSummary) {
@@ -185,19 +210,19 @@ impl SessionCatalog {
         opened: Option<&'a SessionSummary>,
         include: impl Fn(&SessionSummary) -> bool,
     ) -> Vec<CatalogProject<'a>> {
-        let mut projects = self.projects_matching(&self.workspace_path, include);
+        let mut projects = self.projects_matching(&self.project_path, include);
         if let Some(opened) = opened.filter(|opened| {
             !opened.is_child_thread()
                 && !self.sessions().iter().any(|session| {
                     session_catalog_identity(session) == session_catalog_identity(opened)
                 })
         }) {
-            let current = self.is_project(opened, &self.workspace_path);
+            let current = self.is_project(opened, &self.project_path);
             let key = self.key(&opened.cwd);
             let label = if current {
-                &self.workspace_path
+                Cow::Borrowed(self.project_path.as_str())
             } else {
-                &opened.cwd
+                self.project_folder(&opened.cwd).to_string_lossy()
             };
             if let Some(project) = projects.iter_mut().find(|project| project.key == key) {
                 project.sessions.push(opened);
@@ -230,15 +255,15 @@ impl SessionCatalog {
 
     #[cfg(test)]
     pub(crate) fn projects(&self) -> Vec<CatalogProject<'_>> {
-        self.projects_matching(&self.workspace_path, |_| true)
+        self.projects_matching(&self.project_path, |_| true)
     }
 
     pub(crate) fn projects_matching<'a>(
         &'a self,
-        workspace_path: &'a str,
+        project_path: &'a str,
         include: impl Fn(&SessionSummary) -> bool,
     ) -> Vec<CatalogProject<'a>> {
-        let current_key = self.key(workspace_path);
+        let current_key = self.key(project_path);
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for session in self.sessions().iter().filter(|session| {
             session.archived == self.archived && !session.is_child_thread() && include(session)
@@ -253,9 +278,9 @@ impl SessionCatalog {
             sessions.sort_by_key(|session| (Reverse(session.updated_at), &session.session_id));
             let current = key == current_key;
             let label = if current {
-                workspace_path
+                Cow::Borrowed(project_path)
             } else {
-                &sessions[0].cwd
+                self.project_folder(&sessions[0].cwd).to_string_lossy()
             };
             projects.push(CatalogProject {
                 key,
@@ -321,12 +346,23 @@ impl SessionCatalog {
     }
 }
 
-fn cache_project_key(keys: &mut HashMap<String, ProjectKey>, cwd: &str) {
-    keys.entry(cwd.to_owned())
-        .or_insert_with(|| match Path::new(cwd).canonicalize() {
-            Ok(path) => ProjectKey::Canonical(path),
-            Err(_) => ProjectKey::Saved(cwd.to_owned()),
+fn cache_project_key(keys: &mut HashMap<String, CatalogFolder>, cwd: &str) {
+    keys.entry(cwd.to_owned()).or_insert_with(|| {
+        let saved = Path::new(cwd);
+        let canonical = saved.canonicalize().ok();
+        let worktree = orca_worktree_of(canonical.as_deref().unwrap_or(saved));
+        let project = canonical.as_deref().map(project_folder_of).or_else(|| {
+            // A removed worktree's conversations still belong to their project.
+            let place = worktree.as_ref()?;
+            let mut root = place.root.canonicalize().ok()?;
+            root.extend(place.rest.components());
+            Some(root)
         });
+        CatalogFolder {
+            key: project.map_or_else(|| ProjectKey::Saved(cwd.to_owned()), ProjectKey::Canonical),
+            worktree_name: worktree.map(|place| place.name),
+        }
+    });
 }
 
 pub(crate) fn read_page(
@@ -401,6 +437,112 @@ mod tests {
             "network_domain_permissions": {},
         }))
         .unwrap()
+    }
+
+    fn catalog_for_folders(project: &Path, folders: &[(&str, &Path)]) -> SessionCatalog {
+        SessionCatalog::from_page(
+            project.to_str().unwrap(),
+            SessionSummaryPage {
+                sessions: folders
+                    .iter()
+                    .map(|(id, folder)| summary(id, folder.to_str().unwrap()))
+                    .collect(),
+                next_offset: None,
+                backfill_complete: true,
+            },
+        )
+    }
+
+    #[test]
+    fn sessions_in_orca_worktrees_group_under_their_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let first = project.join(".orca/worktrees/wt-1207-aaaa");
+        let second = project.join(".orca/worktrees/wt-1207-bbbb");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+
+        let catalog = catalog_for_folders(
+            &project,
+            &[("local", &project), ("first", &first), ("second", &second)],
+        );
+        let groups = catalog.projects();
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].current);
+        assert_eq!(groups[0].sessions.len(), 3);
+
+        let other_catalog = catalog_for_folders(temp.path(), &[("external", &first)]);
+        let groups = other_catalog.projects();
+        assert_eq!(
+            groups[0].label,
+            project.canonicalize().unwrap().to_str().unwrap()
+        );
+
+        std::fs::remove_dir(&second).unwrap();
+        let catalog = catalog_for_folders(&project, &[("removed", &second)]);
+        let groups = catalog.projects();
+        assert!(groups[0].current);
+        assert_eq!(groups[0].sessions[0].session_id, "removed");
+    }
+
+    #[test]
+    fn a_hand_made_worktree_keeps_its_own_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let hand_made = project.join("worktrees/wt-1207-aaaa");
+        std::fs::create_dir_all(&hand_made).unwrap();
+
+        let catalog = catalog_for_folders(&project, &[("local", &project), ("manual", &hand_made)]);
+        let groups = catalog.projects();
+        assert_eq!(groups.len(), 2);
+        assert!(groups[0].current);
+        assert!(!groups[1].current);
+        assert_eq!(groups[1].label, hand_made.to_str().unwrap());
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_symlinked_project_path_still_groups_its_worktrees() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir as symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let worktree = project.join(".orca/worktrees/wt-1207-aaaa");
+        let alias = temp.path().join("alias");
+        std::fs::create_dir_all(&worktree).unwrap();
+        if let Err(error) = symlink(&project, &alias) {
+            if cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("could not create project symlink: {error}");
+        }
+
+        let real_worktree = worktree.canonicalize().unwrap();
+        let catalog = catalog_for_folders(&alias, &[("from-worktree", &real_worktree)]);
+        let groups = catalog.projects();
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].current);
+        assert_eq!(groups[0].label, alias.to_str().unwrap());
+    }
+
+    #[test]
+    fn a_subfolder_worktree_groups_with_its_subfolder_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let project = root.join("packages/界");
+        let worktree = root.join(".orca/worktrees/wt-1207-aaaa/packages/界");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+
+        let catalog = catalog_for_folders(&project, &[("root", &root), ("subfolder", &worktree)]);
+        let groups = catalog.projects();
+        assert!(groups[0].current);
+        assert_eq!(groups[0].sessions[0].session_id, "subfolder");
+        assert!(!groups[1].current);
+        assert_eq!(groups[1].sessions[0].session_id, "root");
     }
 
     fn catalog(sessions: Vec<SessionSummary>) -> SessionCatalog {

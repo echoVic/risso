@@ -78,7 +78,7 @@ pub(crate) fn open_at_launch(state: &mut AppState) {
 }
 
 pub(crate) fn show_session_page(state: &mut AppState, page: SessionSummaryPage) {
-    let catalog = SessionCatalog::from_page(&state.workspace_path, page);
+    let catalog = SessionCatalog::from_page(&state.project_path, page);
     open_surface(
         state,
         SurfaceKind::Sessions,
@@ -103,7 +103,7 @@ pub(crate) fn open(state: &mut AppState, query: &str) {
     let mut surface = state.command_surface.take().unwrap();
     surface.insert_query(&crate::command_surface::single_line(query));
     if let Some(events) = &state.console_event_tx {
-        load_in_background(&mut surface, &state.workspace_path, events);
+        load_in_background(&mut surface, &state.project_path, events);
     } else {
         reload(&mut surface);
         ensure_matches(state, &mut surface, 0);
@@ -113,7 +113,7 @@ pub(crate) fn open(state: &mut AppState, query: &str) {
 
 fn load_in_background(
     surface: &mut CommandSurface,
-    workspace: &str,
+    project_path: &str,
     events: &crossbeam_channel::Sender<TuiEvent>,
 ) {
     let SurfaceData::Sessions(data) = &mut surface.data else {
@@ -122,7 +122,7 @@ fn load_in_background(
     let token = NEXT_LOAD_TOKEN.fetch_add(1, Ordering::Relaxed);
     let filters = data.filters;
     let query = surface.query.clone();
-    let workspace = workspace.to_owned();
+    let project_path = project_path.to_owned();
     let events = events.clone();
     let mut catalog = data.catalog.clone();
     let worker = std::thread::Builder::new()
@@ -140,7 +140,7 @@ fn load_in_background(
                         std::thread::sleep(Duration::from_millis(25));
                     }
                 }
-                while catalog_projects(&workspace, &catalog, filters, &query).is_empty()
+                while catalog_projects(&project_path, &catalog, filters, &query).is_empty()
                     && catalog.load_more()?
                 {}
                 Ok(catalog)
@@ -175,7 +175,7 @@ pub(crate) fn apply_catalog(state: &mut AppState, completion: SavedCatalogComple
     if (data.filters != completion.filters || surface.query != completion.query)
         && let Some(events) = &state.console_event_tx
     {
-        load_in_background(surface, &state.workspace_path, events);
+        load_in_background(surface, &state.project_path, events);
         return;
     }
     match completion.result {
@@ -204,7 +204,7 @@ pub(crate) fn selected_id(state: &AppState, surface: &CommandSurface) -> Option<
     let SurfaceData::Sessions(data) = &surface.data else {
         return None;
     };
-    matching(&state.workspace_path, data, &surface.query)
+    matching(&state.project_path, data, &surface.query)
         .get(surface.selected)
         .map(|session| session_catalog_identity(session).to_owned())
 }
@@ -213,7 +213,7 @@ fn relocate(state: &AppState, surface: &mut CommandSurface, id: Option<&str>) ->
     let SurfaceData::Sessions(data) = &surface.data else {
         return (0, false);
     };
-    let rows = matching(&state.workspace_path, data, &surface.query);
+    let rows = matching(&state.project_path, data, &surface.query);
     let position = id.and_then(|id| {
         rows.iter()
             .position(|session| session_catalog_identity(session) == id)
@@ -275,7 +275,7 @@ pub(crate) fn refresh(
         if data.initial_load.is_some()
             && let Some(events) = &state.console_event_tx
         {
-            load_in_background(surface, &state.workspace_path, events);
+            load_in_background(surface, &state.project_path, events);
         } else if surface.query.is_empty() && !data.filters.archived {
             data.catalog.replace_page(SessionSummaryPage {
                 sessions,
@@ -288,7 +288,7 @@ pub(crate) fn refresh(
         surface.reset_selection();
         if surface.detail_open
             && let SurfaceData::Sessions(data) = &surface.data
-            && matching(&state.workspace_path, data, &surface.query).is_empty()
+            && matching(&state.project_path, data, &surface.query).is_empty()
         {
             surface.detail_open = false;
         }
@@ -313,34 +313,34 @@ pub(crate) fn report(state: &mut AppState, message: String) {
 }
 
 fn matching<'a>(
-    workspace_path: &'a str,
+    project_path: &'a str,
     data: &'a SessionsSurfaceState,
     query: &str,
 ) -> Vec<&'a SessionSummary> {
-    matching_projects(workspace_path, data, query)
+    matching_projects(project_path, data, query)
         .into_iter()
         .flat_map(|project| project.sessions)
         .collect()
 }
 
 fn matching_projects<'a>(
-    workspace_path: &'a str,
+    project_path: &'a str,
     data: &'a SessionsSurfaceState,
     query: &str,
 ) -> Vec<CatalogProject<'a>> {
-    catalog_projects(workspace_path, &data.catalog, data.filters, query)
+    catalog_projects(project_path, &data.catalog, data.filters, query)
 }
 
 fn catalog_projects<'a>(
-    workspace_path: &'a str,
+    project_path: &'a str,
     catalog: &'a SessionCatalog,
     filters: SessionFilters,
     query: &str,
 ) -> Vec<CatalogProject<'a>> {
     let needle = query.to_lowercase();
-    catalog.projects_matching(workspace_path, |session| {
+    catalog.projects_matching(project_path, |session| {
         (filters.show_test_sessions || session.provider != "mock")
-            && (filters.all_projects || catalog.is_project(session, workspace_path))
+            && (filters.all_projects || catalog.is_project(session, project_path))
             && (needle.is_empty() || session.title.to_lowercase().contains(&needle))
     })
 }
@@ -360,12 +360,12 @@ pub(super) fn view(
     surface: &CommandSurface,
     data: &SessionsSurfaceState,
 ) -> SurfaceView {
-    let projects = matching_projects(&state.workspace_path, data, &surface.query);
+    let projects = matching_projects(&state.project_path, data, &surface.query);
     let rows = projects.iter().flat_map(|project| {
         project
             .sessions
             .iter()
-            .map(move |session| (*session, project.label))
+            .map(move |session| (*session, project.label.as_ref()))
     });
     let now = Utc::now();
     let items = rows
@@ -386,6 +386,9 @@ pub(super) fn view(
                     text: health_label(session.health).into(),
                     priority: 4,
                 });
+            }
+            if let Some(text) = data.catalog.worktree_label(&session.cwd) {
+                meta.push(MetaField { text, priority: 1 });
             }
             SurfaceItem {
                 id: session_catalog_identity(session).into(),
@@ -536,7 +539,7 @@ pub(super) fn on_command(
             return SurfaceOutcome::Dispatch(UserAction::RenameSavedSession { session_id, title });
         }
         _ => {
-            let rows = matching(&state.workspace_path, data, &surface.query);
+            let rows = matching(&state.project_path, data, &surface.query);
             let Some(session) = rows.get(surface.selected).copied() else {
                 return SurfaceOutcome::Stay;
             };

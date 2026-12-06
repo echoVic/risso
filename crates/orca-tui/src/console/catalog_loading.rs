@@ -105,7 +105,7 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
             query,
         )
     };
-    let workspace = state.workspace_path.clone();
+    let project = state.project_path.clone();
     let query = threads.query.clone();
     let token = NEXT_CATALOG_ID.fetch_add(1, Ordering::Relaxed);
     match std::thread::Builder::new()
@@ -126,12 +126,11 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
                     .is_ok()
             };
             let read_first = || {
-                let mut catalog =
-                    SessionCatalog::from_page(&workspace, loader(&workspace, 0, filter)?);
+                let mut catalog = SessionCatalog::from_page(&project, loader(&project, 0, filter)?);
                 if catalog.backfill_complete() {
                     for _ in 1..pages_to_refresh {
                         if !catalog
-                            .load_more_with(|offset, _, _| loader(&workspace, offset, filter))?
+                            .load_more_with(|offset, _, _| loader(&project, offset, filter))?
                         {
                             break;
                         }
@@ -141,7 +140,7 @@ pub(crate) fn request(state: &mut AppState, more: bool) {
             };
             let result = if let Some(mut catalog) = page {
                 catalog
-                    .load_more_with(|offset, _, _| loader(&workspace, offset, filter))
+                    .load_more_with(|offset, _, _| loader(&project, offset, filter))
                     .map(|_| catalog)
             } else {
                 read_first()

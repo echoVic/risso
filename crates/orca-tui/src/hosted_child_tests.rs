@@ -4387,8 +4387,7 @@ fn load_schedule_catalog(state: &mut AppState, parent: &ChildThread) -> Vec<Stri
         })
         .map(|session| session.session_id.clone())
         .collect::<Vec<_>>();
-    let catalog =
-        crate::session_catalog::SessionCatalog::from_page(&state.workspace_path, page);
+    let catalog = crate::session_catalog::SessionCatalog::from_page(&state.project_path, page);
     for session in catalog.children_of(owner) {
         assert!(!saved_runs.contains(&session.session_id));
     }
@@ -4887,7 +4886,7 @@ fn recurring_run_conversations_stay_out_of_tui_lists_and_latest() {
     let run_id = run.thread_id.unwrap();
     let run_transcript = load_session(&run_id).unwrap();
     let mut state = crate::test_support::test_state();
-    state.workspace_path = parent.config.cwd.as_ref().unwrap().display().to_string();
+    state.project_path = parent.config.cwd.as_ref().unwrap().display().to_string();
     let (actions, _) = crossbeam_channel::unbounded();
     let mut config = parent.config.clone();
     let shared = super::Arc::new(super::Mutex::new(config.clone()));
@@ -4964,7 +4963,7 @@ fn recurring_run_conversations_stay_out_of_tui_lists_and_latest() {
             RuntimeSurfaceHostHandle::list_saved_session_page_with_parent_context(0, 100, None)
                 .unwrap();
         let catalog =
-            crate::session_catalog::SessionCatalog::from_page(&state.workspace_path, active);
+            crate::session_catalog::SessionCatalog::from_page(&state.project_path, active);
         assert_eq!(
             catalog
                 .children_of(&owner)
@@ -5004,7 +5003,7 @@ fn recurring_run_conversations_stay_out_of_tui_lists_and_latest() {
         crate::console::actions::set_threads_query(&mut state, query.clone());
         let threads = &mut state.console.as_mut().unwrap().threads;
         threads.search.as_mut().unwrap().catalog = Some(
-            crate::session_catalog::SessionCatalog::from_page(&state.workspace_path, search),
+            crate::session_catalog::SessionCatalog::from_page(&state.project_path, search),
         );
         let rows = thread_rows(&state, &state.console.as_ref().unwrap().threads);
         assert!(!rows.iter().any(|row| matches!(row, ThreadRow::Session { summary, .. } if summary.session_id == run_id)));

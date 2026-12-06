@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
+use std::path::Path;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
@@ -162,7 +163,7 @@ impl Deref for ThreadRows {
 
 struct ThreadProjection {
     catalog: Option<u64>,
-    workspace: String,
+    project: String,
     query: String,
     current_id: Option<String>,
     title: Option<String>,
@@ -235,7 +236,7 @@ pub(crate) fn thread_rows(state: &AppState, threads: &ThreadsState) -> Arc<Threa
     let mut cache = threads.projection.borrow_mut();
     if let Some(previous) = cache.as_ref()
         && previous.catalog == catalog
-        && previous.workspace == state.workspace_path
+        && previous.project == state.project_path
         && previous.query == threads.query
         && previous.current_id.as_deref() == current_id
         && previous.title.as_deref() == title
@@ -273,7 +274,7 @@ pub(crate) fn thread_rows(state: &AppState, threads: &ThreadsState) -> Arc<Threa
     });
     *cache = Some(ThreadProjection {
         catalog,
-        workspace: state.workspace_path.clone(),
+        project: state.project_path.clone(),
         query: threads.query.clone(),
         current_id: current_id.map(str::to_owned),
         title: title.map(str::to_owned),
@@ -321,8 +322,8 @@ fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
     if !projects.iter().any(|project| project.current) && matches(current_title) {
         let expanded = !threads.current_project_collapsed;
         rows.push(ThreadRow::Project {
-            key: ProjectKey::Saved(state.workspace_path.clone()),
-            label: state.workspace_path.clone(),
+            key: ProjectKey::Saved(state.project_path.clone()),
+            label: state.project_path.clone(),
             count: 1,
             expanded,
             current: true,
@@ -349,7 +350,7 @@ fn build_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
         };
         rows.push(ThreadRow::Project {
             key: project.key.into_owned(),
-            label: project.label.to_owned(),
+            label: project.label.into_owned(),
             count: project.sessions.len() + usize::from(show_live),
             expanded,
             current: project.current,
@@ -398,7 +399,7 @@ fn search_rows(state: &AppState, threads: &ThreadsState) -> Vec<ThreadRow> {
     if let Some(catalog) = catalog {
         matches_in_order.sort_by_key(|session| {
             (
-                !catalog.is_project(session, &state.workspace_path),
+                !catalog.is_project(session, &state.project_path),
                 Reverse(session.updated_at),
                 &session.session_id,
             )
@@ -439,27 +440,47 @@ fn search_result_lines(
             .title()
             .unwrap_or("Current conversation")
     };
-    let project_and_time = |cwd: &str, updated_at| {
+    let project_and_time = |folder: &Path, updated_at, worktree: Option<String>| {
         let time = chrome::relative_time(updated_at, now);
-        let path = crate::display_text::path_for_display(std::path::Path::new(cwd));
-        let budget = usize::from(width).saturating_sub(2 + HINT_SEPARATOR.width() + time.width());
-        let project = crate::workspace_status::compact_cwd(&path, budget);
-        format!("{project}{HINT_SEPARATOR}{time}")
+        let path = crate::display_text::path_for_display(folder);
+        let separator = HINT_SEPARATOR.width();
+        let remaining = usize::from(width).saturating_sub(2 + time.width());
+        let worktree = worktree.filter(|label| label.width() + separator <= remaining);
+        let worktree_width = worktree
+            .as_ref()
+            .map_or(0, |label| label.width() + separator);
+        let budget = remaining.saturating_sub(separator + worktree_width);
+        let mut meta = vec![
+            MetaField {
+                text: crate::workspace_status::compact_cwd(&path, budget),
+                priority: 1,
+            },
+            MetaField {
+                text: time,
+                priority: 2,
+            },
+        ];
+        if let Some(text) = worktree {
+            meta.push(MetaField { text, priority: 0 });
+        }
+        meta
     };
     let (title, current, meta) = match row {
         ThreadRow::Current { .. } => (
             current_title(),
             true,
-            project_and_time(&state.workspace_path, now),
+            project_and_time(Path::new(&state.project_path), now, None),
         ),
         ThreadRow::Session { summary, current } => {
+            let catalog = threads.visible_catalog();
+            let worktree = catalog.and_then(|catalog| catalog.worktree_label(&summary.cwd));
             let meta = match summary
                 .parent_id
                 .as_deref()
                 .filter(|_| summary.is_child_thread())
             {
                 Some(parent_id) => {
-                    let parent = threads.visible_catalog().and_then(|catalog| {
+                    let parent = catalog.and_then(|catalog| {
                         catalog
                             .sessions()
                             .iter()
@@ -472,9 +493,22 @@ fn search_result_lines(
                                 .then(current_title)
                         })
                         .unwrap_or("saved conversation");
-                    format!("agent of {}", crate::command_surface::single_line(title))
+                    let mut meta = vec![MetaField {
+                        text: format!("agent of {}", crate::command_surface::single_line(title)),
+                        priority: 1,
+                    }];
+                    if let Some(text) = worktree {
+                        meta.push(MetaField { text, priority: 0 });
+                    }
+                    meta
                 }
-                None => project_and_time(&summary.cwd, summary.updated_at),
+                None => {
+                    let folder = catalog.map_or_else(
+                        || Path::new(&summary.cwd),
+                        |catalog| catalog.project_folder(&summary.cwd),
+                    );
+                    project_and_time(folder, summary.updated_at, worktree)
+                }
             };
             (summary.title.as_str(), *current, meta)
         }
@@ -486,10 +520,7 @@ fn search_result_lines(
         selected,
         current.then(|| chrome::surface_item_marker(theme.accent_style())),
         &title,
-        &[MetaField {
-            text: meta,
-            priority: 1,
-        }],
+        &meta,
         width,
     );
     if !threads.query.is_empty() {
@@ -508,6 +539,7 @@ fn search_result_lines(
 fn row_lines(
     row: &ThreadRow,
     state: &AppState,
+    catalog: Option<&SessionCatalog>,
     theme: &Theme,
     selected: bool,
     width: u16,
@@ -536,7 +568,7 @@ fn row_lines(
                 format!("{HINT_SEPARATOR}{count}")
             };
             let budget = usize::from(width).saturating_sub(2 + tree.width() + suffix.width());
-            let display = crate::display_text::path_for_display(std::path::Path::new(label));
+            let display = crate::display_text::path_for_display(Path::new(label));
             let label = chrome::truncate_renderer_width(
                 &crate::command_surface::single_line(&display),
                 budget,
@@ -567,6 +599,9 @@ fn row_lines(
                     text: model.clone(),
                     priority: 1,
                 });
+            }
+            if let Some(text) = catalog.and_then(|catalog| catalog.worktree_label(&summary.cwd)) {
+                meta.push(MetaField { text, priority: 1 });
             }
             chrome::item_lines(
                 theme,
@@ -609,6 +644,7 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
             row_lines(
                 &rows[0],
                 state,
+                threads.visible_catalog(),
                 theme,
                 focused && selected == Some(0),
                 area.width,
@@ -688,7 +724,15 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
         let lines = if searching {
             search_result_lines(row, state, threads, theme, selected, area.width, now).to_vec()
         } else {
-            row_lines(row, state, theme, selected, area.width, now)
+            row_lines(
+                row,
+                state,
+                threads.visible_catalog(),
+                theme,
+                selected,
+                area.width,
+                now,
+            )
         };
         frame.render_widget(ratatui::widgets::Paragraph::new(lines), row_area);
         hits.push((row_area, row.identity()));

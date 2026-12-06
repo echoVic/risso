@@ -213,7 +213,7 @@ struct ReadyPreview {
     scroll: usize,
 }
 
-fn selected_summary(state: &AppState) -> Option<(std::sync::Arc<SessionSummary>, bool)> {
+fn selected_summary(state: &AppState) -> Option<(std::sync::Arc<SessionSummary>, Option<String>)> {
     let console = state.console.as_ref()?;
     if console
         .threads
@@ -238,11 +238,18 @@ fn selected_summary(state: &AppState) -> Option<(std::sync::Arc<SessionSummary>,
         } => summary.clone(),
         _ => return None,
     };
-    let current_project = console
-        .threads
-        .visible_catalog()?
-        .is_project(&summary, &state.workspace_path);
-    Some((summary, current_project))
+    let catalog = console.threads.visible_catalog()?;
+    let other_project = other_project_path(state, catalog, &summary);
+    Some((summary, other_project))
+}
+
+fn other_project_path(
+    state: &AppState,
+    catalog: &crate::session_catalog::SessionCatalog,
+    summary: &SessionSummary,
+) -> Option<String> {
+    (!catalog.is_project(summary, &state.project_path))
+        .then(|| catalog.project_folder(&summary.cwd).display().to_string())
 }
 
 pub(crate) fn is_previewing(state: &AppState, summary: &SessionSummary) -> bool {
@@ -298,14 +305,9 @@ pub(crate) fn sync_preview(state: &mut AppState) {
         start_pending(state);
         return;
     }
-    if let Some((summary, current)) = selected_summary(state) {
+    if let Some((summary, other_project)) = selected_summary(state) {
         let saved_agent = summary.is_child_thread();
-        open_preview(
-            state,
-            &summary,
-            (!current).then(|| summary.cwd.clone()),
-            saved_agent,
-        );
+        open_preview(state, &summary, other_project, saved_agent);
     } else {
         state.console.as_mut().unwrap().preview.clear();
     }
@@ -324,8 +326,7 @@ pub(crate) fn open_search_preview(
         .console
         .as_ref()
         .and_then(|console| console.threads.visible_catalog())
-        .filter(|catalog| !catalog.is_project(summary, &state.workspace_path))
-        .map(|_| summary.cwd.clone());
+        .and_then(|catalog| other_project_path(state, catalog, summary));
     open_preview(state, summary, other_project, saved_agent);
 }
 
@@ -488,14 +489,14 @@ pub(crate) fn preview_banner(other_project: Option<&str>) -> String {
 pub(super) const MAIN_BUSY_NOTICE: &str = "Finish or stop the current turn first.";
 
 pub(crate) fn resume_selected(state: &mut AppState, action_tx: &Sender<UserAction>) {
-    let Some((summary, current_project)) = selected_summary(state) else {
+    let Some((summary, other_project)) = selected_summary(state) else {
         return;
     };
     if summary.is_child_thread() {
         return;
     }
-    let notice = if !current_project {
-        Some(preview_banner(Some(&summary.cwd)))
+    let notice = if let Some(project) = other_project.as_deref() {
+        Some(preview_banner(Some(project)))
     } else if !state.main_can_take_action() {
         Some(MAIN_BUSY_NOTICE.to_owned())
     } else if !available_session_actions_with_health(

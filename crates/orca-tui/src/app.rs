@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -170,6 +171,16 @@ fn run_tui_backend(config: RunConfig, remote: Option<crate::acp_client::AttachOp
     }
 }
 
+fn launch_project_path(workspace_root: &Path) -> String {
+    if let Ok(path) = workspace_root.canonicalize() {
+        let project = crate::worktrees::project_folder_of(&path);
+        if project != path {
+            return project.display().to_string();
+        }
+    }
+    workspace_root.display().to_string()
+}
+
 fn run_tui_inner(
     mut config: RunConfig,
     remote: Option<crate::acp_client::AttachOptions>,
@@ -243,6 +254,7 @@ fn run_tui_inner(
     );
     state.console_event_tx = Some(event_tx.clone());
     state.workspace_git = workspace_status.git;
+    state.project_path = launch_project_path(&workspace_root);
     state.workspace_path = workspace_root.display().to_string();
     // `cli::run_attached` is the one caller that passes a daemon to attach to.
     state.attached_session = remote.is_some();
