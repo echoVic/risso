@@ -805,28 +805,28 @@ mod tests {
 
     #[test]
     fn completed_checklist_marks_unstarted_and_failed_steps() {
+        let account_home = Path::new("/account");
+        let from = account_home.join(".orca");
+        let to = account_home.join(".risso");
+        let account_home_display = account_home.display().to_string();
         let mut view = ProgressView::new(false);
         view.resume = Some(MigrationDirection::Forward);
         view.apply(&MigrationEvent::StepStarted(MigrationStep::LinkLegacy));
-        view.apply(&MigrationEvent::Warning(
-            "could not link /account/.orca to /account/.risso".into(),
-        ));
+        view.apply(&MigrationEvent::Warning(format!(
+            "could not link {} to {}",
+            from.display(),
+            to.display()
+        )));
         view.apply(&MigrationEvent::StepFinished(MigrationStep::LinkLegacy));
         view.finish();
         let mut out = Vec::new();
-        write_progress(
-            &mut out,
-            Path::new("/account/.orca"),
-            Path::new("/account/.risso"),
-            &view,
-        )
-        .unwrap();
+        write_progress(&mut out, &from, &to, &view).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with("Finishing the migration\r\n"));
         assert!(text.contains("- Move ~/.orca to ~/.risso"));
         assert!(text.contains("✗ Link ~/.orca to ~/.risso"));
         assert!(text.contains("Warning: could not link ~/.orca to ~/.risso"));
-        assert!(!text.contains("/account/"));
+        assert!(!text.contains(account_home_display.as_str()));
         assert!(!text.contains("0/0"));
         assert!(!text.replace("\r\n", "").contains('\n'));
     }
