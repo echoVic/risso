@@ -1322,7 +1322,12 @@ mod tests {
             format!(
                 "<project-instructions>\n# {}\nRoot rules\n\n# {}\nBuild rules\n</project-instructions>",
                 project.path().join("AGENTS.md").display(),
-                project.path().join(RULES_DIR).join("build.md").display()
+                project
+                    .path()
+                    .join(".orca")
+                    .join("rules")
+                    .join("build.md")
+                    .display()
             )
         );
     }
