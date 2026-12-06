@@ -10,6 +10,8 @@ on:
       - "src/**"
       - "crates/**"
       - "tests/**"
+      - "tests/install_sh_contract.test.mjs"
+      - "tests/release_workflow_contract.test.mjs"
       - "terminal_bench/**"
       - "npm/orca/**"
       - "npm/risso/**"
@@ -31,6 +33,8 @@ on:
       - "src/**"
       - "crates/**"
       - "tests/**"
+      - "tests/install_sh_contract.test.mjs"
+      - "tests/release_workflow_contract.test.mjs"
       - "terminal_bench/**"
       - "npm/orca/**"
       - "npm/risso/**"
@@ -85,7 +89,7 @@ jobs:
         run: |
           python3 -m unittest discover -s terminal_bench -p 'test_*.py' -v
           node scripts/test-repository-hygiene.mjs
-          node --test tests/npm_launcher_contract.test.mjs
+          node --test tests/npm_launcher_contract.test.mjs tests/release_workflow_contract.test.mjs tests/install_sh_contract.test.mjs
       - name: Run TUI library gate
         env:
           RUST_BACKTRACE: "1"
