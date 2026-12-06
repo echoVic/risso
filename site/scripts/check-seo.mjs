@@ -39,7 +39,7 @@ const readme = readFileSync(new URL("../README.md", root), "utf8");
 const robotsTxt = readFileSync(new URL("public/robots.txt", root), "utf8");
 const sitemapXml = readFileSync(new URL("public/sitemap.xml", root), "utf8");
 const socialPng = readFileSync(new URL("public/orca-social.png", root));
-const npmPackage = JSON.parse(readFileSync(new URL("../npm/orca/package.json", root), "utf8"));
+const npmPackage = JSON.parse(readFileSync(new URL("../npm/risso/package.json", root), "utf8"));
 
 const failures = [];
 
