@@ -5240,6 +5240,26 @@ mod tests {
     }
 
     #[test]
+    fn a_paste_with_the_drawer_focused_stays_out_of_the_commit_form() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        crate::console::review::fixture_review_groups(&mut fixture.state);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Char('c'), KeyModifiers::NONE);
+        for character in "Update parser".chars() {
+            surface_key(&mut fixture, KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        crate::console::terminal::open_and_focus(&mut fixture.state, "dev");
+        route_surface_event(&mut fixture, Event::Paste("pasted text".into()));
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Message  Update parser"), "{frame}");
+        assert!(!frame.contains("pasted text"), "{frame}");
+    }
+
+    #[test]
     fn ctrl_j_adds_a_body_line() {
         let mut fixture = console_conversation_fixture();
         draw_surface_fixture(&mut fixture, 160, 40);

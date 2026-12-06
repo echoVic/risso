@@ -636,7 +636,10 @@ pub(crate) fn paste_into_column(state: &mut AppState, pasted: &str) -> bool {
         query.insert_str(cursor, &text);
         set_threads_query(state, query);
         state.console.as_mut().unwrap().threads.query_cursor = cursor + text.len();
-    } else if console.details_tab == DetailsTab::Review && state.review_write.is_none() {
+    } else if console.focus == ConsoleFocus::Details
+        && console.details_tab == DetailsTab::Review
+        && state.review_write.is_none()
+    {
         state
             .console
             .as_mut()
