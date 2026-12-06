@@ -551,16 +551,23 @@ fn create_legacy_link(paths: &MigrationPaths) -> io::Result<()> {
 }
 
 #[cfg(windows)]
+fn legacy_link_program() -> PathBuf {
+    // cmd.exe can read /cmd.exe in its own program path as the /C switch.
+    std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join("System32")
+        .join("cmd.exe")
+}
+
+#[cfg(windows)]
 fn create_legacy_link(paths: &MigrationPaths) -> io::Result<()> {
     use orca_platform::shell::CommandSpec;
 
     // Delayed expansion substitutes the paths after cmd has parsed the fixed
     // command, so quotes, metacharacters and percent signs are not reinterpreted.
     let output = CommandSpec {
-        program: std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-            .join("System32/cmd.exe"),
+        program: legacy_link_program(),
         args: [
             "/D",
             "/V:ON",
@@ -646,6 +653,15 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn legacy_link_program_uses_backslashes() {
+        let program = legacy_link_program();
+        let program = program.to_string_lossy();
+        assert!(!program.contains('/'), "{program}");
+        assert!(program.ends_with(r"System32\cmd.exe"), "{program}");
+    }
 
     #[test]
     fn production_status_is_disabled_in_unit_tests() {

@@ -175,6 +175,11 @@ fn migrate_moves_links_rewrites_and_marks() {
     let continuation = fs::read(paths.from.join(CONTINUATION_FILE)).unwrap();
     let mut events = Vec::new();
     let report = migrate(&paths, no_processes, &mut |event| events.push(event)).unwrap();
+    assert!(
+        report.warnings.is_empty(),
+        "migration warnings: {:?}",
+        report.warnings
+    );
 
     assert_eq!(fs::read(paths.to.join("config.toml")).unwrap(), config);
     assert_eq!(fs::read(paths.to.join("history.jsonl")).unwrap(), history);

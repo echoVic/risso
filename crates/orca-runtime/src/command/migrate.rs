@@ -649,14 +649,17 @@ pub(crate) mod tests {
         );
         assert_eq!(code, 0);
         assert!(text.contains("Proceed? [y/N]"));
-        assert!(text.contains(concat!(
-            "[1/6] Check that no Orca or Risso is running… ok\n",
-            "[2/6] Move ~/.orca to ~/.risso… ok\n",
-            "[3/6] Link ~/.orca to ~/.risso… ok\n",
-            "[4/6] Update the session index… ok (1/1)\n",
-            "[5/6] Update task sessions… ok (1/1)\n",
-            "[6/6] Finish… ok\n",
-        )));
+        assert!(
+            text.contains(concat!(
+                "[1/6] Check that no Orca or Risso is running… ok\n",
+                "[2/6] Move ~/.orca to ~/.risso… ok\n",
+                "[3/6] Link ~/.orca to ~/.risso… ok\n",
+                "[4/6] Update the session index… ok (1/1)\n",
+                "[5/6] Update task sessions… ok (1/1)\n",
+                "[6/6] Finish… ok\n",
+            )),
+            "{text}"
+        );
         assert!(paths.to.join(MARKER_FILE).is_file());
         println!("Success (exit {code})\n{text}");
 
