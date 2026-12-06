@@ -444,9 +444,15 @@ pub(crate) fn tick(state: &mut AppState, now: Instant) -> Option<Duration> {
             task_id: page_task.clone(),
             offset,
         };
-        if event_tx.send(UserAction::ReadTerminal(request)).is_ok() {
-            drawer.in_flight = Some((token, now));
+        // Never wait on the action channel from the frame: when it is full,
+        // try again shortly instead.
+        if event_tx
+            .try_send(UserAction::ReadTerminal(request))
+            .is_err()
+        {
+            return Some(PAGE_INTERVAL);
         }
+        drawer.in_flight = Some((token, now));
         drawer.next_list_at = Some(now + LIST_INTERVAL);
         if page_task.is_some() {
             drawer.next_page_at = Some(now + PAGE_INTERVAL);
@@ -1505,5 +1511,27 @@ mod tests {
             Some(page("a", 0, "first\n", false)),
         );
         assert_eq!(text_lines(&state), ["first"]);
+    }
+
+    #[test]
+    fn a_full_action_channel_never_holds_up_the_frame() {
+        let (action_tx, _action_rx) = crossbeam_channel::bounded(1);
+        action_tx.send(UserAction::Interrupt).unwrap();
+        let mut state = AppState::new(action_tx, "test".into(), "mock".into(), "/tmp".into());
+        state.console = Some(Default::default());
+        state.viewport.frame_area = Some(Rect::new(0, 0, 160, 40));
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            let wait = tick(&mut state, Instant::now());
+            let _ = done_tx.send((wait, state.console.unwrap().terminal.in_flight.is_some()));
+        });
+        let (wait, in_flight) = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("tick returns while the channel is full");
+        assert!(!in_flight, "a read that was not sent is not waited for");
+        assert!(
+            wait.is_some_and(|wait| wait <= LIST_INTERVAL),
+            "it tries again soon"
+        );
     }
 }

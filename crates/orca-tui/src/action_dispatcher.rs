@@ -167,6 +167,7 @@ fn run_dispatcher(
         commands: VecDeque::with_capacity(backlog_capacity),
         event: None,
     };
+    let terminal_reads = TerminalReads::start(&controller, &event_tx);
     'dispatch: loop {
         match pending.flush_event(&event_tx) {
             Ok(()) => {}
@@ -205,6 +206,7 @@ fn run_dispatcher(
                         &controller,
                         &mut pending,
                         backlog_capacity,
+                        &terminal_reads,
                     ) {
                         break;
                     }
@@ -224,6 +226,7 @@ fn run_dispatcher(
                         &controller,
                         &mut pending,
                         backlog_capacity,
+                        &terminal_reads,
                     ) {
                         break;
                     }
@@ -243,6 +246,7 @@ fn route_action(
     surface_control: &TuiSurfaceTaskControl,
     pending: &mut DispatcherPending,
     backlog_capacity: usize,
+    terminal_reads: &TerminalReads,
 ) -> bool {
     // See `run_dispatcher`: this alias is typed surface presentation state, not
     // the legacy operation controller.
@@ -680,12 +684,16 @@ fn route_action(
                 }
             }
         }
-        // Background command reads and stops never wait for the controller:
-        // a running turn keeps it busy, and the drawer polls again anyway.
+        // Background command reads and stops never wait for the controller,
+        // which a running turn keeps busy, and never hold up the actions
+        // behind them: reads go to their own worker, and each stop, which
+        // waits for the process to end, to its own thread.
         UserAction::ReadTerminal(request) => {
-            let result = controller
-                .read_terminal(&request)
-                .unwrap_or_else(|| Err(crate::protocol::TERMINAL_UNAVAILABLE.to_owned()));
+            let request = match terminal_reads.send(request) {
+                Ok(()) => return true,
+                Err(request) => request,
+            };
+            let result = read_terminal(controller, &request);
             if !deliver_dispatcher_outcome(
                 event_tx,
                 pending,
@@ -695,15 +703,27 @@ fn route_action(
             }
         }
         UserAction::StopTerminalTask { task_id } => {
-            let result = controller
-                .stop_terminal_task(&task_id)
-                .unwrap_or_else(|| Err(crate::protocol::TERMINAL_UNAVAILABLE.to_owned()));
-            if !deliver_dispatcher_outcome(
-                event_tx,
-                pending,
-                TuiEvent::TerminalStopped { task_id, result },
-            ) {
-                return false;
+            let stopper = controller.clone();
+            let events = event_tx.clone();
+            let id = task_id.clone();
+            let spawned = thread::Builder::new()
+                .name("orca-tui-terminal-stop".to_string())
+                .spawn(move || {
+                    let result = stop_terminal(&stopper, &id);
+                    let _ = events.send(TuiEvent::TerminalStopped {
+                        task_id: id,
+                        result,
+                    });
+                });
+            if spawned.is_err() {
+                let result = stop_terminal(controller, &task_id);
+                if !deliver_dispatcher_outcome(
+                    event_tx,
+                    pending,
+                    TuiEvent::TerminalStopped { task_id, result },
+                ) {
+                    return false;
+                }
             }
         }
         UserAction::ReadTaskTranscript(request) => {
@@ -915,6 +935,64 @@ pub(crate) fn apply_schedule_command(
         Ok(message) => TuiEvent::ScheduleCommandDone(message),
         Err(error) => TuiEvent::ScheduleCommandRejected(error.to_string()),
     }
+}
+
+/// Answers background command reads off the dispatcher thread, one at a
+/// time. Without a worker they are answered in place.
+struct TerminalReads(Option<Sender<crate::protocol::TerminalReadRequest>>);
+
+impl TerminalReads {
+    fn start(controller: &TuiSurfaceTaskControl, event_tx: &Sender<TuiEvent>) -> Self {
+        let (requests_tx, requests) = crossbeam_channel::unbounded();
+        let reader = controller.clone();
+        let events = event_tx.clone();
+        let started = thread::Builder::new()
+            .name("orca-tui-terminal-reads".to_string())
+            .spawn(move || {
+                for request in requests {
+                    let result = read_terminal(&reader, &request);
+                    if events
+                        .send(TuiEvent::TerminalRead { request, result })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .is_ok();
+        Self(started.then_some(requests_tx))
+    }
+
+    #[cfg(test)]
+    fn inline() -> Self {
+        Self(None)
+    }
+
+    /// Hands a read to the worker, or gives it back to be answered in place.
+    fn send(
+        &self,
+        request: crate::protocol::TerminalReadRequest,
+    ) -> Result<(), crate::protocol::TerminalReadRequest> {
+        match &self.0 {
+            Some(requests) => requests.send(request).map_err(|error| error.into_inner()),
+            None => Err(request),
+        }
+    }
+}
+
+fn read_terminal(
+    controller: &TuiSurfaceTaskControl,
+    request: &crate::protocol::TerminalReadRequest,
+) -> Result<crate::protocol::TerminalReadResult, String> {
+    controller
+        .read_terminal(request)
+        .unwrap_or_else(|| Err(crate::protocol::TERMINAL_UNAVAILABLE.to_owned()))
+}
+
+fn stop_terminal(controller: &TuiSurfaceTaskControl, task_id: &str) -> Result<bool, String> {
+    controller
+        .stop_terminal_task(task_id)
+        .unwrap_or_else(|| Err(crate::protocol::TERMINAL_UNAVAILABLE.to_owned()))
 }
 
 fn deliver_dispatcher_outcome(
@@ -1362,6 +1440,7 @@ pub(crate) mod tests {
             &control,
             &mut pending,
             1,
+            &super::TerminalReads::inline(),
         );
         let initial = event_rx.try_recv();
         let mut events = Vec::new();
@@ -2454,6 +2533,56 @@ pub(crate) mod tests {
         dispatcher.shutdown().expect("shutdown dispatcher");
         thread.shutdown().expect("shutdown thread");
         host.shutdown().expect("shutdown host");
+    }
+
+    #[test]
+    fn a_slow_stop_does_not_hold_up_other_actions() {
+        let (release_tx, release_rx) = mpsc::bounded(1);
+        *crate::operation_controller::TERMINAL_STOP_GATE
+            .lock()
+            .unwrap() = Some(release_rx);
+        let (raw_tx, raw_rx) = mpsc::unbounded();
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let (mut dispatcher, _command_rx) =
+            TuiActionDispatcher::spawn(raw_rx, event_tx, control, 8, 8).expect("spawn dispatcher");
+        // Lets the stop go even if an assertion fails, so the dispatcher can end.
+        struct Release(Option<mpsc::Sender<()>>);
+        impl Drop for Release {
+            fn drop(&mut self) {
+                if let Some(release) = self.0.take() {
+                    let _ = release.send(());
+                }
+            }
+        }
+        let mut release = Release(Some(release_tx));
+        raw_tx
+            .send(UserAction::StopTerminalTask {
+                task_id: "slow".into(),
+            })
+            .unwrap();
+        raw_tx
+            .send(UserAction::ReadTerminal(
+                crate::protocol::TerminalReadRequest {
+                    token: 3,
+                    task_id: None,
+                    offset: 0,
+                },
+            ))
+            .unwrap();
+        // The read is answered while the stop still waits.
+        let event = next_terminal_event(&event_rx);
+        assert!(
+            matches!(&event, TuiEvent::TerminalRead { request, .. } if request.token == 3),
+            "{event:?}"
+        );
+        drop(release.0.take().map(|release| release.send(())));
+        let event = next_terminal_event(&event_rx);
+        assert!(
+            matches!(&event, TuiEvent::TerminalStopped { task_id, .. } if task_id == "slow"),
+            "{event:?}"
+        );
+        dispatcher.shutdown().expect("shutdown dispatcher");
     }
 
     #[test]

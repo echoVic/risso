@@ -31,6 +31,11 @@ pub(crate) struct TuiSurfaceTaskControl {
     pub(crate) last_valid_mcp: Arc<Mutex<Option<crate::protocol::McpAttachmentConfigs>>>,
 }
 
+/// Holds the next background command stop until the test lets it go.
+#[cfg(test)]
+pub(crate) static TERMINAL_STOP_GATE: std::sync::Mutex<Option<crossbeam_channel::Receiver<()>>> =
+    std::sync::Mutex::new(None);
+
 impl TuiSurfaceTaskControl {
     pub(crate) fn new() -> Self {
         Self {
@@ -470,6 +475,14 @@ impl TuiSurfaceTaskControl {
     /// Stops one of main's background commands. `None` before main's runtime
     /// thread exists.
     pub(crate) fn stop_terminal_task(&self, task_id: &str) -> Option<Result<bool, String>> {
+        #[cfg(test)]
+        if let Some(gate) = TERMINAL_STOP_GATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = gate.recv();
+        }
         let runtime = self.main_runtime()?;
         Some(
             runtime
