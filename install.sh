@@ -52,17 +52,50 @@ download() {
   out="$2"
 
   if command -v curl >/dev/null 2>&1; then
-    if curl -fsSL "$url" -o "$out"; then return 0; else status=$?; fi
-    [ "$status" -ne 22 ] || return 2
+    status_file="${out}.http-status"
+    error_file="${out}.curl-error"
+    if curl -sSL -w '%{http_code}' "$url" -o "$out" >"$status_file" 2>"$error_file"; then
+      status=0
+    else
+      status=$?
+    fi
+    http_status="$(cat "$status_file" 2>/dev/null || :)"
+    if [ -s "$error_file" ]; then cat "$error_file" >&2; fi
+    rm -f "$status_file" "$error_file"
+    case "$http_status" in
+      2??) return 0 ;;
+      404) return 2 ;;
+    esac
+    if [ "$http_status" != 000 ] && [ -n "$http_status" ]; then
+      err "download failed for $url (HTTP status $http_status)"
+    else
+      err "download failed for $url (curl exit $status; no HTTP status)"
+    fi
+    return 1
   elif command -v wget >/dev/null 2>&1; then
-    if wget -q "$url" -O "$out"; then return 0; else status=$?; fi
-    [ "$status" -ne 8 ] || return 2
+    response_file="${out}.wget-response"
+    if wget -q --server-response "$url" -O "$out" 2>"$response_file"; then
+      status=0
+    else
+      status=$?
+    fi
+    http_status="$(awk '/^[[:space:]]*HTTP\// { status=$2 } END { print status }' "$response_file")"
+    if [ -s "$response_file" ]; then cat "$response_file" >&2; fi
+    rm -f "$response_file"
+    case "$http_status" in
+      2??) return 0 ;;
+      404) return 2 ;;
+    esac
+    if [ -n "$http_status" ]; then
+      err "download failed for $url (HTTP status $http_status)"
+    else
+      err "download failed for $url (wget exit $status; no HTTP status)"
+    fi
+    return 1
   else
     err "missing required command: curl or wget"
     return 1
   fi
-  err "download failed for $url (exit $status)"
-  return 1
 }
 
 sha256_file() {
