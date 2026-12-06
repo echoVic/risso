@@ -4109,13 +4109,13 @@ mod tests {
             request,
             Ok(crate::protocol::TerminalReadResult {
                 thread_id: "main-thread".into(),
-                tasks: vec![TerminalTaskView {
+                tasks: Some(vec![TerminalTaskView {
                     task_id: "dev".into(),
                     description: "npm run dev".into(),
                     started_at_ms: 1,
                     state: TerminalTaskState::Running,
                     output_bytes: 0,
-                }],
+                }]),
                 page: None,
             }),
         );
@@ -4168,7 +4168,7 @@ mod tests {
             request,
             Ok(crate::protocol::TerminalReadResult {
                 thread_id: "main-thread".into(),
-                tasks,
+                tasks: Some(tasks),
                 page: Some(TerminalOutputPage {
                     task_id: "dev".into(),
                     text: text.into(),
@@ -4239,7 +4239,7 @@ mod tests {
             request,
             Ok(crate::protocol::TerminalReadResult {
                 thread_id: "main-thread".into(),
-                tasks,
+                tasks: Some(tasks),
                 page: Some(TerminalOutputPage {
                     task_id: "dev".into(),
                     text: text.into(),

@@ -451,14 +451,19 @@ impl TuiSurfaceTaskControl {
         &self,
         request: &crate::protocol::TerminalReadRequest,
     ) -> Option<Result<crate::protocol::TerminalReadResult, String>> {
-        const TERMINAL_PAGE_BYTES: usize = 64 * 1024;
         let runtime = self.main_runtime()?;
         let read = || {
-            let tasks = runtime.terminal_tasks()?;
+            let tasks = if request.list {
+                Some(runtime.terminal_tasks()?)
+            } else {
+                None
+            };
             let page = match &request.task_id {
-                Some(task_id) => {
-                    runtime.read_terminal_output(task_id, request.offset, TERMINAL_PAGE_BYTES)?
-                }
+                Some(task_id) => runtime.read_terminal_output(
+                    task_id,
+                    request.offset,
+                    crate::protocol::TERMINAL_PAGE_BYTES,
+                )?,
                 None => None,
             };
             Ok(crate::protocol::TerminalReadResult {

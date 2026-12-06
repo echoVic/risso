@@ -2464,6 +2464,7 @@ pub(crate) mod tests {
                     token: 1,
                     task_id: None,
                     offset: 0,
+                    list: true,
                 },
             ))
             .unwrap();
@@ -2472,9 +2473,10 @@ pub(crate) mod tests {
         };
         assert_eq!(request.token, 1);
         let listed = result.expect("the list");
-        assert_eq!(listed.tasks.len(), 1, "{listed:?}");
-        assert_eq!(listed.tasks[0].task_id, task_id);
-        assert!(listed.tasks[0].state.is_running());
+        let tasks = listed.tasks.as_deref().expect("a list read lists");
+        assert_eq!(tasks.len(), 1, "{listed:?}");
+        assert_eq!(tasks[0].task_id, task_id);
+        assert!(tasks[0].state.is_running());
         assert!(listed.page.is_none(), "no task asked for");
 
         raw_tx
@@ -2483,6 +2485,7 @@ pub(crate) mod tests {
                     token: 2,
                     task_id: Some(task_id.clone()),
                     offset: 0,
+                    list: false,
                 },
             ))
             .unwrap();
@@ -2567,6 +2570,7 @@ pub(crate) mod tests {
                     token: 3,
                     task_id: None,
                     offset: 0,
+                    list: true,
                 },
             ))
             .unwrap();
@@ -2599,6 +2603,7 @@ pub(crate) mod tests {
                     token: 9,
                     task_id: Some("any".into()),
                     offset: 0,
+                    list: false,
                 },
             ))
             .unwrap();

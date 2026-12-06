@@ -857,13 +857,20 @@ pub struct TerminalReadRequest {
     /// The command to read a page of; `None` reads only the list.
     pub task_id: Option<String>,
     pub offset: usize,
+    /// Whether to read the list of commands too. Page reads between list
+    /// reads leave it out.
+    pub list: bool,
 }
+
+/// The most output one read returns.
+pub(crate) const TERMINAL_PAGE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TerminalReadResult {
     /// Main's thread, so a resumed or switched conversation is noticed.
     pub thread_id: String,
-    pub tasks: Vec<orca_runtime::terminal_view::TerminalTaskView>,
+    /// The commands, when the request asked for the list.
+    pub tasks: Option<Vec<orca_runtime::terminal_view::TerminalTaskView>>,
     pub page: Option<orca_runtime::terminal_view::TerminalOutputPage>,
 }
 

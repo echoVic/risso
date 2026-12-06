@@ -59,6 +59,8 @@ pub(crate) struct TerminalDrawer {
     in_flight: Option<(u64, Instant)>,
     /// Main's thread, as the last read said.
     thread: Option<String>,
+    /// Why the last read failed, until a read succeeds.
+    error: Option<String>,
     next_list_at: Option<Instant>,
     next_page_at: Option<Instant>,
     /// Where the last frame drew the drawer, for the mouse.
@@ -436,13 +438,15 @@ pub(crate) fn tick(state: &mut AppState, now: Instant) -> Option<Duration> {
     let page_task = drawer.page_wanted().map(str::to_owned);
     let due = |at: Option<Instant>| at.is_none_or(|at| now >= at);
     let page_due = page_task.is_some() && due(drawer.next_page_at);
-    if due(drawer.next_list_at) || page_due {
+    let list_due = due(drawer.next_list_at);
+    if list_due || page_due {
         let token = NEXT_READ_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let offset = page_task.as_deref().map_or(0, |id| read_offset(drawer, id));
         let request = TerminalReadRequest {
             token,
             task_id: page_task.clone(),
             offset,
+            list: list_due,
         };
         // Never wait on the action channel from the frame: when it is full,
         // try again shortly instead.
@@ -453,7 +457,9 @@ pub(crate) fn tick(state: &mut AppState, now: Instant) -> Option<Duration> {
             return Some(PAGE_INTERVAL);
         }
         drawer.in_flight = Some((token, now));
-        drawer.next_list_at = Some(now + LIST_INTERVAL);
+        if list_due {
+            drawer.next_list_at = Some(now + LIST_INTERVAL);
+        }
         if page_task.is_some() {
             drawer.next_page_at = Some(now + PAGE_INTERVAL);
         }
@@ -503,10 +509,16 @@ pub(crate) fn apply_read(
         return;
     }
     drawer.in_flight = None;
-    // A failed read keeps what is shown; the next poll tries again.
-    let Ok(result) = result else {
-        return;
+    // A failed read keeps what is shown and says why; the next poll tries
+    // again.
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            drawer.error = Some(error);
+            return;
+        }
     };
+    drawer.error = None;
     // Main's thread changed: a resumed or switched conversation. Its commands
     // are not the ones shown, and a page asked for the old ones is dropped.
     if drawer
@@ -517,17 +529,19 @@ pub(crate) fn apply_read(
         conversation_changed(state);
         if let Some(console) = state.console.as_mut() {
             console.terminal.thread = Some(result.thread_id);
-            console.terminal.tasks = result.tasks;
+            console.terminal.tasks = result.tasks.unwrap_or_default();
         }
         return;
     }
     drawer.thread = Some(result.thread_id);
-    drawer.tasks = result.tasks;
-    let tasks = &drawer.tasks;
-    let selected = drawer.selected.as_deref();
-    drawer.buffers.retain(|id, _| {
-        selected == Some(id.as_str()) || tasks.iter().any(|task| task.task_id == *id)
-    });
+    if let Some(tasks) = result.tasks {
+        drawer.tasks = tasks;
+        let tasks = &drawer.tasks;
+        let selected = drawer.selected.as_deref();
+        drawer.buffers.retain(|id, _| {
+            selected == Some(id.as_str()) || tasks.iter().any(|task| task.task_id == *id)
+        });
+    }
     let Some(task_id) = request.task_id else {
         return;
     };
@@ -540,9 +554,14 @@ pub(crate) fn apply_read(
     match result.page {
         Some(page) => {
             buffer.gone = false;
+            // A full page means more is probably waiting; a page rounds down
+            // to a character boundary, so allow a few bytes short.
+            let full = page.next_offset.saturating_sub(page.offset)
+                >= crate::protocol::TERMINAL_PAGE_BYTES.saturating_sub(3);
             buffer.append(page);
             // More is already waiting: ask for it without the usual wait.
-            if total.is_some_and(|total| total > buffer.next_offset) && !buffer.eof {
+            let behind = total.is_some_and(|total| total > buffer.next_offset);
+            if (full || behind) && !buffer.eof {
                 drawer.next_page_at = None;
             }
         }
@@ -716,7 +735,7 @@ fn header_parts(
     let focused =
         state.console.as_ref().expect("console is open").focus == super::ConsoleFocus::Drawer;
     let mut right = String::new();
-    if let Some(notice) = &drawer.notice {
+    if let Some(notice) = drawer.notice.as_ref().or(drawer.error.as_ref()) {
         right.push_str(notice);
     } else {
         if !drawer.follow {
@@ -1016,7 +1035,7 @@ mod tests {
     ) {
         let result = TerminalReadResult {
             thread_id: thread.into(),
-            tasks,
+            tasks: Some(tasks),
             page,
         };
         apply_read(state, request, Ok(result));
@@ -1533,5 +1552,68 @@ mod tests {
             wait.is_some_and(|wait| wait <= LIST_INTERVAL),
             "it tries again soon"
         );
+    }
+
+    #[test]
+    fn page_reads_leave_the_list_alone() {
+        let (mut state, actions) = console_state();
+        let now = Instant::now();
+        let list = sent_after_tick(&mut state, &actions, now).unwrap();
+        assert!(list.list, "the first read lists");
+        answer(
+            &mut state,
+            list,
+            vec![task("a", TerminalTaskState::Running)],
+            None,
+        );
+        open_on(&mut state, "a");
+        let page_read = sent_after_tick(&mut state, &actions, now).unwrap();
+        assert!(
+            !page_read.list,
+            "a page read between lists doesn't list again"
+        );
+        let result = TerminalReadResult {
+            thread_id: "main-thread".into(),
+            tasks: None,
+            page: Some(page("a", 0, "one\n", false)),
+        };
+        apply_read(&mut state, page_read, Ok(result));
+        assert_eq!(listed(&state).len(), 1, "the list is kept");
+        let both = sent_after_tick(&mut state, &actions, now + LIST_INTERVAL).unwrap();
+        assert!(both.list && both.task_id.is_some());
+    }
+
+    #[test]
+    fn a_full_page_without_a_list_still_reads_on() {
+        let (mut state, actions) = console_state();
+        let now = Instant::now();
+        open_on(&mut state, "a");
+        let read = sent_after_tick(&mut state, &actions, now).unwrap();
+        let line = "x".repeat(99) + "\n";
+        let full = line.repeat(crate::protocol::TERMINAL_PAGE_BYTES / line.len() + 1);
+        let full = &full[..crate::protocol::TERMINAL_PAGE_BYTES];
+        let result = TerminalReadResult {
+            thread_id: "main-thread".into(),
+            tasks: None,
+            page: Some(page("a", 0, full, false)),
+        };
+        apply_read(&mut state, read, Ok(result));
+        let next = sent_after_tick(&mut state, &actions, now).expect("the next page at once");
+        assert_eq!(next.offset, full.len());
+    }
+
+    #[test]
+    fn a_failed_read_is_said_in_the_header() {
+        let (mut state, actions) = console_state();
+        open_on(&mut state, "a");
+        let read = sent_after_tick(&mut state, &actions, Instant::now()).unwrap();
+        apply_read(
+            &mut state,
+            read,
+            Err("could not read background commands: disk full".into()),
+        );
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        let header = line_text(&header_line(&state, &theme, 160, 0));
+        assert!(header.contains("disk full"), "{header}");
     }
 }
