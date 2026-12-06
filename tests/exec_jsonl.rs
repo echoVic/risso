@@ -129,6 +129,56 @@ fn exec_completion_exposes_actual_recovery_and_workspace_observation() {
 }
 
 #[test]
+fn exec_legacy_launch_advertises_orca_resume_in_jsonl_and_text() {
+    let cwd = TempDir::new().unwrap();
+    for format in ["jsonl", "text"] {
+        let home = TempDir::new().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_risso"))
+            .env("RISSO_HOME", home.path())
+            .env("RISSO_INVOKED_AS", "orca")
+            .current_dir(cwd.path())
+            .args([
+                "exec",
+                "--output-format",
+                format,
+                "--save-history",
+                "--provider",
+                "mock",
+                "report_blocker user_decision need a port ? Use port 8080?",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(5), "{output:?}");
+        let documents = session_documents(home.path());
+        let session_id = documents[0]
+            .1
+            .iter()
+            .find(|record| record["type"] == "session.meta")
+            .and_then(|record| record["session_id"].as_str())
+            .expect("saved session id");
+
+        if format == "jsonl" {
+            let events = parse_jsonl(&output.stdout);
+            let payload = &find_event(&events, "session.completed")["payload"];
+            assert_eq!(payload["resume"]["session_id"], session_id);
+            assert_eq!(payload["resume"]["command"], "orca exec resume");
+        } else {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let hint = stdout
+                .lines()
+                .find(|line| line.starts_with("To continue this session, run:"))
+                .expect("resume hint");
+            assert_eq!(
+                hint,
+                format!(
+                    "To continue this session, run: orca exec resume {session_id} \"<your answer>\""
+                )
+            );
+        }
+    }
+}
+
+#[test]
 fn exec_observes_shell_write_from_preexisting_dirty_content_without_write_receipt() {
     let home = TempDir::new().unwrap();
     let cwd = TempDir::new().unwrap();

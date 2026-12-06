@@ -8,6 +8,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use orca_core::brand::{COMMAND_NAME, LEGACY_COMMAND_NAME, invoked_as_legacy_command};
 use orca_core::cancel::CancelToken;
 use orca_core::config::{HistoryMode, OutputFormat, RunConfig};
 use orca_core::conversation::Message;
@@ -1020,6 +1021,15 @@ fn turn_writes_applied(messages: &[Message]) -> bool {
         })
 }
 
+fn exec_resume_command() -> String {
+    let command = if invoked_as_legacy_command() {
+        LEGACY_COMMAND_NAME
+    } else {
+        COMMAND_NAME
+    };
+    format!("{command} exec resume")
+}
+
 impl ThreadTurnCompletion {
     fn add_completion_context(
         &self,
@@ -1037,7 +1047,7 @@ impl ThreadTurnCompletion {
                 .unwrap()
                 .remove("resume_unavailable_reason");
             draft.payload["resume"] = serde_json::json!({
-                "session_id": session.session_id(), "command": "risso exec resume",
+                "session_id": session.session_id(), "command": exec_resume_command(),
             });
         } else {
             draft.payload["resume_unavailable_reason"] =
@@ -1892,7 +1902,8 @@ fn run_headless<W: io::Write>(
         };
         writeln!(
             writer,
-            "To continue this session, run: risso exec resume {session_id}{answer}"
+            "To continue this session, run: {} {session_id}{answer}",
+            exec_resume_command()
         )?;
     }
     Ok(exit_code)
@@ -1946,7 +1957,8 @@ fn stop_before_the_turn<W: io::Write>(
     {
         writeln!(
             writer,
-            "To continue this session, run: risso exec resume {session_id}"
+            "To continue this session, run: {} {session_id}",
+            exec_resume_command()
         )?;
     }
     Ok(exit_code)
