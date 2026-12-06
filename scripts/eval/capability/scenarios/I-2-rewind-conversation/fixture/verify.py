@@ -6,6 +6,9 @@ WORKSPACE = pathlib.Path.cwd()
 
 def run_rewind(*args):
     env = {**os.environ, "ORCA_HOME": HOME}
+    env.pop("RISSO_HOME", None)
+    env.pop("RISSO_INVOKED_AS", None)
+    env.pop("RISSO_NPM_BRIDGE", None)
     return subprocess.run([BIN, "rewind", *args], capture_output=True, text=True, timeout=120, env=env, cwd=WORKSPACE)
 
 def session_records():

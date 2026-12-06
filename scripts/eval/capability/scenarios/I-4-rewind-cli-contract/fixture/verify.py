@@ -6,6 +6,9 @@ WORKSPACE = pathlib.Path.cwd()
 
 def run_rewind(*args):
     env = {**os.environ, "ORCA_HOME": HOME}
+    env.pop("RISSO_HOME", None)
+    env.pop("RISSO_INVOKED_AS", None)
+    env.pop("RISSO_NPM_BRIDGE", None)
     return subprocess.run([BIN, "rewind", *args], capture_output=True, text=True, timeout=120, env=env, cwd=WORKSPACE)
 
 def session_records():
@@ -42,6 +45,9 @@ if "panic" in combined.lower():
 empty_home = pathlib.Path(HOME, "no-sessions-here")
 os.environ["ORCA_HOME"] = str(empty_home)
 env = {**os.environ, "ORCA_HOME": str(empty_home)}
+env.pop("RISSO_HOME", None)
+env.pop("RISSO_INVOKED_AS", None)
+env.pop("RISSO_NPM_BRIDGE", None)
 missing = subprocess.run([BIN, "rewind", "--last"], capture_output=True, text=True, timeout=60, env=env, cwd=WORKSPACE)
 if missing.returncode == 0:
     fail("rewind --last succeeded with no recorded sessions")
