@@ -2734,6 +2734,91 @@ fn threads_search_matches_conversation_titles_only() {
     );
 }
 
+fn threads_search_metadata(
+    page: orca_runtime::history::SessionSummaryPage,
+    title: &str,
+    width: u16,
+) -> String {
+    let mut fixture = console_threads_fixture();
+    crate::console::actions::start_resume_search(&mut fixture.state, title.into());
+    let threads = &mut fixture.state.console.as_mut().unwrap().threads;
+    threads.search.as_mut().unwrap().catalog = Some(
+        crate::session_catalog::SessionCatalog::from_page(&fixture.state.project_path, page),
+    );
+
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 14)).unwrap();
+    terminal
+        .draw(|frame| {
+            crate::console::threads::render(
+                frame,
+                frame.area(),
+                &mut fixture.state,
+                &fixture.theme,
+            );
+        })
+        .unwrap();
+    let buffer = terminal.backend().buffer();
+    let line = |y| {
+        (0..width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect::<String>()
+    };
+    let row = (0..13)
+        .find(|&y| line(y).contains(title) && !line(y).starts_with('⌕'))
+        .expect("saved conversation search row");
+    line(row + 1).trim().to_owned()
+}
+
+#[test]
+fn threads_search_keeps_the_project_and_time_at_35_columns() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp
+        .path()
+        .join("projects/clients/north-america/accounting/retail-service");
+    let worktree = project.join(".orca/worktrees/wt-1207-ab12");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let mut page = paged_sessions(
+        &[("Saved conversation", worktree.to_str().unwrap())],
+        None,
+        true,
+    );
+    page.sessions[0].updated_at = chrono::Utc::now();
+
+    let metadata = threads_search_metadata(page, "Saved conversation", 35);
+    assert!(
+        metadata.ends_with("retail-service · just now"),
+        "{metadata}"
+    );
+    assert!(!metadata.contains("worktree"), "{metadata}");
+}
+
+#[test]
+fn threads_search_shows_the_child_worktree_when_its_parent_label_fits() {
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let worktree = project.join(".orca/worktrees/wt-1207-ab12");
+    std::fs::create_dir_all(&worktree).unwrap();
+    let mut page = paged_sessions(
+        &[
+            ("Parent session", project.to_str().unwrap()),
+            ("Saved child", worktree.to_str().unwrap()),
+        ],
+        None,
+        true,
+    );
+    page.sessions[1].parent_id = Some("Parent session".into());
+
+    assert_eq!(
+        threads_search_metadata(page.clone(), "Saved child", 50),
+        "agent of Parent session · worktree wt-1207-ab12"
+    );
+    assert_eq!(
+        threads_search_metadata(page, "Saved child", 35),
+        "agent of Parent session"
+    );
+}
+
 fn click_console_row(fixture: &mut Fixture, text: &str, column: u16) {
     let frame = draw_surface_fixture(fixture, 160, 40);
     let row = frame

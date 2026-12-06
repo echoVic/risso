@@ -443,13 +443,7 @@ fn search_result_lines(
     let project_and_time = |folder: &Path, updated_at, worktree: Option<String>| {
         let time = chrome::relative_time(updated_at, now);
         let path = crate::display_text::path_for_display(folder);
-        let separator = HINT_SEPARATOR.width();
-        let remaining = usize::from(width).saturating_sub(2 + time.width());
-        let worktree = worktree.filter(|label| label.width() + separator <= remaining);
-        let worktree_width = worktree
-            .as_ref()
-            .map_or(0, |label| label.width() + separator);
-        let budget = remaining.saturating_sub(separator + worktree_width);
+        let budget = usize::from(width).saturating_sub(2 + HINT_SEPARATOR.width() + time.width());
         let mut meta = vec![
             MetaField {
                 text: crate::workspace_status::compact_cwd(&path, budget),

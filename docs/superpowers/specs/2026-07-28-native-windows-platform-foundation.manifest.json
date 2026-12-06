@@ -343,6 +343,13 @@
       "windows-test-portability"
     ],
     [
+      "session-catalog-project-link-fixture",
+      "crates/orca-tui/src/session_catalog.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
       "git-write-terminal-fixture",
       "crates/orca-tui/src/git_command.rs",
       "unix_std_api",
