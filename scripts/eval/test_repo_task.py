@@ -36,7 +36,10 @@ class AgentCommandTest(unittest.TestCase):
     def test_the_prompt_never_reaches_a_shell(self):
         # A commit message with shell syntax, a newline, and CJK text.
         prompt = "fix `rm -rf ~` and $(id)\nsecond line 中文"
-        command, stdin = repo_task.agent_invocation(prompt, Path("/tmp/tree"), None, "/w")
+        command, stdin = repo_task.agent_invocation(
+            prompt, Path("/tmp/tree"), None, "/w", binary="/build dir/target/release/risso"
+        )
+        self.assertIn("'/build dir/target/release/risso' exec", command[-1])
         self.assertNotIn(prompt, " ".join(command))
         self.assertNotIn("$(id)", " ".join(command))
         self.assertEqual(stdin, prompt)

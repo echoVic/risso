@@ -80,7 +80,7 @@ def run_case(binary: str, port: int, case: dict, timeout: float, out_dir: Path) 
     prompt = case["tokens"]
     with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as cwd:
         command = (
-            f"orca exec --mode full-auto --output-format jsonl"
+            f"{shlex.quote(binary)} exec --mode full-auto --output-format jsonl"
             f" --base-url http://127.0.0.1:{port} --api-key subagent-probe"
             f" --cwd {shlex.quote(cwd)} --no-history -- {shlex.quote(prompt)}"
         )

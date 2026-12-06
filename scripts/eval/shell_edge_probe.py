@@ -69,7 +69,7 @@ def run_orca(binary: str, port: int, prompt: str, cwd: str, timeout: float) -> l
     with tempfile.TemporaryDirectory() as home:
         env["ORCA_HOME"] = home
         line = (
-            f"orca exec --mode full-auto --output-format jsonl"
+            f"{shlex.quote(binary)} exec --mode full-auto --output-format jsonl"
             f" --base-url http://127.0.0.1:{port} --api-key edge"
             f" --cwd {shlex.quote(cwd)} --no-history -- {shlex.quote(prompt)}"
         )

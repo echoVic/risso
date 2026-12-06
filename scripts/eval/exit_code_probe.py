@@ -134,7 +134,7 @@ def main() -> int:
         # fails for an unrelated reason and the run never reaches approval. The Linux
         # binary in a privileged container is the environment where the contract applies.
         musl_dir = Path(__file__).resolve().parent.parent.parent / "target/x86_64-unknown-linux-musl/release"
-        if (musl_dir / "orca").exists():
+        if (musl_dir / "risso").exists():
             script = (
                 "apk add --no-cache bubblewrap >/dev/null 2>&1; mkdir -p /work /tmp/orca-home; "
                 "cd /work; /mnt/risso exec --mode suggest --output-format jsonl --no-history -- "

@@ -33,6 +33,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
@@ -280,6 +281,8 @@ def agent_invocation(
     tree: Path,
     container: str | None,
     workdir: str,
+    *,
+    binary: str,
     env_passthrough: dict[str, str] | None = None,
 ) -> tuple[list[str], str]:
     """The `orca exec` command and the stdin that carries its prompt.
@@ -288,8 +291,9 @@ def agent_invocation(
     `$(...)` would run on the host, and JSON quoting turned newlines and
     non-ASCII text into escapes. `orca exec` reads the prompt from stdin.
     """
+    executable = "orca" if container else shlex.quote(str(Path(binary).resolve()))
     command = shell_command(
-        "orca exec --mode full-auto --output-format jsonl --no-history",
+        f"{executable} exec --mode full-auto --output-format jsonl --no-history",
         tree,
         container,
         workdir,
@@ -595,6 +599,7 @@ def run(
         tree,
         container,
         container_workdir,
+        binary=binary,
         env_passthrough=(
             {"DEEPSEEK_API_KEY": env["DEEPSEEK_API_KEY"]}
             if container and env.get("DEEPSEEK_API_KEY")

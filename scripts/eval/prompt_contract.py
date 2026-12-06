@@ -72,7 +72,7 @@ def run_case(binary: str, port: int, case: dict, timeout: float, out_dir: Path) 
         prompt = case["prompt"]
         # Same construction as terminal_bench/orca_agent.py.
         command = (
-            f"orca exec --mode full-auto --output-format jsonl"
+            f"{shlex.quote(binary)} exec --mode full-auto --output-format jsonl"
             f" --base-url http://127.0.0.1:{port} --api-key prompt-battery"
             f" --cwd {shlex.quote(cwd)} --no-history"
             f" -- {shlex.quote(prompt)}"
