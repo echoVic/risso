@@ -2625,11 +2625,11 @@ fn welcome_right_column(
     let mut rows = vec![vec![]];
     if wordmark {
         rows.extend([
-            vec![Span::styled("  ____  _                 ", whale)],
-            vec![Span::styled(" |  _ \\(_)___ ___  ___   ", whale)],
-            vec![Span::styled(" | |_) | / __/ __|/ _ \\  ", whale)],
-            vec![Span::styled(" |  _ <| \\__ \\__ \\ (_) | ", whale)],
-            vec![Span::styled(" |_| \\_\\_|___/___/\\___/  ", whale), version],
+            vec![Span::styled("  ____  _", whale)],
+            vec![Span::styled(" |  _ \\(_)___ ___  ___", whale)],
+            vec![Span::styled(" | |_) | / __/ __|/ _ \\", whale)],
+            vec![Span::styled(" |  _ <| \\__ \\__ \\ (_) |", whale)],
+            vec![Span::styled(" |_| \\_\\_|___/___/\\___/", whale), version],
         ]);
     } else {
         rows.push(vec![Span::styled("Risso", whale), version]);
@@ -17419,13 +17419,22 @@ mod tests {
         assert_eq!(
             &wordmark[1..5],
             &[
-                "  ____  _                 ",
-                " |  _ \\(_)___ ___  ___   ",
-                " | |_) | / __/ __|/ _ \\  ",
-                " |  _ <| \\__ \\__ \\ (_) | ",
+                "  ____  _",
+                " |  _ \\(_)___ ___  ___",
+                " | |_) | / __/ __|/ _ \\",
+                " |  _ <| \\__ \\__ \\ (_) |",
             ]
         );
-        assert!(wordmark[5].starts_with(" |_| \\_\\_|___/___/\\___/  "));
+        assert_eq!(wordmark[5], " |_| \\_\\_|___/___/\\___/  v0.4.32");
+
+        let beside_whale = |width| {
+            build_welcome_lines(&state, &theme, width, 40)
+                .iter()
+                .any(|row| row.to_string().contains('⣿') && row.to_string().contains("____  _"))
+        };
+        // The two tips are 42 columns wide and set the full layout's minimum.
+        assert!(!beside_whale(83));
+        assert!(beside_whale(84));
     }
 
     #[test]
