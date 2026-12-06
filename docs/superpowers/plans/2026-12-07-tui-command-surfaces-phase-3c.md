@@ -60,6 +60,7 @@
      - a click on the option row's location segment. The rest of that row still opens Model & mode.
      - a click on the console top bar's branch label.
    - Outside a git repository, the page lists only `Local` and says `Worktrees need a git repository.` In a repository without commits it says `Worktrees need a first commit.`
+   - When Orca doesn't trust `<root>` (Decision 3), the page's last line reads `<root> isn't trusted, so its worktrees aren't either. Run /trust in a worktree conversation to trust it.`
    - When the TUI is attached to another Orca (`state.attached_session`), the page says `Only the Orca that owns this conversation can change where it works.` and nothing acts.
    - Refusals show on the page, where the user acted.
      - While the conversation runs, `Enter` says `The current conversation is still running. Finish or stop it to start one elsewhere.` This is the same test as the New thread notice in `console/threads.rs`.
@@ -67,34 +68,36 @@
 3. **The worktree.**
    - Folder: `<root>/.orca/worktrees/<name>`, where `<root>` is `git rev-parse --show-toplevel` of the project folder.
      - Subagent worktrees already live there (`crates/orca-runtime/src/worktree.rs`).
-     - A trusted project's folder trust covers it, because a parent folder's decision applies to everything under it.
+     - When that top level is itself inside an Orca worktree, `<root>` is that worktree's own `<root>`, so worktrees never nest.
+     - Folder trust covers the worktree when Orca trusts `<root>`, because a parent folder's decision applies to everything under it. First-run trust is recorded for the launch folder, so after a first run in a subfolder it doesn't. 3c doesn't change trust; the page says so (Decision 2).
    - Name: `wt-<MMDD>-<4 hex>`, in local time with random hex. It draws again when the folder or the branch `orca/<name>` already exists. Branches are shared by every checkout of the repository.
    - Branch: `orca/<name>` at the project folder's `HEAD`, made with `git worktree add -b orca/<name> <path> HEAD`.
      - Codex starts detached, but 3a's push refuses a detached HEAD. A named branch lets Review commit and push there.
+   - The conversation's folder in a worktree is the project folder's place in it: `<worktree>/<prefix>`, where `<prefix>` is `git rev-parse --show-prefix` of the project folder. When that subfolder doesn't exist in the worktree, it is the worktree's root.
    - The project folder's uncommitted and ignored files are not copied.
    - Before the first `worktree add`, write `<root>/.orca/worktrees/.gitignore` containing `*` if it is missing. Then the project's `git status`, Review, `@` search and grep skip every folder under it.
    - Git calls run on a worker with a 120 s timeout, the same as the runtime's worktree helper.
 4. **Project and folder.**
-   - `state.project_path` is the launch folder and never changes. It is used for:
+   - `state.project_path` is the launch folder and never changes. When the launch folder is inside an Orca worktree (`<root>/.orca/worktrees/<name>/<rest>`), it is `<root>/<rest>` instead. It is used for:
      - Threads grouping and the current-project test: `session_catalog.rs`, `console/threads.rs`, `console/actions.rs`, `console/preview.rs`, `console/catalog_loading.rs` and `surfaces/sessions.rs`;
-     - the top bar's project name.
+     - the Work location page's `Local` row.
    - `state.workspace_path` is the current conversation's folder. It is used by:
      - Review and `$EDITOR` (`console/review.rs`, `console/review/keys.rs`);
-     - the top bar's branch label;
+     - the top bar: its project name is the name of the folder's project (an Orca worktree's project is `<root>/<rest>`, and a conversation opened from `/resume`'s all-projects view shows its own project), then its branch label;
      - the status bar (`state.cwd` and `state.workspace_git`);
      - Skills' mention roots (`surfaces/skills.rs`);
      - Goals & workflows' discovery (`surfaces/goals_workflows.rs`).
-   - After any thread is installed (new, new in a folder, resume, fork, switch), the controller sends `TuiEvent::WorkspaceFolder { path }` with the installed config's `cwd`.
+   - After any thread is installed (the first one at launch, new, new in a folder, resume, fork, switch), the controller sends `TuiEvent::WorkspaceFolder { path }` with the installed config's `cwd`.
      - `install_hosted_session` fills that config from the started thread's own settings, so a resume reports the saved folder.
-   - When the path differs from the current one:
+   - When the path differs from the current one (compared canonically, because a launch path may not be canonical, such as macOS `/tmp`; what is shown keeps the form it came in):
      - `workspace_path` and `cwd` change;
      - the git identity is read again off the UI thread;
-     - Review goes back to not loaded, and reloads if it is showing;
+     - Review goes back to not loaded, its `+N −M` is cleared, and it reloads if it is showing;
      - the renderer's own config gets the folder too, so `@` mention roots follow.
    - The option row's last segment reads `local` or `worktree <name>`.
    - The top bar reads `<project>  <branch> ▾` in the project folder and `<project>  worktree <name> ▾` in a worktree.
 5. **Orca worktrees belong to their project.**
-   - `cache_project_key` gives a canonical path inside `<root>/.orca/worktrees/<name>` the key `<root>`.
+   - `cache_project_key` gives a canonical path `<root>/.orca/worktrees/<name>/<rest>` the key `<root>/<rest>`, so a worktree conversation started from a subfolder project groups with that subfolder.
      - Conversations that ran there group under the project in Threads and `/resume`.
      - The console resumes them instead of only previewing them.
    - The Threads and Sessions rows of such a conversation show `worktree <name>` in the meta line. It is dropped before the time when space runs out.
@@ -120,12 +123,13 @@
    - The first-run disclosure stays a check made at launch.
 8. **Reads for the page.**
    - Opening the page starts one worker, with a token, that runs:
-     - `rev-parse --show-toplevel`;
+     - `rev-parse --show-toplevel` and `rev-parse --show-prefix`;
      - `rev-parse --verify HEAD`;
      - the project's `status --porcelain`;
      - `worktree list --porcelain`;
      - for each Orca worktree, its `status --porcelain` and `rev-list --count HEAD..orca/<name>`, run in the root.
    - Each read has a 10 s timeout.
+   - The page's worker also reads whether Orca trusts `<root>` (`TuiHostActions::folder_is_trusted`).
    - `subagent-*` folders and worktrees outside `.orca/worktrees` are not listed. A worktree git reports as `prunable` is listed as missing.
    - A result whose token is stale is dropped.
 
@@ -174,9 +178,9 @@
 - **Creation that fails part way:** the branch name is taken, or git refuses.
   - Expected: the git error shows on the page, no half-made folder or branch is left, and the current conversation keeps working.
   - Tests: `a_failed_creation_reports_git_and_leaves_nothing_behind` (Task 4) and `new_worktree_is_refused_while_the_conversation_runs` (Task 6).
-- **The project folder is a hand-made worktree** (like `.orca-fix/*`), or a subfolder of the repository.
-  - Expected: Orca's worktrees go under that checkout's top level, and grouping uses that top level.
-  - Tests: `a_project_in_a_hand_made_worktree_keeps_its_orca_worktrees_inside_it` and `a_subfolder_project_uses_the_repository_root` (Task 4).
+- **The project folder is a hand-made worktree** (like `.orca-fix/*`), a subfolder of the repository, or inside an Orca worktree.
+  - Expected: Orca's worktrees go under that checkout's top level and never nest. A subfolder project's worktree conversations start in the same subfolder and group with it.
+  - Tests: `a_project_in_a_hand_made_worktree_keeps_its_orca_worktrees_inside_it`, `a_subfolder_project_works_in_the_same_subfolder_of_its_worktree` and `worktrees_of_a_project_inside_an_orca_worktree_do_not_nest` (Task 4), and `a_subfolder_worktree_groups_with_its_subfolder_project` (Task 2).
 - **Paths with spaces or CJK characters, and symlinked paths** (macOS `/tmp` is `/private/tmp`).
   - Expected: creation, grouping and resume still match.
   - Tests: `worktree_paths_with_spaces_and_cjk_round_trip` (Task 4) and `a_symlinked_project_path_still_groups_its_worktrees` (Task 2).
@@ -213,7 +217,6 @@ pub fn config_for_folder(config: &RunConfig, folder: &Path) -> io::Result<RunCon
 - `session_catalog.rs`;
 - `console/threads.rs`, `console/actions.rs`, `console/preview.rs` and `console/catalog_loading.rs`;
 - `surfaces/sessions.rs`;
-- `console/view.rs`: the top bar's project name;
 - new: `crates/orca-tui/src/worktrees.rs`, which holds the path logic.
 
 **Interfaces:**
@@ -221,18 +224,24 @@ pub fn config_for_folder(config: &RunConfig, folder: &Path) -> io::Result<RunCon
 // types.rs
 pub(crate) project_path: String, // the launch folder; never changes
 // worktrees.rs
-/// The project root and worktree name of a canonical path inside
-/// `<root>/.orca/worktrees/<name>`.
-pub(crate) fn orca_worktree_of(path: &Path) -> Option<(PathBuf, String)>;
+/// Where a canonical path sits when it is inside an Orca worktree
+/// `<root>/.orca/worktrees/<name>/<rest>`.
+pub(crate) struct OrcaWorktreePlace { pub(crate) root: PathBuf, pub(crate) name: String, pub(crate) rest: PathBuf }
+pub(crate) fn orca_worktree_of(path: &Path) -> Option<OrcaWorktreePlace>;
+/// The project folder a canonical path belongs to: `<root>/<rest>` inside an Orca worktree, else the path.
+pub(crate) fn project_folder_of(path: &Path) -> PathBuf;
 ```
 - Every use listed under "project" in Decision 4 moves to `project_path`.
-- `cache_project_key` keys an Orca worktree path by its root.
+- `cache_project_key` keys a path by `project_folder_of` its canonical form.
+- `app.rs` sets `project_path` to `project_folder_of` the canonical launch folder when the launch folder is inside an Orca worktree, and to the launch folder as given otherwise.
 - Rows add `worktree <name>` to their meta.
 
 - [ ] **Step 1:** Write the failing tests:
   - `sessions_in_orca_worktrees_group_under_their_project`;
   - `a_hand_made_worktree_keeps_its_own_project`;
   - `a_symlinked_project_path_still_groups_its_worktrees` (Review Focus);
+  - `a_subfolder_worktree_groups_with_its_subfolder_project` (Review Focus);
+  - `a_project_launched_inside_an_orca_worktree_uses_the_main_folder`;
   - `threads_group_by_the_project_not_the_folder`: `workspace_path` points into a worktree, and grouping is unchanged;
   - `the_console_resumes_a_conversation_from_an_orca_worktree`;
   - `threads_and_sessions_rows_name_the_worktree`.
@@ -257,12 +266,13 @@ TuiEvent::WorkspaceStatusRead { path: PathBuf, status: WorkspaceStatus } // drop
 - The renderer applies `config_for_folder` to its own config, and passes the new folder as `sync_composer`'s `workspace_root`.
 
 - [ ] **Step 1:** Write the failing tests:
-  - `an_installed_thread_reports_its_folder`, covering new, resume and fork;
+  - `an_installed_thread_reports_its_folder`, covering the first thread at launch, new, resume and fork;
   - `the_view_follows_the_conversation_folder`: `workspace_path`, `cwd`, the git re-read and a Review reset;
   - `a_review_result_from_the_previous_folder_is_dropped` (Review Focus);
   - `mention_search_follows_the_conversation_folder`;
   - `resuming_a_conversation_whose_folder_is_gone_is_refused` (Review Focus), which also checks that the current conversation is untouched;
   - `the_option_row_and_top_bar_name_the_location`;
+  - `the_top_bar_names_the_project_of_a_conversation_from_another_project`;
   - a golden `console-worktree-160x40`.
   - The top bar's new ` ▾` changes the existing console goldens. Regenerate them, and read each one to check that the top bar is the only change.
 - [ ] **Step 2:** Implement, then run `cargo nextest run -p orca-tui --lib --locked -E 'test(/folder|review|option_row|top_bar|golden_console/)'`.
@@ -282,13 +292,15 @@ GitWrite::PruneWorktrees
 GitWrite::DeleteMergedBranch { branch: &str } // branch -d
 pub(crate) struct ProjectHead { pub(crate) git: GitIdentity, pub(crate) commit: String }
 pub(crate) struct OrcaWorktree { pub(crate) name: String, pub(crate) path: PathBuf, pub(crate) branch: Option<String>, pub(crate) changed: usize, pub(crate) commits: usize, pub(crate) missing: bool }
-pub(crate) struct ProjectWorktrees { pub(crate) root: PathBuf, pub(crate) head: ProjectHead, pub(crate) local_changes: bool, pub(crate) worktrees: Vec<OrcaWorktree> }
+pub(crate) struct ProjectWorktrees { pub(crate) root: PathBuf, pub(crate) prefix: PathBuf, pub(crate) head: ProjectHead, pub(crate) local_changes: bool, pub(crate) worktrees: Vec<OrcaWorktree> }
 pub(crate) enum WorktreeError { NotARepository, NoCommit, Git(String) }
 pub(crate) enum Removal { Removed { kept_branch_commits: Option<usize> }, NeedsConfirmation { changed: usize, commits: usize } }
 pub(crate) fn read_worktrees(project: &Path) -> Result<ProjectWorktrees, WorktreeError>;
 pub(crate) fn new_worktree_name(now: chrono::DateTime<chrono::Local>, taken: &[String]) -> String;
 pub(crate) fn create_worktree(project: &Path, name: &str) -> Result<OrcaWorktree, WorktreeError>;
 pub(crate) fn remove_worktree(project: &Path, name: &str, force: bool) -> Result<Removal, WorktreeError>;
+/// `<worktree>/<prefix>` when that is a folder, else `<worktree>` (Decision 3).
+pub(crate) fn conversation_folder(worktree: &Path, prefix: &Path) -> PathBuf;
 ```
 - `WorktreeError` displays as:
   - `Worktrees need a git repository.`
@@ -305,7 +317,8 @@ pub(crate) fn remove_worktree(project: &Path, name: &str, force: bool) -> Result
   - `removing_keeps_a_branch_with_commits`;
   - `a_worktree_with_changes_needs_confirmation_then_force_removes`;
   - `a_project_in_a_hand_made_worktree_keeps_its_orca_worktrees_inside_it` (Review Focus);
-  - `a_subfolder_project_uses_the_repository_root` (Review Focus);
+  - `a_subfolder_project_works_in_the_same_subfolder_of_its_worktree` (Review Focus);
+  - `worktrees_of_a_project_inside_an_orca_worktree_do_not_nest` (Review Focus);
   - `worktree_paths_with_spaces_and_cjk_round_trip` (Review Focus);
   - `outside_a_repository_worktrees_are_unavailable`;
   - `a_repository_without_commits_cannot_make_worktrees`;
@@ -356,7 +369,7 @@ fn start_new_hosted_session_in(/* start_new_hosted_session's parameters */, cwd:
 
 **Interfaces:**
 ```rust
-TuiEvent::WorktreesLoaded { token: u64, result: Result<ProjectWorktrees, String> }
+TuiEvent::WorktreesLoaded { token: u64, result: Result<ProjectWorktrees, String>, root_trusted: bool }
 TuiEvent::WorktreeCreated { token: u64, result: Result<OrcaWorktree, String> }
 TuiEvent::WorktreeRemoved { token: u64, name: String, result: Result<Removal, String> }
 pub(crate) fn open(state: &mut AppState); // surfaces/work_location.rs
@@ -365,7 +378,7 @@ state.viewport.option_row_location_area: Option<Rect>
 ConsoleState.top_bar_branch_area: Option<Rect>
 ```
 - Workers take tokens from a process-wide counter, as Review's do, and send results on `state.console_event_tx`.
-- A `WorktreeCreated` success sends `UserAction::NewSessionIn` with the new folder.
+- `Enter` on a worktree row, and a `WorktreeCreated` success, send `UserAction::NewSessionIn` with `conversation_folder(worktree, prefix)`. `Enter` on `Local` sends it with `project_path`.
 
 - [ ] **Step 1:** Write the failing tests:
   - `work_location_lists_local_new_and_the_project_worktrees`;
@@ -379,6 +392,7 @@ ConsoleState.top_bar_branch_area: Option<Rect>
   - `a_click_on_the_top_bars_branch_opens_work_location`;
   - `an_attached_session_cannot_change_location`;
   - `outside_a_repository_only_local_is_offered`;
+  - `an_untrusted_top_level_says_its_worktrees_are_untrusted`;
   - `a_stale_worktree_read_is_dropped`.
   - Goldens: `surface-work-location-<w>x<h>` at 80, 120 and 160 columns by 24 and 34 rows (spec §9), and `console-page-work-location-120x34`.
 - [ ] **Step 2:** Implement, then run `cargo nextest run -p orca-tui --lib --locked -E 'test(/work_location|option_row|top_bar|known_cross_context|ui_sources_do_not_hardcode/)'`.
@@ -396,7 +410,7 @@ ConsoleState.top_bar_branch_area: Option<Rect>
   - the option row reads `worktree wt-`, and the status bar shows the worktree path;
   - `/worktree` again, then `Enter` on `Local`;
   - the option row reads `local`.
-- [ ] **Step 2:** Run a real-terminal pass in tmux at 160x40, then Ghostty, with an isolated `HOME` and `ORCA_HOME`:
+- [ ] **Step 2 (the controller runs this, not the implementer):** Run a real-terminal pass in tmux at 160x40, then Ghostty, with an isolated `HOME` and `ORCA_HOME`:
   - create a worktree;
   - stage and commit in Review there;
   - go back to Local;
