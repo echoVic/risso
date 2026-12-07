@@ -42,6 +42,12 @@
   ],
   "foundation_exceptions": [
     [
+      "home-migration-tui-permission-fixture",
+      "crates/orca-tui/src/migration_prompt.rs",
+      "unix_std_api",
+      1
+    ],
+    [
       "home-migration-symlink-and-permission-mode-fixtures",
       "crates/orca-runtime/src/home_migration.rs",
       "unix_std_api",
