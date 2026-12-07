@@ -330,7 +330,7 @@ mod tests {
             url: "https://example.test/releases/tag/v0.1.8".to_string(),
         };
         let action = UpdateAction::SwitchNpmPackage {
-            version: "latest".into(),
+            version: "0.6".into(),
         };
 
         write_update_prompt_body(
@@ -343,7 +343,7 @@ mod tests {
 
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("Update available! 0.1.7 -> 0.1.8\r\n"));
-        assert!(output.contains("> 1. Update now (runs `npm install -g @blade-ai/risso@latest"));
+        assert!(output.contains("> 1. Update now (runs `npm install -g @blade-ai/risso@0.6"));
         assert!(output.contains("&& npm uninstall -g @blade-ai/orca`)"));
         assert!(output.contains("  2. Skip\r\n"));
         assert!(output.contains("  3. Skip until next version\r\n"));

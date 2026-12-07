@@ -845,7 +845,7 @@ mod tests {
 
         for result in [result, streamed] {
             assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
-            assert_eq!(result.output.as_deref(), Some("unset|unset|unset"));
+            assert_eq!(result.output.as_deref(), Some("unset|unset|unset|unset"));
         }
     }
 

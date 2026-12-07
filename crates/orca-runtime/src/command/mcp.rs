@@ -881,8 +881,7 @@ mod tests {
         assert_eq!(
             stderr.trim_end(),
             format!(
-                "{}: MCP server 'docs' already exists in {path}; remove it first with '{} mcp remove docs'",
-                orca_core::brand::launched_command_name(),
+                "risso: MCP server 'docs' already exists in {path}; remove it first with '{} mcp remove docs'",
                 orca_core::brand::launched_command_name()
             )
         );
@@ -910,8 +909,7 @@ mod tests {
             assert_eq!(
                 stderr.trim_end(),
                 format!(
-                    "{}: MCP server name '{second}' clashes with '{first}' in {path}: Risso names both servers' tools mcp__{canonical}__*; choose another name, or remove '{first}' first with '{} mcp remove {first}'",
-                    orca_core::brand::launched_command_name(),
+                    "risso: MCP server name '{second}' clashes with '{first}' in {path}: Risso names both servers' tools mcp__{canonical}__*; choose another name, or remove '{first}' first with '{} mcp remove {first}'",
                     orca_core::brand::launched_command_name()
                 )
             );

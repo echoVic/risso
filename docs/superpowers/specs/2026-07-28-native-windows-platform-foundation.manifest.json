@@ -42,10 +42,10 @@
       1
     ],
     [
-      "home-migration-unrelated-link-fixture",
+      "home-migration-link-and-failed-rename-fixtures",
       "crates/orca-runtime/tests/home_migration.rs",
       "unix_std_api",
-      1
+      2
     ],
     [
       "review-unix-editor-group-continue",

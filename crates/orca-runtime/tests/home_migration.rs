@@ -234,7 +234,7 @@ fn migrate_moves_links_rewrites_and_marks() {
                 assert_eq!(active_step, Some(step));
                 assert_eq!((done, total), (1, 1));
             }
-            MigrationEvent::Warning(_) => panic!("unexpected warning"),
+            MigrationEvent::Warning { .. } => panic!("unexpected warning"),
         }
     }
     assert_eq!(
@@ -325,33 +325,49 @@ fn a_failed_forward_rename_removes_the_source_journal() {
         return;
     }
     use std::os::unix::fs::PermissionsExt;
-    let account = account_home();
-    let paths = paths_in(account.path());
-    fs::create_dir(&paths.from).unwrap();
-    fs::set_permissions(account.path(), fs::Permissions::from_mode(0o500)).unwrap();
-    let result = migrate(&paths, no_processes, &mut |_| {});
-    fs::set_permissions(account.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(matches!(result, Err(MigrationError::Io { .. })));
-    assert!(!paths.from.join(JOURNAL_FILE).exists());
-    assert!(matches!(
-        migration_status_in(account.path(), &no_env),
-        MigrationStatus::Pending(_)
-    ));
+    for dismissed in [false, true] {
+        let account = account_home();
+        let paths = paths_in(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        if dismissed {
+            dismiss(&paths).unwrap();
+        }
+        fs::set_permissions(account.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let result = migrate(&paths, no_processes, &mut |_| {});
+        fs::set_permissions(account.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let error = result.unwrap_err();
+        assert!(matches!(
+            error,
+            MigrationError::Io {
+                step: MigrationStep::MoveHome,
+                ..
+            }
+        ));
+        assert!(error.to_string().starts_with("Move home: "));
+        assert!(!paths.from.join(JOURNAL_FILE).exists());
+        assert!(matches!(
+            (dismissed, migration_status_in(account.path(), &no_env)),
+            (false, MigrationStatus::Pending(_)) | (true, MigrationStatus::Dismissed(_))
+        ));
+    }
 }
 
 #[test]
 fn an_unparseable_task_file_is_skipped_with_a_warning() {
     let account = account_home();
     let paths = fixture(account.path());
-    write_file(&paths.from, "task-sessions/bad/tasks.json", b"not json");
+    let file = "task-sessions/bad/tasks.json";
+    write_file(&paths.from, file, b"not json");
+    let source = paths.from.join(file);
+    let destination = paths.to.join(file);
     let planned = plan(&paths).unwrap();
     assert_eq!(planned.task_files_to_rewrite, 1);
     assert_eq!(planned.warnings.len(), 1);
-    assert!(planned.warnings[0].contains("task-sessions/bad/tasks.json"));
+    assert!(planned.warnings[0].contains(source.to_string_lossy().as_ref()));
     let mut events = Vec::new();
     let report = migrate(&paths, no_processes, &mut |event| events.push(event)).unwrap();
     assert_eq!(report.task_files_rewritten, 1);
-    assert!(events.iter().any(|event| matches!(event, MigrationEvent::Warning(warning) if warning.contains("task-sessions/bad/tasks.json"))));
+    assert!(events.iter().any(|event| matches!(event, MigrationEvent::Warning { step: MigrationStep::RewriteTaskSessions, message } if message.contains(destination.to_string_lossy().as_ref()))));
 }
 
 #[test]
@@ -451,6 +467,23 @@ fn interrupted_rollback_is_incomplete_and_finishes_on_rerun() {
         migration_status_in(account.path(), &no_env),
         MigrationStatus::Dismissed(_)
     ));
+}
+
+#[test]
+fn blank_risso_home_still_allows_default_home_migration() {
+    let account = account_home();
+    fs::create_dir(account.path().join(".orca")).unwrap();
+    for blank in ["", "  "] {
+        let env = |name: &str| match name {
+            "RISSO_HOME" => Some(blank.into()),
+            "ORCA_HOME" => Some("/x".into()),
+            _ => None,
+        };
+        assert!(matches!(
+            migration_status_in(account.path(), &env),
+            MigrationStatus::Pending(_)
+        ));
+    }
 }
 
 #[test]

@@ -48,7 +48,7 @@ Na primeira execução interativa após a atualização, escolha **Migrate now**
 
 Execute `risso migrate` para migrar manualmente, retomar uma migração interrompida ou reparar um diretório já migrado. Use `risso migrate --dry-run` para ver as mudanças e `risso migrate --rollback` para devolver o diretório padrão ao local anterior.
 
-If you still have the npm bridge, only `orca` is available until you switch packages, so run `orca migrate`. After `--rollback`, the startup offer does not return. To go back to the 0.5.x npm package, install `@blade-ai/orca@0.5` because `@blade-ai/orca@latest` is now the bridge. If both homes exist, close Risso, rename `~/.risso` (for example to `~/.risso.bak`), run `risso migrate`, then copy back anything you need.
+Com o pacote de transição do npm, apenas `orca` está disponível até a troca de pacote. Execute `orca migrate`. `--rollback` registra que o aviso foi dispensado, então ele deixa de aparecer na inicialização. Para voltar à série 0.5.x no npm, execute `npm install -g @blade-ai/orca@0.5`, pois `@blade-ai/orca@latest` agora é o pacote de transição. Se os dois diretórios existirem, feche o Risso, renomeie `~/.risso` (por exemplo, para `~/.risso.bak`), execute `risso migrate` (`orca migrate` com o pacote de transição) e copie de volta os arquivos de que precisar.
 
 - Na série 0.6.x, as variáveis `RISSO_*` têm prioridade e as `ORCA_*` continuam sendo lidas como alternativa.
 - Use `.risso/` para o estado do projeto. O Risso continua lendo `.orca/` por compatibilidade.
@@ -87,7 +87,9 @@ para a tela e todas as teclas.
 
 [Pilion Browser](https://github.com/echoVic/pilion-browser) é um navegador de desktop que funciona como cliente ACP. A predefinição encaminha `DEEPSEEK_API_KEY` e expõe as próprias abas ao Risso como ferramentas MCP (`browser_snapshot`, `browser_screenshot`, navegar, clicar, digitar), com aprovação antes de cada ação e transferência para o humano. Os instaladores para macOS, Windows e Linux estão na [página de versões do Pilion](https://github.com/echoVic/pilion-browser/releases).
 
-A predefinição **Orca** ainda executa `orca --mode=acp`. Ela precisa do comando `orca`, que os instaladores nativos criam como alias. O pacote `@blade-ai/risso` instala apenas `risso`, e a troca de pacote npm descrita acima remove o pacote de transição `@blade-ai/orca`. Depois da troca, adicione um comando local personalizado para `risso --mode=acp` nas configurações de Agent do Pilion. Use `risso` (ou seu caminho absoluto) como comando e `["--mode=acp"]` como argumentos. Without an `orca` command, Pilion's Orca preset installs and runs its own pinned `@blade-ai/orca@0.4.31`, an older Orca that uses `~/.orca`. After switching, use a custom command that runs `risso`. A custom command gets Pilion's environment allowlist, not the API key. Keep the key in `<home>/auth.json`, or set it in the command's env field.
+Quando `orca` está disponível, a predefinição **Orca** executa `orca --mode=acp`. Os instaladores nativos criam esse alias. O pacote `@blade-ai/risso` instala apenas `risso`, e a troca de pacote npm descrita acima remove o pacote de transição `@blade-ai/orca`. Depois da troca, adicione um comando local personalizado para `risso --mode=acp` nas configurações de Agent do Pilion. Use `risso` (ou seu caminho absoluto) como comando e `["--mode=acp"]` como argumentos.
+
+Se o comando `orca` não estiver disponível, a predefinição instala e executa sua própria versão fixa `@blade-ai/orca@0.4.31`, uma versão antiga que usa `~/.orca`. Depois da troca, execute `risso` com o comando personalizado acima. O comando personalizado recebe apenas as variáveis de ambiente permitidas pelo Pilion, sem a chave de API. Guarde a chave de API em `<home>/auth.json` ou defina-a no campo env do comando.
 
 ## Principais recursos
 

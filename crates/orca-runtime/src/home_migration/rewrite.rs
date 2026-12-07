@@ -216,13 +216,17 @@ fn task_files(home: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn load_tasks(path: &Path) -> io::Result<Value> {
-    serde_json::from_slice(&fs::read(path)?).map_err(|error| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{}: {error}", path.display()),
-        )
-    })
+fn load_tasks(path: &Path, on_warning: &mut dyn FnMut(String)) -> io::Result<Option<Value>> {
+    match serde_json::from_slice(&fs::read(path)?) {
+        Ok(tasks) => Ok(Some(tasks)),
+        Err(error) => {
+            on_warning(format!(
+                "skipping unparseable task file {}: {error}",
+                path.display()
+            ));
+            Ok(None)
+        }
+    }
 }
 
 pub(super) fn count_task_files(
@@ -233,11 +237,7 @@ pub(super) fn count_task_files(
     let mut count = 0;
     let mut warnings = Vec::new();
     for path in task_files(home)? {
-        let Ok(mut tasks) = load_tasks(&path) else {
-            warnings.push(format!(
-                "skipping task file that could not be parsed: {}",
-                path.display()
-            ));
+        let Some(mut tasks) = load_tasks(&path, &mut |warning| warnings.push(warning))? else {
             continue;
         };
         count += u64::from(rebase_json_path_fields(&mut tasks, from, to) > 0);
@@ -256,15 +256,9 @@ pub(super) fn rewrite_task_sessions(
     let total = files.len() as u64;
     let mut changed = 0;
     for (index, path) in files.into_iter().enumerate() {
-        let Ok(mut tasks) = load_tasks(&path) else {
-            on_warning(format!(
-                "skipping task file that could not be parsed: {}",
-                path.display()
-            ));
-            on_progress(index as u64 + 1, total);
-            continue;
-        };
-        if rebase_json_path_fields(&mut tasks, from, to) > 0 {
+        if let Some(mut tasks) = load_tasks(&path, on_warning)?
+            && rebase_json_path_fields(&mut tasks, from, to) > 0
+        {
             write_private(&path, tasks.to_string().as_bytes())?;
             changed += 1;
         }

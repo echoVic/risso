@@ -71,13 +71,13 @@ pub fn orca_home() -> Option<PathBuf> {
 pub fn home_override_with(
     get: impl Fn(&str) -> Option<OsString>,
 ) -> Option<(&'static str, PathBuf)> {
-    if let Some(value) = get(RISSO_HOME_ENV) {
-        return (!value.to_string_lossy().trim().is_empty())
-            .then(|| (RISSO_HOME_ENV, PathBuf::from(value)));
-    }
-    get(ORCA_HOME_ENV).and_then(|value| {
-        (!value.to_string_lossy().trim().is_empty()).then(|| (ORCA_HOME_ENV, PathBuf::from(value)))
-    })
+    let (name, value) = get(RISSO_HOME_ENV)
+        .map(|value| (RISSO_HOME_ENV, value))
+        .or_else(|| get(ORCA_HOME_ENV).map(|value| (ORCA_HOME_ENV, value)))?;
+    value
+        .to_str()
+        .is_none_or(|text| !text.trim().is_empty())
+        .then(|| (name, PathBuf::from(value)))
 }
 
 fn home_from_environment() -> Option<PathBuf> {
@@ -446,9 +446,12 @@ mod tests {
         assert_eq!(orca_home(), Some(PathBuf::from("/override")));
         scope.set_risso_env(None);
         assert_eq!(home_from_environment(), Some(PathBuf::from("/b")));
+        install_test_orca_home(None);
+        scope.set_env("/x");
         for blank in ["", "  "] {
             scope.set_risso_env(Some(blank));
             assert_eq!(home_from_environment(), None);
+            assert_eq!(orca_home(), default_orca_home());
         }
     }
 

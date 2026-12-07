@@ -48,7 +48,7 @@ npm 패키지는 macOS, Linux, Windows의 ARM64 및 x64를 지원합니다. 미�
 
 `risso migrate`로 수동 이전을 시작하거나, 중단된 이전을 계속하거나, 이전된 디렉터리를 복구할 수 있습니다. `risso migrate --dry-run`으로 변경 사항을 미리 확인하고 `risso migrate --rollback`으로 기본 디렉터리를 원래 위치로 되돌릴 수 있습니다.
 
-If you still have the npm bridge, only `orca` is available until you switch packages, so run `orca migrate`. After `--rollback`, the startup offer does not return. To go back to the 0.5.x npm package, install `@blade-ai/orca@0.5` because `@blade-ai/orca@latest` is now the bridge. If both homes exist, close Risso, rename `~/.risso` (for example to `~/.risso.bak`), run `risso migrate`, then copy back anything you need.
+npm 브리지 패키지를 사용한다면 패키지를 바꾸기 전까지는 `orca`만 사용할 수 있으므로 `orca migrate`를 실행하세요. `--rollback`은 안내를 닫았다는 표시를 남기므로 시작할 때 안내가 다시 나오지 않습니다. npm에서 0.5.x로 돌아가려면 `npm install -g @blade-ai/orca@0.5`를 실행하세요. `@blade-ai/orca@latest`는 이제 브리지 패키지입니다. 두 디렉터리가 모두 있다면 Risso를 종료하고 `~/.risso`의 이름을 `~/.risso.bak` 등으로 바꾼 뒤 `risso migrate`(브리지에서는 `orca migrate`)를 실행하고 필요한 파일을 복사해 오세요.
 
 - 0.6.x에서는 `RISSO_*` 환경 변수가 우선하며, 설정되지 않은 경우 `ORCA_*`도 읽습니다.
 - 프로젝트 상태에는 `.risso/`를 사용하세요. 호환성을 위해 `.orca/`도 계속 읽습니다.
@@ -84,7 +84,9 @@ TUI에서 `@`로 파일, Skills, Plugins, MCP Resources를 검색할 수 있습�
 
 [Pilion Browser](https://github.com/echoVic/pilion-browser)는 ACP 클라이언트로 동작하는 데스크톱 브라우저입니다. 프리셋은 `DEEPSEEK_API_KEY`를 전달하며, 자신의 탭을 MCP 도구(`browser_snapshot`, `browser_screenshot`, 이동, 클릭, 입력)로 Risso에 노출합니다. 실행 전 승인과 사람 인계도 지원합니다. macOS, Windows, Linux 설치 파일은 [Pilion 릴리스 페이지](https://github.com/echoVic/pilion-browser/releases)에서 받을 수 있습니다.
 
-기본 **Orca** 프리셋은 여전히 `orca --mode=acp`를 실행합니다. 이 프리셋에는 `orca` 명령이 필요하며, 네이티브 설치 프로그램이 해당 별칭을 만듭니다. `@blade-ai/risso` 패키지는 `risso`만 설치하며, 위의 npm 전환 명령은 `@blade-ai/orca` 브리지 패키지를 제거합니다. 전환한 뒤에는 Pilion의 Agent 설정에서 `risso --mode=acp`를 사용자 지정 로컬 명령으로 추가하세요. 명령은 `risso`(또는 절대 경로), 인수는 `["--mode=acp"]`로 지정하세요. Without an `orca` command, Pilion's Orca preset installs and runs its own pinned `@blade-ai/orca@0.4.31`, an older Orca that uses `~/.orca`. After switching, use a custom command that runs `risso`. A custom command gets Pilion's environment allowlist, not the API key. Keep the key in `<home>/auth.json`, or set it in the command's env field.
+`orca` 명령을 사용할 수 있으면 기본 **Orca** 프리셋은 `orca --mode=acp`를 실행합니다. 네이티브 설치 프로그램이 해당 별칭을 만듭니다. `@blade-ai/risso` 패키지는 `risso`만 설치하며, 위의 npm 전환 명령은 `@blade-ai/orca` 브리지 패키지를 제거합니다. 전환한 뒤에는 Pilion의 Agent 설정에서 `risso --mode=acp`를 사용자 지정 로컬 명령으로 추가하세요. 명령은 `risso`(또는 절대 경로), 인수는 `["--mode=acp"]`로 지정하세요.
+
+`orca`를 찾을 수 없으면 Pilion의 Orca 프리셋은 `~/.orca`를 사용하는 이전 버전 `@blade-ai/orca@0.4.31`을 설치해 실행합니다. 전환한 뒤에는 위의 사용자 지정 명령으로 `risso`를 실행하세요. 사용자 지정 명령에는 Pilion이 허용한 환경 변수만 전달되며 API 키는 포함되지 않습니다. 키를 `<home>/auth.json`에 저장하거나 명령의 env 필드에 설정하세요.
 
 ## 주요 기능
 

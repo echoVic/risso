@@ -229,7 +229,7 @@ fn doctor_reports_malformed_config_without_starting_the_tui() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("config"));
     assert!(!stdout.contains(secret));
-    assert!(stdout.contains("configuration"));
+    assert!(!stdout.contains("Risso needs a DeepSeek API key to function."));
 }
 
 #[test]

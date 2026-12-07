@@ -211,7 +211,12 @@ fn resolve_workflow_script_with_dirs_to_path(
         .as_deref()
         .filter(|value| !value.trim().is_empty())
     {
-        let path = find_named_workflow(cwd, name, user_workflow_dir, config_dir)?;
+        let command = if matches!(access, ScriptPathAccess::Model) {
+            orca_core::brand::COMMAND_NAME
+        } else {
+            orca_core::brand::launched_command_name()
+        };
+        let path = find_saved_workflow_in(cwd, name, user_workflow_dir, config_dir, command)?;
         let script = read_script(&path, &path.to_string_lossy())?;
         (WorkflowScriptSource::NamedWorkflow, Some(path), script)
     } else {
@@ -302,22 +307,19 @@ fn resolve_path(cwd: &Path, raw_path: &str) -> PathBuf {
     }
 }
 
-fn find_named_workflow(
-    cwd: &Path,
-    name: &str,
-    user_workflow_dir: &Path,
-    config_dir: Option<&Path>,
-) -> io::Result<PathBuf> {
-    find_saved_workflow_in(cwd, name, user_workflow_dir, config_dir)
-}
-
 pub fn find_saved_workflow(
     cwd: &Path,
     name: &str,
     user_workflow_dir: &Path,
 ) -> io::Result<PathBuf> {
     let config_dir = orca_core::config::folder_trust::config_dir();
-    find_saved_workflow_in(cwd, name, user_workflow_dir, config_dir.as_deref())
+    find_saved_workflow_in(
+        cwd,
+        name,
+        user_workflow_dir,
+        config_dir.as_deref(),
+        orca_core::brand::launched_command_name(),
+    )
 }
 
 pub fn find_saved_workflow_with_config_dir(
@@ -326,7 +328,13 @@ pub fn find_saved_workflow_with_config_dir(
     user_workflow_dir: &Path,
     config_dir: &Path,
 ) -> io::Result<PathBuf> {
-    find_saved_workflow_in(cwd, name, user_workflow_dir, Some(config_dir))
+    find_saved_workflow_in(
+        cwd,
+        name,
+        user_workflow_dir,
+        Some(config_dir),
+        orca_core::brand::launched_command_name(),
+    )
 }
 
 fn find_saved_workflow_in(
@@ -334,6 +342,7 @@ fn find_saved_workflow_in(
     name: &str,
     user_workflow_dir: &Path,
     config_dir: Option<&Path>,
+    command: &str,
 ) -> io::Result<PathBuf> {
     if !single_workflow_component(name) {
         return Err(io::Error::new(
@@ -369,9 +378,8 @@ fn find_saved_workflow_in(
             io::ErrorKind::NotFound,
             format!(
                 "workflow script `{name}` exists at {} but that workspace is not trusted \
-                 (run `{} trust add --cwd {}`)",
+                 (run `{command} trust add --cwd {}`)",
                 path.display(),
-                orca_core::brand::launched_command_name(),
                 path.parent()
                     .and_then(|workflows| workflows.parent())
                     .map(|workspace| workspace.display().to_string())
@@ -1573,16 +1581,17 @@ mod tests {
         // No user-level workflow: the project one is the only candidate and it is gated.
         let user_workflows = home.path().join("workflows");
 
-        let error = find_saved_workflow_with_config_dir(
+        let error = super::find_saved_workflow_in(
             project.path(),
             "audit",
             &user_workflows,
-            home.path(),
+            Some(home.path()),
+            "orca",
         )
         .expect_err("an untrusted project workflow must not resolve");
         let message = error.to_string();
         assert!(
-            message.contains("is not trusted") && message.contains("risso trust add"),
+            message.contains("is not trusted") && message.contains("orca trust add"),
             "unhelpful error: {message}"
         );
         assert!(

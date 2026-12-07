@@ -80,7 +80,10 @@ pub enum MigrationEvent {
         total: u64,
     },
     StepFinished(MigrationStep),
-    Warning(String),
+    Warning {
+        step: MigrationStep,
+        message: String,
+    },
 }
 
 #[derive(Debug)]
@@ -121,7 +124,15 @@ impl fmt::Display for MigrationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Running(processes) => {
-                write!(f, "{} Orca or Risso processes are running", processes.len())
+                let count = processes.len() as u64;
+                let suffix = crate::command::migrate::plural_suffix(count);
+                let verb = if count == 1 { "is" } else { "are" };
+                let noun = if suffix.is_empty() {
+                    "process"
+                } else {
+                    "processes"
+                };
+                write!(f, "{count} Orca or Risso {noun} {verb} running")
             }
             Self::Conflict(path) => write!(
                 f,
@@ -408,7 +419,10 @@ fn link_legacy(
                 paths.from.display(),
                 paths.to.display()
             );
-            on_event(MigrationEvent::Warning(warning.clone()));
+            on_event(MigrationEvent::Warning {
+                step,
+                message: warning.clone(),
+            });
             report.warnings.push(warning);
         }
     }
@@ -426,16 +440,19 @@ fn rewrite_home(
             rewrite_session_index(to, from, to, progress)
         })?;
     let mut warnings = Vec::new();
-    report.task_files_rewritten =
-        run_step(MigrationStep::RewriteTaskSessions, on_event, |progress| {
-            rewrite_task_sessions(to, from, to, progress, &mut |warning| {
-                warnings.push(warning)
-            })
-        })?;
+    let result = run_step(MigrationStep::RewriteTaskSessions, on_event, |progress| {
+        rewrite_task_sessions(to, from, to, progress, &mut |warning| {
+            warnings.push(warning)
+        })
+    });
     for warning in warnings {
-        on_event(MigrationEvent::Warning(warning.clone()));
+        on_event(MigrationEvent::Warning {
+            step: MigrationStep::RewriteTaskSessions,
+            message: warning.clone(),
+        });
         report.warnings.push(warning);
     }
+    report.task_files_rewritten = result?;
     Ok(())
 }
 

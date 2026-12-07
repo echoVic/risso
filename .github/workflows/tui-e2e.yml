@@ -45,7 +45,7 @@ jobs:
             echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           }
           tui-test --version
-      - name: Mark the Orca home before the run
+      - name: Mark both default homes before the run
         run: touch "$RUNNER_TEMP/orca-home-before" "$RUNNER_TEMP/risso-home-before"
       - name: TUI smoke suite
         env:
@@ -62,7 +62,7 @@ jobs:
           name: tui-e2e-screenshots
           path: tests/tui-e2e/shots/
           if-no-files-found: ignore
-      - name: Check the run left ~/.orca alone
+      - name: Check the run left both default homes alone
         if: always()
         run: |
           if [ -e "$HOME/.orca" ] && [ -n "$(find "$HOME/.orca" -newer "$RUNNER_TEMP/orca-home-before" -print -quit)" ]; then

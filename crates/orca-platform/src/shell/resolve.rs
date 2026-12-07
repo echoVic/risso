@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::PlatformError;
@@ -133,6 +134,43 @@ fn windows_override_kind(value: &str) -> Result<ShellKind, PlatformError> {
                 .to_string(),
         }),
     }
+}
+
+/// Check whether a bare command can be found on the supplied PATH. Windows
+/// checks the supplied PATHEXT or the conventional extensions if it is unset.
+pub fn executable_on_path(command: &str, path: Option<&OsStr>, pathext: Option<&OsStr>) -> bool {
+    let Some(path) = path else { return false };
+    let candidates = if cfg!(windows) {
+        let extensions = pathext
+            .and_then(OsStr::to_str)
+            .unwrap_or(".COM;.EXE;.BAT;.CMD");
+        extensions
+            .split(';')
+            .map(str::trim)
+            .filter(|extension| !extension.is_empty())
+            .map(|extension| format!("{command}{extension}"))
+            .collect::<Vec<_>>()
+    } else {
+        vec![command.to_owned()]
+    };
+    std::env::split_paths(path).any(|directory| {
+        candidates
+            .iter()
+            .any(|candidate| is_executable(&directory.join(candidate)))
+    })
+}
+
+fn is_executable(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    metadata.is_file()
 }
 
 fn find_executable(candidate: &str) -> Option<PathBuf> {
@@ -474,5 +512,29 @@ mod unix_tests {
         let resolved = resolve_program("sh").expect("the POSIX shell must be discoverable");
         assert!(resolved.is_absolute());
         assert!(resolved.is_file());
+    }
+}
+
+#[cfg(test)]
+mod path_lookup_tests {
+    use super::*;
+
+    #[test]
+    fn path_lookup_requires_an_executable_risso() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = std::env::join_paths([temp.path()]).unwrap();
+        let pathext = Some(OsStr::new(".CMD"));
+        assert!(!executable_on_path("risso", Some(&path), pathext));
+        let risso = temp
+            .path()
+            .join(if cfg!(windows) { "risso.CMD" } else { "risso" });
+        std::fs::write(&risso, b"").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert!(!executable_on_path("risso", Some(&path), pathext));
+            std::fs::set_permissions(&risso, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        assert!(executable_on_path("risso", Some(&path), pathext));
     }
 }

@@ -2165,6 +2165,18 @@ impl McpRegistry {
             .ok_or_else(|| format!("MCP server '{}' is not connected", tool_ref.server))?;
         let result = client.call_tool(tool_ref, arguments, elicitation_handler, should_cancel);
         self.note_answer(&tool_ref.server, &client, &result);
+        let result = result.map_err(|error| {
+            if is_auth_required(&error) {
+                // The server's user-facing status keeps the launched name. The
+                // tool result goes to the model and uses the canonical name.
+                crate::auth::login_required_message(
+                    orca_core::brand::COMMAND_NAME,
+                    &tool_ref.server,
+                )
+            } else {
+                error
+            }
+        });
         let result: CallToolResult = serde_json::from_value(result?)
             .map_err(|error| format!("invalid MCP tool result: {error}"))?;
 

@@ -107,12 +107,15 @@ fn session_id_from_home(home: &Path) -> String {
 #[test]
 fn history_subcommand_is_not_exposed() {
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
+        .env("RISSO_INVOKED_AS", "orca")
         .args(["history", "list"])
         .output()
         .expect("run orca");
 
     assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand 'history'"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unrecognized subcommand 'history'"));
+    assert!(stderr.contains("Use `orca --resume`"));
 }
 
 #[test]

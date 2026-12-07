@@ -59,11 +59,7 @@ pub fn run_in(
     ) {
         Ok(code) => code,
         Err(error) => {
-            let _ = writeln!(
-                out,
-                "Migration failed: {}",
-                display_error(account_home, &error)
-            );
+            let _ = write_failure(out, account_home, env, &error);
             1
         }
     }
@@ -113,7 +109,7 @@ fn run_with_io(
                 writeln!(
                     out,
                     "Cannot migrate: {}",
-                    conflict_message(account_home, &paths)
+                    conflict_message(orca_core::brand::launched_command_name(), &paths)
                 )?;
             }
             return Ok(1);
@@ -152,6 +148,9 @@ fn run_with_io(
         let date = migration_date(&paths.to)?;
         nothing_to_migrate(out, account_home, &paths.to)?;
         writeln!(out, "Migrated from ~/.orca on {date}.")?;
+        for warning in &plan.warnings {
+            writeln!(out, "Warning: {}", display_error(account_home, warning))?;
+        }
         return Ok(0);
     }
 
@@ -219,18 +218,29 @@ fn run_with_io(
             Ok(1)
         }
         Err(error) => {
-            writeln!(
-                out,
-                "Migration failed: {}\n{}",
-                display_error(account_home, &error),
-                failure_guidance(
-                    account_home,
-                    &home_migration::migration_status_in(account_home, env)
-                )
-            )?;
+            write_failure(out, account_home, env, &error)?;
             Ok(1)
         }
     }
+}
+
+fn write_failure(
+    out: &mut dyn Write,
+    account_home: &Path,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    error: &impl std::fmt::Display,
+) -> io::Result<()> {
+    let status = home_migration::migration_status_in(account_home, env);
+    let guidance = failure_guidance(
+        orca_core::brand::launched_command_name(),
+        account_home,
+        &status,
+    );
+    writeln!(
+        out,
+        "Migration failed: {}\n{guidance}",
+        display_error(account_home, error)
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -284,7 +294,7 @@ impl Operation {
             }
         }
         for warning in &plan.warnings {
-            writeln!(out, "Warning: {warning}")?;
+            writeln!(out, "Warning: {}", display_error(account_home, warning))?;
         }
         Ok(())
     }
@@ -319,7 +329,7 @@ impl Operation {
     }
 }
 
-fn plural_suffix(count: u64) -> &'static str {
+pub(crate) fn plural_suffix(count: u64) -> &'static str {
     if count == 1 { "" } else { "s" }
 }
 
@@ -375,7 +385,7 @@ impl Progress<'_> {
             }
             MigrationEvent::StepFinished(step) => {
                 let label = label(step);
-                // Only the link step warns; its warning means the link wasn't made.
+                // The link warning means the link wasn't made. A skipped task file is nonfatal.
                 let outcome = if self.step_warned {
                     "not done (see the warning above)"
                 } else {
@@ -388,12 +398,12 @@ impl Progress<'_> {
                 }
                 writeln!(self.out)
             }
-            MigrationEvent::Warning(warning) => {
-                self.step_warned = true;
+            MigrationEvent::Warning { step, message } => {
+                self.step_warned = step == LinkLegacy;
                 writeln!(
                     self.out,
                     "Warning: {}",
-                    display_error(self.account_home, warning)
+                    display_error(self.account_home, message)
                 )
             }
         }
@@ -428,39 +438,35 @@ pub(crate) fn default_paths(account_home: &Path) -> MigrationPaths {
     }
 }
 
-fn conflict_message(account_home: &Path, paths: &MigrationPaths) -> String {
+pub(crate) fn conflict_message(command: &str, paths: &MigrationPaths) -> String {
+    let from = paths.from.display();
+    let to = paths.to.display();
     format!(
-        "both {} and {} exist; Risso uses {} and leaves {} untouched. With Risso closed, rename {} (for example to {}.bak), run `{} migrate`, then copy back anything you need from the renamed folder.",
-        display_path(account_home, &paths.from),
-        display_path(account_home, &paths.to),
-        display_path(account_home, &paths.to),
-        display_path(account_home, &paths.from),
-        display_path(account_home, &paths.to),
-        display_path(account_home, &paths.to),
-        orca_core::brand::launched_command_name(),
+        "Risso uses `{to}` and leaves `{from}` untouched. With Risso closed, rename `{to}` (for example to `{to}.bak`), run `{command} migrate`, then copy back anything you need from the renamed folder."
     )
 }
 
-fn failure_guidance(account_home: &Path, status: &MigrationStatus) -> String {
-    let command = orca_core::brand::launched_command_name();
+pub fn failure_guidance(command: &str, account_home: &Path, status: &MigrationStatus) -> String {
     match status {
         MigrationStatus::Pending(paths) | MigrationStatus::Dismissed(paths) => format!(
-            "Nothing was moved; the old home {} is unchanged. Close programs that use it and try again with `{command} migrate`.",
+            "Nothing was moved. The old home {} is unchanged. Close programs that use it and try again with `{command} migrate`.",
             display_path(account_home, &paths.from)
         ),
-        MigrationStatus::Incomplete {
-            direction: MigrationDirection::Forward,
-            ..
-        } => format!(
-            "Run `{command} migrate` to finish; once it has finished, `{command} migrate --rollback` undoes it."
-        ),
-        MigrationStatus::Incomplete {
-            direction: MigrationDirection::Rollback,
-            ..
-        } => format!("Run `{command} migrate --rollback` to finish the rollback."),
-        MigrationStatus::Conflict(paths) => conflict_message(account_home, paths),
+        MigrationStatus::Incomplete { direction, .. } => incomplete_guidance(command, *direction),
+        MigrationStatus::Conflict(paths) => conflict_message(command, paths),
         MigrationStatus::NotNeeded => {
             format!("Run `{command} migrate` to inspect the migration state.")
+        }
+    }
+}
+
+pub(crate) fn incomplete_guidance(command: &str, direction: MigrationDirection) -> String {
+    match direction {
+        MigrationDirection::Forward => format!(
+            "Run `{command} migrate` to finish; once it has finished, `{command} migrate --rollback` undoes it."
+        ),
+        MigrationDirection::Rollback => {
+            format!("Run `{command} migrate --rollback` to finish the rollback.")
         }
     }
 }
@@ -994,6 +1000,89 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn failure_guides_pending_dismissed_and_interrupted_migrations() {
+        let cannot_check_processes = || Err(io::Error::other("process list unavailable"));
+        let command = orca_core::brand::launched_command_name();
+        let request = MigrateRequest {
+            yes: true,
+            ..Default::default()
+        };
+        let rollback = MigrateRequest {
+            rollback: true,
+            ..request
+        };
+
+        for dismissed in [false, true] {
+            let home = account();
+            let paths = fixture(home.path());
+            if dismissed {
+                home_migration::dismiss(&paths).unwrap();
+            }
+            let (code, text) = invoke(home.path(), request, cannot_check_processes, false, b"");
+            assert_eq!(code, 1);
+            assert!(
+                text.contains("Nothing was moved. The old home ~/.orca is unchanged."),
+                "{text}"
+            );
+            assert!(
+                text.contains(&format!("try again with `{command} migrate`")),
+                "{text}"
+            );
+            assert_eq!(invoke(home.path(), request, no_processes, false, b"").0, 0);
+        }
+
+        let home = account();
+        write_journal(home.path(), false);
+        let (code, text) = invoke(home.path(), request, cannot_check_processes, false, b"");
+        assert_eq!(code, 1);
+        assert!(text.contains(&format!("Run `{command} migrate` to finish; once it has finished, `{command} migrate --rollback` undoes it.")), "{text}");
+        assert_eq!(invoke(home.path(), request, no_processes, false, b"").0, 0);
+        assert_eq!(invoke(home.path(), rollback, no_processes, false, b"").0, 0);
+
+        let home = account();
+        write_journal(home.path(), true);
+        let (code, text) = invoke(home.path(), request, cannot_check_processes, false, b"");
+        assert_eq!(code, 1);
+        assert!(
+            text.contains(&format!(
+                "Run `{command} migrate --rollback` to finish the rollback."
+            )),
+            "{text}"
+        );
+        assert_eq!(invoke(home.path(), rollback, no_processes, false, b"").0, 0);
+    }
+
+    #[test]
+    fn blank_risso_home_ignores_the_legacy_override() {
+        for blank in ["", "  "] {
+            let home = account();
+            let paths = fixture(home.path());
+            let env = |name: &str| match name {
+                "RISSO_HOME" => Some(blank.into()),
+                "ORCA_HOME" => Some("/x".into()),
+                _ => None,
+            };
+            let mut out = Vec::new();
+            let code = run_in(
+                home.path(),
+                &env,
+                MigrateRequest {
+                    dry_run: true,
+                    ..Default::default()
+                },
+                unexpected_process_list,
+                false,
+                &mut &b""[..],
+                &mut out,
+            );
+            let text = String::from_utf8(out).unwrap();
+            assert_eq!(code, 0);
+            assert!(text.contains("Move ~/.orca to ~/.risso"), "{text}");
+            assert!(paths.from.is_dir());
+        }
+    }
+
+    #[test]
     fn conflict_leaves_both_homes_in_place() {
         let home = account();
         let paths = fixture(home.path());
@@ -1007,9 +1096,35 @@ pub(crate) mod tests {
             b"",
         );
         assert_eq!(code, 1);
-        assert!(text.contains(
-            "both ~/.orca and ~/.risso exist; Risso uses ~/.risso and leaves ~/.orca untouched"
-        ));
+        assert!(
+            text.contains(&format!("leaves `{}` untouched", paths.from.display())),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!(
+                "rename `{}` (for example to `{}.bak`)",
+                paths.to.display(),
+                paths.to.display()
+            )),
+            "{text}"
+        );
+        let backup = paths.to.with_file_name(".risso.bak");
+        fs::rename(&paths.to, &backup).unwrap();
+        assert_eq!(
+            invoke(
+                home.path(),
+                MigrateRequest {
+                    yes: true,
+                    ..Default::default()
+                },
+                no_processes,
+                false,
+                b""
+            )
+            .0,
+            0
+        );
+        assert!(backup.join("config.toml").is_file());
         assert!(paths.from.is_dir());
         assert!(paths.to.is_dir());
     }

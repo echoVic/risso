@@ -194,12 +194,12 @@ impl RemoteAuth {
     }
 
     fn login_required(&self) -> String {
-        format!(
-            "{MCP_AUTH_REQUIRED}: run '{} mcp login {}', or log in from /mcp",
-            orca_core::brand::launched_command_name(),
-            self.server_name
-        )
+        login_required_message(orca_core::brand::launched_command_name(), &self.server_name)
     }
+}
+
+pub(crate) fn login_required_message(command: &str, server_name: &str) -> String {
+    format!("{MCP_AUTH_REQUIRED}: run '{command} mcp login {server_name}', or log in from /mcp")
 }
 
 impl StoredLogin {
@@ -285,6 +285,14 @@ mod tests {
     use crate::oauth::test_server::{OAuthTestBehavior, OAuthTestServer, TokenGate};
     use crate::oauth::unix_now;
     use crate::transport::{McpTransport, connect_with_credentials};
+
+    #[test]
+    fn login_hint_uses_the_launched_command() {
+        assert_eq!(
+            login_required_message("orca", "docs"),
+            "MCP server requires login: run 'orca mcp login docs', or log in from /mcp"
+        );
+    }
 
     const LOGIN_REQUIRED: &str =
         "MCP server requires login: run 'risso mcp login docs', or log in from /mcp";

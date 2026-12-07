@@ -1120,7 +1120,6 @@ assert.ok(
 for (const marker of [
   "risso-windows-runner.exe",
   "risso-windows-sandbox-setup.exe",
-  "$prefix-windows-runner.exe",
   "orca-windows-runner.exe",
   "orca-windows-sandbox-setup.exe",
   'Copy-Item "LICENSE"',
@@ -1136,6 +1135,7 @@ for (const [source, label] of [[releaseWorkflow, "Release"], [verifyReleaseWorkf
 }
 for (const marker of [
   "risso-windows-sandbox-setup.exe",
+  "$prefix-windows-runner.exe",
   "orca-windows-sandbox-setup.exe",
   '"LICENSE"',
   "SetupSandbox",

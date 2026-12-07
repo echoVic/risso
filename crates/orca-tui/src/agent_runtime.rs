@@ -35,9 +35,9 @@ impl TuiAgentRuntime {
                 if let Err(error) =
                     crate::acp_client::run(options, cwd, actions, events.clone(), acks, stop)
                 {
-                    let _ = events.send(TuiEvent::BackendExited(format!(
-                        "the ACP attachment ended: {error}. Run `{} attach` to connect again.",
-                        launched_command_name()
+                    let _ = events.send(TuiEvent::BackendExited(attachment_ended_message(
+                        launched_command_name(),
+                        &error,
                     )));
                 }
             })?;
@@ -355,3 +355,13 @@ mod tests {
 
 #[cfg(test)]
 mod computer_approval_tests;
+
+fn attachment_ended_message(command: &str, error: &impl std::fmt::Display) -> String {
+    format!("the ACP attachment ended: {error}. Run `{command} attach` to connect again.")
+}
+
+#[cfg(test)]
+#[test]
+fn attachment_ended_hint_uses_the_launched_command() {
+    assert!(attachment_ended_message("orca", &"disconnected").contains("`orca attach`"));
+}

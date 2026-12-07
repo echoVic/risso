@@ -1,6 +1,5 @@
 //! Offer the default home migration before interactive startup opens the home.
 
-use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::mpsc;
@@ -8,8 +7,9 @@ use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::{cursor, queue, terminal};
-use orca_core::brand::{invoked_as_legacy_command, launched_command_name};
-use orca_runtime::command::migrate::{display_error, display_path, step_label};
+use orca_core::brand::{COMMAND_NAME, invoked_as_legacy_command, launched_command_name};
+use orca_platform::shell::executable_on_path;
+use orca_runtime::command::migrate::{display_error, display_path, failure_guidance, step_label};
 use orca_runtime::home_migration::{
     self, MigrationDirection, MigrationError, MigrationEvent, MigrationPaths, MigrationReport,
     MigrationStatus, MigrationStep, RunningProcess,
@@ -139,10 +139,12 @@ impl ProgressView {
                 },
             ),
             MigrationEvent::StepFinished(step) => (*step, StepState::Done),
-            MigrationEvent::Warning(warning) => {
-                self.warnings.push(warning.clone());
-                // The engine emits warnings when it cannot create the legacy link.
-                (MigrationStep::LinkLegacy, StepState::Failed)
+            MigrationEvent::Warning { step, message } => {
+                self.warnings.push(message.clone());
+                if *step != MigrationStep::LinkLegacy {
+                    return;
+                }
+                (*step, StepState::Failed)
             }
         };
         if let Some((_, state)) = self.steps.iter_mut().find(|(row, _)| *row == step)
@@ -303,26 +305,21 @@ pub fn run_before_launch(app_version: &str) -> Option<i32> {
         let bridge = std::env::var_os("RISSO_NPM_BRIDGE").is_some();
         let path = std::env::var_os("PATH");
         let pathext = std::env::var_os("PATHEXT");
-        if let Some(note) =
-            legacy_launch_note(bridge, path_has_risso(path.as_deref(), pathext.as_deref()))
-        {
-            eprintln!("{note}");
-        }
+        let note = legacy_launch_note(
+            bridge,
+            executable_on_path(COMMAND_NAME, path.as_deref(), pathext.as_deref()),
+        );
+        eprintln!("{note}");
     }
     let status = home_migration::migration_status();
+    if io::stderr().is_terminal()
+        && let Some(note) = conflict_launch_note(launched_command_name(), &status)
+    {
+        eprintln!("{note}");
+    }
     let (paths, resume) = match status {
         MigrationStatus::Pending(paths) => (paths, None),
         MigrationStatus::Incomplete { paths, direction } => (paths, Some(direction)),
-        MigrationStatus::Conflict(paths) if io::stderr().is_terminal() => {
-            let account = account_home(&paths.from, &paths.to);
-            eprintln!(
-                "note: Risso is using {}; your Orca data is still in {}. Run `{} migrate` to see how to move it in.",
-                display_path(account, &paths.to),
-                display_path(account, &paths.from),
-                launched_command_name()
-            );
-            return None;
-        }
         _ => return None,
     };
 
@@ -340,38 +337,25 @@ pub fn run_before_launch(app_version: &str) -> Option<i32> {
     }
 }
 
-fn legacy_launch_note(bridge: bool, risso_on_path: bool) -> Option<String> {
-    Some(if risso_on_path {
-        "note: Orca is now Risso. `orca` keeps working through 0.6.x; use `risso` from now on."
-            .into()
-    } else if bridge {
-        "note: Orca is now Risso. `orca` keeps working through 0.6.x; to switch to `risso`, run `npm install -g @blade-ai/risso@0.6 && npm uninstall -g @blade-ai/orca`.".into()
-    } else {
-        "note: Orca is now Risso. `orca` keeps working through 0.6.x; reinstall with the Risso installer (https://github.com/echoVic/risso) to get `risso`.".into()
-    })
+fn conflict_launch_note(command: &str, status: &MigrationStatus) -> Option<String> {
+    let MigrationStatus::Conflict(paths) = status else {
+        return None;
+    };
+    let from = paths.from.display();
+    let to = paths.to.display();
+    Some(format!(
+        "note: Risso is using `{to}`. Your Orca data is still in `{from}`. Run `{command} migrate` to see how to move it in."
+    ))
 }
 
-fn path_has_risso(path: Option<&OsStr>, pathext: Option<&OsStr>) -> bool {
-    let Some(path) = path else { return false };
-    let candidates = if cfg!(windows) {
-        let mut values = vec!["risso".to_string()];
-        let extensions = pathext
-            .and_then(|value| value.to_str().map(str::to_owned))
-            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
-        values.extend(
-            extensions
-                .split(';')
-                .map(|extension| format!("risso{extension}")),
-        );
-        values
+fn legacy_launch_note(bridge: bool, risso_on_path: bool) -> &'static str {
+    if risso_on_path {
+        "note: Orca is now Risso. `orca` keeps working through 0.6.x; use `risso` from now on."
+    } else if bridge {
+        "note: Orca is now Risso. `orca` keeps working through 0.6.x; to switch to `risso`, run `npm install -g @blade-ai/risso@0.6 && npm uninstall -g @blade-ai/orca`."
     } else {
-        vec!["risso".into()]
-    };
-    std::env::split_paths(path).any(|directory| {
-        candidates
-            .iter()
-            .any(|candidate| directory.join(candidate).is_file())
-    })
+        "note: Orca is now Risso. `orca` keeps working through 0.6.x; reinstall with the Risso installer (https://github.com/echoVic/risso) to get `risso`."
+    }
 }
 
 fn interact(
@@ -461,23 +445,18 @@ fn wait_after_failure(
         .filter(|path| path.symlink_metadata().is_ok_and(|entry| entry.is_dir()))
         .map(|path| display_path(account, path))
         .collect::<Vec<_>>();
+    let status = home_migration::migration_status();
     let key = prompt.read_key(
         |out| {
-            write_progress(out, from, to, view)?;
-            write!(out, "\r\n\r\n")?;
-            write_failed(out, error, from, to)?;
-            if homes.is_empty() {
-                write!(out, "\r\nData directory could not be located.")?;
-            } else {
-                write!(out, "\r\nData is in {}.", homes.join(" and "))?;
-            }
-            let status = home_migration::migration_status();
-            write!(
+            write_failure_screen(
                 out,
-                "\r\n{}",
-                failure_guidance(launched_command_name(), &status, from, to)
-            )?;
-            write!(out, "\r\nPress Enter to continue or q to quit.")
+                paths,
+                view,
+                error,
+                &homes,
+                &status,
+                launched_command_name(),
+            )
         },
         |key| matches!(key.code, KeyCode::Enter | KeyCode::Char('q')),
     )?;
@@ -485,36 +464,29 @@ fn wait_after_failure(
     Ok((key.code == KeyCode::Char('q')).then_some(1))
 }
 
-fn failure_guidance(command: &str, status: &MigrationStatus, from: &Path, to: &Path) -> String {
-    let account = account_home(from, to);
-    match status {
-        MigrationStatus::Pending(_) | MigrationStatus::Dismissed(_) => format!(
-            "Nothing was moved; the old home {} is unchanged. Close programs that use it and try again with `{command} migrate`.",
-            display_path(account, from)
-        ),
-        MigrationStatus::Incomplete {
-            direction: MigrationDirection::Forward,
-            ..
-        } => format!(
-            "Run `{command} migrate` to finish; once it has finished, `{command} migrate --rollback` undoes it."
-        ),
-        MigrationStatus::Incomplete {
-            direction: MigrationDirection::Rollback,
-            ..
-        } => {
-            format!("Run `{command} migrate --rollback` to finish the rollback.")
-        }
-        MigrationStatus::Conflict(paths) => format!(
-            "Risso uses {} and leaves {} untouched. With Risso closed, rename {} (for example to {}.bak), run `{command} migrate`, then copy back anything you need from the renamed folder.",
-            display_path(account, &paths.to),
-            display_path(account, &paths.from),
-            display_path(account, &paths.to),
-            display_path(account, &paths.to),
-        ),
-        MigrationStatus::NotNeeded => {
-            format!("Run `{command} migrate` to inspect the migration state.")
-        }
+fn write_failure_screen(
+    out: &mut impl Write,
+    paths: &MigrationPaths,
+    view: &ProgressView,
+    error: &MigrationError,
+    homes: &[String],
+    status: &MigrationStatus,
+    command: &str,
+) -> io::Result<()> {
+    let MigrationPaths { from, to } = paths;
+    write_progress(out, from, to, view)?;
+    write!(out, "\r\n\r\n")?;
+    write_failed(out, error, from, to)?;
+    if homes.is_empty() {
+        write!(out, "\r\nData directory could not be located.")?;
+    } else {
+        write!(out, "\r\nData is in {}.", homes.join(" and "))?;
     }
+    let guidance = failure_guidance(command, account_home(from, to), status);
+    write!(
+        out,
+        "\r\n{guidance}\r\nPress Enter to continue or q to quit."
+    )
 }
 
 fn read_offer(prompt: &mut Prompt, paths: &MigrationPaths) -> io::Result<Option<OfferChoice>> {
@@ -830,14 +802,14 @@ mod tests {
             Path::new("~/.orca"),
             Path::new("~/.risso"),
             OfferChoice::MigrateNow,
-            "risso",
+            "orca",
         )
         .unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("Orca is now Risso."));
         assert!(text.contains("> 1. Migrate now"));
         assert!(text.contains("  2. Remind me next time"));
-        assert!(text.contains("  3. Don't ask again (run `risso migrate` any time)"));
+        assert!(text.contains("  3. Don't ask again (run `orca migrate` any time)"));
         assert!(!text.replace("\r\n", "").contains('\n'));
         assert!(text.contains("\r\n"));
     }
@@ -851,12 +823,89 @@ mod tests {
             (true, true, "use `risso` from now on"),
         ];
         for (bridge, on_path, expected) in cases {
+            assert!(legacy_launch_note(bridge, on_path).contains(expected));
+        }
+    }
+
+    #[test]
+    fn failure_screen_uses_the_recovery_command_for_each_state() {
+        let account = Path::new("/fixture");
+        let paths = MigrationPaths {
+            from: account.join(".orca"),
+            to: account.join(".risso"),
+        };
+        let mk_incomplete = |direction| MigrationStatus::Incomplete {
+            paths: paths.clone(),
+            direction,
+        };
+        let cases = [
+            (
+                MigrationStatus::Pending(paths.clone()),
+                "Nothing was moved. The old home ~/.orca is unchanged. Close programs that use it and try again with `orca migrate`.",
+            ),
+            (
+                MigrationStatus::Dismissed(paths.clone()),
+                "Nothing was moved. The old home ~/.orca is unchanged. Close programs that use it and try again with `orca migrate`.",
+            ),
+            (
+                mk_incomplete(MigrationDirection::Forward),
+                "Run `orca migrate` to finish; once it has finished, `orca migrate --rollback` undoes it.",
+            ),
+            (
+                mk_incomplete(MigrationDirection::Rollback),
+                "Run `orca migrate --rollback` to finish the rollback.",
+            ),
+        ];
+        let error = MigrationError::Io {
+            step: MigrationStep::MoveHome,
+            error: io::Error::other("fixture error"),
+        };
+        for (status, guidance) in cases {
+            let mut out = Vec::new();
+            write_failure_screen(
+                &mut out,
+                &paths,
+                &ProgressView::new(false),
+                &error,
+                &["~/.orca".into()],
+                &status,
+                "orca",
+            )
+            .unwrap();
+            let text = String::from_utf8(out).unwrap();
             assert!(
-                legacy_launch_note(bridge, on_path)
-                    .expect("legacy note")
-                    .contains(expected)
+                text.contains(&format!("\r\n{guidance}\r\nPress Enter")),
+                "{text}"
             );
         }
+    }
+
+    #[test]
+    fn conflict_launch_note_is_only_shown_for_conflict() {
+        let account = Path::new("/fixture");
+        let paths = MigrationPaths {
+            from: account.join(".orca"),
+            to: account.join(".risso"),
+        };
+        for status in [
+            MigrationStatus::NotNeeded,
+            MigrationStatus::Pending(paths.clone()),
+            MigrationStatus::Dismissed(paths.clone()),
+            MigrationStatus::Incomplete {
+                paths: paths.clone(),
+                direction: MigrationDirection::Forward,
+            },
+            MigrationStatus::Incomplete {
+                paths: paths.clone(),
+                direction: MigrationDirection::Rollback,
+            },
+        ] {
+            assert!(conflict_launch_note("orca", &status).is_none());
+        }
+        let from = paths.from.display().to_string();
+        let text = conflict_launch_note("orca", &MigrationStatus::Conflict(paths)).unwrap();
+        assert!(text.contains(&format!("Your Orca data is still in `{from}`")));
+        assert!(text.contains("Run `orca migrate`"));
     }
 
     #[test]
@@ -925,11 +974,10 @@ mod tests {
         let mut view = ProgressView::new(false);
         view.resume = Some(MigrationDirection::Forward);
         view.apply(&MigrationEvent::StepStarted(MigrationStep::LinkLegacy));
-        view.apply(&MigrationEvent::Warning(format!(
-            "could not link {} to {}",
-            from.display(),
-            to.display()
-        )));
+        view.apply(&MigrationEvent::Warning {
+            step: MigrationStep::LinkLegacy,
+            message: format!("could not link {} to {}", from.display(), to.display()),
+        });
         view.apply(&MigrationEvent::StepFinished(MigrationStep::LinkLegacy));
         view.finish();
         let mut out = Vec::new();

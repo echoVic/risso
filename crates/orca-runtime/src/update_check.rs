@@ -82,7 +82,7 @@ fn update_action_from_env_and_exe(
     if brand::env_var_os_with("MANAGED_BY_NPM", &get_env).is_some() {
         if brand::env_var_os_with("NPM_BRIDGE", &get_env).is_some_and(|value| value == "1") {
             UpdateAction::SwitchNpmPackage {
-                version: "latest".into(),
+                version: "0.6".into(),
             }
         } else {
             UpdateAction::NpmGlobalLatest
@@ -497,13 +497,13 @@ mod tests {
         assert_eq!(
             action,
             UpdateAction::SwitchNpmPackage {
-                version: "latest".into()
+                version: "0.6".into()
             }
         );
         assert!(
             action
                 .command_display()
-                .contains("install -g @blade-ai/risso@latest")
+                .contains("install -g @blade-ai/risso@0.6")
         );
         let action = UpdateAction::SwitchNpmPackage {
             version: "0.6.0-rc.1".into(),
