@@ -57,7 +57,7 @@
       "home-migration-link-and-failed-rename-fixtures",
       "crates/orca-runtime/tests/home_migration.rs",
       "unix_std_api",
-      2
+      4
     ],
     [
       "review-unix-editor-group-continue",
@@ -200,6 +200,12 @@
     [
       "rewind-workspace-fingerprint",
       "crates/orca-runtime/src/rewind.rs",
+      "unix_std_api",
+      1
+    ],
+    [
+      "home-migration-directory-mode",
+      "crates/orca-runtime/src/home_migration/merge.rs",
       "unix_std_api",
       1
     ]

@@ -280,7 +280,12 @@ fn forward_plan<'a>(
     paths: &'a MigrationPaths,
     located: Option<&'a (PathBuf, Journal)>,
 ) -> io::Result<(&'a Path, Option<MergePlan>, Vec<MigrationStep>)> {
-    let merge = merge::plan(paths, located)?;
+    let merge = merge::plan(paths, located).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot read migration path {}: {error}", paths.to.display()),
+        )
+    })?;
     let home = match located {
         Some((home, _)) => home,
         None if is_risso_home(&paths.to) || !real_directory(&paths.from) => &paths.to,
@@ -345,16 +350,38 @@ fn plan_for(
     merge: Option<MergePlan>,
     steps: Vec<MigrationStep>,
 ) -> io::Result<MigrationPlan> {
-    let (mut tasks, mut warnings) = count_task_files(home, &paths.from, &paths.to)?;
-    let mut sessions = count_session_rows(home, &paths.from)?;
+    let (mut tasks, mut warnings) =
+        count_task_files(home, &paths.from, &paths.to).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot read migration path {}: {error}", home.display()),
+            )
+        })?;
+    let mut sessions = count_session_rows(home, &paths.from).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot read migration path {}: {error}", home.display()),
+        )
+    })?;
     if let Some(merge) = &merge
         && let Some(loser) = &merge.loser
     {
-        let (extra_tasks, extra_warnings) = count_task_files(loser, &paths.from, &paths.to)?;
+        let (extra_tasks, extra_warnings) = count_task_files(loser, &paths.from, &paths.to)
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("cannot read migration path {}: {error}", loser.display()),
+                )
+            })?;
         tasks += extra_tasks;
         warnings.extend(extra_warnings);
         if !merge.keep_index {
-            sessions += count_session_rows(loser, &paths.from)?;
+            sessions += count_session_rows(loser, &paths.from).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("cannot read migration path {}: {error}", loser.display()),
+                )
+            })?;
         }
     }
     Ok(MigrationPlan {
@@ -996,13 +1023,18 @@ mod tests {
     use crate::diagnostics::check_home_migration_in;
 
     #[cfg(unix)]
-    fn make_foreign_link(link: &Path, target: &Path) {
+    fn make_foreign_link(link: &Path, target: &Path) -> bool {
         std::os::unix::fs::symlink(target, link).unwrap();
+        true
     }
 
     #[cfg(windows)]
-    fn make_foreign_link(link: &Path, target: &Path) {
-        std::os::windows::fs::symlink_dir(target, link).unwrap();
+    fn make_foreign_link(link: &Path, target: &Path) -> bool {
+        match std::os::windows::fs::symlink_dir(target, link) {
+            Ok(()) => true,
+            Err(error) if error.raw_os_error() == Some(1314) => false,
+            Err(error) => panic!("creating fixture symlink: {error}"),
+        }
     }
 
     fn no_env(_: &str) -> Option<OsString> {
@@ -1026,6 +1058,22 @@ mod tests {
             &mut out,
         );
         (code, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn planned_backup_name_is_used_by_the_run() {
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.from.join("winner"), b"winner").unwrap();
+        fs::write(paths.to.join("winner"), b"loser").unwrap();
+        fs::write(paths.to.join("moved"), b"moved").unwrap();
+        let planned = plan(&paths).unwrap().merge.unwrap().backup.unwrap();
+        let report =
+            migrate_with_backup(&paths, no_processes, Some(&planned), &mut |_| {}).unwrap();
+        assert_eq!(report.merge_backups.len(), 1);
+        assert_eq!(report.merge_backups[0].file_name(), planned.file_name());
     }
 
     #[test]
@@ -1134,6 +1182,13 @@ mod tests {
         let report = migrate(&paths, no_processes, &mut |_| {}).unwrap();
         assert!(original_backup.join("config.toml").is_file());
         assert!(paths.to.join("nested/recreated").is_file());
+        assert!(!report.merge_clashes.is_empty());
+        assert!(
+            report
+                .merge_clashes
+                .iter()
+                .any(|clash| clash.relative_path == Path::new("config.toml"))
+        );
         assert!(
             report
                 .merge_clashes
@@ -1170,7 +1225,9 @@ mod tests {
                 "foreign-link" => {
                     let external = account.path().join("external");
                     fs::create_dir(&external).unwrap();
-                    make_foreign_link(&paths.from, &external);
+                    if !make_foreign_link(&paths.from, &external) {
+                        return;
+                    }
                 }
                 "compatibility-link" => create_legacy_link(&paths).unwrap(),
                 "older-data" => fs::create_dir(&paths.from).unwrap(),
@@ -1217,7 +1274,9 @@ mod tests {
         let paths = MigrationPaths::in_account(account.path());
         let external = account.path().join("external");
         fs::create_dir(&external).unwrap();
-        make_foreign_link(&paths.from, &external);
+        if !make_foreign_link(&paths.from, &external) {
+            return;
+        }
         let linked = check_home_migration_in(account.path(), &no_env, "risso");
         assert!(
             linked.detail.contains("Risso keeps using it"),

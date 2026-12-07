@@ -1110,3 +1110,94 @@ fn read_sqlite_value(path: &Path) -> String {
     db.query_row("SELECT value FROM values_table", [], |row| row.get(0))
         .unwrap()
 }
+
+#[cfg(unix)]
+#[test]
+fn loser_only_private_directory_keeps_mode_after_case_a_merge() {
+    use std::os::unix::fs::PermissionsExt;
+    let account = account_home();
+    let paths = paths_in(account.path());
+    write_file(&paths.from, "existing", b"winner");
+    fs::create_dir_all(paths.to.join("acp")).unwrap();
+    fs::set_permissions(paths.to.join("acp"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(paths.to.join("acp/socket"), b"fixture").unwrap();
+    migrate(&paths, no_processes, &mut |_| {}).unwrap();
+    assert_eq!(
+        fs::metadata(paths.to.join("acp"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn orphan_companion_forces_walk_and_preserves_created_directory_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let account = account_home();
+    let paths = paths_in(account.path());
+    write_file(&paths.from, "winner", b"winner");
+    let nested = paths.to.join("private/deep");
+    fs::create_dir_all(&nested).unwrap();
+    fs::set_permissions(paths.to.join("private"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(nested.join("moved.txt"), b"moved").unwrap();
+    fs::write(nested.join("goals.sqlite3-wal"), b"orphan").unwrap();
+    let report = migrate(&paths, no_processes, &mut |_| {}).unwrap();
+    assert_eq!(
+        fs::read(paths.to.join("private/deep/moved.txt")).unwrap(),
+        b"moved"
+    );
+    assert_eq!(
+        fs::metadata(paths.to.join("private"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::metadata(paths.to.join("private/deep"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    let backup = &report.merge_backups[0];
+    assert!(backup.join("private/deep/goals.sqlite3-wal").is_file());
+}
+
+#[test]
+fn directory_named_daily_journal_is_ordinary_data() {
+    for both in [false, true] {
+        let account = account_home();
+        let paths = paths_in(account.path());
+        write_file(&paths.from, "winner", b"winner");
+        write_file(&paths.to, "skills/daily-journal/entry", b"loser");
+        if both {
+            write_file(&paths.from, "skills/daily-journal/other", b"winner");
+        }
+        let report = migrate(&paths, no_processes, &mut |_| {}).unwrap();
+        assert!(paths.to.join("skills/daily-journal/entry").is_file());
+        if both {
+            assert!(report.merge_clashes.is_empty());
+        }
+    }
+}
+
+#[test]
+fn plan_counts_loser_only_directories_as_top_level_entries() {
+    let account = account_home();
+    let paths = paths_in(account.path());
+    write_file(&paths.from, "winner", b"winner");
+    for directory in 0..5 {
+        for file in 0..200 {
+            write_file(&paths.to, &format!("dir-{directory}/file-{file}"), b"data");
+        }
+    }
+    let merge = plan(&paths).unwrap().merge.unwrap();
+    assert_eq!(merge.entries, 5);
+}

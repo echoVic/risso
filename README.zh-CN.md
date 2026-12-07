@@ -58,7 +58,7 @@ PowerShell 5.1 仅适用于不需要 AppContainer 隔离的显式配置。协议
 
 运行 `risso migrate` 可手动迁移、继续中断的迁移或修复迁移后的目录。用 `risso migrate --dry-run` 预览，用 `risso migrate --rollback` 把默认目录移回原处。
 
-未显式指定目录时，`<home>` 的选择顺序为：Risso 已经创建或迁移过的 `~/.risso`，实体目录 `~/.orca`，最后是 `~/.risso`。优先读取 `RISSO_HOME`，仅在未设置时读取 `ORCA_HOME`。值为空白时使用默认目录。
+未显式指定目录时，`<home>` 是 Risso 已经创建或迁移过的 `~/.risso`。否则，只要 `~/.orca` 解析为目录且不是指向 `~/.risso` 的兼容链接，就使用 `~/.orca`，最后使用 `~/.risso`。优先读取 `RISSO_HOME`，仅在未设置时读取 `ORCA_HOME`。值为空白时使用默认目录。
 
 如果 `~/.risso` 里有零散文件，迁移会先把它们合并到 Orca 主目录，再将目录移到 `~/.risso`。如果 `~/.risso` 已是 Risso 主目录，且旧版 Orca 又创建了实体目录 `~/.orca`，则把 Orca 数据合并到 Risso 主目录。同路径冲突时保留当前主目录的版本，命令逐条输出冲突的相对路径，并把冲突版本保存在 `<home>/merge-backups/<YYYYMMDD-HHMMSS>[-N]`。回滚会保留备份。如果 `~/.risso` 被文件或不受支持的链接占用，请关闭 Risso，将占用该路径的文件或链接移到安全位置，再重试。如果无法读取目录，请修复权限后再试。
 

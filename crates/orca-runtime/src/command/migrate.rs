@@ -147,8 +147,19 @@ fn run_with_io(
     };
 
     let plan = match operation {
-        Operation::Move(Rollback) => home_migration::plan_rollback(&paths)?,
-        Operation::Move(Forward) | Operation::Repair => home_migration::plan(&paths)?,
+        Operation::Move(Rollback) => home_migration::plan_rollback(&paths),
+        Operation::Move(Forward) | Operation::Repair => home_migration::plan(&paths),
+    };
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(error) => {
+            let migration_error = MigrationError::Io {
+                step: MigrationStep::MergeHomes,
+                error,
+            };
+            write_failure(out, account_home, env, &migration_error)?;
+            return Ok(1);
+        }
     };
     let linked = matches!(operation, Operation::Repair) && legacy_link_in_place(&paths);
     if linked && plan.sessions_to_rewrite == 0 && plan.task_files_to_rewrite == 0 {
@@ -562,9 +573,17 @@ pub fn failure_guidance(
     {
         return "Correct the invalid migration data named above before retrying.".into();
     }
-    if matches!(status, MigrationStatus::Incomplete { .. })
-        && matches!(error, Some(MigrationError::Io { .. }))
+    if let MigrationStatus::Incomplete { .. } = status
+        && let Some(MigrationError::Io { error, .. }) = error
     {
+        let message = error.to_string();
+        if let Some(path) = message.strip_prefix("cannot read migration path ") {
+            let path = path.split_once(": ").map_or(path, |(path, _)| path);
+            return format!(
+                "Fix the permissions of {}, then run `{command} migrate`.",
+                display_error(account_home, path)
+            );
+        }
         return format!("Resolve the error above, then run `{command} migrate` to continue.");
     }
     match status {
@@ -657,8 +676,11 @@ fn can_merge_older_home(paths: &MigrationPaths) -> bool {
 pub fn display_path(account_home: &Path, path: &Path) -> String {
     match path.strip_prefix(account_home) {
         Ok(relative) if relative.as_os_str().is_empty() => "~".into(),
-        Ok(relative) => format!("~/{}", relative.display()),
-        Err(_) => path.display().to_string(),
+        Ok(relative) => format!("~/{}", relative.to_string_lossy().replace('\\', "/")),
+        Err(_) => path
+            .to_string_lossy()
+            .replace("\\?\\", "")
+            .replace('\\', "/"),
     }
 }
 
@@ -669,6 +691,8 @@ pub fn display_error(account_home: &Path, error: impl std::fmt::Display) -> Stri
         .to_string()
         .replace(paths.from.to_string_lossy().as_ref(), "~/.orca")
         .replace(paths.to.to_string_lossy().as_ref(), "~/.risso")
+        .replace("\\?\\", "")
+        .replace('\\', "/")
 }
 
 pub(crate) fn legacy_link_in_place(paths: &MigrationPaths) -> bool {
@@ -1256,6 +1280,29 @@ pub(crate) mod tests {
             "{text}"
         );
         assert_eq!(invoke(home.path(), rollback, no_processes, false, b"").0, 0);
+    }
+
+    #[test]
+    fn plan_permission_error_names_the_path_without_finish_loop() {
+        let home = account();
+        let paths = default_paths(home.path());
+        let status = MigrationStatus::Incomplete {
+            paths: paths.clone(),
+            direction: MigrationDirection::Forward,
+        };
+        let error = MigrationError::Io {
+            step: MigrationStep::MergeHomes,
+            error: io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "cannot read migration path {}: permission denied",
+                    paths.to.display()
+                ),
+            ),
+        };
+        let text = failure_guidance("risso", home.path(), &status, Some(&error));
+        assert!(text.contains("Fix the permissions of ~/.risso"), "{text}");
+        assert!(!text.contains("to finish"), "{text}");
     }
 
     #[test]

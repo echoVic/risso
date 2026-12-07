@@ -411,7 +411,18 @@ fn interact(
             UpdateAction::SwitchNpmPackage { .. }
         );
     loop {
-        let mut view = ProgressView::new(switch_npm, home_migration::migration_steps(paths)?);
+        let steps = match home_migration::migration_steps(paths) {
+            Ok(steps) => steps,
+            Err(error) => {
+                let view = ProgressView::new(switch_npm, Vec::new());
+                let migration_error = MigrationError::Io {
+                    step: MigrationStep::MergeHomes,
+                    error,
+                };
+                return wait_after_failure(&mut prompt, paths, &view, &migration_error);
+            }
+        };
+        let mut view = ProgressView::new(switch_npm, steps);
         view.resume = resume;
         let Some(result) = run_migration(&mut prompt, paths, &mut view)? else {
             prompt.leave_raw_mode()?;
