@@ -15,7 +15,7 @@ pub use confined::{
 };
 pub use directory::{
     DirectoryEntry, DirectoryEntryKind, FileAccess, FileIdentity, FileLinks, VerifiedDirectory,
-    file_links, file_mode, stale_path,
+    file_identity, file_links, file_mode, same_volume, stale_path,
 };
 pub use lock::ExclusiveFileLock;
 pub use long_path::extended_length_path;

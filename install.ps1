@@ -32,6 +32,31 @@ function Get-ReleasePath([string]$RequestedVersion) {
 }
 
 function Resolve-RissoHome([string]$AccountHome) {
+    function Get-HomeDirectoryTarget([string]$Path, [int]$Links = 0) {
+        if ($Links -ge 40) { return $null }
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+        if ($null -eq $item -or -not $item.PSIsContainer) { return $null }
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            # Windows PowerShell 5.1 exposes the junction or symlink as Target.
+            $target = @($item.Target)[0]
+            if ([string]::IsNullOrEmpty($target)) { return $null }
+            if ($target.StartsWith('\\?\UNC\', [StringComparison]::OrdinalIgnoreCase)) {
+                $target = '\\' + $target.Substring(8)
+            } elseif ($target.StartsWith('\\?\', [StringComparison]::OrdinalIgnoreCase) -or
+                $target.StartsWith('\\.\', [StringComparison]::OrdinalIgnoreCase)) {
+                $target = $target.Substring(4)
+            }
+            if (-not [IO.Path]::IsPathRooted($target)) {
+                $target = Join-Path $item.Parent.FullName $target
+            }
+            return Get-HomeDirectoryTarget ([IO.Path]::GetFullPath($target)) ($Links + 1)
+        }
+        if ($null -eq $item.Parent) { return $item.FullName }
+        $parent = Get-HomeDirectoryTarget $item.Parent.FullName $Links
+        if ($null -eq $parent) { return $null }
+        return Join-Path $parent $item.Name
+    }
+
     $override = if ($null -ne $env:RISSO_HOME) { $env:RISSO_HOME } else { $env:ORCA_HOME }
     if (-not [string]::IsNullOrWhiteSpace($override)) { return $override }
     $rissoHome = Join-Path $AccountHome ".risso"
@@ -40,15 +65,13 @@ function Resolve-RissoHome([string]$AccountHome) {
         (Test-Path -LiteralPath (Join-Path $rissoHome "migrated-from-orca.json") -PathType Leaf)
     )) { return $rissoHome }
     $legacyHome = Join-Path $AccountHome ".orca"
-    $legacyItem = Get-Item -LiteralPath $legacyHome -Force -ErrorAction SilentlyContinue
-    if ($null -ne $legacyItem -and $legacyItem.PSIsContainer) {
-        if (-not ($legacyItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $legacyHome }
-        try {
-            $legacyTarget = (Resolve-Path -LiteralPath $legacyHome -ErrorAction Stop).Path
-            if (-not (Test-Path -LiteralPath $rissoHome -PathType Container)) { return $legacyHome }
-            $rissoTarget = (Resolve-Path -LiteralPath $rissoHome -ErrorAction Stop).Path
-            if ($legacyTarget -ne $rissoTarget) { return $legacyHome }
-        } catch { }
+    $legacyTarget = Get-HomeDirectoryTarget $legacyHome
+    if ($null -ne $legacyTarget -and -not [string]::Equals(
+        $legacyTarget,
+        (Get-HomeDirectoryTarget $rissoHome),
+        [StringComparison]::OrdinalIgnoreCase
+    )) {
+        return $legacyHome
     }
     return $rissoHome
 }

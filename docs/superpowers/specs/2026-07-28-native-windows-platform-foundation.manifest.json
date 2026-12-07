@@ -45,7 +45,7 @@
       "home-migration-legacy-symlink",
       "crates/orca-runtime/src/home_migration.rs",
       "unix_std_api",
-      1
+      2
     ],
     [
       "home-migration-private-index-snapshot",
@@ -876,13 +876,6 @@
       "unix_std_api",
       2,
       "windows-sandbox-plan"
-    ],
-    [
-      "merge-same-device-unix-metadata",
-      "crates/orca-runtime/src/home_migration/merge.rs",
-      "unix_std_api",
-      1,
-      "windows-test-portability"
     ],
     [
       "workspace-observation-rename-swap",

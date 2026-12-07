@@ -110,22 +110,12 @@ struct ProgressView {
 }
 
 impl ProgressView {
-    fn new(include_npm_switch: bool) -> Self {
-        use MigrationStep::*;
+    fn new(include_npm_switch: bool, steps: Vec<MigrationStep>) -> Self {
         Self {
-            steps: [
-                CheckProcesses,
-                MergeHomes,
-                BackupMerge,
-                MoveHome,
-                LinkLegacy,
-                RewriteSessionIndex,
-                RewriteTaskSessions,
-                Finish,
-            ]
-            .into_iter()
-            .map(|step| (step, StepState::Waiting))
-            .collect(),
+            steps: steps
+                .into_iter()
+                .map(|step| (step, StepState::Waiting))
+                .collect(),
             include_npm_switch,
             npm_switch: StepState::Waiting,
             warnings: Vec::new(),
@@ -155,10 +145,13 @@ impl ProgressView {
                 (*step, StepState::Failed)
             }
         };
-        if let Some((_, state)) = self.steps.iter_mut().find(|(row, _)| *row == step)
-            && *state != StepState::Failed
+        if let Some((_, state)) = self.steps.iter_mut().find(|(row, state)| {
+            *row == step && !matches!(state, StepState::Done | StepState::Skipped)
+        }) && *state != StepState::Failed
         {
             *state = next;
+        } else if let MigrationEvent::StepStarted(step) = event {
+            self.steps.push((*step, next));
         }
     }
 
@@ -238,21 +231,12 @@ fn write_progress(
         Some(MigrationDirection::Rollback) => write!(out, "Finishing the rollback")?,
     }
     for (step, state) in &view.steps {
-        if (view.is_rollback() && *step == MigrationStep::LinkLegacy)
-            || (matches!(step, MigrationStep::MergeHomes | MigrationStep::BackupMerge)
-                && matches!(state, StepState::Waiting | StepState::Skipped))
-        {
-            continue;
-        }
         if view.include_npm_switch && *step == MigrationStep::Finish {
             write_step(
                 out,
                 "Switch npm package to @blade-ai/risso",
                 &view.npm_switch,
             )?;
-        }
-        if *step == MigrationStep::MoveHome && to.is_dir() && orca_core::home::is_risso_home(to) {
-            continue;
         }
         write_step(out, step_label(*step), state)?;
     }
@@ -427,7 +411,7 @@ fn interact(
             UpdateAction::SwitchNpmPackage { .. }
         );
     loop {
-        let mut view = ProgressView::new(switch_npm);
+        let mut view = ProgressView::new(switch_npm, home_migration::migration_steps(paths)?);
         view.resume = resume;
         let Some(result) = run_migration(&mut prompt, paths, &mut view)? else {
             prompt.leave_raw_mode()?;
@@ -826,6 +810,16 @@ mod tests {
         KeyEvent::new(KeyCode::Char(character), KeyModifiers::CONTROL)
     }
 
+    fn test_steps(direction: MigrationDirection) -> Vec<MigrationStep> {
+        use MigrationStep::*;
+        let mut steps = vec![CheckProcesses, MoveHome];
+        if direction == MigrationDirection::Forward {
+            steps.push(LinkLegacy);
+        }
+        steps.extend([RewriteSessionIndex, RewriteTaskSessions, Finish]);
+        steps
+    }
+
     #[test]
     fn offer_keys_move_choose_and_quit() {
         use OfferChoice::*;
@@ -929,7 +923,7 @@ mod tests {
             write_failure_screen(
                 &mut out,
                 &paths,
-                &ProgressView::new(false),
+                &ProgressView::new(false, test_steps(MigrationDirection::Forward)),
                 &error,
                 &["~/.orca".into()],
                 &status,
@@ -973,7 +967,7 @@ mod tests {
 
     #[test]
     fn progress_view_follows_events() {
-        let mut view = ProgressView::new(false);
+        let mut view = ProgressView::new(false, test_steps(MigrationDirection::Forward));
         view.apply(&MigrationEvent::StepStarted(MigrationStep::CheckProcesses));
         view.apply(&MigrationEvent::StepFinished(MigrationStep::CheckProcesses));
         view.apply(&MigrationEvent::StepStarted(
@@ -996,7 +990,7 @@ mod tests {
 
     #[test]
     fn npm_switch_row_only_for_bridge_installs() {
-        let view = ProgressView::new(true);
+        let view = ProgressView::new(true, test_steps(MigrationDirection::Forward));
         let mut out = Vec::new();
         write_progress(&mut out, Path::new("~/.orca"), Path::new("~/.risso"), &view).unwrap();
         let text = String::from_utf8(out).unwrap();
@@ -1034,7 +1028,7 @@ mod tests {
         let from = account_home.join(".orca");
         let to = account_home.join(".risso");
         let account_home_display = account_home.display().to_string();
-        let mut view = ProgressView::new(false);
+        let mut view = ProgressView::new(false, test_steps(MigrationDirection::Forward));
         view.resume = Some(MigrationDirection::Forward);
         view.apply(&MigrationEvent::StepStarted(MigrationStep::LinkLegacy));
         view.apply(&MigrationEvent::Warning {
@@ -1057,7 +1051,7 @@ mod tests {
 
     #[test]
     fn rollback_checklist_uses_the_recorded_direction() {
-        let mut view = ProgressView::new(false);
+        let mut view = ProgressView::new(false, test_steps(MigrationDirection::Rollback));
         view.resume = Some(MigrationDirection::Rollback);
         let mut out = Vec::new();
         write_progress(&mut out, Path::new("~/.orca"), Path::new("~/.risso"), &view).unwrap();

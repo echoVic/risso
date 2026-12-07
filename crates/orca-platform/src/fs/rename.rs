@@ -50,6 +50,21 @@ mod tests {
         assert_eq!(std::fs::read(&source).unwrap(), b"source");
         assert_eq!(std::fs::read(&destination).unwrap(), b"destination");
     }
+
+    #[cfg(windows)]
+    #[test]
+    fn rename_noreplace_works_past_max_path() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("a".repeat(128)).join("b".repeat(128));
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("source");
+        let destination = directory.join("destination");
+        assert!(source.as_os_str().len() > 260);
+        std::fs::write(&source, b"source").unwrap();
+        rename_noreplace(&source, &destination).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), b"source");
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -154,6 +169,10 @@ mod windows {
     }
 
     fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str().encode_wide().chain(Some(0)).collect()
+        crate::fs::extended_length_path(path)
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect()
     }
 }

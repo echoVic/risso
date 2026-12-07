@@ -129,6 +129,7 @@ pub struct MigrationPlan {
     pub task_files_to_rewrite: u64,
     pub warnings: Vec<String>,
     pub merge: Option<MergePlan>,
+    pub steps: Vec<MigrationStep>,
 }
 
 #[derive(Debug)]
@@ -227,9 +228,6 @@ pub fn migration_status_in(
         };
     }
     if !real_directory(&paths.from) {
-        if orca_core::home::is_external_legacy_home(&paths.from, &paths.to) {
-            return MigrationStatus::NotNeeded;
-        }
         return MigrationStatus::NotNeeded;
     }
     let shape = match pending_shape(&paths) {
@@ -274,15 +272,29 @@ fn real_directory(path: &Path) -> bool {
 
 pub fn plan(paths: &MigrationPaths) -> io::Result<MigrationPlan> {
     let located = locate_journal(paths)?;
-    let merge = merge::plan(paths, located.as_ref())?;
-    let home = located.as_ref().map(|(home, _)| home).unwrap_or_else(|| {
-        if is_risso_home(&paths.to) || !real_directory(&paths.from) {
-            &paths.to
-        } else {
-            &paths.from
-        }
-    });
-    plan_for(paths, home, merge)
+    let (home, merge, steps) = forward_plan(paths, located.as_ref())?;
+    plan_for(paths, home, merge, steps)
+}
+
+fn forward_plan<'a>(
+    paths: &'a MigrationPaths,
+    located: Option<&'a (PathBuf, Journal)>,
+) -> io::Result<(&'a Path, Option<MergePlan>, Vec<MigrationStep>)> {
+    let merge = merge::plan(paths, located)?;
+    let home = match located {
+        Some((home, _)) => home,
+        None if is_risso_home(&paths.to) || !real_directory(&paths.from) => &paths.to,
+        None => &paths.from,
+    };
+    let start = merge
+        .as_ref()
+        .map_or(home.as_path(), |merge| merge.winner.homes(paths).0);
+    let steps = planned_steps(
+        MigrationDirection::Forward,
+        start != paths.to,
+        merge.as_ref(),
+    );
+    Ok((home, merge, steps))
 }
 
 pub(crate) fn plan_rollback(paths: &MigrationPaths) -> io::Result<MigrationPlan> {
@@ -290,18 +302,48 @@ pub(crate) fn plan_rollback(paths: &MigrationPaths) -> io::Result<MigrationPlan>
         from: paths.to.clone(),
         to: paths.from.clone(),
     };
-    let home = if real_directory(&paths.to) {
-        &paths.to
-    } else {
-        &paths.from
-    };
-    plan_for(&reverse, home, None)
+    let located = locate_journal(paths)?;
+    let home = located.as_ref().map_or(&paths.to, |(home, _)| home);
+    let steps = planned_steps(MigrationDirection::Rollback, home != &reverse.to, None);
+    plan_for(&reverse, home, None, steps)
+}
+
+/// Steps for the direction the migration engine will run on the next attempt.
+pub fn migration_steps(paths: &MigrationPaths) -> io::Result<Vec<MigrationStep>> {
+    let located = locate_journal(paths)?;
+    match &located {
+        Some((home, journal)) if journal.direction == MigrationDirection::Rollback => {
+            Ok(planned_steps(journal.direction, home != &journal.to, None))
+        }
+        _ => Ok(forward_plan(paths, located.as_ref())?.2),
+    }
+}
+
+fn planned_steps(
+    direction: MigrationDirection,
+    move_home: bool,
+    merge: Option<&MergePlan>,
+) -> Vec<MigrationStep> {
+    use MigrationStep::*;
+    let mut steps = vec![CheckProcesses];
+    if let Some(merge) = merge {
+        steps.extend_from_slice(&merge.steps);
+    }
+    if move_home {
+        steps.push(MoveHome);
+    }
+    if direction == MigrationDirection::Forward {
+        steps.push(LinkLegacy);
+    }
+    steps.extend([RewriteSessionIndex, RewriteTaskSessions, Finish]);
+    steps
 }
 
 fn plan_for(
     paths: &MigrationPaths,
     home: &Path,
     merge: Option<MergePlan>,
+    steps: Vec<MigrationStep>,
 ) -> io::Result<MigrationPlan> {
     let (mut tasks, mut warnings) = count_task_files(home, &paths.from, &paths.to)?;
     let mut sessions = count_session_rows(home, &paths.from)?;
@@ -321,6 +363,7 @@ fn plan_for(
         task_files_to_rewrite: tasks,
         warnings,
         merge,
+        steps,
     })
 }
 
@@ -354,7 +397,13 @@ pub(crate) fn migrate_with_backup(
     on_event: &mut dyn FnMut(MigrationEvent),
 ) -> Result<MigrationReport, MigrationError> {
     check_processes(list, on_event)?;
-    move_home_after_check(paths, MigrationDirection::Forward, backup, on_event)
+    move_home_after_check(
+        paths,
+        MigrationDirection::Forward,
+        backup,
+        on_event,
+        |from, to| fs::rename(from, to),
+    )
 }
 
 pub fn rollback(
@@ -392,7 +441,9 @@ fn move_home(
     on_event: &mut dyn FnMut(MigrationEvent),
 ) -> Result<MigrationReport, MigrationError> {
     check_processes(list, on_event)?;
-    move_home_after_check(paths, requested, None, on_event)
+    move_home_after_check(paths, requested, None, on_event, |from, to| {
+        fs::rename(from, to)
+    })
 }
 
 fn move_home_after_check(
@@ -400,6 +451,7 @@ fn move_home_after_check(
     requested: MigrationDirection,
     proposed_backup: Option<&Path>,
     on_event: &mut dyn FnMut(MigrationEvent),
+    rename_home: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> Result<MigrationReport, MigrationError> {
     let step = MigrationStep::MoveHome;
     let journal = locate_journal(paths).map_err(|error| step_error(step, error))?;
@@ -452,7 +504,7 @@ fn move_home_after_check(
     }
     if location != journal.to {
         on_event(MigrationEvent::StepStarted(step));
-        move_directory(&journal)?;
+        move_directory(&journal, rename_home)?;
         on_event(MigrationEvent::StepFinished(step));
     } else if journal.direction == MigrationDirection::Forward
         && let Some(entry) =
@@ -505,7 +557,10 @@ fn forward_obstruction_at(
     Ok(None)
 }
 
-fn move_directory(journal: &Journal) -> Result<(), MigrationError> {
+fn move_directory(
+    journal: &Journal,
+    rename_home: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<(), MigrationError> {
     let step = MigrationStep::MoveHome;
     let map_io = |error| step_error(step, error);
     let from = &journal.from;
@@ -536,9 +591,11 @@ fn move_directory(journal: &Journal) -> Result<(), MigrationError> {
         Some(Destination::Entry(entry)) => remove_legacy_link(to, &entry).map_err(map_io)?,
         None => {}
     }
-    if let Err(error) = fs::rename(from, to) {
+    if let Err(error) = rename_home(from, to) {
         if journal.direction == MigrationDirection::Forward {
-            let _ = fs::remove_file(from.join(JOURNAL_FILE));
+            if journal.merges.is_empty() {
+                let _ = fs::remove_file(from.join(JOURNAL_FILE));
+            }
             if !marker_existed {
                 let _ = fs::remove_file(from.join(HOME_MARKER_FILE));
             }
@@ -933,6 +990,254 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::command::migrate::tests::{account, add_session, no_processes, write_journal};
+    use crate::command::migrate::{MigrateRequest, run_in};
+    use crate::diagnostics::check_home_migration_in;
+
+    #[cfg(unix)]
+    fn make_foreign_link(link: &Path, target: &Path) {
+        std::os::unix::fs::symlink(target, link).unwrap();
+    }
+
+    #[cfg(windows)]
+    fn make_foreign_link(link: &Path, target: &Path) {
+        std::os::windows::fs::symlink_dir(target, link).unwrap();
+    }
+
+    fn no_env(_: &str) -> Option<OsString> {
+        None
+    }
+
+    fn run_cli(account: &Path, rollback: bool) -> (i32, String) {
+        let request = MigrateRequest {
+            yes: true,
+            rollback,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let code = run_in(
+            account,
+            &no_env,
+            request,
+            no_processes,
+            false,
+            &mut &b""[..],
+            &mut out,
+        );
+        (code, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn failed_case_a_rename_preserves_merge_report_and_rebuilds_the_index_on_retry() {
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        for (home, content) in [(&paths.from, b"old"), (&paths.to, b"new")] {
+            fs::create_dir(home).unwrap();
+            fs::write(home.join("config.toml"), content).unwrap();
+        }
+        add_session(&paths.to);
+        let imported =
+            fs::read_to_string(paths.to.join("sessions/2026/12/06/session.jsonl")).unwrap();
+        let imported: serde_json::Value = serde_json::from_str(&imported).unwrap();
+        let imported_id = imported["session_id"].as_str().unwrap();
+        // The winner's index must exist so the winner needs a rebuild to pick up the stray session.
+        crate::thread_store::session_index::backfill(&paths.from, false).unwrap();
+        let error = move_home_after_check(
+            &paths,
+            MigrationDirection::Forward,
+            None,
+            &mut |_| {},
+            |from, to| {
+                assert_eq!((from, to), (paths.from.as_path(), paths.to.as_path()));
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "injected home rename failure",
+                ))
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            MigrationError::Io {
+                step: MigrationStep::MoveHome,
+                ..
+            }
+        ));
+        let (location, journal) = locate_journal(&paths).unwrap().unwrap();
+        assert_eq!(location, paths.from);
+        assert_eq!(journal.merges.len(), 1);
+        assert!(journal.merges[0].complete);
+        assert!(!paths.from.join(HOME_MARKER_FILE).exists());
+
+        let (code, text) = run_cli(account.path(), false);
+        assert_eq!(code, 0, "{text}");
+        assert!(
+            text.contains("Merge backup at ~/.risso/merge-backups/"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Clash: config.toml saved at ~/.risso/merge-backups/"),
+            "{text}"
+        );
+        let check = check_home_migration_in(account.path(), &no_env, "orca");
+        assert!(
+            check
+                .detail
+                .contains("Clash: config.toml saved at ~/.risso/merge-backups/"),
+            "{}",
+            check.detail
+        );
+        orca_core::home::install_test_orca_home(Some(paths.to));
+        let sessions = crate::thread_store::list_sessions(20);
+        orca_core::home::install_test_orca_home(None);
+        assert!(
+            sessions
+                .unwrap()
+                .iter()
+                .any(|session| session.session_id == imported_id)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reappeared_loser_is_walked_without_repointing_the_original_backup() {
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.from.join("config.toml"), b"winner").unwrap();
+        fs::write(paths.to.join("config.toml"), b"first loser").unwrap();
+        let stopped = std::panic::catch_unwind(|| {
+            let _ = migrate(&paths, no_processes, &mut |event| {
+                if matches!(
+                    event,
+                    MigrationEvent::StepStarted(MigrationStep::BackupMerge)
+                ) {
+                    let journal = serde_json::from_slice::<Journal>(
+                        &fs::read(paths.from.join(JOURNAL_FILE)).unwrap(),
+                    )
+                    .unwrap();
+                    let backup = journal.merges[0].backup.as_ref().unwrap();
+                    fs::rename(&paths.to, backup).unwrap();
+                    fs::create_dir(&paths.to).unwrap();
+                    fs::create_dir_all(paths.to.join("nested")).unwrap();
+                    fs::write(paths.to.join("nested/recreated"), b"new data").unwrap();
+                    panic!("leave a new loser after the backup rename");
+                }
+            });
+        });
+        assert!(stopped.is_err());
+        let first: serde_json::Value =
+            serde_json::from_slice(&fs::read(paths.from.join(JOURNAL_FILE)).unwrap()).unwrap();
+        let original_backup = PathBuf::from(first["merges"][0]["backup"].as_str().unwrap());
+        let report = migrate(&paths, no_processes, &mut |_| {}).unwrap();
+        assert!(original_backup.join("config.toml").is_file());
+        assert!(paths.to.join("nested/recreated").is_file());
+        assert!(
+            report
+                .merge_clashes
+                .iter()
+                .all(|clash| clash.backup_path.exists())
+        );
+        let traveled_backup = paths
+            .to
+            .join("merge-backups")
+            .join(original_backup.file_name().unwrap());
+        assert!(report.merge_backups.contains(&traveled_backup));
+    }
+
+    #[test]
+    fn incomplete_guidance_distinguishes_old_data_obstructions_and_the_compatibility_link() {
+        let command = orca_core::brand::launched_command_name();
+        for (shape, expected) in [
+            ("file", "clear the obstruction at ~/.orca".into()),
+            ("foreign-link", "clear the obstruction at ~/.orca".into()),
+            (
+                "compatibility-link",
+                format!("Run `{command} migrate` to finish."),
+            ),
+            (
+                "older-data",
+                format!("Run `{command} migrate` to merge the older Orca data"),
+            ),
+        ] {
+            let account = account();
+            let paths = MigrationPaths::in_account(account.path());
+            write_journal(account.path(), false);
+            match shape {
+                "file" => fs::write(&paths.from, b"").unwrap(),
+                "foreign-link" => {
+                    let external = account.path().join("external");
+                    fs::create_dir(&external).unwrap();
+                    make_foreign_link(&paths.from, &external);
+                }
+                "compatibility-link" => create_legacy_link(&paths).unwrap(),
+                "older-data" => fs::create_dir(&paths.from).unwrap(),
+                _ => unreachable!(),
+            }
+            let doctor = check_home_migration_in(account.path(), &no_env, command);
+            let (code, refusal) = run_cli(account.path(), true);
+            assert_eq!(code, 1, "{shape}: {refusal}");
+            for text in [&doctor.detail, &refusal] {
+                assert!(
+                    text.contains("A migration stopped part-way."),
+                    "{shape}: {text}"
+                );
+                assert!(text.contains(&expected), "{shape}: {text}");
+            }
+        }
+
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        write_journal(account.path(), true);
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.to.join(HOME_MARKER_FILE), b"").unwrap();
+        let check = check_home_migration_in(account.path(), &no_env, command);
+        assert_eq!(
+            check.detail,
+            format!(
+                "A migration stopped part-way. Run `{command} migrate --rollback` to finish the rollback."
+            )
+        );
+        let status = migration_status_in(account.path(), &no_env);
+        let error = MigrationError::Conflict(paths.from);
+        let guidance = crate::command::migrate::failure_guidance(
+            command,
+            account.path(),
+            &status,
+            Some(&error),
+        );
+        assert!(guidance.contains("clear the obstruction"), "{guidance}");
+    }
+
+    #[test]
+    fn doctor_reports_the_selected_home_when_orca_is_linked_elsewhere() {
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        let external = account.path().join("external");
+        fs::create_dir(&external).unwrap();
+        make_foreign_link(&paths.from, &external);
+        let linked = check_home_migration_in(account.path(), &no_env, "risso");
+        assert!(
+            linked.detail.contains("Risso keeps using it"),
+            "{}",
+            linked.detail
+        );
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.to.join(HOME_MARKER_FILE), b"").unwrap();
+        let marked = check_home_migration_in(account.path(), &no_env, "risso");
+        assert_eq!(marked.detail, "home ~/.risso");
+        write_journal(account.path(), false);
+        let incomplete = check_home_migration_in(account.path(), &no_env, "risso");
+        assert!(
+            incomplete
+                .detail
+                .starts_with("A migration stopped part-way."),
+            "{}",
+            incomplete.detail
+        );
+    }
 
     #[cfg(windows)]
     #[test]

@@ -24,13 +24,17 @@ try {
     }
     $external = Join-Path $account 'external-home'
     New-Item -ItemType Directory -Path $external | Out-Null
-    New-Item -ItemType Junction -Path $orca -Target $external | Out-Null
-    if ((Resolve-RissoHome $account) -ne $orca) { throw 'External Orca junction was ignored' }
+    $linkType = if ($env:OS -eq 'Windows_NT') { 'Junction' } else { 'SymbolicLink' }
     Remove-Item -LiteralPath $orca -Force
-    New-Item -ItemType Junction -Path $orca -Target $risso | Out-Null
-    New-Item -ItemType File -Path (Join-Path $risso '.risso-home') | Out-Null
-    if ((Resolve-RissoHome $account) -ne $risso) { throw 'Compatibility junction replaced the Risso home' }
-    Remove-Item -LiteralPath (Join-Path $risso '.risso-home') -Force
+    New-Item -ItemType $linkType -Path $orca -Target $external | Out-Null
+    if ((Resolve-RissoHome $account) -ne $orca) { throw 'External Orca link was ignored' }
+    Remove-Item -LiteralPath $orca -Force
+    New-Item -ItemType $linkType -Path $orca -Target $risso | Out-Null
+    if ((Resolve-RissoHome $account) -ne $risso) { throw 'Compatibility link replaced the unmarked Risso home' }
+    Remove-Item -LiteralPath $orca -Force
+    New-Item -ItemType $linkType -Path $orca -Target $external | Out-Null
+    Remove-Item -LiteralPath $external
+    if ((Resolve-RissoHome $account) -ne $risso) { throw 'A broken Orca link selected Orca' }
     Write-Output 'PowerShell home resolution passed'
 } finally {
     $env:RISSO_HOME, $env:ORCA_HOME = $oldRisso, $oldOrca

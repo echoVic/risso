@@ -10,7 +10,7 @@ use orca_core::home::{default_home_in, home_override_with};
 use serde::Deserialize;
 
 use crate::home_migration::{
-    self, MARKER_FILE, MergeClash, MergeWinner, MigrationDirection, MigrationError, MigrationEvent,
+    self, MARKER_FILE, MergeClash, MigrationDirection, MigrationError, MigrationEvent,
     MigrationPaths, MigrationPlan, MigrationReport, MigrationStatus, MigrationStep, ProcessLister,
     step_label,
 };
@@ -120,11 +120,10 @@ fn run_with_io(
         | Dismissed(_paths, home_migration::PendingShape::RissoHome)
             if request.rollback =>
         {
+            let command = orca_core::brand::launched_command_name();
             writeln!(
                 out,
-                "An older Orca left data in ~/.orca. Run `{}` migrate to merge it into ~/.risso first, then `{}` migrate --rollback to move everything back.",
-                orca_core::brand::launched_command_name(),
-                orca_core::brand::launched_command_name(),
+                "An older Orca left data in ~/.orca. Run `{command} migrate` to merge it into ~/.risso first, then `{command} migrate --rollback` to move everything back.",
             )?;
             return Ok(1);
         }
@@ -185,8 +184,9 @@ fn run_with_io(
 
     let mut progress = Progress {
         account_home,
-        total_steps: operation.total_steps(&plan),
-        step_number: 0,
+        steps: operation.steps(&plan),
+        next_step: 0,
+        step_number: None,
         counts: (0, 0),
         step_warned: false,
         plan_warnings_remaining: plan.warnings.len(),
@@ -269,21 +269,16 @@ enum Operation {
 }
 
 impl Operation {
-    fn total_steps(self, plan: &MigrationPlan) -> u8 {
+    fn steps(self, plan: &MigrationPlan) -> &[MigrationStep] {
+        use MigrationStep::*;
         match self {
-            Self::Move(MigrationDirection::Forward) => {
-                6 + plan.merge.as_ref().map_or(0, |merge| merge.remaining_steps)
-                    - u8::from(
-                        plan.merge
-                            .as_ref()
-                            .is_some_and(|merge| merge.winner == MergeWinner::Risso),
-                    )
-                    - u8::from(plan.paths.to.join(home_migration::JOURNAL_FILE).is_file())
-            }
-            Self::Move(MigrationDirection::Rollback) => {
-                5 - u8::from(plan.paths.to.join(home_migration::JOURNAL_FILE).is_file())
-            }
-            Self::Repair => 4,
+            Self::Move(_) => &plan.steps,
+            Self::Repair => &[
+                CheckProcesses,
+                LinkLegacy,
+                RewriteSessionIndex,
+                RewriteTaskSessions,
+            ],
         }
     }
 
@@ -330,11 +325,7 @@ impl Operation {
                         )?;
                     }
                 }
-                if plan
-                    .merge
-                    .as_ref()
-                    .is_some_and(|merge| merge.winner == MergeWinner::Risso)
-                {
+                if !plan.steps.contains(&MigrationStep::MoveHome) {
                     write!(
                         out,
                         "Keep {to} and rewrite {sessions} session index row{rows_suffix} and {tasks} task file{files_suffix}"
@@ -423,8 +414,9 @@ pub(crate) fn plural_suffix(count: u64) -> &'static str {
 
 struct Progress<'a> {
     account_home: &'a Path,
-    total_steps: u8,
-    step_number: u8,
+    steps: &'a [MigrationStep],
+    next_step: usize,
+    step_number: Option<usize>,
     counts: (u64, u64),
     step_warned: bool,
     plan_warnings_remaining: usize,
@@ -443,11 +435,18 @@ impl Progress<'_> {
     fn write_event(&mut self, event: MigrationEvent) -> io::Result<()> {
         use MigrationStep::*;
 
-        let step_number = self.step_number;
-        let total_steps = self.total_steps;
+        let prefix = self.step_number.map_or_else(String::new, |number| {
+            format!("[{number}/{}] ", self.steps.len())
+        });
         match event {
-            MigrationEvent::StepStarted(_) => {
-                self.step_number += 1;
+            MigrationEvent::StepStarted(step) => {
+                self.step_number = if self.steps.get(self.next_step) == Some(&step) {
+                    self.next_step += 1;
+                    Some(self.next_step)
+                } else {
+                    // A new stray home can appear after the plan was shown.
+                    None
+                };
                 self.counts = (0, 0);
                 self.step_warned = false;
                 Ok(())
@@ -456,10 +455,7 @@ impl Progress<'_> {
                 self.counts = (done, total);
                 if self.stdout_is_terminal && done < total {
                     let label = step_label(step);
-                    writeln!(
-                        self.out,
-                        "[{step_number}/{total_steps}] {label}… {done}/{total}"
-                    )?;
+                    writeln!(self.out, "{prefix}{label}… {done}/{total}")?;
                 }
                 Ok(())
             }
@@ -471,7 +467,7 @@ impl Progress<'_> {
                 } else {
                     "ok"
                 };
-                write!(self.out, "[{step_number}/{total_steps}] {label}… {outcome}")?;
+                write!(self.out, "{prefix}{label}… {outcome}")?;
                 if matches!(step, RewriteSessionIndex | RewriteTaskSessions) {
                     let (done, total) = self.counts;
                     write!(self.out, " ({done}/{total})")?;
@@ -532,15 +528,25 @@ pub fn failure_guidance(
     error: Option<&MigrationError>,
 ) -> String {
     if let Some(MigrationError::Conflict(path)) = error {
-        if orca_core::home::is_risso_home(&status_paths(status).to)
-            && path == &status_paths(status).from
+        let paths = status_paths(status);
+        if path == &paths.from
+            && matches!(
+                status,
+                MigrationStatus::Pending(_, home_migration::PendingShape::RissoHome)
+                    | MigrationStatus::Dismissed(_, home_migration::PendingShape::RissoHome)
+                    | MigrationStatus::Incomplete {
+                        direction: MigrationDirection::Forward,
+                        ..
+                    }
+            )
+            && can_merge_older_home(&paths)
         {
             return format!(
                 "Run `{command} migrate` to merge the older Orca data into ~/.risso before retrying."
             );
         }
-        if path == &status_paths(status).to
-            && status_paths(status)
+        if path == &paths.to
+            && paths
                 .to
                 .symlink_metadata()
                 .is_ok_and(|metadata| metadata.is_dir())
@@ -618,7 +624,7 @@ pub(crate) fn incomplete_guidance(
     paths: &MigrationPaths,
     direction: MigrationDirection,
 ) -> String {
-    if orca_core::home::is_risso_home(&paths.to) && paths.from.is_dir() {
+    if direction == MigrationDirection::Forward && can_merge_older_home(paths) {
         return format!(
             "Run `{command} migrate` to merge the older Orca data into ~/.risso before retrying."
         );
@@ -636,6 +642,15 @@ pub(crate) fn incomplete_guidance(
             format!("Run `{command} migrate --rollback` to finish the rollback.")
         }
     }
+}
+
+fn can_merge_older_home(paths: &MigrationPaths) -> bool {
+    orca_core::home::is_risso_home(&paths.to)
+        && paths
+            .from
+            .symlink_metadata()
+            .is_ok_and(|entry| entry.is_dir())
+        && home_migration::forward_obstruction(paths).is_none()
 }
 
 /// Shorten a path under the account home to its `~` spelling.
@@ -726,6 +741,9 @@ pub(crate) mod tests {
             (account.join(".orca"), account.join(".risso"), "Forward")
         };
         fs::create_dir_all(&to).unwrap();
+        if !rollback {
+            fs::write(to.join(home_migration::HOME_MARKER_FILE), b"").unwrap();
+        }
         fs::write(
             to.join(JOURNAL_FILE),
             json!({ "from": from, "to": to, "direction": direction, "startedAtMs": 1 }).to_string(),
@@ -799,6 +817,14 @@ pub(crate) mod tests {
                 task_files_to_rewrite: tasks,
                 warnings: Vec::new(),
                 merge: None,
+                steps: vec![
+                    MigrationStep::CheckProcesses,
+                    MigrationStep::MoveHome,
+                    MigrationStep::LinkLegacy,
+                    MigrationStep::RewriteSessionIndex,
+                    MigrationStep::RewriteTaskSessions,
+                    MigrationStep::Finish,
+                ],
             };
             for operation in [
                 Operation::Move(MigrationDirection::Forward),
@@ -832,8 +858,16 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         let mut progress = Progress {
             account_home: account,
-            total_steps: 6,
-            step_number: 3,
+            steps: &[
+                MigrationStep::CheckProcesses,
+                MigrationStep::MoveHome,
+                MigrationStep::LinkLegacy,
+                MigrationStep::RewriteSessionIndex,
+                MigrationStep::RewriteTaskSessions,
+                MigrationStep::Finish,
+            ],
+            next_step: 3,
+            step_number: None,
             counts: (0, 0),
             step_warned: false,
             plan_warnings_remaining: 0,
@@ -1302,8 +1336,41 @@ pub(crate) mod tests {
             text.contains("An older Orca left data in ~/.orca"),
             "{text}"
         );
+        let command = orca_core::brand::launched_command_name();
+        assert!(text.contains(&format!("`{command} migrate`")), "{text}");
+        assert!(
+            text.contains(&format!("`{command} migrate --rollback`")),
+            "{text}"
+        );
         assert!(paths.from.join("older-session.jsonl").is_file());
         assert!(paths.to.join(MARKER_FILE).is_file());
+    }
+
+    #[test]
+    fn case_b_resume_counts_each_planned_step_once() {
+        let account = account();
+        write_journal(account.path(), false);
+        let paths = default_paths(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::write(paths.from.join("older-data"), b"older").unwrap();
+        let request = MigrateRequest {
+            yes: true,
+            ..Default::default()
+        };
+        let (code, text) = invoke(account.path(), request, no_processes, false, b"");
+        assert_eq!(code, 0, "{text}");
+        let labels: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix('['))
+            .map(|line| line.split_once(']').unwrap().0)
+            .collect();
+        assert_eq!(
+            labels,
+            ["1/7", "2/7", "3/7", "4/7", "5/7", "6/7", "7/7"],
+            "{text}"
+        );
+        assert!(!text.contains("Move home"), "{text}");
+        assert!(paths.to.join("older-data").is_file());
     }
 
     #[test]

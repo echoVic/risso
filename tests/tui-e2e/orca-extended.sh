@@ -32,7 +32,7 @@ resolve_live_home() {
     local legacy_target current_target
     legacy_target=$(realpath "$legacy" 2>/dev/null || true)
     current_target=$(realpath "$current" 2>/dev/null || true)
-    if [ ! -L "$legacy" ] || [ -n "$legacy_target" ] && [ "$legacy_target" != "$current_target" ]; then
+    if [ ! -L "$legacy" ] || { [ -n "$legacy_target" ] && [ "$legacy_target" != "$current_target" ]; }; then
       printf '%s\n' "$legacy"
     else
       printf '%s\n' "$current"
