@@ -172,10 +172,7 @@ impl SessionCatalog {
 
     pub(crate) fn worktree_label(&self, cwd: &str) -> Option<String> {
         let name = self.project_keys.get(cwd)?.worktree_name.as_deref()?;
-        Some(format!(
-            "worktree {}",
-            crate::command_surface::single_line(name)
-        ))
+        Some(crate::worktrees::format_worktree_label(name))
     }
 
     #[cfg(test)]

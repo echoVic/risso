@@ -124,15 +124,20 @@ pub(crate) fn top_bar_line(
     left: Vec<Span<'static>>,
     mut right: Vec<(Span<'static>, Option<u8>)>,
     width: u16,
+    first_left_separator: &str,
 ) -> Line<'static> {
     let width = usize::from(width);
-    let left_width = top_bar_fields_width(left.iter());
+    let left_width = top_bar_fields_width(left.iter(), first_left_separator);
     let gap = if left.is_empty() || right.is_empty() {
         0
     } else {
         2
     };
-    while left_width + gap + top_bar_fields_width(right.iter().map(|(span, _)| span)) > width {
+    while left_width
+        + gap
+        + top_bar_fields_width(right.iter().map(|(span, _)| span), HINT_SEPARATOR)
+        > width
+    {
         let Some((index, _)) = right
             .iter()
             .enumerate()
@@ -148,12 +153,18 @@ pub(crate) fn top_bar_line(
         theme,
         right.into_iter().map(|(span, _)| span).collect(),
         width,
+        HINT_SEPARATOR,
     );
     let right_width = right
         .iter()
         .map(|span| renderer_cell_width(&span.content))
         .sum::<usize>();
-    let mut spans = fit_top_bar_fields(theme, left, width.saturating_sub(right_width + gap));
+    let mut spans = fit_top_bar_fields(
+        theme,
+        left,
+        width.saturating_sub(right_width + gap),
+        first_left_separator,
+    );
     let painted_left = spans
         .iter()
         .map(|span| renderer_cell_width(&span.content))
@@ -167,8 +178,14 @@ pub(crate) fn top_bar_line(
 
 fn top_bar_fields_width<'a, 'text: 'a>(
     fields: impl ExactSizeIterator<Item = &'a Span<'text>>,
+    first_separator: &str,
 ) -> usize {
-    let separators = fields.len().saturating_sub(1) * UnicodeWidthStr::width(HINT_SEPARATOR);
+    let separators = if fields.len() < 2 {
+        0
+    } else {
+        UnicodeWidthStr::width(first_separator)
+            + (fields.len() - 2) * UnicodeWidthStr::width(HINT_SEPARATOR)
+    };
     separators
         + fields
             .map(|span| renderer_cell_width(&span.content))
@@ -179,30 +196,35 @@ fn fit_top_bar_fields(
     theme: &Theme,
     fields: Vec<Span<'static>>,
     mut budget: usize,
+    first_separator: &str,
 ) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
-    let separator_width = UnicodeWidthStr::width(HINT_SEPARATOR);
     let mut fields = fields.into_iter().peekable();
+    let mut separator = first_separator;
     while let Some(field) = fields.next() {
         if budget == 0 {
             break;
         }
-        if !spans.is_empty() {
-            if budget <= separator_width {
-                break;
-            }
-            spans.push(Span::styled(HINT_SEPARATOR, theme.muted_style()));
-            budget -= separator_width;
-        }
         let text = truncate_renderer_width(&field.content, budget);
         budget -= renderer_cell_width(&text);
-        if fields.peek().is_some() && budget <= separator_width && !text.ends_with('…') {
-            let text =
-                truncate_renderer_width(&format!("{text}…"), renderer_cell_width(&text) + budget);
+        let separator_width = UnicodeWidthStr::width(separator);
+        if fields.peek().is_none() {
+            spans.push(Span::styled(text, field.style));
+            break;
+        }
+        if budget <= separator_width {
+            let text = if text.ends_with('…') {
+                text
+            } else {
+                truncate_renderer_width(&format!("{text}…"), renderer_cell_width(&text) + budget)
+            };
             spans.push(Span::styled(text, field.style));
             break;
         }
         spans.push(Span::styled(text, field.style));
+        spans.push(Span::styled(separator.to_owned(), theme.muted_style()));
+        budget -= separator_width;
+        separator = HINT_SEPARATOR;
     }
     spans
 }
@@ -751,6 +773,7 @@ mod tests {
             ],
             vec![],
             52,
+            HINT_SEPARATOR,
         );
         assert_eq!(
             text(&line),
@@ -774,6 +797,7 @@ mod tests {
                 .map(|(text, priority)| (Span::raw(text), priority))
                 .collect(),
                 width,
+                HINT_SEPARATOR,
             )
         };
         let wide = render(64);

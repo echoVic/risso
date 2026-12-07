@@ -416,6 +416,24 @@ pub(crate) fn conversation_changed(state: &mut AppState) {
     }
 }
 
+pub(crate) fn workspace_changed(state: &mut AppState) {
+    if state
+        .confirm
+        .take_if(|confirm| matches!(confirm.action, ConfirmAction::GitPush(_)))
+        .is_some()
+    {
+        state.confirm_visible = false;
+        state.confirm_body_scroll = 0;
+    }
+    if let Some(console) = &mut state.console {
+        // The old worker may still finish. Its token no longer belongs to this Review.
+        console.review = Review::default();
+        if console.details_tab == super::DetailsTab::Review {
+            refresh(state);
+        }
+    }
+}
+
 pub(crate) fn refresh(state: &mut AppState) {
     if let Some(console) = state.console.as_mut() {
         console.review.snapshot_requested = true;
@@ -1110,6 +1128,115 @@ pub(crate) fn fixture_review_groups(state: &mut AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_view_follows_the_conversation_folder() {
+        use crate::console::DetailsTab;
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().canonicalize().unwrap();
+        if !init_test_repository(&path) {
+            return;
+        }
+        assert!(
+            git(
+                &path,
+                &["symbolic-ref", "HEAD", "refs/heads/conversation-folder"]
+            )
+            .unwrap()
+            .success
+        );
+        let mut state = crate::test_support::golden_state();
+        let project = state.project_path.clone();
+        state.console = Some(Default::default());
+        fixture_snapshot(&mut state);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        state.console_event_tx = Some(tx);
+
+        state.update(TuiEvent::WorkspaceFolder { path: path.clone() });
+        assert_eq!(
+            Path::new(&state.workspace_path).canonicalize().unwrap(),
+            path
+        );
+        assert_eq!(state.project_path, project);
+        assert!(
+            state
+                .cwd
+                .ends_with(path.file_name().unwrap().to_str().unwrap())
+        );
+        assert_eq!(state.workspace_git, None);
+        let review = &state.console.as_ref().unwrap().review;
+        assert!(matches!(review.state, ReviewState::NotLoaded));
+        assert!(review.last_stats.is_none());
+        let status_event = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(
+            matches!(&status_event, TuiEvent::WorkspaceStatusRead { path: read, .. } if read == &path)
+        );
+        state.update(status_event);
+        assert_eq!(
+            state.workspace_git,
+            Some(GitIdentity::Branch("conversation-folder".into()))
+        );
+        state.update(TuiEvent::WorkspaceStatusRead {
+            path: path.join("old"),
+            status: crate::workspace_status::WorkspaceStatus {
+                cwd: "old folder".into(),
+                git: None,
+            },
+        });
+        assert_ne!(state.cwd, "old folder");
+        assert!(state.workspace_git.is_some());
+
+        let subfolder = folder.path().join("other");
+        std::fs::create_dir(&subfolder).unwrap();
+        fixture_snapshot(&mut state);
+        state.update(TuiEvent::WorkspaceFolder {
+            path: subfolder.join(".."),
+        });
+        assert!(state.console.as_ref().unwrap().review.last_stats.is_some());
+        assert_eq!(state.workspace_path, path.display().to_string());
+
+        let console = state.console.as_mut().unwrap();
+        console.details_tab = DetailsTab::Review;
+        with_worker(|| {
+            state.update(TuiEvent::WorkspaceFolder { path: subfolder });
+        });
+        assert!(matches!(
+            state.console.as_ref().unwrap().review.state,
+            ReviewState::Loading
+        ));
+        for _ in 0..2 {
+            state.update(rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap());
+        }
+        assert!(matches!(
+            state.console.as_ref().unwrap().review.state,
+            ReviewState::Ready(_)
+        ));
+    }
+
+    #[test]
+    fn a_review_result_from_the_previous_folder_is_dropped() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut state = crate::test_support::golden_state();
+        state.console = Some(Default::default());
+        fixture_snapshot(&mut state);
+        state.console.as_mut().unwrap().details_tab = crate::console::DetailsTab::Review;
+        let token = 42;
+        state.review_work = Some(token);
+        state.console.as_mut().unwrap().review.pending = Some(token);
+        state.update(TuiEvent::WorkspaceFolder {
+            path: folder.path().to_path_buf(),
+        });
+        state.update(TuiEvent::ReviewLoaded {
+            token,
+            result: Err("previous folder".into()),
+        });
+        assert!(matches!(
+            state.console.as_ref().unwrap().review.state,
+            ReviewState::NotLoaded
+        ));
+        assert!(state.console.as_ref().unwrap().review.last_stats.is_none());
+    }
 
     #[test]
     fn review_refresh_keeps_the_selected_untracked_replacement() {

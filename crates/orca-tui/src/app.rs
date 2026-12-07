@@ -245,17 +245,16 @@ fn run_tui_inner(
             config.history_mode,
             HistoryMode::Resume(_) | HistoryMode::Fork(_)
         );
-    let workspace_status = workspace_status::snapshot(&workspace_root);
     let mut state = AppState::new(
         action_tx.clone(),
         config.app_version.clone(),
         model_name,
-        workspace_status.cwd,
+        workspace_status::display_cwd(&workspace_root),
     );
     state.console_event_tx = Some(event_tx.clone());
-    state.workspace_git = workspace_status.git;
     state.project_path = launch_project_path(&workspace_root);
     state.workspace_path = workspace_root.display().to_string();
+    workspace_status::read_on_worker(workspace_root.clone(), event_tx.clone());
     // `cli::run_attached` is the one caller that passes a daemon to attach to.
     state.attached_session = remote.is_some();
     if !state.attached_session {

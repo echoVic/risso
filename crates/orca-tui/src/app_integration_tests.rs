@@ -4437,6 +4437,121 @@ fn session_preflight_failure_preserves_previous_runtime_and_projection() {
 }
 
 #[test]
+fn an_installed_thread_reports_its_folder() {
+    with_orca_home(|_| {
+        let root = tempdir().unwrap();
+        let other = tempdir().unwrap();
+        let local = root.path().canonicalize().unwrap();
+        let saved_folder = other.path().canonicalize().unwrap();
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(saved_folder.clone());
+        let mut source = HostedTuiHarness::start(config.clone(), None);
+        source.send(UserAction::Submit(
+            "Save this conversation".into(),
+            Default::default(),
+        ));
+        let folder_event = |harness: &HostedTuiHarness| {
+            let event = harness.recv_until(|event| {
+                matches!(
+                    event,
+                    TuiEvent::WorkspaceFolder { .. }
+                        | TuiEvent::OperationRejected(_)
+                        | TuiEvent::MentionRuntimeReady(_)
+                )
+            });
+            let TuiEvent::WorkspaceFolder { path } = event else {
+                panic!("expected the installed folder before runtime readiness");
+            };
+            path.canonicalize().unwrap()
+        };
+        assert_eq!(folder_event(&source), saved_folder);
+        let ready = source.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_)));
+        let TuiEvent::MentionRuntimeReady(thread) = ready else {
+            unreachable!()
+        };
+        let saved_id = thread.session_id().unwrap().to_owned();
+        source.recv_until(|event| matches!(event, TuiEvent::SessionCompleted { .. }));
+        source.shutdown();
+
+        config.cwd = Some(local.clone());
+        config.history_mode = HistoryMode::Resume(saved_id.clone());
+        let mut startup_resume = HostedTuiHarness::start(config.clone(), None);
+        assert_eq!(folder_event(&startup_resume), saved_folder);
+        startup_resume.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_)));
+        startup_resume.shutdown();
+
+        config.history_mode = HistoryMode::Record;
+        let mut current = HostedTuiHarness::start(config, None);
+        current.send(UserAction::NewSession);
+        assert_eq!(folder_event(&current), local);
+        current.recv_until(|event| matches!(event, TuiEvent::NewSessionStarted));
+
+        current.send(UserAction::ForkSavedSession {
+            session_id: saved_id.clone(),
+        });
+        assert_eq!(folder_event(&current), saved_folder);
+        current.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_)));
+
+        current.send(UserAction::ResumeSavedSession {
+            session_id: saved_id,
+        });
+        assert_eq!(folder_event(&current), saved_folder);
+        current.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_)));
+
+        current.send(UserAction::ForkCurrentSession { title: None });
+        assert_eq!(folder_event(&current), saved_folder);
+        current.recv_until(|event| matches!(event, TuiEvent::MentionRuntimeReady(_)));
+
+        current.send(UserAction::NewSession);
+        assert_eq!(folder_event(&current), saved_folder);
+        current.shutdown();
+    });
+}
+
+#[test]
+fn resuming_a_conversation_whose_folder_is_gone_is_refused() {
+    with_orca_home(|home| {
+        let root = tempdir().unwrap();
+        let missing = root.path().join("removed-worktree");
+        let meta = history::create_meta(&missing, "mock", None, "Removed worktree");
+        let saved_id = meta.session_id.clone();
+        history::SessionWriter::start_from_meta(meta).unwrap();
+
+        let mut config = test_config(HistoryMode::Record);
+        config.cwd = Some(home.to_path_buf());
+        let mut current = AttachedHostedTuiHarness::start(config);
+        current.send(UserAction::NewSession);
+        current.recv_until(|event| matches!(event, TuiEvent::NewSessionStarted));
+        let attachment = current.state.active_session_attachment;
+        let current_id = current.state.current_session_id().map(str::to_owned);
+        assert!(current_id.is_some());
+        for action in [
+            UserAction::ResumeSavedSession {
+                session_id: saved_id.clone(),
+            },
+            UserAction::ForkSavedSession {
+                session_id: saved_id.clone(),
+            },
+        ] {
+            current.send(action);
+            let event = current.recv_until(|event| {
+                matches!(
+                    event,
+                    TuiEvent::OperationRejected(_) | TuiEvent::SessionProjectionReset(_)
+                )
+            });
+            assert!(
+                matches!(event, TuiEvent::OperationRejected(ref message)
+                if message == &format!("This conversation's folder no longer exists: {}", missing.display())),
+                "{event:?}"
+            );
+            assert_eq!(current.state.active_session_attachment, attachment);
+            assert_eq!(current.state.current_session_id(), current_id.as_deref());
+        }
+    });
+}
+
+#[test]
 fn hosted_tui_fork_preserves_source_and_projects_copied_history() {
     with_orca_home(|_| {
         let mut harness = HostedTuiHarness::start(test_config(HistoryMode::Record), None);
@@ -6394,9 +6509,21 @@ fn resumed_uuid_session_emits_typed_history_before_accepting_initial_turn() {
         let source_transcript = history::load_session("latest").unwrap();
         let session_id = source_transcript.meta.session_id;
         let source_title = source_transcript.meta.title;
+        let source_folder = Path::new(&source_transcript.meta.cwd)
+            .canonicalize()
+            .unwrap();
 
         let mut harness =
             HostedTuiHarness::start(test_config(HistoryMode::Resume(session_id.clone())), None);
+        let event = harness
+            .event_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("workspace folder event");
+        let TuiEvent::WorkspaceFolder { path } = event else {
+            panic!("expected the saved folder before typed history");
+        };
+        assert_eq!(path.canonicalize().unwrap(), source_folder);
+
         let event = harness
             .event_rx
             .recv_timeout(Duration::from_secs(10))

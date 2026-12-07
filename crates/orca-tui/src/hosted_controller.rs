@@ -8,7 +8,6 @@ use crossbeam_channel as mpsc;
 use orca_core::config::{HistoryMode, RunConfig};
 use orca_runtime::history;
 use orca_runtime::runtime_host::{RuntimeHostHandle, RuntimeThreadHandle};
-use orca_runtime::surface::RuntimeSurfaceHostHandle;
 
 use crate::attachment_routing::{AttachmentRouting, spawn_attached_event_sender_with_routing};
 use crate::background_tasks::{HostedTaskAction, handle_hosted_task_action};
@@ -251,27 +250,24 @@ fn resume_startup_conversation(
     control: &TuiSurfaceTaskControl,
 ) {
     let cfg = config.lock().unwrap().clone();
-    let selector = match &cfg.history_mode {
-        HistoryMode::Resume(selector)
-        | HistoryMode::ResumeAt { selector, .. }
-        | HistoryMode::Fork(selector) => selector,
-        HistoryMode::Record | HistoryMode::Disabled => unreachable!(),
-    };
     let thread_was_missing = thread.is_none();
-    let result = RuntimeSurfaceHostHandle::load_saved_session(selector)
-        .map(|transcript| transcript.meta.title)
-        .map_err(|error| format!("failed to load saved session metadata: {error}"))
-        .and_then(|title| {
-            ensure_hosted_thread(thread, host, config, preloaded, &title, event_tx, control)
-        })
-        .and_then(|_| {
-            emit_typed_history_snapshot(
-                thread.as_ref().expect("startup hosted thread"),
-                &cfg.history_mode,
-                None,
-                event_tx,
-            )
-        });
+    let result = ensure_hosted_thread(
+        thread,
+        host,
+        config,
+        preloaded,
+        "Resumed conversation",
+        event_tx,
+        control,
+    )
+    .and_then(|_| {
+        emit_typed_history_snapshot(
+            thread.as_ref().expect("startup hosted thread"),
+            &cfg.history_mode,
+            None,
+            event_tx,
+        )
+    });
     if let Err(error) = result {
         // What the user sends next starts a new conversation, instead of
         // trying the one that could not be opened again.

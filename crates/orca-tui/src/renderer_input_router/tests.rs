@@ -1595,6 +1595,19 @@ fn the_console_resumes_a_conversation_from_an_orca_worktree() {
 }
 
 #[test]
+fn threads_search_names_the_current_worktree_folder() {
+    let mut fixture = console_threads_fixture();
+    fixture.state.project_path = "/app".into();
+    fixture.state.workspace_path = "/app/.orca/worktrees/demo".into();
+    fixture
+        .state
+        .replace_session_identity_for_test(None, Some("Current worktree conversation".into()));
+    crate::console::actions::set_threads_query(&mut fixture.state, "Current worktree".into());
+    let frame = draw_surface_fixture(&mut fixture, 160, 40);
+    assert!(frame.contains("just now · worktree demo"), "{frame}");
+}
+
+#[test]
 fn threads_and_sessions_rows_name_the_worktree() {
     use crate::session_catalog::SessionCatalog;
 
@@ -8759,7 +8772,7 @@ fn top_bar_shows_the_pricing_window_cache_and_context() {
         fixture.state.console.as_mut().unwrap().clock = Some(now);
         let frame = draw_surface_fixture(&mut fixture, 160, 40);
         let line = frame.lines().next().unwrap();
-        assert!(line.starts_with("demo-app · git:main"), "{line}");
+        assert!(line.starts_with("demo-app  git:main ▾"), "{line}");
         assert!(
             line.ends_with(&format!(
                 "Running · deepseek-flash · $0.13 · cache 25% · ctx 25% · {pricing}"
@@ -8806,7 +8819,7 @@ fn top_bar_omits_diff_stats_until_review_loads() {
     let line = frame.lines().next().unwrap();
     assert_eq!(
         line.split("Idle").next().unwrap().trim_end(),
-        "demo-app · git:main"
+        "demo-app  git:main ▾"
     );
 }
 

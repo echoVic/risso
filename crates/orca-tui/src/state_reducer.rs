@@ -1,5 +1,6 @@
 //! Event reduction for the TUI state machine.
 
+use std::path::Path;
 use std::time::Instant;
 
 use orca_core::approval_types::ApprovalMode;
@@ -318,6 +319,30 @@ impl AppState {
             TuiEvent::SessionAttachmentActivated
             | TuiEvent::SurfaceRequestSettled(_)
             | TuiEvent::OperationReleased => {}
+            TuiEvent::WorkspaceFolder { path } => {
+                let current = Path::new(&self.workspace_path);
+                let same_folder = current == path
+                    || current
+                        .canonicalize()
+                        .ok()
+                        .zip(path.canonicalize().ok())
+                        .is_some_and(|(current, next)| current == next);
+                if !same_folder {
+                    self.workspace_path = path.display().to_string();
+                    self.cwd = crate::workspace_status::display_cwd(&path);
+                    self.workspace_git = None;
+                    crate::console::review::workspace_changed(self);
+                    if let Some(events) = self.console_event_tx.clone() {
+                        crate::workspace_status::read_on_worker(path, events);
+                    }
+                }
+            }
+            TuiEvent::WorkspaceStatusRead { path, status } => {
+                if Path::new(&self.workspace_path) == path {
+                    self.cwd = status.cwd;
+                    self.workspace_git = status.git;
+                }
+            }
             TuiEvent::SideConversationChanged {
                 active,
                 available,

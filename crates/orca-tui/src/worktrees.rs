@@ -8,6 +8,10 @@ pub(crate) struct OrcaWorktreePlace {
     pub(crate) rest: PathBuf,
 }
 
+pub(crate) fn format_worktree_label(name: &str) -> String {
+    format!("worktree {}", crate::command_surface::single_line(name))
+}
+
 pub(crate) fn orca_worktree_of(path: &Path) -> Option<OrcaWorktreePlace> {
     let mut root = PathBuf::new();
     let mut components = path.components().peekable();

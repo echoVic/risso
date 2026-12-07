@@ -108,6 +108,21 @@ impl RendererRuntimeEventOwner {
             let _ = sender.send(notice);
         }
         match tui_event {
+            TuiEvent::WorkspaceFolder { path } => {
+                let previous = state.workspace_path.clone();
+                state.update(TuiEvent::WorkspaceFolder { path: path.clone() });
+                if state.workspace_path != previous {
+                    match orca_runtime::config_for_folder(config, &path) {
+                        Ok(next) => *config = next,
+                        Err(_) => {
+                            // The folder may have disappeared since the thread was installed.
+                            config.cwd = Some(path);
+                            config.runtime_workspace_roots = None;
+                            config.tools.workspace_read_root = None;
+                        }
+                    }
+                }
+            }
             // The wait for the history of the conversation resumed at launch
             // ends when it loads, and when a new conversation takes its place
             // (`/new`): there is no history to wait for then, and none will
@@ -378,6 +393,7 @@ impl RendererRuntimeEventOwner {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
 
     use crossbeam_channel as mpsc;
     use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
@@ -430,6 +446,87 @@ pub(crate) mod tests {
             height: 1,
             source_name: None,
         }
+    }
+
+    #[test]
+    fn mention_search_follows_the_conversation_folder() {
+        let local = tempfile::tempdir().unwrap();
+        let worktree = tempfile::tempdir().unwrap();
+        std::fs::write(local.path().join("local-only.rs"), "").unwrap();
+        std::fs::write(worktree.path().join("worktree-only.rs"), "").unwrap();
+        let (events, results) = mpsc::unbounded();
+        let mut renderer = RendererRuntimeEventOwner::new(
+            MentionSearchManager::new(local.path().into(), events),
+            None,
+        );
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(local.path().into());
+        config.runtime_workspace_roots = Some(vec![local.path().into()]);
+        let (action_tx, _actions) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".into(),
+            "mock".into(),
+            local.path().display().to_string(),
+        );
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text("@", &vim, &theme);
+        let query = textarea.clone();
+        let mut presentation = presentation();
+        let pending = bridge::PendingWorkflowNotifications::new();
+        let mut handle = |renderer: &mut RendererRuntimeEventOwner,
+                          state: &mut AppState,
+                          config: &mut RunConfig,
+                          event| {
+            renderer.handle(
+                event,
+                state,
+                config,
+                &action_tx,
+                &pending,
+                &mut textarea,
+                &mut vim,
+                &theme,
+                &mut presentation,
+            );
+        };
+        handle(
+            &mut renderer,
+            &mut state,
+            &mut config,
+            TuiEvent::WorkspaceFolder {
+                path: worktree.path().into(),
+            },
+        );
+        assert_eq!(
+            config.cwd.as_deref(),
+            Some(worktree.path().canonicalize().unwrap().as_path())
+        );
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            renderer.sync_composer(&config, worktree.path(), &mut state, &query, Instant::now());
+            if let Ok(event) = results.recv_timeout(std::time::Duration::from_millis(20)) {
+                handle(&mut renderer, &mut state, &mut config, event);
+            }
+            if state
+                .mention
+                .candidates
+                .iter()
+                .any(|candidate| candidate.display == "worktree-only.rs")
+            {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the worktree file was not found");
+        }
+        assert!(
+            state
+                .mention
+                .candidates
+                .iter()
+                .all(|candidate| candidate.display != "local-only.rs")
+        );
+        renderer.shutdown();
     }
 
     #[test]

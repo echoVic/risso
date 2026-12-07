@@ -12,6 +12,11 @@ use ratatui::layout::Rect;
 
 use crate::types::AppState;
 
+fn current_worktree_label(state: &AppState) -> Option<String> {
+    let place = crate::worktrees::orca_worktree_of(std::path::Path::new(&state.workspace_path))?;
+    Some(crate::worktrees::format_worktree_label(&place.name))
+}
+
 /// The console requires at least 100 columns and 24 rows.
 pub(crate) const CONSOLE_TOO_SMALL: &str = "The console needs at least 100 columns and 24 rows.";
 

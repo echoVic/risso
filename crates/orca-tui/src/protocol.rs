@@ -3,6 +3,8 @@
 //! These values are deliberately kept separate from [`crate::types::AppState`].
 //! Producers and consumers import the protocol owner directly.
 
+use std::path::PathBuf;
+
 use orca_core::approval_types::ApprovalMode;
 use orca_core::cancel::OperationId;
 use orca_core::mcp_types::McpServerConfig;
@@ -616,6 +618,13 @@ pub enum TuiEvent {
     },
     AcpMetricsUpdated(AcpMetricsSnapshot),
     NewSessionStarted,
+    WorkspaceFolder {
+        path: PathBuf,
+    },
+    WorkspaceStatusRead {
+        path: PathBuf,
+        status: crate::workspace_status::WorkspaceStatus,
+    },
     SessionProjectionReset(Box<crate::surface_projection::SurfaceProjectionState>),
     ReturnedMainProjection(
         Box<crate::surface_projection::SurfaceProjectionState>,

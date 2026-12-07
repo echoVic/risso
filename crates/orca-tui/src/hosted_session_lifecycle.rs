@@ -1,5 +1,6 @@
 //! Hosted session start, replacement, Goal recovery, preflight, and reaping ownership.
 
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,6 +26,31 @@ use crate::protocol::SessionAttachmentId;
 use crate::protocol::TuiEvent;
 use crate::surface_actions::{TuiHostActions, TuiSurfaceActions};
 use crate::surface_projection::{SessionProjectionPresentation, SurfaceProjectionState};
+
+fn report_workspace_folder(config: &Mutex<RunConfig>, event_tx: &mpsc::Sender<TuiEvent>) {
+    let path = crate::workspace_config::syntax_workspace_root(&config.lock().unwrap());
+    let _ = event_tx.send(TuiEvent::WorkspaceFolder { path });
+}
+
+fn missing_conversation_folder(path: &Path) -> String {
+    format!(
+        "This conversation's folder no longer exists: {}",
+        crate::display_text::path_for_display(path)
+    )
+}
+
+fn config_for_saved_folder(config: &RunConfig, cwd: &str) -> Result<RunConfig, String> {
+    let folder = Path::new(cwd);
+    orca_runtime::config_for_folder(config, folder).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+            missing_conversation_folder(folder)
+        }
+        _ => format!(
+            "Could not open this conversation's folder: {} ({error})",
+            crate::display_text::path_for_display(folder)
+        ),
+    })
+}
 
 pub(crate) fn config_for_attachment(
     config: &Mutex<RunConfig>,
@@ -59,17 +85,30 @@ pub(crate) fn ensure_hosted_thread(
 ) -> Result<(), String> {
     if thread.is_none() {
         let mut next_config = config_for_attachment(config, control);
-        let request = offer_prestarted_mcp(
-            RuntimeThreadStartRequest::new(next_config.clone(), title),
-            control,
-            &next_config.mcp_servers,
-        );
         #[cfg(test)]
-        let request = if let Some(transcript) = _preloaded.lock().unwrap().clone() {
-            request.with_preloaded(transcript)
-        } else {
-            request
+        let preloaded = _preloaded.lock().unwrap().clone();
+        #[cfg(not(test))]
+        let preloaded = None;
+        let (title, preloaded) = match &next_config.history_mode {
+            HistoryMode::Resume(selector)
+            | HistoryMode::ResumeAt { selector, .. }
+            | HistoryMode::Fork(selector)
+                if preloaded.is_none() =>
+            {
+                let transcript =
+                    RuntimeSurfaceHostHandle::load_saved_session(selector).map_err(|error| {
+                        format!("failed to initialize conversation history: {error}")
+                    })?;
+                next_config = config_for_saved_folder(&next_config, &transcript.meta.cwd)?;
+                (transcript.meta.title.clone(), Some(transcript))
+            }
+            _ => (title.to_owned(), preloaded),
         };
+        let mut request = RuntimeThreadStartRequest::new(next_config.clone(), title);
+        if let Some(transcript) = preloaded {
+            request = request.with_preloaded(transcript);
+        }
+        let request = offer_prestarted_mcp(request, control, &next_config.mcp_servers);
         let started = host
             .start_thread_with_request(request)
             .map_err(|error| format!("failed to initialize conversation history: {error}"))?;
@@ -108,6 +147,7 @@ pub(crate) fn ensure_hosted_thread(
             }
             *thread = Some(started);
         });
+        report_workspace_folder(config, event_tx);
     }
     Ok(())
 }
@@ -316,6 +356,11 @@ pub(crate) fn start_forked_hosted_session(
     let mode = HistoryMode::Fork(source_id);
     let fork_title = title.unwrap_or_else(|| "Forked conversation".to_string());
     let mut next_config = config_for_attachment(config, control);
+    if let Some(cwd) = &next_config.cwd
+        && !cwd.is_dir()
+    {
+        return Err(missing_conversation_folder(cwd));
+    }
     next_config.history_mode = mode.clone();
     next_config.prompt.clear();
     next_config.show_session_picker = false;
@@ -369,7 +414,10 @@ pub(crate) fn switch_saved_hosted_session(
         HistoryMode::Fork(_) => format!("Fork of {}", transcript.meta.title),
         HistoryMode::Record | HistoryMode::Disabled => unreachable!(),
     });
-    let mut next_config = config_for_attachment(config, control);
+    let mut next_config = config_for_saved_folder(
+        &config_for_attachment(config, control),
+        &transcript.meta.cwd,
+    )?;
     next_config.history_mode = mode.clone();
     next_config.prompt.clear();
     next_config.show_session_picker = false;
@@ -483,6 +531,7 @@ pub(crate) fn handle_hosted_session_action(
                     Some(attachment_routing),
                 );
                 let _ = event_tx.send(TuiEvent::SessionProjectionReset(Box::new(projection)));
+                report_workspace_folder(config, event_tx);
                 announce_runtime_ready(
                     thread.as_ref().expect("new hosted thread"),
                     event_tx,
@@ -512,6 +561,7 @@ pub(crate) fn handle_hosted_session_action(
                     Some(attachment_routing),
                 );
                 let _ = event_tx.send(TuiEvent::SessionProjectionReset(Box::new(projection)));
+                report_workspace_folder(config, event_tx);
                 if let Some(runtime_thread) = thread.as_ref() {
                     if let Err(error) = emit_typed_history_snapshot(
                         runtime_thread,
@@ -586,6 +636,7 @@ pub(crate) fn handle_hosted_session_action(
                     if let Some(runtime_thread) = thread.as_ref() {
                         let _ =
                             event_tx.send(TuiEvent::SessionProjectionReset(Box::new(projection)));
+                        report_workspace_folder(config, event_tx);
                         if let Err(error) =
                             emit_typed_history_snapshot(runtime_thread, &mode, None, event_tx)
                         {
@@ -625,6 +676,7 @@ pub(crate) fn handle_hosted_session_action(
                     if let Some(runtime_thread) = thread.as_ref() {
                         let _ =
                             event_tx.send(TuiEvent::SessionProjectionReset(Box::new(projection)));
+                        report_workspace_folder(config, event_tx);
                         if let Err(error) = emit_typed_history_snapshot(
                             runtime_thread,
                             &mode,
@@ -755,7 +807,16 @@ pub(crate) fn resume_latest_active_goal_hosted(
             return;
         }
     };
-    let mut cfg = config_for_attachment(config, control);
+    let mut cfg = match config_for_saved_folder(
+        &config_for_attachment(config, control),
+        &transcript.meta.cwd,
+    ) {
+        Ok(config) => config,
+        Err(error) => {
+            let _ = event_tx.send(TuiEvent::Error(error));
+            return;
+        }
+    };
     cfg.history_mode = HistoryMode::Resume(goal.session_id.clone());
     let request = offer_prestarted_mcp(
         RuntimeThreadStartRequest::new(cfg.clone(), &goal.objective).with_preloaded(transcript),
@@ -805,6 +866,7 @@ pub(crate) fn resume_latest_active_goal_hosted(
         let _ = event_tx.send(TuiEvent::Error(error));
         return;
     }
+    report_workspace_folder(config, event_tx);
     // This thread is not announced (`announce_runtime_ready`), which would
     // hand it the MCP servers that started with the TUI: it takes them here.
     control.hand_over_prestart_mcp(thread.as_ref().expect("restored goal thread"));

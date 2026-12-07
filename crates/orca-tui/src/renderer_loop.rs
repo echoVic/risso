@@ -254,7 +254,13 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                 crate::console::review::editor_finished(state, result);
                 frame.resume(terminal, presentation)?;
             }
-            runtime.sync_composer(config, workspace_root, state, textarea, Instant::now());
+            runtime.sync_composer(
+                config,
+                config.cwd.as_deref().unwrap_or(workspace_root),
+                state,
+                textarea,
+                Instant::now(),
+            );
             if let Some(code) = iteration.exit_code {
                 return Ok(code);
             }

@@ -463,7 +463,11 @@ fn search_result_lines(
         ThreadRow::Current { .. } => (
             current_title(),
             true,
-            project_and_time(Path::new(&state.project_path), now, None),
+            project_and_time(
+                Path::new(&state.project_path),
+                now,
+                super::current_worktree_label(state),
+            ),
         ),
         ThreadRow::Session { summary, current } => {
             let catalog = threads.visible_catalog();

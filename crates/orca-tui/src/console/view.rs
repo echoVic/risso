@@ -146,20 +146,33 @@ pub(crate) fn render_console(
 
 fn top_bar(state: &AppState, theme: &Theme, width: u16, now: DateTime<Utc>) -> Line<'static> {
     const LABEL_WIDTH: usize = 24;
-    let basename = Path::new(&state.workspace_path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(&state.workspace_path);
-    let label = |text: &str| {
-        chrome::truncate_renderer_width(&crate::command_surface::single_line(text), LABEL_WIDTH)
+    let project = crate::worktrees::project_folder_of(Path::new(&state.workspace_path));
+    let basename = project.file_name().map_or_else(
+        || crate::display_text::path_for_display(&project),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let label = |text: &str, width| {
+        chrome::truncate_renderer_width(&crate::command_surface::single_line(text), width)
     };
     let mut left = vec![Span::styled(
-        label(basename),
+        label(&basename, LABEL_WIDTH),
         theme.accent_style().add_modifier(Modifier::BOLD),
     )];
-    if let Some(git) = state.workspace_git.as_ref().map(GitIdentity::label) {
-        left.push(Span::styled(label(&git), theme.muted_style()));
-    }
+    let location = super::current_worktree_label(state)
+        .or_else(|| state.workspace_git.as_ref().map(GitIdentity::label));
+    let first_separator = if let Some(location) = location {
+        left.push(Span::styled(
+            format!(
+                "{} {}",
+                label(&location, LABEL_WIDTH),
+                chrome::TREE_EXPANDED.trim_end()
+            ),
+            theme.muted_style(),
+        ));
+        "  "
+    } else {
+        HINT_SEPARATOR
+    };
     if let Some((insertions, deletions, partial)) = state
         .console
         .as_ref()
@@ -223,7 +236,7 @@ fn top_bar(state: &AppState, theme: &Theme, width: u16, now: DateTime<Utc>) -> L
         Span::styled("Off-peak · half price", Style::default().fg(theme.success))
     };
     right.push((pricing, None));
-    chrome::top_bar_line(theme, left, right, width)
+    chrome::top_bar_line(theme, left, right, width, first_separator)
 }
 
 pub(crate) fn render_option_row(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
@@ -232,8 +245,9 @@ pub(crate) fn render_option_row(frame: &mut Frame, area: Rect, state: &AppState,
     } else {
         ""
     };
+    let location = super::current_worktree_label(state).unwrap_or_else(|| "local".into());
     let options = format!(
-        "{}{HINT_SEPARATOR}{}{HINT_SEPARATOR}{mode_key}{}{HINT_SEPARATOR}local",
+        "{}{HINT_SEPARATOR}{}{HINT_SEPARATOR}{mode_key}{}{HINT_SEPARATOR}{location}",
         displayed_model_name(&state.model_name),
         state.reasoning_effort.as_str(),
         state.approval_mode.as_str()
@@ -290,6 +304,62 @@ mod tests {
     use super::*;
     use orca_core::config::ThemeName;
     use ratatui::{Terminal, backend::TestBackend};
+
+    fn location_state() -> AppState {
+        let mut state = crate::test_support::golden_state();
+        state.project_path = "/dev/orca".into();
+        state.workspace_path = state.project_path.clone();
+        state.workspace_git = Some(GitIdentity::Branch("main".into()));
+        state.console = Some(Default::default());
+        state
+    }
+
+    #[test]
+    fn the_option_row_and_top_bar_name_the_location() {
+        let mut state = location_state();
+        let local = crate::test_support::frame_string(&mut state, 160, 40);
+        assert!(local.starts_with("orca  git:main ▾"), "{local}");
+        assert!(local.contains(" · local"), "{local}");
+
+        state.workspace_path = "/dev/orca/.orca/worktrees/wt-1207-abcd".into();
+        state.workspace_git = Some(GitIdentity::Branch("orca/wt-1207-abcd".into()));
+        let worktree = crate::test_support::frame_string(&mut state, 160, 40);
+        assert!(
+            worktree.starts_with("orca  worktree wt-1207-abcd ▾"),
+            "{worktree}"
+        );
+        assert!(worktree.contains(" · worktree wt-1207-abcd"), "{worktree}");
+    }
+
+    #[test]
+    fn the_top_bar_names_the_project_of_a_conversation_from_another_project() {
+        let mut state = location_state();
+        state.workspace_path = "/elsewhere/other-project".into();
+        let theme = Theme::named(ThemeName::Dark);
+        let now = rates::off_peak_instant();
+        assert!(
+            top_bar(&state, &theme, 160, now)
+                .to_string()
+                .starts_with("other-project  git:main ▾")
+        );
+        state.workspace_path =
+            "/elsewhere/other-project/.orca/worktrees/wt-1207-abcd/packages/終端".into();
+        assert!(
+            top_bar(&state, &theme, 160, now)
+                .to_string()
+                .starts_with("終端  worktree wt-1207-abcd ▾")
+        );
+    }
+
+    #[test]
+    fn golden_console_worktree() {
+        let mut state = location_state();
+        state.workspace_path = "/dev/orca/.orca/worktrees/wt-1207-abcd".into();
+        state.cwd = state.workspace_path.clone();
+        state.workspace_git = Some(GitIdentity::Branch("orca/wt-1207-abcd".into()));
+        let frame = crate::test_support::frame_string(&mut state, 160, 40);
+        crate::test_support::assert_golden("console-worktree-160x40", &frame);
+    }
 
     #[test]
     fn golden_console_skeleton() {

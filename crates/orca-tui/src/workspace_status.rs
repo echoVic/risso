@@ -6,6 +6,7 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::display_text::{path_for_display, truncate_to_display_width};
 use crate::git_command::{GitCommandResult, run_git};
+use crate::protocol::TuiEvent;
 
 const GIT_TIMEOUT: Duration = Duration::from_millis(500);
 const GIT_RETAINED_BYTES_PER_STREAM: usize = 2 * 1024;
@@ -17,7 +18,7 @@ pub(crate) enum GitIdentity {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct WorkspaceStatus {
+pub struct WorkspaceStatus {
     pub(crate) cwd: String,
     pub(crate) git: Option<GitIdentity>,
 }
@@ -69,8 +70,12 @@ pub(crate) fn compact_cwd(cwd: &str, max_width: usize) -> String {
     truncate_to_display_width(basename, max_width)
 }
 
-fn display_cwd(workspace: &Path, home: Option<&Path>) -> String {
-    display_cwd_with(workspace, home, std::path::MAIN_SEPARATOR)
+pub(crate) fn display_cwd(workspace: &Path) -> String {
+    display_cwd_with(
+        workspace,
+        dirs::home_dir().as_deref(),
+        std::path::MAIN_SEPARATOR,
+    )
 }
 
 fn display_cwd_with(workspace: &Path, home: Option<&Path>, separator: char) -> String {
@@ -140,7 +145,7 @@ fn valid_single_line(output: &GitCommandResult) -> Option<String> {
 
 pub(crate) fn snapshot(workspace: &Path) -> WorkspaceStatus {
     WorkspaceStatus {
-        cwd: display_cwd(workspace, dirs::home_dir().as_deref()),
+        cwd: display_cwd(workspace),
         git: discover_git_identity(workspace, |cwd, args| {
             run_git(
                 cwd,
@@ -151,6 +156,15 @@ pub(crate) fn snapshot(workspace: &Path) -> WorkspaceStatus {
             )
         }),
     }
+}
+
+pub(crate) fn read_on_worker(path: PathBuf, events: crossbeam_channel::Sender<TuiEvent>) {
+    let _ = std::thread::Builder::new()
+        .name("orca-tui-workspace-status".into())
+        .spawn(move || {
+            let status = snapshot(&path);
+            let _ = events.send(TuiEvent::WorkspaceStatusRead { path, status });
+        });
 }
 
 #[cfg(test)]
@@ -174,21 +188,27 @@ mod tests {
             "~/work/project"
         );
         assert_eq!(
-            display_cwd(
+            display_cwd_with(
                 std::env::temp_dir().join("work").as_path(),
                 Some(std::env::temp_dir().as_path()),
+                std::path::MAIN_SEPARATOR,
             ),
             format!("~{}work", std::path::MAIN_SEPARATOR)
         );
         assert_eq!(
-            display_cwd(
+            display_cwd_with(
                 Path::new("/Users/alice-other/project"),
                 Some(Path::new("/Users/alice")),
+                std::path::MAIN_SEPARATOR,
             ),
             "/Users/alice-other/project"
         );
         assert_eq!(
-            display_cwd(Path::new("/Users/alice"), Some(Path::new("/Users/alice"))),
+            display_cwd_with(
+                Path::new("/Users/alice"),
+                Some(Path::new("/Users/alice")),
+                std::path::MAIN_SEPARATOR,
+            ),
             "~"
         );
     }
@@ -196,7 +216,11 @@ mod tests {
     #[test]
     fn display_cwd_replaces_control_characters_without_changing_components() {
         assert_eq!(
-            display_cwd(Path::new("/tmp/line\nbreak"), None),
+            display_cwd_with(
+                Path::new("/tmp/line\nbreak"),
+                None,
+                std::path::MAIN_SEPARATOR
+            ),
             "/tmp/line break"
         );
     }

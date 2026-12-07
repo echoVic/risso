@@ -64,7 +64,7 @@ pub(crate) fn run_git_read(
     index: Option<&Path>,
     should_cancel: impl Fn() -> bool,
 ) -> io::Result<GitCommandResult> {
-    let mut command = git_command(workspace, args);
+    let mut command = git_command(workspace, args)?;
     command.env("GIT_OPTIONAL_LOCKS", "0");
     if let Some(index) = index {
         set_git_index_file(&mut command, index)?;
@@ -225,7 +225,7 @@ fn run_git_write_inner(
             )
         }
     };
-    let mut command = git_command(workspace, &args);
+    let mut command = git_command(workspace, &args)?;
     if let Some(index) = index {
         set_git_index_file(&mut command, index)?;
     }
@@ -330,7 +330,19 @@ fn run_git_write_inner(
     Ok(output)
 }
 
-fn git_command(workspace: &Path, args: &[&str]) -> Command {
+fn git_command(workspace: &Path, args: &[&str]) -> io::Result<Command> {
+    #[cfg(windows)]
+    let ordinary = workspace
+        .to_str()
+        .and_then(|path| orca_platform::fs::ordinary_windows_path(path).ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "The workspace path is too long or unusable by Git on Windows.",
+            )
+        })?;
+    #[cfg(windows)]
+    let workspace = Path::new(ordinary.as_ref());
     let mut command = Command::new("git");
     command
         .current_dir(workspace)
@@ -340,7 +352,7 @@ fn git_command(workspace: &Path, args: &[&str]) -> Command {
     for name in GIT_LOCAL_ENV {
         command.env_remove(name);
     }
-    command
+    Ok(command)
 }
 
 fn set_git_index_file(command: &mut Command, index: &Path) -> io::Result<()> {
