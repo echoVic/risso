@@ -1097,6 +1097,19 @@ mod tests {
         (code, String::from_utf8(out).unwrap())
     }
 
+    struct GuidanceShapeCoverage(Vec<&'static str>);
+
+    impl Drop for GuidanceShapeCoverage {
+        fn drop(&mut self) {
+            for shape in ["file", "compatibility-link", "older-data"] {
+                assert!(
+                    self.0.contains(&shape),
+                    "the shape loop ended before checking {shape}"
+                );
+            }
+        }
+    }
+
     #[cfg(unix)]
     fn incomplete_merge_with_private_subdirectory(winner: merge::MergeWinner) -> tempfile::TempDir {
         use std::os::unix::fs::PermissionsExt;
@@ -1382,6 +1395,7 @@ mod tests {
     #[test]
     fn incomplete_guidance_distinguishes_old_data_obstructions_and_the_compatibility_link() {
         let command = orca_core::brand::launched_command_name();
+        let mut covered_shapes = GuidanceShapeCoverage(Vec::new());
         for (shape, expected) in [
             ("file", "clear the obstruction at ~/.orca".into()),
             ("foreign-link", "clear the obstruction at ~/.orca".into()),
@@ -1420,6 +1434,7 @@ mod tests {
                 );
                 assert!(text.contains(&expected), "{shape}: {text}");
             }
+            covered_shapes.0.push(shape);
         }
 
         let account = account();
