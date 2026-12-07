@@ -13,6 +13,7 @@
 //! with `test-utils` while running under cargo or nextest.
 
 use std::cell::RefCell;
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 /// The environment variable that names the Risso home. `ORCA_HOME` is still
@@ -65,14 +66,22 @@ pub fn orca_home() -> Option<PathBuf> {
         .or_else(default_orca_home)
 }
 
-/// `RISSO_HOME` or, when unset, `ORCA_HOME`. A blank value names no home:
-/// otherwise it would resolve to the working directory that project files control.
-fn home_from_environment() -> Option<PathBuf> {
-    let value = std::env::var_os(RISSO_HOME_ENV).or_else(|| std::env::var_os(ORCA_HOME_ENV))?;
-    if value.to_str().is_some_and(|text| text.trim().is_empty()) {
-        return None;
+/// Resolve the explicit home override. A set, blank `RISSO_HOME` wins over
+/// `ORCA_HOME` and means that no override is active.
+pub fn home_override_with(
+    get: impl Fn(&str) -> Option<OsString>,
+) -> Option<(&'static str, PathBuf)> {
+    if let Some(value) = get(RISSO_HOME_ENV) {
+        return (!value.to_string_lossy().trim().is_empty())
+            .then(|| (RISSO_HOME_ENV, PathBuf::from(value)));
     }
-    Some(PathBuf::from(value))
+    get(ORCA_HOME_ENV).and_then(|value| {
+        (!value.to_string_lossy().trim().is_empty()).then(|| (ORCA_HOME_ENV, PathBuf::from(value)))
+    })
+}
+
+fn home_from_environment() -> Option<PathBuf> {
+    home_override_with(|name| std::env::var_os(name)).map(|(_, path)| path)
 }
 
 /// `~/.risso` once it exists, or when neither exists. `~/.orca` while only

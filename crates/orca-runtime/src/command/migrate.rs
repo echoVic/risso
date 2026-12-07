@@ -3,11 +3,11 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use chrono::{DateTime, Local, Utc};
 use orca_core::brand::{HOME_DIR_NAME, LEGACY_HOME_DIR_NAME};
-use orca_core::home::{ORCA_HOME_ENV, RISSO_HOME_ENV, default_home_in};
+use orca_core::home::{default_home_in, home_override_with};
 use serde::Deserialize;
 
 use crate::home_migration::{
@@ -81,7 +81,7 @@ fn run_with_io(
     use MigrationDirection::{Forward, Rollback};
     use MigrationStatus::{Conflict, Dismissed, Incomplete, NotNeeded, Pending};
 
-    if let Some((name, home)) = home_override(env) {
+    if let Some((name, home)) = home_override_with(env) {
         if request.rollback {
             if home.join(MARKER_FILE).is_file() {
                 writeln!(out, "Unset {name} before rolling back the default home.")?;
@@ -100,7 +100,8 @@ fn run_with_io(
         } if request.rollback => {
             writeln!(
                 out,
-                "A migration stopped part-way; run `risso migrate` first."
+                "A migration stopped part-way; run `{} migrate` first.",
+                orca_core::brand::launched_command_name()
             )?;
             return Ok(1);
         }
@@ -109,7 +110,11 @@ fn run_with_io(
             if request.rollback && !paths.to.join(MARKER_FILE).is_file() {
                 nothing_to_roll_back(out, account_home, &default_home_in(account_home))?;
             } else {
-                writeln!(out, "Cannot migrate: {HOME_CONFLICT}")?;
+                writeln!(
+                    out,
+                    "Cannot migrate: {}",
+                    conflict_message(account_home, &paths)
+                )?;
             }
             return Ok(1);
         }
@@ -216,8 +221,12 @@ fn run_with_io(
         Err(error) => {
             writeln!(
                 out,
-                "Migration failed: {}",
-                display_error(account_home, &error)
+                "Migration failed: {}\n{}",
+                display_error(account_home, &error),
+                failure_guidance(
+                    account_home,
+                    &home_migration::migration_status_in(account_home, env)
+                )
             )?;
             Ok(1)
         }
@@ -261,7 +270,7 @@ impl Operation {
                 if direction == MigrationDirection::Forward {
                     write!(out, "; link {from} to {to}")?;
                 }
-                writeln!(out)
+                writeln!(out)?;
             }
             Self::Repair => {
                 write!(
@@ -271,9 +280,13 @@ impl Operation {
                 if !linked {
                     write!(out, "; restore the link from {from} to {to}")?;
                 }
-                writeln!(out)
+                writeln!(out)?;
             }
         }
+        for warning in &plan.warnings {
+            writeln!(out, "Warning: {warning}")?;
+        }
+        Ok(())
     }
 
     fn write_report(
@@ -300,7 +313,7 @@ impl Operation {
             }
         }
         if !report.linked_legacy {
-            writeln!(out, "{LINK_MISSING}")?;
+            writeln!(out, "{}", link_missing_message())?;
         }
         Ok(())
     }
@@ -401,10 +414,12 @@ pub fn step_label(step: MigrationStep, account_home: &Path, from: &Path, to: &Pa
     }
 }
 
-const LINK_MISSING: &str = "~/.orca is not linked to ~/.risso, so Orca 0.5.x won't find your data. Resolve the warning above, then run `risso migrate` again.";
-
-pub(crate) const HOME_CONFLICT: &str =
-    "both ~/.orca and ~/.risso exist; Risso uses ~/.risso and leaves ~/.orca untouched";
+fn link_missing_message() -> String {
+    format!(
+        "~/.orca is not linked to ~/.risso, so Orca 0.5.x won't find your data. Resolve the warning above, then run `{} migrate` again.",
+        orca_core::brand::launched_command_name()
+    )
+}
 
 pub(crate) fn default_paths(account_home: &Path) -> MigrationPaths {
     MigrationPaths {
@@ -413,16 +428,41 @@ pub(crate) fn default_paths(account_home: &Path) -> MigrationPaths {
     }
 }
 
-pub(crate) fn home_override(
-    env: &dyn Fn(&str) -> Option<OsString>,
-) -> Option<(&'static str, PathBuf)> {
-    [RISSO_HOME_ENV, ORCA_HOME_ENV]
-        .into_iter()
-        .find_map(|name| {
-            env(name)
-                .filter(|value| !value.is_empty())
-                .map(|value| (name, PathBuf::from(value)))
-        })
+fn conflict_message(account_home: &Path, paths: &MigrationPaths) -> String {
+    format!(
+        "both {} and {} exist; Risso uses {} and leaves {} untouched. With Risso closed, rename {} (for example to {}.bak), run `{} migrate`, then copy back anything you need from the renamed folder.",
+        display_path(account_home, &paths.from),
+        display_path(account_home, &paths.to),
+        display_path(account_home, &paths.to),
+        display_path(account_home, &paths.from),
+        display_path(account_home, &paths.to),
+        display_path(account_home, &paths.to),
+        orca_core::brand::launched_command_name(),
+    )
+}
+
+fn failure_guidance(account_home: &Path, status: &MigrationStatus) -> String {
+    let command = orca_core::brand::launched_command_name();
+    match status {
+        MigrationStatus::Pending(paths) | MigrationStatus::Dismissed(paths) => format!(
+            "Nothing was moved; the old home {} is unchanged. Close programs that use it and try again with `{command} migrate`.",
+            display_path(account_home, &paths.from)
+        ),
+        MigrationStatus::Incomplete {
+            direction: MigrationDirection::Forward,
+            ..
+        } => format!(
+            "Run `{command} migrate` to finish; once it has finished, `{command} migrate --rollback` undoes it."
+        ),
+        MigrationStatus::Incomplete {
+            direction: MigrationDirection::Rollback,
+            ..
+        } => format!("Run `{command} migrate --rollback` to finish the rollback."),
+        MigrationStatus::Conflict(paths) => conflict_message(account_home, paths),
+        MigrationStatus::NotNeeded => {
+            format!("Run `{command} migrate` to inspect the migration state.")
+        }
+    }
 }
 
 /// Shorten a path under the account home to its `~` spelling.
@@ -584,6 +624,7 @@ pub(crate) mod tests {
                 paths: paths.clone(),
                 sessions_to_rewrite: sessions,
                 task_files_to_rewrite: tasks,
+                warnings: Vec::new(),
             };
             for operation in [
                 Operation::Move(MigrationDirection::Forward),
@@ -853,7 +894,10 @@ pub(crate) mod tests {
         write_journal(home.path(), false);
         let (code, text) = invoke(home.path(), request, unexpected_process_list, false, b"");
         assert_eq!(code, 1);
-        assert!(text.contains("run `risso migrate` first"));
+        assert!(text.contains(&format!(
+            "run `{} migrate` first",
+            orca_core::brand::launched_command_name()
+        )));
     }
 
     #[test]
@@ -946,7 +990,7 @@ pub(crate) mod tests {
             text.contains("[2/4] Link ~/.orca to ~/.risso… not done (see the warning above)\n")
         );
         assert!(text.contains("[3/4] Update the session index… ok"));
-        assert!(text.ends_with(&format!("{LINK_MISSING}\n")));
+        assert!(text.ends_with(&format!("{}\n", link_missing_message())));
     }
 
     #[test]

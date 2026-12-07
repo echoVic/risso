@@ -10,8 +10,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use orca_core::brand::{HOME_DIR_NAME, LEGACY_HOME_DIR_NAME, env_var_os_with};
-use orca_core::home::{ORCA_HOME_ENV, RISSO_HOME_ENV};
+use orca_core::brand::{HOME_DIR_NAME, LEGACY_HOME_DIR_NAME};
+use orca_core::home::home_override_with;
 use orca_platform::fs::{AtomicWritePolicy, atomic_write_private, move_file_for_cleanup};
 use serde::{Deserialize, Serialize};
 
@@ -103,6 +103,7 @@ pub struct MigrationPlan {
     pub paths: MigrationPaths,
     pub sessions_to_rewrite: u64,
     pub task_files_to_rewrite: u64,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -128,7 +129,7 @@ impl fmt::Display for MigrationError {
                 path.display()
             ),
             Self::NotMigrated => f.write_str("the Orca home has not been migrated"),
-            Self::Io { step, error } => write!(f, "{step:?}: {error}"),
+            Self::Io { step, error } => write!(f, "{}: {error}", step_label(*step)),
         }
     }
 }
@@ -178,12 +179,7 @@ pub fn migration_status_in(
     account_home: &Path,
     env: &dyn Fn(&str) -> Option<OsString>,
 ) -> MigrationStatus {
-    if env_var_os_with("HOME", |name| match name {
-        RISSO_HOME_ENV | ORCA_HOME_ENV => env(name).filter(|value| !value.is_empty()),
-        _ => None,
-    })
-    .is_some()
-    {
+    if home_override_with(env).is_some() {
         return MigrationStatus::NotNeeded;
     }
     let paths = MigrationPaths::in_account(account_home);
@@ -218,10 +214,12 @@ pub fn plan(paths: &MigrationPaths) -> io::Result<MigrationPlan> {
         Some(metadata) if metadata.is_dir() => &paths.from,
         _ => &paths.to,
     };
+    let (task_files_to_rewrite, warnings) = count_task_files(home, &paths.from, &paths.to)?;
     Ok(MigrationPlan {
         paths: paths.clone(),
         sessions_to_rewrite: count_session_rows(home, &paths.from)?,
-        task_files_to_rewrite: count_task_files(home, &paths.from, &paths.to)?,
+        task_files_to_rewrite,
+        warnings,
     })
 }
 
@@ -367,7 +365,12 @@ fn move_directory(journal: &Journal) -> Result<(), MigrationError> {
         Some(Destination::Entry(entry)) => remove_legacy_link(to, &entry).map_err(map_io)?,
         None => {}
     }
-    fs::rename(from, to).map_err(map_io)?;
+    if let Err(error) = fs::rename(from, to) {
+        if journal.direction == MigrationDirection::Forward {
+            let _ = fs::remove_file(from.join(JOURNAL_FILE));
+        }
+        return Err(map_io(error));
+    }
     #[cfg(unix)]
     sync_directory(to.parent().unwrap_or_else(|| Path::new("."))).map_err(map_io)?;
     Ok(())
@@ -422,10 +425,17 @@ fn rewrite_home(
         run_step(MigrationStep::RewriteSessionIndex, on_event, |progress| {
             rewrite_session_index(to, from, to, progress)
         })?;
+    let mut warnings = Vec::new();
     report.task_files_rewritten =
         run_step(MigrationStep::RewriteTaskSessions, on_event, |progress| {
-            rewrite_task_sessions(to, from, to, progress)
+            rewrite_task_sessions(to, from, to, progress, &mut |warning| {
+                warnings.push(warning)
+            })
         })?;
+    for warning in warnings {
+        on_event(MigrationEvent::Warning(warning.clone()));
+        report.warnings.push(warning);
+    }
     Ok(())
 }
 
@@ -628,6 +638,17 @@ fn step_error(step: MigrationStep, error: io::Error) -> MigrationError {
         error
     };
     MigrationError::Io { step, error }
+}
+
+fn step_label(step: MigrationStep) -> &'static str {
+    match step {
+        MigrationStep::CheckProcesses => "Check processes",
+        MigrationStep::MoveHome => "Move home",
+        MigrationStep::LinkLegacy => "Link legacy home",
+        MigrationStep::RewriteSessionIndex => "Update session index",
+        MigrationStep::RewriteTaskSessions => "Update task sessions",
+        MigrationStep::Finish => "Finish migration",
+    }
 }
 
 fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {

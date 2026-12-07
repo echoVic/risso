@@ -225,13 +225,24 @@ fn load_tasks(path: &Path) -> io::Result<Value> {
     })
 }
 
-pub(super) fn count_task_files(home: &Path, from: &Path, to: &Path) -> io::Result<u64> {
+pub(super) fn count_task_files(
+    home: &Path,
+    from: &Path,
+    to: &Path,
+) -> io::Result<(u64, Vec<String>)> {
     let mut count = 0;
+    let mut warnings = Vec::new();
     for path in task_files(home)? {
-        let mut tasks = load_tasks(&path)?;
+        let Ok(mut tasks) = load_tasks(&path) else {
+            warnings.push(format!(
+                "skipping task file that could not be parsed: {}",
+                path.display()
+            ));
+            continue;
+        };
         count += u64::from(rebase_json_path_fields(&mut tasks, from, to) > 0);
     }
-    Ok(count)
+    Ok((count, warnings))
 }
 
 pub(super) fn rewrite_task_sessions(
@@ -239,12 +250,20 @@ pub(super) fn rewrite_task_sessions(
     from: &Path,
     to: &Path,
     on_progress: &mut dyn FnMut(u64, u64),
+    on_warning: &mut dyn FnMut(String),
 ) -> io::Result<u64> {
     let files = task_files(home)?;
     let total = files.len() as u64;
     let mut changed = 0;
     for (index, path) in files.into_iter().enumerate() {
-        let mut tasks = load_tasks(&path)?;
+        let Ok(mut tasks) = load_tasks(&path) else {
+            on_warning(format!(
+                "skipping task file that could not be parsed: {}",
+                path.display()
+            ));
+            on_progress(index as u64 + 1, total);
+            continue;
+        };
         if rebase_json_path_fields(&mut tasks, from, to) > 0 {
             write_private(&path, tasks.to_string().as_bytes())?;
             changed += 1;

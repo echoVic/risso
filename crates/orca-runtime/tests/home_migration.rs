@@ -318,6 +318,42 @@ fn a_forward_journal_before_the_move_is_resumable() {
     assert_eq!(read_json(&paths.to.join(MARKER_FILE))["startedAtMs"], 1);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_failed_forward_rename_removes_the_source_journal() {
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    use std::os::unix::fs::PermissionsExt;
+    let account = account_home();
+    let paths = paths_in(account.path());
+    fs::create_dir(&paths.from).unwrap();
+    fs::set_permissions(account.path(), fs::Permissions::from_mode(0o500)).unwrap();
+    let result = migrate(&paths, no_processes, &mut |_| {});
+    fs::set_permissions(account.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(matches!(result, Err(MigrationError::Io { .. })));
+    assert!(!paths.from.join(JOURNAL_FILE).exists());
+    assert!(matches!(
+        migration_status_in(account.path(), &no_env),
+        MigrationStatus::Pending(_)
+    ));
+}
+
+#[test]
+fn an_unparseable_task_file_is_skipped_with_a_warning() {
+    let account = account_home();
+    let paths = fixture(account.path());
+    write_file(&paths.from, "task-sessions/bad/tasks.json", b"not json");
+    let planned = plan(&paths).unwrap();
+    assert_eq!(planned.task_files_to_rewrite, 1);
+    assert_eq!(planned.warnings.len(), 1);
+    assert!(planned.warnings[0].contains("task-sessions/bad/tasks.json"));
+    let mut events = Vec::new();
+    let report = migrate(&paths, no_processes, &mut |event| events.push(event)).unwrap();
+    assert_eq!(report.task_files_rewritten, 1);
+    assert!(events.iter().any(|event| matches!(event, MigrationEvent::Warning(warning) if warning.contains("task-sessions/bad/tasks.json"))));
+}
+
 #[test]
 fn interrupted_migration_preserves_a_recreated_legacy_home() {
     let account = account_home();

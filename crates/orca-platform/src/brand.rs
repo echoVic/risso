@@ -63,6 +63,14 @@ pub fn invoked_as_legacy_command() -> bool {
     invoked_as_legacy_command_with(argv0.as_deref(), std::env::var_os("RISSO_INVOKED_AS"))
 }
 
+pub fn launched_command_name() -> &'static str {
+    if invoked_as_legacy_command() {
+        LEGACY_COMMAND_NAME
+    } else {
+        COMMAND_NAME
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

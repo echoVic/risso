@@ -1,5 +1,6 @@
 //! Offer the default home migration before interactive startup opens the home.
 
+use std::ffi::OsStr;
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::sync::mpsc;
@@ -7,7 +8,7 @@ use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::{cursor, queue, terminal};
-use orca_core::brand::invoked_as_legacy_command;
+use orca_core::brand::{invoked_as_legacy_command, launched_command_name};
 use orca_runtime::command::migrate::{display_error, display_path, step_label};
 use orca_runtime::home_migration::{
     self, MigrationDirection, MigrationError, MigrationEvent, MigrationPaths, MigrationReport,
@@ -34,11 +35,11 @@ enum OfferChoice {
 impl OfferChoice {
     const ALL: [Self; 3] = [Self::MigrateNow, Self::RemindLater, Self::DontAskAgain];
 
-    fn label(self) -> &'static str {
+    fn label(self, command: &str) -> String {
         match self {
-            Self::MigrateNow => "Migrate now",
-            Self::RemindLater => "Remind me next time",
-            Self::DontAskAgain => "Don't ask again (run `risso migrate` any time)",
+            Self::MigrateNow => "Migrate now".into(),
+            Self::RemindLater => "Remind me next time".into(),
+            Self::DontAskAgain => format!("Don't ask again (run `{command} migrate` any time)"),
         }
     }
 }
@@ -172,6 +173,7 @@ fn write_offer(
     from: &Path,
     to: &Path,
     highlighted: OfferChoice,
+    command: &str,
 ) -> io::Result<()> {
     let account_home = account_home(from, to);
     let from = display_path(account_home, from);
@@ -185,7 +187,7 @@ fn write_offer(
     )?;
     for (index, choice) in OfferChoice::ALL.into_iter().enumerate() {
         let marker = if choice == highlighted { '>' } else { ' ' };
-        write!(out, "{marker} {}. {}\r\n", index + 1, choice.label())?;
+        write!(out, "{marker} {}. {}\r\n", index + 1, choice.label(command))?;
     }
     write!(out, "\r\nUse Up/Down or j/k, then Enter")
 }
@@ -296,14 +298,31 @@ pub fn run_before_launch(app_version: &str) -> Option<i32> {
         return None;
     }
     crate::stdio_guard::clear_stdio_nonblocking();
-    if invoked_as_legacy_command() && io::stderr().is_terminal() {
-        eprintln!(
-            "note: Orca is now Risso. `orca` keeps working through 0.6.x; use `risso` from now on."
-        );
+    let legacy = invoked_as_legacy_command();
+    if legacy && io::stderr().is_terminal() {
+        let bridge = std::env::var_os("RISSO_NPM_BRIDGE").is_some();
+        let path = std::env::var_os("PATH");
+        let pathext = std::env::var_os("PATHEXT");
+        if let Some(note) =
+            legacy_launch_note(bridge, path_has_risso(path.as_deref(), pathext.as_deref()))
+        {
+            eprintln!("{note}");
+        }
     }
-    let (paths, resume) = match home_migration::migration_status() {
+    let status = home_migration::migration_status();
+    let (paths, resume) = match status {
         MigrationStatus::Pending(paths) => (paths, None),
         MigrationStatus::Incomplete { paths, direction } => (paths, Some(direction)),
+        MigrationStatus::Conflict(paths) if io::stderr().is_terminal() => {
+            let account = account_home(&paths.from, &paths.to);
+            eprintln!(
+                "note: Risso is using {}; your Orca data is still in {}. Run `{} migrate` to see how to move it in.",
+                display_path(account, &paths.to),
+                display_path(account, &paths.from),
+                launched_command_name()
+            );
+            return None;
+        }
         _ => return None,
     };
 
@@ -319,6 +338,40 @@ pub fn run_before_launch(app_version: &str) -> Option<i32> {
             Some(1)
         }
     }
+}
+
+fn legacy_launch_note(bridge: bool, risso_on_path: bool) -> Option<String> {
+    Some(if risso_on_path {
+        "note: Orca is now Risso. `orca` keeps working through 0.6.x; use `risso` from now on."
+            .into()
+    } else if bridge {
+        "note: Orca is now Risso. `orca` keeps working through 0.6.x; to switch to `risso`, run `npm install -g @blade-ai/risso@0.6 && npm uninstall -g @blade-ai/orca`.".into()
+    } else {
+        "note: Orca is now Risso. `orca` keeps working through 0.6.x; reinstall with the Risso installer (https://github.com/echoVic/risso) to get `risso`.".into()
+    })
+}
+
+fn path_has_risso(path: Option<&OsStr>, pathext: Option<&OsStr>) -> bool {
+    let Some(path) = path else { return false };
+    let candidates = if cfg!(windows) {
+        let mut values = vec!["risso".to_string()];
+        let extensions = pathext
+            .and_then(|value| value.to_str().map(str::to_owned))
+            .unwrap_or_else(|| ".COM;.EXE;.BAT;.CMD".into());
+        values.extend(
+            extensions
+                .split(';')
+                .map(|extension| format!("risso{extension}")),
+        );
+        values
+    } else {
+        vec!["risso".into()]
+    };
+    std::env::split_paths(path).any(|directory| {
+        candidates
+            .iter()
+            .any(|candidate| directory.join(candidate).is_file())
+    })
 }
 
 fn interact(
@@ -418,11 +471,13 @@ fn wait_after_failure(
             } else {
                 write!(out, "\r\nData is in {}.", homes.join(" and "))?;
             }
+            let status = home_migration::migration_status();
             write!(
                 out,
-                "\r\nRun `risso migrate` to finish or `risso migrate --rollback` to undo.\
-                 \r\nPress Enter to continue or q to quit."
-            )
+                "\r\n{}",
+                failure_guidance(launched_command_name(), &status, from, to)
+            )?;
+            write!(out, "\r\nPress Enter to continue or q to quit.")
         },
         |key| matches!(key.code, KeyCode::Enter | KeyCode::Char('q')),
     )?;
@@ -430,10 +485,50 @@ fn wait_after_failure(
     Ok((key.code == KeyCode::Char('q')).then_some(1))
 }
 
+fn failure_guidance(command: &str, status: &MigrationStatus, from: &Path, to: &Path) -> String {
+    let account = account_home(from, to);
+    match status {
+        MigrationStatus::Pending(_) | MigrationStatus::Dismissed(_) => format!(
+            "Nothing was moved; the old home {} is unchanged. Close programs that use it and try again with `{command} migrate`.",
+            display_path(account, from)
+        ),
+        MigrationStatus::Incomplete {
+            direction: MigrationDirection::Forward,
+            ..
+        } => format!(
+            "Run `{command} migrate` to finish; once it has finished, `{command} migrate --rollback` undoes it."
+        ),
+        MigrationStatus::Incomplete {
+            direction: MigrationDirection::Rollback,
+            ..
+        } => {
+            format!("Run `{command} migrate --rollback` to finish the rollback.")
+        }
+        MigrationStatus::Conflict(paths) => format!(
+            "Risso uses {} and leaves {} untouched. With Risso closed, rename {} (for example to {}.bak), run `{command} migrate`, then copy back anything you need from the renamed folder.",
+            display_path(account, &paths.to),
+            display_path(account, &paths.from),
+            display_path(account, &paths.to),
+            display_path(account, &paths.to),
+        ),
+        MigrationStatus::NotNeeded => {
+            format!("Run `{command} migrate` to inspect the migration state.")
+        }
+    }
+}
+
 fn read_offer(prompt: &mut Prompt, paths: &MigrationPaths) -> io::Result<Option<OfferChoice>> {
     let mut highlighted = OfferChoice::MigrateNow;
     let draw = |prompt: &mut Prompt, highlighted| {
-        prompt.draw(|out| write_offer(out, &paths.from, &paths.to, highlighted))
+        prompt.draw(|out| {
+            write_offer(
+                out,
+                &paths.from,
+                &paths.to,
+                highlighted,
+                launched_command_name(),
+            )
+        })
     };
     draw(prompt, highlighted)?;
     loop {
@@ -735,6 +830,7 @@ mod tests {
             Path::new("~/.orca"),
             Path::new("~/.risso"),
             OfferChoice::MigrateNow,
+            "risso",
         )
         .unwrap();
         let text = String::from_utf8(out).unwrap();
@@ -744,6 +840,23 @@ mod tests {
         assert!(text.contains("  3. Don't ask again (run `risso migrate` any time)"));
         assert!(!text.replace("\r\n", "").contains('\n'));
         assert!(text.contains("\r\n"));
+    }
+
+    #[test]
+    fn legacy_launch_notes_cover_bridge_and_path_states() {
+        let cases = [
+            (false, false, "Risso installer"),
+            (false, true, "use `risso` from now on"),
+            (true, false, "npm install -g @blade-ai/risso@0.6"),
+            (true, true, "use `risso` from now on"),
+        ];
+        for (bridge, on_path, expected) in cases {
+            assert!(
+                legacy_launch_note(bridge, on_path)
+                    .expect("legacy note")
+                    .contains(expected)
+            );
+        }
     }
 
     #[test]

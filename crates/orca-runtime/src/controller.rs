@@ -8,7 +8,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use orca_core::brand::{COMMAND_NAME, LEGACY_COMMAND_NAME, invoked_as_legacy_command};
+use orca_core::brand::launched_command_name;
 use orca_core::cancel::CancelToken;
 use orca_core::config::{HistoryMode, OutputFormat, RunConfig};
 use orca_core::conversation::Message;
@@ -1022,12 +1022,7 @@ fn turn_writes_applied(messages: &[Message]) -> bool {
 }
 
 fn exec_resume_command() -> String {
-    let command = if invoked_as_legacy_command() {
-        LEGACY_COMMAND_NAME
-    } else {
-        COMMAND_NAME
-    };
-    format!("{command} exec resume")
+    format!("{} exec resume", launched_command_name())
 }
 
 impl ThreadTurnCompletion {
