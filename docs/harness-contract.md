@@ -672,6 +672,6 @@ Context window management:
 
 CLI arguments take precedence over environment variables, followed by trusted project configuration, user configuration, and defaults.
 
-`<home>` denotes the resolved Risso home, which contains the user `config.toml`. Risso checks `RISSO_HOME`, then `ORCA_HOME` when `RISSO_HOME` is unset. A blank override uses the account default. For the account default, Risso uses `~/.risso` if it exists, falls back to a `~/.orca` directory, and uses `~/.risso` for fresh installs. In a trusted workspace, `.risso/config.toml` takes precedence over `.orca/config.toml`.
+`<home>` denotes the resolved Risso home, which contains the user `config.toml`. Risso checks `RISSO_HOME`, then `ORCA_HOME` when `RISSO_HOME` is unset. A blank override uses the account default. For the account default, Risso uses `~/.risso` once Risso has created or migrated it, otherwise `~/.orca` while it is a real directory, otherwise `~/.risso`. In a trusted workspace, `.risso/config.toml` takes precedence over `.orca/config.toml`.
 
 Config file fields include `model`, `api_key`, `base_url`, `approval_mode`, permission rules, hooks, MCP servers, and related runtime settings.

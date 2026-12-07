@@ -48,7 +48,11 @@ npm 패키지는 macOS, Linux, Windows의 ARM64 및 x64를 지원합니다. 미�
 
 `risso migrate`로 수동 이전을 시작하거나, 중단된 이전을 계속하거나, 이전된 디렉터리를 복구할 수 있습니다. `risso migrate --dry-run`으로 변경 사항을 미리 확인하고 `risso migrate --rollback`으로 기본 디렉터리를 원래 위치로 되돌릴 수 있습니다.
 
-npm 브리지 패키지를 사용한다면 패키지를 바꾸기 전까지는 `orca`만 사용할 수 있으므로 `orca migrate`를 실행하세요. `--rollback`은 안내를 닫았다는 표시를 남기므로 시작할 때 안내가 다시 나오지 않습니다. npm에서 0.5.x로 돌아가려면 `npm install -g @blade-ai/orca@0.5`를 실행하세요. `@blade-ai/orca@latest`는 이제 브리지 패키지입니다. 두 디렉터리가 모두 있다면 Risso를 종료하고 `~/.risso`의 이름을 `~/.risso.bak` 등으로 바꾼 뒤 `risso migrate`(브리지에서는 `orca migrate`)를 실행하고 필요한 파일을 복사해 오세요.
+별도 지정이 없으면 `<home>`은 Risso가 생성하거나 이전한 `~/.risso`, 링크가 아닌 실제 디렉터리 `~/.orca`, 마지막으로 `~/.risso` 순으로 정해집니다. `RISSO_HOME`이 설정되지 않은 경우에만 `ORCA_HOME`을 확인하며 값이 공백이면 기본 경로를 사용합니다.
+
+표시가 없는 `~/.risso`에 파일이 있으면 이전 과정에서 먼저 Orca 홈으로 병합한 뒤 옮깁니다. `~/.risso`가 이미 Risso 홈이고 이전 버전 Orca가 실제 `~/.orca`를 만들었다면 Orca 데이터를 Risso 홈으로 병합합니다. 경로가 겹치면 사용 중인 홈의 파일을 유지하고, 충돌한 항목을 하나씩 표시해 `~/.risso-merge-backup-<YYYYMMDD-HHMMSS>`에 보관합니다. 롤백해도 백업은 남습니다. 파일이나 지원되지 않는 링크가 `~/.risso`를 가로막으면 Risso를 종료하고 해당 항목을 안전한 위치로 옮긴 뒤 다시 시도하세요.
+
+npm 브리지 패키지를 사용한다면 패키지를 바꾸기 전까지는 `orca`만 사용할 수 있으므로 `orca migrate`를 실행하세요. `--rollback`은 안내를 닫았다는 표시를 남기므로 시작할 때 안내가 다시 나오지 않습니다. npm에서 0.5.x로 돌아가려면 `npm install -g @blade-ai/orca@0.5`를 실행하세요. `@blade-ai/orca@latest`는 이제 브리지 패키지입니다.
 
 - 0.6.x에서는 `RISSO_*` 환경 변수가 우선하며, 설정되지 않은 경우 `ORCA_*`도 읽습니다.
 - 프로젝트 상태에는 `.risso/`를 사용하세요. 호환성을 위해 `.orca/`도 계속 읽습니다.
@@ -104,7 +108,7 @@ TUI에서 `@`로 파일, Skills, Plugins, MCP Resources를 검색할 수 있습�
 
 설정 우선순위는 CLI 인수, 환경 변수, 설정 파일, 기본값 순서입니다.
 전체 명령은 `risso --help` 또는 `risso exec --help`에서 확인할 수 있습니다.
-사용자 설정은 `~/.risso/config.toml`에 있으며, 신뢰된 프로젝트는
+사용자 설정은 `<home>/config.toml`에 있으며, 신뢰된 프로젝트는
 `.risso/config.toml`, `AGENTS.md`, 규칙, Skills, 워크플로도 제공할 수 있습니다.
 
 자세한 문서:

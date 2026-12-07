@@ -9,10 +9,12 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use crossterm::{cursor, queue, terminal};
 use orca_core::brand::{COMMAND_NAME, invoked_as_legacy_command, launched_command_name};
 use orca_platform::shell::executable_on_path;
-use orca_runtime::command::migrate::{display_error, display_path, failure_guidance, step_label};
+use orca_runtime::command::migrate::{
+    clash_lines, conflict_message, display_error, display_path, failure_guidance,
+};
 use orca_runtime::home_migration::{
     self, MigrationDirection, MigrationError, MigrationEvent, MigrationPaths, MigrationReport,
-    MigrationStatus, MigrationStep, RunningProcess,
+    MigrationStatus, MigrationStep, PendingShape, RunningProcess, step_label,
 };
 use orca_runtime::update_check::{
     UpdateAction, UpdateRunOutcome, current_update_action, run_update,
@@ -103,6 +105,8 @@ struct ProgressView {
     warnings: Vec<String>,
     resume: Option<MigrationDirection>,
     quitting: bool,
+    merge_clashes: Vec<orca_runtime::home_migration::MergeClash>,
+    merge_backups: Vec<std::path::PathBuf>,
 }
 
 impl ProgressView {
@@ -111,6 +115,8 @@ impl ProgressView {
         Self {
             steps: [
                 CheckProcesses,
+                MergeHomes,
+                BackupMerge,
                 MoveHome,
                 LinkLegacy,
                 RewriteSessionIndex,
@@ -125,6 +131,8 @@ impl ProgressView {
             warnings: Vec::new(),
             resume: None,
             quitting: false,
+            merge_clashes: Vec::new(),
+            merge_backups: Vec::new(),
         }
     }
 
@@ -174,18 +182,31 @@ fn write_offer(
     out: &mut impl Write,
     from: &Path,
     to: &Path,
+    shape: PendingShape,
     highlighted: OfferChoice,
     command: &str,
 ) -> io::Result<()> {
     let account_home = account_home(from, to);
-    let from = display_path(account_home, from);
-    let to = display_path(account_home, to);
+    let from_display = display_path(account_home, from);
+    let to_display = display_path(account_home, to);
+    write!(out, "Orca is now Risso.\r\n")?;
+    match shape {
+        PendingShape::Stray => write!(
+            out,
+            "{to_display} already contains files. Merge them with the Orca data in {from_display}?\r\nThe Orca files take precedence. Clashing files go into a backup folder.\r\n"
+        )?,
+        PendingShape::RissoHome => write!(
+            out,
+            "An older Orca left data in {from_display}. Merge it into {to_display}?\r\nThe Risso files take precedence. Clashing files go into a backup folder.\r\n"
+        )?,
+        PendingShape::Absent | PendingShape::Empty => write!(
+            out,
+            "Your Orca data in {from_display} (settings, sessions, history, tasks, goals, memory)\r\ncan move to {to_display}.\r\n"
+        )?,
+    }
     write!(
         out,
-        "Orca is now Risso.\r\n\
-         Your Orca data in {from} (settings, sessions, history, tasks, goals, memory)\r\n\
-         can move to {to}. It is moved, not copied, and {from} stays as a link\r\n\
-         so older versions still find it.\r\n\r\n"
+        "{from_display} stays as a link so older versions still find your data.\r\n\r\n"
     )?;
     for (index, choice) in OfferChoice::ALL.into_iter().enumerate() {
         let marker = if choice == highlighted { '>' } else { ' ' };
@@ -217,7 +238,10 @@ fn write_progress(
         Some(MigrationDirection::Rollback) => write!(out, "Finishing the rollback")?,
     }
     for (step, state) in &view.steps {
-        if view.is_rollback() && *step == MigrationStep::LinkLegacy {
+        if (view.is_rollback() && *step == MigrationStep::LinkLegacy)
+            || (matches!(step, MigrationStep::MergeHomes | MigrationStep::BackupMerge)
+                && matches!(state, StepState::Waiting | StepState::Skipped))
+        {
             continue;
         }
         if view.include_npm_switch && *step == MigrationStep::Finish {
@@ -227,10 +251,21 @@ fn write_progress(
                 &view.npm_switch,
             )?;
         }
-        write_step(out, &step_label(*step, account_home, from, to), state)?;
+        write_step(out, step_label(*step), state)?;
     }
     for warning in &view.warnings {
         write!(out, "\r\nWarning: {}", display_error(account_home, warning))?;
+    }
+    for line in clash_lines(account_home, &view.merge_clashes, 20) {
+        write!(out, "\r\n{line}")?;
+    }
+    for backup in &view.merge_backups {
+        let path = display_path(account_home, backup);
+        if view.is_rollback() {
+            write!(out, "\r\nMerge backup left untouched at {path}.")?;
+        } else if view.merge_clashes.is_empty() {
+            write!(out, "\r\nMerge backup at {path}.")?;
+        }
     }
     if view.quitting {
         write!(out, "\r\n{QUITTING}")?;
@@ -317,15 +352,15 @@ pub fn run_before_launch(app_version: &str) -> Option<i32> {
     {
         eprintln!("{note}");
     }
-    let (paths, resume) = match status {
-        MigrationStatus::Pending(paths) => (paths, None),
-        MigrationStatus::Incomplete { paths, direction } => (paths, Some(direction)),
+    let (paths, shape, resume) = match status {
+        MigrationStatus::Pending(paths, shape) => (paths, Some(shape), None),
+        MigrationStatus::Incomplete { paths, direction } => (paths, None, Some(direction)),
         _ => return None,
     };
 
     #[cfg(unix)]
     let _signals = crate::cli::quit_before_the_tui_on_termination_signals();
-    match interact(&paths, resume, app_version) {
+    match interact(&paths, shape, resume, app_version) {
         Ok(code) => code,
         Err(error) => {
             eprintln!(
@@ -341,11 +376,7 @@ fn conflict_launch_note(command: &str, status: &MigrationStatus) -> Option<Strin
     let MigrationStatus::Conflict(paths) = status else {
         return None;
     };
-    let from = paths.from.display();
-    let to = paths.to.display();
-    Some(format!(
-        "note: Risso is using `{to}`. Your Orca data is still in `{from}`. Run `{command} migrate` to see how to move it in."
-    ))
+    Some(format!("note: {}", conflict_message(command, paths)))
 }
 
 fn legacy_launch_note(bridge: bool, risso_on_path: bool) -> &'static str {
@@ -360,13 +391,14 @@ fn legacy_launch_note(bridge: bool, risso_on_path: bool) -> &'static str {
 
 fn interact(
     paths: &MigrationPaths,
+    shape: Option<PendingShape>,
     resume: Option<MigrationDirection>,
     app_version: &str,
 ) -> io::Result<Option<i32>> {
     let mut prompt = Prompt::new()?;
     let MigrationPaths { from, to } = paths;
-    if resume.is_none() {
-        match read_offer(&mut prompt, paths)? {
+    if let Some(shape) = shape {
+        match read_offer(&mut prompt, paths, shape)? {
             None => {
                 prompt.leave_raw_mode()?;
                 return Ok(Some(QUIT));
@@ -415,7 +447,11 @@ fn interact(
             return Ok(Some(QUIT));
         }
         match result {
-            Ok(_) => return finish_migration(&mut prompt, paths, &mut view, app_version),
+            Ok(report) => {
+                view.merge_clashes = report.merge_clashes;
+                view.merge_backups = report.merge_backups;
+                return finish_migration(&mut prompt, paths, &mut view, app_version);
+            }
             Err(MigrationError::Running(processes)) => {
                 let key = prompt.read_key(
                     |out| write_blocked(out, &processes),
@@ -482,14 +518,18 @@ fn write_failure_screen(
     } else {
         write!(out, "\r\nData is in {}.", homes.join(" and "))?;
     }
-    let guidance = failure_guidance(command, account_home(from, to), status);
+    let guidance = failure_guidance(command, account_home(from, to), status, Some(error));
     write!(
         out,
         "\r\n{guidance}\r\nPress Enter to continue or q to quit."
     )
 }
 
-fn read_offer(prompt: &mut Prompt, paths: &MigrationPaths) -> io::Result<Option<OfferChoice>> {
+fn read_offer(
+    prompt: &mut Prompt,
+    paths: &MigrationPaths,
+    shape: PendingShape,
+) -> io::Result<Option<OfferChoice>> {
     let mut highlighted = OfferChoice::MigrateNow;
     let draw = |prompt: &mut Prompt, highlighted| {
         prompt.draw(|out| {
@@ -497,6 +537,7 @@ fn read_offer(prompt: &mut Prompt, paths: &MigrationPaths) -> io::Result<Option<
                 out,
                 &paths.from,
                 &paths.to,
+                shape,
                 highlighted,
                 launched_command_name(),
             )
@@ -801,6 +842,7 @@ mod tests {
             &mut out,
             Path::new("~/.orca"),
             Path::new("~/.risso"),
+            PendingShape::Absent,
             OfferChoice::MigrateNow,
             "orca",
         )
@@ -840,16 +882,16 @@ mod tests {
         };
         let cases = [
             (
-                MigrationStatus::Pending(paths.clone()),
-                "Nothing was moved. The old home ~/.orca is unchanged. Close programs that use it and try again with `orca migrate`.",
+                MigrationStatus::Pending(paths.clone(), PendingShape::Absent),
+                "Close programs that use either home, resolve the error above, then run `orca migrate`.",
             ),
             (
-                MigrationStatus::Dismissed(paths.clone()),
-                "Nothing was moved. The old home ~/.orca is unchanged. Close programs that use it and try again with `orca migrate`.",
+                MigrationStatus::Dismissed(paths.clone(), PendingShape::Absent),
+                "Close programs that use either home, resolve the error above, then run `orca migrate`.",
             ),
             (
                 mk_incomplete(MigrationDirection::Forward),
-                "Run `orca migrate` to finish; once it has finished, `orca migrate --rollback` undoes it.",
+                "Run `orca migrate` to finish.",
             ),
             (
                 mk_incomplete(MigrationDirection::Rollback),
@@ -889,8 +931,8 @@ mod tests {
         };
         for status in [
             MigrationStatus::NotNeeded,
-            MigrationStatus::Pending(paths.clone()),
-            MigrationStatus::Dismissed(paths.clone()),
+            MigrationStatus::Pending(paths.clone(), PendingShape::Absent),
+            MigrationStatus::Dismissed(paths.clone(), PendingShape::Absent),
             MigrationStatus::Incomplete {
                 paths: paths.clone(),
                 direction: MigrationDirection::Forward,
@@ -902,10 +944,9 @@ mod tests {
         ] {
             assert!(conflict_launch_note("orca", &status).is_none());
         }
-        let from = paths.from.display().to_string();
         let text = conflict_launch_note("orca", &MigrationStatus::Conflict(paths)).unwrap();
-        assert!(text.contains(&format!("Your Orca data is still in `{from}`")));
-        assert!(text.contains("Run `orca migrate`"));
+        assert!(text.contains("Your Orca data is in ~/.orca"));
+        assert!(text.contains("run `orca migrate`"));
     }
 
     #[test]
@@ -924,8 +965,8 @@ mod tests {
         let mut out = Vec::new();
         write_progress(&mut out, Path::new("~/.orca"), Path::new("~/.risso"), &view).unwrap();
         let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("✓ Check that no Orca or Risso is running"));
-        assert!(text.contains("▸ Update the session index"));
+        assert!(text.contains("✓ Check processes"));
+        assert!(text.contains("▸ Update session index"));
         assert!(text.contains("812/1630"));
         assert!(!text.contains("Switch npm package"));
         assert!(!text.replace("\r\n", "").contains('\n'));
@@ -984,8 +1025,8 @@ mod tests {
         write_progress(&mut out, &from, &to, &view).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with("Finishing the migration\r\n"));
-        assert!(text.contains("- Move ~/.orca to ~/.risso"));
-        assert!(text.contains("✗ Link ~/.orca to ~/.risso"));
+        assert!(text.contains("- Move home"));
+        assert!(text.contains("✗ Link legacy home"));
         assert!(text.contains("Warning: could not link ~/.orca to ~/.risso"));
         assert!(!text.contains(account_home_display.as_str()));
         assert!(!text.contains("0/0"));
@@ -1000,8 +1041,8 @@ mod tests {
         write_progress(&mut out, Path::new("~/.orca"), Path::new("~/.risso"), &view).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with("Finishing the rollback\r\n"));
-        assert!(text.contains("Move ~/.risso to ~/.orca"));
-        assert!(!text.contains("Link ~/."));
+        assert!(text.contains("Move home"));
+        assert!(!text.contains("Link legacy home"));
         assert!(!text.contains("Switch npm package"));
         assert!(!text.replace("\r\n", "").contains('\n'));
     }

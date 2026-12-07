@@ -22,7 +22,7 @@ irm https://rissoagent.dev/install.ps1 | iex
 
 ## Migrating from Orca
 
-On the first interactive launch after upgrading, choose **Migrate now** when prompted. Risso moves the default `~/.orca` directory to `~/.risso`, including settings, credentials, sessions, history, tasks, goals, and memory. It leaves a compatibility link at `~/.orca`. An explicit `RISSO_HOME` or `ORCA_HOME` keeps your configured home in use.
+On the first interactive launch after upgrading, choose **Migrate now** when prompted. Risso moves or merges your data into `~/.risso` and leaves a compatibility link at `~/.orca`. An explicit [Risso home](#configuration) skips migration.
 
 Run `risso migrate` to start manually, resume an interrupted move, or repair a migrated home. Use `risso migrate --dry-run` to preview the move and `risso migrate --rollback` to move the default home back.
 
@@ -45,7 +45,7 @@ export RISSO_API_KEY="sk-..."
 # DEEPSEEK_API_KEY is also supported.
 ```
 
-Risso also reads `$RISSO_HOME/auth.json` (or `~/.risso/auth.json`) when it
+Risso also reads `<home>/auth.json` in the [Risso home](#configuration) when it
 contains a `DEEPSEEK_API_KEY` entry. Do not commit either form of credential.
 
 ## Check local readiness

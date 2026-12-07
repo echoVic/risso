@@ -7,17 +7,16 @@ session.
 
 ## Locations and precedence
 
-The user-owned configuration directory is selected once:
+The Risso home is written as `<home>` throughout these docs. Risso chooses it in this order.
 
 1. The path in `RISSO_HOME`, or `ORCA_HOME` if `RISSO_HOME` is unset.
-2. `~/.risso` if it exists.
-3. `~/.orca` if it is a directory.
-4. `~/.risso` for a fresh install.
+2. `~/.risso` when it is a Risso home, marked by Risso on creation or migration. A link to a marked home also qualifies.
+3. `~/.orca` while it is a real directory.
+4. `~/.risso` otherwise.
 
 A blank home override uses the account default in steps 2–4.
 
-The user configuration is `config.toml` in that directory and the local auth
-file is `auth.json`. In a trusted workspace, Risso looks for `.risso/config.toml`
+The user configuration is `<home>/config.toml` and the local auth file is `<home>/auth.json`. In a trusted workspace, Risso looks for `.risso/config.toml`
 first, then `.orca/config.toml`. Project configuration may tune
 presentation and model selection; it cannot grant credentials, change approval
 mode, add MCP servers, loosen permissions, or configure process-launching
@@ -42,7 +41,7 @@ its saved mode unless the launch explicitly selects `--mode` or `--yolo`.
 ## Minimal user configuration
 
 ```toml
-# $RISSO_HOME/config.toml, or ~/.risso/config.toml
+# <home>/config.toml
 model = "deepseek-v4-pro"
 base_url = "https://api.deepseek.com"
 mode = "suggest"
@@ -267,7 +266,7 @@ Under the same conditions, the `read_document` tool reads PDF, Word (`.doc`, `.d
 The upload makes `read_document` a network call, like `web_search` and `web_fetch`: plan mode refuses it, and suggest mode asks before it runs. Without the official endpoint, an API key and `deepseek_web`, it says why it cannot read the file.
 
 - A file over 100 MiB is refused before the upload, and DeepSeek reads at most 1,000 pages of a document. A recognition can take up to three minutes.
-- Risso keeps recognized text in memory for the 8 documents it read most recently, and on disk in `RISSO_HOME/ocr_cache` (up to 64 MiB, least recently used first), keyed by the file's content. Reading a long document in `offset`/`limit` chunks, reading a copy of it, or reading it again from a subagent or a later session pays once; a file that changed is recognized again. The cache holds the whole recognized text of each document, readable by your user account only, and deleting a session does not remove it; delete the directory to clear it.
+- Risso keeps recognized text in memory for the 8 documents it read most recently, and on disk in `<home>/ocr_cache` (up to 64 MiB, least recently used first), keyed by the file's content. Reading a long document in `offset`/`limit` chunks, reading a copy of it, or reading it again from a subagent or a later session pays once; a file that changed is recognized again. The cache holds the whole recognized text of each document, readable by your user account only, and deleting a session does not remove it; delete the directory to clear it.
 - DeepSeek bills 0.225 US dollars per 1,000 pages it recognized (November 2026 prices), and Risso adds that to its cost estimate and budget too. A read served from the cache, or one that waited for another read of the same file, costs nothing. Cancelling a read does not stop a recognition DeepSeek has started, and DeepSeek still bills it; Risso never learns how many pages that recognition had, so the estimate leaves it out.
 
 ## Multi-file patches
@@ -330,7 +329,7 @@ explicit untrusted decision overrides a broader trusted ancestor.
 
 ## Project instructions
 
-Risso loads the user-wide `AGENTS.md` from `$RISSO_HOME`. For a trusted project,
+Risso loads `<home>/AGENTS.md`. For a trusted project,
 it also loads the root `AGENTS.md` and `.risso/rules/*.md` at session startup.
 
 Put instructions for a specific area in a subdirectory's `AGENTS.md`. After a

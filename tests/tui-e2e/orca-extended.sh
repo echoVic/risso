@@ -21,14 +21,23 @@ esac
 # LIVE runs need the logged-in configuration. Pin its home to suppress the
 # startup migration offer before the test sends any keystrokes.
 # UI-only runs use a temporary home unless a home is supplied.
+resolve_live_home() {
+  local account_home=$1 override=${RISSO_HOME-${ORCA_HOME-}}
+  local current="$account_home/.risso" legacy="$account_home/.orca"
+  if [[ "$override" = *[![:space:]]* ]]; then
+    printf '%s\n' "$override"
+  elif [ -d "$current" ] && { [ -f "$current/.risso-home" ] || [ -f "$current/migrated-from-orca.json" ]; }; then
+    printf '%s\n' "$current"
+  elif [ -d "$legacy" ] && [ ! -L "$legacy" ]; then
+    printf '%s\n' "$legacy"
+  else
+    printf '%s\n' "$current"
+  fi
+}
+
 if [ "${LIVE:-0}" = "1" ]; then
-  live_home=${RISSO_HOME-${ORCA_HOME-}}
-  # A blank override selects the account default, even when ORCA_HOME is set.
-  if [[ "$live_home" != *[![:space:]]* ]]; then
-    live_home="$HOME/.risso"
-    if [ ! -e "$live_home" ] && [ -d "$HOME/.orca" ]; then
-      live_home="$HOME/.orca"
-    fi
+  live_home=$(resolve_live_home "$HOME")
+  if [[ "${RISSO_HOME-${ORCA_HOME-}}" != *[![:space:]]* ]]; then
     unset RISSO_HOME
     export ORCA_HOME="$live_home"
   fi

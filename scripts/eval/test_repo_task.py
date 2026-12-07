@@ -27,6 +27,16 @@ class AuthHomeTest(unittest.TestCase):
             risso.mkdir()
             (risso / "auth.json").write_text('{"DEEPSEEK_API_KEY":"fixture-key"}', encoding="utf-8")
             self.assertEqual(repo_task.api_key(), "fixture-key")
+            legacy = Path(home) / ".orca"
+            legacy.mkdir()
+            (legacy / "auth.json").write_text('{"DEEPSEEK_API_KEY":"legacy-fixture"}', encoding="utf-8")
+            self.assertEqual(repo_task.api_key(), "legacy-fixture")
+            for name in (".risso-home", "migrated-from-orca.json"):
+                marker = risso / name
+                marker.touch()
+                self.assertEqual(repo_task.api_key(), "fixture-key")
+                marker.unlink()
+
 
 
 class NextestParsingTest(unittest.TestCase):

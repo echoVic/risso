@@ -48,7 +48,11 @@ En el primer inicio interactivo tras actualizar, elige **Migrate now** cuando ap
 
 Ejecuta `risso migrate` para iniciar la migración manualmente, continuar una migración interrumpida o reparar un directorio ya migrado. Usa `risso migrate --dry-run` para previsualizar los cambios y `risso migrate --rollback` para devolver el directorio predeterminado a su ubicación anterior.
 
-Con el paquete puente de npm, solo está disponible `orca` hasta cambiar de paquete. Ejecuta `orca migrate`. `--rollback` registra que se descartó el aviso, por lo que deja de aparecer al iniciar. Para volver a la versión 0.5.x en npm, ejecuta `npm install -g @blade-ai/orca@0.5`, ya que `@blade-ai/orca@latest` es el puente. Si existen ambos directorios, cierra Risso, renombra `~/.risso` (por ejemplo, a `~/.risso.bak`), ejecuta `risso migrate` (`orca migrate` con el puente) y copia de vuelta los archivos que necesites.
+Sin una ruta explícita, `<home>` es `~/.risso` una vez que Risso lo haya creado o migrado. En los demás casos, se usa `~/.orca` mientras sea un directorio real, y luego `~/.risso`. `RISSO_HOME` tiene prioridad sobre `ORCA_HOME`, que solo se consulta si la primera variable no está definida. Un valor en blanco selecciona la ruta predeterminada.
+
+Si `~/.risso` contiene archivos pero todavía no es el directorio de Risso, la migración los integra en el directorio de Orca antes de moverlo. Si `~/.risso` ya es el directorio de Risso y un Orca antiguo creó un directorio real `~/.orca`, los datos de Orca se integran en el de Risso. Para cada ruta en conflicto se conserva la versión que ya estaba en uso y se indica dónde quedó la otra en `~/.risso-merge-backup-<YYYYMMDD-HHMMSS>`. La reversión conserva esa copia. Si un archivo o un enlace no compatible bloquea `~/.risso`, cierra Risso, mueve ese elemento a un lugar seguro y vuelve a ejecutar la migración.
+
+Con el paquete puente de npm, solo está disponible `orca` hasta cambiar de paquete. Ejecuta `orca migrate`. `--rollback` registra que se descartó el aviso, por lo que deja de aparecer al iniciar. Para volver a la versión 0.5.x en npm, ejecuta `npm install -g @blade-ai/orca@0.5`, ya que `@blade-ai/orca@latest` es el puente.
 
 - En 0.6.x, las variables `RISSO_*` tienen prioridad y las `ORCA_*` se siguen leyendo como alternativa.
 - Usa `.risso/` para el estado del proyecto. Risso sigue leyendo `.orca/` por compatibilidad.
@@ -112,7 +116,7 @@ Si no encuentra `orca`, el preajuste instala y ejecuta su propia versión fija `
 La prioridad de configuración es: argumentos de CLI, variables de entorno,
 archivos de configuración y valores predeterminados. Ejecuta `risso --help` o
 `risso exec --help` para ver todos los comandos. La configuración del usuario
-está en `~/.risso/config.toml`; los proyectos de confianza también pueden incluir
+está en `<home>/config.toml`; los proyectos de confianza también pueden incluir
 `.risso/config.toml`, `AGENTS.md`, reglas, Skills y workflows.
 
 Más información:

@@ -24,10 +24,10 @@ use orca_provider::key_check::{self, KeyCheck};
 use serde::Serialize;
 
 use crate::command::migrate::{
-    conflict_message, default_paths, display_path, incomplete_guidance, legacy_link_in_place,
-    migration_date, plural_suffix,
+    clash_lines, conflict_message, default_paths, display_error, display_path, incomplete_guidance,
+    legacy_link_in_place, migration_date, plural_suffix,
 };
-use crate::home_migration::{self, MARKER_FILE, MigrationStatus};
+use crate::home_migration::{self, MARKER_FILE, MigrationStatus, PendingShape};
 
 pub const DOCTOR_SCHEMA_VERSION: u32 = 1;
 pub const CANONICAL_PACKAGE: &str = "@blade-ai/risso";
@@ -533,75 +533,108 @@ pub fn check_home_migration_in(
         let home = display_path(account_home, &home);
         return pass_check(HOME_MIGRATION, format!("home {home} (set by {name})"));
     }
-    match home_migration::migration_status_in(account_home, env) {
-        MigrationStatus::Pending(_) | MigrationStatus::Dismissed(_) => warn_check(
+    let home = default_home_in(account_home);
+    let paths = default_paths(account_home);
+    let mut check = match home_migration::migration_status_in(account_home, env) {
+        MigrationStatus::Pending(_, shape) | MigrationStatus::Dismissed(_, shape) => {
+            let action = match shape {
+                PendingShape::Absent | PendingShape::Empty => "Orca data is still in ~/.orca",
+                PendingShape::Stray => {
+                    "Merge files from ~/.risso into the Orca home before it moves to ~/.risso"
+                }
+                PendingShape::RissoHome => {
+                    "Merge data left by an older Orca into the Risso home at ~/.risso"
+                }
+            };
+            warn_check(
+                HOME_MIGRATION,
+                format!("{action}; run `{command} migrate`"),
+                None,
+            )
+        }
+        MigrationStatus::Incomplete { paths, direction } => fail_check(
             HOME_MIGRATION,
-            format!("Orca data is still in ~/.orca; run `{} migrate`", command),
-            None,
-        ),
-        MigrationStatus::Incomplete { direction, .. } => fail_check(
-            HOME_MIGRATION,
-            incomplete_guidance(command, direction),
+            format!(
+                "A migration stopped part-way. {}",
+                incomplete_guidance(command, &paths, direction)
+            ),
             None,
         ),
         MigrationStatus::Conflict(paths) => {
             warn_check(HOME_MIGRATION, conflict_message(command, &paths), None)
         }
-        MigrationStatus::NotNeeded => {
-            let home = default_home_in(account_home);
-            if !home.join(MARKER_FILE).is_file() {
-                return pass_check(
-                    HOME_MIGRATION,
-                    format!("home {}", display_path(account_home, &home)),
-                );
-            }
-            let paths = default_paths(account_home);
-            if !legacy_link_in_place(&paths) {
-                return warn_check(
-                    HOME_MIGRATION,
-                    format!(
-                        "~/.orca link is missing; Orca 0.5.x will not find your data. Run `{} migrate` to recreate it",
-                        command
-                    ),
-                    None,
-                );
-            }
-            match home_migration::plan(&paths) {
-                Ok(plan) if plan.sessions_to_rewrite > 0 => warn_check(
-                    HOME_MIGRATION,
-                    format!(
-                        "{} session{} {} recorded through ~/.orca by an older Orca; run `{} migrate` to update the recorded paths",
-                        plan.sessions_to_rewrite,
-                        plural_suffix(plan.sessions_to_rewrite),
-                        if plan.sessions_to_rewrite == 1 {
-                            "was"
-                        } else {
-                            "were"
-                        },
-                        command,
-                    ),
-                    None,
-                ),
-                Ok(plan) if !plan.warnings.is_empty() => {
-                    warn_check(HOME_MIGRATION, plan.warnings.join("\n"), None)
-                }
-                Ok(_) => match migration_date(&home) {
-                    Ok(date) => {
-                        pass_check(HOME_MIGRATION, format!("migrated from ~/.orca on {date}"))
-                    }
-                    Err(_) => warn_check(
-                        HOME_MIGRATION,
-                        "cannot read the migration date from the home marker",
-                        None,
-                    ),
-                },
-                Err(_) => warn_check(
-                    HOME_MIGRATION,
-                    "cannot read the migration plan for ~/.risso",
-                    None,
-                ),
-            }
+        MigrationStatus::NotNeeded if home.join(MARKER_FILE).is_file() => {
+            check_completed_migration(account_home, &paths, &home, command)
         }
+        MigrationStatus::NotNeeded => pass_check(
+            HOME_MIGRATION,
+            format!("home {}", display_path(account_home, &home)),
+        ),
+    };
+    if let Ok(clashes) = home_migration::completed_clashes(&home) {
+        for line in clash_lines(account_home, &clashes, 20) {
+            check.detail.push('\n');
+            check.detail.push_str(&line);
+        }
+    }
+    check
+}
+
+fn check_completed_migration(
+    account_home: &Path,
+    paths: &home_migration::MigrationPaths,
+    home: &Path,
+    command: &str,
+) -> DiagnosticCheck {
+    if !legacy_link_in_place(paths) {
+        return warn_check(
+            HOME_MIGRATION,
+            format!(
+                "~/.orca link is missing; Orca 0.5.x will not find your data. Run `{command} migrate` to recreate it"
+            ),
+            None,
+        );
+    }
+    let mut check = match migration_date(home) {
+        Ok(date) => pass_check(HOME_MIGRATION, format!("migrated from ~/.orca on {date}")),
+        Err(_) => warn_check(
+            HOME_MIGRATION,
+            "cannot read the migration date from the home marker",
+            None,
+        ),
+    };
+    match home_migration::plan(paths) {
+        Ok(plan) if plan.sessions_to_rewrite > 0 => warn_check(
+            HOME_MIGRATION,
+            format!(
+                "{} session{} {} recorded through ~/.orca by an older Orca; run `{command} migrate` to update the recorded paths",
+                plan.sessions_to_rewrite,
+                plural_suffix(plan.sessions_to_rewrite),
+                if plan.sessions_to_rewrite == 1 {
+                    "was"
+                } else {
+                    "were"
+                }
+            ),
+            None,
+        ),
+        Ok(plan) => {
+            for warning in &plan.warnings {
+                check.detail.push_str(&format!(
+                    "\nWarning: {}",
+                    display_error(account_home, warning)
+                ));
+            }
+            if !plan.warnings.is_empty() {
+                check.detail.push_str(&format!("\nFix the task files named above, then run `{command} migrate` if their paths need updating."));
+            }
+            check
+        }
+        Err(_) => warn_check(
+            HOME_MIGRATION,
+            "cannot read the migration plan for ~/.risso",
+            None,
+        ),
     }
 }
 
@@ -817,8 +850,7 @@ mod tests {
             assert_eq!(check.detail, detail);
         }
         let risso = home.path().join(".risso");
-        fs::create_dir(&risso).unwrap();
-        fs::write(risso.join("config.toml"), b"# Existing home").unwrap();
+        fs::write(&risso, b"obstruction").unwrap();
         let check = check_home_migration_in(home.path(), &no_home_env, "orca");
         assert_eq!(check.status, DiagnosticStatus::Warn);
         assert_eq!(
@@ -835,12 +867,13 @@ mod tests {
             let check = check_home_migration_in(home.path(), &no_home_env, "orca");
             assert_eq!(check.status, DiagnosticStatus::Fail);
             let expected = match rollback {
-                false => {
-                    "Run `orca migrate` to finish; once it has finished, `orca migrate --rollback` undoes it."
-                }
+                false => "Run `orca migrate` to finish.",
                 true => "Run `orca migrate --rollback` to finish the rollback.",
             };
-            assert_eq!(check.detail, expected);
+            assert_eq!(
+                check.detail,
+                format!("A migration stopped part-way. {expected}")
+            );
         }
     }
 

@@ -42,9 +42,23 @@ pub(super) fn rebase_json_path_fields(value: &mut Value, from: &Path, to: &Path)
     }
 }
 
+pub(super) fn index_paths_are_regular(home: &Path) -> io::Result<bool> {
+    let db = home.join(DATABASE_FILENAME);
+    for path in [
+        &db,
+        &db.with_extension("sqlite3-wal"),
+        &db.with_extension("sqlite3-shm"),
+    ] {
+        if optional(path.symlink_metadata())?.is_some_and(|entry| !entry.is_file()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn count_session_rows(home: &Path, from: &Path) -> io::Result<u64> {
     let db = home.join(DATABASE_FILENAME);
-    if optional(db.metadata())?.is_none() {
+    if !index_paths_are_regular(home)? || !db.is_file() {
         return Ok(0);
     }
     let count = |connection: &Connection| -> rusqlite::Result<u64> {
@@ -97,7 +111,7 @@ pub(super) fn rewrite_session_index(
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> io::Result<u64> {
     let db = home.join(DATABASE_FILENAME);
-    if optional(db.metadata())?.is_none() {
+    if !index_paths_are_regular(home)? || !db.is_file() {
         return Ok(0);
     }
     rewrite_index(&db, from, to, on_progress).map_err(io::Error::other)
@@ -199,9 +213,11 @@ fn rewrite_summary(
 }
 
 fn task_files(home: &Path) -> io::Result<Vec<PathBuf>> {
-    let Some(dirs) = optional(fs::read_dir(home.join("task-sessions")))? else {
+    let root = home.join("task-sessions");
+    if !optional(root.symlink_metadata())?.is_some_and(|entry| entry.is_dir()) {
         return Ok(Vec::new());
-    };
+    }
+    let dirs = fs::read_dir(root)?;
     let mut files = Vec::new();
     for entry in dirs {
         let entry = entry?;

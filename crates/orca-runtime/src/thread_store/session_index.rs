@@ -541,7 +541,7 @@ fn ensure_backfill_complete_at(home: &Path) -> io::Result<()> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if active.insert(home.to_path_buf()) {
             drop(active);
-            let result = backfill(home);
+            let result = backfill(home, true);
             backfills
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -724,7 +724,7 @@ fn spawn_backfill_if_needed(home: PathBuf) {
     let _ = thread::Builder::new()
         .name("orca-session-index-backfill".to_string())
         .spawn(move || {
-            let _ = backfill(&home);
+            let _ = backfill(&home, true);
             BACKFILLS
                 .get_or_init(|| Mutex::new(HashSet::new()))
                 .lock()
@@ -733,20 +733,21 @@ fn spawn_backfill_if_needed(home: PathBuf) {
         });
 }
 
-fn backfill(home: &Path) -> io::Result<()> {
+pub(crate) fn backfill(home: &Path, follow_session_root_links: bool) -> io::Result<()> {
     let mut connection = open_index(home)?;
     let mut candidates = Vec::new();
-    let sessions = home.join("sessions");
-    if sessions.exists() {
-        collect_session_files(&sessions, &mut |path| {
-            candidates.push((path.to_path_buf(), false));
-        })?;
-    }
-    let archive = home.join("archive");
-    if archive.exists() {
-        collect_session_files(&archive, &mut |path| {
-            candidates.push((path.to_path_buf(), true));
-        })?;
+    for (directory, archived) in [("sessions", false), ("archive", true)] {
+        let root = home.join(directory);
+        let is_directory = if follow_session_root_links {
+            root.exists()
+        } else {
+            root.symlink_metadata().is_ok_and(|entry| entry.is_dir())
+        };
+        if is_directory {
+            collect_session_files(&root, &mut |path| {
+                candidates.push((path.to_path_buf(), archived));
+            })?;
+        }
     }
 
     let summaries = candidates

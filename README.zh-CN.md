@@ -58,7 +58,11 @@ PowerShell 5.1 仅适用于不需要 AppContainer 隔离的显式配置。协议
 
 运行 `risso migrate` 可手动迁移、继续中断的迁移或修复迁移后的目录。用 `risso migrate --dry-run` 预览，用 `risso migrate --rollback` 把默认目录移回原处。
 
-使用 npm 过渡包时，切换前只有 `orca` 命令，请运行 `orca migrate`。`--rollback` 会记录已关闭迁移提示，启动时不再询问。要退回 npm 版 0.5.x，请运行 `npm install -g @blade-ai/orca@0.5`，因为 `@blade-ai/orca@latest` 现在是过渡包。若两个数据目录同时存在，请关闭 Risso，将 `~/.risso` 重命名（例如 `~/.risso.bak`），运行 `risso migrate`（使用过渡包时运行 `orca migrate`），再复制回需要的文件。
+未显式指定目录时，`<home>` 的选择顺序为：Risso 已经创建或迁移过的 `~/.risso`，实际存在且不是链接的 `~/.orca`，最后是 `~/.risso`。优先读取 `RISSO_HOME`，仅在未设置时读取 `ORCA_HOME`。值为空白时使用默认目录。
+
+如果 `~/.risso` 里有零散文件，迁移会先把它们合并到 Orca 主目录，再将目录移到 `~/.risso`。如果 `~/.risso` 已是 Risso 主目录，且旧版 Orca 又创建了实际的 `~/.orca`，则把 Orca 数据合并到 Risso 主目录。同路径冲突时保留当前主目录的版本，其余版本逐一列出并保存在 `~/.risso-merge-backup-<YYYYMMDD-HHMMSS>`。回滚会保留备份。如果 `~/.risso` 被文件或不受支持的链接占用，请关闭 Risso，将占用该路径的文件或链接移到安全位置，再重试。
+
+使用 npm 过渡包时，切换前只有 `orca` 命令，请运行 `orca migrate`。`--rollback` 会记录已关闭迁移提示，启动时不再询问。要退回 npm 版 0.5.x，请运行 `npm install -g @blade-ai/orca@0.5`，因为 `@blade-ai/orca@latest` 现在是过渡包。
 
 - 在 0.6.x 中优先读取 `RISSO_*`，未设置时仍读取 `ORCA_*`。
 - 项目状态优先放在 `.risso/`，也兼容已有的 `.orca/`。
@@ -118,7 +122,7 @@ Risso 还提供可选的[共享 ACP 会话](docs/acp-daemon.md)（Unix 上的 `r
 - **MCP 服务器。** TUI 一打开，配置里的服务器就在后台开始连接。`/mcp` 显示每个服务器的状态、工具和 prompts，可以重新连接、登录或退出登录；每个 MCP prompt 都是一条斜杠命令：`/mcp__<server>__<prompt>`。
 - **macOS 上的 computer use。** 在 macOS 14 及以上，TUI 主会话可以观察和操作其他应用，用来检查界面、在没有命令行接口的应用里做事，或在你指定的应用里完成工作。应用可授权一次、本会话或保存为规则；在 `full-auto` 之外，你原先开着的窗口另行询问，应用授权不覆盖它们。按 `4` 保留窗口并让 Risso 继续（Esc 可能直接停止整轮）。密码输入单独询问，适用的整个工具规则预先批准时除外。只显示本会话用过的应用的窗口标题。系统权限和前台切换见 [Computer Use](https://rissoagent.dev/docs/#computer-use)。
 - **计划、目标与回顾。** `/plan` 只读调查，最后给出待你批准的计划；`/goal` 设置持久目标；`/recap` 总结当前会话，你离开一段时间再回来时 Risso 也会自动写一份；`/side` 打开侧边对话，适合临时问个问题。
-- **会话。** `/new` 开始新会话。按 `Ctrl+S` 搜索会话，控制台可见时在 Threads 中搜索，隐藏时在 Sessions 中搜索；如果打开的命令页自己使用 `Ctrl+S`（例如 Goals & workflows 用它停止运行），则由该页处理。在控制台中，`/resume` 也会打开 Threads 搜索。控制台隐藏时，`/resume` 在 Sessions 中显示当前项目的会话，可分叉、重命名、归档、删除和复制会话 ID。按 `Ctrl+A` 查看所有项目。其他命令包括 `/fork [名称]`、`/rename [名称]`、`/model`、`/config` 和 `/copy [N]`。模型和推理强度的选择会保存到用户 `config.toml`，新会话也会沿用。`/status` 显示实际的 execution profile、shell sandbox 和 permission profile。`Ctrl+L` 只清屏，不清除会话；退出时 Risso 会输出 `risso --resume <SESSION_ID>` 恢复命令。
+- **会话。** `/new` 开始新会话。按 `Ctrl+S` 搜索会话，控制台可见时在 Threads 中搜索，隐藏时在 Sessions 中搜索；如果打开的命令页自己使用 `Ctrl+S`（例如 Goals & workflows 用它停止运行），则由该页处理。在控制台中，`/resume` 也会打开 Threads 搜索。控制台隐藏时，`/resume` 在 Sessions 中显示当前项目的会话，可分叉、重命名、归档、删除和复制会话 ID。按 `Ctrl+A` 查看所有项目。其他命令包括 `/fork [名称]`、`/rename [名称]`、`/model`、`/config` 和 `/copy [N]`。模型和推理强度的选择会保存到用户 `config.toml`，新会话也会沿用。`/status` 显示实际的 execution profile、shell sandbox 和 permission profile。`Ctrl+L` 只清屏，不清除会话；退出时 Risso 会输出 `risso --resume <SESSION_ID>` 恢复命令，通过旧命令启动时则输出 `orca --resume <SESSION_ID>`。
 
 [终端界面指南](https://rissoagent.dev/docs/#terminal-ui)介绍了屏幕上的各个部分和全部按键。
 
@@ -220,7 +224,7 @@ Shell 命令不能联网。`full-auto` 有完整访问权限，卡片上会单�
   Protocol（ACP）协议。
 
 配置优先级依次为命令行参数、环境变量、受信任项目配置、用户配置和默认值。运行 `risso --help`
-或 `risso exec --help` 查看完整命令。用户配置位于 `~/.risso/config.toml`；
+或 `risso exec --help` 查看完整命令。用户配置位于 `<home>/config.toml`；
 受信任的项目还可以提供 `.risso/config.toml`、`AGENTS.md`、规则、Skills 和工作流。
 
 未配置模型或模型为 `auto` 时，Risso 使用 `deepseek-flash`（DeepSeek-V4.1-Flash）。
@@ -231,7 +235,7 @@ Risso 会将其归一化为 `deepseek-flash`，并统一采用 Flash 计费和�
 Risso 会显式开启 DeepSeek 思考模式：可以在 `config.toml` 中将 `reasoning_effort` 设为 `low`、`high` 或 `max`（默认），
 也可以使用 `RISSO_REASONING_EFFORT`。
 
-成本估算按 DeepSeek 公布的价格计算，包括周一至周五北京时间 9:00–12:00 和 14:00–18:00 的高峰价（中国法定节假日全天按空闲价）。Risso 自带发布时的价格，每个进程在会话启动时检查一次：缓存缺失或已满 24 小时，就在后台从 [models.dev](https://models.dev) 刷新。在 `~/.risso/config.toml` 的 `[pricing]` 里设置 `refresh = false` 就不会联网刷新价格。要自己给某个模型定价（比如通过其他 endpoint 调用的模型），在 `[models."<名称>".pricing]` 里设置 `input_cache_miss`、`input_cache_hit` 和 `output`（美元 / 百万 tokens），这个价格不分时段。这两项都只在用户配置里生效。
+成本估算按 DeepSeek 公布的价格计算，包括周一至周五北京时间 9:00–12:00 和 14:00–18:00 的高峰价（中国法定节假日全天按空闲价）。Risso 自带发布时的价格，每个进程在会话启动时检查一次：缓存缺失或已满 24 小时，就在后台从 [models.dev](https://models.dev) 刷新。在 `<home>/config.toml` 的 `[pricing]` 里设置 `refresh = false` 就不会联网刷新价格。要自己给某个模型定价（比如通过其他 endpoint 调用的模型），在 `[models."<名称>".pricing]` 里设置 `input_cache_miss`、`input_cache_hit` 和 `output`（美元 / 百万 tokens），这个价格不分时段。这两项都只在用户配置里生效。
 
 ACP 客户端和 TUI 都可以输入 JPEG、PNG、GIF 和 WebP 图片：Flash 直接读取图片，
 Pro 会先用 Flash 做面向任务的图片分析，再交给 Pro 继续。在 TUI 中用 `Ctrl+V` 粘贴剪贴板里的图片，

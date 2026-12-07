@@ -631,6 +631,16 @@ class OrcaInstalledAgentTests(unittest.TestCase):
             risso.mkdir()
             (risso / "auth.json").write_text('{"DEEPSEEK_API_KEY":"fixture-key"}', encoding="utf-8")
             self.assertEqual(orca_agent._load_api_key(), "fixture-key")
+            legacy = Path(home) / ".orca"
+            legacy.mkdir()
+            (legacy / "auth.json").write_text('{"DEEPSEEK_API_KEY":"legacy-fixture"}', encoding="utf-8")
+            self.assertEqual(orca_agent._load_api_key(), "legacy-fixture")
+            for name in (".risso-home", "migrated-from-orca.json"):
+                marker = risso / name
+                marker.touch()
+                self.assertEqual(orca_agent._load_api_key(), "fixture-key")
+                marker.unlink()
+
 
     def test_run_redacts_the_key_from_persisted_artifacts(self) -> None:
         leaked = 'tool output: DEEPSEEK_API_KEY=sk-test-key-178\n'

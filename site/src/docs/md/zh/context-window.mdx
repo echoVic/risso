@@ -27,4 +27,4 @@ DeepSeek 对回放中命中缓存的输入按缓存命中价计费。Risso 将�
 
 在有历史记录的会话中，MCP、外部工具、`web_fetch` 和 `web_search` 的文本结果超过约 12,500 token 时，Risso 会把全文存成文件。模型能看到结果的开头和结尾，以及全文路径。它可以用 `read_file` 传入 `unit: "bytes"`、`offset` 和 `limit` 按字节分段读取，也可以用 `grep` 搜索。两个工具都能读取当前会话保存的结果。
 
-Risso 会先脱敏，再将结果存入 `$RISSO_HOME/session-results/<session-id>/spill/`。在 Unix 上，只有文件所有者有读写权限。工具输出缩减后仍保留路径，删除会话会一并删除这些文件。保存失败时，工具按原有方式返回结果。外部工具输出超出 1 MiB 的部分无法保存。Shell 任务、`read_file`、`grep`、`glob` 和 `task_read_output` 继续使用各自的输出上限或分页机制。
+Risso 会先脱敏，再将结果存入 [Risso 主目录](#configuration)中的 `<home>/session-results/<session-id>/spill/`。在 Unix 上，只有文件所有者有读写权限。工具输出缩减后仍保留路径，删除会话会一并删除这些文件。保存失败时，工具按原有方式返回结果。外部工具输出超出 1 MiB 的部分无法保存。Shell 任务、`read_file`、`grep`、`glob` 和 `task_read_output` 继续使用各自的输出上限或分页机制。

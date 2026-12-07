@@ -8,8 +8,7 @@ credential store next to it); a project's `.risso/config.toml` is never
 touched, and a change takes effect the next time a session starts. See
 the [CLI reference](/docs/#cli-reference) for the full option list.
 
-The user configuration is $RISSO_HOME/config.toml when RISSO_HOME is set,
-otherwise ~/.risso/config.toml.
+The user configuration is `<home>/config.toml` in the [Risso home](#configuration).
 
 ## Stdio server
 
@@ -101,7 +100,7 @@ fixes the port of the address the browser comes back to,
 `http://127.0.0.1:<port>/callback`, for a server that only accepts a
 redirect address registered in advance; otherwise any free port is used.
 
-OAuth tokens are stored in `$RISSO_HOME/mcp-credentials.json`, next to
+OAuth tokens are stored in `<home>/mcp-credentials.json`, next to
 `config.toml` and readable only by its owner, keyed by server name and url —
 moving a server to a new url invalidates the login saved under the old one.
 `risso mcp list` and `risso mcp get` show each server's auth status

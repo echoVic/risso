@@ -1,5 +1,6 @@
 //! In-place migration of the default Orca home to Risso.
 
+mod merge;
 mod processes;
 mod rewrite;
 
@@ -11,19 +12,21 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use orca_core::brand::{HOME_DIR_NAME, LEGACY_HOME_DIR_NAME};
-use orca_core::home::home_override_with;
+use orca_core::home::{home_override_with, is_risso_home};
 use orca_platform::fs::{AtomicWritePolicy, atomic_write_private, move_file_for_cleanup};
 use serde::{Deserialize, Serialize};
 
 use self::processes::product_processes;
 use self::rewrite::{
-    count_session_rows, count_task_files, rewrite_session_index, rewrite_task_sessions,
+    count_session_rows, count_task_files, index_paths_are_regular, rewrite_session_index,
+    rewrite_task_sessions,
 };
 
+pub use merge::{MergePlan, MergeWinner, completed_clashes};
 pub use processes::list_system_processes;
 
 pub const JOURNAL_FILE: &str = ".risso-migration.json";
-pub const MARKER_FILE: &str = "migrated-from-orca.json";
+pub use orca_core::home::{HOME_MARKER_FILE, MARKER_FILE};
 pub const DISMISSED_FILE: &str = ".risso-migration-dismissed";
 
 #[derive(Clone, Debug)]
@@ -33,7 +36,7 @@ pub struct MigrationPaths {
 }
 
 impl MigrationPaths {
-    fn in_account(account_home: &Path) -> Self {
+    pub(crate) fn in_account(account_home: &Path) -> Self {
         Self {
             from: account_home.join(LEGACY_HOME_DIR_NAME),
             to: account_home.join(HOME_DIR_NAME),
@@ -44,8 +47,8 @@ impl MigrationPaths {
 #[derive(Debug)]
 pub enum MigrationStatus {
     NotNeeded,
-    Pending(MigrationPaths),
-    Dismissed(MigrationPaths),
+    Pending(MigrationPaths, PendingShape),
+    Dismissed(MigrationPaths, PendingShape),
     /// A migration or rollback stopped part-way; running it again finishes it.
     Incomplete {
         paths: MigrationPaths,
@@ -53,6 +56,14 @@ pub enum MigrationStatus {
     },
     /// Both the legacy home and a conflicting entry at the Risso home exist.
     Conflict(MigrationPaths),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingShape {
+    Absent,
+    Empty,
+    Stray,
+    RissoHome,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +75,8 @@ pub enum MigrationDirection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MigrationStep {
     CheckProcesses,
+    MergeHomes,
+    BackupMerge,
     MoveHome,
     LinkLegacy,
     RewriteSessionIndex,
@@ -99,6 +112,14 @@ pub struct MigrationReport {
     /// Whether the legacy link is in place when this operation completes.
     pub linked_legacy: bool,
     pub warnings: Vec<String>,
+    pub merge_clashes: Vec<MergeClash>,
+    pub merge_backups: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MergeClash {
+    pub relative_path: PathBuf,
+    pub backup_path: PathBuf,
 }
 
 #[derive(Debug)]
@@ -107,6 +128,7 @@ pub struct MigrationPlan {
     pub sessions_to_rewrite: u64,
     pub task_files_to_rewrite: u64,
     pub warnings: Vec<String>,
+    pub merge: Option<MergePlan>,
 }
 
 #[derive(Debug)]
@@ -163,6 +185,8 @@ struct Journal {
     to: PathBuf,
     direction: MigrationDirection,
     started_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    merges: Vec<merge::JournalMerge>,
 }
 
 #[derive(Serialize)]
@@ -200,37 +224,98 @@ pub fn migration_status_in(
             direction: journal.direction,
         };
     }
-    if !paths
-        .from
-        .symlink_metadata()
-        .is_ok_and(|entry| entry.is_dir())
-    {
+    if !real_directory(&paths.from) {
         return MigrationStatus::NotNeeded;
     }
-    if !matches!(
-        destination_metadata(&paths.to),
-        Ok(None) | Ok(Some(Destination::EmptyDirectory))
-    ) {
-        return MigrationStatus::Conflict(paths);
-    }
+    let shape = match pending_shape(&paths) {
+        Ok(Some(shape)) => shape,
+        _ => return MigrationStatus::Conflict(paths),
+    };
     if paths.from.join(DISMISSED_FILE).is_file() {
-        MigrationStatus::Dismissed(paths)
+        MigrationStatus::Dismissed(paths, shape)
     } else {
-        MigrationStatus::Pending(paths)
+        MigrationStatus::Pending(paths, shape)
     }
 }
 
-pub fn plan(paths: &MigrationPaths) -> io::Result<MigrationPlan> {
-    let home = match optional(paths.from.symlink_metadata())? {
-        Some(metadata) if metadata.is_dir() => &paths.from,
-        _ => &paths.to,
+fn pending_shape(paths: &MigrationPaths) -> io::Result<Option<PendingShape>> {
+    let shape = match optional(paths.to.symlink_metadata())? {
+        None => PendingShape::Absent,
+        Some(entry) if is_risso_home(&paths.to) => {
+            if entry.is_symlink() {
+                let current = paths.to.canonicalize()?;
+                let legacy = paths.from.canonicalize()?;
+                if current.starts_with(&legacy) || legacy.starts_with(&current) {
+                    return Ok(None);
+                }
+            }
+            PendingShape::RissoHome
+        }
+        Some(entry) if entry.is_dir() => {
+            if fs::read_dir(&paths.to)?.next().transpose()?.is_none() {
+                PendingShape::Empty
+            } else {
+                PendingShape::Stray
+            }
+        }
+        Some(_) => return Ok(None),
     };
-    let (task_files_to_rewrite, warnings) = count_task_files(home, &paths.from, &paths.to)?;
+    Ok(Some(shape))
+}
+
+fn real_directory(path: &Path) -> bool {
+    path.symlink_metadata().is_ok_and(|entry| entry.is_dir())
+}
+
+pub fn plan(paths: &MigrationPaths) -> io::Result<MigrationPlan> {
+    let located = locate_journal(paths)?;
+    let merge = merge::plan(paths, located.as_ref())?;
+    let home = located.as_ref().map(|(home, _)| home).unwrap_or_else(|| {
+        if is_risso_home(&paths.to) || !real_directory(&paths.from) {
+            &paths.to
+        } else {
+            &paths.from
+        }
+    });
+    plan_for(paths, home, merge)
+}
+
+pub(crate) fn plan_rollback(paths: &MigrationPaths) -> io::Result<MigrationPlan> {
+    let reverse = MigrationPaths {
+        from: paths.to.clone(),
+        to: paths.from.clone(),
+    };
+    let home = if real_directory(&paths.to) {
+        &paths.to
+    } else {
+        &paths.from
+    };
+    plan_for(&reverse, home, None)
+}
+
+fn plan_for(
+    paths: &MigrationPaths,
+    home: &Path,
+    merge: Option<MergePlan>,
+) -> io::Result<MigrationPlan> {
+    let (mut tasks, mut warnings) = count_task_files(home, &paths.from, &paths.to)?;
+    let mut sessions = count_session_rows(home, &paths.from)?;
+    if let Some(merge) = &merge
+        && let Some(loser) = &merge.loser
+    {
+        let (extra_tasks, extra_warnings) = count_task_files(loser, &paths.from, &paths.to)?;
+        tasks += extra_tasks;
+        warnings.extend(extra_warnings);
+        if !merge.keep_index {
+            sessions += count_session_rows(loser, &paths.from)?;
+        }
+    }
     Ok(MigrationPlan {
         paths: paths.clone(),
-        sessions_to_rewrite: count_session_rows(home, &paths.from)?,
-        task_files_to_rewrite,
+        sessions_to_rewrite: sessions,
+        task_files_to_rewrite: tasks,
         warnings,
+        merge,
     })
 }
 
@@ -241,7 +326,11 @@ pub fn dismiss(paths: &MigrationPaths) -> io::Result<()> {
             "the legacy home is not a real directory",
         ));
     }
-    write_private(&paths.from.join(DISMISSED_FILE), b"")
+    let dismissal = paths.from.join(DISMISSED_FILE);
+    if dismissal.is_file() {
+        return Ok(());
+    }
+    write_private(&dismissal, b"")
 }
 
 /// Move the default home forward, or finish the direction recorded in a journal.
@@ -250,7 +339,17 @@ pub fn migrate(
     list: ProcessLister,
     on_event: &mut dyn FnMut(MigrationEvent),
 ) -> Result<MigrationReport, MigrationError> {
-    move_home(paths, MigrationDirection::Forward, list, on_event)
+    migrate_with_backup(paths, list, None, on_event)
+}
+
+pub(crate) fn migrate_with_backup(
+    paths: &MigrationPaths,
+    list: ProcessLister,
+    backup: Option<&Path>,
+    on_event: &mut dyn FnMut(MigrationEvent),
+) -> Result<MigrationReport, MigrationError> {
+    check_processes(list, on_event)?;
+    move_home_after_check(paths, MigrationDirection::Forward, backup, on_event)
 }
 
 pub fn rollback(
@@ -277,7 +376,7 @@ pub fn repair(
     require_marker(&paths.to, MigrationStep::LinkLegacy)?;
     let mut report = MigrationReport::default();
     link_legacy(paths, &mut report, on_event);
-    rewrite_home(&paths.from, &paths.to, &mut report, on_event)?;
+    rewrite_home(&paths.from, &paths.to, false, &mut report, on_event)?;
     Ok(report)
 }
 
@@ -288,26 +387,36 @@ fn move_home(
     on_event: &mut dyn FnMut(MigrationEvent),
 ) -> Result<MigrationReport, MigrationError> {
     check_processes(list, on_event)?;
+    move_home_after_check(paths, requested, None, on_event)
+}
+
+fn move_home_after_check(
+    paths: &MigrationPaths,
+    requested: MigrationDirection,
+    proposed_backup: Option<&Path>,
+    on_event: &mut dyn FnMut(MigrationEvent),
+) -> Result<MigrationReport, MigrationError> {
     let step = MigrationStep::MoveHome;
     let journal = locate_journal(paths).map_err(|error| step_error(step, error))?;
-    let (journal, moved) = match journal {
+    let (mut journal, mut location) = match journal {
         Some((_, journal))
             if requested == MigrationDirection::Rollback
                 && journal.direction == MigrationDirection::Forward =>
         {
             return Err(MigrationError::NotMigrated);
         }
-        Some((location, journal)) => {
-            let moved = location == journal.to;
-            (journal, moved)
-        }
+        Some((location, journal)) => (journal, location),
         None => {
             let (from, to) = match requested {
                 MigrationDirection::Forward => (&paths.from, &paths.to),
                 MigrationDirection::Rollback => (&paths.to, &paths.from),
             };
+            let mut merges = Vec::new();
             if requested == MigrationDirection::Rollback {
                 require_marker(from, step)?;
+                merges = merge::read_completed(from).map_err(|error| step_error(step, error))?;
+            } else if real_directory(from) {
+                merges = merge::read_dismissal(from).map_err(|error| step_error(step, error))?;
             }
             (
                 Journal {
@@ -315,34 +424,76 @@ fn move_home(
                     to: to.clone(),
                     direction: requested,
                     started_at_ms: now_ms(),
+                    merges,
                 },
-                false,
+                from.clone(),
             )
         }
     };
-    on_event(MigrationEvent::StepStarted(step));
-    if moved && journal.direction == MigrationDirection::Forward {
-        // An older Orca may have recreated its home before the link was made.
-        // Leave the journal in place until the conflicting entry is resolved.
-        if let Some(entry) =
-            optional(paths.from.symlink_metadata()).map_err(|error| step_error(step, error))?
-            && !is_link_to(&paths.from, &paths.to, &entry)
-                .map_err(|error| step_error(step, error))?
-        {
-            return Err(MigrationError::Conflict(paths.from.clone()));
+    if journal.direction == MigrationDirection::Forward {
+        if let Some(obstruction) = forward_obstruction_at(paths, &location)? {
+            return Err(MigrationError::Conflict(obstruction));
         }
-    } else if !moved {
-        move_directory(&journal)?;
+        merge::run(
+            paths,
+            &mut journal,
+            &mut location,
+            proposed_backup,
+            on_event,
+        )?;
     }
-    on_event(MigrationEvent::StepFinished(step));
+    on_event(MigrationEvent::StepStarted(step));
+    if location != journal.to {
+        move_directory(&journal)?;
+    } else if journal.direction == MigrationDirection::Forward
+        && let Some(entry) =
+            optional(paths.from.symlink_metadata()).map_err(|error| step_error(step, error))?
+        && !is_link_to(&paths.from, &paths.to, &entry).map_err(|error| step_error(step, error))?
+    {
+        return Err(MigrationError::Conflict(paths.from.clone()));
+    }
 
+    on_event(MigrationEvent::StepFinished(step));
     let mut report = MigrationReport::default();
     if journal.direction == MigrationDirection::Forward {
         link_legacy(paths, &mut report, on_event);
     }
-    rewrite_home(&journal.from, &journal.to, &mut report, on_event)?;
+    rewrite_home(
+        &journal.from,
+        &journal.to,
+        journal.direction == MigrationDirection::Forward && !journal.merges.is_empty(),
+        &mut report,
+        on_event,
+    )?;
     run_step(MigrationStep::Finish, on_event, |_| finish(&journal))?;
+    merge::report(&journal, &mut report);
     Ok(report)
+}
+
+pub(crate) fn forward_obstruction(paths: &MigrationPaths) -> Option<PathBuf> {
+    let (location, journal) = locate_journal(paths).ok().flatten()?;
+    if journal.direction != MigrationDirection::Forward {
+        return None;
+    }
+    forward_obstruction_at(paths, &location).ok().flatten()
+}
+
+fn forward_obstruction_at(
+    paths: &MigrationPaths,
+    location: &Path,
+) -> Result<Option<PathBuf>, MigrationError> {
+    let map_io = |error| step_error(MigrationStep::MoveHome, error);
+    if location == paths.to {
+        let Some(entry) = optional(paths.from.symlink_metadata()).map_err(map_io)? else {
+            return Ok(None);
+        };
+        if !entry.is_dir() && !is_link_to(&paths.from, &paths.to, &entry).map_err(map_io)? {
+            return Ok(Some(paths.from.clone()));
+        }
+    } else if real_directory(&paths.from) && pending_shape(paths).map_err(map_io)?.is_none() {
+        return Ok(Some(paths.to.clone()));
+    }
+    Ok(None)
 }
 
 fn move_directory(journal: &Journal) -> Result<(), MigrationError> {
@@ -364,20 +515,14 @@ fn move_directory(journal: &Journal) -> Result<(), MigrationError> {
         return Err(MigrationError::Conflict(to.clone()));
     }
     // Write the journal before removing the destination link or empty directory.
-    write_private(
-        &from.join(JOURNAL_FILE),
-        &serde_json::to_vec(journal)
-            .map_err(io::Error::other)
-            .map_err(map_io)?,
-    )
-    .map_err(map_io)?;
+    write_journal(from, journal).map_err(map_io)?;
     match destination {
         Some(Destination::EmptyDirectory) => fs::remove_dir(to).map_err(map_io)?,
         Some(Destination::Entry(entry)) => remove_legacy_link(to, &entry).map_err(map_io)?,
         None => {}
     }
     if let Err(error) = fs::rename(from, to) {
-        if journal.direction == MigrationDirection::Forward {
+        if journal.direction == MigrationDirection::Forward && journal.merges.is_empty() {
             let _ = fs::remove_file(from.join(JOURNAL_FILE));
         }
         return Err(map_io(error));
@@ -432,12 +577,17 @@ fn link_legacy(
 fn rewrite_home(
     from: &Path,
     to: &Path,
+    rebuild: bool,
     report: &mut MigrationReport,
     on_event: &mut dyn FnMut(MigrationEvent),
 ) -> Result<(), MigrationError> {
     report.sessions_rewritten =
         run_step(MigrationStep::RewriteSessionIndex, on_event, |progress| {
-            rewrite_session_index(to, from, to, progress)
+            let rewritten = rewrite_session_index(to, from, to, progress)?;
+            if rebuild && index_paths_are_regular(to)? {
+                crate::thread_store::session_index::backfill(to, false)?;
+            }
+            Ok(rewritten)
         })?;
     let mut warnings = Vec::new();
     let result = run_step(MigrationStep::RewriteTaskSessions, on_event, |progress| {
@@ -474,6 +624,7 @@ fn finish(journal: &Journal) -> io::Result<()> {
     match journal.direction {
         MigrationDirection::Forward => {
             optional(fs::remove_file(journal.to.join(DISMISSED_FILE)))?;
+            write_private(&journal.to.join(HOME_MARKER_FILE), b"")?;
             let complete = Marker {
                 journal,
                 state: "done",
@@ -484,7 +635,13 @@ fn finish(journal: &Journal) -> io::Result<()> {
         }
         MigrationDirection::Rollback => {
             optional(fs::remove_file(marker))?;
-            write_private(&journal.to.join(DISMISSED_FILE), b"")?;
+            optional(fs::remove_file(journal.to.join(HOME_MARKER_FILE)))?;
+            let saved = if journal.merges.is_empty() {
+                Vec::new()
+            } else {
+                serde_json::to_vec(journal)?
+            };
+            write_private(&journal.to.join(DISMISSED_FILE), &saved)?;
             // Keep the journal discoverable until the rollback has finished.
             fs::remove_file(file)?;
             #[cfg(unix)]
@@ -494,30 +651,63 @@ fn finish(journal: &Journal) -> io::Result<()> {
     }
 }
 
+fn write_journal(home: &Path, journal: &Journal) -> io::Result<()> {
+    write_private(&home.join(JOURNAL_FILE), &serde_json::to_vec(journal)?)
+}
+
 fn locate_journal(paths: &MigrationPaths) -> io::Result<Option<(PathBuf, Journal)>> {
-    // Inspect real directories only. A forward journal in .risso is also
-    // reachable through .orca as soon as the link has been created.
+    // Prefer the destination. A forward journal there can coexist with a
+    // recreated legacy directory and with files from that older installation.
+    let mut invalid = None;
     for home in [&paths.to, &paths.from] {
-        if !optional(home.symlink_metadata())?.is_some_and(|entry| entry.is_dir()) {
+        if !(real_directory(home) || home == &paths.to && is_risso_home(home)) {
             continue;
         }
-        let Some(contents) = optional(fs::read(home.join(JOURNAL_FILE)))? else {
+        let file = home.join(JOURNAL_FILE);
+        let Some(metadata) = optional(file.symlink_metadata())? else {
             continue;
         };
-        let journal: Journal = serde_json::from_slice(&contents)?;
+        let result = if metadata.is_file() {
+            fs::read(&file).and_then(|contents| {
+                serde_json::from_slice::<Journal>(&contents).map_err(io::Error::other)
+            })
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "migration journal is not a regular file",
+            ))
+        };
+        let journal = match result {
+            Ok(journal) => journal,
+            Err(error) => {
+                let other = if home == &paths.to {
+                    &paths.from
+                } else {
+                    &paths.to
+                };
+                if !real_directory(other)
+                    || orca_core::home::default_home_in(
+                        paths.to.parent().unwrap_or_else(|| Path::new(".")),
+                    ) == *home
+                {
+                    invalid = Some(error);
+                }
+                continue;
+            }
+        };
         let (from, to) = match journal.direction {
             MigrationDirection::Forward => (&paths.from, &paths.to),
             MigrationDirection::Rollback => (&paths.to, &paths.from),
         };
-        if journal.from != *from || journal.to != *to {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "migration journal paths do not match this account",
-            ));
+        if journal.from == *from && journal.to == *to {
+            return Ok(Some((home.clone(), journal)));
         }
-        return Ok(Some((home.clone(), journal)));
+        invalid = Some(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "migration journal paths do not match this account",
+        ));
     }
-    Ok(None)
+    invalid.map_or(Ok(None), Err)
 }
 
 fn require_marker(home: &Path, step: MigrationStep) -> Result<(), MigrationError> {
@@ -644,8 +834,10 @@ fn sync_directory(directory: &Path) -> io::Result<()> {
 
 fn step_error(step: MigrationStep, error: io::Error) -> MigrationError {
     #[cfg(windows)]
-    let error = if step == MigrationStep::MoveHome
-        && matches!(error.raw_os_error(), Some(5 | 32 | 33))
+    let error = if matches!(
+        step,
+        MigrationStep::MoveHome | MigrationStep::MergeHomes | MigrationStep::BackupMerge
+    ) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
     {
         io::Error::new(
             error.kind(),
@@ -657,9 +849,11 @@ fn step_error(step: MigrationStep, error: io::Error) -> MigrationError {
     MigrationError::Io { step, error }
 }
 
-fn step_label(step: MigrationStep) -> &'static str {
+pub fn step_label(step: MigrationStep) -> &'static str {
     match step {
         MigrationStep::CheckProcesses => "Check processes",
+        MigrationStep::MergeHomes => "Merge homes",
+        MigrationStep::BackupMerge => "Back up remaining entries",
         MigrationStep::MoveHome => "Move home",
         MigrationStep::LinkLegacy => "Link legacy home",
         MigrationStep::RewriteSessionIndex => "Update session index",

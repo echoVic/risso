@@ -1,13 +1,15 @@
-import { existsSync, statSync } from "node:fs";
+import { lstatSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-export function sourceHome() {
-  const override = process.env.RISSO_HOME ?? process.env.ORCA_HOME;
+export function sourceHome(account = os.homedir(), env = process.env) {
+  const override = env.RISSO_HOME ?? env.ORCA_HOME;
   if (override?.trim()) return override;
-  const account = os.homedir();
   const current = path.join(account, ".risso");
   const legacy = path.join(account, ".orca");
-  if (!existsSync(current) && statSync(legacy, { throwIfNoEntry: false })?.isDirectory()) return legacy;
+  const isFile = (name) => statSync(path.join(current, name), { throwIfNoEntry: false })?.isFile();
+  if (statSync(current, { throwIfNoEntry: false })?.isDirectory()
+      && (isFile(".risso-home") || isFile("migrated-from-orca.json"))) return current;
+  if (lstatSync(legacy, { throwIfNoEntry: false })?.isDirectory()) return legacy;
   return current;
 }

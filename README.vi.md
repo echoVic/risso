@@ -48,7 +48,11 @@ Trong lần khởi chạy tương tác đầu tiên sau khi cập nhật, chọn
 
 Chạy `risso migrate` để chuyển dữ liệu thủ công, tiếp tục sau khi bị gián đoạn hoặc sửa thư mục đã chuyển. Dùng `risso migrate --dry-run` để xem trước và `risso migrate --rollback` để đưa thư mục mặc định về vị trí cũ.
 
-Khi dùng gói cầu nối npm, bạn chỉ có lệnh `orca` cho đến khi chuyển gói, nên hãy chạy `orca migrate`. `--rollback` lưu dấu đã bỏ qua lời nhắc, nên lời nhắc sẽ không hiện lại khi khởi động. Để quay lại bản 0.5.x trên npm, chạy `npm install -g @blade-ai/orca@0.5` vì `@blade-ai/orca@latest` hiện là gói cầu nối. Nếu cả hai thư mục đều tồn tại, hãy đóng Risso, đổi tên `~/.risso` (ví dụ thành `~/.risso.bak`), chạy `risso migrate` (`orca migrate` nếu dùng gói cầu nối), rồi chép lại các tệp cần thiết.
+Khi không chỉ định đường dẫn, `<home>` là `~/.risso` sau khi Risso tạo hoặc di chuyển thư mục vào đó. Nếu chưa, Risso dùng `~/.orca` khi đó là thư mục thực, rồi đến `~/.risso` nếu không có thư mục thực ở `~/.orca`. `ORCA_HOME` chỉ được đọc khi chưa đặt `RISSO_HOME`. Giá trị trống chọn đường dẫn mặc định.
+
+Nếu `~/.risso` có tệp nhưng chưa được xác nhận là thư mục của Risso, quá trình di chuyển sẽ hợp nhất các tệp đó vào thư mục Orca trước khi chuyển thư mục. Nếu `~/.risso` đã là thư mục Risso và Orca cũ tạo thư mục thực `~/.orca`, dữ liệu Orca được hợp nhất vào Risso. Mỗi đường dẫn trùng ưu tiên bản trong thư mục đang dùng. Lệnh liệt kê từng mục xung đột được lưu tại `~/.risso-merge-backup-<YYYYMMDD-HHMMSS>`. Hoàn tác vẫn giữ bản sao lưu đó. Nếu một tệp hoặc liên kết không được hỗ trợ chặn `~/.risso`, hãy đóng Risso, chuyển mục đó tới nơi an toàn và thử di chuyển lại.
+
+Khi dùng gói cầu nối npm, bạn chỉ có lệnh `orca` cho đến khi chuyển gói, nên hãy chạy `orca migrate`. `--rollback` lưu dấu đã bỏ qua lời nhắc, nên lời nhắc sẽ không hiện lại khi khởi động. Để quay lại bản 0.5.x trên npm, chạy `npm install -g @blade-ai/orca@0.5` vì `@blade-ai/orca@latest` hiện là gói cầu nối.
 
 - Trong dòng 0.6.x, biến `RISSO_*` được ưu tiên. Risso vẫn đọc các biến `ORCA_*` khi biến tương ứng chưa được đặt.
 - Dùng `.risso/` cho trạng thái dự án. Risso vẫn đọc `.orca/` để tương thích.
@@ -108,7 +112,7 @@ Khi không tìm thấy `orca`, cấu hình Orca có sẵn của Pilion tự cài
 
 Thứ tự ưu tiên cấu hình là tham số CLI, biến môi trường, tệp cấu hình và mặc định.
 Chạy `risso --help` hoặc `risso exec --help` để xem đầy đủ lệnh. Cấu hình người dùng
-nằm tại `~/.risso/config.toml`; dự án đã tin cậy cũng có thể cung cấp
+nằm tại `<home>/config.toml`; dự án đã tin cậy cũng có thể cung cấp
 `.risso/config.toml`, `AGENTS.md`, quy tắc, Skills và workflow.
 
 Tài liệu chi tiết:

@@ -35,9 +35,15 @@ function Resolve-RissoHome([string]$AccountHome) {
     $override = if ($null -ne $env:RISSO_HOME) { $env:RISSO_HOME } else { $env:ORCA_HOME }
     if (-not [string]::IsNullOrWhiteSpace($override)) { return $override }
     $rissoHome = Join-Path $AccountHome ".risso"
-    if (Test-Path -LiteralPath $rissoHome) { return $rissoHome }
+    if ((Test-Path -LiteralPath $rissoHome -PathType Container) -and (
+        (Test-Path -LiteralPath (Join-Path $rissoHome ".risso-home") -PathType Leaf) -or
+        (Test-Path -LiteralPath (Join-Path $rissoHome "migrated-from-orca.json") -PathType Leaf)
+    )) { return $rissoHome }
     $legacyHome = Join-Path $AccountHome ".orca"
-    if (Test-Path -LiteralPath $legacyHome -PathType Container) { return $legacyHome }
+    $legacyItem = Get-Item -LiteralPath $legacyHome -Force -ErrorAction SilentlyContinue
+    if ($null -ne $legacyItem -and $legacyItem.PSIsContainer -and -not ($legacyItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        return $legacyHome
+    }
     return $rissoHome
 }
 

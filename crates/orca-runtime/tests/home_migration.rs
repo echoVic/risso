@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use orca_core::config::AdditionalWorkingDirectory;
 use orca_runtime::history::create_meta;
 use orca_runtime::home_migration::{
-    DISMISSED_FILE, JOURNAL_FILE, MARKER_FILE, MigrationDirection, MigrationError, MigrationEvent,
-    MigrationPaths, MigrationStatus, MigrationStep, dismiss, list_system_processes, migrate,
-    migration_status_in, plan, repair, rollback,
+    DISMISSED_FILE, HOME_MARKER_FILE, JOURNAL_FILE, MARKER_FILE, MigrationDirection,
+    MigrationError, MigrationEvent, MigrationPaths, MigrationStatus, MigrationStep, PendingShape,
+    dismiss, list_system_processes, migrate, migration_status_in, plan, repair, rollback,
 };
 use orca_runtime::thread_store::SessionWriter;
 use rusqlite::Connection;
@@ -152,7 +152,9 @@ fn write_journal(account: &Path, home: &Path, direction: MigrationDirection) {
 fn pending_until_migrated_then_not_needed() {
     let account = account_home();
     let paths = fixture(account.path());
-    let MigrationStatus::Pending(pending) = migration_status_in(account.path(), &no_env) else {
+    let MigrationStatus::Pending(pending, PendingShape::Absent) =
+        migration_status_in(account.path(), &no_env)
+    else {
         panic!("expected pending migration");
     };
     assert_paths_match(&pending, &paths);
@@ -212,6 +214,7 @@ fn migrate_moves_links_rewrites_and_marks() {
     assert_eq!(marker["state"], "done");
     assert!(marker["migratedAtMs"].as_u64().unwrap() >= marker["startedAtMs"].as_u64().unwrap());
     assert!(!paths.to.join(JOURNAL_FILE).exists());
+    assert!(paths.to.join(HOME_MARKER_FILE).is_file());
     assert!(!paths.to.join(DISMISSED_FILE).exists());
     assert_eq!(
         (report.sessions_rewritten, report.task_files_rewritten),
@@ -347,7 +350,7 @@ fn a_failed_forward_rename_removes_the_source_journal() {
         assert!(!paths.from.join(JOURNAL_FILE).exists());
         assert!(matches!(
             (dismissed, migration_status_in(account.path(), &no_env)),
-            (false, MigrationStatus::Pending(_)) | (true, MigrationStatus::Dismissed(_))
+            (false, MigrationStatus::Pending(..)) | (true, MigrationStatus::Dismissed(..))
         ));
     }
 }
@@ -378,16 +381,27 @@ fn interrupted_migration_preserves_a_recreated_legacy_home() {
     write_journal(account.path(), &paths.to, MigrationDirection::Forward);
     write_file(&paths.from, "config.toml", b"created by an older Orca");
 
-    assert!(matches!(
-        migrate(&paths, no_processes, &mut |_| {}),
-        Err(MigrationError::Conflict(path)) if path == paths.from
-    ));
+    write_file(&paths.from, "older-only", b"older data");
+    let report = migrate(&paths, no_processes, &mut |_| {}).unwrap();
     assert_eq!(
-        fs::read(paths.from.join("config.toml")).unwrap(),
+        fs::read(paths.to.join("config.toml")).unwrap(),
+        b"# fixture\n"
+    );
+    assert_eq!(
+        fs::read(&report.merge_clashes[0].backup_path).unwrap(),
         b"created by an older Orca"
     );
-    assert!(paths.to.join(JOURNAL_FILE).exists());
-    assert!(!paths.to.join(MARKER_FILE).exists());
+    assert_eq!(
+        report.merge_clashes[0].relative_path,
+        Path::new("config.toml")
+    );
+    assert_eq!(
+        fs::read(paths.to.join("older-only")).unwrap(),
+        b"older data"
+    );
+    assert!(report.linked_legacy);
+    assert!(paths.to.join(MARKER_FILE).exists());
+    assert!(!paths.to.join(JOURNAL_FILE).exists());
 }
 
 #[cfg(unix)]
@@ -437,7 +451,7 @@ fn rollback_restores_the_orca_home() {
     assert!(paths.from.join(DISMISSED_FILE).exists());
     assert!(matches!(
         migration_status_in(account.path(), &no_env),
-        MigrationStatus::Dismissed(_)
+        MigrationStatus::Dismissed(..)
     ));
 }
 
@@ -465,7 +479,7 @@ fn interrupted_rollback_is_incomplete_and_finishes_on_rerun() {
     assert_eq!(session(&paths.from, "s1").0, paths.from.join(SESSION_FILE));
     assert!(matches!(
         migration_status_in(account.path(), &no_env),
-        MigrationStatus::Dismissed(_)
+        MigrationStatus::Dismissed(..)
     ));
 }
 
@@ -481,7 +495,7 @@ fn blank_risso_home_still_allows_default_home_migration() {
         };
         assert!(matches!(
             migration_status_in(account.path(), &env),
-            MigrationStatus::Pending(_)
+            MigrationStatus::Pending(..)
         ));
     }
 }
@@ -501,16 +515,43 @@ fn env_homes_never_need_migration() {
     }
     assert!(matches!(
         migration_status_in(account.path(), &|_| Some(OsString::new())),
-        MigrationStatus::Pending(_)
+        MigrationStatus::Pending(..)
     ));
 }
 
 #[test]
-fn non_empty_risso_with_real_orca_is_a_conflict_and_migrate_refuses() {
+fn pending_and_dismissed_keep_each_destination_shape() {
+    for shape in [
+        PendingShape::Absent,
+        PendingShape::Empty,
+        PendingShape::Stray,
+        PendingShape::RissoHome,
+    ] {
+        let account = account_home();
+        let paths = paths_in(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        match shape {
+            PendingShape::Absent => {}
+            PendingShape::Empty => fs::create_dir(&paths.to).unwrap(),
+            PendingShape::Stray => write_file(&paths.to, "config.toml", b"stray"),
+            PendingShape::RissoHome => write_file(&paths.to, HOME_MARKER_FILE, b""),
+        }
+        assert!(
+            matches!(migration_status_in(account.path(), &no_env), MigrationStatus::Pending(_, actual) if actual == shape)
+        );
+        dismiss(&paths).unwrap();
+        assert!(
+            matches!(migration_status_in(account.path(), &no_env), MigrationStatus::Dismissed(_, actual) if actual == shape)
+        );
+    }
+}
+
+#[test]
+fn a_file_at_risso_is_a_conflict_and_migrate_refuses() {
     let account = account_home();
     let paths = paths_in(account.path());
     write_file(&paths.from, "config.toml", b"old");
-    write_file(&paths.to, "config.toml", b"new");
+    fs::write(&paths.to, b"obstruction").unwrap();
     let MigrationStatus::Conflict(conflict) = migration_status_in(account.path(), &no_env) else {
         panic!("expected a conflict");
     };
@@ -520,7 +561,29 @@ fn non_empty_risso_with_real_orca_is_a_conflict_and_migrate_refuses() {
     );
     assert!(!paths.from.join(JOURNAL_FILE).exists());
     assert_eq!(fs::read(paths.from.join("config.toml")).unwrap(), b"old");
-    assert_eq!(fs::read(paths.to.join("config.toml")).unwrap(), b"new");
+    assert_eq!(fs::read(&paths.to).unwrap(), b"obstruction");
+}
+
+#[cfg(unix)]
+#[test]
+fn broken_links_and_links_to_files_are_conflicts() {
+    let account = account_home();
+    let paths = paths_in(account.path());
+    fs::create_dir(&paths.from).unwrap();
+    let target = account.path().join("target-file");
+    platform_link_legacy_to(&target, &paths.to);
+    for broken in [true, false] {
+        if !broken {
+            fs::write(&target, b"file").unwrap();
+        }
+        assert!(matches!(
+            migration_status_in(account.path(), &no_env),
+            MigrationStatus::Conflict(_)
+        ));
+        assert!(
+            matches!(migrate(&paths, no_processes, &mut |_| {}), Err(MigrationError::Conflict(path)) if path == paths.to)
+        );
+    }
 }
 
 #[test]
@@ -531,7 +594,7 @@ fn empty_risso_dir_does_not_block() {
     fs::create_dir(&paths.to).unwrap();
     assert!(matches!(
         migration_status_in(account.path(), &no_env),
-        MigrationStatus::Pending(_)
+        MigrationStatus::Pending(..)
     ));
     migrate(&paths, no_processes, &mut |_| {}).unwrap();
     assert_eq!(fs::read(paths.to.join("config.toml")).unwrap(), b"old");
@@ -543,7 +606,9 @@ fn dismiss_marks_and_status_reports_dismissed() {
     let paths = paths_in(account.path());
     fs::create_dir(&paths.from).unwrap();
     dismiss(&paths).unwrap();
-    let MigrationStatus::Dismissed(dismissed) = migration_status_in(account.path(), &no_env) else {
+    let MigrationStatus::Dismissed(dismissed, PendingShape::Absent) =
+        migration_status_in(account.path(), &no_env)
+    else {
         panic!("expected a dismissed migration");
     };
     assert_paths_match(&dismissed, &paths);
@@ -701,4 +766,195 @@ fn real_process_lister_includes_current_process() {
             .iter()
             .any(|(pid, name)| *pid == std::process::id() && !name.is_empty())
     );
+}
+
+#[test]
+fn merge_lists_both_session_indexes_and_preserves_clashes_in_either_direction() {
+    use orca_core::home::{default_home_in, install_test_orca_home};
+    use orca_runtime::thread_store::list_sessions;
+
+    for case_b in [false, true] {
+        let account = account_home();
+        let paths = fixture(account.path());
+        let (winner, loser) = if case_b {
+            (&paths.to, &paths.from)
+        } else {
+            (&paths.from, &paths.to)
+        };
+        let other_session = "sessions/2026/12/02/s2.jsonl";
+        add_session(&paths.to, other_session, "s2");
+        if case_b {
+            write_file(&paths.to, HOME_MARKER_FILE, b"");
+        }
+        write_file(winner, "nested/common/shared", b"winner");
+        write_file(loser, "nested/common/shared", b"loser");
+        write_file(loser, "nested/common/moved", b"moved");
+        write_file(winner, "file-dir", b"winner-file");
+        write_file(loser, "file-dir/child", b"loser-child");
+        write_file(loser, DISMISSED_FILE, b"");
+        write_file(loser, JOURNAL_FILE, b"old unused journal");
+        // Keep both original sidecars. The winner's index remains the active index.
+        write_file(loser, "sessions-index.sqlite3-wal", b"backup WAL");
+        write_file(loser, "sessions-index.sqlite3-shm", b"backup SHM");
+        #[cfg(unix)]
+        {
+            platform_link_legacy_to(Path::new("does-not-exist"), &loser.join("nested/dangling"));
+            platform_link_legacy_to(Path::new("nested"), &winner.join("dir-link"));
+            write_file(loser, "dir-link/child", b"not followed");
+        }
+        assert_eq!(&default_home_in(account.path()), winner);
+        let report = migrate(&paths, no_processes, &mut |_| {}).unwrap();
+        let backup = &report.merge_backups[0];
+        assert_eq!(report.merge_clashes.len(), if cfg!(unix) { 4 } else { 3 });
+        for clash in &report.merge_clashes {
+            assert_eq!(clash.backup_path, backup.join(&clash.relative_path));
+            assert!(clash.backup_path.exists());
+        }
+        assert_eq!(
+            fs::read(paths.to.join("nested/common/shared")).unwrap(),
+            b"winner"
+        );
+        assert_eq!(
+            fs::read(paths.to.join("nested/common/moved")).unwrap(),
+            b"moved"
+        );
+        assert_eq!(
+            fs::read(backup.join("file-dir/child")).unwrap(),
+            b"loser-child"
+        );
+        for reserved in [
+            JOURNAL_FILE,
+            DISMISSED_FILE,
+            "sessions-index.sqlite3-wal",
+            "sessions-index.sqlite3-shm",
+        ] {
+            assert!(backup.join(reserved).is_file(), "{reserved}");
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            fs::read_link(paths.to.join("nested/dangling")).unwrap(),
+            Path::new("does-not-exist")
+        );
+        assert_eq!(session(&paths.to, "s1").0, paths.to.join(SESSION_FILE));
+        assert_eq!(session(&paths.to, "s2").0, paths.to.join(other_session));
+        install_test_orca_home(Some(paths.to.clone()));
+        let listed = list_sessions(20);
+        install_test_orca_home(None);
+        let listed = listed.unwrap();
+        for id in ["s1", "s2"] {
+            assert!(
+                listed.iter().any(|summary| summary.session_id == id),
+                "{id} is missing"
+            );
+        }
+        let check =
+            orca_runtime::diagnostics::check_home_migration_in(account.path(), &no_env, "orca");
+        assert!(
+            check
+                .detail
+                .contains("Clash: nested/common/shared saved at ~/.risso-merge-backup-")
+        );
+        let undone = rollback(account.path(), no_processes, &mut |_| {}).unwrap();
+        assert_eq!(undone.merge_backups, report.merge_backups);
+        assert!(backup.join("nested/common/shared").is_file());
+        assert!(paths.from.join("nested/common/moved").is_file());
+        assert!(!paths.from.join(HOME_MARKER_FILE).exists());
+        assert!(!paths.to.exists());
+        let check =
+            orca_runtime::diagnostics::check_home_migration_in(account.path(), &no_env, "orca");
+        assert!(
+            check
+                .detail
+                .contains("Clash: nested/common/shared saved at ~/.risso-merge-backup-")
+        );
+    }
+}
+
+#[test]
+fn merge_resumes_after_each_new_step_in_both_directions() {
+    for winner_is_risso in [false, true] {
+        for crash_after in [MigrationStep::MergeHomes, MigrationStep::BackupMerge] {
+            let account = account_home();
+            let paths = paths_in(account.path());
+            if winner_is_risso {
+                write_file(&paths.to, HOME_MARKER_FILE, b"");
+            }
+            let (winner, loser) = if winner_is_risso {
+                (&paths.to, &paths.from)
+            } else {
+                (&paths.from, &paths.to)
+            };
+            write_file(winner, "clash", b"winner");
+            write_file(loser, "clash", b"loser");
+            write_file(loser, "moved", b"moved");
+            let planned = plan(&paths).unwrap().merge.unwrap();
+            assert_eq!((planned.entries, planned.clashes), (1, 1));
+            assert!(planned.backup.is_some());
+            let stopped = std::panic::catch_unwind(|| {
+                let _ = migrate(&paths, no_processes, &mut |event| {
+                    if matches!(event, MigrationEvent::StepFinished(step) if step == crash_after) {
+                        panic!("stop after {crash_after:?}");
+                    }
+                });
+            });
+            assert!(stopped.is_err());
+            assert!(matches!(
+                migration_status_in(account.path(), &no_env),
+                MigrationStatus::Incomplete {
+                    direction: MigrationDirection::Forward,
+                    ..
+                }
+            ));
+            let report = migrate(&paths, no_processes, &mut |_| {}).unwrap();
+            assert_eq!(report.merge_clashes.len(), 1);
+            assert_eq!(
+                fs::read(&report.merge_clashes[0].backup_path).unwrap(),
+                b"loser"
+            );
+            assert_eq!(fs::read(paths.to.join("moved")).unwrap(), b"moved");
+            assert_eq!(fs::read(paths.to.join("clash")).unwrap(), b"winner");
+        }
+    }
+}
+
+#[test]
+fn merge_removes_an_empty_loser_and_creates_no_backup() {
+    let account = account_home();
+    let paths = paths_in(account.path());
+    write_file(&paths.from, "nested/old", b"old");
+    write_file(&paths.to, "nested/new", b"new");
+    let report = migrate(&paths, no_processes, &mut |_| {}).unwrap();
+    assert!(report.merge_backups.is_empty());
+    assert!(paths.to.join("nested/new").is_file());
+    assert!(paths.to.join("nested/old").is_file());
+    assert!(paths.from.symlink_metadata().unwrap().is_symlink());
+}
+
+#[test]
+fn merge_recovers_a_backup_rename_that_preceded_the_journal_update() {
+    let account = account_home();
+    let paths = paths_in(account.path());
+    write_file(&paths.from, "config.toml", b"orca");
+    write_file(&paths.to, "config.toml", b"stray");
+    let stopped = std::panic::catch_unwind(|| {
+        let _ = migrate(&paths, no_processes, &mut |event| {
+            if matches!(
+                event,
+                MigrationEvent::StepStarted(MigrationStep::BackupMerge)
+            ) {
+                let journal = read_json(&paths.from.join(JOURNAL_FILE));
+                let backup = Path::new(journal["merges"][0]["backup"].as_str().unwrap());
+                fs::rename(&paths.to, backup).unwrap();
+                panic!("stop before marking the backup rename complete");
+            }
+        });
+    });
+    assert!(stopped.is_err());
+    let report = migrate(&paths, no_processes, &mut |_| {}).unwrap();
+    assert_eq!(report.merge_backups.len(), 1);
+    assert_eq!(
+        fs::read(&report.merge_clashes[0].backup_path).unwrap(),
+        b"stray"
+    );
+    assert_eq!(fs::read(paths.to.join("config.toml")).unwrap(), b"orca");
 }

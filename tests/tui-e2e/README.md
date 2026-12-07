@@ -49,7 +49,7 @@ The suites never read or write the real `~/.orca` or `~/.risso`:
   network calls.
 - Set `RISSO_HOME`/`ORCA_HOME` and `RISSO_API_KEY`/`ORCA_API_KEY` yourself to reuse a specific config.
 
-`LIVE=1` is the exception: it sends real prompts, so it resolves `RISSO_HOME`, then `ORCA_HOME`, then `$HOME/.risso` when it exists, then `$HOME/.orca` when it is a directory, and otherwise `$HOME/.risso`. It uses that home plus a configured key (`RISSO_API_KEY`, `ORCA_API_KEY`, `DEEPSEEK_API_KEY`, or its `auth.json`).
+`LIVE=1` is the exception: it sends real prompts, so it resolves `RISSO_HOME` or, if unset, `ORCA_HOME`. With a blank or absent override it chooses `$HOME/.risso` once Risso has created or migrated it, otherwise `$HOME/.orca` while it is a real directory, otherwise `$HOME/.risso`. It uses that home plus a configured key (`RISSO_API_KEY`, `ORCA_API_KEY`, `DEEPSEEK_API_KEY`, or its `auth.json`).
 
 ## Coverage
 

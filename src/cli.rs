@@ -1221,6 +1221,16 @@ pub fn run() -> i32 {
         return 2;
     }
 
+    let interactive =
+        cli.command.is_none() && !matches!(cli.mode.as_deref(), Some("server" | "acp"));
+    if !interactive
+        && !matches!(cli.command, Some(Command::Doctor(_) | Command::Migrate(_)))
+        && let Err(error) = orca_core::home::claim_startup_home()
+    {
+        eprintln!("risso: could not claim the default home: {error}");
+        return 1;
+    }
+
     if matches!(cli.mode.as_deref(), Some("server")) {
         return orca_runtime::command::launch::run_protocol(protocol_request(
             cli,
@@ -1397,6 +1407,10 @@ pub fn run() -> i32 {
                 orca_tui::migration_prompt::run_before_launch(env!("CARGO_PKG_VERSION"))
             {
                 return code;
+            }
+            if let Err(error) = orca_core::home::claim_startup_home() {
+                eprintln!("risso: could not claim the default home: {error}");
+                return 1;
             }
             let resume_without_selector = cli.resume.as_deref() == Some("");
             let request = orca_runtime::command::launch::InteractiveLaunchRequest {

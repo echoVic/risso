@@ -57,7 +57,7 @@ It can call `read_file` with `unit: "bytes"`, `offset`, and `limit` or run `grep
 Those tools can read saved results belonging to the current session.
 
 Risso redacts the results before saving them under
-`$RISSO_HOME/session-results/<session-id>/spill/`, with owner-only permissions
+`<home>/session-results/<session-id>/spill/` in the [Risso home](#configuration), with owner-only permissions
 on Unix. The path stays in the result during
 micro-compaction, and deleting the session removes its files. If Risso cannot
 save the text, the tool returns its usual output. External-tool output beyond

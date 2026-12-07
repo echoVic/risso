@@ -6,7 +6,7 @@ OAuth。这些命令只写用户拥有的 Risso 配置（`login`、`logout` 还�
 绝不改动项目的 `.risso/config.toml`；改动在下一次会话启动时生效。完整的选项列表见
 [CLI 参考](/docs/#cli-reference)。
 
-设置 RISSO_HOME 时，用户配置位于 $RISSO_HOME/config.toml；否则位于 ~/.risso/config.toml。
+用户配置位于[Risso 主目录](#configuration)中的 `<home>/config.toml`。
 
 ## Stdio 服务器
 
@@ -88,7 +88,7 @@ oauth_callback_port = 51000             # --callback-port
 `http://127.0.0.1:<port>/callback` 的端口，给只接受事先登记过回调地址的服务器用；
 不配置时使用任意空闲端口。
 
-OAuth token 保存在 `$RISSO_HOME/mcp-credentials.json`，与 `config.toml` 同目录，
+OAuth token 保存在 `<home>/mcp-credentials.json`，与 `config.toml` 同目录，
 只有其所有者可读，按服务器名和地址保存——把服务器迁移到新地址会让旧地址下保存的
 登录失效。`risso mcp list` 和 `risso mcp get` 会显示每个服务器的认证状态
 （`oauth: logged in`、`oauth: not logged in`、`bearer: $VAR`、`static header`，

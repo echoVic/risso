@@ -31,8 +31,7 @@ Computer use 只在 macOS 14 及以上、交互式 TUI 的主会话中可用。�
 `pattern = "*"` 或其他通配符，以及整个工具的 allow 规则都不覆盖它们。
 它们的授权面板不提供两个“所有应用”选项。
 
-保存选项写入用户配置：设置了 `RISSO_HOME` 时是 `$RISSO_HOME/config.toml`，否则是
-`~/.risso/config.toml`。`7` 把应用的完整 bundle id 写成规则的 `pattern`，`5` 写入
+保存选项写入[Risso 主目录](#configuration)中的 `<home>/config.toml`。`7` 把应用的完整 bundle id 写成规则的 `pattern`，`5` 写入
 `pattern = "*"`：
 
 ~~~toml

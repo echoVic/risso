@@ -30,7 +30,7 @@ as positional text. The visible root commands are:
 | Command | Purpose |
 | --- | --- |
 | `risso doctor` | Inspect local configuration, credentials, folder trust, home migration, and sandbox readiness. |
-| `risso migrate` | Move the default home to Risso, repair it, or roll back the move. |
+| `risso migrate` | Move or merge the default home, repair it, or roll back a migration. |
 | `risso storage` | Inspect session disk usage and preview or apply archive retention. |
 | `risso exec` | Run a non-interactive task and emit text or JSONL events. |
 | `risso app-server` | Serve the JSON-RPC app protocol on stdio. |
@@ -73,7 +73,7 @@ the provider only with `--online`. It reports typed `pass`, `warn`, and
 - credential presence and source (never the credential value);
 - effective model and endpoint configuration;
 - the nearest folder-trust decision;
-- the `home-migration` check for a pending, interrupted, or completed home move, including any repair needed; and
+- the `home-migration` check for pending, interrupted, or completed migrations, including merge backups and any repair needed; and
 - the platform sandbox backend.
 
 `--online` adds a `credentials-online` check: one `GET /models` request to
@@ -101,9 +101,9 @@ risso doctor --online
 risso migrate [--yes] [--dry-run] [--rollback]
 ```
 
-This command renames `~/.orca` to `~/.risso` in place, links `~/.orca` to
-the new location for older Orca versions, and updates stored session and task
-paths. An explicit `RISSO_HOME` or `ORCA_HOME` keeps your configured home in use.
+This command moves or merges data into `~/.risso`, leaves a compatibility link at
+`~/.orca`, and updates stored session and task paths. An explicit [Risso home](#configuration)
+skips migration.
 
 Use `--dry-run` to preview the plan and rewrite counts. In a terminal, the
 command asks `Proceed? [y/N]`. Use `--yes` to skip confirmation or run without
@@ -112,9 +112,11 @@ with the same preview and confirmation options.
 
 Run `risso migrate` again to finish an interrupted operation. After a successful
 move, rerunning it also repairs a missing legacy link and updates any paths
-written through `~/.orca` by an older version. If both home directories
-contain data, Risso uses `~/.risso` and asks you to resolve the conflict before
-migration can proceed.
+written through `~/.orca` by an older version. When there are two directories to
+merge, the active home wins and the command lists clashing paths saved in
+`~/.risso-merge-backup-<YYYYMMDD-HHMMSS>`. Rollback leaves backups in place.
+If a file or unsupported link blocks `~/.risso`, close Risso and move that
+obstruction to a safe location before retrying.
 
 The exit code is `0` for success, preview, cancellation, or no work, `1` for
 other errors, `2` when confirmation requires `--yes`, and `3` when other Risso processes must be closed.
@@ -234,7 +236,7 @@ risso mcp login NAME
 risso mcp logout NAME
 ```
 
-`risso mcp` only writes the user-owned `$RISSO_HOME/config.toml` (and, for
+`risso mcp` only writes `<home>/config.toml` in the [Risso home](#configuration) (and, for
 `login`/`logout`, the credential store next to it); a project's
 `.risso/config.toml` is never touched. A change takes effect the next time a
 session starts — it does not affect a session that is already running.
@@ -311,8 +313,7 @@ risso mcp remove docs
 
 ## Configuration and environment
 
-The user file is `$RISSO_HOME/config.toml` when `RISSO_HOME` is set, otherwise
-`~/.risso/config.toml`. A project may provide `.risso/config.toml`, but it is
+The user file is `<home>/config.toml` in the [Risso home](#configuration). A project may provide `.risso/config.toml`, but it is
 loaded only after the folder is trusted. Effective precedence is CLI options,
 environment variables, trusted project configuration, user configuration, and
 built-in defaults.

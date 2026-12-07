@@ -458,7 +458,7 @@ An empty list says â€œNo checkpoints yet. They appear after Risso edits files.â€
 
 `Ctrl+C` twice, while no turn runs, quits: Risso stops every stdio MCP server,
 saves the conversation, puts the terminal back, and prints the
-`risso --resume <SESSION_ID>` command for the conversation.
+`risso --resume <SESSION_ID>` command for the conversation (`orca --resume <SESSION_ID>` on a legacy launch).
 
 SIGTERM, SIGHUP, and SIGINT sent from outside (by `kill`, a terminal window
 closing, or a job runner) quit Risso the same way at any time: a signal first

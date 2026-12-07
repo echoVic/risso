@@ -3,8 +3,9 @@
 //! The home holds configuration, folder trust, credentials, sessions, task
 //! sessions, goals, memory and caches. [`orca_home`] uses the per-thread
 //! override first, then `RISSO_HOME`, then `ORCA_HOME`. By default it uses
-//! `~/.risso` if it exists, `~/.orca` if only that is a directory, and
-//! `~/.risso` for a fresh account. Project-local files never influence it.
+//! `~/.risso` when it carries a Risso home marker, `~/.orca` while it is a
+//! real directory otherwise, and `~/.risso` for a fresh account. Project-local
+//! files never influence it.
 //!
 //! When there is no override or environment setting, test runs use a
 //! process-private temporary home. These homes live in `<temp dir>/orca-th`,
@@ -15,6 +16,13 @@
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+use orca_platform::fs::{AtomicWritePolicy, atomic_write_private};
+
+/// The marker written into a home created by Risso.
+pub const HOME_MARKER_FILE: &str = ".risso-home";
+/// The marker written after an Orca home has been migrated.
+pub const MARKER_FILE: &str = "migrated-from-orca.json";
 
 /// The environment variable that names the Risso home. `ORCA_HOME` is still
 /// read when it is unset.
@@ -84,16 +92,59 @@ fn home_from_environment() -> Option<PathBuf> {
     home_override_with(|name| std::env::var_os(name)).map(|(_, path)| path)
 }
 
-/// `~/.risso` once it exists, or when neither exists. `~/.orca` while only
-/// it exists, which means an Orca install that has not migrated yet.
+/// Resolve the default home. A Risso marker is required before `~/.risso`
+/// takes precedence. A symlinked `~/.risso` counts when its target is a
+/// marked directory. `~/.orca` counts only when it is a real directory.
 pub fn default_home_in(account_home: &Path) -> PathBuf {
     let current = account_home.join(crate::brand::HOME_DIR_NAME);
     let legacy = account_home.join(crate::brand::LEGACY_HOME_DIR_NAME);
-    if !current.exists() && legacy.is_dir() {
+    if is_risso_home(&current) {
+        current
+    } else if legacy.symlink_metadata().is_ok_and(|entry| entry.is_dir()) {
         legacy
     } else {
         current
     }
+}
+
+/// Whether a path is a marked Risso home. Broken links and files do not count.
+pub fn is_risso_home(path: &Path) -> bool {
+    path.is_dir() && (path.join(HOME_MARKER_FILE).is_file() || path.join(MARKER_FILE).is_file())
+}
+
+/// Claim a fresh default home for Risso. This is intentionally idempotent.
+pub fn claim_startup_home() -> std::io::Result<()> {
+    #[cfg(any(test, feature = "test-utils"))]
+    if cfg!(test) || std::env::var_os(CARGO_MANIFEST_DIR_ENV).is_some() {
+        return Ok(());
+    }
+    if current_orca_home_override().is_none()
+        && let Some(account) = dirs::home_dir()
+    {
+        claim_default_home_in(&account, |name| std::env::var_os(name))?;
+    }
+    Ok(())
+}
+
+fn claim_default_home_in(
+    account_home: &Path,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> std::io::Result<bool> {
+    if home_override_with(env).is_some() {
+        return Ok(false);
+    }
+    let home = account_home.join(crate::brand::HOME_DIR_NAME);
+    if default_home_in(account_home) != home || is_risso_home(&home) {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(&home)?;
+    atomic_write_private(
+        &home.join(HOME_MARKER_FILE),
+        b"",
+        AtomicWritePolicy::ReplaceDestination,
+    )
+    .map_err(std::io::Error::other)?;
+    Ok(true)
 }
 
 #[cfg(not(any(test, feature = "test-utils")))]
@@ -418,22 +469,92 @@ mod tests {
     }
 
     #[test]
-    fn default_home_prefers_risso_and_falls_back_to_an_unmigrated_orca() {
+    fn default_home_resolver_matrix() {
+        let risso_shapes = [
+            "absent",
+            "empty",
+            "stray",
+            MARKER_FILE,
+            HOME_MARKER_FILE,
+            "file",
+        ];
+        let legacy_shapes = ["absent", "directory"];
+        #[cfg(unix)]
+        let risso_shapes = risso_shapes.into_iter().chain(["link"]);
+        #[cfg(unix)]
+        let legacy_shapes = legacy_shapes.into_iter().chain(["link"]);
+        for current in risso_shapes {
+            for old in legacy_shapes.clone() {
+                let account = tempfile::tempdir().unwrap();
+                let risso = account.path().join(".risso");
+                let orca = account.path().join(".orca");
+                match current {
+                    "absent" => {}
+                    "file" => std::fs::write(&risso, b"file").unwrap(),
+                    #[cfg(unix)]
+                    "link" => {
+                        let target = account.path().join("marked");
+                        std::fs::create_dir(&target).unwrap();
+                        std::fs::write(target.join(HOME_MARKER_FILE), b"").unwrap();
+                        fixture_link(&target, &risso);
+                    }
+                    _ => {
+                        std::fs::create_dir(&risso).unwrap();
+                        if current != "empty" {
+                            std::fs::write(risso.join(current), b"").unwrap();
+                        }
+                    }
+                }
+                match old {
+                    "directory" => std::fs::create_dir(&orca).unwrap(),
+                    #[cfg(unix)]
+                    "link" => fixture_link(account.path(), &orca),
+                    _ => {}
+                }
+                let expected = if old == "directory"
+                    && ![MARKER_FILE, HOME_MARKER_FILE, "link"].contains(&current)
+                {
+                    orca
+                } else {
+                    risso
+                };
+                assert_eq!(default_home_in(account.path()), expected, "{current}/{old}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn fixture_link(target: &Path, path: &Path) {
+        std::os::unix::fs::symlink(target, path).unwrap();
+    }
+
+    #[test]
+    fn claim_is_private_idempotent_and_skips_explicit_or_legacy_homes() {
         let account = tempfile::tempdir().unwrap();
-        assert_eq!(
-            default_home_in(account.path()),
-            account.path().join(".risso")
-        );
-        std::fs::create_dir(account.path().join(".orca")).unwrap();
-        assert_eq!(
-            default_home_in(account.path()),
-            account.path().join(".orca")
-        );
-        std::fs::create_dir(account.path().join(".risso")).unwrap();
-        assert_eq!(
-            default_home_in(account.path()),
-            account.path().join(".risso")
-        );
+        let risso = account.path().join(".risso");
+        for variable in [RISSO_HOME_ENV, ORCA_HOME_ENV] {
+            assert!(
+                !claim_default_home_in(account.path(), |name| (name == variable)
+                    .then(|| "separate".into()))
+                .unwrap()
+            );
+            assert!(!risso.exists());
+        }
+        assert!(claim_default_home_in(account.path(), |_| None).unwrap());
+        assert!(risso.join(HOME_MARKER_FILE).is_file());
+        assert!(!claim_default_home_in(account.path(), |_| None).unwrap());
+
+        let account = tempfile::tempdir().unwrap();
+        let risso = account.path().join(".risso");
+        let orca = account.path().join(".orca");
+        std::fs::create_dir(&orca).unwrap();
+        assert!(!claim_default_home_in(account.path(), |_| None).unwrap());
+        assert!(!risso.exists());
+        std::fs::create_dir(&risso).unwrap();
+        std::fs::write(risso.join("config.toml"), b"# stray").unwrap();
+        assert!(!claim_default_home_in(account.path(), |_| None).unwrap());
+        assert!(!risso.join(HOME_MARKER_FILE).exists());
+        assert_eq!(default_home_in(account.path()), orca);
     }
 
     #[test]
@@ -508,6 +629,11 @@ mod tests {
             Some(account.path().join(".orca"))
         );
         std::fs::create_dir(account.path().join(".risso")).unwrap();
+        assert_eq!(
+            test_utils_default_home(Some(account.path())),
+            Some(account.path().join(".orca"))
+        );
+        std::fs::write(account.path().join(".risso").join(HOME_MARKER_FILE), b"").unwrap();
         assert_eq!(
             test_utils_default_home(Some(account.path())),
             Some(account.path().join(".risso"))
@@ -608,7 +734,7 @@ mod tests {
             std::fs::write(directory.join("content"), b"").expect("its content");
         }
         std::fs::write(&file, b"").expect("a file");
-        std::os::unix::fs::symlink(&target, &link).expect("a link");
+        fixture_link(&target, &link);
         for directory in [&stale, &unrelated, &target] {
             last_changed(directory, 25 * HOURS);
         }

@@ -39,8 +39,7 @@ Outside `full-auto`, terminals and IDEs need approval for that app itself:
 whole-tool allow rule do not cover them. Their approval panel does not offer
 the two all-app options.
 
-The saved options write to the user configuration, at `$RISSO_HOME/config.toml`
-or, when unset, `~/.risso/config.toml`. `7` saves the app's exact bundle id as
+The saved options write to `<home>/config.toml` in the [Risso home](#configuration). `7` saves the app's exact bundle id as
 the rule's `pattern`, and `5` saves `pattern = "*"`:
 
 ~~~toml

@@ -48,7 +48,11 @@ npm パッケージは macOS、Linux、Windows の ARM64 / x64 に対応して�
 
 `risso migrate` で手動移行、中断した移行の再開、移行済みディレクトリの修復ができます。`risso migrate --dry-run` で変更を確認し、`risso migrate --rollback` で既定のディレクトリを元の場所へ戻せます。
 
-npm の移行用パッケージでは、切り替えまで `orca` だけが使えるため、`orca migrate` を実行してください。`--rollback` は案内を非表示にする設定を記録するため、次回起動時に案内は表示されません。npm で 0.5.x に戻すには `npm install -g @blade-ai/orca@0.5` を実行してください。`@blade-ai/orca@latest` は現在、移行用パッケージです。両方のディレクトリがある場合は Risso を終了し、`~/.risso` を `~/.risso.bak` などに改名してから `risso migrate`（移行用パッケージでは `orca migrate`）を実行し、必要なファイルを戻してください。
+明示的な指定がなければ、`<home>` は Risso が作成または移行した `~/.risso`、リンクではない実ディレクトリ `~/.orca`、最後に `~/.risso` の順で選ばれます。`RISSO_HOME` が未設定の場合だけ `ORCA_HOME` を参照し、空白の指定では既定の場所を使います。
+
+未登録の `~/.risso` にファイルがあれば、移行で Orca のホームに統合してから移動します。`~/.risso` がすでに Risso のホームで、旧版 Orca が実ディレクトリ `~/.orca` を作った場合は、Orca のデータを Risso のホームに統合します。同じパスでは使用中のホームの内容を優先し、競合した項目を一つずつ表示して `~/.risso-merge-backup-<YYYYMMDD-HHMMSS>` に保存します。ロールバックでもバックアップは残ります。ファイルや未対応のリンクが `~/.risso` を塞いでいる場合は、Risso を終了し、その項目を安全な場所に移してから移行を再実行してください。
+
+npm の移行用パッケージでは、切り替えまで `orca` だけが使えるため、`orca migrate` を実行してください。`--rollback` は案内を非表示にする設定を記録するため、次回起動時に案内は表示されません。npm で 0.5.x に戻すには `npm install -g @blade-ai/orca@0.5` を実行してください。`@blade-ai/orca@latest` は現在、移行用パッケージです。
 
 - 0.6.x では `RISSO_*` を優先し、未設定なら `ORCA_*` も読み込みます。
 - プロジェクトの状態には `.risso/` を使います。互換性のため `.orca/` も読み込まれます。
@@ -103,7 +107,7 @@ TUI では `@` でファイル、Skills、Plugins、MCP Resources を検索で�
 
 設定の優先順位は、CLI 引数、環境変数、設定ファイル、既定値です。
 完全なコマンド一覧は `risso --help` または `risso exec --help` で確認できます。
-ユーザー設定は `~/.risso/config.toml` にあり、信頼済みプロジェクトでは
+ユーザー設定は `<home>/config.toml` にあり、信頼済みプロジェクトでは
 `.risso/config.toml`、`AGENTS.md`、ルール、Skills、ワークフローも利用できます。
 
 詳細:

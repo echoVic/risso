@@ -71,7 +71,11 @@ On the first interactive launch after upgrading, choose **Migrate now** when pro
 
 Run `risso migrate` to start manually, resume an interrupted move, or repair a migrated home. Use `risso migrate --dry-run` to preview the move and `risso migrate --rollback` to move the default home back.
 
-If you still have the npm bridge, only `orca` is available until you switch packages, so run `orca migrate`. `--rollback` records a dismissal so the startup offer does not return. To go back to the 0.5.x npm package, run `npm install -g @blade-ai/orca@0.5` because `@blade-ai/orca@latest` is now the bridge. If both homes exist, close Risso, rename `~/.risso` (for example to `~/.risso.bak`), run `risso migrate` (`orca migrate` on the bridge), then copy back anything you need.
+With no explicit override, `<home>` is `~/.risso` once Risso has created or migrated it. Otherwise it is `~/.orca` while that is a real directory, and `~/.risso` otherwise. An override uses `RISSO_HOME` first, or `ORCA_HOME` if `RISSO_HOME` is unset. A blank override selects the default.
+
+If an unmarked `~/.risso` contains files, migration merges them into the Orca home before moving it. If `~/.risso` is already a Risso home and an older Orca has left a real `~/.orca` directory, migration merges the other way. The active home wins at each clashing path. The command lists the clashes in `~/.risso-merge-backup-<YYYYMMDD-HHMMSS>` and rollback leaves that backup in place. If a file or unsupported link blocks `~/.risso`, close Risso, move the obstruction to a safe location, and retry the migration.
+
+If you still have the npm bridge, only `orca` is available until you switch packages, so run `orca migrate`. `--rollback` records a dismissal so the startup offer does not return. To go back to the 0.5.x npm package, run `npm install -g @blade-ai/orca@0.5` because `@blade-ai/orca@latest` is now the bridge.
 
 - In 0.6.x, `RISSO_*` variables take precedence and `ORCA_*` variables are still read as fallbacks.
 - Use `.risso/` for project state. Risso still reads `.orca/` for compatibility.
@@ -347,7 +351,7 @@ Without an `orca` command, Pilion's Orca preset installs and runs its own pinned
 
 Configuration priority is CLI arguments, environment variables, trusted project
 configuration, user configuration, then defaults. Run `risso --help` or `risso exec --help` for the full command
-surface. User configuration lives at `~/.risso/config.toml`; trusted projects
+surface. User configuration lives at `<home>/config.toml`; trusted projects
 can also provide `.risso/config.toml`, `AGENTS.md`, rules, skills, and workflows.
 
 An unset or `auto` model uses `deepseek-flash` (DeepSeek-V4.1-Flash). Choose
@@ -365,7 +369,7 @@ that applies Monday to Friday from 01:00 to 04:00 and from 06:00 to 10:00 UTC
 current at release. At session startup, each process checks once whether cached
 prices are missing or at least 24 hours old and, if needed, refreshes them from
 [models.dev](https://models.dev) in the background. Set `refresh = false` under
-`[pricing]` in `~/.risso/config.toml` to disable pricing refresh. To price a model
+`[pricing]` in `<home>/config.toml` to disable pricing refresh. To price a model
 yourself, for example one served by another endpoint, set `input_cache_miss`,
 `input_cache_hit`, and `output` (US dollars per million tokens) under
 `[models."<name>".pricing]`; those prices apply at every hour. Both settings
@@ -431,8 +435,8 @@ More detail:
   project the same queued, resumable, indeterminate, and terminal state across
   TUI, ACP, JSONL, and Headless. Large ordinary-chat pastes remain compact in
   the composer but submit their complete text; Goal pastes are materialized
-  under `RISSO_HOME/attachments/<uuid>` with path validation and transactional
-  cleanup before the Goal mutation commits. Alt+Up queue editing commits a
+  under `<home>/attachments/<uuid>` in the [Risso home](#migrating-from-orca),
+  with path validation and transactional cleanup before the Goal mutation commits. Alt+Up queue editing commits a
   revision-checked runtime delete, failed queue admission restores the prompt,
   and queued previews remain bounded instead of copying the full body per frame.
 - Detached background workers never hold the terminal open, and they end once
