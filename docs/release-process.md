@@ -108,7 +108,7 @@ git push -u origin <release-branch>
 # open the pull request, wait for required Linux and Windows checks, then merge
 git switch main
 git pull --ff-only origin main
-git tag -a vX.Y.Z -F docs/releases/vX.Y.Z.md
+git tag -a vX.Y.Z --cleanup=verbatim -F docs/releases/vX.Y.Z.md
 git push origin vX.Y.Z
 ```
 

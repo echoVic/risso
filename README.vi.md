@@ -48,13 +48,15 @@ Trong lần khởi chạy tương tác đầu tiên sau khi cập nhật, chọn
 
 Chạy `risso migrate` để chuyển dữ liệu thủ công, tiếp tục sau khi bị gián đoạn hoặc sửa thư mục đã chuyển. Dùng `risso migrate --dry-run` để xem trước và `risso migrate --rollback` để đưa thư mục mặc định về vị trí cũ.
 
+If you still have the npm bridge, only `orca` is available until you switch packages, so run `orca migrate`. After `--rollback`, the startup offer does not return. To go back to the 0.5.x npm package, install `@blade-ai/orca@0.5` because `@blade-ai/orca@latest` is now the bridge. If both homes exist, close Risso, rename `~/.risso` (for example to `~/.risso.bak`), run `risso migrate`, then copy back anything you need.
+
 - Trong dòng 0.6.x, biến `RISSO_*` được ưu tiên. Risso vẫn đọc các biến `ORCA_*` khi biến tương ứng chưa được đặt.
 - Dùng `.risso/` cho trạng thái dự án. Risso vẫn đọc `.orca/` để tương thích.
 - Bí danh `orca` do trình cài đặt gốc hoặc gói cầu nối npm cung cấp vẫn dùng được trong dòng 0.6.x. Dùng `risso` cho tập lệnh mới.
 - Khi tự chuyển gói npm, hãy cài gói mới trước. Gỡ gói cầu nối cũng sẽ gỡ bí danh `orca` do gói đó cung cấp.
 
 ```sh
-npm install -g @blade-ai/risso && npm uninstall -g @blade-ai/orca
+npm install -g @blade-ai/risso@0.6 && npm uninstall -g @blade-ai/orca
 ```
 
 ## Sử dụng
@@ -84,7 +86,7 @@ Trung) để biết màn hình và các phím.
 
 [Pilion Browser](https://github.com/echoVic/pilion-browser) là một trình duyệt desktop hoạt động như một ACP client. Cấu hình có sẵn chuyển tiếp `DEEPSEEK_API_KEY`, và cung cấp các tab của chính nó cho Risso dưới dạng công cụ MCP (`browser_snapshot`, `browser_screenshot`, điều hướng, nhấp, gõ) kèm phê duyệt trước hành động và bàn giao cho con người. Bộ cài đặt cho macOS, Windows và Linux có tại [trang phát hành của Pilion](https://github.com/echoVic/pilion-browser/releases).
 
-Cấu hình có sẵn **Orca** vẫn chạy `orca --mode=acp`. Cấu hình này cần lệnh `orca`, do trình cài đặt gốc tạo dưới dạng bí danh. Gói `@blade-ai/risso` chỉ cài `risso`, và lệnh chuyển gói npm ở trên gỡ gói cầu nối `@blade-ai/orca`. Sau khi chuyển, hãy thêm lệnh cục bộ tùy chỉnh cho `risso --mode=acp` trong phần cài đặt Agent của Pilion. Đặt lệnh là `risso` (hoặc đường dẫn tuyệt đối tới chương trình) và đối số là `["--mode=acp"]`.
+Cấu hình có sẵn **Orca** vẫn chạy `orca --mode=acp`. Cấu hình này cần lệnh `orca`, do trình cài đặt gốc tạo dưới dạng bí danh. Gói `@blade-ai/risso` chỉ cài `risso`, và lệnh chuyển gói npm ở trên gỡ gói cầu nối `@blade-ai/orca`. Sau khi chuyển, hãy thêm lệnh cục bộ tùy chỉnh cho `risso --mode=acp` trong phần cài đặt Agent của Pilion. Đặt lệnh là `risso` (hoặc đường dẫn tuyệt đối tới chương trình) và đối số là `["--mode=acp"]`. Without an `orca` command, Pilion's Orca preset installs and runs its own pinned `@blade-ai/orca@0.4.31`, an older Orca that uses `~/.orca`. After switching, use a custom command that runs `risso`. A custom command gets Pilion's environment allowlist, not the API key. Keep the key in `<home>/auth.json`, or set it in the command's env field.
 
 ## Khả năng chính
 
@@ -102,7 +104,7 @@ Cấu hình có sẵn **Orca** vẫn chạy `orca --mode=acp`. Cấu hình này 
 - Cung cấp hợp đồng JSONL, app-server và Agent Client Protocol (ACP) ổn định
   cho trình soạn thảo, harness và CI.
 
-Thứ tự ưu tiên cấu hình là biến môi trường, tham số CLI, tệp cấu hình và mặc định.
+Thứ tự ưu tiên cấu hình là tham số CLI, biến môi trường, tệp cấu hình và mặc định.
 Chạy `risso --help` hoặc `risso exec --help` để xem đầy đủ lệnh. Cấu hình người dùng
 nằm tại `~/.risso/config.toml`; dự án đã tin cậy cũng có thể cung cấp
 `.risso/config.toml`, `AGENTS.md`, quy tắc, Skills và workflow.

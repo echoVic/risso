@@ -5,5 +5,5 @@ This package keeps the `orca` command working and installs the matching version 
 To switch to the `risso` command, install Risso before removing the bridge.
 
 ```sh
-npm install -g @blade-ai/risso && npm uninstall -g @blade-ai/orca
+npm install -g @blade-ai/risso@0.6 && npm uninstall -g @blade-ai/orca
 ```

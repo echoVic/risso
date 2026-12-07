@@ -83,7 +83,7 @@ grant before any side effect is resumed.
 
 ## Configuration authority
 
-Project `.risso/config.toml` is useful for model and presentation defaults, but
+Project `.risso/config.toml` (or a legacy `.orca/config.toml`) is useful for model and presentation defaults, but
 the user-owned configuration is authoritative for execution. Project files are
 stripped of mode, permission rules/profiles, MCP servers, hooks, external tools,
 subagents, workflows, tools, and budget settings before merge.

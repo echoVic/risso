@@ -58,13 +58,15 @@ PowerShell 5.1 仅适用于不需要 AppContainer 隔离的显式配置。协议
 
 运行 `risso migrate` 可手动迁移、继续中断的迁移或修复迁移后的目录。用 `risso migrate --dry-run` 预览，用 `risso migrate --rollback` 把默认目录移回原处。
 
+If you still have the npm bridge, only `orca` is available until you switch packages, so run `orca migrate`. After `--rollback`, the startup offer does not return. To go back to the 0.5.x npm package, install `@blade-ai/orca@0.5` because `@blade-ai/orca@latest` is now the bridge. If both homes exist, close Risso, rename `~/.risso` (for example to `~/.risso.bak`), run `risso migrate`, then copy back anything you need.
+
 - 在 0.6.x 中优先读取 `RISSO_*`，未设置时仍读取 `ORCA_*`。
 - 项目状态优先放在 `.risso/`，也兼容已有的 `.orca/`。
 - 原生安装脚本和 npm 过渡包提供的 `orca` 别名在 0.6.x 内仍可用。新脚本请使用 `risso`。
 - 手动切换 npm 包时，先安装新包。卸载过渡包也会移除它提供的 `orca` 别名。
 
 ```sh
-npm install -g @blade-ai/risso && npm uninstall -g @blade-ai/orca
+npm install -g @blade-ai/risso@0.6 && npm uninstall -g @blade-ai/orca
 ```
 
 ## 使用
@@ -176,7 +178,7 @@ Shell 命令不能联网。`full-auto` 有完整访问权限，卡片上会单�
 
 [Pilion Browser](https://github.com/echoVic/pilion-browser) 是一个作为 ACP 客户端的桌面浏览器。预设会转发 `DEEPSEEK_API_KEY`，并把自己的标签页作为 MCP 工具（`browser_snapshot`、`browser_screenshot`、导航、点击、输入）交给 Risso 操作，支持操作前确认和人工接管。macOS、Windows、Linux 安装包见 [Pilion Releases](https://github.com/echoVic/pilion-browser/releases)。
 
-Pilion 内置的 **Orca** 预设仍运行 `orca --mode=acp`，因此需要 `orca` 命令。原生安装脚本会创建这个别名。`@blade-ai/risso` 只安装 `risso`，上面的 npm 切换命令会移除 `@blade-ai/orca` 过渡包。切换后，在 Pilion 的 Agent 设置中添加自定义本地命令 `risso --mode=acp`。命令填 `risso`（或它的绝对路径），启动参数填 `["--mode=acp"]`。
+Pilion 内置的 **Orca** 预设仍运行 `orca --mode=acp`，因此需要 `orca` 命令。原生安装脚本会创建这个别名。`@blade-ai/risso` 只安装 `risso`，上面的 npm 切换命令会移除 `@blade-ai/orca` 过渡包。切换后，在 Pilion 的 Agent 设置中添加自定义本地命令 `risso --mode=acp`。命令填 `risso`（或它的绝对路径），启动参数填 `["--mode=acp"]`。 Without an `orca` command, Pilion's Orca preset installs and runs its own pinned `@blade-ai/orca@0.4.31`, an older Orca that uses `~/.orca`. After switching, use a custom command that runs `risso`. A custom command gets Pilion's environment allowlist, not the API key. Keep the key in `<home>/auth.json`, or set it in the command's env field.
 
 ## 核心能力
 

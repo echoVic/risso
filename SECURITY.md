@@ -14,7 +14,7 @@ Only the latest released version receives security updates.
 Non-dangerous tool, workflow, hook, MCP, and subprocess launches must pass the
 capability resolver and execution broker. If the selected OS sandbox cannot be
 fully enforced, Risso refuses the launch; it does not fall back to a host shell.
-Project `.risso/config.toml` files are not authoritative for execution
+Project `.risso/config.toml` (or a legacy `.orca/config.toml`) files are not authoritative for execution
 capabilities, and `danger-full-access` is an explicit user-trusted integration
 reported as advisory rather than sandboxed.
 
