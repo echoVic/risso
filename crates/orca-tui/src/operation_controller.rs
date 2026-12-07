@@ -30,6 +30,7 @@ pub(crate) struct TuiSurfaceTaskControl {
     user_config_dir: Option<PathBuf>,
     pub(crate) last_valid_mcp: Arc<Mutex<Option<crate::protocol::McpAttachmentConfigs>>>,
     launch_project_path: Arc<Mutex<Option<PathBuf>>>,
+    launch_folder_path: Arc<Mutex<Option<PathBuf>>>,
 }
 
 /// Holds the next background command stop until the test lets it go.
@@ -46,6 +47,7 @@ impl TuiSurfaceTaskControl {
             user_config_dir: None,
             last_valid_mcp: Default::default(),
             launch_project_path: Default::default(),
+            launch_folder_path: Default::default(),
         }
     }
 
@@ -70,7 +72,20 @@ impl TuiSurfaceTaskControl {
         let canonical = cwd.canonicalize().unwrap_or(cwd);
         let project = crate::worktrees::project_folder_of(&canonical);
         *stored = Some(project.clone());
+        *self.launch_folder_path.lock().unwrap() = Some(canonical);
         project
+    }
+
+    pub(crate) fn launch_folder_path(&self, config: &orca_core::config::RunConfig) -> PathBuf {
+        if let Some(path) = self.launch_folder_path.lock().unwrap().as_ref() {
+            return path.clone();
+        }
+        self.launch_project_path(config);
+        self.launch_folder_path
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("launch folder is initialized with launch project")
     }
 
     #[cfg(test)]

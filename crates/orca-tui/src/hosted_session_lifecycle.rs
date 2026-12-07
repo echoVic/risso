@@ -46,6 +46,7 @@ fn config_for_saved_folder(
 ) -> Result<RunConfig, String> {
     let folder = Path::new(cwd);
     let launch_project = control.launch_project_path(config);
+    let launch_folder = control.launch_folder_path(config);
     let canonical = match folder.canonicalize() {
         Ok(path) => path,
         Err(error)
@@ -60,7 +61,8 @@ fn config_for_saved_folder(
             if candidate_project == launch_project {
                 return Err(missing_conversation_folder(folder));
             }
-            return Ok(config.clone());
+            return Ok(orca_runtime::config_for_folder(config, &launch_folder)
+                .unwrap_or_else(|_| config.clone()));
         }
         Err(error) => {
             return Err(format!(
@@ -70,7 +72,8 @@ fn config_for_saved_folder(
         }
     };
     if crate::worktrees::project_folder_of(&canonical) != launch_project {
-        return Ok(config.clone());
+        return Ok(orca_runtime::config_for_folder(config, &launch_folder)
+            .unwrap_or_else(|_| config.clone()));
     }
     let caller = config
         .cwd
@@ -959,19 +962,19 @@ mod tests {
         let control = TuiSurfaceTaskControl::isolated_for_test();
         let prepared = config_for_saved_folder(&config, other.path().to_str().unwrap(), &control)
             .expect("other-project resume remains allowed");
-        assert_eq!(prepared.cwd, config.cwd);
+        assert_eq!(prepared.cwd, Some(launch.path().canonicalize().unwrap()));
     }
 
     #[test]
     fn a_moved_projects_conversation_still_resumes() {
         let launch = tempfile::tempdir().unwrap();
-        let moved = tempfile::tempdir().unwrap();
+        let moved = launch.path().join("moved-project/removed");
         let mut config = crate::test_support::test_run_config();
         config.cwd = Some(launch.path().to_path_buf());
         let control = TuiSurfaceTaskControl::isolated_for_test();
-        let prepared = config_for_saved_folder(&config, moved.path().to_str().unwrap(), &control)
+        let prepared = config_for_saved_folder(&config, moved.to_str().unwrap(), &control)
             .expect("moved project resume remains allowed");
-        assert_eq!(prepared.cwd, config.cwd);
+        assert_eq!(prepared.cwd, Some(launch.path().canonicalize().unwrap()));
     }
 
     #[test]
@@ -983,7 +986,7 @@ mod tests {
         let control = TuiSurfaceTaskControl::isolated_for_test();
         let prepared = config_for_saved_folder(&config, other.path().to_str().unwrap(), &control)
             .expect("continue remains in the launch folder");
-        assert_eq!(prepared.cwd, config.cwd);
+        assert_eq!(prepared.cwd, Some(launch.path().canonicalize().unwrap()));
     }
 
     #[test]
@@ -998,6 +1001,24 @@ mod tests {
         let prepared = config_for_saved_folder(&config, worktree.to_str().unwrap(), &control)
             .expect("same-project worktree resumes");
         assert_eq!(prepared.cwd, Some(worktree.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn another_projects_conversation_starts_in_the_launch_folder_after_a_worktree_conversation() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().join("project");
+        let worktree = launch.join(".orca/worktrees/wt-test");
+        let other = root.path().join("other");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(launch.clone());
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let worktree_config =
+            config_for_saved_folder(&config, worktree.to_str().unwrap(), &control).unwrap();
+        let other_config =
+            config_for_saved_folder(&worktree_config, other.to_str().unwrap(), &control).unwrap();
+        assert_eq!(other_config.cwd, Some(launch.canonicalize().unwrap()));
     }
 
     #[test]
