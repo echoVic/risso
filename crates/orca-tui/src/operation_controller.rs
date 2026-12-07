@@ -29,6 +29,7 @@ pub(crate) struct TuiSurfaceTaskControl {
     process_interrupt: ProcessInterruptHandle,
     user_config_dir: Option<PathBuf>,
     pub(crate) last_valid_mcp: Arc<Mutex<Option<crate::protocol::McpAttachmentConfigs>>>,
+    launch_project_path: Arc<Mutex<Option<PathBuf>>>,
 }
 
 /// Holds the next background command stop until the test lets it go.
@@ -44,6 +45,7 @@ impl TuiSurfaceTaskControl {
             process_interrupt: ProcessInterruptHandle::shared_with_runtime(),
             user_config_dir: None,
             last_valid_mcp: Default::default(),
+            launch_project_path: Default::default(),
         }
     }
 
@@ -54,6 +56,21 @@ impl TuiSurfaceTaskControl {
 
     pub(crate) fn user_config_dir(&self) -> Option<&std::path::Path> {
         self.user_config_dir.as_deref()
+    }
+
+    pub(crate) fn launch_project_path(&self, config: &orca_core::config::RunConfig) -> PathBuf {
+        let mut stored = self.launch_project_path.lock().unwrap();
+        if let Some(path) = stored.as_ref() {
+            return path.clone();
+        }
+        let cwd = config
+            .cwd
+            .clone()
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let canonical = cwd.canonicalize().unwrap_or(cwd);
+        let project = crate::worktrees::project_folder_of(&canonical);
+        *stored = Some(project.clone());
+        project
     }
 
     #[cfg(test)]

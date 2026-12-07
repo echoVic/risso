@@ -4440,9 +4440,11 @@ fn session_preflight_failure_preserves_previous_runtime_and_projection() {
 fn an_installed_thread_reports_its_folder() {
     with_orca_home(|_| {
         let root = tempdir().unwrap();
-        let other = tempdir().unwrap();
-        let local = root.path().canonicalize().unwrap();
-        let saved_folder = other.path().canonicalize().unwrap();
+        let local_path = root.path().join("project");
+        let saved_path = local_path.join(".orca/worktrees/wt-test");
+        std::fs::create_dir_all(&saved_path).unwrap();
+        let local = local_path.canonicalize().unwrap();
+        let saved_folder = saved_path.canonicalize().unwrap();
         let mut config = test_config(HistoryMode::Record);
         config.cwd = Some(saved_folder.clone());
         let mut source = HostedTuiHarness::start(config.clone(), None);
@@ -4511,8 +4513,7 @@ fn an_installed_thread_reports_its_folder() {
 #[test]
 fn resuming_a_conversation_whose_folder_is_gone_is_refused() {
     with_orca_home(|home| {
-        let root = tempdir().unwrap();
-        let missing = root.path().join("removed-worktree");
+        let missing = home.join(".orca/worktrees/removed-worktree");
         let meta = history::create_meta(&missing, "mock", None, "Removed worktree");
         let saved_id = meta.session_id.clone();
         history::SessionWriter::start_from_meta(meta).unwrap();
@@ -4548,6 +4549,30 @@ fn resuming_a_conversation_whose_folder_is_gone_is_refused() {
             assert_eq!(current.state.active_session_attachment, attachment);
             assert_eq!(current.state.current_session_id(), current_id.as_deref());
         }
+    });
+}
+
+#[test]
+fn a_removed_worktree_conversation_is_refused_at_launch_with_the_folder_message() {
+    with_orca_home(|_| {
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().join("project");
+        std::fs::create_dir_all(&launch).unwrap();
+        let missing = launch.join(".orca/worktrees/removed");
+        let meta = history::create_meta(&missing, "mock", None, "Removed at launch");
+        let saved_id = meta.session_id.clone();
+        history::SessionWriter::start_from_meta(meta).unwrap();
+
+        let mut config = test_config(HistoryMode::Resume(saved_id));
+        config.cwd = Some(launch);
+        let mut harness = HostedTuiHarness::start(config, None);
+        let event = harness.recv_until(|event| matches!(event, TuiEvent::Error(_)));
+        assert!(matches!(
+            event,
+            TuiEvent::Error(message)
+                if message == format!("This conversation's folder no longer exists: {}", missing.display())
+        ));
+        harness.shutdown();
     });
 }
 

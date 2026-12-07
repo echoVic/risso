@@ -39,8 +39,46 @@ fn missing_conversation_folder(path: &Path) -> String {
     )
 }
 
-fn config_for_saved_folder(config: &RunConfig, cwd: &str) -> Result<RunConfig, String> {
+fn config_for_saved_folder(
+    config: &RunConfig,
+    cwd: &str,
+    control: &TuiSurfaceTaskControl,
+) -> Result<RunConfig, String> {
     let folder = Path::new(cwd);
+    let launch_project = control.launch_project_path(config);
+    let canonical = match folder.canonicalize() {
+        Ok(path) => path,
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+            ) =>
+        {
+            let candidate_project = crate::worktrees::project_folder_of(folder)
+                .canonicalize()
+                .unwrap_or_else(|_| crate::worktrees::project_folder_of(folder));
+            if candidate_project == launch_project {
+                return Err(missing_conversation_folder(folder));
+            }
+            return Ok(config.clone());
+        }
+        Err(error) => {
+            return Err(format!(
+                "Could not open this conversation's folder: {} ({error})",
+                crate::display_text::path_for_display(folder)
+            ));
+        }
+    };
+    if crate::worktrees::project_folder_of(&canonical) != launch_project {
+        return Ok(config.clone());
+    }
+    let caller = config
+        .cwd
+        .clone()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    if caller.canonicalize().ok().as_deref() == Some(canonical.as_path()) {
+        return Ok(config.clone());
+    }
     orca_runtime::config_for_folder(config, folder).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
             missing_conversation_folder(folder)
@@ -50,6 +88,15 @@ fn config_for_saved_folder(config: &RunConfig, cwd: &str) -> Result<RunConfig, S
             crate::display_text::path_for_display(folder)
         ),
     })
+}
+
+fn saved_session_title(mode: &HistoryMode, saved_title: &str, caller_title: &str) -> String {
+    match mode {
+        HistoryMode::Resume(_) | HistoryMode::ResumeAt { .. } => saved_title.to_string(),
+        HistoryMode::Fork(_) | HistoryMode::Record | HistoryMode::Disabled => {
+            caller_title.to_string()
+        }
+    }
 }
 
 pub(crate) fn config_for_attachment(
@@ -92,15 +139,19 @@ pub(crate) fn ensure_hosted_thread(
         let (title, preloaded) = match &next_config.history_mode {
             HistoryMode::Resume(selector)
             | HistoryMode::ResumeAt { selector, .. }
-            | HistoryMode::Fork(selector)
-                if preloaded.is_none() =>
-            {
+            | HistoryMode::Fork(selector) => {
                 let transcript =
-                    RuntimeSurfaceHostHandle::load_saved_session(selector).map_err(|error| {
-                        format!("failed to initialize conversation history: {error}")
-                    })?;
-                next_config = config_for_saved_folder(&next_config, &transcript.meta.cwd)?;
-                (transcript.meta.title.clone(), Some(transcript))
+                    match preloaded {
+                        Some(transcript) => transcript,
+                        None => RuntimeSurfaceHostHandle::load_saved_session(selector).map_err(
+                            |error| format!("failed to initialize conversation history: {error}"),
+                        )?,
+                    };
+                next_config = config_for_saved_folder(&next_config, &transcript.meta.cwd, control)?;
+                (
+                    saved_session_title(&next_config.history_mode, &transcript.meta.title, title),
+                    Some(transcript),
+                )
             }
             _ => (title.to_owned(), preloaded),
         };
@@ -417,6 +468,7 @@ pub(crate) fn switch_saved_hosted_session(
     let mut next_config = config_for_saved_folder(
         &config_for_attachment(config, control),
         &transcript.meta.cwd,
+        control,
     )?;
     next_config.history_mode = mode.clone();
     next_config.prompt.clear();
@@ -810,6 +862,7 @@ pub(crate) fn resume_latest_active_goal_hosted(
     let mut cfg = match config_for_saved_folder(
         &config_for_attachment(config, control),
         &transcript.meta.cwd,
+        control,
     ) {
         Ok(config) => config,
         Err(error) => {
@@ -895,6 +948,85 @@ mod tests {
     use orca_core::config::HistoryMode;
 
     use super::*;
+
+    #[test]
+    fn a_conversation_from_another_project_resumes_where_it_did_before() {
+        let launch = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let config = crate::test_support::test_run_config();
+        let mut config = config;
+        config.cwd = Some(launch.path().to_path_buf());
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let prepared = config_for_saved_folder(&config, other.path().to_str().unwrap(), &control)
+            .expect("other-project resume remains allowed");
+        assert_eq!(prepared.cwd, config.cwd);
+    }
+
+    #[test]
+    fn a_moved_projects_conversation_still_resumes() {
+        let launch = tempfile::tempdir().unwrap();
+        let moved = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(launch.path().to_path_buf());
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let prepared = config_for_saved_folder(&config, moved.path().to_str().unwrap(), &control)
+            .expect("moved project resume remains allowed");
+        assert_eq!(prepared.cwd, config.cwd);
+    }
+
+    #[test]
+    fn continue_with_another_projects_latest_conversation_stays_in_the_launch_folder() {
+        let launch = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(launch.path().to_path_buf());
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let prepared = config_for_saved_folder(&config, other.path().to_str().unwrap(), &control)
+            .expect("continue remains in the launch folder");
+        assert_eq!(prepared.cwd, config.cwd);
+    }
+
+    #[test]
+    fn a_worktree_conversation_resumes_in_its_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().join("project");
+        let worktree = root.path().join("project/.orca/worktrees/wt-test");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(launch.clone());
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let prepared = config_for_saved_folder(&config, worktree.to_str().unwrap(), &control)
+            .expect("same-project worktree resumes");
+        assert_eq!(prepared.cwd, Some(worktree.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn a_removed_worktree_conversation_is_refused_at_launch_with_the_folder_message() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().join("project");
+        std::fs::create_dir_all(&launch).unwrap();
+        let missing = launch.join(".orca/worktrees/removed");
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(launch);
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let error = config_for_saved_folder(&config, missing.to_str().unwrap(), &control)
+            .expect_err("missing same-project worktree");
+        assert_eq!(error, missing_conversation_folder(&missing));
+    }
+
+    #[test]
+    fn a_launch_fork_keeps_its_own_title() {
+        let launch = tempfile::tempdir().unwrap();
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(launch.path().to_path_buf());
+        let transcript = history::create_meta(launch.path(), "mock", None, "source title");
+        let title = saved_session_title(
+            &HistoryMode::Fork(transcript.session_id),
+            &transcript.title,
+            "launch title",
+        );
+        assert_eq!(title, "launch title");
+    }
 
     #[test]
     fn no_current_session_is_switchable() {

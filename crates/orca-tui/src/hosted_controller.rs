@@ -278,7 +278,9 @@ fn resume_startup_conversation(
         // the user sent meanwhile, until its history comes. It comes empty,
         // prompt or not, so that they go on to a new conversation.
         emit_empty_history_snapshot(event_tx, "Unable to restore saved conversation.");
-        if !error.contains("typed TUI snapshot attachment unavailable") {
+        if error.starts_with("This conversation's folder no longer exists:") {
+            let _ = event_tx.send(TuiEvent::Error(error));
+        } else if !error.contains("typed TUI snapshot attachment unavailable") {
             let _ = event_tx.send(TuiEvent::Error(format!(
                 "failed to restore typed conversation snapshot: {error}"
             )));
