@@ -1,5 +1,9 @@
+#[cfg(test)]
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+#[cfg(test)]
+use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -12,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use super::{
     DISMISSED_FILE, HOME_MARKER_FILE, JOURNAL_FILE, Journal, MARKER_FILE, MergeClash,
     MigrationDirection, MigrationError, MigrationEvent, MigrationPaths, MigrationReport,
-    MigrationStep, optional, real_directory, run_step, step_error, write_journal,
+    MigrationStep, migration_path_error, optional, real_directory, run_step, step_error,
+    write_journal,
 };
 use crate::thread_store::session_index::DATABASE_FILENAME;
 
@@ -108,7 +113,9 @@ pub(super) fn plan(
     };
     let winner = match active {
         Some(merge) => merge.winner,
-        None => match new_winner(paths, location, located.map(|(_, journal)| journal))? {
+        None => match new_winner(paths, location, located.map(|(_, journal)| journal))
+            .map_err(|error| migration_path_error(&paths.to, error))?
+        {
             Some(winner) => winner,
             None => return Ok(None),
         },
@@ -126,7 +133,8 @@ pub(super) fn plan(
     }
     steps.push(MigrationStep::BackupMerge);
     let recreated = match active {
-        Some(merge) if merge.walked && has_loser => leftover_was_recreated(loser, merge)?,
+        Some(merge) if merge.walked && has_loser => leftover_was_recreated(loser, merge)
+            .map_err(|error| migration_path_error(loser, error))?,
         _ => false,
     };
     if recreated {
@@ -138,10 +146,16 @@ pub(super) fn plan(
         inventory = walk.inventory;
     }
     let backup = match active {
-        Some(_) if recreated && inventory.remainder => Some(choose_backup(winner_home)?),
+        Some(_) if recreated && inventory.remainder => Some(
+            choose_backup(winner_home)
+                .map_err(|error| migration_path_error(&winner_home.join("merge-backups"), error))?,
+        ),
         Some(merge) if merge.walked => merge.backup.clone(),
         Some(merge) if merge.backup.is_some() => merge.backup.clone(),
-        _ if inventory.remainder => Some(choose_backup(winner_home)?),
+        _ if inventory.remainder => Some(
+            choose_backup(winner_home)
+                .map_err(|error| migration_path_error(&winner_home.join("merge-backups"), error))?,
+        ),
         _ => None,
     };
     Ok(Some(MergePlan {
@@ -187,6 +201,7 @@ fn run_with_volume_check(
 ) -> Result<(), MigrationError> {
     let prepare = MigrationStep::MergeHomes;
     let mut proposed_backup = proposed_backup;
+    let mut previous_no_progress: Option<(PathBuf, FileIdentity)> = None;
     loop {
         if JournalMerge::active(journal).is_none() {
             let winner = new_winner(paths, Some(location), Some(journal))
@@ -195,6 +210,20 @@ fn run_with_volume_check(
                 return Ok(());
             };
             let (home, loser) = winner.homes(paths);
+            if let Some((previous_loser, previous_identity)) = &previous_no_progress
+                && previous_loser == loser
+                && real_directory(loser)
+                && file_identity(loser).map_err(|error| step_error(prepare, error))?
+                    == *previous_identity
+            {
+                return Err(MigrationError::Io {
+                    step: MigrationStep::BackupMerge,
+                    error: io::Error::other(format!(
+                        "merge made no progress at {}",
+                        loser.display()
+                    )),
+                });
+            }
             // A top-level link may name the other home or one of its ancestors.
             let canonical = home.canonicalize().map_err(|e| step_error(prepare, e))?;
             let other = loser.canonicalize().map_err(|e| step_error(prepare, e))?;
@@ -349,6 +378,13 @@ fn run_with_volume_check(
                 message,
             });
         }
+        let merge = journal.merges.last().expect("completed merge");
+        if merge.backup.is_none() && real_directory(loser) {
+            let identity = file_identity(loser).map_err(|error| step_error(prepare, error))?;
+            previous_no_progress = Some((loser.to_path_buf(), identity));
+        } else {
+            previous_no_progress = None;
+        }
     }
 }
 
@@ -411,13 +447,20 @@ fn leftover_was_recreated(loser: &Path, merge: &JournalMerge) -> io::Result<bool
         return Ok(false);
     }
     let Some(backup) = &merge.backup else {
-        return Ok(fs::read_dir(loser)?.next().transpose()?.is_some());
+        return Ok(fs::read_dir(loser)
+            .map_err(|error| migration_path_error(loser, error))?
+            .next()
+            .transpose()
+            .map_err(|error| migration_path_error(loser, error))?
+            .is_some());
     };
     if !real_directory(backup) {
         return Ok(false);
     }
     if let Some(identity) = merge.loser_identity {
-        return Ok(file_identity(backup)? == identity);
+        return Ok(
+            file_identity(backup).map_err(|error| migration_path_error(backup, error))? == identity,
+        );
     }
     // For an older journal, preserve the backup and walk the source again.
     // Any clashes absent from the recorded backup will be reported by the new walk.
@@ -502,32 +545,17 @@ impl<'a> Walk<'a> {
         let source = self.loser.join(relative);
         let mut entries = Vec::new();
         let mut companions: BTreeMap<OsString, Vec<OsString>> = BTreeMap::new();
-        let directory_entries = fs::read_dir(&source).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("cannot read migration path {}: {error}", source.display()),
-            )
-        })?;
+        let directory_entries =
+            fs::read_dir(&source).map_err(|error| migration_path_error(&source, error))?;
         for entry in directory_entries {
-            let entry = entry.map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("cannot read migration path {}: {error}", source.display()),
-                )
-            })?;
+            let entry = entry.map_err(|error| migration_path_error(&source, error))?;
             let name = entry.file_name();
-            if name.to_string_lossy().starts_with(PROBE_PREFIX) {
+            if relative.as_os_str().is_empty() && name.to_string_lossy().starts_with(PROBE_PREFIX) {
                 continue;
             }
-            let metadata = entry.metadata().map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!(
-                        "cannot read migration path {}: {error}",
-                        entry.path().display()
-                    ),
-                )
-            })?;
+            let metadata = entry
+                .metadata()
+                .map_err(|error| migration_path_error(&entry.path(), error))?;
             if metadata.is_file()
                 && let Some(base) = companion_base_name(&name)
             {
@@ -631,8 +659,6 @@ impl<'a> Walk<'a> {
                     self.changed.insert(target.parent().unwrap().to_path_buf());
                 }
                 self.inventory.entries += 1;
-            } else if self.journal.is_some() && has_orphan_companion(&path).unwrap_or(false) {
-                fix_directory_mode(&path, &target)?;
             }
             self.directory(relative)?;
             if self.journal.is_some() && fs::read_dir(&path)?.next().transpose()?.is_none() {
@@ -794,18 +820,6 @@ fn create_directory_like(_source: &Path, target: &Path) -> io::Result<()> {
     fs::create_dir(target)
 }
 
-#[cfg(unix)]
-fn fix_directory_mode(source: &Path, target: &Path) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = source.metadata()?.permissions().mode() & 0o7777;
-    fs::set_permissions(target, fs::Permissions::from_mode(mode))
-}
-
-#[cfg(not(unix))]
-fn fix_directory_mode(_source: &Path, _target: &Path) -> io::Result<()> {
-    Ok(())
-}
-
 fn winner_has_companions(base: &Path) -> io::Result<bool> {
     for suffix in COMPANION_SUFFIXES {
         let mut path = base.as_os_str().to_os_string();
@@ -838,16 +852,6 @@ fn winner_has_any(home: &Path, relatives: &[PathBuf]) -> io::Result<bool> {
     Ok(false)
 }
 
-fn migration_path_error(path: &Path, error: io::Error) -> io::Error {
-    if error.to_string().starts_with("cannot read migration path ") {
-        return error;
-    }
-    io::Error::new(
-        error.kind(),
-        format!("cannot read migration path {}: {error}", path.display()),
-    )
-}
-
 fn both_indexes(winner: &Path, loser: &Path) -> bool {
     winner.join(DATABASE_FILENAME).symlink_metadata().is_ok()
         && loser.join(DATABASE_FILENAME).symlink_metadata().is_ok()
@@ -864,10 +868,27 @@ fn ensure_backup_directory(directory: &Path) -> io::Result<()> {
 }
 
 fn choose_backup(home: &Path) -> io::Result<PathBuf> {
-    backup_at(
-        &home.join("merge-backups"),
-        &chrono::Local::now().format("%Y%m%d-%H%M%S").to_string(),
-    )
+    backup_at(&home.join("merge-backups"), &backup_stamp())
+}
+
+fn backup_stamp() -> String {
+    #[cfg(test)]
+    if let Some(stamp) = TEST_BACKUP_STAMPS.with(|stamps| stamps.borrow_mut().pop_front()) {
+        return stamp;
+    }
+    chrono::Local::now().format("%Y%m%d-%H%M%S").to_string()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_BACKUP_STAMPS: RefCell<VecDeque<String>> = const { RefCell::new(VecDeque::new()) };
+}
+
+#[cfg(test)]
+pub(super) fn set_test_backup_stamps(stamps: impl IntoIterator<Item = impl Into<String>>) {
+    TEST_BACKUP_STAMPS.with(|current| {
+        *current.borrow_mut() = stamps.into_iter().map(Into::into).collect();
+    });
 }
 
 fn backup_at(directory: &Path, stamp: &str) -> io::Result<PathBuf> {
@@ -1217,6 +1238,50 @@ mod tests {
 
         assert_eq!(walk.inventory.entries, 1);
         assert!(walk.inventory.clashes.is_empty());
+    }
+
+    #[test]
+    fn an_unchanged_loser_stops_a_no_progress_merge() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir_all(paths.to.join("common")).unwrap();
+        fs::write(paths.from.join("winner"), b"winner").unwrap();
+        fs::write(paths.to.join("common/data"), b"unchanged").unwrap();
+        let mut journal = Journal {
+            from: paths.from.clone(),
+            to: paths.to.clone(),
+            direction: MigrationDirection::Forward,
+            started_at_ms: 0,
+            merges: vec![JournalMerge {
+                winner: MergeWinner::Orca,
+                keep_index: false,
+                backup: None,
+                clashes: Vec::new(),
+                loser_identity: None,
+                moving_database: None,
+                walked: true,
+                complete: false,
+                warnings: Vec::new(),
+            }],
+            historical_merges: Vec::new(),
+        };
+        let mut location = paths.from.clone();
+
+        let error = run_with_volume_check(
+            &paths,
+            &mut journal,
+            &mut location,
+            None,
+            &mut |_| {},
+            |_, _| Ok(true),
+            |_, _| Ok(()),
+        )
+        .unwrap_err();
+
+        assert!(
+            matches!(error, MigrationError::Io { step: MigrationStep::BackupMerge, error } if error.to_string().contains("merge made no progress") && error.to_string().contains(".risso"))
+        );
     }
 
     #[cfg(unix)]

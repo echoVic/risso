@@ -74,6 +74,7 @@ pub enum MigrationDirection {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MigrationStep {
+    PlanMigration,
     CheckProcesses,
     MergeHomes,
     BackupMerge,
@@ -146,6 +147,29 @@ pub enum MigrationError {
         path: PathBuf,
         error: io::Error,
     },
+}
+
+#[derive(Debug)]
+pub(crate) struct PlanPathError {
+    pub(crate) path: PathBuf,
+    pub(crate) source: io::Error,
+}
+
+impl fmt::Display for PlanPathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "cannot read migration path {}: {}",
+            self.path.display(),
+            self.source
+        )
+    }
+}
+
+impl std::error::Error for PlanPathError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
 }
 
 impl fmt::Display for MigrationError {
@@ -322,6 +346,7 @@ pub fn migration_steps(paths: &MigrationPaths) -> io::Result<Vec<MigrationStep>>
     Ok(migration_preparation(paths)?.steps)
 }
 
+#[derive(Debug)]
 pub struct MigrationPreparation {
     pub steps: Vec<MigrationStep>,
     pub backup: Option<PathBuf>,
@@ -347,17 +372,22 @@ pub fn migration_preparation(paths: &MigrationPaths) -> io::Result<MigrationPrep
 }
 
 pub fn plan_error(step: MigrationStep, error: io::Error) -> MigrationError {
-    let prefix = "cannot read migration path ";
-    if let Some(rest) = error.to_string().strip_prefix(prefix)
-        && let Some((path, _)) = rest.rsplit_once(": ")
+    if let Some(path) = error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<PlanPathError>())
     {
         return MigrationError::PlanIo {
             step,
-            path: PathBuf::from(path),
+            path: path.path.clone(),
             error,
         };
     }
     MigrationError::Io { step, error }
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_backup_stamps(stamps: impl IntoIterator<Item = impl Into<String>>) {
+    merge::set_test_backup_stamps(stamps);
 }
 
 fn planned_steps(
@@ -867,13 +897,20 @@ fn locate_journal(paths: &MigrationPaths) -> io::Result<Option<(PathBuf, Journal
     invalid.map_or(Ok(None), Err)
 }
 
-fn migration_path_error(path: &Path, error: io::Error) -> io::Error {
-    if error.to_string().starts_with("cannot read migration path ") {
+pub(crate) fn migration_path_error(path: &Path, error: io::Error) -> io::Error {
+    if error
+        .get_ref()
+        .and_then(|source| source.downcast_ref::<PlanPathError>())
+        .is_some()
+    {
         return error;
     }
     io::Error::new(
         error.kind(),
-        format!("cannot read migration path {}: {error}", path.display()),
+        PlanPathError {
+            path: path.to_path_buf(),
+            source: error,
+        },
     )
 }
 
@@ -1018,6 +1055,7 @@ fn step_error(step: MigrationStep, error: io::Error) -> MigrationError {
 
 pub fn step_label(step: MigrationStep) -> &'static str {
     match step {
+        MigrationStep::PlanMigration => "Plan migration",
         MigrationStep::CheckProcesses => "Check processes",
         MigrationStep::MergeHomes => "Merge homes",
         MigrationStep::BackupMerge => "Back up remaining entries",
@@ -1101,6 +1139,9 @@ mod tests {
 
     impl Drop for GuidanceShapeCoverage {
         fn drop(&mut self) {
+            if std::thread::panicking() {
+                return;
+            }
             for shape in ["file", "compatibility-link", "older-data"] {
                 assert!(
                     self.0.contains(&shape),
@@ -1248,6 +1289,29 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("Merge homes"), "{text}");
+    }
+
+    #[test]
+    fn plan_error_keeps_the_journal_path_when_journal_data_is_invalid() {
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::write(
+            paths.from.join(JOURNAL_FILE),
+            r#"{"from":1,"to":"/tmp/.risso","direction":"Forward","startedAtMs":1}"#,
+        )
+        .unwrap();
+
+        let error = plan(&paths).unwrap_err();
+        let migration_error = plan_error(MigrationStep::PlanMigration, error);
+        let text = migration_error.to_string();
+        assert!(
+            text.contains("Plan migration at")
+                && text.contains(".orca/.risso-migration.json")
+                && text.contains("invalid type"),
+            "{text}"
+        );
+        assert!(!text.contains("cannot read migration path …"), "{text}");
     }
 
     #[test]

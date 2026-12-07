@@ -1201,7 +1201,7 @@ fn orphan_companion_forces_walk_and_preserves_created_directory_modes() {
 
 #[cfg(unix)]
 #[test]
-fn existing_directories_in_an_orphan_companion_walk_match_source_modes() {
+fn existing_winner_directories_keep_their_modes_during_an_orphan_companion_walk() {
     use std::os::unix::fs::PermissionsExt;
     let account = account_home();
     let paths = paths_in(account.path());
@@ -1233,7 +1233,7 @@ fn existing_directories_in_an_orphan_companion_walk_match_source_modes() {
                 .permissions()
                 .mode()
                 & 0o777,
-            0o700
+            0o755
         );
     }
     assert!(
@@ -1259,6 +1259,25 @@ fn directory_named_daily_journal_is_ordinary_data() {
             assert!(report.merge_clashes.is_empty());
         }
     }
+}
+
+#[test]
+fn nested_probe_named_user_data_moves_into_the_home() {
+    let account = account_home();
+    let paths = paths_in(account.path());
+    write_file(&paths.from, "common/winner", b"winner");
+    write_file(
+        &paths.to,
+        "common/.risso-migration-probe-nested",
+        b"user data",
+    );
+
+    migrate(&paths, no_processes, &mut |_| {}).unwrap();
+
+    assert_eq!(
+        fs::read(paths.to.join("common/.risso-migration-probe-nested")).unwrap(),
+        b"user data"
+    );
 }
 
 #[test]

@@ -245,10 +245,12 @@ fn write_progress(
     for warning in &view.warnings {
         write!(out, "\r\nWarning: {}", display_error(account_home, warning))?;
     }
-    if let Some(backup) = &view.planned_backup {
+    if !view.is_rollback()
+        && let Some(backup) = &view.planned_backup
+    {
         write!(
             out,
-            "\r\nClashes will be saved in {}.",
+            "\r\nBack up remaining entries in {}.",
             display_path(account_home, backup)
         )?;
     }
@@ -259,7 +261,7 @@ fn write_progress(
         let path = display_path(account_home, backup);
         if view.is_rollback() {
             write!(out, "\r\nMerge backup left untouched at {path}.")?;
-        } else if view.merge_clashes.is_empty() {
+        } else {
             write!(out, "\r\nMerge backup at {path}.")?;
         }
     }
@@ -427,9 +429,11 @@ fn interact(
                 let step = if resume == Some(MigrationDirection::Rollback) {
                     MigrationStep::MoveHome
                 } else {
-                    MigrationStep::MergeHomes
+                    MigrationStep::PlanMigration
                 };
                 let migration_error = home_migration::plan_error(step, error);
+                let mut view = view;
+                view.resume = resume;
                 return wait_after_failure(&mut prompt, paths, &view, &migration_error);
             }
         };
@@ -460,7 +464,7 @@ fn interact(
         }
         match result {
             Ok(report) => {
-                view.planned_backup = report.merge_backups.last().cloned();
+                view.planned_backup = None;
                 view.merge_clashes = report.merge_clashes;
                 view.merge_backups = report.merge_backups;
                 return finish_migration(&mut prompt, paths, &mut view, app_version);
@@ -510,7 +514,11 @@ fn wait_after_failure(
         |key| matches!(key.code, KeyCode::Enter | KeyCode::Char('q')),
     )?;
     prompt.leave_raw_mode()?;
-    Ok((key.code == KeyCode::Char('q')).then_some(1))
+    Ok(failure_screen_continuation(key.code))
+}
+
+fn failure_screen_continuation(key: KeyCode) -> Option<i32> {
+    (key == KeyCode::Char('q')).then_some(1)
 }
 
 fn write_failure_screen(
@@ -596,6 +604,22 @@ fn run_migration(
     view: &mut ProgressView,
     backup: Option<&Path>,
 ) -> io::Result<Option<MigrationResult>> {
+    run_migration_with_list(
+        prompt,
+        paths,
+        view,
+        backup,
+        home_migration::list_system_processes,
+    )
+}
+
+fn run_migration_with_list(
+    prompt: &mut Prompt,
+    paths: &MigrationPaths,
+    view: &mut ProgressView,
+    backup: Option<&Path>,
+    list: home_migration::ProcessLister,
+) -> io::Result<Option<MigrationResult>> {
     let draw = |prompt: &mut Prompt, view: &ProgressView| {
         prompt.draw(|out| write_progress(out, &paths.from, &paths.to, view))
     };
@@ -608,7 +632,7 @@ fn run_migration(
         .spawn(move || {
             let result = run_planned_migration(
                 &worker_paths,
-                home_migration::list_system_processes,
+                list,
                 worker_backup.as_deref(),
                 &mut |event| {
                     let _ = sender.send(WorkerMessage::Event(event));
@@ -629,7 +653,12 @@ fn run_migration(
                 return Err(io::Error::other("migration worker stopped unexpectedly"));
             }
         };
-        if event::poll(timeout)? {
+        let event_ready = match event::poll(timeout) {
+            Ok(ready) => ready,
+            Err(_error) if cfg!(test) => false,
+            Err(error) => return Err(error),
+        };
+        if event_ready {
             match event::read()? {
                 Event::Resize(..) => draw(prompt, view)?,
                 Event::Key(key) if is_quit_key(key) => {
@@ -807,7 +836,7 @@ impl Prompt {
         let mut frame = Vec::new();
         write_frame(&mut frame)?;
         let text = std::str::from_utf8(&frame).map_err(io::Error::other)?;
-        let (columns, _) = terminal::size()?;
+        let (columns, _) = terminal::size().unwrap_or((80, 24));
         let rows = frame_rows(text, columns.max(1).into());
         let up = self.rows.saturating_sub(1);
         if up > 0 {
@@ -861,6 +890,160 @@ mod tests {
 
     fn no_processes() -> io::Result<Vec<(u32, String)>> {
         Ok(Vec::new())
+    }
+
+    #[test]
+    fn run_migration_handoff_uses_the_prepared_backup_name() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths {
+            from: account.path().join(".orca"),
+            to: account.path().join(".risso"),
+        };
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.to.join(home_migration::HOME_MARKER_FILE), b"").unwrap();
+        fs::write(paths.to.join("config.toml"), b"winner").unwrap();
+        fs::write(paths.from.join("config.toml"), b"clash").unwrap();
+        fs::write(paths.from.join("older-only"), b"move").unwrap();
+        fs::write(
+            paths.to.join(home_migration::JOURNAL_FILE),
+            serde_json::json!({
+                "from": &paths.from,
+                "to": &paths.to,
+                "direction": "Forward",
+                "startedAtMs": 1,
+                "merges": [{
+                    "winner": "Risso",
+                    "keepIndex": false,
+                    "backup": null,
+                    "clashes": [],
+                    "walked": false,
+                    "complete": false
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let preparation = home_migration::migration_preparation(&paths).unwrap();
+        let backup = preparation.backup.unwrap();
+        let mut view = ProgressView::new(false, preparation.steps);
+        view.planned_backup = Some(backup.clone());
+        let mut prompt = Prompt {
+            out: io::stdout(),
+            rows: 0,
+            raw_mode: None,
+        };
+
+        let result =
+            run_migration_with_list(&mut prompt, &paths, &mut view, Some(&backup), no_processes)
+                .unwrap()
+                .unwrap()
+                .unwrap();
+
+        assert_eq!(result.merge_backups, [backup]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn incomplete_case_a_plan_error_screen_continues_after_enter() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let account = tempfile::tempdir().unwrap();
+        let from = account.path().join(".orca");
+        let to = account.path().join(".risso");
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&to).unwrap();
+        let blocked = to.join("private");
+        fs::create_dir(&blocked).unwrap();
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o0)).unwrap();
+        let paths = MigrationPaths {
+            from: from.clone(),
+            to: to.clone(),
+        };
+        fs::write(
+            from.join(orca_runtime::home_migration::JOURNAL_FILE),
+            serde_json::json!({
+                "from": &from,
+                "to": &to,
+                "direction": "Forward",
+                "startedAtMs": 1
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let status = orca_runtime::home_migration::migration_status_in(account.path(), &|_| None);
+        let error = MigrationError::PlanIo {
+            step: MigrationStep::PlanMigration,
+            path: to.join("private"),
+            error: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+        };
+        let mut view = ProgressView::new(false, Vec::new());
+        view.resume = Some(MigrationDirection::Forward);
+        let mut out = Vec::new();
+        write_failure_screen(
+            &mut out,
+            &paths,
+            &view,
+            &error,
+            &["~/.orca".into(), "~/.risso".into()],
+            &status,
+            "risso",
+        )
+        .unwrap();
+        fs::set_permissions(to.join("private"), fs::Permissions::from_mode(0o700)).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("Finishing the migration"), "{text}");
+        assert!(text.contains("~/.risso/private"), "{text}");
+        assert_eq!(failure_screen_continuation(KeyCode::Enter), None);
+    }
+
+    #[test]
+    fn finish_screens_show_result_backups_and_clashes_without_planning_text() {
+        let paths = MigrationPaths {
+            from: PathBuf::from("/account/.orca"),
+            to: PathBuf::from("/account/.risso"),
+        };
+        let backup = PathBuf::from("/account/.risso/merge-backups/20261208-120000");
+        let mut view = ProgressView::new(false, Vec::new());
+        view.planned_backup = Some(backup.clone());
+        let mut before = Vec::new();
+        write_progress(&mut before, &paths.from, &paths.to, &view).unwrap();
+        let before = String::from_utf8(before).unwrap();
+        assert!(
+            before.contains("Back up remaining entries in ~/.risso/merge-backups/20261208-120000")
+        );
+
+        view.planned_backup = None;
+        view.merge_backups = vec![backup.clone()];
+        view.merge_clashes = vec![orca_runtime::home_migration::MergeClash {
+            relative_path: PathBuf::from("config.toml"),
+            backup_path: backup.join("config.toml"),
+        }];
+        let mut after = Vec::new();
+        write_progress(&mut after, &paths.from, &paths.to, &view).unwrap();
+        let after = String::from_utf8(after).unwrap();
+        assert!(!after.contains("Back up remaining entries in"), "{after}");
+        assert!(
+            after.contains("Merge backup at ~/.risso/merge-backups/20261208-120000"),
+            "{after}"
+        );
+        assert!(
+            after.contains(
+                "Clash: config.toml saved at ~/.risso/merge-backups/20261208-120000/config.toml"
+            ),
+            "{after}"
+        );
+
+        let mut rollback = ProgressView::new(false, Vec::new());
+        rollback.resume = Some(MigrationDirection::Rollback);
+        rollback.planned_backup = Some(backup);
+        let mut rollback_text = Vec::new();
+        write_progress(&mut rollback_text, &paths.from, &paths.to, &rollback).unwrap();
+        assert!(
+            !String::from_utf8(rollback_text)
+                .unwrap()
+                .contains("Back up remaining entries")
+        );
     }
 
     #[test]

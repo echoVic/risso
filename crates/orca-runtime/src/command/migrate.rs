@@ -156,7 +156,7 @@ fn run_with_io(
             let step = match operation {
                 Operation::Move(MigrationDirection::Rollback) => MigrationStep::MoveHome,
                 Operation::Repair => MigrationStep::RewriteTaskSessions,
-                Operation::Move(MigrationDirection::Forward) => MigrationStep::MergeHomes,
+                Operation::Move(MigrationDirection::Forward) => MigrationStep::PlanMigration,
             };
             let migration_error = home_migration::plan_error(step, error);
             write_failure(out, account_home, env, &migration_error)?;
@@ -540,15 +540,16 @@ pub fn failure_guidance(
     status: &MigrationStatus,
     error: Option<&MigrationError>,
 ) -> String {
-    if let Some(MigrationError::PlanIo { path, error, .. }) = error {
+    if let Some(MigrationError::PlanIo { step, path, error }) = error {
         let path = display_path(account_home, path);
-        let command = format!("`{command} migrate`");
+        let command = if *step == MigrationStep::MoveHome {
+            format!("`{command} migrate --rollback`")
+        } else {
+            format!("`{command} migrate`")
+        };
         return match error.kind() {
             io::ErrorKind::PermissionDenied => {
                 format!("Fix the permissions of {path}, then run {command}.")
-            }
-            _ if is_link_loop(error) => {
-                format!("Remove the link loop at {path}, then run {command}.")
             }
             _ => format!("Resolve the error above at {path}, then run {command}."),
         };
@@ -589,13 +590,19 @@ pub fn failure_guidance(
         return "Correct the invalid migration data named above before retrying.".into();
     }
     if let MigrationStatus::Incomplete { .. } = status
-        && let Some(MigrationError::Io { error, .. } | MigrationError::PlanIo { error, .. }) = error
+        && let Some(MigrationError::Io { error, .. }) = error
     {
         let message = error.to_string();
         if let Some(path) = message.strip_prefix("cannot read migration path ") {
             let path = path.split_once(": ").map_or(path, |(path, _)| path);
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                return format!(
+                    "Fix the permissions of {}, then run `{command} migrate`.",
+                    display_error(account_home, path)
+                );
+            }
             return format!(
-                "Fix the permissions of {}, then run `{command} migrate`.",
+                "Resolve the error above at {}, then run `{command} migrate` to continue.",
                 display_error(account_home, path)
             );
         }
@@ -610,21 +617,6 @@ pub fn failure_guidance(
         }
         MigrationStatus::Conflict(paths) => conflict_message(command, paths),
         MigrationStatus::NotNeeded => "Resolve the error above before retrying.".into(),
-    }
-}
-
-fn is_link_loop(error: &io::Error) -> bool {
-    #[cfg(unix)]
-    {
-        error.raw_os_error() == Some(libc::ELOOP)
-    }
-    #[cfg(windows)]
-    {
-        matches!(error.raw_os_error(), Some(114 | 1921))
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        false
     }
 }
 
@@ -911,16 +903,6 @@ pub(crate) mod tests {
             "Fix the permissions of ~/.orca/private, then run `risso migrate`."
         );
 
-        let loop_error = MigrationError::PlanIo {
-            step: MigrationStep::MergeHomes,
-            path: account.join(".risso/loop"),
-            error: link_loop_error(),
-        };
-        assert_eq!(
-            failure_guidance("risso", account, &status, Some(&loop_error)),
-            "Remove the link loop at ~/.risso/loop, then run `risso migrate`."
-        );
-
         let other = MigrationError::PlanIo {
             step: MigrationStep::MergeHomes,
             path: account.join(".orca/entry"),
@@ -930,16 +912,51 @@ pub(crate) mod tests {
             failure_guidance("risso", account, &status, Some(&other)),
             "Resolve the error above at ~/.orca/entry, then run `risso migrate`."
         );
+
+        let rollback = MigrationError::PlanIo {
+            step: MigrationStep::MoveHome,
+            path: account.join(".risso/task-sessions"),
+            error: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+        };
+        assert_eq!(
+            failure_guidance(
+                "risso",
+                account,
+                &MigrationStatus::NotNeeded,
+                Some(&rollback)
+            ),
+            "Fix the permissions of ~/.risso/task-sessions, then run `risso migrate --rollback`."
+        );
     }
 
-    #[cfg(unix)]
-    fn link_loop_error() -> io::Error {
-        io::Error::from_raw_os_error(libc::ELOOP)
-    }
-
-    #[cfg(windows)]
-    fn link_loop_error() -> io::Error {
-        io::Error::from_raw_os_error(114)
+    #[test]
+    fn runtime_io_guidance_uses_the_error_kind() {
+        let account = Path::new("/account");
+        let status = MigrationStatus::Incomplete {
+            paths: default_paths(account),
+            direction: MigrationDirection::Forward,
+        };
+        let permission = MigrationError::Io {
+            step: MigrationStep::RewriteTaskSessions,
+            error: io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "cannot read migration path /account/.orca/task-sessions: denied",
+            ),
+        };
+        assert_eq!(
+            failure_guidance("risso", account, &status, Some(&permission)),
+            "Fix the permissions of ~/.orca/task-sessions, then run `risso migrate`."
+        );
+        let other = MigrationError::Io {
+            step: MigrationStep::RewriteTaskSessions,
+            error: io::Error::other(
+                "cannot read migration path /account/.orca/task-sessions: input/output error",
+            ),
+        };
+        assert_eq!(
+            failure_guidance("risso", account, &status, Some(&other)),
+            "Resolve the error above at ~/.orca/task-sessions, then run `risso migrate` to continue."
+        );
     }
 
     #[test]
@@ -1003,6 +1020,8 @@ pub(crate) mod tests {
         )
         .unwrap();
 
+        home_migration::set_test_backup_stamps(["20261208-120000", "20261208-120001"]);
+
         let (code, text) = invoke(
             account.path(),
             MigrateRequest {
@@ -1024,6 +1043,7 @@ pub(crate) mod tests {
             .find_map(|line| line.strip_prefix("Merge backup at "))
             .unwrap()
             .trim_end_matches('.');
+        home_migration::set_test_backup_stamps([] as [&str; 0]);
         assert_eq!(used, planned, "{text}");
     }
 
