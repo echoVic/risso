@@ -153,10 +153,12 @@ fn run_with_io(
     let plan = match plan {
         Ok(plan) => plan,
         Err(error) => {
-            let migration_error = MigrationError::Io {
-                step: MigrationStep::MergeHomes,
-                error,
+            let step = match operation {
+                Operation::Move(MigrationDirection::Rollback) => MigrationStep::MoveHome,
+                Operation::Repair => MigrationStep::RewriteTaskSessions,
+                Operation::Move(MigrationDirection::Forward) => MigrationStep::MergeHomes,
             };
+            let migration_error = home_migration::plan_error(step, error);
             write_failure(out, account_home, env, &migration_error)?;
             return Ok(1);
         }
@@ -538,6 +540,19 @@ pub fn failure_guidance(
     status: &MigrationStatus,
     error: Option<&MigrationError>,
 ) -> String {
+    if let Some(MigrationError::PlanIo { path, error, .. }) = error {
+        let path = display_path(account_home, path);
+        let command = format!("`{command} migrate`");
+        return match error.kind() {
+            io::ErrorKind::PermissionDenied => {
+                format!("Fix the permissions of {path}, then run {command}.")
+            }
+            _ if is_link_loop(error) => {
+                format!("Remove the link loop at {path}, then run {command}.")
+            }
+            _ => format!("Resolve the error above at {path}, then run {command}."),
+        };
+    }
     if let Some(MigrationError::Conflict(path)) = error {
         let paths = status_paths(status);
         if path == &paths.from
@@ -569,12 +584,12 @@ pub fn failure_guidance(
             display_path(account_home, path)
         );
     }
-    if matches!(error, Some(MigrationError::Io { error, .. }) if error.kind() == io::ErrorKind::InvalidData)
+    if matches!(error, Some(MigrationError::Io { error, .. } | MigrationError::PlanIo { error, .. }) if error.kind() == io::ErrorKind::InvalidData)
     {
         return "Correct the invalid migration data named above before retrying.".into();
     }
     if let MigrationStatus::Incomplete { .. } = status
-        && let Some(MigrationError::Io { error, .. }) = error
+        && let Some(MigrationError::Io { error, .. } | MigrationError::PlanIo { error, .. }) = error
     {
         let message = error.to_string();
         if let Some(path) = message.strip_prefix("cannot read migration path ") {
@@ -598,6 +613,21 @@ pub fn failure_guidance(
     }
 }
 
+fn is_link_loop(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(windows)]
+    {
+        matches!(error.raw_os_error(), Some(114 | 1921))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
 fn status_paths(status: &MigrationStatus) -> MigrationPaths {
     match status {
         MigrationStatus::Pending(paths, _)
@@ -618,7 +648,7 @@ pub fn clash_lines(account_home: &Path, clashes: &[MergeClash], limit: usize) ->
         .map(|clash| {
             format!(
                 "Clash: {} saved at {}",
-                clash.relative_path.display(),
+                display_relative_path(&clash.relative_path),
                 display_path(account_home, &clash.backup_path)
             )
         })
@@ -676,25 +706,78 @@ fn can_merge_older_home(paths: &MigrationPaths) -> bool {
 pub fn display_path(account_home: &Path, path: &Path) -> String {
     match path.strip_prefix(account_home) {
         Ok(relative) if relative.as_os_str().is_empty() => "~".into(),
-        Ok(relative) => format!("~/{}", relative.to_string_lossy().replace('\\', "/")),
-        Err(_) => path
-            .to_string_lossy()
-            .replace("\\\\?\\UNC\\", "//")
-            .replace("\\\\?\\", "")
-            .replace('\\', "/"),
+        Ok(relative) => format!("~/{}", display_relative_path(relative)),
+        Err(_) => display_absolute_path(path),
+    }
+}
+
+fn display_relative_path(path: &Path) -> String {
+    let text = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        text.replace('\\', "/")
+    }
+    #[cfg(not(windows))]
+    {
+        text
+    }
+}
+
+fn display_absolute_path(path: &Path) -> String {
+    let text = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        text.replace("\\\\?\\UNC\\", "\\\\").replace("\\\\?\\", "")
+    }
+    #[cfg(not(windows))]
+    {
+        text
     }
 }
 
 /// Shorten occurrences of either default home in a migration message.
 pub fn display_error(account_home: &Path, error: impl std::fmt::Display) -> String {
     let paths = default_paths(account_home);
-    error
+    let text = error
         .to_string()
         .replace(paths.from.to_string_lossy().as_ref(), "~/.orca")
-        .replace(paths.to.to_string_lossy().as_ref(), "~/.risso")
-        .replace("\\\\?\\UNC\\", "//")
-        .replace("\\\\?\\", "")
-        .replace('\\', "/")
+        .replace(paths.to.to_string_lossy().as_ref(), "~/.risso");
+    #[cfg(windows)]
+    {
+        let text = text.replace("\\\\?\\UNC\\", "\\\\").replace("\\\\?\\", "");
+        normalize_home_relative_separators(&text)
+    }
+    #[cfg(not(windows))]
+    {
+        text
+    }
+}
+
+#[cfg(windows)]
+fn normalize_home_relative_separators(text: &str) -> String {
+    let mut normalized = text.to_owned();
+    for prefix in ["~/.orca", "~/.risso"] {
+        let mut offset = 0;
+        while let Some(relative_start) = normalized[offset..].find(prefix) {
+            let start = offset + relative_start;
+            let path_start = start + prefix.len();
+            let end = normalized[path_start..].find(": ").map_or_else(
+                || {
+                    normalized[path_start..]
+                        .find(char::is_whitespace)
+                        .map_or(normalized.len(), |relative_end| path_start + relative_end)
+                },
+                |relative_end| path_start + relative_end,
+            );
+            let path = normalized[start..end].replace('\\', "/");
+            normalized.replace_range(start..end, &path);
+            offset = start + path.len();
+            if offset >= normalized.len() {
+                break;
+            }
+        }
+    }
+    normalized
 }
 
 pub(crate) fn legacy_link_in_place(paths: &MigrationPaths) -> bool {
@@ -808,6 +891,140 @@ pub(crate) mod tests {
             &mut out,
         );
         (code, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn plan_error_guidance_uses_the_error_kind_and_failed_path() {
+        let account = Path::new("/account");
+        let paths = default_paths(account);
+        let status = MigrationStatus::Incomplete {
+            paths,
+            direction: MigrationDirection::Forward,
+        };
+        let permission = MigrationError::PlanIo {
+            step: MigrationStep::MergeHomes,
+            path: account.join(".orca/private"),
+            error: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+        };
+        assert_eq!(
+            failure_guidance("risso", account, &status, Some(&permission)),
+            "Fix the permissions of ~/.orca/private, then run `risso migrate`."
+        );
+
+        let loop_error = MigrationError::PlanIo {
+            step: MigrationStep::MergeHomes,
+            path: account.join(".risso/loop"),
+            error: link_loop_error(),
+        };
+        assert_eq!(
+            failure_guidance("risso", account, &status, Some(&loop_error)),
+            "Remove the link loop at ~/.risso/loop, then run `risso migrate`."
+        );
+
+        let other = MigrationError::PlanIo {
+            step: MigrationStep::MergeHomes,
+            path: account.join(".orca/entry"),
+            error: io::Error::other("device error"),
+        };
+        assert_eq!(
+            failure_guidance("risso", account, &status, Some(&other)),
+            "Resolve the error above at ~/.orca/entry, then run `risso migrate`."
+        );
+    }
+
+    #[cfg(unix)]
+    fn link_loop_error() -> io::Error {
+        io::Error::from_raw_os_error(libc::ELOOP)
+    }
+
+    #[cfg(windows)]
+    fn link_loop_error() -> io::Error {
+        io::Error::from_raw_os_error(114)
+    }
+
+    #[test]
+    fn display_paths_preserve_platform_specific_absolute_paths() {
+        #[cfg(unix)]
+        {
+            let account = Path::new("/account");
+            assert_eq!(display_path(account, Path::new("/account/a\\b")), "~/a\\b");
+            assert_eq!(
+                display_path(account, Path::new("/outside/a\\b")),
+                "/outside/a\\b"
+            );
+            assert_eq!(display_error(account, "/outside/a\\b"), "/outside/a\\b");
+        }
+
+        #[cfg(windows)]
+        {
+            let account = Path::new(r"C:\account");
+            assert_eq!(
+                display_path(account, &account.join("nested/file")),
+                "~/nested/file"
+            );
+            assert_eq!(
+                display_path(account, Path::new(r"\\?\D:\outside\custom")),
+                r"D:\outside\custom"
+            );
+            assert_eq!(
+                display_error(account, r"\\?\D:\outside\custom"),
+                r"D:\outside\custom"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_resume_uses_the_backup_name_shown_in_its_plan() {
+        let account = account();
+        let paths = default_paths(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.from.join("config.toml"), b"risso winner").unwrap();
+        fs::write(paths.from.join("older-only"), b"move me").unwrap();
+        fs::write(paths.to.join("config.toml"), b"older clash").unwrap();
+        fs::write(paths.to.join(home_migration::HOME_MARKER_FILE), b"").unwrap();
+        fs::write(
+            paths.to.join(home_migration::JOURNAL_FILE),
+            json!({
+                "from": &paths.from,
+                "to": &paths.to,
+                "direction": "Forward",
+                "startedAtMs": 1,
+                "merges": [{
+                    "winner": "Risso",
+                    "keepIndex": false,
+                    "backup": null,
+                    "clashes": [],
+                    "walked": false,
+                    "complete": false
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (code, text) = invoke(
+            account.path(),
+            MigrateRequest {
+                yes: true,
+                ..Default::default()
+            },
+            no_processes,
+            false,
+            b"",
+        );
+        assert_eq!(code, 0, "{text}");
+        let planned = text
+            .lines()
+            .find_map(|line| line.strip_prefix("Back up remaining entries in "))
+            .unwrap()
+            .trim_end_matches('.');
+        let used = text
+            .lines()
+            .find_map(|line| line.strip_prefix("Merge backup at "))
+            .unwrap()
+            .trim_end_matches('.');
+        assert_eq!(used, planned, "{text}");
     }
 
     fn fixture(account: &Path) -> MigrationPaths {

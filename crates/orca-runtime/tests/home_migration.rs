@@ -360,18 +360,47 @@ fn a_failed_forward_rename_removes_the_source_journal() {
 fn an_unparseable_task_file_is_skipped_with_a_warning() {
     let account = account_home();
     let paths = fixture(account.path());
-    let file = "task-sessions/bad/tasks.json";
-    write_file(&paths.from, file, b"not json");
-    let source = paths.from.join(file);
-    let destination = paths.to.join(file);
+    let source = paths
+        .from
+        .join("task-sessions")
+        .join("bad")
+        .join("tasks.json");
+    fs::create_dir_all(source.parent().unwrap()).unwrap();
+    fs::write(&source, b"not json").unwrap();
+    let destination = paths
+        .to
+        .join("task-sessions")
+        .join("bad")
+        .join("tasks.json");
     let planned = plan(&paths).unwrap();
     assert_eq!(planned.task_files_to_rewrite, 1);
     assert_eq!(planned.warnings.len(), 1);
-    assert!(planned.warnings[0].contains(source.to_string_lossy().as_ref()));
+    let expected_source = ordinary_path(&source);
+    assert!(
+        planned.warnings[0].contains(&expected_source),
+        "warning: {:?}\nexpected: {expected_source}",
+        planned.warnings
+    );
     let mut events = Vec::new();
     let report = migrate(&paths, no_processes, &mut |event| events.push(event)).unwrap();
     assert_eq!(report.task_files_rewritten, 1);
-    assert!(events.iter().any(|event| matches!(event, MigrationEvent::Warning { step: MigrationStep::RewriteTaskSessions, message } if message.contains(destination.to_string_lossy().as_ref()))));
+    let expected_destination = ordinary_path(&destination);
+    assert!(
+        events.iter().any(|event| matches!(event, MigrationEvent::Warning { step: MigrationStep::RewriteTaskSessions, message } if message.contains(&expected_destination))),
+        "events: {events:?}\nexpected: {expected_destination}"
+    );
+}
+
+fn ordinary_path(path: &Path) -> String {
+    let text = path.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        text.replace("\\\\?\\UNC\\", "\\\\").replace("\\\\?\\", "")
+    }
+    #[cfg(not(windows))]
+    {
+        text
+    }
 }
 
 #[test]
@@ -1168,6 +1197,50 @@ fn orphan_companion_forces_walk_and_preserves_created_directory_modes() {
     );
     let backup = &report.merge_backups[0];
     assert!(backup.join("private/deep/goals.sqlite3-wal").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn existing_directories_in_an_orphan_companion_walk_match_source_modes() {
+    use std::os::unix::fs::PermissionsExt;
+    let account = account_home();
+    let paths = paths_in(account.path());
+    write_file(&paths.from, "winner", b"winner");
+    fs::create_dir_all(paths.from.join("private/deep")).unwrap();
+    fs::set_permissions(
+        paths.from.join("private"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::set_permissions(
+        paths.from.join("private/deep"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let nested = paths.to.join("private/deep");
+    fs::create_dir_all(&nested).unwrap();
+    fs::set_permissions(paths.to.join("private"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(nested.join("moved.txt"), b"moved").unwrap();
+    fs::write(nested.join("goals.sqlite3-wal"), b"orphan").unwrap();
+
+    let report = migrate(&paths, no_processes, &mut |_| {}).unwrap();
+
+    for directory in ["private", "private/deep"] {
+        assert_eq!(
+            fs::metadata(paths.from.join(directory))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+    }
+    assert!(
+        report.merge_backups[0]
+            .join("private/deep/goals.sqlite3-wal")
+            .is_file()
+    );
 }
 
 #[test]

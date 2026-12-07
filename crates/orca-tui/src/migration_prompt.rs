@@ -107,6 +107,7 @@ struct ProgressView {
     quitting: bool,
     merge_clashes: Vec<orca_runtime::home_migration::MergeClash>,
     merge_backups: Vec<std::path::PathBuf>,
+    planned_backup: Option<std::path::PathBuf>,
 }
 
 impl ProgressView {
@@ -123,6 +124,7 @@ impl ProgressView {
             quitting: false,
             merge_clashes: Vec::new(),
             merge_backups: Vec::new(),
+            planned_backup: None,
         }
     }
 
@@ -242,6 +244,13 @@ fn write_progress(
     }
     for warning in &view.warnings {
         write!(out, "\r\nWarning: {}", display_error(account_home, warning))?;
+    }
+    if let Some(backup) = &view.planned_backup {
+        write!(
+            out,
+            "\r\nClashes will be saved in {}.",
+            display_path(account_home, backup)
+        )?;
     }
     for line in clash_lines(account_home, &view.merge_clashes, 20) {
         write!(out, "\r\n{line}")?;
@@ -411,20 +420,25 @@ fn interact(
             UpdateAction::SwitchNpmPackage { .. }
         );
     loop {
-        let steps = match home_migration::migration_steps(paths) {
-            Ok(steps) => steps,
+        let preparation = match home_migration::migration_preparation(paths) {
+            Ok(preparation) => preparation,
             Err(error) => {
                 let view = ProgressView::new(switch_npm, Vec::new());
-                let migration_error = MigrationError::Io {
-                    step: MigrationStep::MergeHomes,
-                    error,
+                let step = if resume == Some(MigrationDirection::Rollback) {
+                    MigrationStep::MoveHome
+                } else {
+                    MigrationStep::MergeHomes
                 };
+                let migration_error = home_migration::plan_error(step, error);
                 return wait_after_failure(&mut prompt, paths, &view, &migration_error);
             }
         };
-        let mut view = ProgressView::new(switch_npm, steps);
+        let planned_backup = preparation.backup;
+        let mut view = ProgressView::new(switch_npm, preparation.steps);
         view.resume = resume;
-        let Some(result) = run_migration(&mut prompt, paths, &mut view)? else {
+        view.planned_backup = planned_backup.clone();
+        let Some(result) = run_migration(&mut prompt, paths, &mut view, planned_backup.as_deref())?
+        else {
             prompt.leave_raw_mode()?;
             writeln!(
                 prompt.out,
@@ -446,6 +460,7 @@ fn interact(
         }
         match result {
             Ok(report) => {
+                view.planned_backup = report.merge_backups.last().cloned();
                 view.merge_clashes = report.merge_clashes;
                 view.merge_backups = report.merge_backups;
                 return finish_migration(&mut prompt, paths, &mut view, app_version);
@@ -561,6 +576,15 @@ fn read_offer(
 
 type MigrationResult = Result<MigrationReport, MigrationError>;
 
+fn run_planned_migration(
+    paths: &MigrationPaths,
+    list: home_migration::ProcessLister,
+    backup: Option<&Path>,
+    on_event: &mut dyn FnMut(MigrationEvent),
+) -> MigrationResult {
+    home_migration::migrate_with_backup(paths, list, backup, on_event)
+}
+
 enum WorkerMessage {
     Event(MigrationEvent),
     Finished(MigrationResult),
@@ -570,6 +594,7 @@ fn run_migration(
     prompt: &mut Prompt,
     paths: &MigrationPaths,
     view: &mut ProgressView,
+    backup: Option<&Path>,
 ) -> io::Result<Option<MigrationResult>> {
     let draw = |prompt: &mut Prompt, view: &ProgressView| {
         prompt.draw(|out| write_progress(out, &paths.from, &paths.to, view))
@@ -577,12 +602,14 @@ fn run_migration(
     draw(prompt, view)?;
     let (sender, receiver) = mpsc::channel();
     let worker_paths = paths.clone();
+    let worker_backup = backup.map(Path::to_path_buf);
     std::thread::Builder::new()
         .name("home-migration".into())
         .spawn(move || {
-            let result = home_migration::migrate(
+            let result = run_planned_migration(
                 &worker_paths,
                 home_migration::list_system_processes,
+                worker_backup.as_deref(),
                 &mut |event| {
                     let _ = sender.send(WorkerMessage::Event(event));
                 },
@@ -806,7 +833,8 @@ fn frame_rows(text: &str, columns: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::fs;
+    use std::path::{Path, PathBuf};
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use orca_runtime::home_migration::{MigrationEvent, MigrationStep, RunningProcess};
@@ -829,6 +857,64 @@ mod tests {
         }
         steps.extend([RewriteSessionIndex, RewriteTaskSessions, Finish]);
         steps
+    }
+
+    fn no_processes() -> io::Result<Vec<(u32, String)>> {
+        Ok(Vec::new())
+    }
+
+    #[test]
+    fn resumed_merge_records_the_planned_backup_before_the_walk() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths {
+            from: account.path().join(".orca"),
+            to: account.path().join(".risso"),
+        };
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.to.join("config.toml"), b"winner").unwrap();
+        fs::write(paths.from.join("config.toml"), b"clash").unwrap();
+        fs::write(paths.from.join("older-only"), b"move").unwrap();
+        fs::write(paths.to.join(home_migration::HOME_MARKER_FILE), b"").unwrap();
+        let journal_path = paths.to.join(home_migration::JOURNAL_FILE);
+        fs::write(
+            &journal_path,
+            serde_json::json!({
+                "from": &paths.from,
+                "to": &paths.to,
+                "direction": "Forward",
+                "startedAtMs": 1,
+                "merges": [{
+                    "winner": "Risso",
+                    "keepIndex": false,
+                    "backup": null,
+                    "clashes": [],
+                    "walked": false,
+                    "complete": false
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let preparation = home_migration::migration_preparation(&paths).unwrap();
+        let planned_backup = preparation.backup.unwrap();
+        let mut observed_backup = None;
+        let report =
+            run_planned_migration(&paths, no_processes, Some(&planned_backup), &mut |event| {
+                if matches!(
+                    event,
+                    MigrationEvent::StepStarted(MigrationStep::MergeHomes)
+                ) {
+                    let journal: serde_json::Value =
+                        serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+                    observed_backup = journal["merges"][0]["backup"].as_str().map(PathBuf::from);
+                }
+            })
+            .unwrap();
+
+        assert_eq!(observed_backup.as_deref(), Some(planned_backup.as_path()));
+        assert_eq!(report.merge_backups, [planned_backup]);
     }
 
     #[test]

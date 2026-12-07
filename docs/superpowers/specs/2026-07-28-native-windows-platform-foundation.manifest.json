@@ -42,10 +42,10 @@
   ],
   "foundation_exceptions": [
     [
-      "home-migration-legacy-symlink",
+      "home-migration-symlink-and-permission-mode-fixtures",
       "crates/orca-runtime/src/home_migration.rs",
       "unix_std_api",
-      2
+      6
     ],
     [
       "home-migration-private-index-snapshot",
@@ -54,10 +54,10 @@
       1
     ],
     [
-      "home-migration-link-and-failed-rename-fixtures",
+      "home-migration-link-and-permission-mode-fixtures",
       "crates/orca-runtime/tests/home_migration.rs",
       "unix_std_api",
-      4
+      5
     ],
     [
       "review-unix-editor-group-continue",
@@ -204,10 +204,10 @@
       1
     ],
     [
-      "home-migration-directory-mode",
+      "home-migration-directory-mode-and-resume-fix",
       "crates/orca-runtime/src/home_migration/merge.rs",
       "unix_std_api",
-      1
+      3
     ]
   ],
   "deferred_boundaries": [

@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use orca_platform::fs::{FileIdentity, file_identity, rename_noreplace, same_volume};
 use serde::{Deserialize, Serialize};
@@ -206,11 +207,22 @@ fn run_with_volume_check(
                     error: cross_device_error(),
                 });
             }
-            let probe = loser.join(format!(".risso-migration-probe-{}", std::process::id()));
+            remove_stale_probes(home).map_err(|error| step_error(prepare, error))?;
+            remove_stale_probes(loser).map_err(|error| step_error(prepare, error))?;
+            let suffix = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos());
+            let probe = loser.join(format!(
+                ".risso-migration-probe-{}-{suffix}",
+                std::process::id()
+            ));
             let probe_target = home.join(probe.file_name().expect("probe name"));
-            fs::write(&probe, b"").map_err(|error| step_error(prepare, error))?;
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe)
+                .map_err(|error| step_error(prepare, error))?;
             let probe_result = probe_rename(&probe, &probe_target);
-            let _ = fs::remove_file(&probe_target);
             if let Err(error) = probe_result {
                 let _ = fs::remove_file(&probe);
                 if is_cross_device(&error) {
@@ -221,6 +233,7 @@ fn run_with_volume_check(
                 }
                 return Err(step_error(prepare, error));
             }
+            fs::remove_file(&probe_target).map_err(|error| step_error(prepare, error))?;
             let keep_index = both_indexes(home, loser);
             let previous = if winner == MergeWinner::Risso && location != home {
                 read_completed(home).map_err(|e| step_error(prepare, e))?
@@ -252,6 +265,22 @@ fn run_with_volume_check(
             });
             *location = home.to_path_buf();
             write_journal(location, journal).map_err(|e| step_error(prepare, e))?;
+        }
+        if let Some(merge) = JournalMerge::active(journal)
+            && !merge.walked
+            && merge.backup.is_none()
+            && proposed_backup.is_some()
+        {
+            let (home, _) = merge.winner.homes(paths);
+            let planned = proposed_backup.take().unwrap().to_path_buf();
+            let backup = match optional(planned.symlink_metadata())
+                .map_err(|error| step_error(prepare, error))?
+            {
+                None => planned,
+                Some(_) => choose_backup(home).map_err(|error| step_error(prepare, error))?,
+            };
+            journal.merges.last_mut().unwrap().backup = Some(backup);
+            write_journal(location, journal).map_err(|error| step_error(prepare, error))?;
         }
         let merge = journal.merges.last().expect("active merge");
         let (home, loser) = merge.winner.homes(paths);
@@ -335,8 +364,42 @@ fn cross_device_error() -> io::Error {
 }
 
 fn is_cross_device(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::CrossesDevices
-        || matches!(error.raw_os_error(), Some(libc::EXDEV))
+    if error.kind() == io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::EXDEV) {
+        return true;
+    }
+    #[cfg(windows)]
+    if error.raw_os_error() == Some(17) {
+        return true;
+    }
+    false
+}
+
+const PROBE_PREFIX: &str = ".risso-migration-probe-";
+
+fn remove_stale_probes(home: &Path) -> io::Result<()> {
+    let Some(entries) = optional(fs::read_dir(home))? else {
+        return Ok(());
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(PROBE_PREFIX)
+        {
+            let metadata = entry.path().symlink_metadata()?;
+            if metadata.is_dir() {
+                fs::remove_dir_all(entry.path())?;
+            } else {
+                fs::remove_file(entry.path())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn leftover_was_recreated(loser: &Path, merge: &JournalMerge) -> io::Result<bool> {
@@ -435,17 +498,45 @@ impl<'a> Walk<'a> {
         let source = self.loser.join(relative);
         let mut entries = Vec::new();
         let mut companions: BTreeMap<OsString, Vec<OsString>> = BTreeMap::new();
-        for entry in fs::read_dir(&source)? {
-            let entry = entry?;
+        let directory_entries = fs::read_dir(&source).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot read migration path {}: {error}", source.display()),
+            )
+        })?;
+        for entry in directory_entries {
+            let entry = entry.map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("cannot read migration path {}: {error}", source.display()),
+                )
+            })?;
             let name = entry.file_name();
-            let metadata = entry.metadata()?;
+            if name.to_string_lossy().starts_with(PROBE_PREFIX) {
+                continue;
+            }
+            let metadata = entry.metadata().map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot read migration path {}: {error}",
+                        entry.path().display()
+                    ),
+                )
+            })?;
             if metadata.is_file()
                 && let Some(base) = companion_base_name(&name)
             {
                 companions.entry(base.into()).or_default().push(name);
                 continue;
             }
-            entries.push((name, entry.file_type()?));
+            let entry_path = entry.path();
+            entries.push((
+                name,
+                entry
+                    .file_type()
+                    .map_err(|error| migration_path_error(&entry_path, error))?,
+            ));
         }
         for (name, kind) in entries {
             let rel = relative.join(&name);
@@ -464,13 +555,19 @@ impl<'a> Walk<'a> {
     }
 
     fn sync(&self) -> io::Result<()> {
+        #[cfg(unix)]
+        self.sync_with(super::sync_directory)?;
+        #[cfg(not(unix))]
+        let _ = self;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    fn sync_with(&self, mut sync_directory: impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
         for directory in &self.changed {
-            #[cfg(unix)]
             if directory.is_dir() {
-                super::sync_directory(directory)?;
+                sync_directory(directory)?;
             }
-            #[cfg(not(unix))]
-            let _ = directory;
         }
         Ok(())
     }
@@ -503,7 +600,11 @@ impl<'a> Walk<'a> {
                 self.clash(companion);
             }
         }
-        let existing = optional(target.symlink_metadata())?;
+        let existing = optional(
+            target
+                .symlink_metadata()
+                .map_err(|error| migration_path_error(&target, error)),
+        )?;
         if kind.is_dir() && existing.as_ref().is_none_or(fs::Metadata::is_dir) {
             if existing.is_none() {
                 // If a subtree cannot be read, preserve it with one rename.
@@ -511,7 +612,7 @@ impl<'a> Walk<'a> {
                 if !has_orphan {
                     if self.journal.is_some() {
                         if move_entry(&path, &target)? {
-                            self.changed.insert(source.parent().unwrap().to_path_buf());
+                            self.changed.insert(source.to_path_buf());
                             self.changed.insert(target.parent().unwrap().to_path_buf());
                         } else {
                             self.clash(relative.to_path_buf());
@@ -522,9 +623,12 @@ impl<'a> Walk<'a> {
                 }
                 if self.journal.is_some() {
                     create_directory_like(&path, &target)?;
+                    self.changed.insert(source.to_path_buf());
                     self.changed.insert(target.parent().unwrap().to_path_buf());
                 }
                 self.inventory.entries += 1;
+            } else if self.journal.is_some() && has_orphan_companion(&path).unwrap_or(false) {
+                fix_directory_mode(&path, &target)?;
             }
             self.directory(relative)?;
             if self.journal.is_some() && fs::read_dir(&path)?.next().transpose()?.is_none() {
@@ -534,13 +638,7 @@ impl<'a> Walk<'a> {
         } else if existing.is_some()
             || root && self.keep_index && name == DATABASE_FILENAME
             || (kind.is_file()
-                && (winner_has_companions(&target)?
-                    || companions.iter().any(|relative| {
-                        optional(self.winner.join(relative).symlink_metadata())
-                            .ok()
-                            .flatten()
-                            .is_some()
-                    })))
+                && (winner_has_companions(&target)? || winner_has_any(self.winner, &companions)?))
         {
             self.clash(relative.to_path_buf());
             for companion in companions {
@@ -549,7 +647,7 @@ impl<'a> Walk<'a> {
         } else if companions.is_empty() {
             if self.journal.is_none() || move_entry(&path, &target)? {
                 if self.journal.is_some() {
-                    self.changed.insert(source.parent().unwrap().to_path_buf());
+                    self.changed.insert(source.to_path_buf());
                     self.changed.insert(target.parent().unwrap().to_path_buf());
                 }
                 self.inventory.entries += 1;
@@ -679,10 +777,12 @@ fn has_orphan_companion(directory: &Path) -> io::Result<bool> {
 
 #[cfg(unix)]
 fn create_directory_like(source: &Path, target: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::fs::PermissionsExt;
-    fs::create_dir(target)?;
-    let mode = source.metadata()?.permissions().mode();
-    fs::set_permissions(target, fs::Permissions::from_mode(mode))
+    let mode = source.metadata()?.permissions().mode() & 0o7777;
+    let mut builder = fs::DirBuilder::new();
+    builder.mode(mode);
+    builder.create(target)
 }
 
 #[cfg(not(unix))]
@@ -690,15 +790,58 @@ fn create_directory_like(_source: &Path, target: &Path) -> io::Result<()> {
     fs::create_dir(target)
 }
 
+#[cfg(unix)]
+fn fix_directory_mode(source: &Path, target: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = source.metadata()?.permissions().mode() & 0o7777;
+    fs::set_permissions(target, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn fix_directory_mode(_source: &Path, _target: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 fn winner_has_companions(base: &Path) -> io::Result<bool> {
     for suffix in COMPANION_SUFFIXES {
         let mut path = base.as_os_str().to_os_string();
         path.push(suffix);
-        if optional(Path::new(&path).symlink_metadata())?.is_some() {
+        let path = PathBuf::from(path);
+        if optional(
+            path.symlink_metadata()
+                .map_err(|error| migration_path_error(&path, error)),
+        )?
+        .is_some_and(|metadata| metadata.is_file())
+        {
             return Ok(true);
         }
     }
     Ok(false)
+}
+
+fn winner_has_any(home: &Path, relatives: &[PathBuf]) -> io::Result<bool> {
+    for relative in relatives {
+        let path = home.join(relative);
+        if optional(
+            path.symlink_metadata()
+                .map_err(|error| migration_path_error(&path, error)),
+        )?
+        .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn migration_path_error(path: &Path, error: io::Error) -> io::Error {
+    if error.to_string().starts_with("cannot read migration path ") {
+        return error;
+    }
+    io::Error::new(
+        error.kind(),
+        format!("cannot read migration path {}: {error}", path.display()),
+    )
 }
 
 fn both_indexes(winner: &Path, loser: &Path) -> bool {
@@ -963,6 +1106,104 @@ mod tests {
     }
 
     #[test]
+    fn directory_named_like_a_winner_companion_does_not_create_a_clash() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir_all(paths.from.join("skills/daily-journal")).unwrap();
+        fs::create_dir_all(&paths.to).unwrap();
+        fs::write(paths.from.join("skills/daily-journal/entry"), b"winner").unwrap();
+        fs::create_dir_all(&paths.to.join("skills")).unwrap();
+        fs::write(paths.to.join("skills/daily"), b"loser").unwrap();
+
+        let report = super::super::migrate(&paths, || Ok(Vec::new()), &mut |_| {}).unwrap();
+
+        assert!(report.merge_clashes.is_empty());
+        assert_eq!(fs::read(paths.to.join("skills/daily")).unwrap(), b"loser");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn syncs_the_loser_and_winner_directories_that_held_a_moved_entry() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths::in_account(account.path());
+        let loser_directory = paths.to.join("nested");
+        let winner_directory = paths.from.join("nested");
+        fs::create_dir_all(&loser_directory).unwrap();
+        fs::create_dir_all(&winner_directory).unwrap();
+        fs::write(loser_directory.join("new"), b"data").unwrap();
+        let mut journal = Journal {
+            from: paths.from.clone(),
+            to: paths.to.clone(),
+            direction: MigrationDirection::Forward,
+            started_at_ms: 0,
+            merges: vec![JournalMerge {
+                winner: MergeWinner::Orca,
+                keep_index: false,
+                backup: None,
+                clashes: Vec::new(),
+                loser_identity: None,
+                moving_database: None,
+                walked: false,
+                complete: false,
+                warnings: Vec::new(),
+            }],
+            historical_merges: Vec::new(),
+        };
+        let location = paths.from.clone();
+        let mut walk = Walk::new(
+            &paths.to,
+            &paths.from,
+            false,
+            Some((&location, &mut journal)),
+        );
+
+        walk.directory(Path::new("nested")).unwrap();
+        let mut synced = BTreeSet::new();
+        walk.sync_with(|directory| {
+            synced.insert(directory.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(synced.contains(&loser_directory), "{synced:?}");
+        assert!(synced.contains(&winner_directory), "{synced:?}");
+        assert!(winner_directory.join("new").is_file());
+    }
+
+    #[test]
+    fn stale_probe_entries_are_removed_from_both_homes_before_the_walk() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.from.join(".risso-migration-probe-stale"), b"stale").unwrap();
+        fs::write(paths.to.join(".risso-migration-probe-stale"), b"stale").unwrap();
+        fs::write(paths.from.join("winner"), b"data").unwrap();
+
+        super::super::migrate(&paths, || Ok(Vec::new()), &mut |_| {}).unwrap();
+
+        assert!(!paths.from.join(".risso-migration-probe-stale").exists());
+        assert!(!paths.to.join(".risso-migration-probe-stale").exists());
+    }
+
+    #[test]
+    fn merge_walk_skips_probe_names_as_user_data() {
+        let account = tempfile::tempdir().unwrap();
+        let loser = account.path().join("loser");
+        let winner = account.path().join("winner");
+        fs::create_dir(&loser).unwrap();
+        fs::create_dir(&winner).unwrap();
+        fs::write(loser.join(".risso-migration-probe-leftover"), b"probe").unwrap();
+        fs::write(loser.join("real-data"), b"data").unwrap();
+        let mut walk = Walk::new(&loser, &winner, false, None);
+
+        walk.directory(Path::new("")).unwrap();
+
+        assert_eq!(walk.inventory.entries, 1);
+        assert!(walk.inventory.clashes.is_empty());
+    }
+
+    #[test]
     fn a_bind_mount_probe_refusal_happens_before_journaling() {
         let account = tempfile::tempdir().unwrap();
         let paths = MigrationPaths::in_account(account.path());
@@ -984,7 +1225,7 @@ mod tests {
             None,
             &mut |_| panic!("merge started"),
             |_, _| Ok(true),
-            |_, _| Err(io::Error::from_raw_os_error(libc::EXDEV)),
+            |_, _| Err(io::Error::from_raw_os_error(cross_device_code())),
         );
         assert!(
             matches!(result, Err(MigrationError::Io { step: MigrationStep::MergeHomes, error })
@@ -1001,5 +1242,15 @@ mod tests {
         fs::create_dir(&first).unwrap();
         fs::create_dir(&second).unwrap();
         assert!(same_volume(&first, &second).unwrap());
+    }
+
+    #[cfg(unix)]
+    fn cross_device_code() -> i32 {
+        libc::EXDEV
+    }
+
+    #[cfg(windows)]
+    fn cross_device_code() -> i32 {
+        17 // ERROR_NOT_SAME_DEVICE
     }
 }

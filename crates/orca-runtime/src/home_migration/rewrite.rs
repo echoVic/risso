@@ -49,7 +49,12 @@ pub(super) fn index_paths_are_regular(home: &Path) -> io::Result<bool> {
         &db.with_extension("sqlite3-wal"),
         &db.with_extension("sqlite3-shm"),
     ] {
-        if optional(path.symlink_metadata())?.is_some_and(|entry| !entry.is_file()) {
+        if optional(
+            path.symlink_metadata()
+                .map_err(|error| path_error(path, error)),
+        )?
+        .is_some_and(|entry| !entry.is_file())
+        {
             return Ok(false);
         }
     }
@@ -74,23 +79,29 @@ pub(super) fn count_session_rows(home: &Path, from: &Path) -> io::Result<u64> {
     // SQLite can create WAL sidecars even on a read-only connection. When a writer
     // already has both sidecars, read its committed snapshot through SQLite.
     if db.with_extension("sqlite3-wal").is_file() && db.with_extension("sqlite3-shm").is_file() {
-        return count(&Connection::open_with_flags(&db, read_only).map_err(io::Error::other)?)
-            .map_err(io::Error::other);
+        let connection = Connection::open_with_flags(&db, read_only)
+            .map_err(io::Error::other)
+            .map_err(|error| path_error(&db, error))?;
+        return count(&connection)
+            .map_err(io::Error::other)
+            .map_err(|error| path_error(&db, error));
     }
     // Otherwise use a private copy of the index and any WAL left by a stopped writer.
-    let snapshot = private_snapshot_dir()?;
+    let snapshot = private_snapshot_dir().map_err(|error| path_error(&db, error))?;
     let copy = snapshot.path().join(DATABASE_FILENAME);
-    fs::copy(&db, &copy)?;
-    match fs::copy(
-        db.with_extension("sqlite3-wal"),
-        copy.with_extension("sqlite3-wal"),
-    ) {
+    fs::copy(&db, &copy).map_err(|error| path_error(&db, error))?;
+    let wal = db.with_extension("sqlite3-wal");
+    match fs::copy(&wal, copy.with_extension("sqlite3-wal")) {
         Ok(_) => {}
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+        Err(error) => return Err(path_error(&wal, error)),
     }
-    count(&Connection::open_with_flags(copy, read_only).map_err(io::Error::other)?)
+    let connection = Connection::open_with_flags(copy, read_only)
         .map_err(io::Error::other)
+        .map_err(|error| path_error(&db, error))?;
+    count(&connection)
+        .map_err(io::Error::other)
+        .map_err(|error| path_error(&db, error))
 }
 
 fn private_snapshot_dir() -> io::Result<tempfile::TempDir> {
@@ -214,16 +225,30 @@ fn rewrite_summary(
 
 fn task_files(home: &Path) -> io::Result<Vec<PathBuf>> {
     let root = home.join("task-sessions");
-    if !optional(root.symlink_metadata())?.is_some_and(|entry| entry.is_dir()) {
+    if !optional(
+        root.symlink_metadata()
+            .map_err(|error| path_error(&root, error)),
+    )?
+    .is_some_and(|entry| entry.is_dir())
+    {
         return Ok(Vec::new());
     }
-    let dirs = fs::read_dir(root)?;
+    let dirs = fs::read_dir(&root).map_err(|error| path_error(&root, error))?;
     let mut files = Vec::new();
     for entry in dirs {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
+        let entry = entry.map_err(|error| path_error(&root, error))?;
+        if entry
+            .file_type()
+            .map_err(|error| path_error(&entry.path(), error))?
+            .is_dir()
+        {
             let path = entry.path().join("tasks.json");
-            if optional(path.symlink_metadata())?.is_some_and(|meta| meta.is_file()) {
+            if optional(
+                path.symlink_metadata()
+                    .map_err(|error| path_error(&path, error)),
+            )?
+            .is_some_and(|meta| meta.is_file())
+            {
                 files.push(path);
             }
         }
@@ -233,15 +258,37 @@ fn task_files(home: &Path) -> io::Result<Vec<PathBuf>> {
 }
 
 fn load_tasks(path: &Path, on_warning: &mut dyn FnMut(String)) -> io::Result<Option<Value>> {
-    match serde_json::from_slice(&fs::read(path)?) {
+    match serde_json::from_slice(&fs::read(path).map_err(|error| path_error(path, error))?) {
         Ok(tasks) => Ok(Some(tasks)),
         Err(error) => {
             on_warning(format!(
                 "skipping unparseable task file {}: {error}",
-                path.display()
+                warning_path(path)
             ));
             Ok(None)
         }
+    }
+}
+
+fn path_error(path: &Path, error: io::Error) -> io::Error {
+    if error.to_string().starts_with("cannot read migration path ") {
+        return error;
+    }
+    io::Error::new(
+        error.kind(),
+        format!("cannot read migration path {}: {error}", path.display()),
+    )
+}
+
+fn warning_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    #[cfg(windows)]
+    {
+        text.replace("\\\\?\\UNC\\", "\\\\").replace("\\\\?\\", "")
+    }
+    #[cfg(not(windows))]
+    {
+        text.into_owned()
     }
 }
 

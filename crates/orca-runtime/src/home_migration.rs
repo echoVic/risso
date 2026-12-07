@@ -141,6 +141,11 @@ pub enum MigrationError {
         step: MigrationStep,
         error: io::Error,
     },
+    PlanIo {
+        step: MigrationStep,
+        path: PathBuf,
+        error: io::Error,
+    },
 }
 
 impl fmt::Display for MigrationError {
@@ -164,6 +169,9 @@ impl fmt::Display for MigrationError {
             ),
             Self::NotMigrated => f.write_str("the Orca home has not been migrated"),
             Self::Io { step, error } => write!(f, "{}: {error}", step_label(*step)),
+            Self::PlanIo { step, path, error } => {
+                write!(f, "{} at {}: {error}", step_label(*step), path.display())
+            }
         }
     }
 }
@@ -171,7 +179,7 @@ impl fmt::Display for MigrationError {
 impl std::error::Error for MigrationError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io { error, .. } => Some(error),
+            Self::Io { error, .. } | Self::PlanIo { error, .. } => Some(error),
             _ => None,
         }
     }
@@ -280,12 +288,8 @@ fn forward_plan<'a>(
     paths: &'a MigrationPaths,
     located: Option<&'a (PathBuf, Journal)>,
 ) -> io::Result<(&'a Path, Option<MergePlan>, Vec<MigrationStep>)> {
-    let merge = merge::plan(paths, located).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("cannot read migration path {}: {error}", paths.to.display()),
-        )
-    })?;
+    let merge =
+        merge::plan(paths, located).map_err(|error| migration_path_error(&paths.to, error))?;
     let home = match located {
         Some((home, _)) => home,
         None if is_risso_home(&paths.to) || !real_directory(&paths.from) => &paths.to,
@@ -315,13 +319,45 @@ pub(crate) fn plan_rollback(paths: &MigrationPaths) -> io::Result<MigrationPlan>
 
 /// Steps for the direction the migration engine will run on the next attempt.
 pub fn migration_steps(paths: &MigrationPaths) -> io::Result<Vec<MigrationStep>> {
+    Ok(migration_preparation(paths)?.steps)
+}
+
+pub struct MigrationPreparation {
+    pub steps: Vec<MigrationStep>,
+    pub backup: Option<PathBuf>,
+}
+
+pub fn migration_preparation(paths: &MigrationPaths) -> io::Result<MigrationPreparation> {
     let located = locate_journal(paths)?;
     match &located {
         Some((home, journal)) if journal.direction == MigrationDirection::Rollback => {
-            Ok(planned_steps(journal.direction, home != &journal.to, None))
+            Ok(MigrationPreparation {
+                steps: planned_steps(journal.direction, home != &journal.to, None),
+                backup: None,
+            })
         }
-        _ => Ok(forward_plan(paths, located.as_ref())?.2),
+        _ => {
+            let (_, merge, steps) = forward_plan(paths, located.as_ref())?;
+            Ok(MigrationPreparation {
+                steps,
+                backup: merge.and_then(|merge| merge.backup),
+            })
+        }
     }
+}
+
+pub fn plan_error(step: MigrationStep, error: io::Error) -> MigrationError {
+    let prefix = "cannot read migration path ";
+    if let Some(rest) = error.to_string().strip_prefix(prefix)
+        && let Some((path, _)) = rest.rsplit_once(": ")
+    {
+        return MigrationError::PlanIo {
+            step,
+            path: PathBuf::from(path),
+            error,
+        };
+    }
+    MigrationError::Io { step, error }
 }
 
 fn planned_steps(
@@ -350,38 +386,20 @@ fn plan_for(
     merge: Option<MergePlan>,
     steps: Vec<MigrationStep>,
 ) -> io::Result<MigrationPlan> {
-    let (mut tasks, mut warnings) =
-        count_task_files(home, &paths.from, &paths.to).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!("cannot read migration path {}: {error}", home.display()),
-            )
-        })?;
-    let mut sessions = count_session_rows(home, &paths.from).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("cannot read migration path {}: {error}", home.display()),
-        )
-    })?;
+    let (mut tasks, mut warnings) = count_task_files(home, &paths.from, &paths.to)
+        .map_err(|error| migration_path_error(home, error))?;
+    let mut sessions =
+        count_session_rows(home, &paths.from).map_err(|error| migration_path_error(home, error))?;
     if let Some(merge) = &merge
         && let Some(loser) = &merge.loser
     {
         let (extra_tasks, extra_warnings) = count_task_files(loser, &paths.from, &paths.to)
-            .map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("cannot read migration path {}: {error}", loser.display()),
-                )
-            })?;
+            .map_err(|error| migration_path_error(loser, error))?;
         tasks += extra_tasks;
         warnings.extend(extra_warnings);
         if !merge.keep_index {
-            sessions += count_session_rows(loser, &paths.from).map_err(|error| {
-                io::Error::new(
-                    error.kind(),
-                    format!("cannot read migration path {}: {error}", loser.display()),
-                )
-            })?;
+            sessions += count_session_rows(loser, &paths.from)
+                .map_err(|error| migration_path_error(loser, error))?;
         }
     }
     Ok(MigrationPlan {
@@ -417,7 +435,7 @@ pub fn migrate(
     migrate_with_backup(paths, list, None, on_event)
 }
 
-pub(crate) fn migrate_with_backup(
+pub fn migrate_with_backup(
     paths: &MigrationPaths,
     list: ProcessLister,
     backup: Option<&Path>,
@@ -796,17 +814,24 @@ fn locate_journal(paths: &MigrationPaths) -> io::Result<Option<(PathBuf, Journal
             continue;
         }
         let file = home.join(JOURNAL_FILE);
-        let Some(metadata) = optional(file.symlink_metadata())? else {
+        let Some(metadata) = optional(file.symlink_metadata())
+            .map_err(|error| migration_path_error(&file, error))?
+        else {
             continue;
         };
         let result = if metadata.is_file() {
-            fs::read(&file).and_then(|contents| {
-                serde_json::from_slice::<Journal>(&contents).map_err(io::Error::other)
-            })
+            fs::read(&file)
+                .and_then(|contents| {
+                    serde_json::from_slice::<Journal>(&contents).map_err(io::Error::other)
+                })
+                .map_err(|error| migration_path_error(&file, error))
         } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "migration journal is not a regular file",
+            Err(migration_path_error(
+                &file,
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "migration journal is not a regular file",
+                ),
             ))
         };
         let journal = match result {
@@ -840,6 +865,16 @@ fn locate_journal(paths: &MigrationPaths) -> io::Result<Option<(PathBuf, Journal
         ));
     }
     invalid.map_or(Ok(None), Err)
+}
+
+fn migration_path_error(path: &Path, error: io::Error) -> io::Error {
+    if error.to_string().starts_with("cannot read migration path ") {
+        return error;
+    }
+    io::Error::new(
+        error.kind(),
+        format!("cannot read migration path {}: {error}", path.display()),
+    )
 }
 
 fn require_marker(home: &Path, step: MigrationStep) -> Result<(), MigrationError> {
@@ -1021,6 +1056,8 @@ mod tests {
     use crate::command::migrate::tests::{account, add_session, no_processes, write_journal};
     use crate::command::migrate::{MigrateRequest, run_in};
     use crate::diagnostics::check_home_migration_in;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     #[cfg(unix)]
     fn make_foreign_link(link: &Path, target: &Path) -> bool {
@@ -1058,6 +1095,146 @@ mod tests {
             &mut out,
         );
         (code, String::from_utf8(out).unwrap())
+    }
+
+    #[cfg(unix)]
+    fn incomplete_merge_with_private_subdirectory(winner: merge::MergeWinner) -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.to).unwrap();
+        let (winner_home, loser_home, location) = match winner {
+            merge::MergeWinner::Orca => (&paths.from, &paths.to, &paths.from),
+            merge::MergeWinner::Risso => (&paths.to, &paths.from, &paths.to),
+        };
+        if winner == merge::MergeWinner::Risso {
+            fs::write(winner_home.join(HOME_MARKER_FILE), b"").unwrap();
+        }
+        for home in [winner_home, loser_home] {
+            fs::create_dir(home.join("private")).unwrap();
+            fs::write(home.join("private/data"), b"fixture").unwrap();
+        }
+        fs::set_permissions(loser_home.join("private"), fs::Permissions::from_mode(0)).unwrap();
+        let journal = serde_json::json!({
+            "from": paths.from,
+            "to": paths.to,
+            "direction": "Forward",
+            "startedAtMs": 1,
+            "merges": [{
+                "winner": match winner {
+                    merge::MergeWinner::Orca => "Orca",
+                    merge::MergeWinner::Risso => "Risso",
+                },
+                "keepIndex": false,
+                "backup": null,
+                "clashes": [],
+                "walked": false,
+                "complete": false
+            }]
+        });
+        fs::write(location.join(JOURNAL_FILE), journal.to_string()).unwrap();
+        account
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_case_a_plan_permission_error_names_the_loser_directory() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = incomplete_merge_with_private_subdirectory(merge::MergeWinner::Orca);
+        let (code, text) = run_cli(account.path(), false);
+        fs::set_permissions(
+            account.path().join(".risso/private"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("~/.risso/private"), "{text}");
+        assert!(
+            text.contains("Fix the permissions of ~/.risso/private"),
+            "{text}"
+        );
+        assert!(!text.contains("to finish"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_case_b_plan_permission_error_names_orca_not_risso() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = incomplete_merge_with_private_subdirectory(merge::MergeWinner::Risso);
+        let (code, text) = run_cli(account.path(), false);
+        fs::set_permissions(
+            account.path().join(".orca/private"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(text.contains("~/.orca/private"), "{text}");
+        assert!(
+            text.contains("Fix the permissions of ~/.orca/private"),
+            "{text}"
+        );
+        assert!(!text.contains("Fix the permissions of ~/.risso"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_plan_errors_use_the_rollback_step_label() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = account();
+        let home = account.path().join(".risso");
+        fs::create_dir_all(home.join("task-sessions")).unwrap();
+        fs::write(home.join(MARKER_FILE), b"{}").unwrap();
+        fs::set_permissions(home.join("task-sessions"), fs::Permissions::from_mode(0)).unwrap();
+        let (code, text) = run_cli(account.path(), true);
+        fs::set_permissions(
+            home.join("task-sessions"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.starts_with("Migration failed: Move home at ~/.risso/task-sessions:"),
+            "{text}"
+        );
+        assert!(!text.contains("Merge homes"), "{text}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repair_plan_errors_use_the_repair_step_label() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = account();
+        let home = account.path().join(".risso");
+        fs::create_dir_all(home.join("task-sessions")).unwrap();
+        fs::write(home.join(MARKER_FILE), b"{}").unwrap();
+        fs::write(home.join(HOME_MARKER_FILE), b"").unwrap();
+        fs::set_permissions(home.join("task-sessions"), fs::Permissions::from_mode(0)).unwrap();
+        let (code, text) = run_cli(account.path(), false);
+        fs::set_permissions(
+            home.join("task-sessions"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.starts_with("Migration failed: Update task sessions at ~/.risso/task-sessions:"),
+            "{text}"
+        );
+        assert!(!text.contains("Merge homes"), "{text}");
     }
 
     #[test]
@@ -1226,7 +1403,7 @@ mod tests {
                     let external = account.path().join("external");
                     fs::create_dir(&external).unwrap();
                     if !make_foreign_link(&paths.from, &external) {
-                        return;
+                        continue;
                     }
                 }
                 "compatibility-link" => create_legacy_link(&paths).unwrap(),
