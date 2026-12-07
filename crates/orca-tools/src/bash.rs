@@ -806,10 +806,15 @@ mod tests {
             return;
         }
         let dir = tempfile::TempDir::new().unwrap();
-        let names = ["ORCA_API_KEY", "DEEPSEEK_API_KEY", "BRAVE_SEARCH_API_KEY"];
+        let names = [
+            "ORCA_API_KEY",
+            "RISSO_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "BRAVE_SEARCH_API_KEY",
+        ];
         let script = platform_script(
-            "printf '%s|%s|%s' \"${ORCA_API_KEY-unset}\" \"${DEEPSEEK_API_KEY-unset}\" \"${BRAVE_SEARCH_API_KEY-unset}\"",
-            "[Console]::Out.Write(((@('ORCA_API_KEY','DEEPSEEK_API_KEY','BRAVE_SEARCH_API_KEY') | ForEach-Object { if ([Environment]::GetEnvironmentVariable($_)) { 'set' } else { 'unset' } }) -join '|'))",
+            "printf '%s|%s|%s|%s' \"${ORCA_API_KEY-unset}\" \"${RISSO_API_KEY-unset}\" \"${DEEPSEEK_API_KEY-unset}\" \"${BRAVE_SEARCH_API_KEY-unset}\"",
+            "[Console]::Out.Write(((@('ORCA_API_KEY','RISSO_API_KEY','DEEPSEEK_API_KEY','BRAVE_SEARCH_API_KEY') | ForEach-Object { if ([Environment]::GetEnvironmentVariable($_)) { 'set' } else { 'unset' } }) -join '|'))",
         );
         let request = bash_request(&script);
         let inheriting = || {

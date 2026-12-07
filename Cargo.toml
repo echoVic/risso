@@ -68,9 +68,9 @@ arboard = { version = "3", features = ["wayland-data-control"] }
 name = "orca-agent"
 version = "0.6.0"
 edition = "2024"
-description = "Orca Agent: a DeepSeek-native terminal coding agent"
+description = "Risso: a DeepSeek-native terminal coding agent"
 license = "MIT"
-repository = "https://github.com/echoVic/orca-agent"
+repository = "https://github.com/echoVic/risso"
 default-run = "risso"
 
 [[bin]]

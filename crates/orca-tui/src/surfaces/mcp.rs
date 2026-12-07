@@ -18,6 +18,7 @@ use crate::command_surface::{
 use crate::mcp_dialog_actions::{self, McpServerAction};
 use crate::surface_projection::McpServerStatusView;
 use crate::types::{AppState, McpPanelServer};
+use orca_core::brand::launched_command_name;
 
 pub(super) const SHORTCUTS: &[(char, &str)] = &[
     ('r', "reconnect"),
@@ -31,7 +32,13 @@ pub(super) const SHORTCUTS: &[(char, &str)] = &[
 const NEW_SESSIONS: &str = "Takes effect in new sessions.";
 const ADD_ID: &str = "+";
 const INVALID_ID: &str = "invalid-config:";
-const ATTACHED: &str = "MCP management is not available in an attached daemon session: run 'risso mcp login <name>' on this machine, then 'risso attach new' for a daemon session that uses the login; this session uses it once the daemon restarts and you reattach.";
+fn attached_message() -> String {
+    format!(
+        "MCP management is not available in an attached daemon session: run '{} mcp login <name>' on this machine, then '{} attach new' for a daemon session that uses the login; this session uses it once the daemon restarts and you reattach.",
+        launched_command_name(),
+        launched_command_name()
+    )
+}
 
 pub(crate) struct McpSurfaceState {
     config_dir: Option<PathBuf>,
@@ -101,7 +108,7 @@ pub(crate) fn open(
     );
     let surface = state.command_surface.as_mut().unwrap();
     if state.attached_session {
-        surface.notice = Some(ATTACHED.into());
+        surface.notice = Some(attached_message());
     } else {
         surface.notice = notice;
     }
@@ -662,7 +669,7 @@ pub(super) fn on_command(
         return SurfaceOutcome::Stay;
     }
     if state.attached_session {
-        return SurfaceOutcome::Notice(ATTACHED.into());
+        return SurfaceOutcome::Notice(attached_message());
     }
     if item.id == ADD_ID {
         if matches!(command, SurfaceCommand::Primary) {

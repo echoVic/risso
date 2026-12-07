@@ -1006,13 +1006,18 @@ mod tests {
             .resolve_from_environment()
             .expect("resolve host test shell");
         let script = if cfg!(windows) {
-            "[Console]::Out.Write(((@('ORCA_API_KEY','DEEPSEEK_API_KEY','BRAVE_SEARCH_API_KEY') | ForEach-Object { if ([Environment]::GetEnvironmentVariable($_)) { 'set' } else { 'unset' } }) -join '|'))"
+            "[Console]::Out.Write(((@('ORCA_API_KEY','RISSO_API_KEY','DEEPSEEK_API_KEY','BRAVE_SEARCH_API_KEY') | ForEach-Object { if ([Environment]::GetEnvironmentVariable($_)) { 'set' } else { 'unset' } }) -join '|'))"
         } else {
-            "printf '%s|%s|%s' \"${ORCA_API_KEY-unset}\" \"${DEEPSEEK_API_KEY-unset}\" \"${BRAVE_SEARCH_API_KEY-unset}\""
+            "printf '%s|%s|%s|%s' \"${ORCA_API_KEY-unset}\" \"${RISSO_API_KEY-unset}\" \"${DEEPSEEK_API_KEY-unset}\" \"${BRAVE_SEARCH_API_KEY-unset}\""
         };
         let mut command = shell_command(&shell, script);
         prepare_non_interactive_command(&mut command);
-        for name in ["ORCA_API_KEY", "DEEPSEEK_API_KEY", "BRAVE_SEARCH_API_KEY"] {
+        for name in [
+            "ORCA_API_KEY",
+            "RISSO_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "BRAVE_SEARCH_API_KEY",
+        ] {
             command.env(name, "sk-test-credential-178");
         }
         command.stdout(Stdio::piped());
@@ -1021,7 +1026,10 @@ mod tests {
             spawn_user_trusted(command, "test:credentials", cwd.path()).expect("spawn helper");
         let output = child.wait_with_output().expect("wait for helper");
 
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "unset|unset|unset");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "unset|unset|unset|unset"
+        );
     }
 
     #[test]

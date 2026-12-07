@@ -12,7 +12,7 @@
 //!   4. beta endpoint end-to-end through the provider path (exercises the
 //!      strict wiring and, if the server rejected strict, the fallback retry)
 //!
-//! Requires DEEPSEEK_API_KEY (env var or ~/.orca/auth.json).
+//! Requires DEEPSEEK_API_KEY (env var or the Risso home's auth.json).
 //! Run: `cargo run -p orca-provider --example update_plan_strict_realapi`
 
 use std::collections::HashMap;

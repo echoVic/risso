@@ -46,7 +46,7 @@ jobs:
           }
           tui-test --version
       - name: Mark the Orca home before the run
-        run: touch "$RUNNER_TEMP/orca-home-before"
+        run: touch "$RUNNER_TEMP/orca-home-before" "$RUNNER_TEMP/risso-home-before"
       - name: TUI smoke suite
         env:
           ORCA_BIN: ${{ github.workspace }}/target/debug/risso
@@ -68,5 +68,10 @@ jobs:
           if [ -e "$HOME/.orca" ] && [ -n "$(find "$HOME/.orca" -newer "$RUNNER_TEMP/orca-home-before" -print -quit)" ]; then
             echo "TUI e2e wrote to $HOME/.orca:"
             find "$HOME/.orca" -newer "$RUNNER_TEMP/orca-home-before" | head -50
+            exit 1
+          fi
+          if [ -e "$HOME/.risso" ] && [ -n "$(find "$HOME/.risso" -newer "$RUNNER_TEMP/risso-home-before" -print -quit)" ]; then
+            echo "TUI e2e wrote to $HOME/.risso:"
+            find "$HOME/.risso" -newer "$RUNNER_TEMP/risso-home-before" | head -50
             exit 1
           fi

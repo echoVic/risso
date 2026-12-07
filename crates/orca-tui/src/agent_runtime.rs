@@ -2,6 +2,7 @@ use std::io;
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{Receiver, Sender};
+use orca_core::brand::launched_command_name;
 use orca_runtime::runtime_host::{RuntimeHost, RuntimeHostHandle};
 
 use crate::action_dispatcher::{InteractionResponseAck, TuiActionDispatcher};
@@ -35,7 +36,8 @@ impl TuiAgentRuntime {
                     crate::acp_client::run(options, cwd, actions, events.clone(), acks, stop)
                 {
                     let _ = events.send(TuiEvent::BackendExited(format!(
-                        "the ACP attachment ended: {error}. Run `risso attach` to connect again."
+                        "the ACP attachment ended: {error}. Run `{} attach` to connect again.",
+                        launched_command_name()
                     )));
                 }
             })?;

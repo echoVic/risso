@@ -195,7 +195,8 @@ impl RemoteAuth {
 
     fn login_required(&self) -> String {
         format!(
-            "{MCP_AUTH_REQUIRED}: run 'risso mcp login {}', or log in from /mcp",
+            "{MCP_AUTH_REQUIRED}: run '{} mcp login {}', or log in from /mcp",
+            orca_core::brand::launched_command_name(),
             self.server_name
         )
     }

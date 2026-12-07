@@ -1402,7 +1402,7 @@ fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
                     "scope": {
                         "type": "string",
                         "enum": ["project", "user"],
-                        "description": "Save scope: project=.risso/workflows; user=Risso home/workflows (~/.risso/workflows; RISSO_HOME or ORCA_HOME overrides)."
+                        "description": "Save scope: project=.risso/workflows; user=the Risso home's workflows/ (RISSO_HOME or ORCA_HOME overrides)."
                     },
                     "args": {
                         "type": "object",

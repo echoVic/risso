@@ -1214,7 +1214,9 @@ pub fn run() -> i32 {
     );
     if cli.command.is_none() && retired_history_command {
         eprintln!(
-            "error: unrecognized subcommand 'history'\n\nUse `risso --resume` to choose a saved conversation or `risso --resume <SESSION>` to resume one directly."
+            "error: unrecognized subcommand 'history'\n\nUse `{} --resume` to choose a saved conversation or `{} --resume <SESSION>` to resume one directly.",
+            orca_core::brand::launched_command_name(),
+            orca_core::brand::launched_command_name()
         );
         return 2;
     }

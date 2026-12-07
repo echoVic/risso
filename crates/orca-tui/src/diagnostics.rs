@@ -4,6 +4,7 @@
 //! only to make legacy errors actionable and never changes execution policy,
 //! retry behavior, or persisted state.
 
+use orca_core::brand::launched_command_name;
 use orca_runtime::surface::{
     CancelReason, FailureClass, NotAdmittedReason, OperationBudget, OperationTerminal,
     SurfaceShutdownReason, TurnRequestBudgetScope,
@@ -26,6 +27,10 @@ pub(crate) fn base_url_summary(base_url: Option<&str>) -> String {
 }
 
 const MAX_DIAGNOSTIC_DETAIL_BYTES: usize = 16 * 1024;
+
+fn leak_action(text: String) -> &'static str {
+    Box::leak(text.into_boxed_str())
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DiagnosticLevel {
@@ -126,7 +131,10 @@ impl TuiDiagnostic {
             (
                 "shell.sandbox",
                 "Shell sandbox unavailable",
-                "Run `risso doctor` and repair the reported sandbox backend. `/trust` does not enable OS enforcement.",
+                leak_action(format!(
+                    "Run `{} doctor` and repair the reported sandbox backend. `/trust` does not enable OS enforcement.",
+                    launched_command_name()
+                )),
             )
         } else if contains_any(
             &lower,
@@ -272,7 +280,10 @@ impl TuiDiagnostic {
                 DiagnosticContext::Runtime => (
                     "runtime.failed",
                     "Runtime error",
-                    "Retry once. If it happens again, run `/status` and `risso doctor`, then report this diagnostic.",
+                    leak_action(format!(
+                        "Retry once. If it happens again, run `/status` and `{} doctor`, then report this diagnostic.",
+                        launched_command_name()
+                    )),
                 ),
                 DiagnosticContext::Operation => (
                     "operation.rejected",
@@ -312,9 +323,10 @@ impl TuiDiagnostic {
                 "runtime.panic",
                 "Runtime task panicked",
                 message.as_str(),
-                Some(
-                    "Restart the session. If it recurs, run `risso doctor` and report this diagnostic.",
-                ),
+                Some(leak_action(format!(
+                    "Restart the session. If it recurs, run `{} doctor` and report this diagnostic.",
+                    launched_command_name()
+                ))),
             )),
             OperationTerminal::JoinFailed { message } => Some(Self::new(
                 DiagnosticLevel::Error,
@@ -435,9 +447,10 @@ impl TuiDiagnostic {
                 "runtime.missing_diagnostic",
                 "Task failed without diagnostic details",
                 "The runtime reported failure without an accompanying cause.",
-                Some(
-                    "Retry once. If it recurs, run `/status` and `risso doctor`, then report this diagnostic.",
-                ),
+                Some(leak_action(format!(
+                    "Retry once. If it recurs, run `/status` and `{} doctor`, then report this diagnostic.",
+                    launched_command_name()
+                ))),
             )),
             other => Some(Self::new(
                 DiagnosticLevel::Warning,
@@ -521,7 +534,10 @@ fn failure_presentation(class: FailureClass) -> (&'static str, &'static str, &'s
         FailureClass::RuntimeInvariant => (
             "runtime.invariant",
             "Runtime consistency check failed",
-            "Reload the session. If it recurs, run `risso doctor` and report this diagnostic.",
+            leak_action(format!(
+                "Reload the session. If it recurs, run `{} doctor` and report this diagnostic.",
+                launched_command_name()
+            )),
         ),
         FailureClass::Persistence => (
             "runtime.persistence",

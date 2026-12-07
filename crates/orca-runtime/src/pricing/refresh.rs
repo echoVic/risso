@@ -130,7 +130,7 @@ fn try_fetch(
         .get(url)
         .timeout(timeout)
         .header(ACCEPT_ENCODING, "gzip")
-        .header(USER_AGENT, "orca-pricing");
+        .header(USER_AGENT, "risso-pricing");
     if let Some(etag) = previous.and_then(|cache| cache.etag.as_deref()) {
         request = request.header(IF_NONE_MATCH, etag);
     }
@@ -515,7 +515,7 @@ mod tests {
         );
         let heads = server.join().unwrap();
         assert!(heads[0].contains("accept-encoding: gzip"), "{heads:?}");
-        assert!(heads[0].contains("user-agent: orca-pricing"), "{heads:?}");
+        assert!(heads[0].contains("user-agent: risso-pricing"), "{heads:?}");
         assert!(!heads[0].contains("if-none-match"), "{heads:?}");
     }
 

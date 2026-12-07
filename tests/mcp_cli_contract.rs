@@ -127,7 +127,7 @@ fn eight_orca_processes_adding_servers_at_once_lose_none() {
             .collect();
         handles
             .into_iter()
-            .map(|handle| handle.join().expect("join an risso mcp add"))
+            .map(|handle| handle.join().expect("join a risso mcp add"))
             .collect()
     });
     for (index, add) in adds.iter().enumerate() {

@@ -916,12 +916,14 @@ pub(crate) fn apply_rewind(
             kind: "pending_journal".to_string(),
             paths: Vec::new(),
             detail: Some(format!(
-                "an unfinished rewind operation ({op_id}) must be resolved first; run                  `risso rewind --rollback {op_id}` or remove its journal"
+                "an unfinished rewind operation ({op_id}) must be resolved first; run                  `{} rewind --rollback {op_id}` or remove its journal",
+                orca_core::brand::launched_command_name()
             )),
         });
         if !dry_run && mode.includes_files() {
             return Err(io::Error::other(format!(
-                "an unfinished rewind operation ({op_id}) is pending; resolve it with                  `risso rewind --rollback {op_id}` before restoring files"
+                "an unfinished rewind operation ({op_id}) is pending; resolve it with                  `{} rewind --rollback {op_id}` before restoring files",
+                orca_core::brand::launched_command_name()
             )));
         }
     }

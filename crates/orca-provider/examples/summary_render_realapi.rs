@@ -10,7 +10,7 @@
 //!   normal main-context cache hit         >= 90% on the second identical turn
 //!   summary cache second lookup           skips the API (local content cache)
 //!
-//! Requires DEEPSEEK_API_KEY (env var or ~/.orca/auth.json).
+//! Requires DEEPSEEK_API_KEY (env var or the Risso home's auth.json).
 //! Run: `cargo run -p orca-provider --example summary_render_realapi`
 
 use std::collections::HashMap;

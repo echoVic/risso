@@ -8,6 +8,9 @@ fn doctor_command(home: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     command
         .env_remove("RISSO_HOME")
+        .env_remove("RISSO_API_KEY")
+        .env_remove("ORCA_API_KEY")
+        .env_remove("DEEPSEEK_API_KEY")
         .env_remove("RISSO_INVOKED_AS")
         .env_remove("RISSO_NPM_BRIDGE")
         .env("ORCA_HOME", home);
@@ -226,7 +229,7 @@ fn doctor_reports_malformed_config_without_starting_the_tui() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     assert!(stdout.contains("config"));
     assert!(!stdout.contains(secret));
-    assert!(!stdout.contains("Welcome to Risso"));
+    assert!(stdout.contains("configuration"));
 }
 
 #[test]

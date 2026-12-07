@@ -677,7 +677,7 @@ fn register(
         .post(endpoint)
         .header(ACCEPT, "application/json")
         .json(&json!({
-            "client_name": "Orca",
+            "client_name": "Risso",
             "redirect_uris": [redirect_uri],
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
@@ -1169,7 +1169,7 @@ mod tests {
         assert_eq!(
             registration.json(),
             json!({
-                "client_name": "Orca",
+                "client_name": "Risso",
                 "redirect_uris": [redirect_uri],
                 "grant_types": ["authorization_code", "refresh_token"],
                 "response_types": ["code"],

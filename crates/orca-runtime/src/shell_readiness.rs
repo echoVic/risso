@@ -156,9 +156,10 @@ impl ShellReadiness {
         }
         Some(format!(
             "Workspace {} is untrusted: shell commands run sandboxed read-only, so writes fail \
-             with `Read-only file system`. Run `risso trust add --cwd {}` (after reviewing the \
+             with `Read-only file system`. Run `{} trust add --cwd {}` (after reviewing the \
              folder) to allow changes, or select a trusted-host permission profile.",
             cwd.display(),
+            orca_core::brand::launched_command_name(),
             cwd.display()
         ))
     }

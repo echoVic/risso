@@ -10,6 +10,7 @@ use crossbeam_channel as mpsc;
 #[cfg(test)]
 use crossterm::event::{Event, KeyEvent, KeyModifiers};
 
+use orca_core::brand::launched_command_name;
 #[cfg(test)]
 use orca_core::cancel::CancelToken;
 use orca_core::config::{HistoryMode, RunConfig};
@@ -150,7 +151,9 @@ fn run_tui_backend(config: RunConfig, remote: Option<crate::acp_client::AttachOp
             }
             if !exit.terminal_lost {
                 let mut stdout = io::stdout().lock();
-                if let Some(hint) = exit_resume_hint(exit.session_id.as_deref()) {
+                if let Some(hint) =
+                    exit_resume_hint(launched_command_name(), exit.session_id.as_deref())
+                {
                     let _ = stdout.write_all(hint.as_bytes());
                 }
                 if let Some(notice) = exit_alarm_pause_notice(exit.pending_alarms) {

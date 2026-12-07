@@ -369,8 +369,9 @@ fn find_saved_workflow_in(
             io::ErrorKind::NotFound,
             format!(
                 "workflow script `{name}` exists at {} but that workspace is not trusted \
-                 (run `risso trust add --cwd {}`)",
+                 (run `{} trust add --cwd {}`)",
                 path.display(),
+                orca_core::brand::launched_command_name(),
                 path.parent()
                     .and_then(|workflows| workflows.parent())
                     .map(|workspace| workspace.display().to_string())

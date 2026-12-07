@@ -139,9 +139,10 @@ pub fn add_user_mcp_server_in(dir: &Path, server: &McpServerConfig) -> io::Resul
         let names = servers.names();
         if names.contains(&server.name.as_str()) {
             return Err(io::Error::other(format!(
-                "MCP server '{}' already exists in {}; remove it first with 'risso mcp remove {}'",
+                "MCP server '{}' already exists in {}; remove it first with '{} mcp remove {}'",
                 server.name,
                 path.display(),
+                crate::brand::launched_command_name(),
                 server.name
             )));
         }
@@ -150,9 +151,10 @@ pub fn add_user_mcp_server_in(dir: &Path, server: &McpServerConfig) -> io::Resul
             .find(|existing| canonical_mcp_name(existing) == canonical)
         {
             return Err(io::Error::other(format!(
-                "MCP server name '{}' clashes with '{existing}' in {}: Risso names both servers' tools mcp__{canonical}__*; choose another name, or remove '{existing}' first with 'risso mcp remove {existing}'",
+                "MCP server name '{}' clashes with '{existing}' in {}: Risso names both servers' tools mcp__{canonical}__*; choose another name, or remove '{existing}' first with '{} mcp remove {existing}'",
                 server.name,
                 path.display(),
+                crate::brand::launched_command_name(),
             )));
         }
         servers.push(server_to_table(server)?);

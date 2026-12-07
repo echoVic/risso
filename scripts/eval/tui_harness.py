@@ -85,12 +85,9 @@ class TuiFixture:
         self.env = {
             key: value
             for key, value in os.environ.items()
-            if not key.startswith(("ORCA_", "DEEPSEEK_", "OPENAI_", "ANTHROPIC_")) and key != "NODE_OPTIONS"
+            if not key.startswith(("RISSO_", "ORCA_", "DEEPSEEK_", "OPENAI_", "ANTHROPIC_")) and key != "NODE_OPTIONS"
         }
         self.env.update(ORCA_HOME=str(self.home), TERM="xterm-256color", DEEPSEEK_API_KEY="mock")
-        self.env.pop("RISSO_HOME", None)
-        self.env.pop("RISSO_INVOKED_AS", None)
-        self.env.pop("RISSO_NPM_BRIDGE", None)
         subprocess.run(
             [str(self.binary), "trust", "add", "--cwd", str(self.ws)],
             env=self.env,

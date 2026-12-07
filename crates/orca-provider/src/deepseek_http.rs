@@ -2906,7 +2906,13 @@ done
     #[test]
     fn eager_mcp_request_matches_origin_main() {
         // Captured with ea4a9c0b's DeepSeek renderer and the request above.
-        let expected = include_str!("fixtures/eager-mcp-origin-main.json").replace("Orca", "Risso");
+        // Keep this fixture comparison aligned with origin/main while preserving the renamed product text.
+        let fixture = include_str!("fixtures/eager-mcp-origin-main.json");
+        let (expected, replacements) = {
+            let replacements = fixture.matches("Orca").count();
+            (fixture.replace("Orca", "Risso"), replacements)
+        };
+        assert_eq!(replacements, 2);
         let actual = eager_mcp_request_bytes();
         assert!(
             actual == expected,

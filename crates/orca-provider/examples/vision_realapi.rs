@@ -1,6 +1,6 @@
 //! Real DeepSeek vision smoke.
 //!
-//! Loads `DEEPSEEK_API_KEY` from the environment or `~/.orca/auth.json`.
+//! Loads `DEEPSEEK_API_KEY` from the environment or the Risso home's auth.json.
 
 use std::fs;
 
