@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -217,11 +217,7 @@ fn run_with_volume_check(
                 std::process::id()
             ));
             let probe_target = home.join(probe.file_name().expect("probe name"));
-            OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&probe)
-                .map_err(|error| step_error(prepare, error))?;
+            create_probe(&probe).map_err(|error| step_error(prepare, error))?;
             let probe_result = probe_rename(&probe, &probe_target);
             if let Err(error) = probe_result {
                 let _ = fs::remove_file(&probe);
@@ -379,6 +375,14 @@ fn is_cross_device(error: &io::Error) -> bool {
 }
 
 const PROBE_PREFIX: &str = ".risso-migration-probe-";
+
+fn create_probe(path: &Path) -> io::Result<()> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map(|_| ())
+}
 
 fn remove_stale_probes(home: &Path) -> io::Result<()> {
     let Some(entries) = optional(fs::read_dir(home))? else {
@@ -1187,6 +1191,18 @@ mod tests {
     }
 
     #[test]
+    fn probe_creation_does_not_replace_an_existing_name() {
+        let account = tempfile::tempdir().unwrap();
+        let probe = account.path().join(".risso-migration-probe-collision");
+        fs::write(&probe, b"keep existing data").unwrap();
+
+        let error = create_probe(&probe).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(probe).unwrap(), b"keep existing data");
+    }
+
+    #[test]
     fn merge_walk_skips_probe_names_as_user_data() {
         let account = tempfile::tempdir().unwrap();
         let loser = account.path().join("loser");
@@ -1201,6 +1217,45 @@ mod tests {
 
         assert_eq!(walk.inventory.entries, 1);
         assert!(walk.inventory.clashes.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_permissions_are_applied_at_creation_time() {
+        const CHILD_ENV: &str = "RISSO_TEST_DIRECTORY_MODE_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            use std::os::unix::fs::PermissionsExt;
+
+            let account = tempfile::tempdir().unwrap();
+            let source = account.path().join("source");
+            let target_parent = account.path().join("target");
+            fs::create_dir(&source).unwrap();
+            fs::create_dir(&target_parent).unwrap();
+            fs::set_permissions(&source, fs::Permissions::from_mode(0o750)).unwrap();
+            let previous_umask = unsafe { libc::umask(0o077) };
+            create_directory_like(&source, &target_parent.join("created")).unwrap();
+            unsafe { libc::umask(previous_umask) };
+
+            assert_eq!(
+                fs::metadata(target_parent.join("created"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+            return;
+        }
+
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "home_migration::merge::tests::directory_permissions_are_applied_at_creation_time",
+            ])
+            .env(CHILD_ENV, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "child test exited with {status}");
     }
 
     #[test]
