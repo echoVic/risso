@@ -113,10 +113,10 @@ with the same preview and confirmation options.
 Run `risso migrate` again to finish an interrupted operation. After a successful
 move, rerunning it also repairs a missing legacy link and updates any paths
 written through `~/.orca` by an older version. When there are two directories to
-merge, the active home wins and the command lists clashing paths saved in
-`~/.risso-merge-backup-<YYYYMMDD-HHMMSS>`. Rollback leaves backups in place.
+merge, the active home wins, the command prints each clashing relative path, and stores losing entries in
+`<home>/merge-backups/<YYYYMMDD-HHMMSS>[-N]`. Rollback leaves backups in place.
 If a file or unsupported link blocks `~/.risso`, close Risso and move that
-obstruction to a safe location before retrying.
+entry to a safe location. If the directory cannot be read, fix its permissions.
 
 The exit code is `0` for success, preview, cancellation, or no work, `1` for
 other errors, `2` when confirmation requires `--yes`, and `3` when other Risso processes must be closed.

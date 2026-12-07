@@ -72,6 +72,16 @@ assert.throws(
 
 {
   const candidate = structuredClone(baseline);
+  candidate.platform_owner_operations = [];
+  assert.throws(
+    () => validateManifest(candidate),
+    /reviewed operation pattern set drift|platform_owner_operations must be arrays/,
+    "native rename primitives in the platform owner must remain inventoried",
+  );
+}
+
+{
+  const candidate = structuredClone(baseline);
   candidate.deferred_boundaries[0][4] = "unowned-future-plan";
   assert.throws(
     () => validateManifest(candidate),

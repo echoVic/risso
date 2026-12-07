@@ -11,6 +11,8 @@ on:
       - "crates/**"
       - "tests/**"
       - "tests/install_sh_contract.test.mjs"
+      - "tests/source_home.test.mjs"
+      - "tests/resolve-risso-home.ps1"
       - "tests/release_workflow_contract.test.mjs"
       - "terminal_bench/**"
       - "npm/orca/**"
@@ -34,6 +36,8 @@ on:
       - "crates/**"
       - "tests/**"
       - "tests/install_sh_contract.test.mjs"
+      - "tests/source_home.test.mjs"
+      - "tests/resolve-risso-home.ps1"
       - "tests/release_workflow_contract.test.mjs"
       - "terminal_bench/**"
       - "npm/orca/**"
@@ -88,8 +92,9 @@ jobs:
       - name: Validate repository adapters and hygiene
         run: |
           python3 -m unittest discover -s terminal_bench -p 'test_*.py' -v
+          python3 -m unittest scripts/eval/test_repo_task.py terminal_bench/test_orca_agent.py
           node scripts/test-repository-hygiene.mjs
-          node --test tests/npm_launcher_contract.test.mjs tests/release_workflow_contract.test.mjs tests/install_sh_contract.test.mjs
+          node --test tests/npm_launcher_contract.test.mjs tests/release_workflow_contract.test.mjs tests/install_sh_contract.test.mjs tests/source_home.test.mjs
       - name: Run TUI library gate
         env:
           RUST_BACKTRACE: "1"

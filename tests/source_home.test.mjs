@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -24,6 +24,16 @@ function exercise(t, resolve) {
     assert.equal(resolve(account, {}), current);
     rmSync(marker);
   }
+  rmSync(current, { recursive: true, force: true });
+  const external = path.join(account, "external");
+  mkdirSync(external);
+  mkdirSync(current);
+  rmSync(legacy, { recursive: true, force: true });
+  symlinkSync(external, legacy);
+  assert.equal(resolve(account, {}), legacy);
+  rmSync(legacy);
+  symlinkSync(".risso", legacy);
+  assert.equal(resolve(account, {}), current);
 }
 
 test("release credential lookup respects the home markers", (t) => exercise(t, sourceHome));

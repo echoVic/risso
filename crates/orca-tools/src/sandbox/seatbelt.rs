@@ -963,6 +963,62 @@ mod tests {
     }
 
     #[test]
+    fn workspace_write_sandbox_denies_merge_backup_credentials_inside_risso_home() {
+        let account = tempfile::tempdir().unwrap();
+        let risso = account.path().join(".risso");
+        let backup_auth = risso.join("merge-backups/20261207-120000/auth.json");
+        std::fs::create_dir_all(backup_auth.parent().unwrap()).unwrap();
+        std::fs::write(&backup_auth, "credential\n").unwrap();
+        let context = WorkspaceWriteSandboxCommandContext {
+            cwd: Path::new("/workspace"),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: std::slice::from_ref(&risso),
+            command: "cat",
+            network_access: false,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        };
+        let profile = workspace_write_profile(WorkspaceWriteProfileContext {
+            cwd: context.cwd,
+            readable_roots: context.readable_roots,
+            additional_roots: context.additional_roots,
+            metadata_writable_roots: context.metadata_writable_roots,
+            metadata_read_only_paths: context.metadata_read_only_paths,
+            denied_roots: context.denied_roots,
+            network_access: context.network_access,
+            exclude_tmpdir_env_var: context.exclude_tmpdir_env_var,
+            exclude_slash_tmp: context.exclude_slash_tmp,
+            allowed_unix_socket_roots: context.allowed_unix_socket_roots,
+        });
+        let expected = "(deny file-read* file-write* (subpath";
+        assert!(profile.contains(expected), "{profile}");
+        assert!(backup_auth.starts_with(&risso));
+        if available() {
+            let command = format!("/bin/cat '{}'", backup_auth.display());
+            let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+                command: &command,
+                cwd: account.path(),
+                readable_roots: &[],
+                additional_roots: &[],
+                metadata_writable_roots: &[],
+                metadata_read_only_paths: &[],
+                denied_roots: std::slice::from_ref(&risso),
+                network_access: false,
+                exclude_tmpdir_env_var: false,
+                exclude_slash_tmp: false,
+                allowed_unix_socket_roots: &[],
+            })
+            .output()
+            .unwrap();
+            assert!(!output.status.success(), "backup credential was readable");
+        }
+    }
+
+    #[test]
     fn sandbox_profile_allows_workspace_and_null_device() {
         let workspace = TempDir::new().unwrap();
         let content = workspace_write_profile(WorkspaceWriteProfileContext {

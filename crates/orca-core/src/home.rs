@@ -4,7 +4,9 @@
 //! sessions, goals, memory and caches. [`orca_home`] uses the per-thread
 //! override first, then `RISSO_HOME`, then `ORCA_HOME`. By default it uses
 //! `~/.risso` when it carries a Risso home marker, `~/.orca` while it is a
-//! real directory otherwise, and `~/.risso` for a fresh account. Project-local
+//! real directory otherwise, and `~/.risso` for a fresh account. An external
+//! `~/.orca` symlink also counts unless it is the compatibility link to
+//! `~/.risso`. Project-local
 //! files never influence it.
 //!
 //! When there is no override or environment setting, test runs use a
@@ -94,17 +96,36 @@ fn home_from_environment() -> Option<PathBuf> {
 
 /// Resolve the default home. A Risso marker is required before `~/.risso`
 /// takes precedence. A symlinked `~/.risso` counts when its target is a
-/// marked directory. `~/.orca` counts only when it is a real directory.
+/// marked directory. `~/.orca` counts when it resolves to a directory, except
+/// for the compatibility link that resolves to the selected Risso home.
 pub fn default_home_in(account_home: &Path) -> PathBuf {
     let current = account_home.join(crate::brand::HOME_DIR_NAME);
     let legacy = account_home.join(crate::brand::LEGACY_HOME_DIR_NAME);
     if is_risso_home(&current) {
         current
-    } else if legacy.symlink_metadata().is_ok_and(|entry| entry.is_dir()) {
+    } else if is_external_legacy_home(&legacy, &current) {
         legacy
     } else {
         current
     }
+}
+
+/// Whether `~/.orca` is a user-owned home link rather than Risso's
+/// compatibility link. Broken links and links to files do not count.
+pub fn is_external_legacy_home(legacy: &Path, current: &Path) -> bool {
+    let Ok(metadata) = legacy.symlink_metadata() else {
+        return false;
+    };
+    if metadata.file_type().is_symlink() {
+        let Ok(target) = legacy.canonicalize() else {
+            return false;
+        };
+        let Ok(current_target) = current.canonicalize() else {
+            return target.is_dir();
+        };
+        return target.is_dir() && target != current_target;
+    }
+    metadata.is_dir()
 }
 
 /// Whether a path is a marked Risso home. Broken links and files do not count.
@@ -486,6 +507,7 @@ mod tests {
         for current in risso_shapes {
             for old in legacy_shapes.clone() {
                 let account = tempfile::tempdir().unwrap();
+                let external = tempfile::tempdir().unwrap();
                 let risso = account.path().join(".risso");
                 let orca = account.path().join(".orca");
                 match current {
@@ -508,10 +530,10 @@ mod tests {
                 match old {
                     "directory" => std::fs::create_dir(&orca).unwrap(),
                     #[cfg(unix)]
-                    "link" => fixture_link(account.path(), &orca),
+                    "link" => fixture_link(external.path(), &orca),
                     _ => {}
                 }
-                let expected = if old == "directory"
+                let expected = if ["directory", "link"].contains(&old)
                     && ![MARKER_FILE, HOME_MARKER_FILE, "link"].contains(&current)
                 {
                     orca
@@ -555,6 +577,42 @@ mod tests {
         assert!(!claim_default_home_in(account.path(), |_| None).unwrap());
         assert!(!risso.join(HOME_MARKER_FILE).exists());
         assert_eq!(default_home_in(account.path()), orca);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_legacy_links_are_homes_but_compatibility_links_are_not() {
+        let account = tempfile::tempdir().unwrap();
+        let current = account.path().join(".risso");
+        let legacy = account.path().join(".orca");
+        let external = tempfile::tempdir().unwrap();
+        std::fs::create_dir(&current).unwrap();
+        std::os::unix::fs::symlink(external.path(), &legacy).unwrap();
+        assert_eq!(default_home_in(account.path()), legacy);
+
+        std::fs::write(current.join(HOME_MARKER_FILE), b"").unwrap();
+        std::fs::remove_file(&legacy).unwrap();
+        std::os::unix::fs::symlink(".risso", &legacy).unwrap();
+        assert_eq!(default_home_in(account.path()), current);
+
+        std::fs::remove_file(&legacy).unwrap();
+        std::os::unix::fs::symlink("missing", &legacy).unwrap();
+        assert_eq!(default_home_in(account.path()), current);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claimed_marker_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let account = tempfile::tempdir().unwrap();
+        assert!(claim_default_home_in(account.path(), |_| None).unwrap());
+        let mode = std::fs::metadata(account.path().join(".risso/.risso-home"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]

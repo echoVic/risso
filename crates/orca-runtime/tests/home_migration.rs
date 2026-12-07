@@ -586,6 +586,44 @@ fn broken_links_and_links_to_files_are_conflicts() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_legacy_symlink_to_external_data_is_not_a_migration_candidate() {
+    let account = account_home();
+    let paths = paths_in(account.path());
+    let external = account.path().join("dotfiles/orca-home");
+    fs::create_dir_all(&external).unwrap();
+    platform_link_legacy_to(&external, &paths.from);
+    assert!(matches!(
+        migration_status_in(account.path(), &no_env),
+        MigrationStatus::NotNeeded
+    ));
+    let report =
+        orca_runtime::diagnostics::check_home_migration_in(account.path(), &no_env, "orca");
+    assert!(
+        report
+            .detail
+            .contains("~/.orca links to ~/dotfiles/orca-home")
+    );
+    assert!(
+        report
+            .detail
+            .contains("Set RISSO_HOME or move the folder to switch")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_compatibility_link_is_not_an_external_legacy_home() {
+    let account = account_home();
+    let paths = fixture(account.path());
+    migrate(&paths, no_processes, &mut |_| {}).unwrap();
+    assert!(matches!(
+        migration_status_in(account.path(), &no_env),
+        MigrationStatus::NotNeeded
+    ));
+}
+
 #[test]
 fn empty_risso_dir_does_not_block() {
     let account = account_home();
@@ -805,7 +843,7 @@ fn merge_lists_both_session_indexes_and_preserves_clashes_in_either_direction() 
         assert_eq!(&default_home_in(account.path()), winner);
         let report = migrate(&paths, no_processes, &mut |_| {}).unwrap();
         let backup = &report.merge_backups[0];
-        assert_eq!(report.merge_clashes.len(), if cfg!(unix) { 4 } else { 3 });
+        assert_eq!(report.merge_clashes.len(), if cfg!(unix) { 6 } else { 5 });
         for clash in &report.merge_clashes {
             assert_eq!(clash.backup_path, backup.join(&clash.relative_path));
             assert!(clash.backup_path.exists());
@@ -852,11 +890,17 @@ fn merge_lists_both_session_indexes_and_preserves_clashes_in_either_direction() 
         assert!(
             check
                 .detail
-                .contains("Clash: nested/common/shared saved at ~/.risso-merge-backup-")
+                .contains("Clash: nested/common/shared saved at ~/.risso/merge-backups/")
         );
         let undone = rollback(account.path(), no_processes, &mut |_| {}).unwrap();
-        assert_eq!(undone.merge_backups, report.merge_backups);
-        assert!(backup.join("nested/common/shared").is_file());
+        let restored_backup = paths.from.join("merge-backups");
+        assert_eq!(undone.merge_backups.len(), report.merge_backups.len());
+        assert!(
+            restored_backup
+                .join(backup.file_name().unwrap())
+                .join("nested/common/shared")
+                .is_file()
+        );
         assert!(paths.from.join("nested/common/moved").is_file());
         assert!(!paths.from.join(HOME_MARKER_FILE).exists());
         assert!(!paths.to.exists());
@@ -865,7 +909,7 @@ fn merge_lists_both_session_indexes_and_preserves_clashes_in_either_direction() 
         assert!(
             check
                 .detail
-                .contains("Clash: nested/common/shared saved at ~/.risso-merge-backup-")
+                .contains("Clash: nested/common/shared saved at ~/.orca/merge-backups/")
         );
     }
 }
@@ -957,4 +1001,98 @@ fn merge_recovers_a_backup_rename_that_preceded_the_journal_update() {
         b"stray"
     );
     assert_eq!(fs::read(paths.to.join("config.toml")).unwrap(), b"orca");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unmarked_risso_directory_link_is_a_conflict() {
+    let account = account_home();
+    let paths = paths_in(account.path());
+    fs::create_dir(&paths.from).unwrap();
+    let target = account.path().join("stray-target");
+    fs::create_dir(&target).unwrap();
+    platform_link_legacy_to(&target, &paths.to);
+    assert!(matches!(
+        migration_status_in(account.path(), &no_env),
+        MigrationStatus::Conflict(_)
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn merge_resumes_after_a_mid_walk_crash() {
+    let account = account_home();
+    let paths = paths_in(account.path());
+    write_file(&paths.from, "old-a", b"a");
+    write_file(&paths.from, "old-b", b"b");
+    write_file(&paths.to, "new", b"new");
+    let stopped = std::panic::catch_unwind(|| {
+        let _ = migrate(&paths, no_processes, &mut |event| {
+            if matches!(
+                event,
+                MigrationEvent::StepStarted(MigrationStep::MergeHomes)
+            ) {
+                fs::rename(paths.to.join("new"), paths.from.join("new")).unwrap();
+                panic!("stop after the first walk entry");
+            }
+        });
+    });
+    assert!(stopped.is_err());
+    let report = migrate(&paths, no_processes, &mut |_| {}).unwrap();
+    assert_eq!(fs::read(paths.to.join("new")).unwrap(), b"new");
+    assert_eq!(fs::read(paths.to.join("old-a")).unwrap(), b"a");
+    assert_eq!(fs::read(paths.to.join("old-b")).unwrap(), b"b");
+    assert!(report.merge_backups.is_empty());
+}
+
+#[test]
+fn sqlite_companions_stay_with_a_clashing_database_at_nested_depth() {
+    let account = account_home();
+    let paths = paths_in(account.path());
+    write_sqlite(&paths.from.join("goals.sqlite3"), "winner");
+    write_sqlite(&paths.to.join("goals.sqlite3"), "loser");
+    write_file(&paths.to, "goals.sqlite3-wal", b"loser wal");
+    write_file(&paths.to, "goals.sqlite3-shm", b"loser shm");
+    write_sqlite(
+        &paths.from.join("nested/memory/index.sqlite3"),
+        "winner nested",
+    );
+    write_sqlite(
+        &paths.to.join("nested/memory/index.sqlite3"),
+        "loser nested",
+    );
+    write_file(&paths.to, "nested/memory/index.sqlite3-wal", b"nested wal");
+    write_file(&paths.to, "nested/memory/index.sqlite3-shm", b"nested shm");
+    let report = migrate(&paths, no_processes, &mut |_| {}).unwrap();
+    let backup = &report.merge_backups[0];
+    assert_eq!(read_sqlite_value(&paths.to.join("goals.sqlite3")), "winner");
+    assert_eq!(
+        read_sqlite_value(&paths.to.join("nested/memory/index.sqlite3")),
+        "winner nested"
+    );
+    for path in [
+        "goals.sqlite3",
+        "goals.sqlite3-wal",
+        "goals.sqlite3-shm",
+        "nested/memory/index.sqlite3",
+        "nested/memory/index.sqlite3-wal",
+        "nested/memory/index.sqlite3-shm",
+    ] {
+        assert!(backup.join(path).is_file(), "{path}");
+    }
+}
+
+fn write_sqlite(path: &Path, value: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let db = Connection::open(path).unwrap();
+    db.execute("CREATE TABLE values_table(value TEXT)", [])
+        .unwrap();
+    db.execute("INSERT INTO values_table(value) VALUES (?1)", [value])
+        .unwrap();
+}
+
+fn read_sqlite_value(path: &Path) -> String {
+    let db = Connection::open(path).unwrap();
+    db.query_row("SELECT value FROM values_table", [], |row| row.get(0))
+        .unwrap()
 }

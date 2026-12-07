@@ -310,7 +310,9 @@ def api_key() -> str | None:
         home = Path(override)
     elif not (home.is_dir() and any(
         (home / marker).is_file() for marker in (".risso-home", "migrated-from-orca.json")
-    )) and legacy.is_dir() and not legacy.is_symlink():
+    )) and legacy.is_dir() and (
+        not legacy.is_symlink() or os.path.realpath(legacy) != os.path.realpath(home)
+    ):
         home = legacy
     auth = home / "auth.json"
     if not auth.exists():

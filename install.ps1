@@ -41,8 +41,14 @@ function Resolve-RissoHome([string]$AccountHome) {
     )) { return $rissoHome }
     $legacyHome = Join-Path $AccountHome ".orca"
     $legacyItem = Get-Item -LiteralPath $legacyHome -Force -ErrorAction SilentlyContinue
-    if ($null -ne $legacyItem -and $legacyItem.PSIsContainer -and -not ($legacyItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        return $legacyHome
+    if ($null -ne $legacyItem -and $legacyItem.PSIsContainer) {
+        if (-not ($legacyItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $legacyHome }
+        try {
+            $legacyTarget = (Resolve-Path -LiteralPath $legacyHome -ErrorAction Stop).Path
+            if (-not (Test-Path -LiteralPath $rissoHome -PathType Container)) { return $legacyHome }
+            $rissoTarget = (Resolve-Path -LiteralPath $rissoHome -ErrorAction Stop).Path
+            if ($legacyTarget -ne $rissoTarget) { return $legacyHome }
+        } catch { }
     }
     return $rissoHome
 }

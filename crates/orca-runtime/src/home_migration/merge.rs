@@ -38,16 +38,18 @@ pub struct MergePlan {
     pub(crate) remaining_steps: u8,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct JournalMerge {
-    winner: MergeWinner,
-    keep_index: bool,
+    pub(super) winner: MergeWinner,
+    pub(super) keep_index: bool,
     /// A selected path is persisted before any rename of the loser directory.
-    backup: Option<PathBuf>,
-    clashes: Vec<PathBuf>,
-    walked: bool,
-    complete: bool,
+    pub(super) backup: Option<PathBuf>,
+    pub(super) clashes: Vec<PathBuf>,
+    pub(super) walked: bool,
+    pub(super) complete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
 }
 
 impl JournalMerge {
@@ -105,7 +107,7 @@ pub(super) fn plan(
     let backup = match active {
         Some(merge) if merge.walked => merge.backup.clone(),
         Some(merge) if merge.backup.is_some() => merge.backup.clone(),
-        _ if inventory.remainder => Some(choose_backup(account(paths))?),
+        _ if inventory.remainder => Some(choose_backup(winner_home)?),
         _ => None,
     };
     Ok(Some(MergePlan {
@@ -147,12 +149,26 @@ pub(super) fn run(
             if canonical.starts_with(&other) || other.starts_with(&canonical) {
                 return Err(MigrationError::Conflict(paths.to.clone()));
             }
+            if !same_device(home, loser).map_err(|error| step_error(prepare, error))? {
+                return Err(MigrationError::Io {
+                    step: prepare,
+                    error: io::Error::new(
+                        io::ErrorKind::CrossesDevices,
+                        "the two homes are on different devices; move them to the same device before migrating",
+                    ),
+                });
+            }
             let keep_index = both_indexes(home, loser);
             let previous = if winner == MergeWinner::Risso && location != home {
                 read_completed(home).map_err(|e| step_error(prepare, e))?
             } else {
                 Vec::new()
             };
+            if !previous.is_empty() {
+                journal.report_merge_start = journal.merges.len() + previous.len();
+            } else if journal.merges.is_empty() {
+                journal.report_merge_start = 0;
+            }
             journal.merges.extend(previous);
             journal.merges.push(JournalMerge {
                 winner,
@@ -161,6 +177,7 @@ pub(super) fn run(
                 clashes: Vec::new(),
                 walked: false,
                 complete: false,
+                warnings: Vec::new(),
             });
             *location = home.to_path_buf();
             write_journal(location, journal).map_err(|e| step_error(prepare, e))?;
@@ -184,7 +201,7 @@ pub(super) fn run(
                 merge.backup = if inventory.remainder {
                     match merge.backup.take() {
                         Some(path) if optional(path.symlink_metadata())?.is_none() => Some(path),
-                        _ => Some(choose_backup(account(paths))?),
+                        _ => Some(choose_backup(home)?),
                     }
                 } else {
                     None
@@ -193,41 +210,107 @@ pub(super) fn run(
                 write_journal(location, journal)
             })?;
         }
-        run_step(MigrationStep::BackupMerge, on_event, |_| {
-            let merge = journal.merges.last_mut().expect("active merge");
-            finish_loser(loser, merge.backup.as_deref())?;
-            merge.complete = true;
-            write_journal(location, journal)
+        let warning = run_step(MigrationStep::BackupMerge, on_event, |_| {
+            let taken = match journal
+                .merges
+                .last()
+                .and_then(|merge| merge.backup.as_ref())
+            {
+                Some(backup) => optional(backup.symlink_metadata())?.is_some(),
+                None => false,
+            } && real_directory(loser);
+            let remainder_appeared = journal
+                .merges
+                .last()
+                .is_some_and(|merge| merge.backup.is_none())
+                && real_directory(loser)
+                && fs::read_dir(loser)?.next().transpose()?.is_some();
+            if taken || remainder_appeared {
+                let replacement = choose_backup(home)?;
+                journal.merges.last_mut().unwrap().backup = Some(replacement);
+                write_journal(location, journal)?;
+            }
+            let backup = journal.merges.last().unwrap().backup.clone();
+            let warning = finish_loser(loser, backup.as_deref())?;
+            if let Some(warning) = &warning {
+                journal
+                    .merges
+                    .last_mut()
+                    .unwrap()
+                    .warnings
+                    .push(warning.clone());
+            }
+            journal.merges.last_mut().unwrap().complete = true;
+            write_journal(location, journal)?;
+            Ok(warning)
         })?;
+        if let Some(message) = warning {
+            on_event(MigrationEvent::Warning {
+                step: MigrationStep::BackupMerge,
+                message,
+            });
+        }
     }
 }
 
-fn finish_loser(loser: &Path, backup: Option<&Path>) -> io::Result<()> {
+fn same_device(first: &Path, second: &Path) -> io::Result<bool> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(fs::metadata(first)?.dev() == fs::metadata(second)?.dev())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        let first = fs::metadata(first)?.volume_serial_number();
+        let second = fs::metadata(second)?.volume_serial_number();
+        return Ok(first.is_some() && first == second);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (first, second);
+        Ok(true)
+    }
+}
+
+fn finish_loser(loser: &Path, backup: Option<&Path>) -> io::Result<Option<String>> {
     let source = optional(loser.symlink_metadata())?;
-    match (source, backup) {
-        (None, Some(backup)) if !real_directory(backup) => Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "the merge source and its recorded backup are both missing",
-        )),
-        (None, _) => Ok(()),
-        (Some(entry), _) if !entry.is_dir() => Err(io::Error::new(
+    let Some(source) = source else {
+        if let Some(backup) = backup
+            && !real_directory(backup)
+        {
+            return Ok(Some(format!(
+                "merge source and recorded backup are both missing: {}",
+                backup.display()
+            )));
+        }
+        return Ok(None);
+    };
+    if !source.is_dir() {
+        return Err(io::Error::new(
             io::ErrorKind::NotADirectory,
             "the merge source is no longer a real directory",
-        )),
-        (Some(_), Some(backup)) => {
-            if optional(backup.symlink_metadata())?.is_some() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("merge backup already exists at {}", backup.display()),
-                ));
-            }
-            fs::rename(loser, backup)
+        ));
+    }
+    if let Some(backup) = backup {
+        if let Some(parent) = backup.parent() {
+            fs::create_dir_all(parent)?;
         }
-        (Some(_), None) => fs::remove_dir(loser),
-    }?;
+        if optional(backup.symlink_metadata())?.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("merge backup path was taken: {}", backup.display()),
+            ));
+        }
+        orca_platform::fs::rename_noreplace(loser, backup)?;
+    } else {
+        fs::remove_dir(loser)?;
+    }
     #[cfg(unix)]
-    super::sync_directory(loser.parent().unwrap_or_else(|| Path::new(".")))?;
-    Ok(())
+    if optional(loser.symlink_metadata())?.is_none() {
+        super::sync_directory(loser.parent().unwrap_or_else(|| Path::new(".")))?;
+    }
+    Ok(None)
 }
 
 #[derive(Default)]
@@ -261,6 +344,14 @@ fn walk(
             continue;
         }
         let existing = optional(target.symlink_metadata())?;
+        if let Some(base) = companion_base_name(&name)
+            && source.join(&base).symlink_metadata().is_ok()
+            && winner.join(relative.join(&base)).symlink_metadata().is_ok()
+        {
+            inventory.remainder = true;
+            inventory.clashes.push(rel);
+            continue;
+        }
         if root && keep_index && index_file(&name) {
             inventory.remainder = true;
             if name == DATABASE_FILENAME || existing.is_some() {
@@ -277,7 +368,14 @@ fn walk(
             inventory.clashes.push(rel);
         } else {
             if apply {
-                fs::rename(&path, &target)?;
+                if let Err(error) = orca_platform::fs::rename_noreplace(&path, &target) {
+                    if error.kind() == io::ErrorKind::AlreadyExists {
+                        inventory.remainder = true;
+                        inventory.clashes.push(rel);
+                        continue;
+                    }
+                    return Err(error);
+                }
                 #[cfg(unix)]
                 {
                     super::sync_directory(target.parent().expect("entry parent"))?;
@@ -296,26 +394,29 @@ fn index_file(name: &OsStr) -> bool {
         || name == "sessions-index.sqlite3-shm"
 }
 
+fn companion_base_name(name: &OsStr) -> Option<std::ffi::OsString> {
+    let text = name.to_str()?;
+    ["-wal", "-shm", "-journal"]
+        .iter()
+        .find_map(|suffix| text.strip_suffix(suffix).map(std::ffi::OsString::from))
+}
+
 fn both_indexes(winner: &Path, loser: &Path) -> bool {
     winner.join(DATABASE_FILENAME).symlink_metadata().is_ok()
         && loser.join(DATABASE_FILENAME).symlink_metadata().is_ok()
 }
 
-fn account(paths: &MigrationPaths) -> &Path {
-    paths.to.parent().unwrap_or_else(|| Path::new("."))
-}
-
-fn choose_backup(account: &Path) -> io::Result<PathBuf> {
+fn choose_backup(home: &Path) -> io::Result<PathBuf> {
     backup_at(
-        account,
+        &home.join("merge-backups"),
         &chrono::Local::now().format("%Y%m%d-%H%M%S").to_string(),
     )
 }
 
-fn backup_at(account: &Path, stamp: &str) -> io::Result<PathBuf> {
-    let name = format!(".risso-merge-backup-{stamp}");
+fn backup_at(directory: &Path, stamp: &str) -> io::Result<PathBuf> {
+    let name = stamp.to_owned();
     for suffix in 0.. {
-        let path = account.join(if suffix == 0 {
+        let path = directory.join(if suffix == 0 {
             name.clone()
         } else {
             format!("{name}-{suffix}")
@@ -371,12 +472,71 @@ pub fn completed_clashes(home: &Path) -> io::Result<Vec<MergeClash>> {
 }
 
 pub(super) fn report(journal: &Journal, report: &mut MigrationReport) {
-    report.merge_clashes = clashes(&journal.merges);
+    report.merge_clashes = journal
+        .merges
+        .iter()
+        .skip(journal.report_merge_start)
+        .filter_map(|merge| merge.backup.as_ref().map(|backup| (merge, backup)))
+        .map(|(merge, backup)| {
+            let backup = effective_backup(journal, backup);
+            (merge, backup)
+        })
+        .filter(|(_, backup)| real_directory(backup))
+        .flat_map(|(merge, backup)| {
+            merge.clashes.iter().map(move |path| MergeClash {
+                relative_path: path.clone(),
+                backup_path: backup.join(path),
+            })
+        })
+        .collect();
     report.merge_backups = journal
         .merges
         .iter()
-        .filter_map(|merge| merge.backup.clone())
+        .filter_map(|merge| {
+            merge
+                .backup
+                .as_ref()
+                .map(|backup| effective_backup(journal, backup))
+        })
+        .filter(|backup| real_directory(backup))
         .collect();
+}
+
+pub(super) fn run_clashes(journal: &Journal) -> Vec<MergeClash> {
+    let mut result = MigrationReport::default();
+    report(journal, &mut result);
+    result.merge_clashes
+}
+
+pub(super) fn run_backups(journal: &Journal) -> Vec<PathBuf> {
+    journal
+        .merges
+        .iter()
+        .skip(journal.report_merge_start)
+        .filter_map(|merge| {
+            merge
+                .backup
+                .as_ref()
+                .map(|backup| effective_backup(journal, backup))
+        })
+        .filter(|backup| real_directory(backup))
+        .collect()
+}
+
+pub(super) fn run_warnings(journal: &Journal) -> Vec<String> {
+    journal
+        .merges
+        .iter()
+        .skip(journal.report_merge_start)
+        .flat_map(|merge| merge.warnings.iter().cloned())
+        .collect()
+}
+
+fn effective_backup(journal: &Journal, backup: &Path) -> PathBuf {
+    backup.strip_prefix(&journal.from).map_or_else(
+        |_| backup.to_path_buf(),
+        |relative| journal.to.join(relative),
+    )
 }
 
 #[cfg(test)]
@@ -386,12 +546,24 @@ mod tests {
     #[test]
     fn taken_backup_name_gets_a_suffix() {
         let account = tempfile::tempdir().unwrap();
-        let base = backup_at(account.path(), "20261207-120000").unwrap();
+        let directory = account.path().join("merge-backups");
+        fs::create_dir(&directory).unwrap();
+        let base = backup_at(&directory, "20261207-120000").unwrap();
         fs::create_dir(base).unwrap();
         assert!(
-            backup_at(account.path(), "20261207-120000")
+            backup_at(&directory, "20261207-120000")
                 .unwrap()
-                .ends_with(".risso-merge-backup-20261207-120000-1")
+                .ends_with("merge-backups/20261207-120000-1")
         );
+    }
+
+    #[test]
+    fn homes_in_one_account_share_a_device() {
+        let account = tempfile::tempdir().unwrap();
+        let first = account.path().join("first");
+        let second = account.path().join("second");
+        fs::create_dir(&first).unwrap();
+        fs::create_dir(&second).unwrap();
+        assert!(same_device(&first, &second).unwrap());
     }
 }

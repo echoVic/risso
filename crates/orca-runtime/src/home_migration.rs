@@ -178,7 +178,7 @@ impl std::error::Error for MigrationError {
 
 pub type ProcessLister = fn() -> io::Result<Vec<(u32, String)>>;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Journal {
     from: PathBuf,
@@ -187,6 +187,8 @@ struct Journal {
     started_at_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     merges: Vec<merge::JournalMerge>,
+    #[serde(default)]
+    report_merge_start: usize,
 }
 
 #[derive(Serialize)]
@@ -225,6 +227,9 @@ pub fn migration_status_in(
         };
     }
     if !real_directory(&paths.from) {
+        if orca_core::home::is_external_legacy_home(&paths.from, &paths.to) {
+            return MigrationStatus::NotNeeded;
+        }
         return MigrationStatus::NotNeeded;
     }
     let shape = match pending_shape(&paths) {
@@ -415,8 +420,6 @@ fn move_home_after_check(
             if requested == MigrationDirection::Rollback {
                 require_marker(from, step)?;
                 merges = merge::read_completed(from).map_err(|error| step_error(step, error))?;
-            } else if real_directory(from) {
-                merges = merge::read_dismissal(from).map_err(|error| step_error(step, error))?;
             }
             (
                 Journal {
@@ -425,6 +428,7 @@ fn move_home_after_check(
                     direction: requested,
                     started_at_ms: now_ms(),
                     merges,
+                    report_merge_start: 0,
                 },
                 from.clone(),
             )
@@ -442,9 +446,10 @@ fn move_home_after_check(
             on_event,
         )?;
     }
-    on_event(MigrationEvent::StepStarted(step));
     if location != journal.to {
+        on_event(MigrationEvent::StepStarted(step));
         move_directory(&journal)?;
+        on_event(MigrationEvent::StepFinished(step));
     } else if journal.direction == MigrationDirection::Forward
         && let Some(entry) =
             optional(paths.from.symlink_metadata()).map_err(|error| step_error(step, error))?
@@ -452,8 +457,6 @@ fn move_home_after_check(
     {
         return Err(MigrationError::Conflict(paths.from.clone()));
     }
-
-    on_event(MigrationEvent::StepFinished(step));
     let mut report = MigrationReport::default();
     if journal.direction == MigrationDirection::Forward {
         link_legacy(paths, &mut report, on_event);
@@ -466,7 +469,9 @@ fn move_home_after_check(
         on_event,
     )?;
     run_step(MigrationStep::Finish, on_event, |_| finish(&journal))?;
-    merge::report(&journal, &mut report);
+    report.merge_clashes = merge::run_clashes(&journal);
+    report.merge_backups = merge::run_backups(&journal);
+    report.warnings.extend(merge::run_warnings(&journal));
     Ok(report)
 }
 
@@ -515,6 +520,12 @@ fn move_directory(journal: &Journal) -> Result<(), MigrationError> {
         return Err(MigrationError::Conflict(to.clone()));
     }
     // Write the journal before removing the destination link or empty directory.
+    let marker_existed = optional(from.join(HOME_MARKER_FILE).symlink_metadata())
+        .map_err(map_io)?
+        .is_some();
+    if journal.direction == MigrationDirection::Forward {
+        write_private(&from.join(HOME_MARKER_FILE), b"").map_err(map_io)?;
+    }
     write_journal(from, journal).map_err(map_io)?;
     match destination {
         Some(Destination::EmptyDirectory) => fs::remove_dir(to).map_err(map_io)?,
@@ -522,8 +533,11 @@ fn move_directory(journal: &Journal) -> Result<(), MigrationError> {
         None => {}
     }
     if let Err(error) = fs::rename(from, to) {
-        if journal.direction == MigrationDirection::Forward && journal.merges.is_empty() {
+        if journal.direction == MigrationDirection::Forward {
             let _ = fs::remove_file(from.join(JOURNAL_FILE));
+            if !marker_existed {
+                let _ = fs::remove_file(from.join(HOME_MARKER_FILE));
+            }
         }
         return Err(map_io(error));
     }
@@ -625,8 +639,16 @@ fn finish(journal: &Journal) -> io::Result<()> {
         MigrationDirection::Forward => {
             optional(fs::remove_file(journal.to.join(DISMISSED_FILE)))?;
             write_private(&journal.to.join(HOME_MARKER_FILE), b"")?;
+            let mut completed_journal = journal.clone();
+            for merge in &mut completed_journal.merges {
+                if let Some(backup) = &merge.backup
+                    && let Ok(relative) = backup.strip_prefix(&journal.from)
+                {
+                    merge.backup = Some(journal.to.join(relative));
+                }
+            }
             let complete = Marker {
-                journal,
+                journal: &completed_journal,
                 state: "done",
                 migrated_at_ms: now_ms(),
             };
@@ -636,10 +658,18 @@ fn finish(journal: &Journal) -> io::Result<()> {
         MigrationDirection::Rollback => {
             optional(fs::remove_file(marker))?;
             optional(fs::remove_file(journal.to.join(HOME_MARKER_FILE)))?;
+            let mut rollback_journal = journal.clone();
+            for merge in &mut rollback_journal.merges {
+                if let Some(backup) = &merge.backup
+                    && let Ok(relative) = backup.strip_prefix(&journal.from)
+                {
+                    merge.backup = Some(journal.to.join(relative));
+                }
+            }
             let saved = if journal.merges.is_empty() {
                 Vec::new()
             } else {
-                serde_json::to_vec(journal)?
+                serde_json::to_vec(&rollback_journal)?
             };
             write_private(&journal.to.join(DISMISSED_FILE), &saved)?;
             // Keep the journal discoverable until the rollback has finished.

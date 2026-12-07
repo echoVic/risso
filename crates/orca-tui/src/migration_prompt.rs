@@ -251,6 +251,9 @@ fn write_progress(
                 &view.npm_switch,
             )?;
         }
+        if *step == MigrationStep::MoveHome && to.is_dir() && orca_core::home::is_risso_home(to) {
+            continue;
+        }
         write_step(out, step_label(*step), state)?;
     }
     for warning in &view.warnings {
@@ -627,8 +630,27 @@ fn write_quit_outcome(
     rollback: bool,
 ) -> io::Result<()> {
     match result {
-        Ok(_) if rollback => writeln!(out, "Rollback finished."),
-        Ok(_) => writeln!(out, "Migration finished."),
+        Ok(report) if rollback => {
+            writeln!(out, "Rollback finished.")?;
+            for line in clash_lines(account_home, &report.merge_clashes, 20) {
+                writeln!(out, "{line}")?;
+            }
+            for backup in report.merge_backups {
+                writeln!(
+                    out,
+                    "Merge backup left untouched at {}.",
+                    display_path(account_home, &backup)
+                )?;
+            }
+            Ok(())
+        }
+        Ok(report) => {
+            writeln!(out, "Migration finished.")?;
+            for line in clash_lines(account_home, &report.merge_clashes, 20) {
+                writeln!(out, "{line}")?;
+            }
+            Ok(())
+        }
         Err(MigrationError::Running(processes)) => {
             let processes = processes
                 .iter()
@@ -891,11 +913,11 @@ mod tests {
             ),
             (
                 mk_incomplete(MigrationDirection::Forward),
-                "Run `orca migrate` to finish.",
+                "Resolve the error above, then run `orca migrate` to continue.",
             ),
             (
                 mk_incomplete(MigrationDirection::Rollback),
-                "Run `orca migrate --rollback` to finish the rollback.",
+                "Resolve the error above, then run `orca migrate` to continue.",
             ),
         ];
         let error = MigrationError::Io {

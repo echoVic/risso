@@ -29,12 +29,22 @@ const REVIEWED_OPERATION_PATTERNS = new Map([
     "direct_temp_rename",
     String.raw`(?:std::fs::rename|fs::rename)\(\s*&?temp_path\b`,
   ],
+  [
+    "noreplace_rename_primitive",
+    String.raw`(?:SYS_renameat2|renamex_np[\s\S]{0,200}(?:RENAME_EXCL|RENAME_SWAP)|MoveFileExW\()`,
+  ],
 ]);
 const REVIEWED_DEFERRED_OWNERS = new Set([
   "conpty-tui-plan",
   "process-ownership-plan",
   "windows-sandbox-plan",
   "windows-test-portability",
+]);
+const REVIEWED_PLATFORM_OWNER_OPERATIONS = new Map([
+  [
+    "no-replace-rename-native-primitives",
+    ["crates/orca-platform/src/fs/rename.rs", "noreplace_rename_primitive", 3],
+  ],
 ]);
 
 function fail(message) {
@@ -104,9 +114,11 @@ export function validateManifest(manifest) {
   }
   if (
     !Array.isArray(manifest.foundation_exceptions) ||
-    !Array.isArray(manifest.deferred_boundaries)
+    !Array.isArray(manifest.deferred_boundaries) ||
+    !Array.isArray(manifest.platform_owner_operations) ||
+    manifest.platform_owner_operations.length !== REVIEWED_PLATFORM_OWNER_OPERATIONS.size
   ) {
-    fail("foundation_exceptions and deferred_boundaries must be arrays");
+    fail("foundation_exceptions, deferred_boundaries and platform_owner_operations must be arrays");
   }
 
   const operationIds = new Set();
@@ -460,6 +472,32 @@ export function validateCurrentInventory(
       fail(
         `stale inventory for ${operationId} in ${relativePath}: expected ${expected}, found ${observedCount}`,
       );
+    }
+  }
+  const ownerOperations = manifest.platform_owner_operations.map((row) => {
+    if (!Array.isArray(row) || row.length !== 4) {
+      fail("platform_owner_operations row must have 4 columns");
+    }
+    const [id, relativePath, operationId, count] = row;
+    const reviewed = REVIEWED_PLATFORM_OWNER_OPERATIONS.get(id);
+    if (!reviewed || relativePath !== reviewed[0] || operationId !== reviewed[1] || count !== reviewed[2]) {
+      fail(`unreviewed or changed platform owner operation ${id}`);
+    }
+    requireRelativePath(relativePath, `platform owner operation ${id} path`);
+    if (!relativePath.startsWith(`${manifest.platform_owner}/`)) {
+      fail(`platform owner operation ${id} is outside ${manifest.platform_owner}`);
+    }
+    if (!patterns.has(operationId)) fail(`platform owner operation ${id} references unknown operation ${operationId}`);
+    if (!Number.isInteger(count) || count <= 0) fail(`platform owner operation ${id} count must be positive`);
+    return row;
+  });
+  for (const [id, relativePath, operationId, expected] of ownerOperations) {
+    const source = sourceOverrides.has(relativePath)
+      ? sourceOverrides.get(relativePath)
+      : readFileSync(path.join(repoRoot, relativePath), "utf8");
+    const observed = countMatches(source, patterns.get(operationId));
+    if (observed !== expected) {
+      fail(`platform owner operation ${id} count drift: expected ${expected}, found ${observed}`);
     }
   }
   return true;

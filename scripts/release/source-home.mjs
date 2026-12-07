@@ -1,4 +1,4 @@
-import { lstatSync, statSync } from "node:fs";
+import { lstatSync, realpathSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -10,6 +10,13 @@ export function sourceHome(account = os.homedir(), env = process.env) {
   const isFile = (name) => statSync(path.join(current, name), { throwIfNoEntry: false })?.isFile();
   if (statSync(current, { throwIfNoEntry: false })?.isDirectory()
       && (isFile(".risso-home") || isFile("migrated-from-orca.json"))) return current;
-  if (lstatSync(legacy, { throwIfNoEntry: false })?.isDirectory()) return legacy;
+  const legacyMeta = lstatSync(legacy, { throwIfNoEntry: false });
+  if (statSync(legacy, { throwIfNoEntry: false })?.isDirectory()) {
+    if (!legacyMeta.isSymbolicLink()) return legacy;
+    try {
+      if (!statSync(current, { throwIfNoEntry: false })?.isDirectory()
+          || realpathSync(legacy) !== realpathSync(current)) return legacy;
+    } catch {}
+  }
   return current;
 }

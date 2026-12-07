@@ -533,6 +533,24 @@ pub fn check_home_migration_in(
         let home = display_path(account_home, &home);
         return pass_check(HOME_MIGRATION, format!("home {home} (set by {name})"));
     }
+    let legacy = account_home.join(orca_core::brand::LEGACY_HOME_DIR_NAME);
+    let current = account_home.join(orca_core::brand::HOME_DIR_NAME);
+    if legacy
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        && orca_core::home::is_external_legacy_home(&legacy, &current)
+    {
+        let target = legacy
+            .canonicalize()
+            .map(|path| display_path(account_home, &path))
+            .unwrap_or_else(|_| display_path(account_home, &legacy));
+        return pass_check(
+            HOME_MIGRATION,
+            format!(
+                "~/.orca links to {target}; Risso keeps using it. Set RISSO_HOME or move the folder to switch."
+            ),
+        );
+    }
     let home = default_home_in(account_home);
     let paths = default_paths(account_home);
     let mut check = match home_migration::migration_status_in(account_home, env) {

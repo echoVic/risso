@@ -81,6 +81,8 @@ jobs:
           node scripts/validate-windows-platform-boundaries.mjs
           node scripts/test-validate-execution-broker-boundary.mjs
           node scripts/validate-execution-broker-boundary.mjs
+      - name: Validate the PowerShell home resolver
+        run: ./tests/resolve-risso-home.ps1
       - name: Check the full workspace
         run: cargo check --workspace --all-targets --locked
       - name: Run workspace clippy

@@ -22,6 +22,15 @@ try {
         if ((Resolve-RissoHome $account) -ne $risso) { throw "Marker $name did not select Risso" }
         Remove-Item -LiteralPath $marker -Force
     }
+    $external = Join-Path $account 'external-home'
+    New-Item -ItemType Directory -Path $external | Out-Null
+    New-Item -ItemType Junction -Path $orca -Target $external | Out-Null
+    if ((Resolve-RissoHome $account) -ne $orca) { throw 'External Orca junction was ignored' }
+    Remove-Item -LiteralPath $orca -Force
+    New-Item -ItemType Junction -Path $orca -Target $risso | Out-Null
+    New-Item -ItemType File -Path (Join-Path $risso '.risso-home') | Out-Null
+    if ((Resolve-RissoHome $account) -ne $risso) { throw 'Compatibility junction replaced the Risso home' }
+    Remove-Item -LiteralPath (Join-Path $risso '.risso-home') -Force
     Write-Output 'PowerShell home resolution passed'
 } finally {
     $env:RISSO_HOME, $env:ORCA_HOME = $oldRisso, $oldOrca

@@ -51,6 +51,18 @@ fn linux_sensitive_roots_include_both_product_homes_and_the_override() {
     );
 }
 
+#[cfg(test)]
+#[test]
+fn merge_backup_credentials_remain_under_the_denied_risso_home() {
+    let account = tempfile::tempdir().unwrap();
+    let home = account.path().join(".risso");
+    let backup_auth = home.join("merge-backups/20261207-120000/auth.json");
+    std::fs::create_dir_all(backup_auth.parent().unwrap()).unwrap();
+    std::fs::write(&backup_auth, b"secret").unwrap();
+    let denied = linux_sensitive_denied_roots_in(Some(account.path()), None);
+    assert!(denied.iter().any(|root| backup_auth.starts_with(root)));
+}
+
 #[cfg(target_os = "macos")]
 pub mod seatbelt;
 

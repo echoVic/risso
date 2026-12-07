@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local, Utc};
 use orca_core::home::{default_home_in, home_override_with};
@@ -116,6 +116,18 @@ fn run_with_io(
         Pending(paths, _) | Dismissed(paths, _) if !request.rollback => {
             (paths, Operation::Move(Forward))
         }
+        Pending(_paths, home_migration::PendingShape::RissoHome)
+        | Dismissed(_paths, home_migration::PendingShape::RissoHome)
+            if request.rollback =>
+        {
+            writeln!(
+                out,
+                "An older Orca left data in ~/.orca. Run `{}` migrate to merge it into ~/.risso first, then `{}` migrate --rollback to move everything back.",
+                orca_core::brand::launched_command_name(),
+                orca_core::brand::launched_command_name(),
+            )?;
+            return Ok(1);
+        }
         Pending(..) | Dismissed(..) | NotNeeded => {
             let home = default_home_in(account_home);
             if !home.join(MARKER_FILE).is_file() {
@@ -151,11 +163,6 @@ fn run_with_io(
     }
 
     operation.write_plan(account_home, &plan, linked, out)?;
-    if request.dry_run || (!request.yes && !stdin_is_terminal) {
-        for warning in &plan.warnings {
-            writeln!(out, "Warning: {}", display_error(account_home, warning))?;
-        }
-    }
     if request.dry_run {
         return Ok(0);
     }
@@ -182,6 +189,7 @@ fn run_with_io(
         step_number: 0,
         counts: (0, 0),
         step_warned: false,
+        plan_warnings_remaining: plan.warnings.len(),
         stdout_is_terminal: io::stdout().is_terminal(),
         out,
         result: Ok(()),
@@ -265,8 +273,16 @@ impl Operation {
         match self {
             Self::Move(MigrationDirection::Forward) => {
                 6 + plan.merge.as_ref().map_or(0, |merge| merge.remaining_steps)
+                    - u8::from(
+                        plan.merge
+                            .as_ref()
+                            .is_some_and(|merge| merge.winner == MergeWinner::Risso),
+                    )
+                    - u8::from(plan.paths.to.join(home_migration::JOURNAL_FILE).is_file())
             }
-            Self::Move(MigrationDirection::Rollback) => 5,
+            Self::Move(MigrationDirection::Rollback) => {
+                5 - u8::from(plan.paths.to.join(home_migration::JOURNAL_FILE).is_file())
+            }
             Self::Repair => 4,
         }
     }
@@ -345,6 +361,9 @@ impl Operation {
                 writeln!(out)?;
             }
         }
+        for warning in &plan.warnings {
+            writeln!(out, "Warning: {}", display_error(account_home, warning))?;
+        }
         Ok(())
     }
 
@@ -408,6 +427,7 @@ struct Progress<'a> {
     step_number: u8,
     counts: (u64, u64),
     step_warned: bool,
+    plan_warnings_remaining: usize,
     stdout_is_terminal: bool,
     out: &'a mut dyn Write,
     result: io::Result<()>,
@@ -459,6 +479,10 @@ impl Progress<'_> {
                 writeln!(self.out)
             }
             MigrationEvent::Warning { step, message } => {
+                if step == RewriteTaskSessions && self.plan_warnings_remaining > 0 {
+                    self.plan_warnings_remaining -= 1;
+                    return Ok(());
+                }
                 self.step_warned = step == LinkLegacy;
                 writeln!(
                     self.out,
@@ -483,9 +507,20 @@ pub(crate) fn default_paths(account_home: &Path) -> MigrationPaths {
 
 pub fn conflict_message(command: &str, paths: &MigrationPaths) -> String {
     let account = paths.to.parent().unwrap_or_else(|| Path::new("."));
+    let cause = match paths.to.symlink_metadata() {
+        Ok(metadata) if metadata.file_type().is_symlink() => "an unsupported link",
+        Ok(metadata) if metadata.is_file() => "a file",
+        Ok(_) => "an inaccessible directory",
+        Err(_) => "an inaccessible entry",
+    };
     format!(
-        "{} is blocked by a file, an unsupported link, or an inaccessible directory. With Risso closed, clear that obstruction and run `{command} migrate`. Your Orca data is in {}.",
+        "{} is blocked by {cause}. With Risso closed, {} and run `{command} migrate`. Your Orca data is in {}.",
         display_path(account, &paths.to),
+        if cause == "an inaccessible directory" {
+            "fix its permissions"
+        } else {
+            "move the blocking entry to a safe location"
+        },
         display_path(account, &paths.from)
     )
 }
@@ -497,6 +532,21 @@ pub fn failure_guidance(
     error: Option<&MigrationError>,
 ) -> String {
     if let Some(MigrationError::Conflict(path)) = error {
+        if orca_core::home::is_risso_home(&status_paths(status).to)
+            && path == &status_paths(status).from
+        {
+            return format!(
+                "Run `{command} migrate` to merge the older Orca data into ~/.risso before retrying."
+            );
+        }
+        if path == &status_paths(status).to
+            && status_paths(status)
+                .to
+                .symlink_metadata()
+                .is_ok_and(|metadata| metadata.is_dir())
+        {
+            return "Fix the permissions on the Risso home before retrying.".into();
+        }
         return format!(
             "With Risso closed, clear the obstruction at {} before retrying.",
             display_path(account_home, path)
@@ -505,6 +555,11 @@ pub fn failure_guidance(
     if matches!(error, Some(MigrationError::Io { error, .. }) if error.kind() == io::ErrorKind::InvalidData)
     {
         return "Correct the invalid migration data named above before retrying.".into();
+    }
+    if matches!(status, MigrationStatus::Incomplete { .. })
+        && matches!(error, Some(MigrationError::Io { .. }))
+    {
+        return format!("Resolve the error above, then run `{command} migrate` to continue.");
     }
     match status {
         MigrationStatus::Pending(_, _) | MigrationStatus::Dismissed(_, _) => format!(
@@ -515,6 +570,19 @@ pub fn failure_guidance(
         }
         MigrationStatus::Conflict(paths) => conflict_message(command, paths),
         MigrationStatus::NotNeeded => "Resolve the error above before retrying.".into(),
+    }
+}
+
+fn status_paths(status: &MigrationStatus) -> MigrationPaths {
+    match status {
+        MigrationStatus::Pending(paths, _)
+        | MigrationStatus::Dismissed(paths, _)
+        | MigrationStatus::Incomplete { paths, .. }
+        | MigrationStatus::Conflict(paths) => paths.clone(),
+        MigrationStatus::NotNeeded => MigrationPaths {
+            from: PathBuf::new(),
+            to: PathBuf::new(),
+        },
     }
 }
 
@@ -550,6 +618,11 @@ pub(crate) fn incomplete_guidance(
     paths: &MigrationPaths,
     direction: MigrationDirection,
 ) -> String {
+    if orca_core::home::is_risso_home(&paths.to) && paths.from.is_dir() {
+        return format!(
+            "Run `{command} migrate` to merge the older Orca data into ~/.risso before retrying."
+        );
+    }
     if let Some(path) = home_migration::forward_obstruction(paths) {
         let account = paths.to.parent().unwrap_or_else(|| Path::new("."));
         return format!(
@@ -763,6 +836,7 @@ pub(crate) mod tests {
             step_number: 3,
             counts: (0, 0),
             step_warned: false,
+            plan_warnings_remaining: 0,
             stdout_is_terminal: terminal,
             out: &mut out,
             result: Ok(()),
@@ -1018,10 +1092,10 @@ pub(crate) mod tests {
             );
             assert_eq!(code, 0, "{text}");
             if rollback {
-                assert!(text.contains("[5/5] Finish migration… ok"));
+                assert!(text.contains("[4/4] Finish migration… ok"));
                 assert!(home.path().join(".orca").join(DISMISSED_FILE).is_file());
             } else {
-                assert!(text.contains("[6/6] Finish migration… ok"));
+                assert!(text.contains("[5/5] Finish migration… ok"));
                 assert!(home.path().join(".risso").join(MARKER_FILE).is_file());
             }
         }
@@ -1129,7 +1203,9 @@ pub(crate) mod tests {
         let (code, text) = invoke(home.path(), request, cannot_check_processes, false, b"");
         assert_eq!(code, 1);
         assert!(
-            text.contains(&format!("Run `{command} migrate` to finish.")),
+            text.contains(&format!(
+                "Resolve the error above, then run `{command} migrate` to continue."
+            )),
             "{text}"
         );
         assert_eq!(invoke(home.path(), request, no_processes, false, b"").0, 0);
@@ -1141,7 +1217,7 @@ pub(crate) mod tests {
         assert_eq!(code, 1);
         assert!(
             text.contains(&format!(
-                "Run `{command} migrate --rollback` to finish the rollback."
+                "Resolve the error above, then run `{command} migrate` to continue."
             )),
             "{text}"
         );
@@ -1205,6 +1281,32 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn rollback_refuses_case_b_until_the_older_orca_is_merged() {
+        let home = account();
+        let paths = fixture(home.path());
+        crate::home_migration::migrate(&paths, no_processes, &mut |_| {}).unwrap();
+        #[cfg(unix)]
+        fs::remove_file(&paths.from).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.from).unwrap();
+        fs::write(paths.from.join("older-session.jsonl"), b"older").unwrap();
+        let request = MigrateRequest {
+            rollback: true,
+            yes: true,
+            ..Default::default()
+        };
+        let (code, text) = invoke(home.path(), request, unexpected_process_list, false, b"");
+        assert_eq!(code, 1);
+        assert!(
+            text.contains("An older Orca left data in ~/.orca"),
+            "{text}"
+        );
+        assert!(paths.from.join("older-session.jsonl").is_file());
+        assert!(paths.to.join(MARKER_FILE).is_file());
+    }
+
+    #[test]
     fn a_blocked_forward_journal_explains_the_obstruction() {
         let home = account();
         write_journal(home.path(), false);
@@ -1259,7 +1361,8 @@ pub(crate) mod tests {
         for index in 0..22 {
             assert!(
                 output.contains(&format!(
-                    "Clash: clash-{index} saved at {planned}/clash-{index}"
+                    "Clash: clash-{index} saved at ~/.risso/merge-backups/{}/clash-{index}",
+                    planned.rsplit('/').next().unwrap()
                 )),
                 "{output}"
             );

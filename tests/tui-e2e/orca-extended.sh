@@ -28,8 +28,15 @@ resolve_live_home() {
     printf '%s\n' "$override"
   elif [ -d "$current" ] && { [ -f "$current/.risso-home" ] || [ -f "$current/migrated-from-orca.json" ]; }; then
     printf '%s\n' "$current"
-  elif [ -d "$legacy" ] && [ ! -L "$legacy" ]; then
-    printf '%s\n' "$legacy"
+  elif [ -d "$legacy" ]; then
+    local legacy_target current_target
+    legacy_target=$(realpath "$legacy" 2>/dev/null || true)
+    current_target=$(realpath "$current" 2>/dev/null || true)
+    if [ ! -L "$legacy" ] || [ -n "$legacy_target" ] && [ "$legacy_target" != "$current_target" ]; then
+      printf '%s\n' "$legacy"
+    else
+      printf '%s\n' "$current"
+    fi
   else
     printf '%s\n' "$current"
   fi

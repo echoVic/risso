@@ -631,9 +631,18 @@ class OrcaInstalledAgentTests(unittest.TestCase):
             risso.mkdir()
             (risso / "auth.json").write_text('{"DEEPSEEK_API_KEY":"fixture-key"}', encoding="utf-8")
             self.assertEqual(orca_agent._load_api_key(), "fixture-key")
-            legacy = Path(home) / ".orca"
-            legacy.mkdir()
-            (legacy / "auth.json").write_text('{"DEEPSEEK_API_KEY":"legacy-fixture"}', encoding="utf-8")
+            external = Path(home) / "external"
+            external.mkdir()
+            orca = Path(home) / ".orca"
+            os.symlink(external, orca)
+            (external / "auth.json").write_text('{"DEEPSEEK_API_KEY":"external-fixture"}', encoding="utf-8")
+            self.assertEqual(orca_agent._load_api_key(), "external-fixture")
+            orca.unlink()
+            os.symlink(risso, orca)
+            self.assertEqual(orca_agent._load_api_key(), "fixture-key")
+            orca.unlink()
+            orca.mkdir()
+            (orca / "auth.json").write_text('{"DEEPSEEK_API_KEY":"legacy-fixture"}', encoding="utf-8")
             self.assertEqual(orca_agent._load_api_key(), "legacy-fixture")
             for name in (".risso-home", "migrated-from-orca.json"):
                 marker = risso / name
