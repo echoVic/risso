@@ -1116,7 +1116,7 @@ mod tests {
             fs::create_dir(home.join("private")).unwrap();
             fs::write(home.join("private/data"), b"fixture").unwrap();
         }
-        fs::set_permissions(loser_home.join("private"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(loser_home.join("private"), fs::Permissions::from_mode(0o0)).unwrap();
         let journal = serde_json::json!({
             "from": paths.from,
             "to": paths.to,
@@ -1194,7 +1194,7 @@ mod tests {
         let home = account.path().join(".risso");
         fs::create_dir_all(home.join("task-sessions")).unwrap();
         fs::write(home.join(MARKER_FILE), b"{}").unwrap();
-        fs::set_permissions(home.join("task-sessions"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(home.join("task-sessions"), fs::Permissions::from_mode(0o0)).unwrap();
         let (code, text) = run_cli(account.path(), true);
         fs::set_permissions(
             home.join("task-sessions"),
@@ -1222,7 +1222,7 @@ mod tests {
         fs::create_dir_all(home.join("task-sessions")).unwrap();
         fs::write(home.join(MARKER_FILE), b"{}").unwrap();
         fs::write(home.join(HOME_MARKER_FILE), b"").unwrap();
-        fs::set_permissions(home.join("task-sessions"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(home.join("task-sessions"), fs::Permissions::from_mode(0o0)).unwrap();
         let (code, text) = run_cli(account.path(), false);
         fs::set_permissions(
             home.join("task-sessions"),

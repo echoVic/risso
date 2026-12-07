@@ -1112,7 +1112,7 @@ mod tests {
         fs::create_dir_all(paths.from.join("skills/daily-journal")).unwrap();
         fs::create_dir_all(&paths.to).unwrap();
         fs::write(paths.from.join("skills/daily-journal/entry"), b"winner").unwrap();
-        fs::create_dir_all(&paths.to.join("skills")).unwrap();
+        fs::create_dir_all(paths.to.join("skills")).unwrap();
         fs::write(paths.to.join("skills/daily"), b"loser").unwrap();
 
         let report = super::super::migrate(&paths, || Ok(Vec::new()), &mut |_| {}).unwrap();
