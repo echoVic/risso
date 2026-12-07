@@ -503,7 +503,7 @@ mod tests {
         #[cfg(unix)]
         let risso_shapes = risso_shapes.into_iter().chain(["link"]);
         #[cfg(unix)]
-        let legacy_shapes = legacy_shapes.into_iter().chain(["link"]);
+        let legacy_shapes = legacy_shapes.into_iter().chain(["link", "broken"]);
         for current in risso_shapes {
             for old in legacy_shapes.clone() {
                 let account = tempfile::tempdir().unwrap();
@@ -531,6 +531,8 @@ mod tests {
                     "directory" => std::fs::create_dir(&orca).unwrap(),
                     #[cfg(unix)]
                     "link" => fixture_link(external.path(), &orca),
+                    #[cfg(unix)]
+                    "broken" => fixture_link(Path::new("missing-legacy-target"), &orca),
                     _ => {}
                 }
                 let expected = if ["directory", "link"].contains(&old)
@@ -589,6 +591,8 @@ mod tests {
         std::fs::create_dir(&current).unwrap();
         std::os::unix::fs::symlink(external.path(), &legacy).unwrap();
         assert_eq!(default_home_in(account.path()), legacy);
+        assert!(!claim_default_home_in(account.path(), |_| None).unwrap());
+        assert!(!current.join(HOME_MARKER_FILE).exists());
 
         std::fs::write(current.join(HOME_MARKER_FILE), b"").unwrap();
         std::fs::remove_file(&legacy).unwrap();

@@ -187,8 +187,8 @@ struct Journal {
     started_at_ms: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     merges: Vec<merge::JournalMerge>,
-    #[serde(default)]
-    report_merge_start: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    historical_merges: Vec<merge::JournalMerge>,
 }
 
 #[derive(Serialize)]
@@ -417,9 +417,13 @@ fn move_home_after_check(
                 MigrationDirection::Rollback => (&paths.to, &paths.from),
             };
             let mut merges = Vec::new();
+            let mut historical_merges = Vec::new();
             if requested == MigrationDirection::Rollback {
                 require_marker(from, step)?;
                 merges = merge::read_completed(from).map_err(|error| step_error(step, error))?;
+            } else if real_directory(from) {
+                historical_merges =
+                    merge::read_dismissal(from).map_err(|error| step_error(step, error))?;
             }
             (
                 Journal {
@@ -428,7 +432,7 @@ fn move_home_after_check(
                     direction: requested,
                     started_at_ms: now_ms(),
                     merges,
-                    report_merge_start: 0,
+                    historical_merges,
                 },
                 from.clone(),
             )
@@ -647,6 +651,13 @@ fn finish(journal: &Journal) -> io::Result<()> {
                     merge.backup = Some(journal.to.join(relative));
                 }
             }
+            for merge in &mut completed_journal.historical_merges {
+                if let Some(backup) = &merge.backup
+                    && let Ok(relative) = backup.strip_prefix(&journal.from)
+                {
+                    merge.backup = Some(journal.to.join(relative));
+                }
+            }
             let complete = Marker {
                 journal: &completed_journal,
                 state: "done",
@@ -660,6 +671,13 @@ fn finish(journal: &Journal) -> io::Result<()> {
             optional(fs::remove_file(journal.to.join(HOME_MARKER_FILE)))?;
             let mut rollback_journal = journal.clone();
             for merge in &mut rollback_journal.merges {
+                if let Some(backup) = &merge.backup
+                    && let Ok(relative) = backup.strip_prefix(&journal.from)
+                {
+                    merge.backup = Some(journal.to.join(relative));
+                }
+            }
+            for merge in &mut rollback_journal.historical_merges {
                 if let Some(backup) = &merge.backup
                     && let Ok(relative) = backup.strip_prefix(&journal.from)
                 {

@@ -348,6 +348,7 @@ fn a_failed_forward_rename_removes_the_source_journal() {
         ));
         assert!(error.to_string().starts_with("Move home: "));
         assert!(!paths.from.join(JOURNAL_FILE).exists());
+        assert!(!paths.from.join(HOME_MARKER_FILE).exists());
         assert!(matches!(
             (dismissed, migration_status_in(account.path(), &no_env)),
             (false, MigrationStatus::Pending(..)) | (true, MigrationStatus::Dismissed(..))
@@ -890,7 +891,9 @@ fn merge_lists_both_session_indexes_and_preserves_clashes_in_either_direction() 
         assert!(
             check
                 .detail
-                .contains("Clash: nested/common/shared saved at ~/.risso/merge-backups/")
+                .contains("Clash: nested/common/shared saved at ~/.risso/merge-backups/"),
+            "{}",
+            check.detail
         );
         let undone = rollback(account.path(), no_processes, &mut |_| {}).unwrap();
         let restored_backup = paths.from.join("merge-backups");
@@ -910,6 +913,17 @@ fn merge_lists_both_session_indexes_and_preserves_clashes_in_either_direction() 
             check
                 .detail
                 .contains("Clash: nested/common/shared saved at ~/.orca/merge-backups/")
+        );
+        let remigrated = migrate(&paths, no_processes, &mut |_| {}).unwrap();
+        assert!(remigrated.merge_backups.is_empty());
+        let check =
+            orca_runtime::diagnostics::check_home_migration_in(account.path(), &no_env, "orca");
+        assert!(
+            check
+                .detail
+                .contains("Clash: nested/common/shared saved at ~/.risso/merge-backups/"),
+            "{}",
+            check.detail
         );
     }
 }

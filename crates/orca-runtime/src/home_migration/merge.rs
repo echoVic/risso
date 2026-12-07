@@ -164,12 +164,7 @@ pub(super) fn run(
             } else {
                 Vec::new()
             };
-            if !previous.is_empty() {
-                journal.report_merge_start = journal.merges.len() + previous.len();
-            } else if journal.merges.is_empty() {
-                journal.report_merge_start = 0;
-            }
-            journal.merges.extend(previous);
+            journal.historical_merges.extend(previous);
             journal.merges.push(JournalMerge {
                 winner,
                 keep_index,
@@ -438,17 +433,26 @@ pub(super) fn read_dismissal(home: &Path) -> io::Result<Vec<JournalMerge>> {
 
 fn read_history(home: &Path, name: &str) -> io::Result<Vec<JournalMerge>> {
     #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct Saved {
         #[serde(default)]
         merges: Vec<JournalMerge>,
+        #[serde(default)]
+        historical_merges: Vec<JournalMerge>,
     }
     let path = home.join(name);
     if !optional(path.symlink_metadata())?.is_some_and(|entry| entry.is_file()) {
         return Ok(Vec::new());
     }
-    Ok(optional(fs::read(path))?
-        .and_then(|bytes| serde_json::from_slice::<Saved>(&bytes).ok())
-        .map_or_else(Vec::new, |saved| saved.merges))
+    let Some(bytes) = optional(fs::read(path))? else {
+        return Ok(Vec::new());
+    };
+    let Ok(saved) = serde_json::from_slice::<Saved>(&bytes) else {
+        return Ok(Vec::new());
+    };
+    let mut all = saved.merges;
+    all.extend(saved.historical_merges);
+    Ok(all)
 }
 
 fn clashes(merges: &[JournalMerge]) -> Vec<MergeClash> {
@@ -475,7 +479,6 @@ pub(super) fn report(journal: &Journal, report: &mut MigrationReport) {
     report.merge_clashes = journal
         .merges
         .iter()
-        .skip(journal.report_merge_start)
         .filter_map(|merge| merge.backup.as_ref().map(|backup| (merge, backup)))
         .map(|(merge, backup)| {
             let backup = effective_backup(journal, backup);
@@ -512,7 +515,6 @@ pub(super) fn run_backups(journal: &Journal) -> Vec<PathBuf> {
     journal
         .merges
         .iter()
-        .skip(journal.report_merge_start)
         .filter_map(|merge| {
             merge
                 .backup
@@ -527,7 +529,6 @@ pub(super) fn run_warnings(journal: &Journal) -> Vec<String> {
     journal
         .merges
         .iter()
-        .skip(journal.report_merge_start)
         .flat_map(|merge| merge.warnings.iter().cloned())
         .collect()
 }
