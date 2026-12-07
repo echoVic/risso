@@ -679,7 +679,8 @@ pub fn display_path(account_home: &Path, path: &Path) -> String {
         Ok(relative) => format!("~/{}", relative.to_string_lossy().replace('\\', "/")),
         Err(_) => path
             .to_string_lossy()
-            .replace("\\?\\", "")
+            .replace("\\\\?\\UNC\\", "//")
+            .replace("\\\\?\\", "")
             .replace('\\', "/"),
     }
 }
@@ -691,7 +692,8 @@ pub fn display_error(account_home: &Path, error: impl std::fmt::Display) -> Stri
         .to_string()
         .replace(paths.from.to_string_lossy().as_ref(), "~/.orca")
         .replace(paths.to.to_string_lossy().as_ref(), "~/.risso")
-        .replace("\\?\\", "")
+        .replace("\\\\?\\UNC\\", "//")
+        .replace("\\\\?\\", "")
         .replace('\\', "/")
 }
 
