@@ -181,6 +181,7 @@ impl StdioTransport {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        orca_platform::process::remove_launch_marker_env(&mut child_command);
         #[cfg(windows)]
         {
             // Keep the platform loader/runtime contract after clearing the

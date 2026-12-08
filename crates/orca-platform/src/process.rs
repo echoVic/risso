@@ -143,13 +143,27 @@ pub const CREDENTIAL_ENV_VARS: [&str; 4] = [
     "BRAVE_SEARCH_API_KEY",
 ];
 
-/// Removes Orca's credentials from `command`'s environment, whether inherited
-/// or already set on it: agent shells and Orca's helpers never need them. A
-/// caller that does mean to pass one sets it after this call.
+/// Removes Orca's credentials and launch markers from a user-tool command.
+/// A caller that means to pass a credential sets it after this call.
 pub fn remove_credential_env(command: &mut Command) {
     for name in CREDENTIAL_ENV_VARS {
         command.env_remove(name);
     }
+    remove_launch_marker_env(command);
+}
+
+const LAUNCH_MARKER_ENV_VARS: [&str; 2] = ["RISSO_INVOKED_AS", "RISSO_NPM_BRIDGE"];
+
+pub fn remove_launch_marker_env(command: &mut Command) {
+    for name in LAUNCH_MARKER_ENV_VARS {
+        command.env_remove(name);
+    }
+}
+
+pub fn is_launch_marker_env(name: &std::ffi::OsStr) -> bool {
+    LAUNCH_MARKER_ENV_VARS
+        .iter()
+        .any(|marker| name.eq_ignore_ascii_case(marker))
 }
 
 /// Whether `name` is one of Orca's credential variables. Matching ignores

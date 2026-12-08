@@ -889,17 +889,23 @@ fn environment_block(overrides: &BTreeMap<String, Option<String>>) -> Vec<u16> {
 }
 
 /// `inherited` is the environment the child would otherwise get. Orca's own
-/// credentials never pass to it (#178); an override sets exactly what the
-/// caller asked for.
+/// credentials are removed from it (#178). Launch markers are private to the
+/// current launch, including when supplied as an override.
 fn environment_block_from(
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
     overrides: &BTreeMap<String, Option<String>>,
 ) -> Vec<u16> {
     let mut values = inherited
         .into_iter()
-        .filter(|(key, _)| !orca_platform::process::is_credential_env(key))
+        .filter(|(key, _)| {
+            !orca_platform::process::is_credential_env(key)
+                && !orca_platform::process::is_launch_marker_env(key)
+        })
         .collect::<Vec<_>>();
     for (key, value) in overrides {
+        if orca_platform::process::is_launch_marker_env(std::ffi::OsStr::new(key)) {
+            continue;
+        }
         values.retain(|(existing, _)| !existing.to_string_lossy().eq_ignore_ascii_case(key));
         if let Some(value) = value {
             values.push((OsString::from(key), OsString::from(value)));

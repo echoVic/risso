@@ -28,7 +28,8 @@ fn notify_linux(title: &str, message: &str) -> Result<(), String> {
     run(command)
 }
 
-fn run(command: Command) -> Result<(), String> {
+fn run(mut command: Command) -> Result<(), String> {
+    orca_platform::process::remove_launch_marker_env(&mut command);
     let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let broker = ExecutionBroker::with_backend(
         orca_core::capability::EnforcementState::Advisory,
