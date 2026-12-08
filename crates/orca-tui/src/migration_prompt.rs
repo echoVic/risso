@@ -112,7 +112,11 @@ struct ProgressView {
 }
 
 impl ProgressView {
-    fn new(include_npm_switch: bool, steps: Vec<MigrationStep>) -> Self {
+    fn new(
+        include_npm_switch: bool,
+        steps: Vec<MigrationStep>,
+        resume: Option<MigrationDirection>,
+    ) -> Self {
         Self {
             steps: steps
                 .into_iter()
@@ -121,7 +125,7 @@ impl ProgressView {
             include_npm_switch,
             npm_switch: StepState::Waiting,
             warnings: Vec::new(),
-            resume: None,
+            resume,
             quitting: false,
             merge_clashes: Vec::new(),
             merge_backups: Vec::new(),
@@ -281,7 +285,9 @@ fn write_step(out: &mut impl Write, label: &str, state: &StepState) -> io::Resul
         StepState::Failed => "✗",
     };
     write!(out, "\r\n  {marker} {label}")?;
-    if let StepState::Running { done, total } = state {
+    if let StepState::Running { done, total } = state
+        && *total > 0
+    {
         write!(out, "  {}  {done}/{total}", progress_bar(*done, *total, 20))?;
     }
     Ok(())
@@ -289,13 +295,20 @@ fn write_step(out: &mut impl Write, label: &str, state: &StepState) -> io::Resul
 
 fn write_blocked(out: &mut impl Write, processes: &[RunningProcess]) -> io::Result<()> {
     write!(out, "Can't migrate while these are running:")?;
-    for process in processes {
-        write!(out, "\r\n  {}  {}", process.pid, process.name)?;
+    for process in format_running_processes(processes) {
+        write!(out, "\r\n  {process}")?;
     }
     write!(
         out,
         "\r\nQuit them, then press r to retry or l to do it later."
     )
+}
+
+fn format_running_processes(processes: &[RunningProcess]) -> Vec<String> {
+    processes
+        .iter()
+        .map(|process| format!("{}  {}", process.pid, process.name))
+        .collect()
 }
 
 fn write_failed(
@@ -309,6 +322,22 @@ fn write_failed(
         "Migration failed: {}",
         display_migration_error(account_home(from, to), error)
     )
+}
+
+fn plain_key(key: KeyEvent, code: KeyCode) -> bool {
+    key.kind != KeyEventKind::Release && key.modifiers.is_empty() && key.code == code
+}
+
+fn failure_screen_key(key: KeyEvent) -> bool {
+    is_quit_key(key) || plain_key(key, KeyCode::Enter) || plain_key(key, KeyCode::Char('q'))
+}
+
+fn failure_screen_continuation(key: KeyEvent) -> Option<i32> {
+    (plain_key(key, KeyCode::Char('q')) || is_quit_key(key)).then_some(1)
+}
+
+fn blocked_screen_key(key: KeyEvent) -> bool {
+    is_quit_key(key) || plain_key(key, KeyCode::Char('r')) || plain_key(key, KeyCode::Char('l'))
 }
 
 fn progress_bar(done: u64, total: u64, width: usize) -> String {
@@ -393,12 +422,15 @@ fn run_prompt(
     warn: impl FnOnce(io::Error),
 ) -> Option<i32> {
     let result = prompt.enter_raw_mode().and_then(|()| interact(&mut prompt));
-    drop(prompt);
     match result {
         Ok(code) => code,
         Err(error) => {
+            // A worker may still be changing the home after a prompt I/O error.
+            let exit_code = prompt.worker_started.then_some(1);
+            let _ = prompt.leave_raw_mode();
+            drop(prompt);
             warn(error);
-            Some(1)
+            exit_code
         }
     }
 }
@@ -470,18 +502,16 @@ fn interact(
         let preparation = match home_migration::migration_preparation(paths) {
             Ok(preparation) => preparation,
             Err(error) => {
-                let mut view = ProgressView::new(switch_npm, Vec::new());
+                let view = ProgressView::new(switch_npm, Vec::new(), resume);
                 let migration_error = home_migration::plan_error(
                     resume.unwrap_or(MigrationDirection::Forward),
                     error,
                 );
-                view.resume = resume;
                 return wait_after_failure(prompt, paths, &view, &migration_error);
             }
         };
         let planned_backup = preparation.backup;
-        let mut view = ProgressView::new(switch_npm, preparation.steps);
-        view.resume = resume;
+        let mut view = ProgressView::new(switch_npm, preparation.steps, resume);
         view.planned_backup = planned_backup.clone();
         let Some(result) =
             run_migration(prompt, paths, &mut view, planned_backup.as_deref(), list)?
@@ -496,6 +526,7 @@ fn interact(
         view.finish();
         view.planned_backup = None;
         if view.quitting {
+            view.quitting = false;
             let status = home_migration::migration_status_in(account_home(from, to), &|_| None);
             prompt.draw(|out| write_progress(out, from, to, &view))?;
             prompt.leave_raw_mode()?;
@@ -512,14 +543,12 @@ fn interact(
             Ok(report) => {
                 view.merge_clashes = report.merge_clashes;
                 view.merge_backups = report.merge_backups;
-                return finish_migration(prompt, paths, &mut view, app_version);
+                return finish_migration(prompt, paths, &mut view, app_version, run_update);
             }
             Err(MigrationError::Running(processes)) => {
-                let key = prompt.read_key(
-                    |out| write_blocked(out, &processes),
-                    |key| is_quit_key(key) || matches!(key.code, KeyCode::Char('r' | 'l')),
-                )?;
-                if key.code == KeyCode::Char('r') {
+                let key =
+                    prompt.read_key(|out| write_blocked(out, &processes), blocked_screen_key)?;
+                if plain_key(key, KeyCode::Char('r')) {
                     continue;
                 }
                 prompt.leave_raw_mode()?;
@@ -574,14 +603,10 @@ fn wait_after_failure(
                 launched_command_name(),
             )
         },
-        |key| matches!(key.code, KeyCode::Enter | KeyCode::Char('q')),
+        failure_screen_key,
     )?;
     prompt.leave_raw_mode()?;
-    Ok(failure_screen_continuation(key.code))
-}
-
-fn failure_screen_continuation(key: KeyCode) -> Option<i32> {
-    (key == KeyCode::Char('q')).then_some(1)
+    Ok(failure_screen_continuation(key))
 }
 
 fn write_failure_screen(
@@ -685,20 +710,26 @@ fn run_migration(
             );
             let _ = sender.send(WorkerMessage::Finished(result));
         })?;
+    prompt.worker_started = true;
     loop {
-        let timeout = match receiver.try_recv() {
-            Ok(WorkerMessage::Event(event)) => {
-                view.apply(&event);
-                draw(prompt, view)?;
-                Duration::ZERO
+        let mut received_update = false;
+        loop {
+            match receiver.try_recv() {
+                Ok(WorkerMessage::Event(event)) => {
+                    view.apply(&event);
+                    received_update = true;
+                }
+                Ok(WorkerMessage::Finished(result)) => return Ok(Some(result)),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err(io::Error::other("migration worker stopped unexpectedly"));
+                }
             }
-            Ok(WorkerMessage::Finished(result)) => return Ok(Some(result)),
-            Err(mpsc::TryRecvError::Empty) => Duration::from_millis(25),
-            Err(mpsc::TryRecvError::Disconnected) => {
-                return Err(io::Error::other("migration worker stopped unexpectedly"));
-            }
-        };
-        if let Some(event) = (prompt.keys)(Some(timeout))? {
+        }
+        if received_update {
+            draw(prompt, view)?;
+        }
+        if let Some(event) = (prompt.keys)(Some(Duration::from_millis(25)))? {
             match event {
                 Event::Resize(..) => draw(prompt, view)?,
                 Event::Key(key) if is_quit_key(key) => {
@@ -751,14 +782,10 @@ fn write_quit_outcome(
             Ok(())
         }
         Err(MigrationError::Running(processes)) => {
-            let processes = processes
-                .iter()
-                .map(|process| format!("{}  {}", process.pid, process.name))
-                .collect::<Vec<_>>();
             writeln!(
                 out,
                 "Can't migrate while these are running: {}",
-                processes.join(", ")
+                format_running_processes(&processes).join(", ")
             )
         }
         Err(error) => {
@@ -792,6 +819,7 @@ fn finish_migration(
     paths: &MigrationPaths,
     view: &mut ProgressView,
     app_version: &str,
+    run_update: impl FnOnce(&UpdateAction) -> UpdateRunOutcome,
 ) -> io::Result<Option<i32>> {
     let MigrationPaths { from, to } = paths;
     if view.is_rollback() {
@@ -858,6 +886,7 @@ struct Prompt<'a> {
     rows: u16,
     raw_mode: Option<RawModeGuard>,
     terminal: bool,
+    worker_started: bool,
 }
 
 impl<'a> Prompt<'a> {
@@ -873,6 +902,7 @@ impl<'a> Prompt<'a> {
             rows: 0,
             raw_mode: None,
             terminal,
+            worker_started: false,
         }
     }
 
@@ -917,13 +947,14 @@ impl<'a> Prompt<'a> {
     fn draw(&mut self, write_frame: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> io::Result<()> {
         let mut frame = Vec::new();
         write_frame(&mut frame)?;
-        if !self.terminal {
-            frame.extend_from_slice(b"\r\n");
-            return self.out.write_all(&frame);
-        }
         let text = std::str::from_utf8(&frame).map_err(io::Error::other)?;
+        let text = normalize_frame_line_breaks(text);
+        if !self.terminal {
+            self.out.write_all(text.as_bytes())?;
+            return self.out.write_all(b"\r\n");
+        }
         let (columns, _) = terminal::size().unwrap_or((80, 24));
-        let rows = frame_rows(text, columns.max(1).into());
+        let rows = frame_rows(&text, columns.max(1).into());
         let up = self.rows.saturating_sub(1);
         if up > 0 {
             queue!(self.out, cursor::MoveUp(up))?;
@@ -933,7 +964,7 @@ impl<'a> Prompt<'a> {
             cursor::MoveToColumn(0),
             terminal::Clear(terminal::ClearType::FromCursorDown)
         )?;
-        self.out.write_all(&frame)?;
+        self.out.write_all(text.as_bytes())?;
         self.out.flush()?;
         self.rows = u16::try_from(rows).unwrap_or(u16::MAX);
         Ok(())
@@ -944,6 +975,10 @@ fn frame_rows(text: &str, columns: usize) -> usize {
     text.split("\r\n")
         .map(|line| line.width().div_ceil(columns).max(1))
         .sum()
+}
+
+fn normalize_frame_line_breaks(text: &str) -> String {
+    text.replace("\r\n", "\n").replace(['\r', '\n'], "\r\n")
 }
 
 #[cfg(test)]
@@ -1040,10 +1075,14 @@ mod tests {
 
     #[test]
     fn interact_error_drops_the_prompt_before_the_launch_warning() {
-        struct PromptOutput<'a>(&'a Cell<bool>);
+        struct PromptOutput<'a> {
+            dropped: &'a Cell<bool>,
+            on_new_line: &'a Cell<bool>,
+        }
 
         impl Write for PromptOutput<'_> {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.on_new_line.set(bytes.ends_with(b"\r\n"));
                 Ok(bytes.len())
             }
 
@@ -1054,7 +1093,7 @@ mod tests {
 
         impl Drop for PromptOutput<'_> {
             fn drop(&mut self) {
-                self.0.set(true);
+                self.dropped.set(true);
             }
         }
 
@@ -1064,8 +1103,12 @@ mod tests {
             to: account.join(".risso"),
         };
         let dropped = Cell::new(false);
+        let on_new_line = Cell::new(false);
         let prompt = Prompt::new(
-            PromptOutput(&dropped),
+            PromptOutput {
+                dropped: &dropped,
+                on_new_line: &on_new_line,
+            },
             |_| Err(io::Error::other("key source failed")),
             false,
         );
@@ -1089,12 +1132,113 @@ mod tests {
                     dropped.get(),
                     "the prompt is still alive during the warning"
                 );
+                assert!(on_new_line.get(), "the warning would append to the prompt");
                 assert_eq!(error.to_string(), "key source failed");
                 warned = true;
             },
         );
-        assert_eq!(outcome, Some(1));
+        assert_eq!(outcome, None);
         assert!(warned);
+    }
+
+    #[test]
+    fn failed_screen_error_names_the_step_and_path() {
+        let account = Path::new("/account");
+        let from = account.join(".orca");
+        let to = account.join(".risso");
+        let error = MigrationError::PathIo {
+            step: MigrationStep::MoveHome,
+            path: to.join("config.toml"),
+            error: io::Error::other("fixture failure"),
+        };
+        let mut output = Vec::new();
+        write_failed(&mut output, &error, &from, &to).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Migration failed: Move home at ~/.risso/config.toml: fixture failure"
+        );
+    }
+
+    #[test]
+    fn finish_screen_prefers_the_running_app_version_and_shows_done() {
+        let account = Path::new("fixture");
+        let paths = MigrationPaths {
+            from: account.join(".orca"),
+            to: account.join(".risso"),
+        };
+        for switch_npm in [false, true] {
+            let mut output = Vec::new();
+            let mut prompt = Prompt::new(
+                &mut output,
+                |_| Ok(Some(Event::Key(key(KeyCode::Enter)))),
+                false,
+            );
+            let mut view = ProgressView::new(switch_npm, vec![MigrationStep::Finish], None);
+            let result = finish_migration(&mut prompt, &paths, &mut view, "0.6.7", |action| {
+                assert!(switch_npm);
+                assert_eq!(
+                    *action,
+                    UpdateAction::SwitchNpmPackage {
+                        version: "0.6.7".into()
+                    }
+                );
+                UpdateRunOutcome::Updated
+            });
+            assert_eq!(result.unwrap(), switch_npm.then_some(0));
+            drop(prompt);
+            let expected = if switch_npm {
+                "Done. Start Risso with `risso`."
+            } else {
+                "Done. Press Enter to start Risso."
+            };
+            assert!(
+                String::from_utf8(output)
+                    .unwrap()
+                    .lines()
+                    .any(|line| line == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn read_key_ignores_release_events() {
+        let mut events = [
+            Event::Key(KeyEvent::new_with_kind(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            )),
+            Event::Key(key(KeyCode::Enter)),
+        ]
+        .into_iter();
+        let mut prompt = Prompt::new(
+            io::sink(),
+            |_| {
+                events
+                    .next()
+                    .map(Some)
+                    .ok_or_else(|| io::Error::other("missing press"))
+            },
+            false,
+        );
+        assert_eq!(
+            prompt.read_key(|_| Ok(()), |_| true).unwrap().kind,
+            KeyEventKind::Press
+        );
+    }
+
+    #[test]
+    fn failed_screen_quit_keys_ignore_modifiers_except_ctrl_c_and_ctrl_d() {
+        assert_eq!(
+            failure_screen_continuation(key(KeyCode::Char('q'))),
+            Some(1)
+        );
+        assert_eq!(failure_screen_continuation(ctrl('c')), Some(1));
+        assert_eq!(failure_screen_continuation(ctrl('d')), Some(1));
+        assert_eq!(failure_screen_continuation(key(KeyCode::Enter)), None);
+        assert!(!failure_screen_key(ctrl('q')));
+        assert!(!blocked_screen_key(ctrl('l')));
+        assert!(blocked_screen_key(key(KeyCode::Char('l'))));
     }
 
     #[cfg(unix)]
@@ -1368,7 +1512,9 @@ mod tests {
         assert_eq!(result, Some(QUIT));
         assert!(quit_sent);
         let text = String::from_utf8(output).unwrap();
-        let (before, final_frame) = text.rsplit_once("Finishing the migration").unwrap();
+        let (before, final_frame) = text.rsplit_once("Finishing the migration\r\n").unwrap();
+        assert!(before.contains(QUITTING), "{text}");
+        assert!(!final_frame.contains("Press Ctrl+C again"), "{final_frame}");
         assert!(
             before.contains("Back up remaining entries in ~/.risso/merge-backups/"),
             "{text}"
@@ -1478,7 +1624,7 @@ mod tests {
             to: account.join(".risso"),
         };
         let backup = paths.to.join("merge-backups").join("20261208-120000");
-        let mut view = ProgressView::new(false, Vec::new());
+        let mut view = ProgressView::new(false, Vec::new(), None);
         view.planned_backup = Some(backup.clone());
         let mut before = Vec::new();
         write_progress(&mut before, &paths.from, &paths.to, &view).unwrap();
@@ -1508,8 +1654,7 @@ mod tests {
             "{after}"
         );
 
-        let mut rollback = ProgressView::new(false, Vec::new());
-        rollback.resume = Some(MigrationDirection::Rollback);
+        let mut rollback = ProgressView::new(false, Vec::new(), Some(MigrationDirection::Rollback));
         rollback.planned_backup = Some(backup);
         let mut rollback_text = Vec::new();
         write_progress(&mut rollback_text, &paths.from, &paths.to, &rollback).unwrap();
@@ -1649,10 +1794,11 @@ mod tests {
         };
         for (status, guidance) in cases {
             let mut out = Vec::new();
-            let mut view = ProgressView::new(false, test_steps(MigrationDirection::Forward));
-            if let MigrationStatus::Incomplete { direction, .. } = &status {
-                view.resume = Some(*direction);
-            }
+            let resume = match &status {
+                MigrationStatus::Incomplete { direction, .. } => Some(*direction),
+                _ => None,
+            };
+            let view = ProgressView::new(false, test_steps(MigrationDirection::Forward), resume);
             write_failure_screen(
                 &mut out,
                 &paths,
@@ -1700,7 +1846,7 @@ mod tests {
 
     #[test]
     fn progress_view_follows_events() {
-        let mut view = ProgressView::new(false, test_steps(MigrationDirection::Forward));
+        let mut view = ProgressView::new(false, test_steps(MigrationDirection::Forward), None);
         view.apply(&MigrationEvent::StepStarted(MigrationStep::CheckProcesses));
         view.apply(&MigrationEvent::StepFinished(MigrationStep::CheckProcesses));
         view.apply(&MigrationEvent::StepStarted(
@@ -1722,8 +1868,23 @@ mod tests {
     }
 
     #[test]
+    fn running_steps_without_counts_show_only_the_step_and_marker() {
+        let mut output = Vec::new();
+        write_step(
+            &mut output,
+            "Check processes",
+            &StepState::Running { done: 0, total: 0 },
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "\r\n  ▸ Check processes"
+        );
+    }
+
+    #[test]
     fn npm_switch_row_only_for_bridge_installs() {
-        let view = ProgressView::new(true, test_steps(MigrationDirection::Forward));
+        let view = ProgressView::new(true, test_steps(MigrationDirection::Forward), None);
         let mut out = Vec::new();
         write_progress(&mut out, Path::new("~/.orca"), Path::new("~/.risso"), &view).unwrap();
         let text = String::from_utf8(out).unwrap();
@@ -1757,12 +1918,16 @@ mod tests {
 
     #[test]
     fn completed_checklist_marks_unstarted_and_failed_steps() {
-        let account_home = Path::new("/account");
-        let from = account_home.join(".orca");
-        let to = account_home.join(".risso");
-        let account_home_display = account_home.display().to_string();
-        let mut view = ProgressView::new(false, test_steps(MigrationDirection::Forward));
-        view.resume = Some(MigrationDirection::Forward);
+        // Build paths with join and display so this test uses the native separators on Windows.
+        let account = Path::new("/account");
+        let from = account.join(".orca");
+        let to = account.join(".risso");
+        let account_display = account.display().to_string();
+        let mut view = ProgressView::new(
+            false,
+            test_steps(MigrationDirection::Forward),
+            Some(MigrationDirection::Forward),
+        );
         view.apply(&MigrationEvent::StepStarted(MigrationStep::LinkLegacy));
         view.apply(&MigrationEvent::Warning {
             step: MigrationStep::LinkLegacy,
@@ -1777,15 +1942,18 @@ mod tests {
         assert!(text.contains("- Move home"));
         assert!(text.contains("✗ Link legacy home"));
         assert!(text.contains("Warning: could not link ~/.orca to ~/.risso"));
-        assert!(!text.contains(account_home_display.as_str()));
+        assert!(!text.contains(account_display.as_str()));
         assert!(!text.contains("0/0"));
         assert!(!text.replace("\r\n", "").contains('\n'));
     }
 
     #[test]
     fn rollback_checklist_uses_the_recorded_direction() {
-        let mut view = ProgressView::new(false, test_steps(MigrationDirection::Rollback));
-        view.resume = Some(MigrationDirection::Rollback);
+        let view = ProgressView::new(
+            false,
+            test_steps(MigrationDirection::Rollback),
+            Some(MigrationDirection::Rollback),
+        );
         let mut out = Vec::new();
         write_progress(&mut out, Path::new("~/.orca"), Path::new("~/.risso"), &view).unwrap();
         let text = String::from_utf8(out).unwrap();
@@ -1800,5 +1968,14 @@ mod tests {
     fn wrapped_frame_rows_include_blank_lines_and_wide_characters() {
         assert_eq!(frame_rows("✓ row\r\n\r\n界界界", 4), 5);
         assert_eq!(frame_rows("abcd\r\nabcd", 4), 2);
+        let mut output = Vec::new();
+        let mut prompt = Prompt::new(&mut output, |_| Ok(None), false);
+        prompt
+            .draw(|out| write!(out, "first\r\nsecond\nthird\rfourth"))
+            .unwrap();
+        drop(prompt);
+        let normalized = String::from_utf8(output).unwrap();
+        assert_eq!(normalized, "first\r\nsecond\r\nthird\r\nfourth\r\n");
+        assert_eq!(frame_rows(normalized.trim_end_matches("\r\n"), 80), 4);
     }
 }
