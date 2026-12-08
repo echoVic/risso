@@ -238,10 +238,13 @@ mod unix_walk {
         Ok(unsafe { stat.assume_init() })
     }
     fn same_identity(a: &libc::stat, b: &libc::stat) -> bool {
-        a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_mode == b.st_mode
+        a.st_dev == b.st_dev
+            && a.st_ino == b.st_ino
+            && a.st_mode & libc::S_IFMT == b.st_mode & libc::S_IFMT
     }
     fn unchanged(a: &libc::stat, b: &libc::stat) -> bool {
         same_identity(a, b)
+            && a.st_mode == b.st_mode
             && a.st_size == b.st_size
             && a.st_mtime == b.st_mtime
             && a.st_mtime_nsec == b.st_mtime_nsec
@@ -276,6 +279,15 @@ mod unix_walk {
     }
 
     pub(super) fn capture(snapshot: &mut Snapshot, root: &Path, budget: Duration) {
+        capture_with(snapshot, root, budget, |_| {});
+    }
+
+    fn capture_with(
+        snapshot: &mut Snapshot,
+        root: &Path,
+        budget: Duration,
+        mut before_open: impl FnMut(&CStr),
+    ) {
         let started = Instant::now();
         let result = (|| -> io::Result<()> {
             let expected = std::fs::symlink_metadata(root)?;
@@ -299,7 +311,15 @@ mod unix_walk {
                 if let Component::Normal(name) = component {
                     let name = CString::new(name.as_bytes())?;
                     let before = stat_at(file.as_raw_fd(), &name)?;
-                    file = open_checked(file.as_raw_fd(), &name, &before, true)?;
+                    before_open(&name);
+                    file = open_at(file.as_raw_fd(), &name, true)?;
+                    // Ancestors only lead to the workspace handle. Their own
+                    // contents can change while that identity stays pinned.
+                    if !same_identity(&before, &stat_fd(file.as_raw_fd())?) {
+                        return Err(io::Error::other(
+                            "workspace ancestor replaced while opening",
+                        ));
+                    }
                 }
             }
             let before = stat_fd(file.as_raw_fd())?;
@@ -456,6 +476,58 @@ mod unix_walk {
     #[cfg(test)]
     mod tests {
         use super::*;
+        #[test]
+        fn ancestor_sibling_churn_keeps_observation_complete() {
+            let fixture = tempfile::tempdir().unwrap();
+            let ancestor = fixture.path().join("observation-test-ancestor");
+            let root = ancestor.join("workspace");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("file"), "inside").unwrap();
+            let mut snapshot = Snapshot::default();
+            capture_with(&mut snapshot, &root, Duration::from_secs(10), |name| {
+                if name == c"observation-test-ancestor" {
+                    std::fs::create_dir(ancestor.join("sibling")).unwrap();
+                    File::open(&ancestor)
+                        .unwrap()
+                        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                        .unwrap();
+                }
+            });
+            assert!(ancestor.join("sibling").is_dir());
+            assert!(
+                snapshot.limitations.is_empty(),
+                "{:?}",
+                snapshot.limitations
+            );
+            assert!(snapshot.files.contains_key("file"));
+        }
+
+        #[test]
+        fn replaced_ancestor_cannot_redirect_observation() {
+            let fixture = tempfile::tempdir().unwrap();
+            let ancestor = fixture.path().join("observation-test-ancestor");
+            let root = ancestor.join("workspace");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("file"), "inside").unwrap();
+            let mut snapshot = Snapshot::default();
+            capture_with(&mut snapshot, &root, Duration::from_secs(10), |name| {
+                if name == c"observation-test-ancestor" {
+                    let old = fixture.path().join("old");
+                    std::fs::rename(&ancestor, &old).unwrap();
+                    std::fs::create_dir(&ancestor).unwrap();
+                    // Preserve the workspace inode so only the ancestor check
+                    // can detect the replacement.
+                    std::fs::rename(old.join("workspace"), &root).unwrap();
+                }
+            });
+            assert!(snapshot.files.is_empty());
+            assert!(
+                snapshot
+                    .limitations
+                    .contains("read_error_or_concurrent_change")
+            );
+        }
+
         #[test]
         fn rejects_directory_replacement_between_stat_and_open() {
             let workspace = tempfile::tempdir().unwrap();
@@ -667,7 +739,7 @@ mod tests {
         std::fs::write(outside.path().join("outside-only"), "outside").unwrap();
         std::os::unix::fs::symlink(outside.path(), &spare).unwrap();
         let before = Snapshot::capture(workspace.path());
-        assert!(before.limitations.is_empty());
+        assert!(before.limitations.is_empty(), "{:?}", before.limitations);
         let nested = std::ffi::CString::new(nested.as_os_str().as_encoded_bytes()).unwrap();
         let spare = std::ffi::CString::new(spare.as_os_str().as_encoded_bytes()).unwrap();
         let stop = Arc::new(AtomicBool::new(false));

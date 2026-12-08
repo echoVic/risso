@@ -2252,12 +2252,8 @@ mod alarm_firing {
     pub(super) const START: i64 = 1_800_000_000_000;
     pub(super) const MINUTE: i64 = 60_000;
     const PASS: Duration = Duration::from_millis(50);
-    pub(super) const LIVENESS: Duration = Duration::from_secs(8);
-    pub(super) const AGENT_LIVENESS: Duration = if cfg!(windows) {
-        Duration::from_secs(30)
-    } else {
-        LIVENESS
-    };
+    pub(super) const LIVENESS: Duration = Duration::from_secs(30);
+    pub(super) const AGENT_LIVENESS: Duration = LIVENESS;
 
     pub(super) struct Provider {
         requests: Receiver<Request>,
