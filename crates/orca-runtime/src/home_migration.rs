@@ -1326,7 +1326,31 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn incomplete_merge_with_private_subdirectory(winner: merge::MergeWinner) -> tempfile::TempDir {
+    struct PermissionRestoredTempDir {
+        restore: Vec<PathBuf>,
+        account: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl PermissionRestoredTempDir {
+        fn path(&self) -> &Path {
+            self.account.path()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for PermissionRestoredTempDir {
+        fn drop(&mut self) {
+            for path in &self.restore {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn incomplete_merge_with_private_subdirectory(
+        winner: merge::MergeWinner,
+    ) -> PermissionRestoredTempDir {
         use std::os::unix::fs::PermissionsExt;
 
         let account = account();
@@ -1363,7 +1387,10 @@ mod tests {
             }]
         });
         fs::write(location.join(JOURNAL_FILE), journal.to_string()).unwrap();
-        account
+        PermissionRestoredTempDir {
+            restore: vec![loser_home.join("private")],
+            account,
+        }
     }
 
     #[cfg(unix)]

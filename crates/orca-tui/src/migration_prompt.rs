@@ -450,8 +450,11 @@ fn interact(
             }
             Some(OfferChoice::DontAskAgain) => {
                 prompt.leave_raw_mode()?;
-                if let Err(error) = home_migration::dismiss(paths) {
-                    eprintln!("warning: {}", display_error(account_home(from, to), error));
+                if let Err(_error) = home_migration::dismiss(paths) {
+                    eprintln!(
+                        "warning: {}",
+                        dismissal_warning(account_home(from, to), from)
+                    );
                 }
                 return Ok(None);
             }
@@ -490,6 +493,7 @@ fn interact(
         view.finish();
         view.planned_backup = None;
         if view.quitting {
+            let status = home_migration::migration_status_in(account_home(from, to), &|_| None);
             prompt.draw(|out| write_progress(out, from, to, &view))?;
             prompt.leave_raw_mode()?;
             write_quit_outcome(
@@ -497,6 +501,7 @@ fn interact(
                 result,
                 account_home(from, to),
                 view.is_rollback(),
+                &status,
             )?;
             return Ok(Some(QUIT));
         }
@@ -520,6 +525,13 @@ fn interact(
             Err(error) => return wait_after_failure(prompt, paths, &view, &error),
         }
     }
+}
+
+fn dismissal_warning(account_home: &Path, home: &Path) -> String {
+    format!(
+        "Risso couldn't save the \"Don't ask again\" choice because {} refused the write. The prompt will show again at the next launch.",
+        display_path(account_home, home)
+    )
 }
 
 fn wait_after_failure(
@@ -693,6 +705,7 @@ fn write_quit_outcome(
     result: MigrationResult,
     account_home: &Path,
     rollback: bool,
+    status: &MigrationStatus,
 ) -> io::Result<()> {
     match result {
         Ok(report) if rollback => {
@@ -734,11 +747,29 @@ fn write_quit_outcome(
                 processes.join(", ")
             )
         }
-        Err(error) => writeln!(
-            out,
-            "Migration failed: {}",
-            display_migration_error(account_home, &error)
-        ),
+        Err(error) => {
+            writeln!(
+                out,
+                "Migration failed: {}",
+                display_migration_error(account_home, &error)
+            )?;
+            let direction = if rollback {
+                MigrationDirection::Rollback
+            } else {
+                MigrationDirection::Forward
+            };
+            writeln!(
+                out,
+                "{}",
+                failure_guidance(
+                    launched_command_name(),
+                    account_home,
+                    status,
+                    direction,
+                    Some(&error),
+                )
+            )
+        }
     }
 }
 
@@ -902,6 +933,7 @@ fn frame_rows(text: &str, columns: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::ffi::CString;
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -916,6 +948,12 @@ mod tests {
 
     fn ctrl(character: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(character), KeyModifiers::CONTROL)
+    }
+
+    #[cfg(unix)]
+    fn set_mode(path: &Path, mode: u32) {
+        let path = CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::chmod(path.as_ptr(), mode) }, 0);
     }
 
     fn test_steps(direction: MigrationDirection) -> Vec<MigrationStep> {
@@ -1001,6 +1039,97 @@ mod tests {
         );
         assert_eq!(outcome, Some(1));
         assert!(warned);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dont_ask_again_warning_names_the_refusing_home_and_future_prompt() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths {
+            from: account.path().join(".orca"),
+            to: account.path().join(".risso"),
+        };
+        fs::create_dir(&paths.from).unwrap();
+        set_mode(&paths.from, 0o555);
+        let error = orca_runtime::home_migration::dismiss(&paths).unwrap_err();
+        set_mode(&paths.from, 0o700);
+        let warning = dismissal_warning(account.path(), &paths.from);
+        assert_eq!(
+            warning,
+            "Risso couldn't save the \"Don't ask again\" choice because ~/.orca refused the write. The prompt will show again at the next launch."
+        );
+        assert!(!warning.contains("Plan migration"));
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn quit_outcome_permission_error_includes_recovery_guidance() {
+        let account = Path::new("/account");
+        let paths = MigrationPaths {
+            from: account.join(".orca"),
+            to: account.join(".risso"),
+        };
+        let status = MigrationStatus::NotNeeded;
+        let error = MigrationError::PathIo {
+            step: MigrationStep::MoveHome,
+            path: paths.to,
+            error: io::Error::new(io::ErrorKind::PermissionDenied, "permission denied"),
+        };
+        let mut output = Vec::new();
+        write_quit_outcome(&mut output, Err(error), account, true, &status).unwrap();
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Migration failed: Move home at ~/.risso: permission denied\nFix the permissions of ~/.risso, then run `risso migrate --rollback`.\n"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quit_outcome_windows_access_denied_includes_combined_guidance() {
+        let account = Path::new(r"C:\account");
+        let status = MigrationStatus::Incomplete {
+            paths: MigrationPaths::in_account(account),
+            direction: MigrationDirection::Forward,
+        };
+        let raw = io::Error::from_raw_os_error(5);
+        let error = MigrationError::PathIo {
+            step: MigrationStep::MoveHome,
+            path: account.join(".risso"),
+            error: io::Error::new(
+                raw.kind(),
+                orca_platform::PlatformError::io("write journal", raw),
+            ),
+        };
+        let mut output = Vec::new();
+        write_quit_outcome(&mut output, Err(error), account, false, &status).unwrap();
+        let command = launched_command_name();
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .ends_with(&format!("Close programs that use files in the Orca or Risso home, or fix the permissions of ~/.risso, then run `{command} migrate` to continue.\n")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quit_outcome_windows_sharing_violation_only_advises_closing_programs() {
+        let account = Path::new(r"C:\account");
+        let status = MigrationStatus::Incomplete {
+            paths: MigrationPaths::in_account(account),
+            direction: MigrationDirection::Forward,
+        };
+        let error = MigrationError::PathIo {
+            step: MigrationStep::MoveHome,
+            path: account.join(".risso"),
+            error: io::Error::from_raw_os_error(32),
+        };
+        let mut output = Vec::new();
+        write_quit_outcome(&mut output, Err(error), account, false, &status).unwrap();
+        let command = launched_command_name();
+        assert!(String::from_utf8(output)
+            .unwrap()
+            .ends_with(&format!("Close programs that use files in the Orca or Risso home, then run `{command} migrate` to continue.\n")));
     }
 
     fn resumed_merge_fixture(account: &Path) -> MigrationPaths {

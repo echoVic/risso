@@ -252,7 +252,10 @@ fn run_with_volume_check(
                         error: cross_device_error(),
                     });
                 }
-                return Err(path_io(prepare, loser, error));
+                let path = read_only_parent(&probe, &error)
+                    .or_else(|| read_only_parent(&probe_target, &error))
+                    .unwrap_or(loser);
+                return Err(path_io(prepare, path, error));
             }
             fs::remove_file(&probe_target).map_err(|error| path_io(prepare, home, error))?;
             let keep_index = both_indexes(home, loser);
@@ -834,12 +837,18 @@ fn create_directory_like(source: &Path, target: &Path) -> io::Result<()> {
         & 0o7777;
     let mut builder = fs::DirBuilder::new();
     builder.mode(mode);
-    builder.create(target).map_err(at_path(MergeHomes, target))
+    builder.create(target).map_err(|error| {
+        let path = read_only_parent(target, &error).unwrap_or(target);
+        at_path(MergeHomes, path)(error)
+    })
 }
 
 #[cfg(not(unix))]
 fn create_directory_like(_source: &Path, target: &Path) -> io::Result<()> {
-    fs::create_dir(target).map_err(at_path(MergeHomes, target))
+    fs::create_dir(target).map_err(|error| {
+        let path = read_only_parent(target, &error).unwrap_or(target);
+        at_path(MergeHomes, path)(error)
+    })
 }
 
 fn winner_has_companions(base: &Path) -> io::Result<bool> {
@@ -875,7 +884,10 @@ fn ensure_backup_directory(directory: &Path) -> io::Result<()> {
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists && real_directory(directory) => {
             Ok(())
         }
-        Err(error) => Err(at_path(BackupMerge, directory)(error)),
+        Err(error) => {
+            let path = read_only_parent(directory, &error).unwrap_or(directory);
+            Err(at_path(BackupMerge, path)(error))
+        }
     }
 }
 
@@ -1060,6 +1072,9 @@ fn effective_backup(journal: &Journal, backup: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn taken_backup_name_gets_a_suffix() {
@@ -1407,8 +1422,6 @@ mod tests {
     fn directory_permissions_are_applied_at_creation_time() {
         const CHILD_ENV: &str = "RISSO_TEST_DIRECTORY_MODE_CHILD";
         if std::env::var_os(CHILD_ENV).is_some() {
-            use std::os::unix::fs::PermissionsExt;
-
             let account = tempfile::tempdir().unwrap();
             let source = account.path().join("source");
             let target_parent = account.path().join("target");
@@ -1529,6 +1542,113 @@ mod tests {
         );
         assert_eq!(fs::read_dir(&paths.to).unwrap().count(), 1);
         assert!(journal.merges.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_probe_rename_names_whichever_home_is_read_only() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        for (winner, read_only_home) in [
+            (MergeWinner::Orca, "~/.orca"),
+            (MergeWinner::Risso, "~/.risso"),
+        ] {
+            let account = tempfile::tempdir().unwrap();
+            let paths = MigrationPaths::in_account(account.path());
+            fs::create_dir(&paths.from).unwrap();
+            fs::create_dir(&paths.to).unwrap();
+            if winner == MergeWinner::Risso {
+                fs::write(paths.to.join(HOME_MARKER_FILE), b"").unwrap();
+            }
+            fs::write(winner.homes(&paths).0.join("winner"), b"winner").unwrap();
+            fs::write(winner.homes(&paths).1.join("loser"), b"loser").unwrap();
+            let read_only = winner.homes(&paths).0.to_path_buf();
+            fs::set_permissions(&read_only, fs::Permissions::from_mode(0o555)).unwrap();
+
+            let mut journal = Journal {
+                from: paths.from.clone(),
+                to: paths.to.clone(),
+                direction: MigrationDirection::Forward,
+                started_at_ms: 0,
+                merges: Vec::new(),
+                historical_merges: Vec::new(),
+            };
+            let error = run_with_volume_check(
+                &paths,
+                &mut journal,
+                &mut winner.homes(&paths).0.to_path_buf(),
+                None,
+                &mut |_| panic!("merge started"),
+                |_, _| Ok(true),
+                |_, _| {
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "rename denied",
+                    ))
+                },
+            )
+            .unwrap_err();
+            fs::set_permissions(&read_only, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let text = crate::command::migrate::display_migration_error(account.path(), &error);
+            assert!(text.contains(read_only_home), "{text}");
+            assert!(!text.contains(PROBE_PREFIX), "{text}");
+            let status = super::super::migration_status_in(account.path(), &|_| None);
+            let advice = crate::command::migrate::failure_guidance(
+                "risso",
+                account.path(),
+                &status,
+                MigrationDirection::Forward,
+                Some(&error),
+            );
+            assert_eq!(
+                advice,
+                format!("Fix the permissions of {read_only_home}, then run `risso migrate`.")
+            );
+            assert!(!advice.contains(PROBE_PREFIX), "{advice}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_creation_errors_name_the_read_only_parent() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = tempfile::tempdir().unwrap();
+        let source = account.path().join("source");
+        let parent = account.path().join("target");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+        let error = create_directory_like(&source, &parent.join("created")).unwrap_err();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = step_error(MigrationStep::MergeHomes, error);
+        assert!(
+            matches!(&error, MigrationError::PathIo { path, .. } if path == &parent),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn backup_directory_errors_name_the_read_only_parent() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = tempfile::tempdir().unwrap();
+        let parent = account.path().join("home");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+        let directory = parent.join("merge-backups");
+        let error = ensure_backup_directory(&directory).unwrap_err();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = step_error(MigrationStep::BackupMerge, error);
+        assert!(
+            matches!(&error, MigrationError::PathIo { path, .. } if path == &parent),
+            "{error}"
+        );
     }
 
     #[test]
