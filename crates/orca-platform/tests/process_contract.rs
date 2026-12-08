@@ -358,3 +358,158 @@ impl ChildWaitTimeout for std::process::Child {
         }
     }
 }
+
+#[cfg(windows)]
+mod windows_handle_inheritance {
+    use std::io::{Read, Write};
+    use std::os::windows::io::AsRawHandle;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use orca_platform::process::{
+        ProcessJob, ProcessStdio, clear_current_process_std_handle_inheritance,
+        read_child_pipe_interruptibly,
+    };
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+    fn helper(role: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "windows_handle_inheritance::fixture",
+            "--nocapture",
+        ]);
+        command.env("RISSO_PROCESS_CONTRACT_ROLE", role);
+        command
+    }
+
+    #[test]
+    fn fixture() {
+        match std::env::var("RISSO_PROCESS_CONTRACT_ROLE").as_deref() {
+            Ok("block") => {
+                std::io::stdout().write_all(b"fixture ready\n").unwrap();
+                let _ = std::io::stdin().read(&mut [0]).unwrap();
+            }
+            Ok("inherit") => {
+                clear_current_process_std_handle_inheritance().unwrap();
+                let status = helper("echo").stdout(Stdio::inherit()).status().unwrap();
+                assert!(status.success());
+            }
+            Ok("echo") => std::io::stdout()
+                .write_all(b"explicit stdout works\n")
+                .unwrap(),
+            Ok("hold") => {
+                let marker = std::env::var_os("RISSO_PROCESS_CONTRACT_RELEASE").unwrap();
+                let ready = std::path::PathBuf::from(&marker).with_extension("ready");
+                std::fs::write(ready, b"ready").unwrap();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !std::path::Path::new(&marker).exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Ok("redirect") => {
+                clear_current_process_std_handle_inheritance().unwrap();
+                let marker = std::env::var_os("RISSO_PROCESS_CONTRACT_RELEASE").unwrap();
+                let child = helper("hold")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let ready = std::path::PathBuf::from(&marker).with_extension("ready");
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !ready.exists() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "redirected child failed to start"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                println!("redirected child ready {}", child.id());
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn detached_launch_does_not_inherit_an_extra_pipe() {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        assert_ne!(
+            unsafe {
+                SetHandleInformation(
+                    writer.as_raw_handle(),
+                    HANDLE_FLAG_INHERIT,
+                    HANDLE_FLAG_INHERIT,
+                )
+            },
+            0
+        );
+        let (mut child, job) = ProcessJob::spawn_detached(
+            &helper("block"),
+            [ProcessStdio::Pipe, ProcessStdio::Null, ProcessStdio::Null],
+        )
+        .unwrap();
+        drop(writer);
+        let eof = pipe_eof(&mut reader);
+        let alive = child.try_wait().unwrap().is_none();
+        job.terminate(1).unwrap();
+        child.wait().unwrap();
+        assert!(alive, "detached fixture exited before the check");
+        assert!(eof, "detached child retained an unlisted pipe writer");
+    }
+
+    fn pipe_eof<R: Read + AsRawHandle + Send>(reader: &mut R) -> bool {
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| read_child_pipe_interruptibly(reader, &stop, &mut [0]));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let finished = handle.is_finished();
+            stop.store(true, Ordering::Release);
+            let read = handle.join().unwrap().unwrap();
+            finished && read == 0
+        })
+    }
+
+    #[test]
+    fn redirected_child_does_not_keep_its_launchers_stdout_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("release");
+        let mut parent = helper("redirect")
+            .env("RISSO_PROCESS_CONTRACT_RELEASE", &marker)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let status = parent.wait().unwrap();
+        let mut stdout = parent.stdout.take().unwrap();
+        // Drain the test harness output before checking whether its writer closed.
+        let stop = AtomicBool::new(false);
+        let eof = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let mut buffer = [0; 1024];
+                while read_child_pipe_interruptibly(&mut stdout, &stop, &mut buffer).unwrap() != 0 {
+                }
+            });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let finished = handle.is_finished();
+            stop.store(true, Ordering::Release);
+            finished
+        });
+        std::fs::write(&marker, b"release").unwrap();
+        assert!(status.success());
+        assert!(eof, "redirected child retained the launcher's stdout");
+    }
+
+    #[test]
+    fn clearing_standard_handles_preserves_explicit_stdout_inheritance() {
+        let output = helper("inherit").output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("explicit stdout works"));
+    }
+}

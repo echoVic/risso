@@ -12,6 +12,7 @@ const REVIEWED_OPERATION_PATTERNS = new Map([
     "unix_shell_spawn",
     String.raw`(?:std::process::)?(?:Command|ProcessCommand)::new\("(?:sh|bash)"\)`,
   ],
+  ["windows_handle_list", String.raw`PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize`],
   ["unix_std_api", String.raw`std::os::unix::`],
   [
     "unix_libc_process",
@@ -41,6 +42,7 @@ const REVIEWED_DEFERRED_OWNERS = new Set([
   "windows-test-portability",
 ]);
 const REVIEWED_PLATFORM_OWNER_OPERATIONS = new Map([
+  ["process-handle-list", ["crates/orca-platform/src/process/windows_spawn.rs", "windows_handle_list", 1]],
   [
     "no-replace-rename-native-primitives",
     ["crates/orca-platform/src/fs/rename.rs", "noreplace_rename_primitive", 3],

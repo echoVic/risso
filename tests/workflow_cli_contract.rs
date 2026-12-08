@@ -289,13 +289,37 @@ fn workflow_stop_requests_real_background_stop() {
     let temp = tempdir().unwrap();
     let home = temp.path().join("home");
     let script = temp.path().join("stoppable.js");
-    // The first model call is deterministically slow via the mock provider's
-    // in-provider delay, so the run is reliably active when we request the stop.
+    // Keep the first mock model call running until the stop request cancels it.
+    let marker_prompt = format!(
+        "mock_stream_release_marker {}",
+        temp.path().join("release").display()
+    );
+    let marker_prompt = serde_json::to_string(&marker_prompt).unwrap();
     fs::write(
         &script,
-        "export const meta = { name: 'stoppable', description: 'Stoppable workflow', phases: [] };\nawait agent('mock_stream_delay_ms 6000');\nexport default await agent('second');",
+        format!("export const meta = {{ name: 'stoppable', description: 'Stoppable workflow', phases: [] }};\nawait agent({marker_prompt});\nexport default await agent('second');"),
     )
     .unwrap();
+
+    // This writer is intentionally outside the CLI's three standard handles.
+    // std's Windows launcher passes it to the CLI alongside its captured stdout.
+    #[cfg(windows)]
+    let (extra_read, extra_write) = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        let (read, write) = std::io::pipe().unwrap();
+        assert_ne!(
+            unsafe {
+                SetHandleInformation(
+                    write.as_raw_handle(),
+                    HANDLE_FLAG_INHERIT,
+                    HANDLE_FLAG_INHERIT,
+                )
+            },
+            0
+        );
+        (read, write)
+    };
 
     let run = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
@@ -322,6 +346,38 @@ fn workflow_stop_requests_real_background_stop() {
     // task while the first model call is still streaming.
     wait_until_active(temp.path(), Some(&home), task_id);
 
+    #[cfg(windows)]
+    let extra_eof = {
+        drop(extra_write);
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let result = unsafe {
+                PeekNamedPipe(
+                    extra_read.as_raw_handle(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if result == 0 {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(ERROR_BROKEN_PIPE as i32)
+                );
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+
     let stop = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
@@ -347,6 +403,11 @@ fn workflow_stop_requests_real_background_stop() {
     wait_for_workflow_terminal_status(temp.path(), Some(&home), task_id);
     let stopped = workflow_show(temp.path(), Some(&home), task_id);
     assert_eq!(stopped["status"], "stopped");
+    #[cfg(windows)]
+    assert!(
+        extra_eof,
+        "running workflow worker retained an unlisted pipe writer"
+    );
 }
 
 #[test]

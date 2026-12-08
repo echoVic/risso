@@ -1,3 +1,8 @@
+#[cfg(windows)]
+mod windows_spawn;
+#[cfg(windows)]
+pub use windows_spawn::{ProcessAttributeList, ProcessStdio, ScopedChild, batch_command_line};
+
 use std::io::{self, Read};
 use std::process::{Child, Command};
 use std::sync::atomic::AtomicBool;
@@ -70,9 +75,44 @@ impl ProcessJob {
     /// Spawns a child in a Windows Job Object whose lifetime is managed by the
     /// child owner rather than by this handle. This is reserved for explicitly
     /// detached user-trusted workers that must outlive their launcher process.
+    #[cfg(not(windows))]
     pub fn spawn_detached(command: &mut Command) -> io::Result<(Child, Self)> {
         let (child, platform) = platform::ProcessJob::spawn_detached(command)?;
         Ok((child, Self { platform }))
+    }
+
+    /// Launches a detached job with only the configured standard streams inherited.
+    #[cfg(windows)]
+    pub fn spawn_detached(
+        command: &Command,
+        streams: [ProcessStdio; 3],
+    ) -> io::Result<(ScopedChild, Self)> {
+        let job = Self::create_unassigned_detached(None)?;
+        let child = windows_spawn::spawn(command, streams, Some(job.raw_handle()))?;
+        Ok((child, job))
+    }
+
+    /// The Windows runner and its worker share this named lifetime boundary.
+    #[cfg(windows)]
+    pub fn spawn_scoped_worker(
+        command: &Command,
+        streams: [ProcessStdio; 3],
+        name: Option<&str>,
+    ) -> io::Result<(ScopedChild, Self)> {
+        if let Some(name) = name {
+            match Self::open_named(name) {
+                Ok(job) if job.platform.contains_current_process()? => {
+                    let child = windows_spawn::spawn(command, streams, None)?;
+                    return Ok((child, job));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let job = Self::create_unassigned(name)?;
+        let child = windows_spawn::spawn(command, streams, Some(job.raw_handle()))?;
+        Ok((child, job))
     }
 
     /// Spawns into an existing named Windows Job when the current process is
@@ -592,10 +632,6 @@ mod platform {
             Self::spawn_with_lifetime(command, name, true, 0)
         }
 
-        pub(super) fn spawn_detached(command: &mut Command) -> io::Result<(Child, Self)> {
-            Self::spawn_with_lifetime(command, None, false, 0)
-        }
-
         pub(super) fn spawn_without_terminal(command: &mut Command) -> io::Result<(Child, Self)> {
             Self::spawn_with_lifetime(command, None, true, CREATE_NO_WINDOW)
         }
@@ -610,6 +646,7 @@ mod platform {
             kill_on_close: bool,
             flags: u32,
         ) -> io::Result<(Child, Self)> {
+            clear_current_process_std_handle_inheritance()?;
             let job = Self::create_with_lifetime(name, kill_on_close)?;
             command.creation_flags(CREATE_SUSPENDED | flags);
             let mut child = command.spawn()?;
@@ -748,7 +785,7 @@ mod platform {
             }
         }
 
-        fn contains_current_process(&self) -> io::Result<bool> {
+        pub(super) fn contains_current_process(&self) -> io::Result<bool> {
             let mut result = 0;
             let inspected =
                 unsafe { IsProcessInJob(GetCurrentProcess(), self.handle, &mut result) };

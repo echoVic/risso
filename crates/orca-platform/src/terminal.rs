@@ -16,17 +16,14 @@ mod windows {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::Pipes::CreatePipe;
     use windows_sys::Win32::System::Threading::{
-        CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-        EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
-        LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
-        STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
-        UpdateProcThreadAttribute, WaitForSingleObject,
+        CREATE_UNICODE_ENVIRONMENT, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT,
+        GetExitCodeProcess, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+        STARTUPINFOW, TerminateProcess, WaitForSingleObject,
     };
 
-    use crate::process::ProcessJob;
+    use crate::process::{ProcessAttributeList, ProcessJob};
 
     const INFINITE: u32 = 0xffff_ffff;
-    const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000d;
     const KERNEL32_DLL: &[u16] = &[
         b'k' as u16,
         b'e' as u16,
@@ -415,91 +412,7 @@ mod windows {
         }
     }
 
-    struct ProcessAttributeList {
-        buffer: Vec<u8>,
-        jobs: Vec<HANDLE>,
-    }
-
-    impl ProcessAttributeList {
-        fn new(attribute_count: u32) -> io::Result<Self> {
-            let mut size = 0usize;
-            unsafe {
-                InitializeProcThreadAttributeList(
-                    std::ptr::null_mut(),
-                    attribute_count,
-                    0,
-                    &mut size,
-                );
-            }
-            if size == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let mut buffer = vec![0u8; size];
-            let list = buffer.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
-            if unsafe { InitializeProcThreadAttributeList(list, attribute_count, 0, &mut size) }
-                == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(Self {
-                buffer,
-                jobs: Vec::new(),
-            })
-        }
-
-        fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-            self.buffer.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST
-        }
-
-        fn set_pseudo_console(&mut self, pseudo_console: HPCON) -> io::Result<()> {
-            if unsafe {
-                UpdateProcThreadAttribute(
-                    self.as_mut_ptr(),
-                    0,
-                    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-                    pseudo_console as *const std::ffi::c_void,
-                    std::mem::size_of::<HPCON>(),
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            } == 0
-            {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        }
-
-        fn set_job(&mut self, job: HANDLE) -> io::Result<()> {
-            self.jobs = vec![job];
-            let value = self.jobs.as_ptr().cast();
-            let size = std::mem::size_of_val(self.jobs.as_slice());
-            if unsafe {
-                UpdateProcThreadAttribute(
-                    self.as_mut_ptr(),
-                    0,
-                    PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                    value,
-                    size,
-                    std::ptr::null_mut(),
-                    std::ptr::null_mut(),
-                )
-            } == 0
-            {
-                Err(io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        }
-    }
-
-    impl Drop for ProcessAttributeList {
-        fn drop(&mut self) {
-            unsafe { DeleteProcThreadAttributeList(self.as_mut_ptr()) };
-        }
-    }
-
-    fn command_line(command: &Command) -> Vec<u16> {
+    pub(crate) fn command_line(command: &Command) -> Vec<u16> {
         let program = command.get_program();
         let mut args = command.get_args().map(OsString::from).collect::<Vec<_>>();
         // A cmd.exe script goes on the line as written. One that already
@@ -529,7 +442,7 @@ mod windows {
         line.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    fn environment_block(command: &Command) -> Vec<u16> {
+    pub(crate) fn environment_block(command: &Command) -> Vec<u16> {
         let mut values = std::env::vars_os().collect::<Vec<_>>();
         for (key, value) in command.get_envs() {
             values.retain(|(existing, _)| !env_keys_equal(existing, key));
@@ -674,6 +587,9 @@ mod windows {
         }
     }
 }
+
+#[cfg(windows)]
+pub(crate) use windows::{command_line, environment_block};
 
 #[cfg(windows)]
 pub use windows::{

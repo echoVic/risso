@@ -1,7 +1,9 @@
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command as ProcessCommand, Stdio};
+use std::process::Command as ProcessCommand;
+#[cfg(any(not(windows), test))]
+use std::process::Stdio;
 use std::time::SystemTime;
 
 use orca_core::capability::CapabilitySet;
@@ -750,21 +752,34 @@ fn spawn_workflow_worker(
         .transpose()
         .ok()
         .flatten()
-        .and_then(|()| std::fs::File::create(&worker_log).ok())
-        .map(Stdio::from)
-        .unwrap_or_else(Stdio::null);
+        .and_then(|()| std::fs::File::create(&worker_log).ok());
 
     let mut command = ProcessCommand::new(current_exe);
     let has_api_key = api_key.is_some();
+    #[cfg(not(windows))]
     command
-        .current_dir(cwd)
         .stdin(if has_api_key {
             Stdio::piped()
         } else {
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(worker_stderr)
+        .stderr(worker_stderr.map(Stdio::from).unwrap_or_else(Stdio::null));
+    #[cfg(windows)]
+    let streams = {
+        use orca_platform::process::ProcessStdio;
+        [
+            if has_api_key {
+                ProcessStdio::Pipe
+            } else {
+                ProcessStdio::Null
+            },
+            ProcessStdio::Pipe,
+            worker_stderr.map_or(ProcessStdio::Null, ProcessStdio::File),
+        ]
+    };
+    command
+        .current_dir(cwd)
         .arg("workflow")
         .arg("worker")
         .arg("--cwd")
@@ -791,11 +806,6 @@ fn spawn_workflow_worker(
     if let Some(base_url) = &record.base_url {
         command.arg("--base-url").arg(base_url);
     }
-    if let Err(error) = orca_platform::process::clear_current_process_std_handle_inheritance() {
-        eprintln!("risso: failed to isolate workflow worker standard handles: {error}");
-        return 1;
-    }
-
     let cwd_for_broker = cwd.to_path_buf();
     let broker = ExecutionBroker::with_backend(
         orca_core::capability::EnforcementState::Advisory,
@@ -806,6 +816,8 @@ fn spawn_workflow_worker(
         format!("workflow-worker:{session_id}"),
         cwd_for_broker,
         record.capabilities.clone(),
+        #[cfg(windows)]
+        streams,
     ) {
         Ok(launched) => launched,
         Err(LaunchError::Spawn(error)) => {
@@ -871,7 +883,8 @@ fn spawn_workflow_worker(
 }
 
 fn handoff_workflow_worker_api_key(
-    child: &mut std::process::Child,
+    #[cfg(not(windows))] child: &mut std::process::Child,
+    #[cfg(windows)] child: &mut orca_platform::process::ScopedChild,
     api_key: Option<&str>,
 ) -> Result<(), String> {
     let Some(api_key) = api_key else {
@@ -887,7 +900,10 @@ fn handoff_workflow_worker_api_key(
                 .map_err(|error| format!("failed to hand off workflow credential: {error}"))
         });
     if result.is_err() {
+        #[cfg(not(windows))]
         orca_tools::process::kill_child_tree(child);
+        #[cfg(windows)]
+        let _ = child.kill();
         let _ = child.wait();
     }
     result

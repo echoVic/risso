@@ -9,6 +9,9 @@ fail-fast = false
 test-threads = 2
 retries = 2
 slow-timeout = { period = "60s", terminate-after = 2 }
+# Keep CI's diagnostic grace at nextest's built-in default. Local runs use a
+# longer grace to avoid spurious leak marks under load.
+leak-timeout = "200ms"
 
 [[profile.ci.overrides]]
 filter = "package(=orca-runtime) & test(/^runtime_host::tests::(capability_mark_rails|older_incomplete_background_completion)/)"
@@ -125,6 +128,7 @@ fail-fast = false
 test-threads = 1
 retries = 2
 slow-timeout = { period = "60s", terminate-after = 2 }
+leak-timeout = "200ms"
 
 # Both contracts include cold process startup and durable child receipt I/O.
 [[profile.ci.overrides]]

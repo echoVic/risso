@@ -6,7 +6,7 @@ use std::os::windows::io::FromRawHandle;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
-use orca_platform::process::ProcessJob;
+use orca_platform::process::{ProcessAttributeList, ProcessJob, batch_command_line};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, INVALID_HANDLE_VALUE,
     STILL_ACTIVE, SetHandleInformation, WAIT_OBJECT_0,
@@ -19,11 +19,9 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+    WaitForSingleObject,
 };
 
 use crate::{
@@ -32,7 +30,6 @@ use crate::{
 };
 
 const INFINITE: u32 = 0xffff_ffff;
-const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000d;
 
 pub struct SandboxSpawnRequest<'a> {
     pub program: &'a Path,
@@ -91,11 +88,11 @@ impl SandboxedChild {
             pipes.child_stderr,
         ])?;
         attributes.set_job(job.raw_handle())?;
-        if let Some(appcontainer) = appcontainer.as_ref() {
-            attributes.set_security_capabilities(
-                appcontainer.app_sid(),
-                appcontainer.capability_sids(),
-            )?;
+        let security = appcontainer.as_ref().map(SecurityCapabilities::new);
+        // Drop the attribute list before the security storage it references.
+        let mut attributes = attributes;
+        if let Some(security) = security.as_ref() {
+            security.apply(&mut attributes)?;
         }
         let startup = STARTUPINFOEXW {
             StartupInfo: STARTUPINFOW {
@@ -196,11 +193,11 @@ impl SandboxedPty {
         let mut attributes = ProcessAttributeList::new(2 + u32::from(appcontainer.is_some()))?;
         attributes.set_pseudo_console(pty.console.raw())?;
         attributes.set_job(job.raw_handle())?;
-        if let Some(appcontainer) = appcontainer.as_ref() {
-            attributes.set_security_capabilities(
-                appcontainer.app_sid(),
-                appcontainer.capability_sids(),
-            )?;
+        let security = appcontainer.as_ref().map(SecurityCapabilities::new);
+        // Drop the attribute list before the security storage it references.
+        let mut attributes = attributes;
+        if let Some(security) = security.as_ref() {
+            security.apply(&mut attributes)?;
         }
         let startup = STARTUPINFOEXW {
             StartupInfo: STARTUPINFOW {
@@ -682,151 +679,46 @@ struct PipeSet {
     parent_stderr: Option<std::fs::File>,
 }
 
-struct ProcessAttributeList {
-    buffer: Vec<u8>,
-    handles: Vec<HANDLE>,
-    jobs: Vec<HANDLE>,
-    capabilities: Vec<SID_AND_ATTRIBUTES>,
-    security_capabilities: Option<Box<SECURITY_CAPABILITIES>>,
+struct SecurityCapabilities {
+    attributes: SECURITY_CAPABILITIES,
+    _sids: Vec<SID_AND_ATTRIBUTES>,
 }
 
-impl ProcessAttributeList {
-    fn new(attribute_count: u32) -> io::Result<Self> {
-        let mut size = 0usize;
-        unsafe {
-            InitializeProcThreadAttributeList(std::ptr::null_mut(), attribute_count, 0, &mut size);
-        }
-        if size == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut buffer = vec![0u8; size];
-        let list = buffer.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
-        if unsafe { InitializeProcThreadAttributeList(list, attribute_count, 0, &mut size) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
-            buffer,
-            handles: Vec::new(),
-            jobs: Vec::new(),
-            capabilities: Vec::new(),
-            security_capabilities: None,
-        })
-    }
-
-    fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.buffer.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST
-    }
-
-    fn set_handle_list(&mut self, handles: Vec<HANDLE>) -> io::Result<()> {
-        self.handles = handles;
-        let value = self.handles.as_ptr().cast();
-        let size = std::mem::size_of_val(self.handles.as_slice());
-        if unsafe {
-            UpdateProcThreadAttribute(
-                self.as_mut_ptr(),
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                value,
-                size,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    fn set_job(&mut self, job: HANDLE) -> io::Result<()> {
-        self.jobs = vec![job];
-        let value = self.jobs.as_ptr().cast();
-        let size = std::mem::size_of_val(self.jobs.as_slice());
-        if unsafe {
-            UpdateProcThreadAttribute(
-                self.as_mut_ptr(),
-                0,
-                PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                value,
-                size,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    fn set_security_capabilities(
-        &mut self,
-        app_sid: *mut std::ffi::c_void,
-        capability_sids: Vec<*mut std::ffi::c_void>,
-    ) -> io::Result<()> {
-        self.capabilities = capability_sids
+impl SecurityCapabilities {
+    fn new(security: &AppContainerSecurity) -> Self {
+        let mut sids: Vec<_> = security
+            .capability_sids()
             .into_iter()
             .map(|sid| SID_AND_ATTRIBUTES {
                 Sid: sid,
                 Attributes: 0,
             })
             .collect();
-        self.security_capabilities = Some(Box::new(SECURITY_CAPABILITIES {
-            AppContainerSid: app_sid,
-            Capabilities: if self.capabilities.is_empty() {
+        let attributes = SECURITY_CAPABILITIES {
+            AppContainerSid: security.app_sid(),
+            Capabilities: if sids.is_empty() {
                 std::ptr::null_mut()
             } else {
-                self.capabilities.as_mut_ptr()
+                sids.as_mut_ptr()
             },
-            CapabilityCount: self.capabilities.len() as u32,
+            CapabilityCount: sids.len() as u32,
             Reserved: 0,
-        }));
-        let value = self
-            .security_capabilities
-            .as_ref()
-            .map(|capabilities| (&**capabilities as *const SECURITY_CAPABILITIES).cast())
-            .expect("security capabilities");
-        let list = self.as_mut_ptr();
-        if unsafe {
-            UpdateProcThreadAttribute(
-                list,
-                0,
-                windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES
-                    as usize,
-                value,
-                std::mem::size_of::<SECURITY_CAPABILITIES>(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
+        };
+        Self {
+            attributes,
+            _sids: sids,
         }
-        Ok(())
     }
 
-    fn set_pseudo_console(&mut self, pseudo_console: HPCON) -> io::Result<()> {
-        if unsafe {
-            UpdateProcThreadAttribute(
-                self.as_mut_ptr(),
-                0,
-                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-                pseudo_console as *const std::ffi::c_void,
-                std::mem::size_of::<HPCON>(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
+    fn apply(&self, list: &mut ProcessAttributeList) -> io::Result<()> {
+        // The startup call borrows both the list and this storage.
+        unsafe {
+            list.update(
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                (&raw const self.attributes).cast(),
+                size_of::<SECURITY_CAPABILITIES>(),
             )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
         }
-        Ok(())
-    }
-}
-
-impl Drop for ProcessAttributeList {
-    fn drop(&mut self) {
-        unsafe { DeleteProcThreadAttributeList(self.as_mut_ptr()) };
     }
 }
 
@@ -963,67 +855,6 @@ fn command_line(program: &Path, args: &[OsString]) -> Vec<u16> {
         line.push_str(&orca_platform::shell::quoted_cmd_script(script).to_string_lossy());
     }
     line.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn batch_command_line(program: &Path, args: &[OsString]) -> io::Result<Vec<u16>> {
-    let program = program.to_string_lossy();
-    if program.contains('"') || program.ends_with('\\') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Windows batch paths may not contain quotes or end with a backslash",
-        ));
-    }
-    let mut line = String::from("cmd.exe /E:ON /V:OFF /D /S /C \"\"");
-    line.push_str(&program);
-    line.push('"');
-    for arg in args {
-        line.push(' ');
-        append_batch_arg(&mut line, &arg.to_string_lossy())?;
-    }
-    line.push('"');
-    Ok(line.encode_utf16().chain(std::iter::once(0)).collect())
-}
-
-fn append_batch_arg(line: &mut String, arg: &str) -> io::Result<()> {
-    if arg.chars().any(|ch| matches!(ch, '\r' | '\n')) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Windows batch arguments may not contain newlines",
-        ));
-    }
-    let safe_punctuation = "#$*+-./:?@\\_";
-    let quote = arg.is_empty()
-        || arg.ends_with('\\')
-        || arg.chars().any(|ch| {
-            (ch.is_ascii() && !(ch.is_ascii_alphanumeric() || safe_punctuation.contains(ch)))
-                || ch.is_control()
-        });
-    if quote {
-        line.push('"');
-    }
-    let mut backslashes = 0;
-    for ch in arg.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-            continue;
-        }
-        if ch == '"' {
-            line.push_str(&"\\".repeat(backslashes * 2));
-            line.push('"');
-        } else {
-            line.push_str(&"\\".repeat(backslashes));
-            if ch == '%' {
-                line.push_str("%%cd:~,%");
-            }
-        }
-        line.push(ch);
-        backslashes = 0;
-    }
-    line.push_str(&"\\".repeat(backslashes * if quote { 2 } else { 1 }));
-    if quote {
-        line.push('"');
-    }
-    Ok(())
 }
 
 fn quote_windows_arg(value: &str) -> String {

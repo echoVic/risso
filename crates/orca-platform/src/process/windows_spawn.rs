@@ -1,0 +1,528 @@
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
+use std::ptr::{null, null_mut};
+
+use windows_sys::Win32::Foundation::{
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
+    SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::System::Console::{
+    GetStdHandle, HPCON, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+};
+use windows_sys::Win32::System::Pipes::CreatePipe;
+use windows_sys::Win32::System::Threading::{
+    CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess, GetExitCodeProcess, INFINITE,
+    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
+    STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
+};
+
+/// Owns the attribute list and the storage for its handle arrays through CreateProcessW.
+pub struct ProcessAttributeList {
+    buffer: Vec<usize>,
+    handles: Vec<HANDLE>,
+    jobs: Box<[HANDLE; 1]>,
+}
+
+impl ProcessAttributeList {
+    pub fn new(count: u32) -> io::Result<Self> {
+        let mut size = 0;
+        unsafe { InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size) };
+        if size == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buffer = vec![0; size.div_ceil(size_of::<usize>())];
+        if unsafe {
+            InitializeProcThreadAttributeList(buffer.as_mut_ptr().cast(), count, 0, &mut size)
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self {
+            buffer,
+            handles: Vec::new(),
+            jobs: Box::new([null_mut()]),
+        })
+    }
+
+    pub fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.buffer.as_mut_ptr().cast()
+    }
+
+    /// # Safety
+    /// The value must meet the Windows contract for `attribute` and any referenced
+    /// storage and handles must stay valid until this list is dropped.
+    pub unsafe fn update(
+        &mut self,
+        attribute: usize,
+        value: *const std::ffi::c_void,
+        size: usize,
+    ) -> io::Result<()> {
+        if unsafe {
+            UpdateProcThreadAttribute(
+                self.as_mut_ptr(),
+                0,
+                attribute,
+                value,
+                size,
+                null_mut(),
+                null_mut(),
+            )
+        } == 0
+        {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn set_handle_list(&mut self, handles: Vec<HANDLE>) -> io::Result<()> {
+        let value = handles.as_ptr().cast();
+        let size = size_of_val(handles.as_slice());
+        unsafe { self.update(PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize, value, size)? };
+        self.handles = handles;
+        Ok(())
+    }
+
+    pub fn set_job(&mut self, job: HANDLE) -> io::Result<()> {
+        let jobs = Box::new([job]);
+        unsafe {
+            self.update(
+                PROC_THREAD_ATTRIBUTE_JOB_LIST as usize,
+                jobs.as_ptr().cast(),
+                size_of::<HANDLE>(),
+            )?
+        };
+        self.jobs = jobs;
+        Ok(())
+    }
+
+    pub fn set_pseudo_console(&mut self, console: HPCON) -> io::Result<()> {
+        // This attribute takes the HPCON itself, not the address of a handle.
+        unsafe {
+            self.update(
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                console as _,
+                size_of::<HPCON>(),
+            )
+        }
+    }
+}
+
+impl Drop for ProcessAttributeList {
+    fn drop(&mut self) {
+        unsafe { DeleteProcThreadAttributeList(self.as_mut_ptr()) };
+    }
+}
+
+/// Standard streams for a native launch. Stable std does not expose the stdio
+/// configuration of a Command or let us construct its Child from a HANDLE.
+pub enum ProcessStdio {
+    Inherit,
+    Null,
+    Pipe,
+    File(File),
+}
+
+#[derive(Debug)]
+pub struct ScopedChild {
+    process: OwnedHandle,
+    pid: u32,
+    pub stdin: Option<File>,
+    pub stdout: Option<File>,
+    pub stderr: Option<File>,
+}
+
+impl ScopedChild {
+    pub fn id(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn kill(&mut self) -> io::Result<()> {
+        if self.try_wait()?.is_none()
+            && unsafe { TerminateProcess(self.process.as_raw_handle(), 1) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.wait_for(0)
+    }
+
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        self.stdin.take();
+        self.wait_for(INFINITE)?
+            .ok_or_else(|| io::Error::other("child remained active after wait"))
+    }
+
+    fn wait_for(&self, timeout: u32) -> io::Result<Option<ExitStatus>> {
+        let process = self.process.as_raw_handle();
+        match unsafe { WaitForSingleObject(process, timeout) } {
+            WAIT_TIMEOUT => Ok(None),
+            WAIT_OBJECT_0 => {
+                let mut code = 0;
+                if unsafe { GetExitCodeProcess(process, &mut code) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Some(ExitStatus::from_raw(code)))
+            }
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
+}
+
+pub(super) fn spawn(
+    command: &Command,
+    streams: [ProcessStdio; 3],
+    job: Option<HANDLE>,
+) -> io::Result<ScopedChild> {
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+
+    let cwd = command
+        .get_current_dir()
+        .map(|dir| wide(dir.as_os_str()))
+        .transpose()?;
+    let (program, mut line) = launch_command(command)?;
+    for (key, value) in command.get_envs() {
+        wide(key)?;
+        if let Some(value) = value {
+            wide(value)?;
+        }
+    }
+    let environment = crate::terminal::environment_block(command);
+    let [stdin, stdout, stderr] = streams;
+    let (stdin, parent_stdin) = prepare_stream(stdin, STD_INPUT_HANDLE)?;
+    let (stdout, parent_stdout) = prepare_stream(stdout, STD_OUTPUT_HANDLE)?;
+    let (stderr, parent_stderr) = prepare_stream(stderr, STD_ERROR_HANDLE)?;
+    let raw = |handle: &Option<OwnedHandle>| {
+        handle
+            .as_ref()
+            .map_or(null_mut(), AsRawHandle::as_raw_handle)
+    };
+    let [stdin_raw, stdout_raw, stderr_raw] = [&stdin, &stdout, &stderr].map(raw);
+    let handles: Vec<_> = [stdin_raw, stdout_raw, stderr_raw]
+        .into_iter()
+        .filter(|handle| !handle.is_null())
+        .collect();
+    let inherit = !handles.is_empty();
+    let mut attributes = if inherit {
+        let mut list = ProcessAttributeList::new(1)?;
+        list.set_handle_list(handles)?;
+        Some(list)
+    } else {
+        None
+    };
+    let mut startup = STARTUPINFOEXW {
+        StartupInfo: STARTUPINFOW {
+            cb: if inherit {
+                size_of::<STARTUPINFOEXW>()
+            } else {
+                size_of::<STARTUPINFOW>()
+            } as u32,
+            dwFlags: STARTF_USESTDHANDLES,
+            hStdInput: stdin_raw,
+            hStdOutput: stdout_raw,
+            hStdError: stderr_raw,
+            ..Default::default()
+        },
+        lpAttributeList: attributes
+            .as_mut()
+            .map_or(null_mut(), ProcessAttributeList::as_mut_ptr),
+    };
+    let mut info = PROCESS_INFORMATION::default();
+    let mut flags = CREATE_UNICODE_ENVIRONMENT;
+    if inherit {
+        flags |= EXTENDED_STARTUPINFO_PRESENT;
+    }
+    if job.is_some() {
+        flags |= CREATE_SUSPENDED;
+    }
+    if unsafe {
+        CreateProcessW(
+            program.as_ptr(),
+            line.as_mut_ptr(),
+            null(),
+            null(),
+            i32::from(inherit),
+            flags,
+            environment.as_ptr().cast(),
+            cwd.as_ref().map_or(null(), |path| path.as_ptr()),
+            &mut startup.StartupInfo,
+            &mut info,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread) };
+    let mut child = ScopedChild {
+        process: unsafe { OwnedHandle::from_raw_handle(info.hProcess) },
+        pid: info.dwProcessId,
+        stdin: parent_stdin,
+        stdout: parent_stdout,
+        stderr: parent_stderr,
+    };
+    if let Some(job) = job {
+        // Resume only after the process has been assigned to its job.
+        if unsafe { AssignProcessToJobObject(job, info.hProcess) } == 0
+            || unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX
+        {
+            let error = io::Error::last_os_error();
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    }
+    Ok(child)
+}
+
+fn prepare_stream(
+    stream: ProcessStdio,
+    id: u32,
+) -> io::Result<(Option<OwnedHandle>, Option<File>)> {
+    let input = id == STD_INPUT_HANDLE;
+    let handle = match stream {
+        ProcessStdio::Inherit => {
+            let handle = unsafe { GetStdHandle(id) };
+            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+                return Ok((None, None));
+            }
+            let process = unsafe { GetCurrentProcess() };
+            let mut duplicate = null_mut();
+            if unsafe {
+                DuplicateHandle(
+                    process,
+                    handle,
+                    process,
+                    &mut duplicate,
+                    0,
+                    1,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            return Ok((
+                Some(unsafe { OwnedHandle::from_raw_handle(duplicate) }),
+                None,
+            ));
+        }
+        ProcessStdio::Null => OpenOptions::new()
+            .read(input)
+            .write(!input)
+            .open("NUL")?
+            .into(),
+        ProcessStdio::File(file) => OwnedHandle::from(file),
+        ProcessStdio::Pipe => {
+            let mut read = null_mut();
+            let mut write = null_mut();
+            if unsafe { CreatePipe(&mut read, &mut write, null(), 0) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let read = unsafe { OwnedHandle::from_raw_handle(read) };
+            let write = unsafe { OwnedHandle::from_raw_handle(write) };
+            let (child, parent) = if input { (read, write) } else { (write, read) };
+            set_inheritable(&child)?;
+            return Ok((Some(child), Some(File::from(parent))));
+        }
+    };
+    set_inheritable(&handle)?;
+    Ok((Some(handle), None))
+}
+
+fn set_inheritable(handle: &OwnedHandle) -> io::Result<()> {
+    if unsafe {
+        SetHandleInformation(
+            handle.as_raw_handle(),
+            HANDLE_FLAG_INHERIT,
+            HANDLE_FLAG_INHERIT,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn launch_command(command: &Command) -> io::Result<(Vec<u16>, Vec<u16>)> {
+    let program = resolve_program(command)?;
+    for arg in command.get_args() {
+        wide(arg)?;
+    }
+    if program
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+    {
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let shell = system_directory(GetSystemDirectoryW)?.join("cmd.exe");
+        let line = batch_command_line(
+            &program,
+            &command.get_args().map(OsString::from).collect::<Vec<_>>(),
+        )?;
+        Ok((wide(shell.as_os_str())?, line))
+    } else {
+        Ok((
+            wide(program.as_os_str())?,
+            crate::terminal::command_line(command),
+        ))
+    }
+}
+
+fn resolve_program(command: &Command) -> io::Result<PathBuf> {
+    use windows_sys::Win32::System::SystemInformation::{
+        GetSystemDirectoryW, GetWindowsDirectoryW,
+    };
+
+    let program = Path::new(command.get_program());
+    wide(program.as_os_str())?;
+    let Some(filename) = program.file_name() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing program file name",
+        ));
+    };
+    if program.as_os_str() != filename {
+        let mut with_exe = program.as_os_str().to_os_string();
+        with_exe.push(".exe");
+        let with_exe = PathBuf::from(with_exe);
+        return std::path::absolute(
+            if !program
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                && with_exe.is_file()
+            {
+                &with_exe
+            } else {
+                program
+            },
+        );
+    }
+    let mut filename = filename.to_os_string();
+    if !filename.as_encoded_bytes().contains(&b'.') {
+        filename.push(".exe");
+    }
+    let child_path = command
+        .get_envs()
+        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+        .and_then(|(_, value)| value);
+    let application_dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_owned));
+    let parent_path = std::env::var_os("PATH");
+    child_path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .chain(application_dir)
+        .chain(system_directory(GetSystemDirectoryW).ok())
+        .chain(system_directory(GetWindowsDirectoryW).ok())
+        .chain(
+            parent_path
+                .as_deref()
+                .into_iter()
+                .flat_map(std::env::split_paths),
+        )
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .map(|dir| dir.join(&filename))
+        .find(|candidate| candidate.is_file())
+        .map(std::path::absolute)
+        .transpose()?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Windows process program not found"))
+}
+
+fn system_directory(get: unsafe extern "system" fn(*mut u16, u32) -> u32) -> io::Result<PathBuf> {
+    let mut buffer = vec![0; 260];
+    loop {
+        let size = unsafe { get(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        if size == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if size < buffer.len() {
+            return Ok(PathBuf::from(OsString::from_wide(&buffer[..size])));
+        }
+        buffer.resize(size + 1, 0);
+    }
+}
+
+fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
+    let mut units: Vec<_> = value.encode_wide().collect();
+    if units.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Windows process argument contains NUL",
+        ));
+    }
+    units.push(0);
+    Ok(units)
+}
+
+pub fn batch_command_line(program: &Path, args: &[OsString]) -> io::Result<Vec<u16>> {
+    let program = program.to_string_lossy();
+    if program.contains('"') || program.ends_with('\\') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Windows batch paths may not contain quotes or end with a backslash",
+        ));
+    }
+    let mut line = String::from("cmd.exe /E:ON /V:OFF /D /S /C \"\"");
+    line.push_str(&program);
+    line.push('"');
+    for arg in args {
+        line.push(' ');
+        append_batch_arg(&mut line, &arg.to_string_lossy())?;
+    }
+    line.push('"');
+    Ok(line.encode_utf16().chain(std::iter::once(0)).collect())
+}
+
+fn append_batch_arg(line: &mut String, arg: &str) -> io::Result<()> {
+    if arg.chars().any(|ch| matches!(ch, '\r' | '\n')) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Windows batch arguments may not contain newlines",
+        ));
+    }
+    let safe_punctuation = "#$*+-./:?@\\_";
+    let quote = arg.is_empty()
+        || arg.ends_with('\\')
+        || arg.chars().any(|ch| {
+            (ch.is_ascii() && !(ch.is_ascii_alphanumeric() || safe_punctuation.contains(ch)))
+                || ch.is_control()
+        });
+    if quote {
+        line.push('"');
+    }
+    let mut backslashes = 0;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        if ch == '"' {
+            line.push_str(&"\\".repeat(backslashes * 2));
+            line.push('"');
+        } else {
+            line.push_str(&"\\".repeat(backslashes));
+            if ch == '%' {
+                line.push_str("%%cd:~,%");
+            }
+        }
+        line.push(ch);
+        backslashes = 0;
+    }
+    line.push_str(&"\\".repeat(backslashes * if quote { 2 } else { 1 }));
+    if quote {
+        line.push('"');
+    }
+    Ok(())
+}

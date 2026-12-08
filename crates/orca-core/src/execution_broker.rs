@@ -8,6 +8,10 @@ use crate::capability::{
     SandboxEnforcementDecision, SandboxProbeEvidence,
 };
 use orca_platform::process::ProcessJob;
+#[cfg(windows)]
+use orca_platform::process::{ProcessStdio, ScopedChild};
+#[cfg(not(windows))]
+type ScopedChild = Child;
 
 #[derive(Debug)]
 pub enum LaunchError {
@@ -31,13 +35,12 @@ pub enum LaunchError {
 enum ProcessLaunch<'a> {
     Managed,
     Named(&'a str),
-    Detached,
     WithoutTerminal,
 }
 
 #[derive(Debug)]
-pub struct BrokerLaunch {
-    pub child: Child,
+pub struct BrokerLaunch<C = Child> {
+    pub child: C,
     pub process_job: ProcessJob,
     pub receipt: CapabilityReceipt,
 }
@@ -137,8 +140,15 @@ impl ExecutionBroker {
         &self,
         command: Command,
         capability: EffectiveCapability,
-    ) -> Result<BrokerLaunch, LaunchError> {
-        self.launch_inner(command, capability, false, ProcessLaunch::Detached)
+        #[cfg(windows)] streams: [ProcessStdio; 3],
+    ) -> Result<BrokerLaunch<ScopedChild>, LaunchError> {
+        self.launch_detached_inner(
+            command,
+            capability,
+            false,
+            #[cfg(windows)]
+            streams,
+        )
     }
 
     pub fn launch_named(
@@ -198,7 +208,6 @@ impl ExecutionBroker {
 
         let (child, process_job) = match process_launch {
             ProcessLaunch::Named(name) => ProcessJob::spawn_named(&mut command, name),
-            ProcessLaunch::Detached => ProcessJob::spawn_detached(&mut command),
             ProcessLaunch::Managed => ProcessJob::spawn(&mut command),
             ProcessLaunch::WithoutTerminal => ProcessJob::spawn_without_terminal(&mut command),
         }
@@ -208,6 +217,52 @@ impl ExecutionBroker {
             child,
             process_job,
             receipt,
+        })
+    }
+
+    fn launch_detached_inner(
+        &self,
+        mut command: Command,
+        capability: EffectiveCapability,
+        allow_user_trusted: bool,
+        #[cfg(windows)] streams: [ProcessStdio; 3],
+    ) -> Result<BrokerLaunch<ScopedChild>, LaunchError> {
+        self.validate_capability(&capability, allow_user_trusted)?;
+        crate::workspace_identity::attach_stable_cwd(&mut command, &capability.cwd)
+            .map_err(LaunchError::Cwd)?;
+        #[cfg(windows)]
+        let spawned = ProcessJob::spawn_detached(&command, streams);
+        #[cfg(not(windows))]
+        let spawned = ProcessJob::spawn_detached(&mut command);
+        let (child, process_job) = spawned.map_err(LaunchError::Spawn)?;
+        Ok(BrokerLaunch {
+            child,
+            process_job,
+            receipt: capability.receipt(self.enforcement, self.backend.clone()),
+        })
+    }
+
+    #[cfg(windows)]
+    pub fn launch_user_trusted_worker(
+        &self,
+        mut command: Command,
+        request_id: impl Into<String>,
+        cwd: impl Into<PathBuf>,
+        capabilities: crate::capability::CapabilitySet,
+        streams: [ProcessStdio; 3],
+        job_name: &str,
+    ) -> Result<BrokerLaunch<ScopedChild>, LaunchError> {
+        let effective = Self::user_trusted_capability(request_id, cwd, capabilities)?;
+        self.validate_capability(&effective, true)?;
+        crate::workspace_identity::attach_stable_cwd(&mut command, &effective.cwd)
+            .map_err(LaunchError::Cwd)?;
+        let (child, process_job) =
+            ProcessJob::spawn_scoped_worker(&command, streams, Some(job_name))
+                .map_err(LaunchError::Spawn)?;
+        Ok(BrokerLaunch {
+            child,
+            process_job,
+            receipt: effective.receipt(self.enforcement, self.backend.clone()),
         })
     }
 
@@ -304,13 +359,15 @@ impl ExecutionBroker {
         request_id: impl Into<String>,
         cwd: impl Into<PathBuf>,
         capabilities: crate::capability::CapabilitySet,
-    ) -> Result<BrokerLaunch, LaunchError> {
-        self.launch_user_trusted_inner(
+        #[cfg(windows)] streams: [ProcessStdio; 3],
+    ) -> Result<BrokerLaunch<ScopedChild>, LaunchError> {
+        let effective = Self::user_trusted_capability(request_id, cwd, capabilities)?;
+        self.launch_detached_inner(
             command,
-            request_id,
-            cwd,
-            capabilities,
-            ProcessLaunch::Detached,
+            effective,
+            true,
+            #[cfg(windows)]
+            streams,
         )
     }
 
@@ -339,6 +396,15 @@ impl ExecutionBroker {
         capabilities: crate::capability::CapabilitySet,
         process_launch: ProcessLaunch<'_>,
     ) -> Result<BrokerLaunch, LaunchError> {
+        let effective = Self::user_trusted_capability(request_id, cwd, capabilities)?;
+        self.launch_inner(command, effective, true, process_launch)
+    }
+
+    fn user_trusted_capability(
+        request_id: impl Into<String>,
+        cwd: impl Into<PathBuf>,
+        capabilities: crate::capability::CapabilitySet,
+    ) -> Result<EffectiveCapability, LaunchError> {
         // User-owned integrations may originate from hook/configuration
         // contexts that still carry a relative cwd. Resolve it once at the
         // broker boundary; the subsequent stable-cwd attachment binds the
@@ -350,13 +416,12 @@ impl ExecutionBroker {
             capabilities.clone(),
             cwd,
         );
-        let effective = EffectiveCapability::resolve_user_trusted(
+        EffectiveCapability::resolve_user_trusted(
             request,
             capabilities,
             crate::approval_types::ApprovalMode::FullAuto,
         )
-        .map_err(|_| LaunchError::EnforcementAdvisory)?;
-        self.launch_inner(command, effective, true, process_launch)
+        .map_err(|_| LaunchError::EnforcementAdvisory)
     }
 }
 
