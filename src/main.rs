@@ -2,7 +2,7 @@ mod cli;
 
 fn main() {
     #[cfg(windows)]
-    if let Err(error) = orca_platform::process::clear_current_process_std_handle_inheritance() {
+    if let Err(error) = orca_runtime::command::clear_current_process_std_handle_inheritance() {
         eprintln!("risso: failed to isolate standard handles: {error}");
         std::process::exit(1);
     }

@@ -79,7 +79,6 @@ path = "src/main.rs"
 
 [dependencies]
 orca-core = { path = "crates/orca-core" }
-orca-platform = { path = "crates/orca-platform" }
 orca-runtime = { path = "crates/orca-runtime" }
 orca-tui = { path = "crates/orca-tui" }
 clap = { workspace = true }
@@ -88,6 +87,7 @@ clap = { workspace = true }
 orca-approval = { path = "crates/orca-approval" }
 orca-core = { path = "crates/orca-core", features = ["test-utils"] }
 orca-mcp = { path = "crates/orca-mcp", features = ["test-utils"] }
+orca-platform = { path = "crates/orca-platform" }
 orca-provider = { path = "crates/orca-provider" }
 orca-tools = { path = "crates/orca-tools" }
 tempfile = { workspace = true }
