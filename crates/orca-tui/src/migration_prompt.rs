@@ -451,9 +451,10 @@ fn interact(
             Some(OfferChoice::DontAskAgain) => {
                 prompt.leave_raw_mode()?;
                 if let Err(_error) = home_migration::dismiss(paths) {
-                    eprintln!(
-                        "warning: {}",
-                        dismissal_warning(account_home(from, to), from)
+                    let _ = write_dismissal_warning(
+                        &mut io::stderr().lock(),
+                        account_home(from, to),
+                        from,
                     );
                 }
                 return Ok(None);
@@ -532,6 +533,14 @@ fn dismissal_warning(account_home: &Path, home: &Path) -> String {
         "Risso couldn't save the \"Don't ask again\" choice because {} refused the write. The prompt will show again at the next launch.",
         display_path(account_home, home)
     )
+}
+
+fn write_dismissal_warning(
+    out: &mut impl Write,
+    account_home: &Path,
+    home: &Path,
+) -> io::Result<()> {
+    writeln!(out, "warning: {}", dismissal_warning(account_home, home))
 }
 
 fn wait_after_failure(
@@ -1056,12 +1065,12 @@ mod tests {
         set_mode(&paths.from, 0o555);
         let error = orca_runtime::home_migration::dismiss(&paths).unwrap_err();
         set_mode(&paths.from, 0o700);
-        let warning = dismissal_warning(account.path(), &paths.from);
+        let mut output = Vec::new();
+        write_dismissal_warning(&mut output, account.path(), &paths.from).unwrap();
         assert_eq!(
-            warning,
-            "Risso couldn't save the \"Don't ask again\" choice because ~/.orca refused the write. The prompt will show again at the next launch."
+            String::from_utf8(output).unwrap(),
+            "warning: Risso couldn't save the \"Don't ask again\" choice because ~/.orca refused the write. The prompt will show again at the next launch.\n"
         );
-        assert!(!warning.contains("Plan migration"));
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
     }
 
@@ -1094,21 +1103,28 @@ mod tests {
             paths: MigrationPaths::in_account(account),
             direction: MigrationDirection::Forward,
         };
-        let raw = io::Error::from_raw_os_error(5);
+        let kind = io::Error::from_raw_os_error(5).kind();
         let error = MigrationError::PathIo {
             step: MigrationStep::MoveHome,
             path: account.join(".risso"),
             error: io::Error::new(
-                raw.kind(),
-                orca_platform::PlatformError::io("write journal", raw),
+                kind,
+                orca_platform::PlatformError::Io {
+                    kind,
+                    raw_os_error: Some(5),
+                    message: "fixture denied".into(),
+                },
             ),
         };
         let mut output = Vec::new();
         write_quit_outcome(&mut output, Err(error), account, false, &status).unwrap();
         let command = launched_command_name();
-        assert!(String::from_utf8(output)
-            .unwrap()
-            .ends_with(&format!("Close programs that use files in the Orca or Risso home, or fix the permissions of ~/.risso, then run `{command} migrate` to continue.\n")));
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!(
+                "Migration failed: Move home at ~/.risso: fixture denied\nClose programs that use files in the Orca or Risso home, or fix the permissions of ~/.risso, then run `{command} migrate` to continue.\n"
+            )
+        );
     }
 
     #[cfg(windows)]
@@ -1122,14 +1138,24 @@ mod tests {
         let error = MigrationError::PathIo {
             step: MigrationStep::MoveHome,
             path: account.join(".risso"),
-            error: io::Error::from_raw_os_error(32),
+            error: io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                orca_platform::PlatformError::Io {
+                    kind: io::ErrorKind::PermissionDenied,
+                    raw_os_error: Some(32),
+                    message: "fixture sharing violation".into(),
+                },
+            ),
         };
         let mut output = Vec::new();
         write_quit_outcome(&mut output, Err(error), account, false, &status).unwrap();
         let command = launched_command_name();
-        assert!(String::from_utf8(output)
-            .unwrap()
-            .ends_with(&format!("Close programs that use files in the Orca or Risso home, then run `{command} migrate` to continue.\n")));
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            format!(
+                "Migration failed: Move home at ~/.risso: fixture sharing violation\nClose programs that use files in the Orca or Risso home, then run `{command} migrate` to continue.\n"
+            )
+        );
     }
 
     fn resumed_merge_fixture(account: &Path) -> MigrationPaths {

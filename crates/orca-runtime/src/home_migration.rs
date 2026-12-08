@@ -1395,6 +1395,19 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn unreadable_merge_fixture_restores_permissions_before_temp_home_cleanup() {
+        let home = incomplete_merge_with_private_subdirectory(merge::MergeWinner::Orca);
+        let path = home.path().to_path_buf();
+        drop(home);
+        assert!(
+            !path.exists(),
+            "temp home was left behind: {}",
+            path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn cli_case_a_plan_permission_error_names_the_loser_directory() {
         if unsafe { libc::geteuid() } == 0 {
             return;
