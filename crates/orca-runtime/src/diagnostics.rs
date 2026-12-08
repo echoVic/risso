@@ -265,7 +265,14 @@ fn check_credentials_with(
     get_env: impl Fn(&str) -> Option<OsString>,
 ) -> DiagnosticCheck {
     for name in ["RISSO_API_KEY", "ORCA_API_KEY", "DEEPSEEK_API_KEY"] {
-        if get_env(name).is_some_and(|value| !value.is_empty()) {
+        if let Some(value) = get_env(name).and_then(|value| value.into_string().ok()) {
+            if value.trim().is_empty() {
+                return fail_check(
+                    "credentials",
+                    format!("{name} is set but empty and takes precedence over other credentials"),
+                    Some("set a usable key or unset the empty variable"),
+                );
+            }
             return pass_check("credentials", format!("configured via {name}"));
         }
     }
@@ -947,12 +954,17 @@ mod tests {
     }
 
     #[test]
-    fn credentials_choose_the_first_non_empty_environment_key() {
+    fn credentials_report_an_empty_environment_key_that_takes_precedence() {
         let names = ["RISSO_API_KEY", "ORCA_API_KEY", "DEEPSEEK_API_KEY"];
-        for (values, expected) in [
-            ([Some("new"), Some("old"), Some("provider")], names[0]),
-            ([Some(""), Some("old"), Some("provider")], names[1]),
-            ([None, Some(""), Some("provider")], names[2]),
+        for (values, expected, empty) in [
+            (
+                [Some("new"), Some("old"), Some("provider")],
+                names[0],
+                false,
+            ),
+            ([Some(""), Some("old"), Some("provider")], names[0], true),
+            ([None, Some(""), Some("provider")], names[1], true),
+            ([None, None, Some("provider")], names[2], false),
         ] {
             let check = check_credentials_with(false, |name| {
                 names
@@ -961,8 +973,17 @@ mod tests {
                     .and_then(|index| values[index])
                     .map(OsString::from)
             });
-            assert_eq!(check.status, DiagnosticStatus::Pass);
-            assert_eq!(check.detail, format!("configured via {expected}"));
+            if empty {
+                assert_eq!(check.status, DiagnosticStatus::Fail);
+                assert!(
+                    check
+                        .detail
+                        .starts_with(&format!("{expected} is set but empty"))
+                );
+            } else {
+                assert_eq!(check.status, DiagnosticStatus::Pass);
+                assert_eq!(check.detail, format!("configured via {expected}"));
+            }
         }
     }
 

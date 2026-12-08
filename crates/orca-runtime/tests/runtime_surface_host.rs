@@ -953,7 +953,10 @@ fn typed_workflow_launch_untrusted_workspace_preserves_trust_advice() {
         SurfaceMutationErrorCode::UnknownWorkflow
     );
     assert!(error.error().message.as_str().contains("not trusted"));
-    assert!(error.error().message.as_str().contains("risso trust add"));
+    assert!(error.error().message.as_str().contains(&format!(
+        "{} trust add",
+        orca_core::brand::launched_command_name()
+    )));
     assert_eq!(error.error().winning_request_id, None);
     assert_eq!(error.error().current_revision, None);
     WorkflowLaunchFixture::assert_nothing_launched(&before, &fixture.snapshot());

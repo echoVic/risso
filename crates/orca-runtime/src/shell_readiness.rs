@@ -154,13 +154,9 @@ impl ShellReadiness {
         if !matches!(sandbox.mode, ShellSandboxMode::ReadOnly { .. }) {
             return None;
         }
-        Some(format!(
-            "Workspace {} is untrusted: shell commands run sandboxed read-only, so writes fail \
-             with `Read-only file system`. Run `{} trust add --cwd {}` (after reviewing the \
-             folder) to allow changes, or select a trusted-host permission profile.",
-            cwd.display(),
+        Some(untrusted_workspace_hint(
+            &cwd,
             orca_core::brand::launched_command_name(),
-            cwd.display()
         ))
     }
 
@@ -253,6 +249,23 @@ fn shell_policy_refusal(
         ),
         ShellSandboxMode::DangerFullAccess => None,
     }
+}
+
+fn untrusted_workspace_hint(cwd: &std::path::Path, command: &str) -> String {
+    let cwd = cwd.display();
+    format!(
+        "Workspace {cwd} is untrusted: shell commands run sandboxed read-only, so writes fail \
+         with `Read-only file system`. Run `{command} trust add --cwd {cwd}` (after reviewing the \
+         folder) to allow changes, or select a trusted-host permission profile."
+    )
+}
+
+#[test]
+fn untrusted_workspace_hint_uses_the_legacy_command() {
+    assert!(
+        untrusted_workspace_hint(std::path::Path::new("workspace"), "orca")
+            .contains("`orca trust add --cwd workspace`")
+    );
 }
 
 #[cfg(test)]

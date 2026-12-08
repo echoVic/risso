@@ -87,6 +87,14 @@ impl ProcessJob {
         Ok((child, Self { platform }))
     }
 
+    /// Creates the Windows runner's unnamed job after the runtime has already
+    /// authorized the launch and handed the request to the helper.
+    #[cfg(windows)]
+    pub fn spawn_unnamed_runner_child(command: &mut Command) -> io::Result<(Child, Self)> {
+        let (child, platform) = platform::ProcessJob::spawn(command, None)?;
+        Ok((child, Self { platform }))
+    }
+
     /// Attaches an existing process to a new boundary.
     ///
     /// This cannot contain code that ran before assignment. Prefer [`Self::spawn`]

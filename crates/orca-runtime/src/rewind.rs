@@ -853,6 +853,29 @@ fn rewind_cwd(config: &RunConfig) -> PathBuf {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
 }
 
+fn pending_rewind_guidance(command: &str, op_id: &str, restoring_files: bool) -> String {
+    let rollback = format!("`{command} rewind --rollback {op_id}`");
+    if restoring_files {
+        format!(
+            "an unfinished rewind operation ({op_id}) is pending; resolve it with {rollback} before restoring files"
+        )
+    } else {
+        format!(
+            "an unfinished rewind operation ({op_id}) must be resolved first; run {rollback} or remove its journal"
+        )
+    }
+}
+
+#[test]
+fn pending_rewind_guidance_uses_the_legacy_command() {
+    for restoring_files in [false, true] {
+        assert!(
+            pending_rewind_guidance("orca", "pending", restoring_files)
+                .contains("`orca rewind --rollback pending`")
+        );
+    }
+}
+
 /// Validates and (unless `dry_run`) applies a rewind to `target_message_id`.
 ///
 /// Order matters and mirrors the crash story in the design doc: plan, apply
@@ -912,18 +935,15 @@ pub(crate) fn apply_rewind(
     // uncertain: surface it, and refuse a new file restore until it is
     // resolved. Conversation-only rewinds stay available.
     if let Some(op_id) = pending_rewind_journal(writer_session_id.as_deref())? {
+        let command = orca_core::brand::launched_command_name();
         warnings.push(RewindWarning {
             kind: "pending_journal".to_string(),
             paths: Vec::new(),
-            detail: Some(format!(
-                "an unfinished rewind operation ({op_id}) must be resolved first; run `{} rewind --rollback {op_id}` or remove its journal",
-                orca_core::brand::launched_command_name()
-            )),
+            detail: Some(pending_rewind_guidance(command, &op_id, false)),
         });
         if !dry_run && mode.includes_files() {
-            return Err(io::Error::other(format!(
-                "an unfinished rewind operation ({op_id}) is pending; resolve it with `{} rewind --rollback {op_id}` before restoring files",
-                orca_core::brand::launched_command_name()
+            return Err(io::Error::other(pending_rewind_guidance(
+                command, &op_id, true,
             )));
         }
     }

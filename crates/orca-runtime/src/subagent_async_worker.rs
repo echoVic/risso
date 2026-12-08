@@ -1764,11 +1764,16 @@ fn spawn_async_subagent_worker(
 }
 
 #[cfg(any(windows, test))]
-fn windows_helper_path(dir: &Path, stem: &str) -> Option<PathBuf> {
-    [COMMAND_NAME, LEGACY_COMMAND_NAME]
-        .into_iter()
-        .map(|name| dir.join(format!("{name}-{stem}.exe")))
-        .find(|path| path.is_file())
+fn windows_helper_path(dir: &Path, stem: &str) -> Result<PathBuf, PathBuf> {
+    let [preferred, legacy] =
+        [COMMAND_NAME, LEGACY_COMMAND_NAME].map(|name| dir.join(format!("{name}-{stem}.exe")));
+    if preferred.is_file() {
+        Ok(preferred)
+    } else if legacy.is_file() {
+        Ok(legacy)
+    } else {
+        Err(preferred)
+    }
 }
 
 #[cfg(windows)]
@@ -1783,8 +1788,7 @@ fn spawn_async_subagent_worker_via_runner(
     let executable_dir = current_exe
         .parent()
         .ok_or_else(|| "risso executable has no installation directory".to_string())?;
-    let runner = windows_helper_path(executable_dir, "windows-runner").ok_or_else(|| {
-        let expected = executable_dir.join(format!("{COMMAND_NAME}-windows-runner.exe"));
+    let runner = windows_helper_path(executable_dir, "windows-runner").map_err(|expected| {
         format!(
             "Windows runner is missing beside the installed Risso executable: {}",
             expected.display()
@@ -2030,15 +2034,29 @@ mod adoption_tests {
 }
 
 #[cfg(test)]
-#[rustfmt::skip]
-#[test]
-fn windows_helpers_prefer_the_risso_name_and_fall_back() {
-    let dir = tempfile::tempdir().unwrap();
-    assert_eq!(windows_helper_path(dir.path(), "windows-runner"), None);
-    std::fs::write(dir.path().join("orca-windows-runner.exe"), b"").unwrap();
-    assert_eq!(windows_helper_path(dir.path(), "windows-runner"), Some(dir.path().join("orca-windows-runner.exe")));
-    std::fs::write(dir.path().join("risso-windows-runner.exe"), b"").unwrap();
-    assert_eq!(windows_helper_path(dir.path(), "windows-runner"), Some(dir.path().join("risso-windows-runner.exe")));
+mod windows_helper_tests {
+    use super::windows_helper_path;
+
+    #[test]
+    fn windows_helpers_prefer_the_risso_name_and_fall_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let preferred = dir.path().join("risso-windows-runner.exe");
+        let legacy = dir.path().join("orca-windows-runner.exe");
+        assert_eq!(
+            windows_helper_path(dir.path(), "windows-runner"),
+            Err(preferred.clone())
+        );
+        std::fs::write(&legacy, b"").unwrap();
+        assert_eq!(
+            windows_helper_path(dir.path(), "windows-runner"),
+            Ok(legacy)
+        );
+        std::fs::write(&preferred, b"").unwrap();
+        assert_eq!(
+            windows_helper_path(dir.path(), "windows-runner"),
+            Ok(preferred)
+        );
+    }
 }
 
 #[cfg(all(test, unix))]

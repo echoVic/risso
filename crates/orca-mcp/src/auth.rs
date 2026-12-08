@@ -69,6 +69,7 @@ impl McpAuthKind {
 /// server shares it, so a refreshed token serves them all.
 pub(crate) struct RemoteAuth {
     server_name: String,
+    command_name: &'static str,
     source: AuthSource,
 }
 
@@ -118,6 +119,7 @@ impl RemoteAuth {
     pub(crate) fn resolve(
         config: &McpServerConfig,
         credentials_path: Option<PathBuf>,
+        command_name: &'static str,
     ) -> Result<Self, String> {
         let source = if configured_headers(config)?.contains_key(AUTHORIZATION) {
             AuthSource::Configured
@@ -128,6 +130,7 @@ impl RemoteAuth {
         };
         Ok(Self {
             server_name: config.name.clone(),
+            command_name,
             source,
         })
     }
@@ -194,7 +197,7 @@ impl RemoteAuth {
     }
 
     fn login_required(&self) -> String {
-        login_required_message(orca_core::brand::launched_command_name(), &self.server_name)
+        login_required_message(self.command_name, &self.server_name)
     }
 }
 
@@ -294,8 +297,9 @@ mod tests {
         );
     }
 
-    const LOGIN_REQUIRED: &str =
-        "MCP server requires login: run 'risso mcp login docs', or log in from /mcp";
+    fn expected_login_hint() -> String {
+        login_required_message(orca_core::brand::launched_command_name(), "docs")
+    }
 
     /// A login stored for the server, with `access_token` and the refresh
     /// token `rt-1`.
@@ -404,7 +408,7 @@ mod tests {
             .initialize()
             .expect_err("a server that turns every token away must fail");
 
-        assert_eq!(error, LOGIN_REQUIRED);
+        assert_eq!(error, expected_login_hint());
         assert_eq!(
             server.trail(),
             ["POST /mcp", "POST /token", "POST /mcp"],
@@ -428,7 +432,7 @@ mod tests {
             .expect_err("a refused refresh must fail");
 
         assert!(is_auth_required(&error), "{error}");
-        assert_eq!(error, LOGIN_REQUIRED);
+        assert_eq!(error, expected_login_hint());
         assert_eq!(
             server.trail(),
             ["POST /token"],
@@ -457,7 +461,7 @@ mod tests {
             .initialize()
             .expect_err("a login removed from the store must not be refreshed");
 
-        assert_eq!(error, LOGIN_REQUIRED);
+        assert_eq!(error, expected_login_hint());
         assert!(server.requests().is_empty(), "{:?}", server.trail());
         assert_eq!(
             load_mcp_credential(&credentials, "docs", &server.mcp_url()).expect("read"),
@@ -560,7 +564,7 @@ mod tests {
             .initialize()
             .expect_err("a server that asks for a login must fail");
 
-        assert_eq!(error, LOGIN_REQUIRED);
+        assert_eq!(error, expected_login_hint());
         assert_eq!(server.requests()[0].header("authorization"), None);
     }
 

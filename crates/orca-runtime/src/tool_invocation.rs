@@ -1049,7 +1049,8 @@ mod tests {
     #[test]
     fn apply_patch_flag_off_preserves_the_serialized_provider_prefix() {
         // Includes byte paging for saved read_file results and background command notices.
-        // A new digest means the serialized provider prefix changed, costing one prompt-cache miss per session. Update only for intended prompt or tool changes.
+        // A new digest means the serialized provider prefix changed, costing one prompt-cache
+        // miss per session. For intended prompt or tool changes, update the digests below.
         assert_eq!(
             patch_prefix_digests(),
             [

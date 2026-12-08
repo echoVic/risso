@@ -2165,18 +2165,7 @@ impl McpRegistry {
             .ok_or_else(|| format!("MCP server '{}' is not connected", tool_ref.server))?;
         let result = client.call_tool(tool_ref, arguments, elicitation_handler, should_cancel);
         self.note_answer(&tool_ref.server, &client, &result);
-        let result = result.map_err(|error| {
-            if is_auth_required(&error) {
-                // The server's user-facing status keeps the launched name. The
-                // tool result goes to the model and uses the canonical name.
-                crate::auth::login_required_message(
-                    orca_core::brand::COMMAND_NAME,
-                    &tool_ref.server,
-                )
-            } else {
-                error
-            }
-        });
+        let result = result.map_err(model_auth_error);
         let result: CallToolResult = serde_json::from_value(result?)
             .map_err(|error| format!("invalid MCP tool result: {error}"))?;
 
@@ -2291,12 +2280,16 @@ impl McpRegistry {
         let named = server.is_some();
         let mut listing = McpResourceListing {
             resources: Vec::new(),
-            errors: if named { Vec::new() } else { self.errors() },
+            errors: if named {
+                Vec::new()
+            } else {
+                self.errors().into_iter().map(model_auth_error).collect()
+            },
         };
         for (server, client) in clients {
             match self
                 .listed_resources(&server, &client, should_cancel)
-                .map_err(McpRequestError::from_message)
+                .map_err(|error| McpRequestError::from_message(model_auth_error(error)))
             {
                 Ok((listed, warning)) => {
                     listing.resources.extend(listed);
@@ -2422,12 +2415,16 @@ impl McpRegistry {
         let named = server.is_some();
         let mut listing = McpResourceTemplateListing {
             resource_templates: Vec::new(),
-            errors: if named { Vec::new() } else { self.errors() },
+            errors: if named {
+                Vec::new()
+            } else {
+                self.errors().into_iter().map(model_auth_error).collect()
+            },
         };
         for (server, client) in clients {
             match self
                 .listed_resource_templates(&server, &client, should_cancel)
-                .map_err(McpRequestError::from_message)
+                .map_err(|error| McpRequestError::from_message(model_auth_error(error)))
             {
                 Ok((listed, warning)) => {
                     listing.resource_templates.extend(listed);
@@ -2496,9 +2493,25 @@ impl McpRegistry {
         })?;
         let result = client.read_resource_or_cancel(uri, should_cancel);
         self.note_answer(server, &client, &result);
-        serde_json::from_value(result?).map_err(|error| {
+        let result = result.map_err(|error| match error {
+            McpRequestError::Failed(message) => McpRequestError::Failed(model_auth_error(message)),
+            McpRequestError::Cancelled => McpRequestError::Cancelled,
+        })?;
+        serde_json::from_value(result).map_err(|error| {
             McpRequestError::Failed(format!("invalid MCP resources/read result: {error}"))
         })
+    }
+}
+
+/// Keep the command in model-facing login hints stable across launch aliases.
+fn model_auth_error(error: String) -> String {
+    use crate::auth::MCP_AUTH_REQUIRED;
+    use orca_core::brand::{COMMAND_NAME, LEGACY_COMMAND_NAME};
+
+    let legacy_prefix = format!("{MCP_AUTH_REQUIRED}: run '{LEGACY_COMMAND_NAME} mcp login ");
+    match error.strip_prefix(&legacy_prefix) {
+        Some(rest) => format!("{MCP_AUTH_REQUIRED}: run '{COMMAND_NAME} mcp login {rest}"),
+        None => error,
     }
 }
 

@@ -295,6 +295,7 @@ impl From<MigrateArgs> for orca_runtime::command::migrate::MigrateRequest {
 }
 
 #[derive(Debug, Parser)]
+// Keep the nested usage canonical because clap's static override cannot inherit the launch name.
 #[command(
     override_usage = "risso exec [OPTIONS] [PROMPT]...\n       risso exec [OPTIONS] <COMMAND> [ARGS]"
 )]

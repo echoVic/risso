@@ -53261,7 +53261,10 @@ done
                     if broken == "MCP server 'broken': MCP server closed stdout"
                         && gone.starts_with("failed to start MCP server 'gone': ")
                         && remote
-                            == "MCP server requires login: run 'risso mcp login remote', or log in from /mcp"
+                            == &format!(
+                                "MCP server requires login: run '{} mcp login remote', or log in from /mcp",
+                                orca_core::brand::launched_command_name()
+                            )
             ),
             "{warnings:?}"
         );

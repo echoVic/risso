@@ -208,7 +208,12 @@ fn remote_auth(
     credentials_path: Option<PathBuf>,
 ) -> Result<Arc<RemoteAuth>, String> {
     remote_url(config)?;
-    RemoteAuth::resolve(config, credentials_path).map(Arc::new)
+    RemoteAuth::resolve(
+        config,
+        credentials_path,
+        orca_core::brand::launched_command_name(),
+    )
+    .map(Arc::new)
 }
 
 /// The `initialize` parameters: the protocol version Orca asks for, and who
@@ -222,6 +227,11 @@ pub(crate) fn initialize_params() -> Value {
             "version": env!("CARGO_PKG_VERSION")
         }
     })
+}
+
+#[test]
+fn initialize_advertises_risso_as_the_client_name() {
+    assert_eq!(initialize_params()["clientInfo"]["name"], "risso");
 }
 
 /// The params of a list request: the cursor of the page asked for, when it

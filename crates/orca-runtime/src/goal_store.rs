@@ -420,7 +420,7 @@ struct StoredSurfaceMutation {
 
 impl GoalStore {
     pub fn load_default() -> Result<Self, GoalStoreError> {
-        let home = orca_home();
+        let home = goal_store_home(orca_core::home::orca_home())?;
         Self::open_with_legacy(home.join(DATABASE_FILENAME), home.join(LEGACY_FILENAME))
     }
 
@@ -5498,8 +5498,10 @@ fn legacy_state(goal: &ThreadGoal) -> GoalState {
     }
 }
 
-fn orca_home() -> PathBuf {
-    orca_core::home::orca_home().unwrap_or_else(|| orca_core::home::default_home_in(Path::new("")))
+fn goal_store_home(home: Option<PathBuf>) -> Result<PathBuf, GoalStoreError> {
+    home.filter(|path| path.is_absolute()).ok_or_else(|| {
+        GoalStoreError::Invalid("Could not locate an absolute Risso home for the goal store".into())
+    })
 }
 
 #[cfg(test)]
@@ -5517,6 +5519,19 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn default_goal_store_requires_an_absolute_home() {
+        for home in [None, Some(PathBuf::from(".orca"))] {
+            let error = goal_store_home(home).unwrap_err();
+            assert!(error.to_string().contains("absolute Risso home"));
+        }
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            goal_store_home(Some(home.path().to_path_buf())).unwrap(),
+            home.path()
+        );
+    }
 
     fn create_goal(store: &GoalStore, session_id: &str) -> GoalRecord {
         store

@@ -4287,7 +4287,10 @@ mod tests {
 
     /// The auth of a server with no credentials: none is sent.
     fn no_auth(config: &McpServerConfig) -> Arc<RemoteAuth> {
-        Arc::new(RemoteAuth::resolve(config, None).expect("resolve the auth"))
+        Arc::new(
+            RemoteAuth::resolve(config, None, orca_core::brand::COMMAND_NAME)
+                .expect("resolve the auth"),
+        )
     }
 
     /// Connects over legacy SSE alone, with no credentials.

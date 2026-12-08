@@ -195,7 +195,7 @@ fn launch_with_input(request: LaunchRequest, input: &mut impl io::Read) -> Launc
         Some(name) => {
             orca_platform::process::ProcessJob::spawn_named_or_inherited(&mut command, name)
         }
-        None => orca_platform::process::ProcessJob::spawn(&mut command),
+        None => orca_platform::process::ProcessJob::spawn_unnamed_runner_child(&mut command),
     };
     let (mut child, process_job) = match spawned {
         Ok(value) => value,

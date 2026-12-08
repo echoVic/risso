@@ -2773,11 +2773,11 @@ fn a_server_that_needs_login_reports_needs_login() {
     assert_eq!(
         registry.server_statuses(),
         [McpServerStatus {
-            errors: vec![LOGIN_REQUIRED.to_string()],
+            errors: vec![launched_login_required()],
             ..status("docs", McpServerState::NeedsLogin)
         }]
     );
-    assert_eq!(registry.errors(), [LOGIN_REQUIRED]);
+    assert_eq!(registry.errors(), [launched_login_required()]);
     assert!(registry.tools().is_empty());
 
     // After `orca mcp login`, a reconnect sends the stored token.
@@ -2864,6 +2864,10 @@ fn a_call_that_finds_the_login_gone_marks_the_server_as_needing_login() {
 /// its login is gone.
 const LOGIN_REQUIRED: &str =
     "MCP server requires login: run 'risso mcp login docs', or log in from /mcp";
+
+fn launched_login_required() -> String {
+    crate::auth::login_required_message(orca_core::brand::launched_command_name(), "docs")
+}
 
 /// Stores a login with `access_token`, and no refresh token, for the
 /// OAuth test server as "docs".
@@ -3209,6 +3213,10 @@ fn a_prompt_or_resource_request_that_needs_login_marks_the_server() {
 
         let expected = if request.ends_with("with errors") {
             format!("docs: {LOGIN_REQUIRED}")
+        } else if request == "prompts/get"
+            || matches!(request, "resources/list" | "resources/templates/list")
+        {
+            launched_login_required()
         } else {
             LOGIN_REQUIRED.to_string()
         };
@@ -3445,7 +3453,7 @@ fn the_startup_statuses_stay_as_startup_left_them_when_a_login_follows() {
     let credentials = home.path().join("mcp-credentials.json");
     let registry = connected_registry(&[server.config("docs")], Some(credentials.clone()));
     let at_startup = vec![McpServerStatus {
-        errors: vec![LOGIN_REQUIRED.to_string()],
+        errors: vec![launched_login_required()],
         ..status("docs", McpServerState::NeedsLogin)
     }];
     assert_eq!(registry.startup_statuses(), Some(at_startup.clone()));
@@ -4004,7 +4012,7 @@ fn a_server_that_needs_login_ends_startup_as_needs_login() {
     assert_eq!(
         registry.server_statuses(),
         [McpServerStatus {
-            errors: vec![LOGIN_REQUIRED.to_string()],
+            errors: vec![launched_login_required()],
             ..status("docs", McpServerState::NeedsLogin)
         }]
     );
