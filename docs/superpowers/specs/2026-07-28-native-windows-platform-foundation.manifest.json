@@ -427,7 +427,7 @@
       "windows-test-portability"
     ],
     [
-      "test-home-pruning-symlink-fixture",
+      "test-home-pruning-resolver-and-claim-symlink-fixtures",
       "crates/orca-core/src/home.rs",
       "unix_std_api",
       5,
