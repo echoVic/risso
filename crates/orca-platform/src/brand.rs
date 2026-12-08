@@ -85,8 +85,10 @@ pub fn launched_command_name() -> &'static str {
     }
 }
 
-/// An exact `NPM_BRIDGE=1` marker identifies the legacy npm bridge. Package
-/// management is checked separately before selecting an npm update action.
+/// An exact `NPM_BRIDGE=1` marker identifies the legacy npm bridge because the
+/// bridge writes the value `1`. A set `RISSO_NPM_BRIDGE`, even empty or `0`,
+/// takes precedence and prevents falling back to `ORCA_NPM_BRIDGE`.
+/// Package management is checked separately before selecting an npm update action.
 pub fn launched_through_npm_bridge() -> bool {
     launched_through_npm_bridge_with(|name| std::env::var_os(name))
 }
