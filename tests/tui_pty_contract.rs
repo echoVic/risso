@@ -1477,6 +1477,9 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
         assert!(!marker.exists());
         let (started, trigger, code) = if matches!(scenario, ReturnScenario::QuitByKeyboard) {
             process.write(b"\x03").unwrap();
+            // Discard the pre-signal frame. The quit state must be observed from
+            // PTY bytes emitted after this Ctrl+C, not stale running content.
+            output.clear();
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 let frame = reconstruct_screen(&output);
@@ -1488,7 +1491,15 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
                     output.extend_from_slice(&chunk);
                 }
             }
+            assert_screen_has_text(
+                &process,
+                &mut output,
+                "This agent has finished",
+                "keyboard quit did not render the cancelled agent state",
+            );
             process.write(b"\x03").unwrap();
+            // The previous running frame can still contain a stale quit prompt.
+            output.clear();
             assert_screen_has_text(
                 &process,
                 &mut output,
