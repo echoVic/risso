@@ -155,6 +155,27 @@ test("runtime contract runs the release harness and code-mode tests", () => {
   }
 });
 
+test("runtime contract watches every workflow its contract tests read", () => {
+  const triggers = runtimeWorkflow.match(/  pull_request:\r?\n([\s\S]*?)\r?\n  push:\r?\n([\s\S]*?)\r?\n\r?\npermissions:/);
+  assert.ok(triggers, "runtime contract needs both PR and main-push path filters");
+  for (const [trigger, block] of [["PR", triggers[1]], ["push", triggers[2]]]) {
+    for (const file of ["tui-e2e.yml", "pages.yml", "site-check.yml"]) {
+      assert.ok(block.includes(`".github/workflows/${file}"`), `${trigger} must run the contract when ${file} changes`);
+    }
+  }
+});
+
+test("runtime contract runs the capability suite with isolated home and temp directories", () => {
+  const offline = runtimeWorkflow.split("- name: Run offline release and eval fixture tests")[1]?.split("- name:")[0];
+  assert.ok(offline, "the offline fixture step must exist");
+  const command = offline.replace(/\\\r?\n/g, " ").split(/\r?\n/)
+    .find((line) => line.includes("unittest discover -s scripts/eval/capability/tests"));
+  assert.deepEqual(command?.trim().split(/\s+/), [
+    "env", "-i", 'PATH="$PATH"', 'HOME="$scratch/home"', 'TMPDIR="$scratch/tmp"',
+    "python3", "-B", "-m", "unittest", "discover", "-s", "scripts/eval/capability/tests", "-v",
+  ], "the offline fixture step must run capability tests with env -i and scratch paths");
+});
+
 test("runtime contract checks both default homes for test writes", () => {
   const check = runtimeWorkflow.split("- name: Check that tests left both default homes alone")[1];
   assert.ok(check, "the runtime contract must check the default homes");

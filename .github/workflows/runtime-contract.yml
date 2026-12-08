@@ -23,6 +23,9 @@ on:
       - ".github/workflows/runtime-contract.yml"
       - ".github/workflows/release.yml"
       - ".github/workflows/windows-ci.yml"
+      - ".github/workflows/tui-e2e.yml"
+      - ".github/workflows/pages.yml"
+      - ".github/workflows/site-check.yml"
   push:
     branches: [main]
     paths:
@@ -44,6 +47,9 @@ on:
       - ".github/workflows/runtime-contract.yml"
       - ".github/workflows/release.yml"
       - ".github/workflows/windows-ci.yml"
+      - ".github/workflows/tui-e2e.yml"
+      - ".github/workflows/pages.yml"
+      - ".github/workflows/site-check.yml"
 
 permissions:
   contents: read
@@ -95,6 +101,8 @@ jobs:
           env -i PATH="$PATH" HOME="$scratch/home" TMPDIR="$scratch/tmp" \
             python3 -m unittest scripts/eval/test_repo_task.py terminal_bench/test_orca_agent.py \
               scripts/eval/code_mode/test_expected.py scripts/eval/code_mode/test_run.py
+          env -i PATH="$PATH" HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+            python3 -B -m unittest discover -s scripts/eval/capability/tests -v
           env -i PATH="$PATH" HOME="$scratch/home" TMPDIR="$scratch/tmp" \
             npm_config_offline=true npm_config_registry=http://127.0.0.1:1/ \
             npm_config_prefix="$scratch/prefix" npm_config_cache="$scratch/cache" \

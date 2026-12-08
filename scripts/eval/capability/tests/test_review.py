@@ -65,7 +65,7 @@ class ReviewTests(unittest.TestCase):
         online = scenario.load(HERE / "scenarios/K-4-doctor-online/scenario.json")
         action = f"""if 'doctor' in sys.argv:
     assert os.environ.get('DEEPSEEK_API_KEY') == {fixture_key!r}
-    assert Path(os.environ['ORCA_HOME']) == Path.cwd().parent / 'home'
+    assert Path(os.environ['ORCA_HOME']).resolve() == Path.cwd().parent / 'home', 'doctor must use the attempt home'
     print(json.dumps({{'checks':[{{'id':'credentials-online','status':'pass'}}]}}))
     raise SystemExit(0)
 """
