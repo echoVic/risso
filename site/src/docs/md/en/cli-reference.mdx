@@ -11,7 +11,7 @@ machine. The checked-in contract is also recorded in
 npm i -g @blade-ai/risso
 ```
 
-For existing installs, see [Migrating from Orca](/docs/#quickstart).
+For existing installs, see [Migrating from Orca](#quickstart/migrating-from-orca).
 
 The canonical site and installer are [rissoagent.dev](https://rissoagent.dev/).
 
@@ -120,8 +120,8 @@ If a file or unsupported link blocks `~/.risso`, close Risso and move that
 entry to a safe location. If the directory cannot be read, fix its permissions.
 
 The exit code is `0` for success, preview, cancellation, or a forward migration
-with no work. It is `1` for an error, including `--rollback` with no migration
-to roll back, `2` when confirmation requires `--yes`, and `3` when other Risso or
+with no work. It is `1` for an error (including `--rollback` with no
+migration to roll back), `2` when confirmation requires `--yes`, and `3` when other Risso or
 Orca processes must be closed.
 
 ## `risso storage`

@@ -182,6 +182,17 @@ main {
 }
 
 /* ── shared type ───────────────────────────────────────────────── */
+.hero-migration {
+  margin: 0.75rem 0 0;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.hero-migration a {
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
 .eyebrow {
   margin: 0 0 16px;
   display: inline-flex;

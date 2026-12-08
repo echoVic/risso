@@ -23,12 +23,13 @@ irm https://rissoagent.dev/install.ps1 | iex
 
 升级后首次交互启动时，如果出现迁移提示，选择 **Migrate now**。Risso 会将数据迁移或合并到 `~/.risso`，并在 `~/.orca` 留下兼容链接。显式指定[Risso 主目录](#configuration)时会跳过迁移。
 
-运行 `risso migrate` 可手动迁移、继续中断的迁移或修复迁移后的目录。用 `risso migrate --dry-run` 预览，用 `risso migrate --rollback` 把默认目录移回原处。
+运行 `risso migrate` 可手动迁移、继续中断的迁移或修复迁移后的目录。用 `risso migrate --dry-run` 预览，用 `risso migrate --rollback` 把默认目录移回原处。在脚本中运行迁移时，使用 `risso migrate --yes`。
 
-- 在 0.6.x 中优先读取 `RISSO_*`，未设置时仍读取 `ORCA_*`。
-- 项目状态优先放在 `.risso/`，也兼容已有的 `.orca/`。
-- 原生安装脚本和 npm 过渡包提供的 `orca` 别名在 0.6.x 内仍可用。新脚本请使用 `risso`。
-- 手动切换 npm 包时，先安装新包。卸载过渡包也会移除它提供的 `orca` 别名。
+如果仍在使用 npm 过渡包，请运行 `orca migrate`。通过过渡包启动时选择 **Migrate now**，迁移完成后，提示界面会切换 npm 包，显示「Done. Start Risso with `risso`.」并退出。在 Windows 上，切换会在窗口关闭后完成。运行 `orca migrate` 后，请用下面的命令手动切换 npm 包。
+
+项目中只有 `.orca/` 时，新文件仍写入该目录。将它重命名为 `.risso/` 即可切换。
+
+在 0.6.x 中优先读取 `RISSO_*`，未设置时仍读取 `ORCA_*`。原生安装脚本和 npm 过渡包在 0.6.x 内都提供 `orca` 别名。卸载过渡包也会移除它提供的别名。
 
 ```sh
 npm install -g @blade-ai/risso@0.6 && npm uninstall -g @blade-ai/orca

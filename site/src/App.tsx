@@ -74,7 +74,9 @@ const copy = {
       titlePrefix: "Risso Agent —",
       titleHighlight: "DeepSeek-native",
       titleSuffix: "terminal coding agent",
-      formerName: "Formerly Orca.",
+      formerName: "Formerly Orca. Existing installs move over on first launch. See",
+      migrationLabel: "Migrating from Orca",
+      migrationHref: "/docs/#quickstart/migrating-from-orca",
       subtitle:
         "Risso is a local terminal coding agent built around DeepSeek: long-context coding, multi-turn tool use, prefix-cache friendly prompts, resumable history, persistent goals, and approval-aware automation in one Rust binary.",
       primary: "Get started",
@@ -358,7 +360,9 @@ const copy = {
       titlePrefix: "Risso Agent —",
       titleHighlight: "DeepSeek 原生",
       titleSuffix: "终端编程智能体",
-      formerName: "原名 Orca。",
+      formerName: "原名 Orca。已有安装会在首次启动时迁移。详见",
+      migrationLabel: "从 Orca 迁移",
+      migrationHref: "/docs/#quickstart/从-orca-迁移",
       subtitle:
         "Risso 是围绕 DeepSeek 构建的本地终端代码智能体：长上下文编码、多轮工具调用、前缀缓存友好提示词、可恢复历史、持久 goal，以及带审批策略的自动化，都内建在一个 Rust 二进制里。",
       primary: "开始使用",
@@ -1169,7 +1173,9 @@ function App() {
             {locale === "zh" ? "" : " "}
             {t.hero.titleSuffix}
           </h1>
-          <p className="eyebrow">{t.hero.formerName}</p>
+          <p className="hero-migration">
+            {t.hero.formerName} <a href={t.hero.migrationHref}>{t.hero.migrationLabel}</a>{locale === "zh" ? "。" : "."}
+          </p>
           <p className="subtitle">{t.hero.subtitle}</p>
 
           <div className="actions">

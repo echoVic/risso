@@ -1,44 +1,78 @@
 import { readFileSync, readdirSync } from "node:fs";
-import GithubSlugger from "github-slugger";
+import { pathToFileURL } from "node:url";
+import { createProcessor } from "@mdx-js/mdx";
+import remarkGfm from "remark-gfm";
+import remarkSlug from "remark-slug";
+import { sectionsByLocale } from "../src/docs/navigation.ts";
 
-const docs = new URL("../src/docs/", import.meta.url);
-const router = readFileSync(new URL("Docs.tsx", docs), "utf8");
-const failures = [];
-let checked = 0;
+const origin = "https://rissoagent.dev";
 
-for (const [locale, nav] of [["en", "navEn"], ["zh", "navZh"]]) {
-  const navSource = router.match(new RegExp(`const ${nav}:[\\s\\S]*?\\n\\];`))?.[0] ?? "";
-  const routes = new Map([...navSource.matchAll(/\{ id: "([^"]+)", title: "[^"]+", file: "([^"]+)" \}/g)]
-    .map(([, id, file]) => [id, file]));
-  if (routes.size === 0) failures.push(`${locale}: no documentation routes`);
-  const pages = new Map();
-  const dir = new URL(`md/${locale}/`, docs);
-  for (const file of readdirSync(dir).filter((name) => /\.mdx?$/.test(name))) {
-    const source = readFileSync(new URL(file, dir), "utf8").replace(/^(`{3,}|~{3,}).*\n[\s\S]*?^\1[ \t]*$/gm, "");
-    const slugger = new GithubSlugger();
-    const headings = new Set([...source.matchAll(/^#{1,6}\s+(.+)$/gm)]
-      .map(([, title]) => slugger.slug(title.replaceAll("`", ""))));
-    pages.set(file.replace(/\.mdx?$/, ""), { source, headings, file });
-  }
-  for (const [id, page] of routes) {
-    if (!pages.has(page)) failures.push(`${locale}: #${id} points to missing page ${page}`);
-  }
-  for (const { source, file } of pages.values()) {
-    for (const match of source.matchAll(/\]\(<?([^\s)>]+)>?\)|href=["']([^"']+)["']/g)) {
-      const href = match[1] ?? match[2];
-      const hash = href.match(/^(?:\/docs\/)?#([^/]+)(?:\/([^/]+))?$/);
-      if (hash) {
-        checked += 1;
-        const [, id, heading] = hash;
-        const target = pages.get(routes.get(id));
-        if (target && (!heading || target.headings.has(decodeURIComponent(heading)))) continue;
-      } else if (!/^\.{0,2}\/?[^/][^:]*\.mdx?(?:[#?].*)?$/.test(href) && !/^\/docs\/.+/.test(href)) {
-        continue;
+function inspect(source, format) {
+  const headings = new Set();
+  const links = [];
+  function visit(node) {
+    if (node.type === "heading") headings.add(node.data?.id);
+    if (node.type === "link" || node.type === "definition") links.push(node.url);
+    for (const attribute of node.attributes ?? []) {
+      if (attribute.type === "mdxJsxAttribute" && attribute.name === "href") {
+        const value = attribute.value;
+        links.push(typeof value === "string" ? value : value?.data?.estree?.body[0]?.expression?.value);
       }
-      failures.push(`${locale}/${file}: unresolved documentation link ${href}`);
     }
+    for (const child of node.children ?? []) visit(child);
   }
+  const processor = createProcessor({ format, remarkPlugins: [remarkGfm, remarkSlug, () => visit] });
+  processor.runSync(processor.parse(source));
+  return { headings, links };
 }
 
-if (failures.length) throw new Error(failures.join("\n"));
-console.log(`Documentation links verified: ${checked}`);
+export function checkDocsLinks(routes, sources) {
+  const pages = new Map([...sources].map(([file, source]) => [file, inspect(source, file.endsWith(".mdx") ? "mdx" : "md")]));
+  const destinations = new Map();
+  const failures = [];
+  let checked = 0;
+  for (const { id, file } of routes) {
+    const page = pages.get(`${file}.mdx`) ?? pages.get(`${file}.md`);
+    if (page) destinations.set(id, page);
+    else failures.push(`#${id} points to missing documentation page ${file}`);
+  }
+  for (const [file, { links }] of pages) {
+    for (const href of links) {
+      const destination = typeof href === "string" ? href : "";
+      const url = URL.parse(destination, `${origin}/docs/`);
+      if (url && /^(?:https?:|mailto:)/.test(url.protocol) && url.hostname !== "rissoagent.dev") continue;
+      // The docs also link to the canonical homepage.
+      if (destination === `${origin}/`) continue;
+      const route = destination.match(/^(?:(?:https:\/\/rissoagent\.dev)?\/docs\/?)?#([^/]+)(?:\/([^/]+))?$/);
+      if (route) {
+        const [, id, heading] = route;
+        const page = destinations.get(id);
+        try {
+          if (page && (!heading || page.headings.has(decodeURIComponent(heading)))) {
+            checked++;
+            continue;
+          }
+        } catch {
+          // Invalid percent encoding is reported as an unresolved link.
+        }
+      }
+      failures.push(`${file}: unresolved documentation link ${href ?? "(non-literal href)"}`);
+    }
+  }
+  return { checked, failures };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  let checked = 0;
+  const failures = [];
+  for (const [locale, nav] of Object.entries(sectionsByLocale)) {
+    const dir = new URL(`../src/docs/md/${locale}/`, import.meta.url);
+    const sources = readdirSync(dir).filter((file) => /\.mdx?$/.test(file))
+      .map((file) => [file, readFileSync(new URL(file, dir), "utf8")]);
+    const result = checkDocsLinks(nav.flatMap((group) => group.items), sources);
+    checked += result.checked;
+    failures.push(...result.failures.map((failure) => `${locale}/${failure}`));
+  }
+  if (failures.length) throw new Error(failures.join("\n"));
+  console.log(`Documentation links verified: ${checked}`);
+}

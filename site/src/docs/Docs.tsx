@@ -1,10 +1,9 @@
 import {
   Suspense,
   useEffect,
-  useMemo,
+  lazy,
   useState,
   type ComponentType,
-  type ReactNode,
 } from "react";
 import {
   applySeoHead,
@@ -21,6 +20,8 @@ import remarkGfm from "remark-gfm";
 import remarkSlug from "remark-slug";
 import rehypeHighlight from "rehype-highlight";
 import { MDXProvider } from "@mdx-js/react";
+import { sectionsByLocale } from "./navigation";
+import Overview from "./md/en/overview.mdx";
 import { mdxComponents } from "./mdx-components";
 import "highlight.js/styles/github-dark.css";
 
@@ -69,163 +70,40 @@ const navCopy: Record<
   },
 };
 
-type DocSection = { id: string; title: string; file: string };
-type NavGroup = { label: string; items: DocSection[] };
-
-const navEn: NavGroup[] = [
-  {
-    label: "Get Started",
-    items: [
-      { id: "overview", title: "Overview", file: "overview" },
-      { id: "quickstart", title: "Quickstart", file: "quickstart" },
-      { id: "cli-reference", title: "CLI Reference", file: "cli-reference" },
-      { id: "configuration", title: "Configuration", file: "configuration" },
-    ],
-  },
-  {
-    label: "Core Concepts",
-    items: [
-      { id: "agent-loop", title: "Agent Loop", file: "agent-loop" },
-      { id: "context-window", title: "Context Window", file: "context-window" },
-      { id: "prefix-cache", title: "Prefix Cache", file: "prefix-cache" },
-      { id: "models", title: "Models", file: "models" },
-      { id: "approval-modes", title: "Approval Modes", file: "approval-modes" },
-    ],
-  },
-  {
-    label: "Interactive TUI",
-    items: [
-      { id: "terminal-ui", title: "Terminal UI", file: "terminal-ui" },
-      { id: "session-commands", title: "Session Commands", file: "session-commands" },
-      { id: "mention-search", title: "Mention Search", file: "mention-search" },
-      { id: "side-conversations", title: "Side Conversations", file: "side-conversations" },
-      { id: "goal-mode", title: "Goal Mode", file: "goal-mode" },
-    ],
-  },
-  {
-    label: "Headless & Automation",
-    items: [
-      { id: "orca-exec", title: "risso exec", file: "orca-exec" },
-      { id: "orca-exec-resume", title: "risso exec resume", file: "orca-exec-resume" },
-      { id: "verifier-gate", title: "Verifier Gate", file: "verifier-gate" },
-      { id: "jsonl-output", title: "JSONL Output", file: "jsonl-output" },
-      { id: "workflows", title: "Workflows", file: "workflows" },
-    ],
-  },
-  {
-    label: "Extend",
-    items: [
-      { id: "skills-plugins", title: "Skills & Plugins", file: "skills-plugins" },
-      { id: "mcp-integration", title: "MCP Integration", file: "mcp-integration" },
-      { id: "computer-use", title: "Computer Use (macOS)", file: "computer-use" },
-    ],
-  },
-];
-
-const navZh: NavGroup[] = [
-  {
-    label: "入门",
-    items: [
-      { id: "overview", title: "概述", file: "overview" },
-      { id: "quickstart", title: "快速上手", file: "quickstart" },
-      { id: "cli-reference", title: "CLI 参考", file: "cli-reference" },
-      { id: "configuration", title: "配置说明", file: "configuration" },
-    ],
-  },
-  {
-    label: "核心概念",
-    items: [
-      { id: "agent-loop", title: "Agent 循环", file: "agent-loop" },
-      { id: "context-window", title: "上下文窗口", file: "context-window" },
-      { id: "prefix-cache", title: "前缀缓存", file: "prefix-cache" },
-      { id: "models", title: "模型选择", file: "models" },
-      { id: "approval-modes", title: "审批模式", file: "approval-modes" },
-    ],
-  },
-  {
-    label: "交互式 TUI",
-    items: [
-      { id: "terminal-ui", title: "终端界面", file: "terminal-ui" },
-      { id: "session-commands", title: "会话命令", file: "session-commands" },
-      { id: "mention-search", title: "Mention 搜索", file: "mention-search" },
-      { id: "side-conversations", title: "侧边对话", file: "side-conversations" },
-      { id: "goal-mode", title: "Goal 模式", file: "goal-mode" },
-    ],
-  },
-  {
-    label: "Headless & 自动化",
-    items: [
-      { id: "orca-exec", title: "risso exec", file: "orca-exec" },
-      { id: "orca-exec-resume", title: "risso exec resume", file: "orca-exec-resume" },
-      { id: "verifier-gate", title: "Verifier 门控", file: "verifier-gate" },
-      { id: "jsonl-output", title: "JSONL 输出", file: "jsonl-output" },
-      { id: "workflows", title: "Workflows 工作流", file: "workflows" },
-    ],
-  },
-  {
-    label: "扩展",
-    items: [
-      { id: "skills-plugins", title: "Skills 与插件", file: "skills-plugins" },
-      { id: "mcp-integration", title: "MCP 集成", file: "mcp-integration" },
-      { id: "computer-use", title: "Computer Use（macOS）", file: "computer-use" },
-    ],
-  },
-];
-
-const sectionsByLocale: Record<Locale, NavGroup[]> = { en: navEn, zh: navZh };
 const defaultLocale: Locale = "en";
 
-type MdxModule = { default: ComponentType };
+const markdownPages = import.meta.glob<string>("./md/**/*.md", { query: "?raw", import: "default" });
+const mdxPages = import.meta.glob<{ default: ComponentType }>(["./md/**/*.mdx", "!./md/en/overview.mdx"]);
 
-// Eager loading keeps the overview (and every section) available synchronously
-// during SSR, so crawlers that don't run JS see real documentation content
-// instead of the "Section not found" fallback.
-const mdLoaders = (import.meta as any).glob("./md/**/*.md", {
-  query: "?raw",
-  import: "default",
-  eager: true,
-}) as Record<string, string>;
-
-const mdxLoaders = (import.meta as any).glob("./md/**/*.mdx", {
-  eager: true,
-}) as Record<string, MdxModule>;
-
-type LoadedContent =
-  | { kind: "md"; text: string }
-  | { kind: "mdx"; MdxComponent: ComponentType }
-  | null;
-
-function getLoadedContent(locale: Locale, file: string): LoadedContent {
-  const langDir = locale === "zh" ? "zh" : "en";
-  const mdxKey = `./md/${langDir}/${file}.mdx`;
-  const mdKey = `./md/${langDir}/${file}.md`;
-  if (mdxLoaders[mdxKey]) {
-    return { kind: "mdx" as const, MdxComponent: mdxLoaders[mdxKey].default };
-  }
-  if (mdLoaders[mdKey]) {
-    return { kind: "md" as const, text: mdLoaders[mdKey] };
-  }
-  return null;
+const pages: Record<string, ComponentType> = { "./md/en/overview": Overview };
+for (const [file, load] of Object.entries(markdownPages)) {
+  pages[file.replace(/\.md$/, "")] = lazy(async () => {
+    const text = await load();
+    return { default: () => (
+      <ReactMarkdown remarkPlugins={[remarkGfm, remarkSlug] as any} rehypePlugins={[rehypeHighlight] as any}>
+        {text}
+      </ReactMarkdown>
+    ) };
+  });
+}
+for (const [file, load] of Object.entries(mdxPages)) {
+  pages[file.replace(/\.mdx$/, "")] = lazy(load);
 }
 
-function MdxRenderer({ component }: { component: ComponentType }) {
-  const Comp = component;
-  return (
-    <MDXProvider components={mdxComponents}>
-      <Comp />
-    </MDXProvider>
-  );
-}
+function DocPage({ Page, heading }: { Page: ComponentType; heading?: string }) {
+  useEffect(() => {
+    if (!heading) {
+      window.scrollTo(0, 0);
+      return;
+    }
+    try {
+      document.getElementById(decodeURIComponent(heading))?.scrollIntoView();
+    } catch {
+      // A malformed fragment has no heading target.
+    }
+  }, [Page, heading]);
 
-function MarkdownRenderer({ text }: { text: string }) {
-  return (
-    <ReactMarkdown
-      remarkPlugins={[remarkGfm, remarkSlug] as any}
-      rehypePlugins={[rehypeHighlight] as any}
-    >
-      {text}
-    </ReactMarkdown>
-  );
+  return <MDXProvider components={mdxComponents}><Page /></MDXProvider>;
 }
 
 function LoadingSkeleton() {
@@ -247,17 +125,10 @@ function LoadingSkeleton() {
 
 export default function Docs() {
   const [locale, setLocale] = useState<Locale>(() => detectInitialLocale() as Locale);
-  const [route, setRoute] = useState("overview");
+  const [route, setRoute] = useState(() => typeof window === "undefined" ? "overview" : window.location.hash.slice(1) || "overview");
   const [activeId, heading] = route.split("/", 2);
-
-
   const nav = sectionsByLocale[locale];
-
-  const activeSection = useMemo(() => {
-    const flat: Record<string, DocSection> = {};
-    nav.forEach((g) => g.items.forEach((s) => (flat[s.id] = s)));
-    return flat[activeId];
-  }, [nav, activeId]);
+  const activeSection = nav.flatMap((group) => group.items).find((item) => item.id === activeId);
 
   useEffect(() => {
     const copy = seoCopy[locale] || seoCopy[defaultLocale];
@@ -277,20 +148,6 @@ export default function Docs() {
     return () => window.removeEventListener("hashchange", readRoute);
   }, []);
 
-  useEffect(() => {
-    if (!heading) {
-      window.scrollTo(0, 0);
-      return;
-    }
-    let id: string;
-    try {
-      id = decodeURIComponent(heading);
-    } catch {
-      return;
-    }
-    document.getElementById(id)?.scrollIntoView();
-  }, [activeId, heading, locale]);
-
   const handleNavClick = (id: string) => {
     setRoute(id);
     if (window.location.hash !== `#${id}`) {
@@ -298,18 +155,9 @@ export default function Docs() {
     }
   };
 
-  const loaded = activeSection ? getLoadedContent(locale, activeSection.file) : null;
+  const Page = activeSection && pages[`./md/${locale}/${activeSection.file}`];
   const pageTitle = locale === "zh" ? "Risso Agent 文档" : "Risso Agent Documentation";
   const t = navCopy[locale];
-
-  let content: ReactNode;
-  if (!loaded) {
-    content = <p>Section not found.</p>;
-  } else if (loaded.kind === "md") {
-    content = <MarkdownRenderer text={loaded.text} />;
-  } else {
-    content = <MdxRenderer component={loaded.MdxComponent} />;
-  }
 
   return (
     <div className="docs-page">
@@ -382,7 +230,9 @@ export default function Docs() {
               {pageTitle} <span className="docs-version">{releaseVersion}</span>
             </h1>
             <div className="docs-markdown">
-              <Suspense fallback={<LoadingSkeleton />}>{content}</Suspense>
+              <Suspense fallback={<LoadingSkeleton />}>
+                {Page ? <DocPage key={`${locale}/${activeId}`} Page={Page} heading={heading} /> : <p>Section not found.</p>}
+              </Suspense>
             </div>
           </div>
         </main>
