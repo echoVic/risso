@@ -19,22 +19,29 @@ curl -fsSL https://rissoagent.dev/install.sh | sh
 irm https://rissoagent.dev/install.ps1 | iex
 ```
 
+使用原生安装脚本升级已有的 Orca 时，会保留 `orca` 命令来运行 Risso。如需跳过别名，请在运行安装脚本前设置 `RISSO_NO_ORCA_ALIAS=1`。
+
 ## 从 Orca 迁移
 
 升级后首次交互启动时，如果出现迁移提示，选择 **Migrate now**。Risso 会将数据迁移或合并到 `~/.risso`，并在 `~/.orca` 留下兼容链接。显式指定[Risso 主目录](#configuration)时会跳过迁移。
 
 运行 `risso migrate` 可手动迁移、继续中断的迁移或修复迁移后的目录。用 `risso migrate --dry-run` 预览，用 `risso migrate --rollback` 把默认目录移回原处。在脚本中运行迁移时，使用 `risso migrate --yes`。
 
-如果仍在使用 npm 过渡包，请运行 `orca migrate`。通过过渡包启动时选择 **Migrate now**，迁移完成后，提示界面会切换 npm 包，显示「Done. Start Risso with `risso`.」并退出。在 Windows 上，切换会在窗口关闭后完成。运行 `orca migrate` 后，请用下面的命令手动切换 npm 包，先安装新包。
+如果仍在使用 npm 过渡包，请运行 `orca migrate`。 通过 npm 过渡包启动后，选择 **Migrate now**，迁移成功后 Risso 会开始切换 npm 包。在 macOS 和 Linux 上，切换完成后会显示「Done. Start Risso with `risso`.」并退出。在 Windows 上会显示「Upgrade started.」。Risso 退出后，安装脚本会在同一窗口中完成切换。请保持窗口打开，等 npm 输出结果后再运行 `risso`。运行 `orca migrate` 会保留当前 npm 包。如需手动切换，请依次运行下面两条命令。
+
+如果你在 Windows 上用独立安装脚本安装了 Orca 0.5.x，请在 PowerShell 中运行 `irm https://rissoagent.dev/install.ps1 | iex` 升级。Orca 0.5.x 内提供的更新可能无法启动新版安装脚本。
+
+如果你用 npm 安装了 Orca 0.5.x，请用下方的切换命令升级。遗留的 0.5.x 二进制文件仍可通过兼容链接运行，升级后请将其移除。
 
 项目状态优先放在 `.risso/`，Risso 仍会读取 `.orca/` 以保持兼容。新脚本请使用 `risso`。
 
 项目中只有 `.orca/` 时，新文件仍写入该目录。将它重命名为 `.risso/` 即可切换。
 
-在 0.6.x 中优先读取 `RISSO_*`，未设置时仍读取 `ORCA_*`。原生安装脚本和 npm 过渡包在 0.6.x 内都提供 `orca` 别名。卸载过渡包也会移除它提供的别名。
+在 0.6.x 中优先读取 `RISSO_*`，未设置时仍读取 `ORCA_*`。npm 过渡包和原生升级安装可在 0.6.x 内保留 `orca` 别名。卸载过渡包也会移除它提供的别名。
 
 ```sh
-npm install -g @blade-ai/risso@0.6 && npm uninstall -g @blade-ai/orca
+npm install -g @blade-ai/risso@0.6
+npm uninstall -g @blade-ai/orca
 ```
 
 ## 配置凭据

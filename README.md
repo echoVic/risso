@@ -42,6 +42,8 @@ On Windows PowerShell:
 irm https://rissoagent.dev/install.ps1 | iex
 ```
 
+When a native installer upgrades an existing Orca install, it keeps an `orca` command that runs Risso. Set `RISSO_NO_ORCA_ALIAS=1` before running the installer to skip creating the alias.
+
 From a project directory, provision its restricted sandbox capability with:
 
 ```powershell
@@ -75,9 +77,13 @@ With no explicit override, `<home>` is `~/.risso` once Risso has created or migr
 
 If an unmarked `~/.risso` contains files, migration merges them into the Orca home before moving it. If `~/.risso` is already a Risso home and an older Orca has left a real `~/.orca` directory, migration merges the other way. The active home wins at each clashing path. The command prints each clashing relative path and stores the losing entries in `<home>/merge-backups/<YYYYMMDD-HHMMSS>[-N]`. Rollback leaves the backup in place. If a file or unsupported link blocks `~/.risso`, close Risso, move a blocking file or link to a safe location, or fix the directory permissions, then retry the migration.
 
-If you still have the npm bridge, only `orca` is available until you switch packages, so run `orca migrate`. `--rollback` records a dismissal so the startup offer does not return. To go back to the 0.5.x npm package, run `npm install -g @blade-ai/orca@0.5` because `@blade-ai/orca@latest` is now the bridge.
+If you still have the npm bridge, run `orca migrate`. `--rollback` records a dismissal so the startup offer does not return. To go back to the 0.5.x npm package, first run `orca migrate --rollback` or `risso migrate --rollback`, whichever command you have. Then run `npm install -g @blade-ai/orca@0.5`. To stop 0.5.x from offering the bridge again, set `update_check = false` in `~/.orca/config.toml`.
 
-After choosing **Migrate now** through the npm bridge, the prompt switches npm packages and exits with “Done. Start Risso with `risso`.” On Windows, the switch finishes after the window closes. `orca migrate` leaves the npm package in place. To switch it manually, use the npm command below.
+After you choose **Migrate now** through the npm bridge, Risso starts the package switch once migration succeeds. On macOS and Linux, it exits with “Done. Start Risso with `risso`.” after the switch completes. On Windows, it prints “Upgrade started.” The installer finishes in the same window after Risso exits. Keep the window open until npm prints its result, then run `risso`. `orca migrate` leaves the npm package in place. Use the two commands below to switch manually.
+
+If you installed Orca 0.5.x on Windows with the standalone installer, run `irm https://rissoagent.dev/install.ps1 | iex` in PowerShell to upgrade. The update offered inside Orca 0.5.x may fail to start the new installer.
+
+If you installed Orca 0.5.x with npm, use the switch commands below in place of the plain install command. A leftover 0.5.x binary can still run through the compatibility link. Remove it after upgrading.
 
 A project with only `.orca/` keeps writing new project files there. Rename that folder to `.risso/` to switch.
 
@@ -87,7 +93,8 @@ A project with only `.orca/` keeps writing new project files there. Rename that 
 - To switch npm packages manually, install the new package first. Removing the bridge also removes the npm-provided `orca` alias.
 
 ```sh
-npm install -g @blade-ai/risso@0.6 && npm uninstall -g @blade-ai/orca
+npm install -g @blade-ai/risso@0.6
+npm uninstall -g @blade-ai/orca
 ```
 
 ## Use
@@ -286,7 +293,7 @@ in `risso exec`, the app server, ACP, and the daemon.
 
 [Pilion Browser](https://github.com/echoVic/pilion-browser) is a desktop browser that works as an ACP client. The built-in **Orca** preset forwards `DEEPSEEK_API_KEY` and exposes its own tabs to Risso as MCP tools (`browser_snapshot`, `browser_screenshot`, navigate, click, type) with approval-before-action and human takeover. Installers for macOS, Windows and Linux are on the [Pilion releases page](https://github.com/echoVic/pilion-browser/releases).
 
-When `orca` is available, the built-in **Orca** preset runs `orca --mode=acp`. Native installers provide the alias. The `@blade-ai/risso` package installs only `risso`, and the npm switch above removes the `@blade-ai/orca` bridge. After switching, in Pilion’s Agent settings, add a custom local command for `risso --mode=acp`: set the command to `risso` (or its absolute path) and the arguments to `["--mode=acp"]`.
+When `orca` is available, the built-in **Orca** preset runs `orca --mode=acp`. A native upgrade from Orca can keep that alias. The `@blade-ai/risso` package installs only `risso`, and the npm switch above removes the `@blade-ai/orca` bridge. After switching, in Pilion’s Agent settings, add a custom local command for `risso --mode=acp`: set the command to `risso` (or its absolute path) and the arguments to `["--mode=acp"]`.
 
 Without an `orca` command, Pilion's Orca preset installs and runs its own pinned `@blade-ai/orca@0.4.31`, an older Orca that uses `~/.orca`. Use the custom command above after switching. Pilion forwards only allowlisted environment variables to custom commands and excludes the API key. Keep the key in `<home>/auth.json`, or set it in the command's env field.
 

@@ -33,6 +33,8 @@ Windows PowerShell の場合：
 irm https://rissoagent.dev/install.ps1 | iex
 ```
 
+ネイティブインストーラーで既存の Orca を更新すると、Risso を起動する `orca` コマンドが引き継がれます。別名の作成を省くには、インストーラーを実行する前に `RISSO_NO_ORCA_ALIAS=1` を設定してください。
+
 プロジェクトディレクトリで、制限付きサンドボックスを構成します。
 
 ```powershell
@@ -52,9 +54,13 @@ npm パッケージは macOS、Linux、Windows の ARM64 / x64 に対応して�
 
 未登録の `~/.risso` にファイルがあれば、移行で Orca のホームに統合してから移動します。`~/.risso` がすでに Risso のホームで、旧版 Orca が実ディレクトリ `~/.orca` を作った場合は、Orca のデータを Risso のホームに統合します。同じパスでは使用中のホームの内容を優先し、競合する相対パスを一つずつ表示し、競合した内容は `<home>/merge-backups/<YYYYMMDD-HHMMSS>[-N]` に保存します。ロールバックでもバックアップは残ります。Risso を終了してから、`~/.risso` を塞ぐファイルや未対応リンクを安全な場所に移してください。ディレクトリを読めない場合は権限を修正し、移行を再実行してください。
 
-npm の移行用パッケージでは、切り替えまで `orca` だけが使えるため、`orca migrate` を実行してください。`--rollback` は案内を非表示にする設定を記録するため、次回起動時に案内は表示されません。npm で 0.5.x に戻すには `npm install -g @blade-ai/orca@0.5` を実行してください。`@blade-ai/orca@latest` は現在、移行用パッケージです。
+npm の移行用パッケージを使用中の場合は、`orca migrate` を実行してください。`--rollback` は案内を非表示にする設定を記録します。npm で 0.5.x に戻すには、まず利用できる方の `orca migrate --rollback` または `risso migrate --rollback` を実行します。その後に `npm install -g @blade-ai/orca@0.5` を実行してください。0.5.x で移行用パッケージへの更新案内を止めるには、`~/.orca/config.toml` に `update_check = false` を設定してください。
 
-npm の移行用パッケージから起動し、**Migrate now** を選ぶと、移行後に npm パッケージが切り替わり、「Done. Start Risso with `risso`.」と表示して終了します。Windows ではウィンドウを閉じた後に切り替えが完了します。`orca migrate` で移行した場合は、下記の npm コマンドで手動で切り替えてください。
+npm の移行用パッケージから起動して **Migrate now** を選ぶと、移行が成功した後にパッケージの切り替えが始まります。macOS と Linux では、切り替えが完了してから「Done. Start Risso with `risso`.」と表示して終了します。Windows では「Upgrade started.」と表示し、Risso の終了後に同じウィンドウでインストーラーが処理を完了します。npm が結果を表示するまでウィンドウを開いたままにし、その後 `risso` を実行してください。`orca migrate` で移行した場合、npm パッケージはそのままです。手動で切り替えるには、下記の 2 つのコマンドを順に実行してください。
+
+Windows でスタンドアロンインストーラーを使って Orca 0.5.x をインストールした場合は、PowerShell で `irm https://rissoagent.dev/install.ps1 | iex` を実行して更新してください。Orca 0.5.x 内で案内される更新では、新しいインストーラーが起動しない場合があります。
+
+npm で Orca 0.5.x をインストールした場合は、下記の切り替えコマンドで更新してください。残っている 0.5.x のバイナリは互換リンクを通じて引き続き動作するため、更新後に削除してください。
 
 プロジェクトに `.orca/` だけがある場合、新しいプロジェクトファイルもそこに書き込まれます。切り替えるにはフォルダー名を `.risso/` に変更してください。
 
@@ -64,7 +70,8 @@ npm の移行用パッケージから起動し、**Migrate now** を選ぶと、
 - npm パッケージを手動で切り替える場合は、新しいパッケージを先にインストールします。移行用パッケージを削除すると、その `orca` エイリアスも削除されます。
 
 ```sh
-npm install -g @blade-ai/risso@0.6 && npm uninstall -g @blade-ai/orca
+npm install -g @blade-ai/risso@0.6
+npm uninstall -g @blade-ai/orca
 ```
 
 ## 使い方
@@ -92,7 +99,7 @@ TUI では `@` でファイル、Skills、Plugins、MCP Resources を検索で�
 
 [Pilion Browser](https://github.com/echoVic/pilion-browser) は ACP クライアントとして動作するデスクトップブラウザーです。組み込みの **Orca** プリセットは `DEEPSEEK_API_KEY` を転送し、自身のタブを MCP ツール（`browser_snapshot`、`browser_screenshot`、ナビゲート、クリック、入力）として Risso に公開します。操作前の承認と人間による引き継ぎに対応しています。macOS、Windows、Linux のインストーラーは [Pilion のリリースページ](https://github.com/echoVic/pilion-browser/releases) にあります。
 
-`orca` が利用できる場合、組み込みの **Orca** プリセットは `orca --mode=acp` を実行します。ネイティブインストーラーはこのエイリアスを作成します。`@blade-ai/risso` がインストールするのは `risso` のみで、上の npm 切り替え手順では移行用の `@blade-ai/orca` パッケージが削除されます。切り替え後は、Pilion の Agent 設定で `risso --mode=acp` をカスタムローカルコマンドとして追加してください。コマンドには `risso`（またはその絶対パス）、引数には `["--mode=acp"]` を指定します。
+`orca` が利用できる場合、組み込みの **Orca** プリセットは `orca --mode=acp` を実行します。Orca をネイティブインストーラーで更新すると、このエイリアスを引き継げます。`@blade-ai/risso` がインストールするのは `risso` のみで、上の npm 切り替え手順では移行用の `@blade-ai/orca` パッケージが削除されます。切り替え後は、Pilion の Agent 設定で `risso --mode=acp` をカスタムローカルコマンドとして追加してください。コマンドには `risso`（またはその絶対パス）、引数には `["--mode=acp"]` を指定します。
 
 `orca` が見つからない場合、Pilion の Orca プリセットは `~/.orca` を使う旧版の `@blade-ai/orca@0.4.31` をインストールして実行します。切り替え後は上記のカスタムコマンドで `risso` を実行してください。カスタムコマンドに渡される環境変数は Pilion の許可リストに含まれるものだけで、API キーは含まれません。キーは `<home>/auth.json` に保存するか、コマンドの env フィールドで指定してください。
 

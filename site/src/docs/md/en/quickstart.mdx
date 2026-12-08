@@ -20,22 +20,29 @@ curl -fsSL https://rissoagent.dev/install.sh | sh
 irm https://rissoagent.dev/install.ps1 | iex
 ```
 
+When a native installer upgrades an existing Orca install, it keeps an `orca` command that runs Risso. Set `RISSO_NO_ORCA_ALIAS=1` before running the installer to skip creating the alias.
+
 ## Migrating from Orca
 
 On the first interactive launch after upgrading, choose **Migrate now** when prompted. Risso moves or merges your data into `~/.risso` and leaves a compatibility link at `~/.orca`. An explicit [Risso home](#configuration) skips migration.
 
 Run `risso migrate` to start manually, resume an interrupted move, or repair a migrated home. Use `risso migrate --dry-run` to preview the move and `risso migrate --rollback` to move the default home back. Use `risso migrate --yes` when running from a script.
 
-If you still have the npm bridge, run `orca migrate`. After choosing **Migrate now** through the bridge at startup, the prompt switches npm packages and exits with “Done. Start Risso with `risso`.” On Windows, the switch finishes after the window closes. `orca migrate` leaves the npm package in place. To switch npm packages manually, install the new package first, using the command below.
+If you still have the npm bridge, run `orca migrate`. After you choose **Migrate now** through the npm bridge, Risso starts the package switch once migration succeeds. On macOS and Linux, it exits with “Done. Start Risso with `risso`.” after the switch completes. On Windows, it prints “Upgrade started.” The installer finishes in the same window after Risso exits. Keep the window open until npm prints its result, then run `risso`. `orca migrate` leaves the npm package in place. Use the two commands below to switch manually.
+
+If you installed Orca 0.5.x on Windows with the standalone installer, run `irm https://rissoagent.dev/install.ps1 | iex` in PowerShell to upgrade. The update offered inside Orca 0.5.x may fail to start the new installer.
+
+If you installed Orca 0.5.x with npm, use the switch commands below in place of the plain install command. A leftover 0.5.x binary can still run through the compatibility link. Remove it after upgrading.
 
 Use `.risso/` for project state. Risso still reads `.orca/` for compatibility. Start new scripts with `risso`.
 
 A project with only `.orca/` keeps writing new project files there. Rename it to `.risso/` to switch.
 
-In 0.6.x, `RISSO_*` variables take precedence and `ORCA_*` variables remain available as fallbacks. Native installers and the npm bridge provide the `orca` alias through 0.6.x. Uninstalling the bridge removes its alias.
+In 0.6.x, `RISSO_*` variables take precedence and `ORCA_*` variables remain available as fallbacks. The npm bridge and upgraded native installs can keep the `orca` alias through 0.6.x. Uninstalling the bridge removes its alias.
 
 ```sh
-npm install -g @blade-ai/risso@0.6 && npm uninstall -g @blade-ai/orca
+npm install -g @blade-ai/risso@0.6
+npm uninstall -g @blade-ai/orca
 ```
 
 ## Configure credentials

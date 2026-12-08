@@ -33,6 +33,8 @@ Trên Windows PowerShell:
 irm https://rissoagent.dev/install.ps1 | iex
 ```
 
+Khi nâng cấp bản Orca hiện có bằng trình cài đặt gốc, lệnh `orca` được giữ lại để chạy Risso. Đặt `RISSO_NO_ORCA_ALIAS=1` trước khi chạy trình cài đặt để bỏ qua việc tạo bí danh.
+
 Trong thư mục dự án, cấu hình sandbox giới hạn bằng lệnh:
 
 ```powershell
@@ -52,9 +54,13 @@ Khi không chỉ định đường dẫn, `<home>` là `~/.risso` sau khi Risso 
 
 Nếu `~/.risso` có tệp nhưng chưa được xác nhận là thư mục của Risso, quá trình di chuyển sẽ hợp nhất các tệp đó vào thư mục Orca trước khi chuyển thư mục. Nếu `~/.risso` đã là thư mục Risso và Orca cũ tạo một thư mục thực tại `~/.orca`, dữ liệu Orca được hợp nhất vào Risso. Mỗi đường dẫn trùng ưu tiên bản trong thư mục đang dùng. Lệnh in từng đường dẫn tương đối bị xung đột và lưu các mục đó tại `<home>/merge-backups/<YYYYMMDD-HHMMSS>[-N]`. Hoàn tác vẫn giữ bản sao lưu đó. Nếu một tệp hoặc liên kết không được hỗ trợ chặn `~/.risso`, hãy đóng Risso và chuyển tệp hoặc liên kết đang chặn sang nơi an toàn. Nếu không đọc được thư mục, hãy sửa quyền trước khi thử lại.
 
-Khi dùng gói cầu nối npm, bạn chỉ có lệnh `orca` cho đến khi chuyển gói, nên hãy chạy `orca migrate`. `--rollback` lưu dấu đã bỏ qua lời nhắc, nên lời nhắc sẽ không hiện lại khi khởi động. Để quay lại bản 0.5.x trên npm, chạy `npm install -g @blade-ai/orca@0.5` vì `@blade-ai/orca@latest` hiện là gói cầu nối.
+Nếu vẫn dùng gói cầu nối npm, hãy chạy `orca migrate`. `--rollback` ghi nhận việc bỏ qua lời nhắc chuyển dữ liệu khi khởi động. Để quay lại bản 0.5.x trên npm, trước tiên hãy chạy `orca migrate --rollback` hoặc `risso migrate --rollback`, tùy lệnh nào đang có sẵn. Sau đó chạy `npm install -g @blade-ai/orca@0.5`. Để 0.5.x ngừng đề xuất cập nhật lại gói cầu nối, hãy đặt `update_check = false` trong `~/.orca/config.toml`.
 
-Khi chọn **Migrate now** sau khi khởi chạy qua gói cầu nối npm, trình hướng dẫn sẽ đổi gói sau khi chuyển dữ liệu xong, hiện “Done. Start Risso with `risso`.” rồi thoát. Trên Windows, việc đổi gói hoàn tất sau khi cửa sổ đóng. Nếu chạy `orca migrate`, hãy đổi gói thủ công bằng lệnh npm bên dưới.
+Khi khởi chạy qua gói cầu nối npm và chọn **Migrate now**, Risso bắt đầu đổi gói sau khi chuyển dữ liệu thành công. Trên macOS và Linux, khi đổi gói xong, Risso hiện “Done. Start Risso with `risso`.” rồi thoát. Trên Windows, Risso hiện “Upgrade started.” và trình cài đặt hoàn tất trong cùng cửa sổ sau khi Risso thoát. Hãy giữ cửa sổ mở đến khi npm in kết quả rồi chạy `risso`. `orca migrate` giữ nguyên gói npm. Để đổi gói thủ công, chạy lần lượt hai lệnh bên dưới.
+
+Nếu bạn đã cài Orca 0.5.x trên Windows bằng trình cài đặt độc lập, hãy chạy `irm https://rissoagent.dev/install.ps1 | iex` trong PowerShell để nâng cấp. Bản cập nhật trong Orca 0.5.x có thể không khởi chạy được trình cài đặt mới.
+
+Nếu bạn đã cài Orca 0.5.x qua npm, hãy nâng cấp bằng các lệnh chuyển gói bên dưới. Tệp thực thi 0.5.x còn sót lại vẫn có thể chạy qua liên kết tương thích. Hãy gỡ tệp đó sau khi nâng cấp.
 
 Nếu dự án chỉ có `.orca/`, các tệp dự án mới vẫn được lưu tại đó. Hãy đổi tên thư mục thành `.risso/` để chuyển sang đường dẫn mới.
 
@@ -64,7 +70,8 @@ Nếu dự án chỉ có `.orca/`, các tệp dự án mới vẫn được lưu
 - Khi tự chuyển gói npm, hãy cài gói mới trước. Gỡ gói cầu nối cũng sẽ gỡ bí danh `orca` do gói đó cung cấp.
 
 ```sh
-npm install -g @blade-ai/risso@0.6 && npm uninstall -g @blade-ai/orca
+npm install -g @blade-ai/risso@0.6
+npm uninstall -g @blade-ai/orca
 ```
 
 ## Sử dụng
@@ -94,7 +101,7 @@ Trung) để biết màn hình và các phím.
 
 [Pilion Browser](https://github.com/echoVic/pilion-browser) là một trình duyệt desktop hoạt động như một ACP client. Cấu hình **Orca** có sẵn chuyển tiếp `DEEPSEEK_API_KEY` và cung cấp các tab của chính nó cho Risso dưới dạng công cụ MCP (`browser_snapshot`, `browser_screenshot`, điều hướng, nhấp, gõ) kèm phê duyệt trước hành động và bàn giao cho con người. Bộ cài đặt cho macOS, Windows và Linux có tại [trang phát hành của Pilion](https://github.com/echoVic/pilion-browser/releases).
 
-Khi có lệnh `orca`, cấu hình có sẵn **Orca** chạy `orca --mode=acp`. Trình cài đặt gốc tạo bí danh này. Gói `@blade-ai/risso` chỉ cài `risso`, và lệnh chuyển gói npm ở trên gỡ gói cầu nối `@blade-ai/orca`. Sau khi chuyển, hãy thêm lệnh cục bộ tùy chỉnh cho `risso --mode=acp` trong phần cài đặt Agent của Pilion. Đặt lệnh là `risso` (hoặc đường dẫn tuyệt đối tới chương trình) và đối số là `["--mode=acp"]`.
+Khi có lệnh `orca`, cấu hình có sẵn **Orca** chạy `orca --mode=acp`. Bạn có thể giữ bí danh này khi nâng cấp Orca bằng trình cài đặt gốc. Gói `@blade-ai/risso` chỉ cài `risso`, và lệnh chuyển gói npm ở trên gỡ gói cầu nối `@blade-ai/orca`. Sau khi chuyển, hãy thêm lệnh cục bộ tùy chỉnh cho `risso --mode=acp` trong phần cài đặt Agent của Pilion. Đặt lệnh là `risso` (hoặc đường dẫn tuyệt đối tới chương trình) và đối số là `["--mode=acp"]`.
 
 Khi không tìm thấy `orca`, cấu hình Orca có sẵn của Pilion tự cài và chạy phiên bản cố định `@blade-ai/orca@0.4.31`, một bản Orca cũ dùng `~/.orca`. Sau khi chuyển gói, hãy dùng lệnh tùy chỉnh ở trên để chạy `risso`. Lệnh tùy chỉnh chỉ nhận các biến môi trường mà Pilion cho phép, không có khóa API. Hãy lưu khóa trong `<home>/auth.json` hoặc đặt khóa trong trường env của lệnh.
 
