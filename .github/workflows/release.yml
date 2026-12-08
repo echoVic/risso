@@ -200,7 +200,6 @@ jobs:
           cargo test -p orca-runtime windows_npm_update_waits_for_running_orca_before_replacing_package --locked -- --nocapture
           cargo test -p orca-runtime --lib goal_runtime_lease_is_shared_in_process_and_exclusive_across_processes --locked -- --nocapture
           cargo test -p orca-runtime --test runtime_surface_commit thread_and_policy_owner_leases_fail_closed_and_wall_rollback_has_no_authority --locked -- --nocapture
-          cargo test --test history_contract history_rename_search_and_compress_work_for_latest --locked -- --nocapture
           cargo build -p orca-windows-runner --locked
           cargo nextest run -p orca-tui --lib --locked --profile ci-serial --retries 0
           cargo nextest run --test tui_pty_contract --locked --profile ci-serial --no-tests=pass --retries 0
@@ -224,7 +223,6 @@ jobs:
           cargo test -p orca-runtime windows_npm_update_waits_for_running_orca_before_replacing_package --locked -- --nocapture
           cargo test -p orca-runtime --lib goal_runtime_lease_is_shared_in_process_and_exclusive_across_processes --locked -- --nocapture
           cargo test -p orca-runtime --test runtime_surface_commit thread_and_policy_owner_leases_fail_closed_and_wall_rollback_has_no_authority --locked -- --nocapture
-          cargo test --test history_contract history_rename_search_and_compress_work_for_latest --locked -- --nocapture
           cargo build -p orca-windows-runner --locked
           cargo nextest run -p orca-tui --lib --locked --profile ci-serial --retries 0
           cargo nextest run --test tui_pty_contract --locked --profile ci-serial --no-tests=pass --retries 0
@@ -565,7 +563,8 @@ jobs:
           & ./install.ps1 `
             -Repo "${{ github.repository }}" `
             -Version "${{ needs.version.outputs.version }}" `
-            -InstallDir (Join-Path $root "bin")
+            -InstallDir (Join-Path $root "bin") `
+            -NonInteractive
           foreach ($name in @("risso.exe", "orca.exe")) {
             $output = & (Join-Path $root "bin/$name") --version
             if ($LASTEXITCODE -ne 0 -or $output -ne "risso ${{ needs.version.outputs.version }}") { throw "Unexpected $name version: $output" }

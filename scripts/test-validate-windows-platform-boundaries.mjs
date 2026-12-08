@@ -1051,7 +1051,6 @@ assert.ok(
 const nativeLockBehaviorTests = [
   "goal_runtime_lease_is_shared_in_process_and_exclusive_across_processes",
   "thread_and_policy_owner_leases_fail_closed_and_wall_rollback_has_no_authority",
-  "history_rename_search_and_compress_work_for_latest",
 ];
 for (const marker of nativeLockBehaviorTests) {
   assert.ok(
@@ -1062,6 +1061,10 @@ for (const marker of nativeLockBehaviorTests) {
     windowsArm64Job[1].includes(marker),
     `Windows ARM64 CI must run the native lock behavior ${marker}`,
   );
+}
+for (const workflow of [windowsX64Job[1], windowsArm64Job[1], releaseWorkflow]) {
+  assert.doesNotMatch(workflow, /history_rename_search_and_compress_work_for_latest/,
+    "Windows behavior gates must not run the removed history filter");
 }
 const releaseWindowsX64Gate = releaseWorkflow.match(
   /- name: Run native Windows x64 behavior gates[\s\S]*?(?=\n      - name:)/,

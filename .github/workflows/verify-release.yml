@@ -91,7 +91,8 @@ jobs:
           & ./install.ps1 `
             -Repo "${{ github.repository }}" `
             -Version "${{ inputs.version }}" `
-            -InstallDir (Join-Path $root "bin")
+            -InstallDir (Join-Path $root "bin") `
+            -NonInteractive
           foreach ($name in @("risso.exe", "orca.exe")) {
             $output = & (Join-Path $root "bin/$name") --version
             if ($LASTEXITCODE -ne 0 -or $output -ne "risso ${{ inputs.version }}") { throw "Unexpected $name version: $output" }

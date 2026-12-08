@@ -1,0 +1,32 @@
+name: Site check
+
+on:
+  pull_request:
+    paths:
+      - 'site/**'
+      - 'npm/risso/package.json'
+      - 'README.md'
+      - '.github/workflows/site-check.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: site
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: site/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm run check:seo
+      - run: node --test scripts/check-docs-links.test.mjs
