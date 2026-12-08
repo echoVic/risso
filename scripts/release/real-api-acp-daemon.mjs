@@ -144,7 +144,8 @@ function messages(frames, kind = "agent_message_chunk") {
 
 async function main() {
   assert.notEqual(process.platform, "win32", "local ACP daemon is currently Unix-only");
-  let key = process.env.ORCA_API_KEY ?? process.env.DEEPSEEK_API_KEY;
+  let key = [process.env.RISSO_API_KEY, process.env.ORCA_API_KEY, process.env.DEEPSEEK_API_KEY]
+    .find((value) => value?.trim());
   const sourceAuth = path.join(sourceHome(), "auth.json");
   if (!key && existsSync(sourceAuth)) {
     key = JSON.parse(readFileSync(sourceAuth, "utf8")).DEEPSEEK_API_KEY;

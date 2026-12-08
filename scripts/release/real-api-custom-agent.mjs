@@ -132,7 +132,8 @@ async function cleanupWorkers() {
 }
 
 try {
-  let key = process.env.ORCA_API_KEY ?? process.env.DEEPSEEK_API_KEY;
+  let key = [process.env.RISSO_API_KEY, process.env.ORCA_API_KEY, process.env.DEEPSEEK_API_KEY]
+    .find((value) => value?.trim());
   const sourceAuth = path.join(sourceHome(), "auth.json");
   if (!key && existsSync(sourceAuth)) {
     key = JSON.parse(readFileSync(sourceAuth, "utf8")).DEEPSEEK_API_KEY;

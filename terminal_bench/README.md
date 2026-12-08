@@ -52,7 +52,8 @@ harbor run \
 
 ## Configuration
 
-The API key is read from `~/.orca/auth.json` (`DEEPSEEK_API_KEY` field). Falls back to `ORCA_API_KEY` env var.
+The adapter checks `RISSO_API_KEY`, `ORCA_API_KEY`, and `DEEPSEEK_API_KEY` in that order.
+It then checks `auth.json` in the [Risso home](../README.md#migrating-from-orca) for `DEEPSEEK_API_KEY`.
 
 The key never reaches the task's environment (#178). `OrcaInstalledAgent` writes it to the agent
 user's `~/.orca/auth.json` in the container (mode `0600`) with a one-shot setup command, so neither

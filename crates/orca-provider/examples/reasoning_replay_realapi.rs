@@ -22,10 +22,12 @@ const SYSTEM_PROMPT: &str = "You are Risso, a terminal coding agent. When given 
 const USER_PROMPT: &str = "Task: add a /health endpoint to the API server. Record a 3-step plan now via update_plan: 'Design the endpoint contract' (in_progress), 'Implement the handler' (pending), 'Write integration tests' (pending). Call the tool, do not answer in prose.";
 
 fn load_api_key() -> Option<String> {
-    if let Ok(key) = std::env::var("DEEPSEEK_API_KEY")
-        && !key.is_empty()
-    {
-        return Some(key);
+    for name in ["RISSO_API_KEY", "ORCA_API_KEY", "DEEPSEEK_API_KEY"] {
+        if let Ok(key) = std::env::var(name)
+            && !key.is_empty()
+        {
+            return Some(key);
+        }
     }
     let path = orca_core::config::file::auth_path()?;
     let content = std::fs::read_to_string(path).ok()?;

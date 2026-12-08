@@ -7,13 +7,24 @@ ORCA_MODEL="${ORCA_MODEL:-deepseek-flash}"
 ORCA_EVAL_LIMIT="${ORCA_EVAL_LIMIT:-18000}"
 ORCA_EVAL_ROWS="${ORCA_EVAL_ROWS:-700}"
 ORCA_EVAL_APPROVAL_MODE="${ORCA_EVAL_APPROVAL_MODE:-plan}"
-ORCA_HOME_SOURCE="${ORCA_HOME_SOURCE:-$HOME/.orca}"
 ORCA_EVAL_KEEP_DIR="${ORCA_EVAL_KEEP_DIR:-1}"
 
 if [[ ! -x "$ORCA_BIN" ]]; then
   echo "orca binary not found or not executable: $ORCA_BIN" >&2
   echo "Run: cargo build --bin risso" >&2
   exit 1
+fi
+
+if [[ -z "${ORCA_HOME_SOURCE:-}" ]]; then
+  ORCA_HOME_SOURCE="$(python3 -I - "$ROOT_DIR/scripts/eval" <<'PYTHON'
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from source_home import source_home
+
+print(source_home())
+PYTHON
+)"
 fi
 
 if [[ ! -f "$ORCA_HOME_SOURCE/auth.json" ]]; then

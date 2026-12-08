@@ -10,6 +10,7 @@ Usage:
 import json
 import os
 import shlex
+import sys
 import subprocess
 import time
 from pathlib import Path
@@ -21,6 +22,11 @@ from harbor.agents.installed.base import (
 )
 from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
+
+# Harbor also loads these adapters directly from terminal_bench/.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "eval"))
+from source_home import api_key
+
 
 ORCA_LOCAL_MUSL_BIN = str(
     Path(__file__).resolve().parent.parent
@@ -97,24 +103,7 @@ DEFAULT_SETUP_TIMEOUT_SEC = 900
 
 
 def _load_api_key() -> str:
-    """Read DEEPSEEK_API_KEY from the Risso or Orca home, fall back to env."""
-    override = os.environ.get("RISSO_HOME", os.environ.get("ORCA_HOME", ""))
-    home = Path.home() / ".risso"
-    legacy = home.with_name(".orca")
-    if override.strip():
-        home = Path(override)
-    elif not (home.is_dir() and any(
-        (home / marker).is_file() for marker in (".risso-home", "migrated-from-orca.json")
-    )) and legacy.is_dir() and (
-        not legacy.is_symlink() or os.path.realpath(legacy) != os.path.realpath(home)
-    ):
-        home = legacy
-    auth_file = home / "auth.json"
-    if auth_file.exists():
-        data = json.loads(auth_file.read_text())
-        if key := data.get("DEEPSEEK_API_KEY"):
-            return key
-    return os.environ.get("ORCA_API_KEY", "")
+    return api_key() or ""
 
 
 def _redact(text: str, key: str) -> str:

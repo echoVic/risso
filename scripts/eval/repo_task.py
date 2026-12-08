@@ -39,6 +39,8 @@ import sys
 import time
 from pathlib import Path
 
+from source_home import api_key
+
 REPO = Path(__file__).resolve().parents[2]
 WORKTREES = REPO / ".worktrees"
 RESULTS = REPO / "jobs" / "eval-repo-tasks"
@@ -300,27 +302,6 @@ def agent_invocation(
         env_passthrough=env_passthrough,
     )
     return command, prompt
-
-
-def api_key() -> str | None:
-    override = os.environ.get("RISSO_HOME", os.environ.get("ORCA_HOME", ""))
-    home = Path.home() / ".risso"
-    legacy = home.with_name(".orca")
-    if override.strip():
-        home = Path(override)
-    elif not (home.is_dir() and any(
-        (home / marker).is_file() for marker in (".risso-home", "migrated-from-orca.json")
-    )) and legacy.is_dir() and (
-        not legacy.is_symlink() or os.path.realpath(legacy) != os.path.realpath(home)
-    ):
-        home = legacy
-    auth = home / "auth.json"
-    if not auth.exists():
-        return None
-    try:
-        return json.loads(auth.read_text(encoding="utf-8")).get("DEEPSEEK_API_KEY")
-    except (OSError, json.JSONDecodeError):
-        return None
 
 
 def prepare(sha: str, worktree_override: str | None = None) -> dict:

@@ -5,19 +5,20 @@ from pathlib import Path
 import sys
 
 
+# The pane runs this script with Python's isolated (-I) mode.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from source_home import api_key, isolated_env, source_home
+
+
 def environment(base, provider):
-    env = {k: v for k, v in os.environ.items()
-           if not k.startswith(('RISSO_', 'ORCA_', 'DEEPSEEK_', 'OPENAI_', 'ANTHROPIC_')) and k != 'NODE_OPTIONS'}
+    env = isolated_env()
     env.update(ORCA_HOME=str(base / 'home'), TERM='xterm-256color')
     if provider == 'mock':
         env['DEEPSEEK_API_KEY'] = 'mock-no-network'
     elif provider == 'deepseek':
-        try:
-            key = json.loads((Path.home() / '.orca/auth.json').read_text())['DEEPSEEK_API_KEY']
-            if not isinstance(key, str) or not key:
-                raise ValueError()
-        except (OSError, ValueError, KeyError):
-            raise RuntimeError('Cannot read DEEPSEEK_API_KEY from read-only ~/.orca/auth.json') from None
+        key = api_key()
+        if not key:
+            raise RuntimeError(f"Set a DeepSeek API key or add it to {source_home() / 'auth.json'}")
         env['DEEPSEEK_API_KEY'] = key
     else:
         raise ValueError('Unsupported harness provider')

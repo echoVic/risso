@@ -14,7 +14,7 @@ use orca_provider::context::{self, CompactionKind, ContextConfig};
 use orca_provider::prompt_cache::measure_deepseek_prefix_reuse;
 
 fn load_api_key() -> Option<String> {
-    for name in ["ORCA_API_KEY", "DEEPSEEK_API_KEY"] {
+    for name in ["RISSO_API_KEY", "ORCA_API_KEY", "DEEPSEEK_API_KEY"] {
         if let Ok(key) = std::env::var(name)
             && !key.is_empty()
         {
