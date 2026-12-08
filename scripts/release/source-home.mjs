@@ -1,4 +1,4 @@
-import { lstatSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -19,4 +19,16 @@ export function sourceHome(account = os.homedir(), env = process.env) {
     } catch {}
   }
   return current;
+}
+
+export function sourceApiKey(env = process.env, account = os.homedir(), names = ["RISSO_API_KEY", "ORCA_API_KEY", "DEEPSEEK_API_KEY"]) {
+  for (const name of names) {
+    if (env[name]?.trim()) return env[name];
+  }
+  try {
+    const key = JSON.parse(readFileSync(path.join(sourceHome(account, env), "auth.json"), "utf8"))?.DEEPSEEK_API_KEY;
+    if (typeof key === "string" && key.trim()) return key;
+  } catch (error) {
+    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+  }
 }

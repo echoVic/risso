@@ -47,6 +47,14 @@ try {
   }
   pins[alias] = correctPin;
   writeRisso();
+  pins["@blade-ai/risso-unexpected"] = "npm:@blade-ai/risso@1.2.3-unexpected";
+  writeRisso();
+  const extra = invoke();
+  if (extra.ok || !extra.output.includes("unexpected optional dependency @blade-ai/risso-unexpected")) {
+    throw new Error(`unexpected optional dependency accepted: ${extra.output}`);
+  }
+  delete pins["@blade-ai/risso-unexpected"];
+  writeRisso();
   const missingChecks = [];
   for (const [version, pin, label] of [
     ["1.2.2", "1.2.3", "npm/orca package"],

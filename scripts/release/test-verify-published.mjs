@@ -5,11 +5,10 @@ import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import test from "node:test";
 
 const repoRoot = path.resolve(import.meta.dirname, "..", "..");
 const script = path.join(repoRoot, "scripts", "release", "verify-published.mjs");
-const tempDir = mkdtempSync(path.join(os.tmpdir(), "orca-verify-published-test-"));
-const version = "0.6.1";
 const targets = [
   ["darwin-arm64", "aarch64-apple-darwin", "risso", "tar.gz"],
   ["darwin-x64", "x86_64-apple-darwin", "risso", "tar.gz"],
@@ -24,7 +23,9 @@ function sha(filePath, algorithm = "sha256", encoding = "hex") { return createHa
 function tar(source, destination, entries = ["."]) { execFileSync("tar", ["-C", source, "-czf", destination, ...entries]); }
 
 
-try {
+function exercise(version, t) {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "orca-verify-published-test-"));
+  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
   const fixture = path.join(tempDir, "fixture");
   const releaseDir = path.join(fixture, "release");
   const npmDir = path.join(fixture, "npm");
@@ -81,7 +82,7 @@ const a = process.argv.slice(2), fixture = process.env.ORCA_VERIFY_FIXTURE;
 if (a[0] === "release" && a[1] === "view") {
   let assets = readdirSync(path.join(fixture, "release")).map(name => ({ name }));
   if (process.env.ORCA_VERIFY_SCENARIO === "missing-asset") assets = assets.filter(a => !a.name.includes("linux-x64.tgz"));
-  console.log(JSON.stringify({ tagName: "v${version}", url: "https://example.test", isDraft: false, isPrerelease: process.env.ORCA_VERIFY_SCENARIO === "wrong-prerelease", assets }));
+  console.log(JSON.stringify({ tagName: "v${version}", url: "https://example.test", isDraft: false, isPrerelease: ${version.includes("-")} !== (process.env.ORCA_VERIFY_SCENARIO === "wrong-prerelease"), assets }));
 } else if (a[0] === "api") {
   const scenario = process.env.ORCA_VERIFY_SCENARIO;
   if (a[1].includes("/compare/")) console.log(scenario === "wrong-target" ? "diverged" : scenario === "main-ahead" ? "ahead" : "identical");
@@ -174,7 +175,8 @@ if (a[0] === "view") {
     const result = invoke(scenario);
     if (result.ok || !result.output.includes(expected)) throw new Error(`${scenario} was not rejected: ${result.output}`);
   }
-  console.log("verify-published release checks ok");
-} finally {
-  rmSync(tempDir, { recursive: true, force: true });
+}
+
+for (const version of ["0.6.1-rc.1", "0.6.1"]) {
+  test(`verify-published release scenarios for ${version}`, (t) => exercise(version, t));
 }

@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 
-import { sourceHome } from "./source-home.mjs";
+import { sourceApiKey } from "./source-home.mjs";
 import { spawn } from "node:child_process";
 import {
-  copyFileSync,
   existsSync,
   mkdtempSync,
   mkdirSync,
@@ -131,12 +130,6 @@ async function runFake(args) {
 
 function isolatedHome() {
   const home = mkdtempSync(path.join(os.tmpdir(), "orca-real-tui-home-"));
-  const sourceAuth = path.join(sourceHome(), "auth.json");
-  if (existsSync(sourceAuth)) copyFileSync(sourceAuth, path.join(home, "auth.json"));
-  if (!process.env.ORCA_API_KEY && !existsSync(path.join(home, "auth.json"))) {
-    rmSync(home, { recursive: true, force: true });
-    throw new Error("DeepSeek credentials are required through ORCA_API_KEY or auth.json in the Risso/Orca home");
-  }
   return home;
 }
 
@@ -238,11 +231,13 @@ async function exitTui(run) {
 }
 
 async function runReal(args) {
+  const apiKey = sourceApiKey(process.env, undefined, ["RISSO_API_KEY", "ORCA_API_KEY"]);
+  if (!apiKey) throw new Error("Set RISSO_API_KEY or ORCA_API_KEY, or configure DeepSeek in the Risso home auth.json");
   const home = isolatedHome();
   const cwd = path.join(home, "workspace");
   mkdirSync(cwd);
   const token = `ORCA_TUI_RECOVERY_${Date.now()}_${process.pid}`;
-  const env = { ...process.env, RISSO_HOME: home, ORCA_HOME: home, TERM: "xterm-256color" };
+  const env = { ...process.env, RISSO_HOME: home, ORCA_HOME: home, RISSO_API_KEY: apiKey, ORCA_API_KEY: apiKey, TERM: "xterm-256color" };
   const activeRuns = new Set();
   const startTui = async (tuiArgs) => {
     const run = spawnTui(args.bin, tuiArgs, env, args.timeoutMs, cwd);

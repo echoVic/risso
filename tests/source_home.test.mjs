@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { sourceHome } from "../scripts/release/source-home.mjs";
+import { sourceHome, sourceApiKey } from "../scripts/release/source-home.mjs";
 
 function exercise(t, resolve) {
   const account = mkdtempSync(path.join(tmpdir(), "risso-home-port-"));
@@ -43,4 +43,21 @@ test("LIVE TUI home pin respects the home markers", { skip: process.platform ===
   const implementation = script.match(/^resolve_live_home\(\) \{[\s\S]*?^\}/m)?.[0];
   assert.ok(implementation);
   exercise(t, (account, env) => execFileSync("/bin/bash", ["--norc", "-c", `${implementation}\nresolve_live_home "$1"`, "bash", account], { env: { HOME: account, ...env }, encoding: "utf8" }).trimEnd());
+});
+
+
+test("release API keys prefer Risso, then Orca, then the marked home", (t) => {
+  const account = mkdtempSync(path.join(tmpdir(), "risso-key-port-"));
+  t.after(() => rmSync(account, { recursive: true, force: true }));
+  for (const name of [".orca", ".risso"]) {
+    const home = path.join(account, name);
+    mkdirSync(home);
+    writeFileSync(path.join(home, "auth.json"), JSON.stringify({ DEEPSEEK_API_KEY: `file:${name}` }));
+  }
+  assert.equal(sourceApiKey({ RISSO_API_KEY: "fixture-risso", ORCA_API_KEY: "fixture-orca" }, account), "fixture-risso");
+  assert.equal(sourceApiKey({ RISSO_API_KEY: " ", ORCA_API_KEY: "fixture-orca" }, account), "fixture-orca");
+  assert.equal(sourceApiKey({ DEEPSEEK_API_KEY: "fixture-provider" }, account), "fixture-provider");
+  assert.equal(sourceApiKey({}, account), "file:.orca");
+  writeFileSync(path.join(account, ".risso", ".risso-home"), "");
+  assert.equal(sourceApiKey({}, account), "file:.risso");
 });

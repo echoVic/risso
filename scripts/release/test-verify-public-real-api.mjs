@@ -17,7 +17,7 @@ try {
 import { appendFileSync, chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(" ") + "\\n");
-if (process.env.ORCA_API_KEY) { console.error("npm received ORCA_API_KEY"); process.exit(91); }
+if (process.env.RISSO_API_KEY || process.env.ORCA_API_KEY || process.env.DEEPSEEK_API_KEY) { console.error("npm received a provider key"); process.exit(91); }
 const version = process.argv.at(-1).slice(process.argv.at(-1).lastIndexOf("@") + 1), cwd = process.cwd();
 const packageDir = path.join(cwd, "node_modules", "@blade-ai", "orca"), binDir = path.join(cwd, "node_modules", ".bin");
 mkdirSync(packageDir, { recursive: true }); mkdirSync(binDir, { recursive: true });
@@ -57,14 +57,15 @@ echo SERVER_HARNESS shutdown_complete connection-2
 `)}); chmodSync(bin, 0o755);
 `);
   chmodSync(npm, 0o755);
-  const baseEnv = { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, ORCA_RELEASE_FAKE_SCENARIO: "ok" };
-  delete baseEnv.ORCA_API_KEY;
+  const account = path.join(tempDir, "account");
+  mkdirSync(account);
+  const baseEnv = { HOME: account, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, ORCA_RELEASE_FAKE_SCENARIO: "ok" };
   try {
     execFileSync(process.execPath, [script, "--version", "9.8.7"], { cwd: repoRoot, env: baseEnv, stdio: "pipe" });
     throw new Error("public real API verifier accepted a missing key");
   } catch (error) {
     if (error.message.includes("accepted a missing key")) throw error;
-    if (!`${error.stdout ?? ""}${error.stderr ?? ""}`.includes("ORCA_API_KEY is required")) throw error;
+    if (!`${error.stdout ?? ""}${error.stderr ?? ""}`.includes("DeepSeek credentials are required")) throw error;
   }
   try {
     execFileSync(process.execPath, [script, "--version", "9.8.7"], {
@@ -80,7 +81,7 @@ echo SERVER_HARNESS shutdown_complete connection-2
   for (const brand of ["risso", "orca"]) {
     const output = execFileSync(process.execPath, [script, "--version", "9.8.7", "--self-test-fake-harness"], {
       cwd: repoRoot,
-      env: { ...baseEnv, ORCA_FIXTURE_VERSION_BRAND: brand, ORCA_API_KEY: "fixture-key" },
+      env: { ...baseEnv, ORCA_FIXTURE_VERSION_BRAND: brand, RISSO_API_KEY: "fixture-key" },
       encoding: "utf8",
     });
     if (!output.includes("Public real API self-test verified") || output.includes("Public real API verified:")) throw new Error(`public verifier self-test failed: ${output}`);

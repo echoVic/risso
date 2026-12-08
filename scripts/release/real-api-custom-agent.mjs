@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { sourceHome } from "./source-home.mjs";
+import { sourceApiKey } from "./source-home.mjs";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -132,12 +132,7 @@ async function cleanupWorkers() {
 }
 
 try {
-  let key = [process.env.RISSO_API_KEY, process.env.ORCA_API_KEY, process.env.DEEPSEEK_API_KEY]
-    .find((value) => value?.trim());
-  const sourceAuth = path.join(sourceHome(), "auth.json");
-  if (!key && existsSync(sourceAuth)) {
-    key = JSON.parse(readFileSync(sourceAuth, "utf8")).DEEPSEEK_API_KEY;
-  }
+  const key = sourceApiKey();
   assert.ok(key, "DeepSeek credentials required; absent credentials are not a pass");
   root = realpathSync(mkdtempSync("/tmp/orca-agent-acceptance-"));
   writeFileSync(path.join(root, "ownership.json"), JSON.stringify({ root, pid: process.pid, purpose: "custom agent acceptance" }), { mode: 0o600 });
@@ -149,7 +144,7 @@ try {
   const token = `FROZEN_AGENT_${Date.now()}`;
   const definition = path.join(home, "agents", "contract-proof.md");
   writeFileSync(definition, `---\nname: contract-proof\ndescription: Return the identifier stored in immutable agent instructions\ntools: []\nmodel: deepseek-flash\n---\nYour only task is to return this identifier: ${token}\nEvery answer must contain exactly that identifier, with no explanation, reasoning, Markdown, or tool calls. You have no tools and must not inspect tasks or files.\n`);
-  const env = { ...process.env, RISSO_HOME: home, ORCA_HOME: home, ORCA_API_KEY: key };
+  const env = { ...process.env, RISSO_HOME: home, ORCA_HOME: home, RISSO_API_KEY: key, ORCA_API_KEY: key };
   let identity;
   let original;
   let previous;
