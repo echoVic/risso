@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -81,12 +81,19 @@ function smoke(bin, version, cwd, env) {
   const args = ["--preserve-symlinks-main"];
   if (bin === "orca") args.push("--import", bridgeProbe);
   args.push(path.join(cwd, "node_modules", ".bin", bin), "--version");
-  const output = execFileSync(process.execPath, args, {
-    cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "inherit"]
-  }).trim();
+  const result = spawnSync(process.execPath, args, { cwd, env, encoding: "utf8" });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error(`${bin} --version failed (${result.status ?? result.signal}): ${result.stderr}`);
+  }
+  const output = result.stdout.trim();
   if (output !== `risso ${version}`) {
     throw new Error(`Unexpected installed ${bin} version output: ${output}`);
   }
+  if (bin === "orca" && !result.stderr.split(/\r?\n/).includes("Orca bridge markers verified")) {
+    throw new Error("The Orca bridge did not start the Risso binary with both launch markers");
+  }
+  if (result.stderr) process.stderr.write(result.stderr);
   console.log(`${bin} --version: ${output}`);
 }
 
@@ -117,7 +124,7 @@ function main() {
     delete env.RISSO_INVOKED_AS;
     delete env.RISSO_NPM_BRIDGE;
     writeFileSync(path.join(tempDir, "package.json"), JSON.stringify({ private: true, dependencies }));
-    execFileSync("npm", ["install", "--offline", "--ignore-scripts", "--no-audit"], {
+    execFileSync("npm", ["install", "--offline", "--install-links", "--ignore-scripts", "--no-audit", "--no-global"], {
       cwd: tempDir, env, stdio: "inherit"
     });
     smoke("risso", args.version, tempDir, env);
