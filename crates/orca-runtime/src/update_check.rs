@@ -145,26 +145,31 @@ fn powershell_single_quoted(value: &Path) -> String {
 }
 
 fn windows_standalone_update_command(install_dir: Option<PathBuf>) -> UpdateCommand {
+    windows_standalone_update_command_from_site(install_dir.as_deref(), SITE_URL)
+}
+
+fn windows_standalone_update_command_from_site(
+    install_dir: Option<&Path>,
+    site_url: &str,
+) -> UpdateCommand {
     let install_dir_arg = install_dir
-        .as_deref()
         .map(|path| format!(" -InstallDir {}", powershell_single_quoted(path)))
         .unwrap_or_default();
     let script = format!(
-        "$ErrorActionPreference = 'Stop'; $tmp = [System.IO.Path]::GetTempFileName(); try {{ Invoke-WebRequest -UseBasicParsing -Uri '{SITE_URL}/install.ps1' -OutFile $tmp; & $tmp{install_dir_arg} -WaitForPid {} -NonInteractive; if (-not $?) {{ exit 1 }} }} finally {{ Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }}",
+        "$ErrorActionPreference = 'Stop'; \
+         $tmp = Join-Path ([System.IO.Path]::GetTempPath()) ('risso-install-' + [guid]::NewGuid() + '.ps1'); \
+         try {{ Invoke-WebRequest -UseBasicParsing -Uri '{site_url}/install.ps1' -OutFile $tmp; \
+         & $tmp{install_dir_arg} -WaitForPid {} -NonInteractive; if (-not $?) {{ exit 1 }} }} \
+         finally {{ Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }}",
         std::process::id()
     );
-    let display = match install_dir {
-        Some(path) => format!(
-            "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <downloaded install.ps1> -InstallDir {} -WaitForPid <risso-pid> -NonInteractive",
-            path.display()
-        ),
-        None => "powershell.exe -NoProfile -ExecutionPolicy Bypass -File <downloaded install.ps1> -WaitForPid <risso-pid> -NonInteractive"
-            .to_string(),
-    };
+    let args = windows_powershell_args(script);
+    let (script, options) = args.split_last().expect("PowerShell command has a script");
+    let display = format!("powershell.exe {} \"{script}\"", options.join(" "));
 
     UpdateCommand {
         program: "powershell.exe",
-        args: windows_powershell_args(script),
+        args,
         display,
     }
 }
@@ -672,6 +677,98 @@ mod tests {
                 .iter()
                 .any(|arg| arg.contains("Invoke-Expression"))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_standalone_update_executes_and_cleans_up_downloaded_script() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().unwrap();
+        let output_path = temp.path().join("received.json");
+        let install_dir = temp.path().join("O'Risso bin");
+        let (params, _) = include_str!("../../../install.ps1")
+            .split_once("$ErrorActionPreference")
+            .expect("installer parameter block");
+        let stub = format!(
+            r#"{params}
+@{{ File = $PSCommandPath; InstallDir = $InstallDir; WaitForPid = $WaitForPid; NonInteractive = [bool]$NonInteractive }} |
+    ConvertTo-Json -Compress | Set-Content -LiteralPath $env:RISSO_TEST_INSTALL_RECEIPT -Encoding ASCII
+"#
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let site_url = format!("http://{}", listener.local_addr().unwrap());
+        let command = windows_standalone_update_command_from_site(Some(&install_dir), &site_url);
+        let mut child = Command::new(command.program)
+            .args(command.args)
+            .env("TEMP", temp.path())
+            .env("TMP", temp.path())
+            .env("RISSO_TEST_INSTALL_RECEIPT", &output_path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start Windows PowerShell");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break Some(stream),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept installer request: {error}"),
+            }
+        };
+        if let Some(mut stream) = stream {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut headers = BufReader::new(&stream);
+            let mut line = String::new();
+            headers.read_line(&mut line).unwrap();
+            assert!(line.starts_with("GET /install.ps1 "), "{line}");
+            loop {
+                line.clear();
+                if headers.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stub}",
+                stub.len()
+            )
+            .unwrap();
+        }
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("Windows PowerShell did not finish running the installer command");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let received: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(output_path).expect("downloaded installer ran"))
+                .unwrap();
+        assert_eq!(received["InstallDir"], install_dir.to_str().unwrap());
+        assert_eq!(received["WaitForPid"], std::process::id());
+        assert_eq!(received["NonInteractive"], true);
+        let script = Path::new(received["File"].as_str().unwrap());
+        assert_eq!(script.extension().unwrap(), "ps1");
+        assert!(!script.exists(), "downloaded script was cleaned up");
     }
 
     #[test]
