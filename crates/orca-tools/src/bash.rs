@@ -856,14 +856,16 @@ mod tests {
         }
         let dir = tempfile::TempDir::new().unwrap();
         let script = platform_script(
-            "printf '%s|%s' \"${RISSO_INVOKED_AS-unset}\" \"${RISSO_NPM_BRIDGE-unset}\"",
-            "[Console]::Out.Write((@($env:RISSO_INVOKED_AS, $env:RISSO_NPM_BRIDGE) | ForEach-Object { if ($_) { 'set' } else { 'unset' } }) -join '|')",
+            "printf '%s|%s|%s|%s' \"${RISSO_INVOKED_AS-unset}\" \"${RISSO_NPM_BRIDGE-unset}\" \"${RISSO_MANAGED_BY_NPM-unset}\" \"${ORCA_MANAGED_BY_NPM-unset}\"",
+            "[Console]::Out.Write((@($env:RISSO_INVOKED_AS, $env:RISSO_NPM_BRIDGE, $env:RISSO_MANAGED_BY_NPM, $env:ORCA_MANAGED_BY_NPM) | ForEach-Object { if ($_) { 'set' } else { 'unset' } }) -join '|')",
         );
         let request = bash_request(&script);
         let mut command = host_test_command(&script, dir.path());
         command
             .env("RISSO_INVOKED_AS", "orca")
-            .env("RISSO_NPM_BRIDGE", "1");
+            .env("RISSO_NPM_BRIDGE", "1")
+            .env("RISSO_MANAGED_BY_NPM", "1")
+            .env("ORCA_MANAGED_BY_NPM", "1");
         let result = execute_command_with_policy_or_cancel(
             &request,
             command,
@@ -873,7 +875,7 @@ mod tests {
             || false,
         );
         assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
-        assert_eq!(result.output.as_deref(), Some("unset|unset"));
+        assert_eq!(result.output.as_deref(), Some("unset|unset|unset|unset"));
     }
 
     #[test]

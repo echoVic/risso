@@ -889,8 +889,8 @@ fn environment_block(overrides: &BTreeMap<String, Option<String>>) -> Vec<u16> {
 }
 
 /// `inherited` is the environment the child would otherwise get. Orca's own
-/// credentials are removed from it (#178). Launch markers are private to the
-/// current launch, including when supplied as an override.
+/// credentials and launch markers are removed from it. Explicit overrides
+/// are applied afterward.
 fn environment_block_from(
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
     overrides: &BTreeMap<String, Option<String>>,
@@ -903,9 +903,6 @@ fn environment_block_from(
         })
         .collect::<Vec<_>>();
     for (key, value) in overrides {
-        if orca_platform::process::is_launch_marker_env(std::ffi::OsStr::new(key)) {
-            continue;
-        }
         values.retain(|(existing, _)| !existing.to_string_lossy().eq_ignore_ascii_case(key));
         if let Some(value) = value {
             values.push((OsString::from(key), OsString::from(value)));
@@ -1124,6 +1121,22 @@ mod tests {
         assert!(!block.contains("sk-test-credential-178"), "{block:?}");
         assert!(block.contains(r"Path=C:\Windows"), "{block:?}");
         assert!(block.contains("EXPLICIT=1"), "{block:?}");
+    }
+
+    #[test]
+    fn environment_block_keeps_only_explicit_launch_markers() {
+        let inherited = [
+            ("RISSO_INVOKED_AS", "inherited"),
+            ("risso_npm_bridge", "inherited"),
+        ]
+        .map(|(key, value)| (OsString::from(key), OsString::from(value)));
+        let block =
+            String::from_utf16(&environment_block_from(inherited.clone(), &BTreeMap::new()))
+                .unwrap();
+        assert_eq!(block, "\0");
+        let overrides = BTreeMap::from([("RISSO_INVOKED_AS".into(), Some("orca".into()))]);
+        let block = String::from_utf16(&environment_block_from(inherited, &overrides)).unwrap();
+        assert_eq!(block, "RISSO_INVOKED_AS=orca\0\0");
     }
 
     #[test]

@@ -45,6 +45,8 @@ impl EditorCommand {
             .into_owned();
         let mut command = Command::new(&program);
         command.current_dir(workspace).args(args);
+        // The user launches their editor from Review, so it keeps credentials.
+        orca_platform::process::remove_launch_marker_env(&mut command);
         let known = ["vi", "vim", "nvim", "nano", "emacs", "hx", "micro", "kak"];
         if let Some(line) = line
             && program_path
@@ -207,6 +209,41 @@ mod windows_tests {
             assert_eq!(editor.command.get_program(), program);
             let args: Vec<_> = editor.command.get_args().collect();
             assert_eq!(args, [flag, "+28", r"C:\Work\notes.txt"]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_editor_removes_launch_markers_and_keeps_credentials() {
+        let workspace = Path::new(".");
+        let editor =
+            EditorCommand::from_setting(workspace, workspace.join("notes.txt"), None, "vim".into())
+                .unwrap();
+        let environment = editor
+            .command
+            .get_envs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for name in [
+            "RISSO_INVOKED_AS",
+            "RISSO_NPM_BRIDGE",
+            "RISSO_MANAGED_BY_NPM",
+            "ORCA_MANAGED_BY_NPM",
+        ] {
+            assert_eq!(
+                environment.get(std::ffi::OsStr::new(name)),
+                Some(&None),
+                "{name}"
+            );
+        }
+        for name in orca_platform::process::CREDENTIAL_ENV_VARS {
+            assert!(
+                !environment.contains_key(std::ffi::OsStr::new(name)),
+                "{name}"
+            );
         }
     }
 }

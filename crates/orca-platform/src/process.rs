@@ -160,7 +160,12 @@ pub fn remove_credential_env(command: &mut Command) {
     remove_launch_marker_env(command);
 }
 
-const LAUNCH_MARKER_ENV_VARS: [&str; 2] = ["RISSO_INVOKED_AS", "RISSO_NPM_BRIDGE"];
+const LAUNCH_MARKER_ENV_VARS: [&str; 4] = [
+    "RISSO_INVOKED_AS",
+    "RISSO_NPM_BRIDGE",
+    "RISSO_MANAGED_BY_NPM",
+    "ORCA_MANAGED_BY_NPM",
+];
 
 pub fn remove_launch_marker_env(command: &mut Command) {
     for name in LAUNCH_MARKER_ENV_VARS {
