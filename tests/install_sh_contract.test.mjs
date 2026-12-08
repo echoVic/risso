@@ -21,13 +21,15 @@ import test from "node:test";
 
 const root = path.resolve(import.meta.dirname, "..");
 const installScript = path.join(root, "install.sh");
-const kernel = execFileSync("uname", ["-s"], { encoding: "utf8" }).trim();
-const machine = execFileSync("uname", ["-m"], { encoding: "utf8" }).trim();
-const osPart = { Darwin: "apple-darwin", Linux: "unknown-linux-gnu" }[kernel];
-const archPart = { arm64: "aarch64", aarch64: "aarch64", x86_64: "x86_64", amd64: "x86_64" }[machine];
-assert.ok(osPart, `unsupported operating system: ${kernel}`);
-assert.ok(archPart, `unsupported architecture: ${machine}`);
-const target = `${archPart}-${osPart}`;
+function detectTarget() {
+  const kernel = execFileSync("uname", ["-s"], { encoding: "utf8" }).trim();
+  const machine = execFileSync("uname", ["-m"], { encoding: "utf8" }).trim();
+  const osPart = { Darwin: "apple-darwin", Linux: "unknown-linux-gnu" }[kernel];
+  const archPart = { arm64: "aarch64", aarch64: "aarch64", x86_64: "x86_64", amd64: "x86_64" }[machine];
+  assert.ok(osPart, `unsupported operating system: ${kernel}`);
+  assert.ok(archPart, `unsupported architecture: ${machine}`);
+  return `${archPart}-${osPart}`;
+}
 const version = "v0.6.0";
 
 function findCommand(command) {
@@ -63,7 +65,7 @@ for argument do
   set -- "$@" "$argument"
   shift
 done
-exec "$RISSO_TEST_DOWNLOADER" "$@"
+exec "$RISSO_TEST_DOWNLOADER" ${tool === "wget" ? "--tries=1" : ""} "$@"
 `,
   );
   chmodSync(wrapper, 0o755);
@@ -78,14 +80,14 @@ function makeSystemPath(directory) {
   }
 }
 
-async function startServer(fixtureDir, mode) {
+async function startServer(fixtureDir, mode, target, version) {
   const requests = [];
   const server = createServer((request, response) => {
     requests.push(request.url);
     const requestPath = request.url ?? "/";
-    const rissoArchive = `/echoVic/risso/releases/download/${version}/risso-${target}.tar.gz`;
+    const rissoArchive = `/echoVic/risso/releases/${version}/risso-${target}.tar.gz`;
     const rissoChecksum = `${rissoArchive}.sha256`;
-    const orcaArchive = `/echoVic/risso/releases/download/${version}/orca-${target}.tar.gz`;
+    const orcaArchive = `/echoVic/risso/releases/${version}/orca-${target}.tar.gz`;
     const orcaChecksum = `${orcaArchive}.sha256`;
     let status = 200;
     let file;
@@ -100,6 +102,11 @@ async function startServer(fixtureDir, mode) {
       response.end(status === 200 ? "missing" : "error");
       return;
     }
+    if (mode === "truncated" && requestPath === rissoChecksum) {
+      response.writeHead(200, { "content-length": 100 });
+      response.end("partial");
+      return;
+    }
     response.writeHead(200, { "content-type": "application/octet-stream" });
     response.end(readFileSync(path.join(fixtureDir, file)));
   });
@@ -111,14 +118,13 @@ async function startServer(fixtureDir, mode) {
 }
 
 function runInstall({ wrapperDir, systemDir, home, installDir, base, toolPath, extraEnv = {} }) {
-  const pathValue = `${wrapperDir}:${systemDir}`;
+  const pathValue = `${wrapperDir}:${systemDir}:${installDir}`;
   return new Promise((resolve, reject) => {
     const child = spawn("/bin/sh", [installScript], {
       cwd: root,
       env: {
-        ...process.env,
-        NODE_OPTIONS: undefined,
         HOME: home,
+        // Keep installer downloads inside the fixture cleanup boundary.
         TMPDIR: path.dirname(home),
         INSTALL_DIR: installDir,
         RISSO_VERSION: version,
@@ -144,7 +150,7 @@ function assertInstalled(directory, name) {
   assert.match(readFileSync(binary, "utf8"), new RegExp(`${name} 0\\.6\\.0`));
 }
 
-async function runCases(t, tool) {
+async function runCases(t, tool, target) {
   const toolPath = findCommand(tool);
   if (tool === "curl") assert.ok(toolPath, "curl is required for the installer contract");
   const scenarios = [
@@ -154,30 +160,47 @@ async function runCases(t, tool) {
     "connection refused stops without installing anything",
     "regular orca file is replaced by the alias",
     "orca directory is kept with a warning",
-    "RISSO_NO_ORCA_ALIAS disables the alias",
+    "RISSO_NO_ORCA_ALIAS leaves 0.5.x orca on PATH with a notice",
+    "blank Risso overrides fall back to defaults",
+    "blank Orca overrides fall back to defaults",
+    "truncated 200 checksum is a download failure",
   ];
   for (const scenario of scenarios) {
     await t.test(`${tool}: ${scenario}`, { skip: !toolPath && "wget is not installed" }, async () => {
       const testDir = realpathSync(mkdtempSync(path.join(os.tmpdir(), `install-${tool}-`)));
-      const fixtureDir = path.join(testDir, "fixtures");
-      const wrapperDir = path.join(testDir, "bin");
-      const systemDir = path.join(testDir, "system");
-      const home = path.join(testDir, "home");
-      const installDir = path.join(testDir, "install");
-      mkdirSync(fixtureDir, { recursive: true });
-      mkdirSync(wrapperDir, { recursive: true });
-      makeSystemPath(systemDir);
-      mkdirSync(home, { recursive: true });
-      mkdirSync(installDir, { recursive: true });
-      archiveFixture(fixtureDir, "risso", `risso-${target}.tar.gz`);
-      archiveFixture(fixtureDir, "orca", `orca-${target}.tar.gz`);
-      const mode = scenario.includes("404") ? "404" : scenario.includes("500") ? "500" : "200";
-      const serverInfo = scenario.includes("connection refused") ? null : await startServer(fixtureDir, mode);
-      const base = serverInfo?.base ?? "http://127.0.0.1:1";
-      writeWrapper(wrapperDir, tool);
+      let serverInfo;
       try {
+        const fixtureDir = path.join(testDir, "fixtures");
+        const wrapperDir = path.join(testDir, "bin");
+        const systemDir = path.join(testDir, "system");
+        const home = path.join(testDir, "home");
+        const installDir = path.join(testDir, "install");
+        mkdirSync(fixtureDir, { recursive: true });
+        mkdirSync(wrapperDir, { recursive: true });
+        makeSystemPath(systemDir);
+        mkdirSync(home, { recursive: true });
+        mkdirSync(installDir, { recursive: true });
+        archiveFixture(fixtureDir, "risso", `risso-${target}.tar.gz`);
+        archiveFixture(fixtureDir, "orca", `orca-${target}.tar.gz`);
+        const mode = scenario.match(/404|500|truncated/)?.[0] ?? "200";
+        const releasePath = scenario.includes("blank") ? "latest/download" : `download/${version}`;
+        serverInfo = scenario.includes("connection refused") ? null : await startServer(fixtureDir, mode, target, releasePath);
+        const base = serverInfo?.base ?? "http://127.0.0.1:1";
+        writeWrapper(wrapperDir, tool);
         if (scenario.includes("regular orca")) writeFileSync(path.join(installDir, "orca"), "old\n");
         if (scenario.includes("orca directory")) mkdirSync(path.join(installDir, "orca"));
+        const extraEnv = {};
+        const oldOrca = path.join(installDir, "orca");
+        if (scenario.includes("NO_ORCA")) {
+          writeFileSync(oldOrca, "#!/bin/sh\necho orca 0.5.34\n", { mode: 0o755 });
+          extraEnv.RISSO_NO_ORCA_ALIAS = "1";
+        }
+        if (scenario.includes("blank Risso")) {
+          Object.assign(extraEnv, { RISSO_REPO: "", RISSO_VERSION: "", ORCA_REPO: "ignored/repo", ORCA_VERSION: "ignored" });
+        }
+        if (scenario.includes("blank Orca")) {
+          Object.assign(extraEnv, { RISSO_VERSION: undefined, ORCA_REPO: "", ORCA_VERSION: "" });
+        }
         const result = await runInstall({
           wrapperDir,
           systemDir,
@@ -185,9 +208,9 @@ async function runCases(t, tool) {
           installDir,
           base,
           toolPath,
-          extraEnv: scenario.includes("NO_ORCA") ? { RISSO_NO_ORCA_ALIAS: "1" } : {},
+          extraEnv,
         });
-        if (scenario.includes("modern archive") || scenario.includes("regular orca")) {
+        if (scenario.includes("modern archive") || scenario.includes("regular orca") || scenario.includes("blank")) {
           assert.equal(result.status, 0, result.output);
           assertInstalled(installDir, "risso");
           assert.equal(readlinkSync(path.join(installDir, "orca")), "risso");
@@ -196,6 +219,7 @@ async function runCases(t, tool) {
         } else if (scenario.includes("404")) {
           assert.equal(result.status, 0, result.output);
           assertInstalled(installDir, "orca");
+          assert.equal(result.stderr, "");
           assert.equal(existsSync(path.join(installDir, "risso")), false);
           assert.ok(serverInfo.requests.some((request) => request?.endsWith(`/orca-${target}.tar.gz`)));
         } else if (scenario.includes("500")) {
@@ -214,10 +238,16 @@ async function runCases(t, tool) {
           assert.equal(existsSync(path.join(installDir, "orca")), true);
           assert.equal(realpathSync(path.join(installDir, "orca")), path.join(installDir, "orca"));
           assert.match(result.output, /skipping orca alias/);
-        } else if (scenario.includes("disables")) {
+        } else if (scenario.includes("NO_ORCA")) {
           assert.equal(result.status, 0, result.output);
           assertInstalled(installDir, "risso");
-          assert.equal(existsSync(path.join(installDir, "orca")), false);
+          assert.match(result.stdout, /still runs Orca 0\.5\.x/);
+          assert.ok(result.stdout.includes(oldOrca));
+          assert.equal(execFileSync(oldOrca, ["--version"], { encoding: "utf8" }).trim(), "orca 0.5.34");
+        } else if (scenario.includes("truncated")) {
+          assert.notEqual(result.status, 0);
+          assert.match(result.stderr, /download failed.*\.sha256/);
+          assert.doesNotMatch(result.stderr, /checksum mismatch/);
         }
       } finally {
         serverInfo?.server.closeAllConnections?.();
@@ -228,7 +258,8 @@ async function runCases(t, tool) {
   }
 }
 
-test("install.sh HTTP fallback contract", async (t) => {
-  await runCases(t, "curl");
-  await runCases(t, "wget");
+test("install.sh HTTP fallback contract", { skip: process.platform === "win32" }, async (t) => {
+  const target = detectTarget();
+  await runCases(t, "curl", target);
+  await runCases(t, "wget", target);
 });

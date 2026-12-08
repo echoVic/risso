@@ -6,8 +6,7 @@ param(
     [int]$WaitForPid = 0,
     [switch]$SetupSandbox,
     [switch]$RepairSandbox,
-    [switch]$RemoveSandbox,
-    [switch]$NonInteractive = $(if ($null -ne $env:RISSO_NON_INTERACTIVE) { $env:RISSO_NON_INTERACTIVE -eq "1" } else { $env:ORCA_NON_INTERACTIVE -eq "1" })
+    [switch]$RemoveSandbox
 )
 
 $ErrorActionPreference = "Stop"
@@ -212,8 +211,15 @@ try {
         Install-OrcaBinary $sourcePath $destinationPath
     }
     $installPath = Join-Path $InstallDir "$prefix.exe"
-    if ($prefix -eq "risso" -and $env:RISSO_NO_ORCA_ALIAS -ne "1") {
-        Install-OrcaBinary $installPath (Join-Path $InstallDir "orca.exe") -Alias
+    if ($prefix -eq "risso") {
+        if ($env:RISSO_NO_ORCA_ALIAS -ne "1") {
+            Install-OrcaBinary $installPath (Join-Path $InstallDir "orca.exe") -Alias
+        } else {
+            $oldOrca = Get-Command orca.exe -CommandType Application -ErrorAction SilentlyContinue
+            if ($oldOrca -and ((& $oldOrca.Source --version 2>$null) -match '^orca 0\.5\.')) {
+                Write-Host "Alias disabled: $($oldOrca.Source) still runs Orca 0.5.x."
+            }
+        }
     }
     Write-Host "Installed $installPath and native Windows helpers"
 
