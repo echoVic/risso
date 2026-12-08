@@ -1082,3 +1082,6 @@ fn test_config(cwd: PathBuf, history_mode: HistoryMode) -> RunConfig {
         auto_memory: false,
     }
 }
+
+#[path = "../src/test_home_guard.rs"]
+mod test_home_guard;

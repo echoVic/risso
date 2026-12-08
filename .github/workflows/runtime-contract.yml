@@ -125,8 +125,21 @@ jobs:
           cargo test -p orca-runtime --test subagent_observability_contract --locked -- --test-threads=1
           cargo test -p orca-runtime --test runtime_surface_interaction --locked -- --test-threads=1
           cargo test --test subagent_contract --locked -- --test-threads=1
-      - name: Check that tests left the user's Orca home alone
+      - name: Check that tests left both default homes alone
+        if: ${{ always() }}
         run: |
-          if [ -e "$HOME/.orca" ] && [ -n "$(find "$HOME/.orca" -newer "$RUNNER_TEMP/orca-home-marker" -print -quit)" ]; then
-            echo "tests wrote to $HOME/.orca:"; find "$HOME/.orca" -newer "$RUNNER_TEMP/orca-home-marker" | head -50; exit 1
+          marker="$RUNNER_TEMP/orca-home-marker"
+          if [ ! -f "$marker" ]; then
+            exit 0
+          fi
+          leaked=0
+          for dir in "$HOME/.orca" "$HOME/.risso"; do
+            if [ -e "$dir" ] && [ -n "$(find "$dir" -newer "$RUNNER_TEMP/orca-home-marker" -print -quit)" ]; then
+              echo "tests wrote to $dir:"
+              find "$dir" -newer "$marker" | sed -n '1,50p'
+              leaked=1
+            fi
+          done
+          if [ "$leaked" -ne 0 ]; then
+            exit 1
           fi

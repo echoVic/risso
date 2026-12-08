@@ -1423,3 +1423,6 @@ fn acp_prompt_on_unknown_session_returns_error() {
     assert!(result.is_err(), "prompt on unknown session should fail");
     host.shutdown().expect("shutdown");
 }
+
+#[path = "../src/test_home_guard.rs"]
+mod test_home_guard;

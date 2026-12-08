@@ -2696,6 +2696,7 @@ mod tests {
             "ORCA_SHELL_ESCAPE_HOLDER".to_string(),
             Some("1".to_string()),
         );
+        env.insert("ORCA_HOME".to_string(), None);
         let tasks = TaskRegistry::new("escaped-shell-session".to_string());
         let mut sessions = RuntimeShellSessionManager::new(tasks);
         let handle = sessions

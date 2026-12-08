@@ -1225,6 +1225,7 @@ mod tests {
         let root = temp.path().join("output");
         let run_child = |mode: &str| {
             std::process::Command::new(std::env::current_exe().unwrap())
+                .env_remove("ORCA_HOME")
                 .args([
                     "--exact",
                     "task_output::persistence::tests::archive_process_fixture",

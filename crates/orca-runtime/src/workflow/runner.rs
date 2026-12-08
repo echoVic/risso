@@ -4034,6 +4034,7 @@ mod tests {
         let path = runner.state.task_lists_path(&run_id);
         drop(runner);
         let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_remove("ORCA_HOME")
             .args(["--exact", ENTRY])
             .env("ORCA_TEST_ABANDON_TASK_LIST", &path)
             .output()

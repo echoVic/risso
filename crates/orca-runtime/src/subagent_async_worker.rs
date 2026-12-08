@@ -2382,6 +2382,7 @@ mod tests {
                 "--nocapture",
             ])
             .env("ORCA_HOME", home.path())
+            .env(crate::test_home_guard::FIXTURE_HOME, home.path())
             .env_remove("RISSO_HOME")
             .env_remove("RISSO_INVOKED_AS")
             .env_remove("RISSO_NPM_BRIDGE")

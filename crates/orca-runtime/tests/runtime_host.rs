@@ -9408,3 +9408,6 @@ fn applied_idle_rewind_emits_one_session_rewind_stream_event() {
         host.shutdown().expect("shutdown runtime host");
     });
 }
+
+#[path = "../src/test_home_guard.rs"]
+mod test_home_guard;
