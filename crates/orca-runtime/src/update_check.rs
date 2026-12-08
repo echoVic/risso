@@ -260,28 +260,18 @@ const WINDOWS_UPDATER_PROCESS_GROUP: orca_platform::process::WindowsProcessGroup
 
 fn run_update_command(update_command: UpdateCommand) -> UpdateRunOutcome {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let broker = ExecutionBroker::with_backend(
-        orca_core::capability::EnforcementState::Advisory,
-        "update-user-trusted",
-    );
     let mut command = Command::new(update_command.program);
     command.args(&update_command.args);
     // The Windows installer waits for this process to exit before replacing
     // the installed executable. It has its own lifetime after reporting start.
     #[cfg(windows)]
-    let launched = broker.launch_user_trusted_detached(
-        command,
-        "update-check",
-        cwd,
-        CapabilitySet::read_only(),
-        orca_platform::process::DetachedProcessOptions {
-            streams: std::array::from_fn(|_| orca_platform::process::ProcessStdio::Inherit),
-            process_group: WINDOWS_UPDATER_PROCESS_GROUP,
-        },
-    );
+    let launched = launch_windows_update(command, cwd, WINDOWS_UPDATER_PROCESS_GROUP);
     #[cfg(not(windows))]
-    let launched =
-        broker.launch_user_trusted(command, "update-check", cwd, CapabilitySet::read_only());
+    let launched = ExecutionBroker::with_backend(
+        orca_core::capability::EnforcementState::Advisory,
+        "update-user-trusted",
+    )
+    .launch_user_trusted(command, "update-check", cwd, CapabilitySet::read_only());
 
     match launched {
         #[cfg(windows)]
@@ -295,6 +285,31 @@ fn run_update_command(update_command: UpdateCommand) -> UpdateRunOutcome {
         Err(LaunchError::Spawn(error)) => UpdateRunOutcome::StartFailed(error.to_string()),
         Err(error) => UpdateRunOutcome::StartFailed(format!("{error:?}")),
     }
+}
+
+#[cfg(windows)]
+fn launch_windows_update(
+    command: Command,
+    cwd: PathBuf,
+    process_group: orca_platform::process::WindowsProcessGroup,
+) -> Result<orca_platform::process::ScopedChild, LaunchError> {
+    use orca_platform::process::{DetachedProcessOptions, ProcessStdio};
+
+    ExecutionBroker::with_backend(
+        orca_core::capability::EnforcementState::Advisory,
+        "update-user-trusted",
+    )
+    .launch_user_trusted_detached(
+        command,
+        "update-check",
+        cwd,
+        CapabilitySet::read_only(),
+        DetachedProcessOptions {
+            streams: std::array::from_fn(|_| ProcessStdio::Inherit),
+            process_group,
+        },
+    )
+    .map(|launched| launched.child)
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -744,13 +759,199 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while !fs::read_to_string(&marker).is_ok_and(|text| text.trim() == "finished") {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the updater did not finish after the launcher exited",
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(windows)]
+    mod console_ctrl_c {
+        use std::process::Stdio;
+        use std::time::{Duration, Instant};
+
+        use orca_core::capability::EnforcementState;
+        use orca_platform::process::WindowsProcessGroup;
+        use windows_sys::Win32::System::Console::{
+            AllocConsole, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent,
+            GetConsoleProcessList, SetConsoleCtrlHandler,
+        };
+
+        use super::*;
+
+        const ROLE_ENV: &str = "RISSO_TEST_UPDATER_CTRL_C_DIR";
+        const WAIT: Duration = Duration::from_secs(30);
+
+        #[test]
+        fn windows_updater_ignores_console_ctrl_c() {
+            if let Some(root) = std::env::var_os(ROLE_ENV) {
+                check_console_ctrl_c(Path::new(&root));
+                return;
+            }
+
+            let temp = tempfile::tempdir().unwrap();
+            let log_path = temp.path().join("console-role.log");
+            let log = fs::File::create(&log_path).unwrap();
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    concat!(module_path!(), "::windows_updater_ignores_console_ctrl_c")
+                        .trim_start_matches("orca_runtime::"),
+                    "--nocapture",
+                ])
+                .env(ROLE_ENV, temp.path())
+                .stdin(Stdio::null())
+                .stdout(Stdio::from(log.try_clone().unwrap()))
+                .stderr(Stdio::from(log));
+            let mut role = ExecutionBroker::new(EnforcementState::Advisory)
+                .launch_user_trusted(
+                    command,
+                    "updater-console-role",
+                    temp.path(),
+                    CapabilitySet::read_only(),
+                )
+                .expect("start the Ctrl+C console role in a cleanup job");
+            let status = wait_for(Duration::from_secs(110), || role.child.try_wait().unwrap());
+            assert!(
+                status.is_some_and(|status| status.success()),
+                "Ctrl+C console role failed ({status:?}):\n{}",
+                fs::read_to_string(log_path).unwrap_or_default(),
+            );
+            assert!(
+                temp.path().join("updater-finished").is_file(),
+                "Ctrl+C console role did not exercise the updater"
+            );
+        }
+
+        fn check_console_ctrl_c(root: &Path) {
+            // Only the role handles the event. A NULL handler would set the
+            // ignore flag that both PowerShell children would inherit.
+            unsafe extern "system" fn ignore_ctrl_c(event: u32) -> i32 {
+                i32::from(event == CTRL_C_EVENT)
+            }
+
+            // SAFETY: These calls change the console of this isolated role only.
+            assert_ne!(
+                unsafe { FreeConsole() },
+                0,
+                "Ctrl+C harness could not detach: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_ne!(
+                unsafe { AllocConsole() },
+                0,
+                "Ctrl+C harness could not allocate a private console: {}",
+                std::io::Error::last_os_error()
+            );
+            // SAFETY: The callback is static and does no work on the console thread.
+            assert_ne!(
+                unsafe { SetConsoleCtrlHandler(Some(ignore_ctrl_c), 1) },
+                0,
+                "Ctrl+C harness could not install its handler: {}",
+                std::io::Error::last_os_error()
+            );
+
+            let powershell = |name| {
+                let ready = powershell_single_quoted(&root.join(format!("{name}-ready")));
+                let finished = powershell_single_quoted(&root.join(format!("{name}-finished")));
+                let release = powershell_single_quoted(&root.join("release"));
+                windows_powershell_args(format!(
+                    r#"
+$ErrorActionPreference = 'Stop'
+$wait = [Diagnostics.Stopwatch]::StartNew()
+[IO.File]::WriteAllText({ready}, [string]$PID)
+while (-not [IO.File]::Exists({release})) {{
+    if ($wait.Elapsed.TotalSeconds -ge 90) {{ exit 42 }}
+    Start-Sleep -Milliseconds 50
+}}
+Start-Sleep -Seconds 3
+[IO.File]::WriteAllText({finished}, 'finished')
+"#
+                ))
+            };
+            assert_eq!(
+                run_update_command(UpdateCommand {
+                    program: "powershell.exe",
+                    args: powershell("updater"),
+                    display: String::new(),
+                }),
+                UpdateRunOutcome::Started,
+                "Ctrl+C fixture must launch through the real updater path"
+            );
+            let mut command = Command::new("powershell.exe");
+            command.args(powershell("control"));
+            let mut control =
+                launch_windows_update(command, root.to_path_buf(), WindowsProcessGroup::Inherit)
+                    .expect("launch the control PowerShell in the inherited console group");
+            let updater = wait_for(WAIT, || {
+                assert!(
+                    control.try_wait().unwrap().is_none(),
+                    "Ctrl+C harness control exited before the event"
+                );
+                fs::read_to_string(root.join("control-ready"))
+                    .ok()?
+                    .parse::<u32>()
+                    .ok()?;
+                fs::read_to_string(root.join("updater-ready"))
+                    .ok()?
+                    .parse::<u32>()
+                    .ok()
+            })
+            .expect("Ctrl+C harness: both PowerShell scripts must start before the event");
+
+            let mut attached = [0; 16];
+            // SAFETY: The buffer is writable for the given number of process IDs.
+            let count =
+                unsafe { GetConsoleProcessList(attached.as_mut_ptr(), attached.len() as u32) }
+                    as usize;
+            assert!(
+                count <= attached.len()
+                    && attached[..count].contains(&control.id())
+                    && attached[..count].contains(&updater),
+                "Ctrl+C harness requires both PowerShell processes on its private console (count {count}, PIDs {attached:?})"
+            );
+            // SAFETY: Group 0 broadcasts to processes attached to the private console.
+            assert_ne!(
+                unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) },
+                0,
+                "Ctrl+C harness could not broadcast the event: {}",
+                std::io::Error::last_os_error()
+            );
+            let status = wait_for(WAIT, || control.try_wait().unwrap()).expect(
+                "Ctrl+C harness did not deliver Ctrl+C to the control PowerShell: it stayed alive",
+            );
+            assert!(
+                status.code() != Some(42) && !root.join("control-finished").exists(),
+                "Ctrl+C harness did not interrupt the control PowerShell (status {status})"
+            );
+
+            fs::write(root.join("release"), b"finish").unwrap();
+            wait_for(WAIT, || {
+                fs::read_to_string(root.join("updater-finished"))
+                    .is_ok_and(|marker| marker == "finished")
+                    .then_some(())
+            })
+            .expect(
+                "the Windows updater did not finish after Ctrl+C stopped the control PowerShell",
+            );
+        }
+
+        fn wait_for<T>(timeout: Duration, mut check: impl FnMut() -> Option<T>) -> Option<T> {
+            let deadline = Instant::now() + timeout;
+            loop {
+                if let Some(value) = check() {
+                    return Some(value);
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
     }
 

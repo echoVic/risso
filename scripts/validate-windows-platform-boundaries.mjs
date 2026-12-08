@@ -17,6 +17,10 @@ const REVIEWED_OPERATION_PATTERNS = new Map([
   ["windows_inheritable_stream", String.raw`\b(?:DuplicateHandle|SetHandleInformation)\(`],
   ["windows_pipe_creation", String.raw`\bCreatePipe\(`],
   ["windows_std_handle", String.raw`\b(?:GetHandleInformation|SetStdHandle)\(`],
+  [
+    "windows_console_control",
+    String.raw`(?<!\bfn )\b(?:AllocConsole|FreeConsole|GenerateConsoleCtrlEvent|GetConsoleProcessList|SetConsoleCtrlHandler)\(`,
+  ],
   ["unix_std_api", String.raw`std::os::unix::`],
   [
     "unix_libc_process",

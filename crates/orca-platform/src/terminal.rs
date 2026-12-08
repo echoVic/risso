@@ -4,7 +4,6 @@ mod windows {
     use std::io::{self, Read, Write};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
-    use std::path::Path;
     use std::process::Command;
 
     use windows_sys::Win32::Foundation::{
@@ -19,7 +18,9 @@ mod windows {
         STARTUPINFOW, TerminateProcess, WaitForSingleObject,
     };
 
-    use crate::process::{ProcessAttributeList, ProcessJob, lock_windows_spawn};
+    use crate::process::{
+        ProcessAttributeList, ProcessJob, lock_windows_spawn, windows_launch_current_dir,
+    };
 
     const INFINITE: u32 = 0xffff_ffff;
     const KERNEL32_DLL: &[u16] = &[
@@ -184,6 +185,10 @@ mod windows {
         job_name: Option<&str>,
         detached: bool,
     ) -> io::Result<SpawnedWindowsPty> {
+        let cwd = command
+            .get_current_dir()
+            .map(windows_launch_current_dir)
+            .transpose()?;
         let pty = PtyPipeSet::new(cols, rows)?;
         let process_job = if detached {
             ProcessJob::create_unassigned_detached(job_name)?
@@ -207,10 +212,8 @@ mod windows {
         };
         let mut command_line = command_line(command);
         let mut environment = environment_block(command);
-        let cwd = command.get_current_dir().map(wide_path);
         let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let flags = CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
-        let spawn = lock_windows_spawn();
         if unsafe {
             CreateProcessW(
                 std::ptr::null(),
@@ -229,7 +232,6 @@ mod windows {
             return Err(io::Error::last_os_error());
         }
 
-        drop(spawn);
         let process = OwnedHandle::new(info.hProcess);
         let thread = OwnedHandle::new(info.hThread);
         drop(thread);
@@ -301,8 +303,11 @@ mod windows {
         ) -> io::Result<Self> {
             let api = conpty_api()?;
             let mut raw = 0;
-            let result = unsafe {
-                (api.create)(pty_size(cols, rows), input.raw(), output.raw(), 0, &mut raw)
+            let result = {
+                let _spawn = lock_windows_spawn();
+                unsafe {
+                    (api.create)(pty_size(cols, rows), input.raw(), output.raw(), 0, &mut raw)
+                }
             };
             if result < 0 {
                 Err(io::Error::other(format!(
@@ -487,13 +492,6 @@ mod windows {
         result.push_str(&"\\".repeat(slashes * 2));
         result.push('"');
         result
-    }
-
-    fn wide_path(path: &Path) -> Vec<u16> {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
     }
 
     struct OwnedHandle {

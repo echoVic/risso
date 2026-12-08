@@ -1,6 +1,8 @@
 #[cfg(windows)]
 mod windows_spawn;
 #[cfg(windows)]
+pub use windows_spawn::windows_launch_current_dir;
+#[cfg(windows)]
 pub use windows_spawn::{
     DetachedProcessOptions, ProcessAttributeList, ProcessStdio, ScopedChild, batch_command_line,
     lock_windows_spawn,
@@ -312,33 +314,47 @@ pub fn read_child_pipe_interruptibly<R: Read + std::os::windows::io::AsRawHandle
 }
 
 /// Read the first line, draining buffered bytes once the writer process exits.
-/// An unrelated writer may still have the pipe open after that exit.
+/// An unrelated writer may still have the pipe open after that exit. On Unix
+/// the pipe's original status flags are restored before returning.
 pub fn read_child_pipe_line(
     #[cfg(not(windows))] reader: &mut (impl Read + std::os::fd::AsFd),
     #[cfg(windows)] reader: &mut (impl Read + std::os::windows::io::AsRawHandle),
     mut exited: impl FnMut() -> io::Result<bool>,
 ) -> io::Result<String> {
     #[cfg(not(windows))]
-    {
-        use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+
+    #[cfg(not(windows))]
+    let original_flags = {
         let flags = fcntl_getfl(&*reader)?;
         fcntl_setfl(&*reader, flags | OFlags::NONBLOCK)?;
-    }
-    let mut line = Vec::new();
-    let mut buffer = [0; 4096];
-    loop {
-        let count = platform::read_child_pipe_until(reader, &mut exited, &mut buffer)?;
-        if count == 0 {
-            break;
+        flags
+    };
+    let result = (|| {
+        let mut line = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            let count = platform::read_child_pipe_until(reader, &mut exited, &mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            let bytes = &buffer[..count];
+            if let Some(newline) = bytes.iter().position(|&byte| byte == b'\n') {
+                line.extend_from_slice(&bytes[..=newline]);
+                break;
+            }
+            line.extend_from_slice(bytes);
         }
-        let bytes = &buffer[..count];
-        if let Some(newline) = bytes.iter().position(|&byte| byte == b'\n') {
-            line.extend_from_slice(&bytes[..=newline]);
-            break;
+        String::from_utf8(line).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    })();
+    #[cfg(not(windows))]
+    {
+        let restored = fcntl_setfl(&*reader, original_flags);
+        if result.is_ok() {
+            restored?;
         }
-        line.extend_from_slice(bytes);
     }
-    String::from_utf8(line).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    result
 }
 
 #[cfg(not(windows))]

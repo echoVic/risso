@@ -488,6 +488,21 @@ const terminalSource = readFileSync(
   path.join(repoRoot, "crates/orca-platform/src/terminal.rs"),
   "utf8",
 );
+for (const relativePath of [
+  "crates/orca-platform/src/terminal.rs",
+  "crates/orca-windows-sandbox/src/spawn.rs",
+]) {
+  assert.match(
+    readNormalizedSource(relativePath),
+    /let result = \{\s+let _spawn = lock_windows_spawn\(\);\s+unsafe \{\s*\(api\.create\)\(/,
+    `${relativePath} must hold the Windows spawn lock while CreatePseudoConsole starts conhost`,
+  );
+}
+assert.match(
+  terminalSource,
+  /get_current_dir\(\)\s*\.map\(windows_launch_current_dir\)/,
+  "Windows ConPTY must pass its working directory through the shared Win32 normalization",
+);
 assert.ok(
   !terminalSource.includes("portable_pty"),
   "Windows ConPTY ownership must not use a spawn-before-Job abstraction",

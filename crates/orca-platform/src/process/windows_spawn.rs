@@ -28,9 +28,11 @@ use windows_sys::Win32::System::Threading::{
     STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
 
-/// Serializes the inheritable-handle window with other platform spawns. Std's
-/// own lock is private. Spawns outside this boundary can still inherit a native
-/// child's handles if they race that short window.
+/// Serializes platform std spawns, the lifetime of inheritable copies for
+/// native pipe launches, and `CreatePseudoConsole` starting conhost with
+/// inheritable handles. The later ConPTY child launch disables inheritance.
+/// Std's lock is private. A spawn outside this lock can still pick up handles
+/// during either native window.
 pub fn lock_windows_spawn() -> MutexGuard<'static, ()> {
     static SPAWN: Mutex<()> = Mutex::new(());
     SPAWN.lock().unwrap_or_else(PoisonError::into_inner)
@@ -218,11 +220,7 @@ pub(super) fn spawn(
 
     let cwd = command
         .get_current_dir()
-        .map(|dir| {
-            wide(dir.as_os_str()).map(|path| {
-                super::windows_current_dir::normalize_windows_current_dir(path, is_absolute_exact)
-            })
-        })
+        .map(windows_launch_current_dir)
         .transpose()?;
     let (program, mut line) = launch_command(command)?;
     for (key, value) in command.get_envs() {
@@ -382,6 +380,15 @@ fn prepare_stream(stream: ProcessStdio, id: u32) -> io::Result<(ChildStream, Opt
         }
     };
     Ok((ChildStream::Owned(handle), None))
+}
+
+/// Encode a NUL-terminated Win32 cwd, using the ordinary spelling when equivalent.
+pub fn windows_launch_current_dir(dir: &Path) -> io::Result<Vec<u16>> {
+    let path = wide(dir.as_os_str())?;
+    Ok(super::windows_current_dir::normalize_windows_current_dir(
+        path,
+        is_absolute_exact,
+    ))
 }
 
 fn is_absolute_exact(path: &[u16]) -> bool {

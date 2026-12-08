@@ -28,6 +28,10 @@
       "\\b(?:GetHandleInformation|SetStdHandle)\\("
     ],
     [
+      "windows_console_control",
+      "(?<!\\bfn )\\b(?:AllocConsole|FreeConsole|GenerateConsoleCtrlEvent|GetConsoleProcessList|SetConsoleCtrlHandler)\\("
+    ],
+    [
       "unix_std_api",
       "std::os::unix::"
     ],
@@ -115,6 +119,18 @@
     ]
   ],
   "foundation_exceptions": [
+    [
+      "updater-ctrl-c-console-fixture",
+      "crates/orca-runtime/src/update_check.rs",
+      "windows_console_control",
+      5
+    ],
+    [
+      "termination-signal-console-fixture",
+      "crates/orca-runtime/src/termination_signals.rs",
+      "windows_console_control",
+      2
+    ],
     [
       "home-migration-tui-permission-fixture",
       "crates/orca-tui/src/migration_prompt.rs",

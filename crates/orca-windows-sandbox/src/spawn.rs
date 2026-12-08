@@ -8,6 +8,7 @@ use std::process::ExitStatus;
 
 use orca_platform::process::{
     ProcessAttributeList, ProcessJob, batch_command_line, lock_windows_spawn,
+    windows_launch_current_dir,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE,
@@ -215,7 +216,6 @@ impl SandboxedPty {
             },
             lpAttributeList: attributes.as_mut_ptr(),
         };
-        let spawn = lock_windows_spawn();
         let process = spawn_with_security(
             &request,
             restricted.as_ref(),
@@ -225,7 +225,6 @@ impl SandboxedPty {
             job,
             detached,
         )?;
-        drop(spawn);
         let (input, output) = pty.into_io();
         Ok(Self {
             process,
@@ -411,7 +410,7 @@ fn spawn_with_security(
     let (application, mut command_line) = launch_command(request.program, request.args)?;
     let application_name = wide_path(&application);
     let mut environment = environment_block(request.env);
-    let cwd = wide_path(request.cwd);
+    let cwd = windows_launch_current_dir(request.cwd)?;
     let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let mut flags = CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
     if !use_pseudo_console {
@@ -552,8 +551,10 @@ impl PseudoConsole {
     ) -> io::Result<Self> {
         let api = conpty_api()?;
         let mut raw = 0;
-        let result =
-            unsafe { (api.create)(pty_size(cols, rows), input.raw(), output.raw(), 0, &mut raw) };
+        let result = {
+            let _spawn = lock_windows_spawn();
+            unsafe { (api.create)(pty_size(cols, rows), input.raw(), output.raw(), 0, &mut raw) }
+        };
         if result < 0 {
             return Err(io::Error::other(format!(
                 "CreatePseudoConsole failed with HRESULT {result:#x}"

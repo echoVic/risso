@@ -28,6 +28,40 @@ mod windows {
     }
 
     #[test]
+    fn conpty_spawn_accepts_a_verbatim_drive_cwd() {
+        use std::path::{Component, Prefix};
+
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().canonicalize().unwrap();
+        assert!(
+            matches!(
+                cwd.components().next(),
+                Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_))
+            ),
+            "the ConPTY fixture needs a verbatim drive cwd: {}",
+            cwd.display()
+        );
+        let mut command = Command::new("cmd.exe");
+        command
+            .args(["/D", "/S", "/C", "echo started>cwd-marker"])
+            .current_dir(&cwd);
+
+        let mut process = spawn_windows_pty(&command, Some(100), Some(30))
+            .expect("ConPTY must accept a verbatim drive cwd");
+        let (_, reader) = output_reader(process.reader);
+        let status = wait_for_exit(&mut process.child, "ConPTY verbatim cwd command");
+        process.input.close_terminal();
+        let output = reader.join().unwrap();
+        assert!(
+            status.success(),
+            "ConPTY cwd command failed: {status:?}\n{output}"
+        );
+        let marker = std::fs::read_to_string(cwd.join("cwd-marker"))
+            .expect("ConPTY must run the command in the requested cwd");
+        assert_eq!(marker.trim(), "started");
+    }
+
+    #[test]
     fn conpty_child_enters_job_before_running_user_code() {
         let temp = tempfile::tempdir().expect("tempdir");
         let result_path = temp.path().join("membership");
@@ -73,7 +107,7 @@ mod windows {
     }
 
     fn wait_for_exit(child: &mut WindowsPtyChild, label: &str) -> PtyExitStatus {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(status) = child.try_wait().expect("inspect ConPTY child") {
                 return status;

@@ -52,3 +52,6 @@ orca-computer-use = { path = "../orca-computer-use", features = ["test-utils"] }
 toml_v08 = { package = "toml", version = "0.8" }
 orca-core = { path = "../orca-core", features = ["test-utils"] }
 orca-mcp = { path = "../orca-mcp", features = ["test-utils"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }

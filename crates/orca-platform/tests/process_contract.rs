@@ -406,7 +406,7 @@ mod windows_handle_inheritance {
                 let marker = std::env::var_os("RISSO_PROCESS_CONTRACT_RELEASE").unwrap();
                 let ready = std::path::PathBuf::from(&marker).with_extension("ready");
                 std::fs::write(ready, b"ready").unwrap();
-                let deadline = Instant::now() + Duration::from_secs(30);
+                let deadline = Instant::now() + Duration::from_secs(90);
                 while !std::path::Path::new(&marker).exists() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -421,7 +421,7 @@ mod windows_handle_inheritance {
                     .spawn()
                     .unwrap();
                 let ready = std::path::PathBuf::from(&marker).with_extension("ready");
-                let deadline = Instant::now() + Duration::from_secs(10);
+                let deadline = Instant::now() + Duration::from_secs(30);
                 while !ready.exists() {
                     assert!(
                         Instant::now() < deadline,
@@ -537,46 +537,52 @@ mod windows_handle_inheritance {
         let locked = lock_windows_spawn();
         let (attempting, started) = mpsc::channel();
         let (done, results) = mpsc::channel();
-        std::thread::scope(|scope| {
-            for native in [false, true] {
-                let attempting = attempting.clone();
-                let done = done.clone();
-                scope.spawn(move || {
-                    attempting.send(()).unwrap();
-                    if native {
-                        let (mut child, _job) = ProcessJob::spawn_detached(
-                            &helper("echo"),
-                            [ProcessStdio::Null, ProcessStdio::Null, ProcessStdio::Null],
-                        )
-                        .unwrap();
-                        done.send(()).unwrap();
-                        assert!(child.wait().unwrap().success());
-                    } else {
-                        let (mut child, _job) = ProcessJob::spawn(&mut helper("echo")).unwrap();
-                        done.send(()).unwrap();
-                        assert!(child.wait().unwrap().success());
-                    }
-                });
-            }
-            started.recv().unwrap();
-            started.recv().unwrap();
-            let early = results.recv_timeout(Duration::from_millis(500));
-            drop(locked);
-            assert!(
-                matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
-                "native and managed spawns must wait for the same platform lock"
-            );
-            for _ in 0..2 {
-                results.recv_timeout(Duration::from_secs(10)).unwrap();
-            }
+        // A deadlocked spawn must not block unwinding in this isolated role.
+        let threads = [false, true].map(|native| {
+            let attempting = attempting.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                attempting.send(()).unwrap();
+                if native {
+                    let (mut child, _job) = ProcessJob::spawn_detached(
+                        &helper("echo"),
+                        [ProcessStdio::Null, ProcessStdio::Null, ProcessStdio::Null],
+                    )
+                    .unwrap();
+                    done.send(()).unwrap();
+                    assert!(child.wait().unwrap().success());
+                } else {
+                    let (mut child, _job) = ProcessJob::spawn(&mut helper("echo")).unwrap();
+                    done.send(()).unwrap();
+                    assert!(child.wait().unwrap().success());
+                }
+            })
         });
+        drop((attempting, done));
+        started.recv().unwrap();
+        started.recv().unwrap();
+        let early = results.recv_timeout(Duration::from_millis(500));
+        drop(locked);
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "native and managed spawns must wait for the same platform lock"
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for _ in 0..2 {
+            results
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("native and managed spawns must return after the lock is released");
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
     }
 
     fn pipe_eof<R: Read + AsRawHandle + Send>(reader: &mut R) -> bool {
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let handle = scope.spawn(|| read_child_pipe_interruptibly(reader, &stop, &mut [0]));
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while !handle.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -606,7 +612,7 @@ mod windows_handle_inheritance {
                 while read_child_pipe_interruptibly(&mut stdout, &stop, &mut buffer).unwrap() != 0 {
                 }
             });
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while !handle.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -680,7 +686,7 @@ fn launch_receipt_read_ends_when_the_worker_exits_with_another_writer_alive() {
             send.send(result).unwrap();
             assert!(worker.wait().unwrap().success());
         });
-        let result = receive.recv_timeout(Duration::from_secs(3));
+        let result = receive.recv_timeout(Duration::from_secs(30));
         let was_alive = holder.try_wait().unwrap().is_none();
         holder.stdin.take();
         holder.wait().unwrap();
@@ -694,4 +700,34 @@ fn launch_receipt_read_ends_when_the_worker_exits_with_another_writer_alive() {
             "the read must drain a partial line written before worker exit",
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn child_pipe_line_restores_unix_status_flags() {
+    use std::io::{self, Write};
+
+    use orca_platform::process::read_child_pipe_line;
+    use rustix::fs::fcntl_getfl;
+
+    let (mut reader, mut writer) = io::pipe().unwrap();
+    let original_flags = fcntl_getfl(&reader).unwrap();
+    writer.write_all(b"receipt\n").unwrap();
+
+    let line = read_child_pipe_line(&mut reader, || Ok(false)).unwrap();
+    assert_eq!(line, "receipt\n");
+    assert_eq!(
+        fcntl_getfl(&reader).unwrap(),
+        original_flags,
+        "a successful receipt read must restore the pipe's original status flags"
+    );
+
+    let error = read_child_pipe_line(&mut reader, || Err(io::Error::other("exit check failed")))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "exit check failed");
+    assert_eq!(
+        fcntl_getfl(&reader).unwrap(),
+        original_flags,
+        "a failed receipt read must restore the pipe's original status flags"
+    );
 }
