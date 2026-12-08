@@ -5,6 +5,7 @@ import test from "node:test";
 
 const root = path.resolve(import.meta.dirname, "..");
 const workflow = readFileSync(path.join(root, ".github", "workflows", "release.yml"), "utf8");
+const runtimeWorkflow = readFileSync(path.join(root, ".github", "workflows", "runtime-contract.yml"), "utf8");
 
 test("release uses npm trusted publishing instead of a long-lived token", () => {
   assert.match(workflow, /Verify repository version sync\n\s+run: node scripts\/release\/verify-version-sync\.mjs/);
@@ -101,11 +102,14 @@ test("the post-publish runbook uses the verifier's supported options", () => {
   assert.ok(command);
   assert.deepEqual(command.match(/--[a-z-]+/g), ["--version", "--repo"]);
   assert.match(runbook, /checks both npm names, `@blade-ai\/risso` and `@blade-ai\/orca`/);
+  assert.match(runbook.split("### 8. Post-publish verification")[1], /`node scripts\/release\/verify-public-real-api\.mjs --version X\.Y\.Z`/);
 });
 
 test("the runbook lists all manual live checks before tagging", () => {
   const runbook = readFileSync(path.join(root, "docs", "release-process.md"), "utf8");
-  const check = runbook.slice(runbook.indexOf("#### Run the live DeepSeek checks"), runbook.indexOf("git tag -a"));
+  const check = runbook.slice(runbook.indexOf("#### Run the live DeepSeek checks"), runbook.indexOf("#### Create and push the release tag"));
+  assert.match(runbook, /#### Create and push the release tag\s+```sh\ngit tag -a/);
+  assert.ok(check.includes('risso_bin="$PWD/target/release/risso"'));
   for (const [leg, flags] of [
     ["e2e", "--skip-build --orca-bin "],
     ["acp-daemon", ""],
@@ -116,8 +120,36 @@ test("the runbook lists all manual live checks before tagging", () => {
   ]) {
     assert.ok(check.includes(`node scripts/release/real-api-${leg}.mjs ${flags}"$risso_bin"`), leg);
   }
-  for (const prerequisite of ["cargo build --locked --bin risso", "RISSO_API_KEY", "Python 3",
-    "summary_render_realapi", "vision_realapi", "goal_mode_realapi"]) {
+  for (const prerequisite of ["cargo build --release --locked --bin risso", "RISSO_API_KEY", "Python 3",
+    "`cargo run -p orca-provider --example summary_render_realapi`",
+    "`cargo run -p orca-provider --example vision_realapi`",
+    "`cargo run -p orca-runtime --example goal_mode_realapi -- --max-budget 0.02`",
+    "`mktemp -d`", "`ORCA_HOME`", "skip separate runs"]) {
     assert.ok(check.includes(prerequisite), prerequisite);
+  }
+});
+
+test("runtime contract runs the release harness and code-mode tests", () => {
+  const commands = runtimeWorkflow.replace(/\\\r?\n/g, " ").split(/\r?\n/);
+  const release = commands.find((line) => line.includes("node --test --test-concurrency=1"))?.trim().split(/\s+/);
+  const python = commands.find((line) => line.includes("python3 -m unittest scripts/eval/test_repo_task.py"))?.trim().split(/\s+/);
+  for (const command of [release, python]) {
+    assert.deepEqual(command?.slice(0, 5), ["env", "-i", 'PATH="$PATH"', 'HOME="$scratch/home"', 'TMPDIR="$scratch/tmp"']);
+  }
+  for (const setting of ["npm_config_offline=true", "npm_config_registry=http://127.0.0.1:1/", 'npm_config_prefix="$scratch/prefix"', 'npm_config_cache="$scratch/cache"']) {
+    assert.ok(release.includes(setting), setting);
+  }
+  for (const file of [
+    "scripts/release/test-real-api-environment.mjs",
+    "scripts/release/test-real-api-e2e.mjs",
+    "scripts/release/test-real-api-acp-surface.mjs",
+    "scripts/release/test-real-api-server-approval-recovery.mjs",
+    "scripts/release/test-real-api-tui-approval-recovery.mjs",
+    "scripts/release/test-stage-npm.mjs",
+  ]) {
+    assert.ok(release.includes(file), file);
+  }
+  for (const file of ["scripts/eval/code_mode/test_expected.py", "scripts/eval/code_mode/test_run.py"]) {
+    assert.ok(python.includes(file), file);
   }
 });

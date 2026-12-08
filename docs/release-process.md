@@ -120,22 +120,19 @@ look for `RISSO_API_KEY`, `ORCA_API_KEY`, then `DEEPSEEK_API_KEY`, followed by
 `DEEPSEEK_API_KEY` in the resolved Risso home's `auth.json`. Use a live credential
 and clear `ORCA_RELEASE_FAKE_SCENARIO` before running the checks.
 
-Build the binary once. Each command uses that binary and makes billed requests.
-The e2e command also builds and runs the `orca-provider` examples
-`summary_render_realapi` and `vision_realapi` and the `orca-runtime` example
-`goal_mode_realapi`. These examples need Cargo and the same DeepSeek key. The
-e2e harness runs them in temporary homes with these commands, so the e2e run
-also covers the examples.
+Build the release binary once. Each harness uses that binary and makes billed
+requests. The e2e harness also runs
+`cargo run -p orca-provider --example summary_render_realapi`,
+`cargo run -p orca-provider --example vision_realapi`, and
+`cargo run -p orca-runtime --example goal_mode_realapi -- --max-budget 0.02`
+in temporary homes. The e2e run covers all three, so skip separate runs. If you
+run one on its own, create a directory with `mktemp -d`, set `RISSO_HOME` and
+`ORCA_HOME` to that directory for the command, and pass the key as an environment
+variable such as `RISSO_API_KEY`.
 
 ```sh
-cargo run -p orca-provider --example summary_render_realapi
-cargo run -p orca-provider --example vision_realapi
-cargo run -p orca-runtime --example goal_mode_realapi -- --max-budget 0.02
-```
-
-```sh
-cargo build --locked --bin risso
-risso_bin="$PWD/target/debug/risso"
+cargo build --release --locked --bin risso
+risso_bin="$PWD/target/release/risso"
 node scripts/release/real-api-e2e.mjs --skip-build --orca-bin "$risso_bin"
 node scripts/release/real-api-acp-daemon.mjs "$risso_bin"
 node scripts/release/real-api-acp-surface.mjs --bin "$risso_bin"
@@ -146,6 +143,8 @@ node scripts/release/real-api-tui-approval-recovery.mjs --bin "$risso_bin"
 
 Record the results for the release SHA and resolve any failures before creating
 the tag. Run the published-artifact checks in step 8 after CI publishes.
+
+#### Create and push the release tag
 
 ```sh
 git tag -a vX.Y.Z --cleanup=verbatim -F docs/releases/vX.Y.Z.md
@@ -189,6 +188,9 @@ node scripts/release/verify-published.mjs \
 ```
 
 The script checks both npm names, `@blade-ai/risso` and `@blade-ai/orca`.
+Run `node scripts/release/verify-public-real-api.mjs --version X.Y.Z` against
+the published build as the post-publish real-API check. It uses the same
+credential lookup described above.
 
 npm can take over ten minutes to serve a new version everywhere, so the
 checks retry for up to 15 minutes. To rerun the release's checks without

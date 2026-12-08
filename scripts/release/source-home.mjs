@@ -45,7 +45,7 @@ const fixtureSwitches = new Set([
   "ORCA_FAKE_GOAL_REJECTED_PERSISTED_INTENTS", // Overrides its rejected-intent count.
   "ORCA_RELEASE_FAKE_SCENARIO", // Selects a fake ACP, server, or TUI trace.
   "ORCA_RELEASE_FAKE_LOG", // Sets the fake TUI child's invocation log.
-  "ORCA_FIXTURE_VERSION_BRAND", // Selects the public verifier's fake binary name.
+  "ORCA_FIXTURE_VERSION_BRAND", // Selects the name the fake binary's --version line prints.
 ]);
 
 export function withoutProviderSettings(env = process.env) {
