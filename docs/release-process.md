@@ -80,14 +80,14 @@ days off to `WEEKDAY_HOLIDAYS`.
 
 ### 5. Update the website
 
-Edit `site/src/shared.ts`:
-- Set `releaseVersion` to `"vX.Y.Z"`
-- Add a new entry at the top of the `releases` array and set its `date` to the actual release date during release prep.
-- Set the `<lastmod>` values in `site/public/sitemap.xml` to the same release date.
-- Set `SoftwareApplication.softwareVersion` in `site/index.html` to `X.Y.Z`.
-
-Edit `site/src/changelog/Changelog.tsx`:
-- Add a `"vX.Y.Z": "..."` entry at the top of **both** the English and Chinese `summaries` objects
+- In `site/src/shared.ts`, set `releaseVersion` to `"vX.Y.Z"`. Add the entry
+  at the top of `releases`, or update it if it already exists, and set its
+  `date` to the actual release date during release prep.
+- In `site/src/changelog/Changelog.tsx`, add or update the `"vX.Y.Z": "..."`
+  entry in both the English and Chinese `summaries` objects.
+- Update the release metadata in these files.
+  - In `site/public/sitemap.xml`, set the `<lastmod>` values to the release date.
+  - In `site/index.html`, set `SoftwareApplication.softwareVersion` to `X.Y.Z`.
 
 Verify the site builds:
 
@@ -147,10 +147,10 @@ gh run list --repo echoVic/risso --limit 5
 ```sh
 node scripts/release/verify-published.mjs \
   --version X.Y.Z \
-  --repo echoVic/risso \
-  --package @blade-ai/risso \
-  --bin risso
+  --repo echoVic/risso
 ```
+
+The script checks both npm names, `@blade-ai/risso` and `@blade-ai/orca`.
 
 npm can take over ten minutes to serve a new version everywhere, so the
 checks retry for up to 15 minutes. To rerun the release's checks without

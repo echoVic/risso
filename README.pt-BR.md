@@ -54,7 +54,7 @@ Se `~/.risso` contiver arquivos sem ainda ser o diretório do Risso, a migraçã
 
 Com o pacote de transição do npm, apenas `orca` está disponível até a troca de pacote. Execute `orca migrate`. `--rollback` registra que o aviso foi dispensado, então ele deixa de aparecer na inicialização. Para voltar à série 0.5.x no npm, execute `npm install -g @blade-ai/orca@0.5`, pois `@blade-ai/orca@latest` agora é o pacote de transição.
 
-Se você iniciou pelo pacote de transição do npm, ao concluir a migração o assistente troca o pacote, mostra “Done. Start Risso with `risso`.” e encerra. No Windows, a troca pode terminar depois que a janela fechar.
+Ao escolher **Migrate now** depois de iniciar pelo pacote de transição do npm, o assistente troca o pacote ao fim da migração, exibe “Done. Start Risso with `risso`.” e encerra. No Windows, a troca termina depois que a janela fecha. Se você executar `orca migrate`, troque o pacote manualmente com o comando npm abaixo.
 
 Se o projeto só tem `.orca/`, os novos arquivos do projeto continuam sendo gravados nessa pasta. Para mudar, renomeie a pasta para `.risso/`.
 

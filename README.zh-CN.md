@@ -56,7 +56,7 @@ PowerShell 5.1 仅适用于不需要 AppContainer 隔离的显式配置。协议
 
 升级后首次交互启动时，如果出现迁移提示，选择 **Migrate now**。默认数据目录 `~/.orca` 会移到 `~/.risso`，其中的配置、凭据、会话、历史、任务、目标和记忆会一起迁移，旧路径会保留一个兼容链接。显式设置 `RISSO_HOME` 或 `ORCA_HOME` 时，继续使用指定的目录。
 
-运行 `risso migrate` 可手动迁移、继续中断的迁移或修复迁移后的目录。用 `risso migrate --dry-run` 预览，用 `risso migrate --rollback` 把默认目录移回原处。 在脚本中运行迁移时，使用 `risso migrate --yes`。
+运行 `risso migrate` 可手动迁移、继续中断的迁移或修复迁移后的目录。用 `risso migrate --dry-run` 预览，用 `risso migrate --rollback` 把默认目录移回原处。在脚本中运行迁移时，使用 `risso migrate --yes`。
 
 未显式指定目录时，`<home>` 是 Risso 已经创建或迁移过的 `~/.risso`。否则，只要 `~/.orca` 解析为目录且不是指向 `~/.risso` 的兼容链接，就使用 `~/.orca`，最后使用 `~/.risso`。优先读取 `RISSO_HOME`，仅在未设置时读取 `ORCA_HOME`。值为空白时使用默认目录。
 
@@ -64,7 +64,7 @@ PowerShell 5.1 仅适用于不需要 AppContainer 隔离的显式配置。协议
 
 使用 npm 过渡包时，切换前只有 `orca` 命令，请运行 `orca migrate`。`--rollback` 会记录已关闭迁移提示，启动时不再询问。要退回 npm 版 0.5.x，请运行 `npm install -g @blade-ai/orca@0.5`，因为 `@blade-ai/orca@latest` 现在是过渡包。
 
-通过 npm 过渡包启动并完成迁移后，迁移提示会切换 npm 包，然后显示「Done. Start Risso with `risso`.」并退出。在 Windows 上，切换也可能在窗口关闭后完成。
+通过 npm 过渡包启动后，选择 **Migrate now**。迁移完成后，提示界面会切换 npm 包，显示「Done. Start Risso with `risso`.」并退出。在 Windows 上，切换会在窗口关闭后完成。运行 `orca migrate` 后，需用下面的 npm 命令手动切换 npm 包。
 
 项目中只有 `.orca/` 时，新文件仍写入该目录。要切换，先将目录重命名为 `.risso/`。
 

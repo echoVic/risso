@@ -12,8 +12,6 @@ Output docs/demo.gif
 
 Require risso
 
-Env NO_COLOR "1"
-
 Set Shell "bash"
 Set FontSize 18
 Set Width 1100
@@ -23,6 +21,8 @@ Set TypingSpeed 45ms
 Set Theme "Catppuccin Mocha"
 Set FontFamily "JetBrains Mono"
 Set Framerate 20
+
+Env NO_COLOR "1"
 
 Hide
 Type "export RISSO_HOME=$HOME/.risso-demo && rm -rf $RISSO_HOME && unset DEEPSEEK_API_KEY RISSO_API_KEY ORCA_API_KEY && mkdir -p $HOME/src/app && cd $HOME/src/app && export PS1='$ '"

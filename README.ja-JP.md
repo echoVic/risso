@@ -46,7 +46,7 @@ npm パッケージは macOS、Linux、Windows の ARM64 / x64 に対応して�
 
 更新後の初回の対話起動で移行の案内が表示されたら、**Migrate now** を選んでください。Risso は既定のデータディレクトリを `~/.orca` から `~/.risso` へ移し、設定、認証情報、セッション、履歴、タスク、目標、メモリを引き継ぎます。`~/.orca` には互換用のリンクが残ります。`RISSO_HOME` または `ORCA_HOME` を指定している場合は、そのディレクトリを引き続き使います。
 
-`risso migrate` で手動移行、中断した移行の再開、移行済みディレクトリの修復ができます。`risso migrate --dry-run` で変更を確認し、`risso migrate --rollback` で既定のディレクトリを元の場所へ戻せます。 スクリプトから移行する場合は `risso migrate --yes` を使ってください。
+`risso migrate` で手動移行、中断した移行の再開、移行済みディレクトリの修復ができます。`risso migrate --dry-run` で変更を確認し、`risso migrate --rollback` で既定のディレクトリを元の場所へ戻せます。スクリプトから移行する場合は `risso migrate --yes` を使ってください。
 
 明示的な指定がなければ、`<home>` は Risso が作成または移行した `~/.risso` です。それ以外では、`~/.orca` が `~/.risso` と同じ場所を指す互換リンクではなく、ディレクトリとして解決できる場合は `~/.orca` を使い、そうでなければ `~/.risso` を使います。`RISSO_HOME` が未設定の場合だけ `ORCA_HOME` を参照し、空白の指定では既定の場所を使います。
 
@@ -54,7 +54,7 @@ npm パッケージは macOS、Linux、Windows の ARM64 / x64 に対応して�
 
 npm の移行用パッケージでは、切り替えまで `orca` だけが使えるため、`orca migrate` を実行してください。`--rollback` は案内を非表示にする設定を記録するため、次回起動時に案内は表示されません。npm で 0.5.x に戻すには `npm install -g @blade-ai/orca@0.5` を実行してください。`@blade-ai/orca@latest` は現在、移行用パッケージです。
 
-npm の移行用パッケージから移行が完了すると、案内画面が npm パッケージを切り替え、「Done. Start Risso with `risso`.」と表示して終了します。Windows ではウィンドウを閉じた後に切り替えが完了することがあります。
+npm の移行用パッケージから起動し、**Migrate now** を選ぶと、移行後に npm パッケージが切り替わり、「Done. Start Risso with `risso`.」と表示して終了します。Windows ではウィンドウを閉じた後に切り替えが完了します。`orca migrate` で移行した場合は、下記の npm コマンドで手動で切り替えてください。
 
 プロジェクトに `.orca/` だけがある場合、新しいプロジェクトファイルもそこに書き込まれます。切り替えるにはフォルダー名を `.risso/` に変更してください。
 

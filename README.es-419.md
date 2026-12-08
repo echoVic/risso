@@ -54,7 +54,7 @@ Si `~/.risso` contiene archivos pero todavía no es el directorio de Risso, la m
 
 Con el paquete puente de npm, solo está disponible `orca` hasta cambiar de paquete. Ejecuta `orca migrate`. `--rollback` registra que se descartó el aviso, por lo que deja de aparecer al iniciar. Para volver a la versión 0.5.x en npm, ejecuta `npm install -g @blade-ai/orca@0.5`, ya que `@blade-ai/orca@latest` es el puente.
 
-Si iniciaste desde el puente de npm, al completar la migración el asistente cambia el paquete de npm, muestra «Done. Start Risso with `risso`.» y sale. En Windows, el cambio puede terminar después de cerrar la ventana.
+Si eliges **Migrate now** al iniciar con el puente de npm, el asistente cambia el paquete al terminar la migración, muestra «Done. Start Risso with `risso`.» y sale. En Windows, el cambio termina después de cerrar la ventana. Si ejecutas `orca migrate`, cambia el paquete manualmente con el comando npm de abajo.
 
 Si tu proyecto solo tiene `.orca/`, los nuevos archivos del proyecto se siguen guardando ahí. Renombra la carpeta a `.risso/` para cambiar.
 

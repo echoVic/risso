@@ -54,7 +54,7 @@ npm 패키지는 macOS, Linux, Windows의 ARM64 및 x64를 지원합니다. 미�
 
 npm 브리지 패키지를 사용한다면 패키지를 바꾸기 전까지는 `orca`만 사용할 수 있으므로 `orca migrate`를 실행하세요. `--rollback`은 안내를 닫았다는 표시를 남기므로 시작할 때 안내가 다시 나오지 않습니다. npm에서 0.5.x로 돌아가려면 `npm install -g @blade-ai/orca@0.5`를 실행하세요. `@blade-ai/orca@latest`는 이제 브리지 패키지입니다.
 
-npm 브리지로 실행하여 마이그레이션을 마치면 안내 화면이 npm 패키지를 전환하고 “Done. Start Risso with `risso`.”를 표시한 뒤 종료합니다. Windows에서는 창을 닫은 뒤 전환이 완료될 수 있습니다.
+npm 브리지로 실행한 뒤 **Migrate now**를 선택하면 마이그레이션을 마친 후 npm 패키지를 전환하고 “Done. Start Risso with `risso`.”를 표시한 뒤 종료합니다. Windows에서는 창을 닫은 뒤 전환이 완료됩니다. `orca migrate`로 이전했다면 아래의 npm 명령으로 패키지를 직접 전환하세요.
 
 프로젝트에 `.orca/`만 있으면 새 프로젝트 파일도 그곳에 저장됩니다. 전환하려면 폴더 이름을 `.risso/`로 바꾸세요.
 

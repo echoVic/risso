@@ -284,9 +284,9 @@ available. `resume` then contains `session_id` and `command`. The command is
 that ask the user to type a command follow the same launched name. Harnesses
 run the command as given, passing the session ID as a separate argument and
 the answer as the next argument when needed. Otherwise `resume_unavailable_reason`
-explains `history_disabled`, `history_write_failed`, or `history_not_confirmed` for a
-completion emitted outside the normal turn commit path. An allocated id alone
-is not recovery evidence. In text mode, a non-success exit with a session ID
+explains `history_disabled`, `history_write_failed`, or `history_not_confirmed`
+for a completion emitted outside the normal turn commit path. An allocated id
+alone is not recovery evidence. In text mode, a non-success exit with a session ID
 prints the same command for the launch name:
 
 ```text
@@ -296,12 +296,11 @@ To continue this session, run: risso exec resume <session-id>
 A blocker can include one concrete question (at most 1,000 characters) in
 `payload.terminal.blocked.blocker.question`. Answer it with the advertised
 command followed by `<session-id> "<your answer>"`. The answer becomes the
-resumed run’s prompt, alongside the recorded `report_blocker` call. JSONL runs need
-`--save-history` to record a resumable session and include its `session_id` in
-`session.completed`. Text output prints `Question: <question>` after the
-`blocked: <kind> — <summary>` line and adds `"<your answer>"` to the
-resume hint.
-Without recorded history, it prints the reason and question without a resume hint.
+resumed run's prompt, alongside the recorded `report_blocker` call. JSONL runs
+need `--save-history` to record a resumable session and include its `session_id`
+in `session.completed`. Text output prints `Question: <question>` after the
+`blocked: <kind> — <summary>` line and adds `"<your answer>"` to the resume
+hint. Without recorded history, it prints only the reason and question.
 
 JSONL completion also carries `workspace_observation`, a best-effort content
 hash comparison of the workspace before and after the logical turn. Its
@@ -365,11 +364,12 @@ exactly-once (restore repairs them as indeterminate).
 When a session records history, the runtime captures one file checkpoint per
 turn. Before a write-class tool (`edit`, `write_file`) applies a change, the
 pre-image of the target file is stored as a content-addressed blob under
-`<home>/rewind/sessions/<session_id>/objects/<sha256>` in the [resolved home](#configuration).
+`<home>/rewind/sessions/<session_id>/objects/<sha256>` in the
+[resolved home](#configuration).
 When the turn ends, the runtime appends a `session.snapshot` transcript record.
-Bash commands, external tools and other processes that edit the workspace are not captured:
-the bounded workspace observation reports them as untracked paths, and a
-rewind never restores them.
+The bounded workspace observation reports edits from Bash commands, external
+tools, and other processes as untracked paths. Rewind only restores captured
+paths.
 
 Capture is configured by the `[rewind]` table of the effective configuration
 (user `config.toml`, and for a trusted workspace `.risso/config.toml`):

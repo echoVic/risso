@@ -93,3 +93,12 @@ test("the Windows smoke validates both npm names, the installer aliases, and rel
   assert.match(bundles, /orca = @\("orca\.exe", "orca-windows-runner\.exe", "orca-windows-sandbox-setup\.exe", "LICENSE"\)/);
   assert.match(bundles, /foreach \(\$name in @\("risso", "orca"\)\)/);
 });
+
+
+test("the post-publish runbook uses the verifier's supported options", () => {
+  const runbook = readFileSync(path.join(root, "docs", "release-process.md"), "utf8");
+  const command = runbook.match(/node scripts\/release\/verify-published\.mjs[^`]+/)?.[0];
+  assert.ok(command);
+  assert.deepEqual(command.match(/--[a-z-]+/g), ["--version", "--repo"]);
+  assert.match(runbook, /checks both npm names, `@blade-ai\/risso` and `@blade-ai\/orca`/);
+});

@@ -77,7 +77,7 @@ If an unmarked `~/.risso` contains files, migration merges them into the Orca ho
 
 If you still have the npm bridge, only `orca` is available until you switch packages, so run `orca migrate`. `--rollback` records a dismissal so the startup offer does not return. To go back to the 0.5.x npm package, run `npm install -g @blade-ai/orca@0.5` because `@blade-ai/orca@latest` is now the bridge.
 
-After a successful migration through the npm bridge, the prompt switches npm packages and exits with “Done. Start Risso with `risso`.” On Windows, the switch may finish after the window closes.
+After choosing **Migrate now** through the npm bridge, the prompt switches npm packages and exits with “Done. Start Risso with `risso`.” On Windows, the switch finishes after the window closes. `orca migrate` leaves the npm package in place. To switch it manually, use the npm command below.
 
 A project with only `.orca/` keeps writing new project files there. Rename that folder to `.risso/` to switch.
 

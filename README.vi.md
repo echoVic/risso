@@ -54,7 +54,7 @@ Nếu `~/.risso` có tệp nhưng chưa được xác nhận là thư mục củ
 
 Khi dùng gói cầu nối npm, bạn chỉ có lệnh `orca` cho đến khi chuyển gói, nên hãy chạy `orca migrate`. `--rollback` lưu dấu đã bỏ qua lời nhắc, nên lời nhắc sẽ không hiện lại khi khởi động. Để quay lại bản 0.5.x trên npm, chạy `npm install -g @blade-ai/orca@0.5` vì `@blade-ai/orca@latest` hiện là gói cầu nối.
 
-Khi hoàn tất quá trình chuyển dữ liệu qua gói cầu nối npm, trình hướng dẫn đổi gói npm, hiện “Done. Start Risso with `risso`.” rồi thoát. Trên Windows, việc đổi gói có thể hoàn tất sau khi đóng cửa sổ.
+Khi chọn **Migrate now** sau khi khởi chạy qua gói cầu nối npm, trình hướng dẫn sẽ đổi gói sau khi chuyển dữ liệu xong, hiện “Done. Start Risso with `risso`.” rồi thoát. Trên Windows, việc đổi gói hoàn tất sau khi cửa sổ đóng. Nếu chạy `orca migrate`, hãy đổi gói thủ công bằng lệnh npm bên dưới.
 
 Nếu dự án chỉ có `.orca/`, các tệp dự án mới vẫn được lưu tại đó. Hãy đổi tên thư mục thành `.risso/` để chuyển sang đường dẫn mới.
 
