@@ -74,7 +74,7 @@ const copy = {
       titlePrefix: "Risso Agent —",
       titleHighlight: "DeepSeek-native",
       titleSuffix: "terminal coding agent",
-      formerName: "Formerly Orca. Existing installs move over on first launch. See",
+      formerName: "Formerly Orca. Existing installs move over on first launch; see ",
       migrationLabel: "Migrating from Orca",
       migrationHref: "/docs/#quickstart/migrating-from-orca",
       subtitle:
@@ -360,7 +360,7 @@ const copy = {
       titlePrefix: "Risso Agent —",
       titleHighlight: "DeepSeek 原生",
       titleSuffix: "终端编程智能体",
-      formerName: "原名 Orca。已有安装会在首次启动时迁移。详见",
+      formerName: "原名 Orca。升级后首次启动时可迁移已有安装，见",
       migrationLabel: "从 Orca 迁移",
       migrationHref: "/docs/#quickstart/从-orca-迁移",
       subtitle:
@@ -1174,7 +1174,7 @@ function App() {
             {t.hero.titleSuffix}
           </h1>
           <p className="hero-migration">
-            {t.hero.formerName} <a href={t.hero.migrationHref}>{t.hero.migrationLabel}</a>{locale === "zh" ? "。" : "."}
+            {t.hero.formerName}<a href={t.hero.migrationHref}>{t.hero.migrationLabel}</a>{locale === "zh" ? "。" : "."}
           </p>
           <p className="subtitle">{t.hero.subtitle}</p>
 
@@ -1540,7 +1540,7 @@ function App() {
               {t.install.releases}
             </a>
             .{" "}
-            <a href={`${links.docs}#quickstart`}>{t.install.migration}</a>
+            <a href={t.hero.migrationHref}>{t.install.migration}</a>
           </p>
         </div>
       </section>

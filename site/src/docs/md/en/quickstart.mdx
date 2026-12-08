@@ -26,7 +26,9 @@ On the first interactive launch after upgrading, choose **Migrate now** when pro
 
 Run `risso migrate` to start manually, resume an interrupted move, or repair a migrated home. Use `risso migrate --dry-run` to preview the move and `risso migrate --rollback` to move the default home back. Use `risso migrate --yes` when running from a script.
 
-If you still have the npm bridge, run `orca migrate`. After choosing **Migrate now** through the bridge at startup, the prompt switches npm packages and exits with “Done. Start Risso with `risso`.” On Windows, the switch finishes after the window closes. `orca migrate` leaves the npm package in place. Use the command below to switch it manually.
+If you still have the npm bridge, run `orca migrate`. After choosing **Migrate now** through the bridge at startup, the prompt switches npm packages and exits with “Done. Start Risso with `risso`.” On Windows, the switch finishes after the window closes. `orca migrate` leaves the npm package in place. To switch npm packages manually, install the new package first, using the command below.
+
+Use `.risso/` for project state. Risso still reads `.orca/` for compatibility. Start new scripts with `risso`.
 
 A project with only `.orca/` keeps writing new project files there. Rename it to `.risso/` to switch.
 

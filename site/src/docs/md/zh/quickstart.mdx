@@ -25,7 +25,9 @@ irm https://rissoagent.dev/install.ps1 | iex
 
 运行 `risso migrate` 可手动迁移、继续中断的迁移或修复迁移后的目录。用 `risso migrate --dry-run` 预览，用 `risso migrate --rollback` 把默认目录移回原处。在脚本中运行迁移时，使用 `risso migrate --yes`。
 
-如果仍在使用 npm 过渡包，请运行 `orca migrate`。通过过渡包启动时选择 **Migrate now**，迁移完成后，提示界面会切换 npm 包，显示「Done. Start Risso with `risso`.」并退出。在 Windows 上，切换会在窗口关闭后完成。运行 `orca migrate` 后，请用下面的命令手动切换 npm 包。
+如果仍在使用 npm 过渡包，请运行 `orca migrate`。通过过渡包启动时选择 **Migrate now**，迁移完成后，提示界面会切换 npm 包，显示「Done. Start Risso with `risso`.」并退出。在 Windows 上，切换会在窗口关闭后完成。运行 `orca migrate` 后，请用下面的命令手动切换 npm 包，先安装新包。
+
+项目状态优先放在 `.risso/`，Risso 仍会读取 `.orca/` 以保持兼容。新脚本请使用 `risso`。
 
 项目中只有 `.orca/` 时，新文件仍写入该目录。将它重命名为 `.risso/` 即可切换。
 

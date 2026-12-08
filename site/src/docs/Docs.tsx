@@ -1,9 +1,11 @@
 import {
+  Component,
   Suspense,
   useEffect,
   lazy,
   useState,
   type ComponentType,
+  type ReactNode,
 } from "react";
 import {
   applySeoHead,
@@ -106,7 +108,30 @@ function DocPage({ Page, heading }: { Page: ComponentType; heading?: string }) {
   return <MDXProvider components={mdxComponents}><Page /></MDXProvider>;
 }
 
-function LoadingSkeleton() {
+class PageErrorBoundary extends Component<{ locale: Locale; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    if (this.state.failed) {
+      const chinese = this.props.locale === "zh";
+      return (
+        <div role="alert">
+          <p>{chinese ? "此页面未能加载。" : "This page didn't load."}</p>
+          <button type="button" onClick={() => window.location.reload()}>
+            {chinese ? "重新加载" : "Reload"}
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function LoadingSkeleton({ locale }: { locale: Locale }) {
   return (
     <div className="docs-markdown">
       <div
@@ -117,7 +142,7 @@ function LoadingSkeleton() {
           textAlign: "center",
         }}
       >
-        Loading…
+        {locale === "zh" ? "加载中…" : "Loading…"}
       </div>
     </div>
   );
@@ -230,9 +255,11 @@ export default function Docs() {
               {pageTitle} <span className="docs-version">{releaseVersion}</span>
             </h1>
             <div className="docs-markdown">
-              <Suspense fallback={<LoadingSkeleton />}>
-                {Page ? <DocPage key={`${locale}/${activeId}`} Page={Page} heading={heading} /> : <p>Section not found.</p>}
-              </Suspense>
+              <PageErrorBoundary key={`${locale}/${activeId}`} locale={locale}>
+                <Suspense fallback={<LoadingSkeleton locale={locale} />}>
+                  {Page ? <DocPage Page={Page} heading={heading} /> : <p>Section not found.</p>}
+                </Suspense>
+              </PageErrorBoundary>
             </div>
           </div>
         </main>
