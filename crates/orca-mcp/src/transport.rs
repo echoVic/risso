@@ -184,6 +184,7 @@ pub trait McpTransport: Send + Sync {
 
 /// Connects to the server `config` describes: starts a stdio server, or
 /// opens a remote one, reading a stored OAuth login from `credentials_path`.
+#[cfg(test)]
 pub(crate) fn connect_with_credentials(
     config: &McpServerConfig,
     credentials_path: Option<PathBuf>,

@@ -20,6 +20,7 @@ pub(crate) struct McpClient {
     pub(crate) server_name: String,
     /// Where a reconnect looks for a stored OAuth login.
     pub(crate) credentials_path: Option<PathBuf>,
+    pub(crate) launch_command: &'static str,
     pub(crate) capabilities: McpServerCapabilities,
     pub(crate) instructions: Mutex<Option<String>>,
     pub(crate) reconnected_tools: Mutex<Option<McpToolListing>>,
@@ -484,7 +485,11 @@ impl McpClient {
         should_cancel: &dyn Fn() -> bool,
     ) -> Result<ReconnectedServer, String> {
         let transport = self.stop.start(&self.server_name, || {
-            transport::connect_with_credentials(config, self.credentials_path.clone())
+            transport::connect_with_command(
+                config,
+                self.credentials_path.clone(),
+                self.launch_command,
+            )
         })?;
         let initialize_result = transport.initialize_or_cancel(should_cancel)?;
         let tools = if config.tool_loading == McpToolLoading::OnDemand

@@ -1376,6 +1376,32 @@ mod tests {
     }
 
     #[test]
+    fn mcp_resource_mentions_keep_the_orca_login_hint_for_startup_errors() {
+        use orca_mcp::oauth::test_server::{OAuthTestBehavior, OAuthTestServer};
+
+        let workspace = tempfile::tempdir().unwrap();
+        let server = OAuthTestServer::start(OAuthTestBehavior::default());
+        let registry = orca_mcp::initialize_registry_for_test(
+            &[server.config("docs")],
+            Some(workspace.path().join("creds.json")),
+            "orca",
+        );
+        assert!(registry.wait_for_startup(&|| false));
+        assert_eq!(
+            registry.server_statuses()[0].state,
+            orca_mcp::McpServerState::NeedsLogin
+        );
+        let catalog = MentionCatalog::discover_with_skill_dirs(
+            &[workspace.path().to_path_buf()],
+            &registry,
+            None,
+            None,
+        );
+        let hint = "MCP server requires login: run 'orca mcp login docs', or log in from /mcp";
+        assert_eq!(catalog.errors, [hint, hint]);
+    }
+
+    #[test]
     fn unbound_at_tokens_remain_literal_even_when_they_look_like_paths() {
         let cwd = tempfile::tempdir().unwrap();
         fs::write(cwd.path().join("README.md"), "do not inject").unwrap();
