@@ -5,6 +5,7 @@ import test from "node:test";
 
 const root = path.resolve(import.meta.dirname, "..");
 const workflow = readFileSync(path.join(root, ".github", "workflows", "release.yml"), "utf8");
+const tuiWorkflow = readFileSync(path.join(root, ".github", "workflows", "tui-e2e.yml"), "utf8");
 const runtimeWorkflow = readFileSync(path.join(root, ".github", "workflows", "runtime-contract.yml"), "utf8");
 
 test("release uses npm trusted publishing instead of a long-lived token", () => {
@@ -164,4 +165,17 @@ test("runtime contract checks both default homes for test writes", () => {
   assert.match(check, /for dir in "\$HOME\/\.orca" "\$HOME\/\.risso"; do/);
   assert.match(check, /find "\$dir" -newer "\$marker" -print -quit/);
   assert.match(check, /exit 1/);
+});
+
+test("TUI e2e requires both default home markers before checking for writes", () => {
+  const check = tuiWorkflow.split("- name: Check the run left both default homes alone")[1];
+  assert.ok(check, "the TUI e2e suite must check both homes");
+  assert.match(tuiWorkflow, /run: touch "\$RUNNER_TEMP\/orca-home-before" "\$RUNNER_TEMP\/risso-home-before"/);
+  assert.match(check, /if: always\(\)/);
+  assert.match(check, /for product in orca risso; do/);
+  assert.match(check, /marker="\$RUNNER_TEMP\/\$product-home-before"/);
+  assert.match(check, /dir="\$HOME\/\.\$product"/);
+  assert.match(check, /if \[ ! -f "\$marker" \]; then\r?\n[^\n]+\r?\n\s+failed=1/);
+  assert.match(check, /find "\$dir" -newer "\$marker" -print -quit/);
+  assert.match(check, /exit "\$failed"/);
 });

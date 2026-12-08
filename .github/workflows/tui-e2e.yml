@@ -65,13 +65,17 @@ jobs:
       - name: Check the run left both default homes alone
         if: always()
         run: |
-          if [ -e "$HOME/.orca" ] && [ -n "$(find "$HOME/.orca" -newer "$RUNNER_TEMP/orca-home-before" -print -quit)" ]; then
-            echo "TUI e2e wrote to $HOME/.orca:"
-            find "$HOME/.orca" -newer "$RUNNER_TEMP/orca-home-before" | head -50
-            exit 1
-          fi
-          if [ -e "$HOME/.risso" ] && [ -n "$(find "$HOME/.risso" -newer "$RUNNER_TEMP/risso-home-before" -print -quit)" ]; then
-            echo "TUI e2e wrote to $HOME/.risso:"
-            find "$HOME/.risso" -newer "$RUNNER_TEMP/risso-home-before" | head -50
-            exit 1
-          fi
+          failed=0
+          for product in orca risso; do
+            marker="$RUNNER_TEMP/$product-home-before"
+            dir="$HOME/.$product"
+            if [ ! -f "$marker" ]; then
+              echo "Missing TUI e2e home marker at $marker" >&2
+              failed=1
+            elif [ -e "$dir" ] && [ -n "$(find "$dir" -newer "$marker" -print -quit)" ]; then
+              echo "TUI e2e wrote to $dir:"
+              find "$dir" -newer "$marker" | sed -n '1,50p'
+              failed=1
+            fi
+          done
+          exit "$failed"
