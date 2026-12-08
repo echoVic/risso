@@ -677,7 +677,7 @@ fn io_guidance(error: &io::Error, path: &str, command: &str, in_progress: bool) 
 
 #[cfg(any(windows, test))]
 fn windows_close_programs_guidance() -> &'static str {
-    "Close every Risso or Orca window, including any running as administrator, that uses files in the Orca or Risso home"
+    "Close every Risso or Orca window, including any running as administrator, and any other program that uses files in the Orca or Risso home"
 }
 
 pub fn display_migration_error(account_home: &Path, error: &MigrationError) -> String {
@@ -1054,7 +1054,7 @@ pub(crate) mod tests {
     fn windows_sharing_violation_guidance_names_elevated_risso_and_orca_windows() {
         assert_eq!(
             windows_close_programs_guidance(),
-            "Close every Risso or Orca window, including any running as administrator, that uses files in the Orca or Risso home"
+            "Close every Risso or Orca window, including any running as administrator, and any other program that uses files in the Orca or Risso home"
         );
     }
 
@@ -1081,7 +1081,7 @@ pub(crate) mod tests {
                 MigrationDirection::Rollback,
                 Some(&error)
             ),
-            "Close every Risso or Orca window, including any running as administrator, that uses files in the Orca or Risso home, or fix the permissions of ~/.risso, then run `risso migrate --rollback`."
+            "Close every Risso or Orca window, including any running as administrator, and any other program that uses files in the Orca or Risso home, or fix the permissions of ~/.risso, then run `risso migrate --rollback`."
         );
     }
 
@@ -1103,7 +1103,7 @@ pub(crate) mod tests {
             };
             assert_eq!(
                 failure_guidance("risso", account, &status, direction, Some(&error)),
-                "Close every Risso or Orca window, including any running as administrator, that uses files in the Orca or Risso home, then run `risso migrate --rollback` to continue."
+                "Close every Risso or Orca window, including any running as administrator, and any other program that uses files in the Orca or Risso home, then run `risso migrate --rollback` to continue."
             );
             assert_eq!(
                 failure_guidance(
@@ -1113,7 +1113,7 @@ pub(crate) mod tests {
                     MigrationDirection::Forward,
                     Some(&error)
                 ),
-                "Close every Risso or Orca window, including any running as administrator, that uses files in the Orca or Risso home, then run `risso migrate`."
+                "Close every Risso or Orca window, including any running as administrator, and any other program that uses files in the Orca or Risso home, then run `risso migrate`."
             );
         }
     }
