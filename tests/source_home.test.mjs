@@ -70,12 +70,21 @@ test("child environments exclude host Risso overrides and keep explicit harness 
   assert.equal(env.RISSO_API_KEY, "host-key");
 });
 
-test("release children drop provider settings from all supported prefixes", () => {
+test("release children retain only named fixture switches under product prefixes", () => {
   const settings = Object.fromEntries(["RISSO", "ORCA", "DEEPSEEK"].flatMap((prefix) =>
-    ["API_KEY", "BASE_URL", "MODEL", "REASONING_EFFORT"].map((suffix) => [`${prefix}_${suffix}`, "host-fixture"]),
+    ["API_KEY", "BASE_URL", "MODEL", "REASONING_EFFORT", "MODE", "STRICT_TOOLS", "SHELL", "PRICING_URL", "SUMMARY_DEBUG"].map((suffix) => [`${prefix}_${suffix}`, "host-fixture"]),
   ));
-  const controls = { PATH: "/fixture/bin", ORCA_RELEASE_FAKE_SCENARIO: "fixture" };
-  const env = { ...settings, ...controls, RISSO_HOME: "/fixture/source", ORCA_HOME: "/fixture/legacy" };
+  const controls = {
+    PATH: "/fixture/bin",
+    ORCA_FAKE_BAD_CLI: "1",
+    ORCA_FAKE_GOAL_PAUSE_REASON: "fixture",
+    ORCA_FAKE_GOAL_REJECTED_PERSISTED_INTENTS: "1",
+    ORCA_RELEASE_FAKE_SCENARIO: "fixture",
+    ORCA_RELEASE_FAKE_LOG: "/fixture/log",
+    ORCA_FIXTURE_VERSION_BRAND: "orca",
+  };
+  const env = { ...settings, ...controls, RISSO_HOME: "/fixture/source", ORCA_HOME: "/fixture/legacy",
+    ORCA_FAKE_UNRECOGNIZED: "host-fixture", ORCA_ACCEPTANCE_KEEP: "1", Orca_Mode: "host-fixture" };
   assert.deepEqual(withoutProviderSettings(env), controls);
   assert.equal(sourceApiKey(env, "/unused"), "host-fixture");
 });

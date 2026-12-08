@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
-import { realApiEnv, sourceApiKey, withoutProviderSettings } from "./source-home.mjs";
+import { realApiEnv, sourceApiKey, withoutProviderSettings, writeRealApiConfig } from "./source-home.mjs";
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -61,12 +61,6 @@ async function runFake(args) {
   console.log(fakeSentinel);
 }
 
-function isolatedHome() {
-  const home = mkdtempSync(path.join(os.tmpdir(), "orca-real-server-home-"));
-  writeFileSync(home + "/config.toml", "mode = \"suggest\"\n[[permissions.rules]]\ntool = \"write_file\"\npattern = \"**\"\ndecision = \"allow\"\n");
-  return home;
-}
-
 function startServer(args, env, cwd) {
   const child = spawn(args.bin, ["--mode", "server", "--cwd", cwd], { detached: true, stdio: ["pipe", "pipe", "pipe"], env });
   let stderr = "";
@@ -108,9 +102,9 @@ function startServer(args, env, cwd) {
 }
 
 async function runReal(args) {
-  const apiKey = sourceApiKey(process.env, undefined, ["RISSO_API_KEY", "ORCA_API_KEY"]);
-  if (!apiKey) throw new Error("Set RISSO_API_KEY or ORCA_API_KEY, or configure DeepSeek in the Risso home auth.json");
-  const home = isolatedHome();
+  const apiKey = sourceApiKey();
+  if (!apiKey) throw new Error("Set RISSO_API_KEY, ORCA_API_KEY, or DEEPSEEK_API_KEY, or configure DeepSeek in the Risso home auth.json");
+  const home = mkdtempSync(path.join(os.tmpdir(), "orca-real-server-home-"));
   const cwd = path.join(home, "workspace");
   mkdirSync(cwd);
   const env = realApiEnv(home, apiKey);
@@ -124,6 +118,7 @@ async function runReal(args) {
     return run;
   };
   try {
+    writeRealApiConfig(home, 'mode = "suggest"\n[[permissions.rules]]\ntool = "write_file"\npattern = "**"\ndecision = "allow"\n');
     const first = start();
     first.send({ id: "thread", method: "thread/start", params: {} });
     const started = await first.readUntil((event) => event.id === "thread" && event.event === "thread_started", args.timeoutMs, "server thread/start");

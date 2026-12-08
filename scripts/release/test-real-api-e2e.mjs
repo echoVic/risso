@@ -45,6 +45,7 @@ done
 if [ "$1" = run ]; then
   [ "$RISSO_API_KEY" = '${fixtureKey}' ] && [ "$ORCA_API_KEY" = '${fixtureKey}' ] || exit 52
   [ -d "$RISSO_HOME" ] && [ "$RISSO_HOME" = "$ORCA_HOME" ] && [ "$RISSO_HOME" != '${source}' ] || exit 53
+  [ "$(cat "$RISSO_HOME/config.toml")" = "$(printf 'update_check = false\\nauto_memory = false\\n')" ] || exit 54
 fi
 printf 'cargo %s\\n' "$*" >> "${logPath}"
 case "$*" in
@@ -85,6 +86,7 @@ assert.equal(process.env.ORCA_API_KEY, ${JSON.stringify(fixtureKey)});
 assert.equal(process.env.RISSO_HOME, process.env.ORCA_HOME);
 assert.notEqual(process.env.RISSO_HOME, ${JSON.stringify(source)});
 assert.ok(existsSync(process.env.RISSO_HOME));
+assert.equal(readFileSync(process.env.RISSO_HOME + "/config.toml", "utf8"), "update_check = false\\nauto_memory = false\\n");
 for (const name of ["RISSO_BASE_URL", "ORCA_BASE_URL", "RISSO_MODEL", "ORCA_MODEL", "DEEPSEEK_API_KEY"]) {
   assert.ok(!(name in process.env), name + " reached the release child");
 }

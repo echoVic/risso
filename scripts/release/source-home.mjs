@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -21,8 +21,8 @@ export function sourceHome(account = os.homedir(), env = process.env) {
   return current;
 }
 
-export function sourceApiKey(env = process.env, account = os.homedir(), names = ["RISSO_API_KEY", "ORCA_API_KEY", "DEEPSEEK_API_KEY"]) {
-  for (const name of names) {
+export function sourceApiKey(env = process.env, account = os.homedir()) {
+  for (const name of ["RISSO_API_KEY", "ORCA_API_KEY", "DEEPSEEK_API_KEY"]) {
     if (env[name]?.trim()) return env[name];
   }
   try {
@@ -39,12 +39,24 @@ export function withoutRissoSettings(env = process.env) {
   return Object.fromEntries(Object.entries(env).filter(([name]) => !name.startsWith("RISSO_") && name !== "NODE_OPTIONS"));
 }
 
+const fixtureSwitches = new Set([
+  "ORCA_FAKE_BAD_CLI", // Makes the e2e CLI stub return the wrong sentinel.
+  "ORCA_FAKE_GOAL_PAUSE_REASON", // Overrides the Cargo stub's cancellation reason.
+  "ORCA_FAKE_GOAL_REJECTED_PERSISTED_INTENTS", // Overrides its rejected-intent count.
+  "ORCA_RELEASE_FAKE_SCENARIO", // Selects a fake ACP, server, or TUI trace.
+  "ORCA_RELEASE_FAKE_LOG", // Sets the fake TUI child's invocation log.
+  "ORCA_FIXTURE_VERSION_BRAND", // Selects the public verifier's fake binary name.
+]);
+
 export function withoutProviderSettings(env = process.env) {
-  const names = new Set([
-    "ORCA_API_KEY", "ORCA_BASE_URL", "ORCA_MODEL", "ORCA_REASONING_EFFORT", "ORCA_HOME",
-    "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL", "DEEPSEEK_REASONING_EFFORT",
-  ]);
-  return Object.fromEntries(Object.entries(withoutRissoSettings(env)).filter(([name]) => !names.has(name)));
+  return Object.fromEntries(Object.entries(env).filter(([name]) => {
+    const upper = name.toUpperCase();
+    return fixtureSwitches.has(name) || (!/^(RISSO_|ORCA_|DEEPSEEK_)/.test(upper) && upper !== "NODE_OPTIONS");
+  }));
+}
+
+export function writeRealApiConfig(home, settings = "") {
+  writeFileSync(path.join(home, "config.toml"), `update_check = false\nauto_memory = false\n${settings}`, { mode: 0o600 });
 }
 
 export function realApiEnv(home, key) {

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { realApiEnv, sourceApiKey, withoutProviderSettings } from "./source-home.mjs";
+import { realApiEnv, sourceApiKey, withoutProviderSettings, writeRealApiConfig } from "./source-home.mjs";
 import { spawn } from "node:child_process";
 import {
   existsSync,
@@ -128,11 +128,6 @@ async function runFake(args) {
   console.log(fakeSentinel);
 }
 
-function isolatedHome() {
-  const home = mkdtempSync(path.join(os.tmpdir(), "orca-real-tui-home-"));
-  return home;
-}
-
 async function waitFor(run, expected, timeoutMs, label) {
   return waitForCount(run, expected, 1, timeoutMs, label);
 }
@@ -231,9 +226,9 @@ async function exitTui(run) {
 }
 
 async function runReal(args) {
-  const apiKey = sourceApiKey(process.env, undefined, ["RISSO_API_KEY", "ORCA_API_KEY"]);
-  if (!apiKey) throw new Error("Set RISSO_API_KEY or ORCA_API_KEY, or configure DeepSeek in the Risso home auth.json");
-  const home = isolatedHome();
+  const apiKey = sourceApiKey();
+  if (!apiKey) throw new Error("Set RISSO_API_KEY, ORCA_API_KEY, or DEEPSEEK_API_KEY, or configure DeepSeek in the Risso home auth.json");
+  const home = mkdtempSync(path.join(os.tmpdir(), "orca-real-tui-home-"));
   const cwd = path.join(home, "workspace");
   mkdirSync(cwd);
   const token = `ORCA_TUI_RECOVERY_${Date.now()}_${process.pid}`;
@@ -261,6 +256,7 @@ async function runReal(args) {
     return run;
   };
   try {
+    writeRealApiConfig(home);
     writeFileSync(path.join(cwd, ".orca-release-token"), token);
     const approvalPrompt = [
       "Use request_permissions to request write access to the current workspace,",

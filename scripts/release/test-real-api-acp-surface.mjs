@@ -11,19 +11,23 @@ const tempDir = mkdtempSync(path.join(os.tmpdir(), "orca-real-acp-harness-test-"
 process.on("exit", () => rmSync(tempDir, { recursive: true, force: true }));
 const account = path.join(tempDir, "account");
 mkdirSync(account);
+const legacyOverrides = ["MODE", "STRICT_TOOLS", "SHELL", "PRICING_URL", "SUMMARY_DEBUG"]
+  .flatMap((name) => [`RISSO_${name}`, `ORCA_${name}`]);
 const env = { HOME: account, PATH: process.env.PATH, RISSO_API_KEY: "offline-risso", ORCA_API_KEY: "offline-orca",
   RISSO_BASE_URL: "http://127.0.0.1:1", ORCA_BASE_URL: "http://127.0.0.1:2",
-  RISSO_MODEL: "host-risso-model", ORCA_MODEL: "host-orca-model" };
+  RISSO_MODEL: "host-risso-model", ORCA_MODEL: "host-orca-model",
+  ...Object.fromEntries(legacyOverrides.map((name) => [name, "host-fixture"])) };
 const fakeBin = path.join(tempDir, "fake-orca-acp.mjs");
 
 writeFileSync(
   fakeBin,
   `#!/usr/bin/env node
 import assert from "node:assert/strict";
-for (const name of ["RISSO_API_KEY", "ORCA_API_KEY", "RISSO_BASE_URL", "ORCA_BASE_URL", "RISSO_MODEL", "ORCA_MODEL"]) {
+for (const name of ["RISSO_API_KEY", "ORCA_API_KEY", "RISSO_BASE_URL", "ORCA_BASE_URL", "RISSO_MODEL", "ORCA_MODEL", ...${JSON.stringify(legacyOverrides)}]) {
   assert.ok(!(name in process.env), name + " reached the fake ACP child");
 }
-const scenario = process.env.ORCA_RELEASE_FAKE_SCENARIO ?? "ok";
+const scenario = process.env.ORCA_RELEASE_FAKE_SCENARIO;
+assert.ok(scenario, "the fixture scenario switch must reach the child");
 if (scenario === "timeout") setInterval(() => {}, 1000);
 else {
   const ok = ["initialized connection-1", "new session-1", "prompt_update prompt-1", "prompt_response prompt-1", "load_update session-1", "load_response session-1", "cancel_sent prompt-2", "cancel_response prompt-2", "transport_closed connection-1"];

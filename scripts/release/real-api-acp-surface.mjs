@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { realApiEnv, sourceApiKey, withoutProviderSettings } from "./source-home.mjs";
+import { realApiEnv, sourceApiKey, withoutProviderSettings, writeRealApiConfig } from "./source-home.mjs";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
@@ -67,11 +67,6 @@ async function runFake(args) {
   console.log(fakeSentinel);
 }
 
-function isolatedHome() {
-  const home = mkdtempSync(path.join(os.tmpdir(), "orca-real-acp-home-"));
-  return home;
-}
-
 function startAcp(args, env) {
   const child = spawn(args.bin, ["--mode", "acp"], {
     detached: true,
@@ -132,9 +127,9 @@ function assistantText(frames, sessionId) {
 }
 
 async function runReal(args) {
-  const apiKey = sourceApiKey(process.env, undefined, ["RISSO_API_KEY", "ORCA_API_KEY"]);
-  if (!apiKey) throw new Error("Set RISSO_API_KEY or ORCA_API_KEY, or configure DeepSeek in the Risso home auth.json");
-  const home = isolatedHome();
+  const apiKey = sourceApiKey();
+  if (!apiKey) throw new Error("Set RISSO_API_KEY, ORCA_API_KEY, or DEEPSEEK_API_KEY, or configure DeepSeek in the Risso home auth.json");
+  const home = mkdtempSync(path.join(os.tmpdir(), "orca-real-acp-home-"));
   const cwd = path.join(home, "workspace");
   mkdirSync(cwd);
   const env = realApiEnv(home, apiKey);
@@ -147,6 +142,7 @@ async function runReal(args) {
     return run;
   };
   try {
+    writeRealApiConfig(home);
     const first = start();
     await initialize(first);
     first.send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd, mcpServers: [] } });

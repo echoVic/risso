@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { realApiEnv, sourceApiKey, withoutProviderSettings } from "./source-home.mjs";
+import { realApiEnv, sourceApiKey, withoutProviderSettings, writeRealApiConfig } from "./source-home.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import {
   existsSync,
@@ -187,6 +187,7 @@ function runGoalMode(args) {
 
   const home = mkdtempSync(path.join(os.tmpdir(), "orca-goal-mode-e2e-"));
   try {
+    writeRealApiConfig(home);
     const output = run(
       "cargo",
       [
@@ -452,6 +453,7 @@ function runHistoryReplay(args) {
   );
 
   try {
+    writeRealApiConfig(home);
     const output = run(
       args.orcaBin,
       [
@@ -658,6 +660,7 @@ function runStableThreadIdentityResume(args) {
   const env = realApiEnv(home, args.key);
 
   try {
+    writeRealApiConfig(home);
     const firstOutput = run(
       args.orcaBin,
       [
@@ -1752,6 +1755,7 @@ async function runServer(args) {
   runServerSubmit(args);
   const home = path.join(args.home, "server-thread");
   mkdirSync(home);
+  writeRealApiConfig(home);
   await runServerThread(args, home);
 }
 
@@ -1760,6 +1764,7 @@ async function main() {
   args.key = sourceApiKey();
   args.home = mkdtempSync(path.join(os.tmpdir(), "risso-release-e2e-"));
   try {
+    writeRealApiConfig(args.home);
     runBuild(args);
     runProviderSummary(args);
     runProviderVision(args);
