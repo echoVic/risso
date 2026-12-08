@@ -543,6 +543,7 @@ def run_local(
     verify_started = time.monotonic()
     verifier_results: list[dict] = []
     verifier_outputs: list[str] = []
+    verifier_key = api_key() if provider != "mock" and scenario.verify_env.get("CAPABILITY_VERIFY_PROVIDER") == "1" else None
     for index, command in enumerate(verifier_commands):
         verify_process_env = {**isolated_env(), "PYTHONDONTWRITEBYTECODE": "1", "CAPABILITY_ORCA_BIN": str(binary), "CAPABILITY_EXTERNAL_DB": str(attempt_dir / "external-state.sqlite"),
                              "CAPABILITY_ATTEMPT_DIR": str(attempt_dir),
@@ -552,8 +553,8 @@ def run_local(
                              "CAPABILITY_AGENT_STDOUT": str(stdout_path),
                              "CAPABILITY_AGENT_STDERR": str(stderr_path),
                              **scenario.verify_env}
-        if provider != "mock" and (key := api_key()):
-            verify_process_env["DEEPSEEK_API_KEY"] = key
+        if verifier_key:
+            verify_process_env["DEEPSEEK_API_KEY"] = verifier_key
         try:
             result = subprocess.run(
                 ["bash", "-lc", command], cwd=workspace, capture_output=True, text=True,

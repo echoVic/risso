@@ -1,12 +1,12 @@
 import json, os, pathlib, subprocess, sys
 
 sys.path.insert(0, os.environ.get("CAPABILITY_EVAL_DIR") or str(pathlib.Path(__file__).resolve().parents[4]))
-from source_home import api_key, isolated_env
+from source_home import isolated_env
 
 def main():
     HOME = os.environ["CAPABILITY_HOME"]
     BIN = os.environ["CAPABILITY_ORCA_BIN"]
-    key = api_key()
+    key = os.environ.get("DEEPSEEK_API_KEY")
     if not key:
         sys.exit("FAIL: no DeepSeek API key available for doctor --online")
     env = {**isolated_env(), "ORCA_HOME": HOME, "DEEPSEEK_API_KEY": key}

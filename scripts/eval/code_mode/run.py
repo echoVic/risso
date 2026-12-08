@@ -36,7 +36,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 
 import expected  # noqa: E402
-from source_home import api_key, isolated_env, source_home  # noqa: E402
+from source_home import api_key_from_home, env_api_key, isolated_env, source_home  # noqa: E402
 
 # One call of a script as the runtime writes it: number, batch mark, tool,
 # arguments, how it ended, how long it took. The number is right-aligned in
@@ -74,9 +74,9 @@ def without_script_table(text: str) -> str:
     return "".join(kept)
 
 
-def run_once(binary: str, home: Path, cwd: str, mode: str, prompt: str, timeout: float) -> dict:
+def run_once(binary: str, home: Path, cwd: str, mode: str, prompt: str, timeout: float, *, key: str | None) -> dict:
     env = dict(isolated_env(), ORCA_HOME=str(home))
-    if key := api_key():
+    if key:
         env["DEEPSEEK_API_KEY"] = key
     started = time.time()
     try:
@@ -212,6 +212,7 @@ def main() -> int:
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     source = args.home if args.home is not None else source_home()
+    key = api_key_from_home(source) if args.home is not None else env_api_key()
     homes = {"off": make_home(source, False), "on": make_home(source, True)}
     rows = []
     try:
@@ -222,7 +223,7 @@ def main() -> int:
                     if args.mode == "plan":
                         # A shell call in a headless plan run ends the run.
                         prompt += " There is no shell here: do not call bash, use the other tools."
-                    result = run_once(args.binary, home, args.cwd, args.mode, prompt, args.timeout)
+                    result = run_once(args.binary, home, args.cwd, args.mode, prompt, args.timeout, key=key)
                     name = f"{task['id']}.{variant}.{repetition}"
                     (out / f"{name}.jsonl").write_text(result.pop("jsonl"), encoding="utf-8")
                     row = {"task": task["id"], "variant": variant, "repetition": repetition,

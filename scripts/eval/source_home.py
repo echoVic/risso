@@ -24,16 +24,24 @@ def source_home() -> Path:
     return current
 
 
-def api_key() -> str | None:
+def env_api_key() -> str | None:
     for name in ("RISSO_API_KEY", "ORCA_API_KEY", "DEEPSEEK_API_KEY"):
         if (value := os.environ.get(name)) and value.strip():
             return value
+    return None
+
+
+def api_key_from_home(home: Path) -> str | None:
     try:
-        auth = json.loads((source_home() / "auth.json").read_text(encoding="utf-8"))
+        auth = json.loads((home / "auth.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     key = auth.get("DEEPSEEK_API_KEY") if isinstance(auth, dict) else None
     return key if isinstance(key, str) and key.strip() else None
+
+
+def api_key() -> str | None:
+    return env_api_key() or api_key_from_home(source_home())
 
 
 def isolated_env() -> dict[str, str]:
