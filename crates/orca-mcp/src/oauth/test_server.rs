@@ -214,6 +214,47 @@ impl OAuthTestServer {
         }
     }
 
+    /// Connects a registry for the given launch name, then revokes its stored login.
+    pub fn registry_with_revoked_login(
+        command: &'static str,
+        path: &std::path::Path,
+    ) -> (Self, crate::McpRegistry) {
+        use orca_core::config::mcp_credentials::{McpCredential, save_mcp_credential};
+
+        let server = Self::start(OAuthTestBehavior {
+            accepted_tokens: vec!["at-stored".into()],
+            offers_prompts_and_resources: true,
+            ..Default::default()
+        });
+        save_mcp_credential(
+            path,
+            "docs",
+            &McpCredential {
+                server_url: server.mcp_url(),
+                access_token: "at-stored".into(),
+                refresh_token: None,
+                expires_at: None,
+                token_endpoint: format!("{}/token", server.url()),
+                client_id: "configured-client".into(),
+                resource: server.mcp_url(),
+                scope: None,
+            },
+        )
+        .unwrap();
+        let registry = crate::initialize_registry_for_test(
+            &[server.config("docs")],
+            Some(path.to_path_buf()),
+            command,
+        );
+        assert!(registry.wait_for_startup(&|| false));
+        assert_eq!(
+            registry.server_statuses()[0].state,
+            crate::McpServerState::Ready
+        );
+        server.revoke_tokens();
+        (server, registry)
+    }
+
     pub fn requests(&self) -> Vec<RecordedRequest> {
         lock(&self.state.requests).clone()
     }

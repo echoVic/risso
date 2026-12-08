@@ -260,14 +260,6 @@ fn untrusted_workspace_hint(cwd: &std::path::Path, command: &str) -> String {
     )
 }
 
-#[test]
-fn untrusted_workspace_hint_uses_the_legacy_command() {
-    assert!(
-        untrusted_workspace_hint(std::path::Path::new("workspace"), "orca")
-            .contains("`orca trust add --cwd workspace`")
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +279,14 @@ mod tests {
                 io_error: None,
             }],
         )
+    }
+
+    #[test]
+    fn untrusted_workspace_hint_uses_the_legacy_command() {
+        assert!(
+            untrusted_workspace_hint(std::path::Path::new("workspace"), "orca")
+                .contains("`orca trust add --cwd workspace`")
+        );
     }
 
     #[test]

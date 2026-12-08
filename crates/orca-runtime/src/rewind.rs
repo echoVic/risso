@@ -866,16 +866,6 @@ fn pending_rewind_guidance(command: &str, op_id: &str, restoring_files: bool) ->
     }
 }
 
-#[test]
-fn pending_rewind_guidance_uses_the_legacy_command() {
-    for restoring_files in [false, true] {
-        assert!(
-            pending_rewind_guidance("orca", "pending", restoring_files)
-                .contains("`orca rewind --rollback pending`")
-        );
-    }
-}
-
 /// Validates and (unless `dry_run`) applies a rewind to `target_message_id`.
 ///
 /// Order matters and mirrors the crash story in the design doc: plan, apply
@@ -1427,6 +1417,16 @@ fn stored_warning(warning: &PlanWarning) -> RewindWarning {
 mod tests {
     use super::*;
     use orca_core::conversation::{ImageDetail, ImageInput, ImageSource};
+
+    #[test]
+    fn pending_rewind_guidance_uses_the_legacy_command() {
+        for restoring_files in [false, true] {
+            assert!(
+                pending_rewind_guidance("orca", "pending", restoring_files)
+                    .contains("`orca rewind --rollback pending`")
+            );
+        }
+    }
 
     #[test]
     fn rewindable_user_includes_pinned_turns_but_not_internal_analysis() {

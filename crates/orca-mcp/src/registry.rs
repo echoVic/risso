@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::auth::is_auth_required;
+use crate::auth::{is_auth_required, model_auth_error};
 use crate::client::{
     McpClient, McpRequestError, McpServerCapabilities, instructions_from_initialize_result,
 };
@@ -439,6 +439,27 @@ pub fn initialize_registry(
     configs: &[McpServerConfig],
     credentials_path: Option<PathBuf>,
 ) -> McpRegistry {
+    initialize_registry_with_command(
+        configs,
+        credentials_path,
+        orca_core::brand::launched_command_name(),
+    )
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub fn initialize_registry_for_test(
+    configs: &[McpServerConfig],
+    credentials_path: Option<PathBuf>,
+    command: &'static str,
+) -> McpRegistry {
+    initialize_registry_with_command(configs, credentials_path, command)
+}
+
+fn initialize_registry_with_command(
+    configs: &[McpServerConfig],
+    credentials_path: Option<PathBuf>,
+    command: &'static str,
+) -> McpRegistry {
     let mut inner = McpRegistryInner {
         credentials_path,
         ..Default::default()
@@ -500,7 +521,7 @@ pub fn initialize_registry(
     }
     let registry = McpRegistry::from_inner(inner);
     for (server_name, config, stop) in starting {
-        registry.connect_in_background(server_name, config, stop);
+        registry.connect_in_background(server_name, config, stop, command);
     }
     registry
 }
@@ -574,12 +595,13 @@ fn connect_server(
     server_name: &str,
     credentials_path: Option<PathBuf>,
     stop: Arc<McpConnectionStop>,
+    command: &'static str,
 ) -> Result<ConnectedServer, String> {
     // An attempt must end, even in a panic: a server left starting would
     // keep `wait_for_startup` waiting for good.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let transport = stop.start(server_name, || {
-            transport::connect_with_credentials(config, credentials_path.clone())
+            transport::connect_with_command(config, credentials_path.clone(), command)
         })?;
         connect_server_with_transport(config, server_name, credentials_path, transport, stop)
     }))
@@ -926,6 +948,7 @@ impl McpRegistry {
         server_name: String,
         config: McpServerConfig,
         stop: Arc<McpConnectionStop>,
+        command: &'static str,
     ) {
         let credentials_path = self.read().credentials_path.clone();
         let registry = Arc::downgrade(&self.shared);
@@ -935,7 +958,8 @@ impl McpRegistry {
             .spawn({
                 let server_name = server_name.clone();
                 move || {
-                    let connected = connect_server(&config, &server_name, credentials_path, stop);
+                    let connected =
+                        connect_server(&config, &server_name, credentials_path, stop, command);
                     let Some(shared) = registry.upgrade() else {
                         // Dropping the connection stops the server.
                         return;
@@ -1701,7 +1725,13 @@ impl McpRegistry {
             overtaken.stop();
             drop(client);
         }
-        let connected = connect_server(&config, &server_name, credentials_path, stop);
+        let connected = connect_server(
+            &config,
+            &server_name,
+            credentials_path,
+            stop,
+            orca_core::brand::launched_command_name(),
+        );
         self.finish_connecting(&server_name, generation, connected)
     }
 
@@ -2280,16 +2310,12 @@ impl McpRegistry {
         let named = server.is_some();
         let mut listing = McpResourceListing {
             resources: Vec::new(),
-            errors: if named {
-                Vec::new()
-            } else {
-                self.errors().into_iter().map(model_auth_error).collect()
-            },
+            errors: if named { Vec::new() } else { self.errors() },
         };
         for (server, client) in clients {
             match self
                 .listed_resources(&server, &client, should_cancel)
-                .map_err(|error| McpRequestError::from_message(model_auth_error(error)))
+                .map_err(McpRequestError::from_message)
             {
                 Ok((listed, warning)) => {
                     listing.resources.extend(listed);
@@ -2415,16 +2441,12 @@ impl McpRegistry {
         let named = server.is_some();
         let mut listing = McpResourceTemplateListing {
             resource_templates: Vec::new(),
-            errors: if named {
-                Vec::new()
-            } else {
-                self.errors().into_iter().map(model_auth_error).collect()
-            },
+            errors: if named { Vec::new() } else { self.errors() },
         };
         for (server, client) in clients {
             match self
                 .listed_resource_templates(&server, &client, should_cancel)
-                .map_err(|error| McpRequestError::from_message(model_auth_error(error)))
+                .map_err(McpRequestError::from_message)
             {
                 Ok((listed, warning)) => {
                     listing.resource_templates.extend(listed);
@@ -2493,25 +2515,9 @@ impl McpRegistry {
         })?;
         let result = client.read_resource_or_cancel(uri, should_cancel);
         self.note_answer(server, &client, &result);
-        let result = result.map_err(|error| match error {
-            McpRequestError::Failed(message) => McpRequestError::Failed(model_auth_error(message)),
-            McpRequestError::Cancelled => McpRequestError::Cancelled,
-        })?;
-        serde_json::from_value(result).map_err(|error| {
+        serde_json::from_value(result?).map_err(|error| {
             McpRequestError::Failed(format!("invalid MCP resources/read result: {error}"))
         })
-    }
-}
-
-/// Keep the command in model-facing login hints stable across launch aliases.
-fn model_auth_error(error: String) -> String {
-    use crate::auth::MCP_AUTH_REQUIRED;
-    use orca_core::brand::{COMMAND_NAME, LEGACY_COMMAND_NAME};
-
-    let legacy_prefix = format!("{MCP_AUTH_REQUIRED}: run '{LEGACY_COMMAND_NAME} mcp login ");
-    match error.strip_prefix(&legacy_prefix) {
-        Some(rest) => format!("{MCP_AUTH_REQUIRED}: run '{COMMAND_NAME} mcp login {rest}"),
-        None => error,
     }
 }
 

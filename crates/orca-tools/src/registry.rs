@@ -2580,7 +2580,7 @@ fn execute_list_mcp_resources(request: &ToolRequest, ctx: &ToolContext<'_>) -> T
             return ToolResult::cancelled(request, MCP_TOOL_CALL_CANCELLED, None);
         }
         Err(McpRequestError::Failed(error)) => {
-            return ToolResult::failed(request, error, None);
+            return ToolResult::failed(request, orca_mcp::model_auth_error(error), None);
         }
     };
     let output = serde_json::to_value(&listing.resources).and_then(|mut resources| {
@@ -2588,7 +2588,11 @@ fn execute_list_mcp_resources(request: &ToolRequest, ctx: &ToolContext<'_>) -> T
         resources.sort_all_objects();
         serde_json::to_string(&ResourceList {
             resources,
-            errors: listing.errors,
+            errors: listing
+                .errors
+                .into_iter()
+                .map(orca_mcp::model_auth_error)
+                .collect(),
         })
     });
     match output {
@@ -2621,7 +2625,7 @@ fn execute_list_mcp_resource_templates(request: &ToolRequest, ctx: &ToolContext<
                 return ToolResult::cancelled(request, MCP_TOOL_CALL_CANCELLED, None);
             }
             Err(McpRequestError::Failed(error)) => {
-                return ToolResult::failed(request, error, None);
+                return ToolResult::failed(request, orca_mcp::model_auth_error(error), None);
             }
         };
     let output =
@@ -2630,7 +2634,11 @@ fn execute_list_mcp_resource_templates(request: &ToolRequest, ctx: &ToolContext<
             resource_templates.sort_all_objects();
             serde_json::to_string(&ResourceTemplateList {
                 resource_templates,
-                errors: listing.errors,
+                errors: listing
+                    .errors
+                    .into_iter()
+                    .map(orca_mcp::model_auth_error)
+                    .collect(),
             })
         });
     match output {
@@ -2681,7 +2689,9 @@ fn execute_read_mcp_resource(request: &ToolRequest, ctx: &ToolContext<'_>) -> To
         Err(McpRequestError::Cancelled) => {
             ToolResult::cancelled(request, MCP_TOOL_CALL_CANCELLED, None)
         }
-        Err(McpRequestError::Failed(error)) => ToolResult::failed(request, error, None),
+        Err(McpRequestError::Failed(error)) => {
+            ToolResult::failed(request, orca_mcp::model_auth_error(error), None)
+        }
     }
 }
 
@@ -4313,6 +4323,56 @@ mod tests {
             &request(name, arguments),
             &ToolContext::new(Path::new(".")).with_mcp(mcp),
         )
+    }
+
+    #[test]
+    fn mcp_resource_tools_use_risso_in_login_errors_on_an_orca_launch() {
+        use orca_mcp::oauth::test_server::{OAuthTestBehavior, OAuthTestServer};
+
+        const HINT: &str =
+            "MCP server requires login: run 'risso mcp login docs', or log in from /mcp";
+        let fixture = tempfile::tempdir().unwrap();
+        let (_server, mcp) = OAuthTestServer::registry_with_revoked_login(
+            "orca",
+            &fixture.path().join("creds.json"),
+        );
+        let read = list_tool_result(
+            &mcp,
+            ToolName::ReadMcpResource,
+            r#"{"server":"docs","uri":"memo://readme"}"#,
+        );
+        assert_eq!(read.error.as_deref(), Some(HINT));
+        for tool in [
+            ToolName::ListMcpResources,
+            ToolName::ListMcpResourceTemplates,
+        ] {
+            let named = list_tool_result(&mcp, tool.clone(), r#"{"server":"docs"}"#);
+            assert_eq!(named.error.as_deref(), Some(HINT));
+            assert_eq!(
+                completed_listing(&list_tool_result(&mcp, tool, "{}"))["errors"],
+                json!([format!("docs: {HINT}")])
+            );
+        }
+        let echo = mcp.resolve_tool("mcp__docs__echo").unwrap();
+        assert_eq!(mcp.call_tool(&echo, json!({})).unwrap_err(), HINT);
+
+        let startup = OAuthTestServer::start(OAuthTestBehavior::default());
+        let credentials = tempfile::tempdir().unwrap();
+        let mcp = orca_mcp::initialize_registry_for_test(
+            &[startup.config("docs")],
+            Some(credentials.path().join("creds.json")),
+            "orca",
+        );
+        assert!(mcp.wait_for_startup(&|| false));
+        for tool in [
+            ToolName::ListMcpResources,
+            ToolName::ListMcpResourceTemplates,
+        ] {
+            assert_eq!(
+                completed_listing(&list_tool_result(&mcp, tool, "{}"))["errors"],
+                json!([HINT])
+            );
+        }
     }
 
     /// The JSON a list tool completed with.

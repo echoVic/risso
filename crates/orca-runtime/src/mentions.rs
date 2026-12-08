@@ -1343,6 +1343,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mcp_resource_mentions_keep_the_orca_login_hint() {
+        use orca_mcp::oauth::test_server::OAuthTestServer;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let (_server, registry) =
+            OAuthTestServer::registry_with_revoked_login("orca", &cwd.path().join("creds.json"));
+        let roots = vec![cwd.path().to_path_buf()];
+        let hint = "MCP server requires login: run 'orca mcp login docs', or log in from /mcp";
+        let catalog = MentionCatalog::discover_with_skill_dirs(&roots, &registry, None, None);
+        assert_eq!(
+            catalog.errors,
+            [format!("docs: {hint}"), format!("docs: {hint}")]
+        );
+        let resource = MentionTarget::Resource {
+            server: "docs".into(),
+            uri: "memo://readme".into(),
+        };
+        assert_eq!(
+            expand_bound_target(&resource, cwd.path(), &roots, &registry, None, None).unwrap_err(),
+            hint
+        );
+        let template = MentionTarget::ResourceTemplate {
+            server: "docs".into(),
+            uri_template: "memo://{id}".into(),
+        };
+        assert!(
+            expand_bound_target(&template, cwd.path(), &roots, &registry, None, None)
+                .unwrap_err()
+                .ends_with(hint)
+        );
+    }
+
+    #[test]
     fn unbound_at_tokens_remain_literal_even_when_they_look_like_paths() {
         let cwd = tempfile::tempdir().unwrap();
         fs::write(cwd.path().join("README.md"), "do not inject").unwrap();

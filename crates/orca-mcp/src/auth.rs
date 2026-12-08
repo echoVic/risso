@@ -205,6 +205,32 @@ pub(crate) fn login_required_message(command: &str, server_name: &str) -> String
     format!("{MCP_AUTH_REQUIRED}: run '{command} mcp login {server_name}', or log in from /mcp")
 }
 
+/// Formats an auth-required error for model-facing tool output. Aggregate
+/// resource listings may prefix an error with the server name.
+pub fn model_auth_error(error: String) -> String {
+    use orca_core::brand::{COMMAND_NAME, LEGACY_COMMAND_NAME};
+
+    let Some((prefix, hint)) = (if is_auth_required(&error) {
+        Some(("", error.as_str()))
+    } else {
+        error
+            .split_once(": ")
+            .filter(|(_, hint)| is_auth_required(hint))
+    }) else {
+        return error;
+    };
+    let legacy = format!("{MCP_AUTH_REQUIRED}: run '{LEGACY_COMMAND_NAME} mcp login ");
+    let Some(rest) = hint.strip_prefix(&legacy) else {
+        return error;
+    };
+    let canonical = format!("{MCP_AUTH_REQUIRED}: run '{COMMAND_NAME} mcp login {rest}");
+    if prefix.is_empty() {
+        canonical
+    } else {
+        format!("{prefix}: {canonical}")
+    }
+}
+
 impl StoredLogin {
     fn credential(&self) -> McpCredential {
         lock(&self.credential).clone()
@@ -295,6 +321,20 @@ mod tests {
             login_required_message("orca", "docs"),
             "MCP server requires login: run 'orca mcp login docs', or log in from /mcp"
         );
+    }
+
+    #[test]
+    fn model_auth_error_uses_the_canonical_command() {
+        let canonical = login_required_message("risso", "docs");
+        let legacy = login_required_message("orca", "docs");
+        assert_eq!(model_auth_error(legacy.clone()), canonical);
+        assert_eq!(
+            model_auth_error(format!("docs: {legacy}")),
+            format!("docs: {canonical}")
+        );
+        assert_eq!(model_auth_error(canonical.clone()), canonical);
+        let unrelated = "server said run 'orca mcp login docs'";
+        assert_eq!(model_auth_error(unrelated.into()), unrelated);
     }
 
     fn expected_login_hint() -> String {

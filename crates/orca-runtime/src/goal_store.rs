@@ -5499,9 +5499,14 @@ fn legacy_state(goal: &ThreadGoal) -> GoalState {
 }
 
 fn goal_store_home(home: Option<PathBuf>) -> Result<PathBuf, GoalStoreError> {
-    home.filter(|path| path.is_absolute()).ok_or_else(|| {
-        GoalStoreError::Invalid("Could not locate an absolute Risso home for the goal store".into())
-    })
+    let home = home.ok_or_else(|| {
+        GoalStoreError::Invalid("Could not locate the Risso home for the goal store".into())
+    })?;
+    if home.is_absolute() {
+        Ok(home)
+    } else {
+        Ok(std::path::absolute(home)?)
+    }
 }
 
 #[cfg(test)]
@@ -5521,11 +5526,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_goal_store_requires_an_absolute_home() {
-        for home in [None, Some(PathBuf::from(".orca"))] {
-            let error = goal_store_home(home).unwrap_err();
-            assert!(error.to_string().contains("absolute Risso home"));
-        }
+    fn default_goal_store_requires_a_home_and_resolves_relative_overrides() {
+        let error = goal_store_home(None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Could not locate the Risso home")
+        );
+        assert_eq!(
+            goal_store_home(Some(PathBuf::from(".orca"))).unwrap(),
+            std::env::current_dir().unwrap().join(".orca")
+        );
         let home = tempfile::tempdir().unwrap();
         assert_eq!(
             goal_store_home(Some(home.path().to_path_buf())).unwrap(),

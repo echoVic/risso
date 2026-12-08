@@ -3211,14 +3211,11 @@ fn a_prompt_or_resource_request_that_needs_login_marks_the_server() {
         }
         .expect_err("the server turns the token away");
 
+        let hint = launched_login_required();
         let expected = if request.ends_with("with errors") {
-            format!("docs: {LOGIN_REQUIRED}")
-        } else if request == "prompts/get"
-            || matches!(request, "resources/list" | "resources/templates/list")
-        {
-            launched_login_required()
+            format!("docs: {hint}")
         } else {
-            LOGIN_REQUIRED.to_string()
+            hint
         };
         assert_eq!(error, expected, "{request}");
         assert_eq!(
