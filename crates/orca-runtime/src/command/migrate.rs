@@ -568,7 +568,7 @@ pub fn failure_guidance(
                 "If no migration for this account is in progress, move {path} aside, then run `{retry_command}`."
             );
         }
-        return io_guidance(error, &path, &retry_command, false);
+        return io_guidance(error, &path, &retry_command, in_progress);
     }
     if let Some(MigrationError::PathIo { path, error, .. }) = error {
         let path = display_path(account_home, path);
@@ -967,6 +967,12 @@ pub(crate) mod tests {
         };
         assert_eq!(
             failure_guidance("risso", account, &status, forward, Some(&other)),
+            "Resolve the error above at ~/.orca/entry, then run `risso migrate` to continue."
+        );
+        let pending =
+            MigrationStatus::Pending(default_paths(account), home_migration::PendingShape::Absent);
+        assert_eq!(
+            failure_guidance("risso", account, &pending, forward, Some(&other)),
             "Resolve the error above at ~/.orca/entry, then run `risso migrate`."
         );
 
