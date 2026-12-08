@@ -246,7 +246,7 @@ test("runtime contract watches every workflow its contract tests read", () => {
   const triggers = runtimeWorkflow.match(/  pull_request:\r?\n([\s\S]*?)\r?\n  push:\r?\n([\s\S]*?)\r?\n\r?\npermissions:/);
   assert.ok(triggers, "runtime contract needs both PR and main-push path filters");
   for (const [trigger, block] of [["PR", triggers[1]], ["push", triggers[2]]]) {
-    for (const file of ["tui-e2e.yml", "pages.yml", "site-check.yml"]) {
+    for (const file of ["tui-e2e.yml", "pages.yml", "site-check.yml", "verify-release.yml"]) {
       assert.ok(block.includes(`".github/workflows/${file}"`), `${trigger} must run the contract when ${file} changes`);
     }
   }
