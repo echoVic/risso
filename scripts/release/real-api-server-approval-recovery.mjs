@@ -104,25 +104,25 @@ function startServer(args, env, cwd) {
 async function runReal(args) {
   const apiKey = sourceApiKey();
   if (!apiKey) throw new Error("Set RISSO_API_KEY, ORCA_API_KEY, or DEEPSEEK_API_KEY, or configure DeepSeek in the Risso home auth.json");
-  const home = mkdtempSync(path.join(os.tmpdir(), "orca-real-server-home-"));
-  const cwd = path.join(home, "workspace");
-  mkdirSync(cwd);
-  const env = realApiEnv(home, apiKey);
-  const token = `ORCA_SERVER_RECOVERY_${Date.now()}_${process.pid}`;
-  const outputFile = path.join(cwd, "approved.txt");
-  let threadId;
+  let home;
   const activeRuns = new Set();
-  const start = () => {
-    const run = startServer(args, env, cwd);
-    activeRuns.add(run);
-    return run;
-  };
   try {
+    home = mkdtempSync(path.join(os.tmpdir(), "orca-real-server-home-"));
+    const cwd = path.join(home, "workspace");
+    mkdirSync(cwd);
+    const env = realApiEnv(home, apiKey);
+    const token = `ORCA_SERVER_RECOVERY_${Date.now()}_${process.pid}`;
+    const outputFile = path.join(cwd, "approved.txt");
+    const start = () => {
+      const run = startServer(args, env, cwd);
+      activeRuns.add(run);
+      return run;
+    };
     writeRealApiConfig(home, 'mode = "suggest"\n[[permissions.rules]]\ntool = "write_file"\npattern = "**"\ndecision = "allow"\n');
     const first = start();
     first.send({ id: "thread", method: "thread/start", params: {} });
     const started = await first.readUntil((event) => event.id === "thread" && event.event === "thread_started", args.timeoutMs, "server thread/start");
-    threadId = started.threadId;
+    const threadId = started.threadId;
     first.send({
       id: "turn",
       method: "turn/start",
@@ -286,7 +286,7 @@ async function runReal(args) {
       run.child.stdin.end();
     }
     await Promise.allSettled(remaining.map((run) => run.exited));
-    rmSync(home, { recursive: true, force: true });
+    if (home) rmSync(home, { recursive: true, force: true });
   }
 }
 

@@ -42,7 +42,7 @@ moved into `archive/<run-id>/` before setup. Per-task outputs are moved to
 `evidence/<task>/previous-outputs/`; draft.txt is reset. The generated uncompressed
 PDF has a correct xref and two page objects; PDFKit independently checks its page
 count. Auto memory is disabled in the temporary home for reproducibility.
-HOME and TMPDIR are preserved. `~/.orca` is never written. The parent process checks `RISSO_API_KEY`, `ORCA_API_KEY`, and `DEEPSEEK_API_KEY` in that order,
+HOME and TMPDIR are preserved. Test home writes stay under `/tmp/orca-cu-baseline/`, outside `~/.orca` and `~/.risso`. The parent process checks `RISSO_API_KEY`, `ORCA_API_KEY`, and `DEEPSEEK_API_KEY` in that order,
 then checks `auth.json` in the [Risso home](../../../README.md#migrating-from-orca). A private one-shot
 socket passes the key to the launcher, which sets it in the TUI environment.
 The key stays out of tmux command arguments and reports.
