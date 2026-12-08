@@ -194,7 +194,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo test -p orca-provider prompt_names_powershell_7_as_the_active_shell_dialect --locked -- --nocapture
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=system_prompt::tests::prompt_names_powershell_7_as_the_active_shell_dialect)'
           cargo test -p orca-tui altgr_char_is_normalized_to_text_input_on_windows_only --locked -- --nocapture
           cargo test -p orca-runtime windows_standalone_update_uses_downloaded_powershell_installer --locked -- --nocapture
           cargo test -p orca-runtime windows_npm_update_waits_for_running_orca_before_replacing_package --locked -- --nocapture
@@ -218,7 +218,7 @@ jobs:
           cargo test -p orca-runtime restricted_windows_pty_session_keeps_terminal_and_resizes --locked -- --nocapture
           cargo test -p orca-runtime native_pty_capabilities_match_supported_hosts --locked -- --nocapture
           cargo test --test session_server_contract server_mode_reports_shell_capabilities --locked -- --nocapture
-          cargo test -p orca-provider prompt_names_powershell_7_as_the_active_shell_dialect --locked -- --nocapture
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=system_prompt::tests::prompt_names_powershell_7_as_the_active_shell_dialect)'
           cargo test -p orca-tui altgr_char_is_normalized_to_text_input_on_windows_only --locked -- --nocapture
           cargo test -p orca-runtime windows_standalone_update_uses_downloaded_powershell_installer --locked -- --nocapture
           cargo test -p orca-runtime windows_npm_update_waits_for_running_orca_before_replacing_package --locked -- --nocapture
@@ -370,7 +370,7 @@ jobs:
             --artifacts-dir dist/artifacts \
             --out-dir dist/npm \
             --pack
-      - name: Smoke current platform npm package
+      - name: Smoke the staged Risso package and Orca bridge
         run: |
           node scripts/release/smoke-npm.mjs \
             --version "${{ needs.version.outputs.version }}" \
@@ -497,6 +497,18 @@ jobs:
           node scripts/release/verify-published.mjs \
             --version "${{ needs.version.outputs.version }}" \
             --repo "${{ github.repository }}"
+
+      - name: Smoke the published shell installer
+        env:
+          RISSO_REPO: ${{ github.repository }}
+          RISSO_VERSION: ${{ needs.version.outputs.version }}
+          RISSO_NON_INTERACTIVE: "1"
+        run: |
+          export INSTALL_DIR="$RUNNER_TEMP/risso-installer-smoke/bin"
+          sh install.sh
+          test "$(readlink "$INSTALL_DIR/orca")" = risso
+          test "$("$INSTALL_DIR/risso" --version)" = "risso $RISSO_VERSION"
+          test "$("$INSTALL_DIR/orca" --version)" = "risso $RISSO_VERSION"
 
   verify-windows:
     if: ${{ always() && github.ref_type == 'tag' && needs.npm.result == 'success' && needs['npm-release-assets'].result == 'success' }}
