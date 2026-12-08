@@ -110,6 +110,44 @@ git push -u origin <release-branch>
 # open the pull request, wait for required Linux and Windows checks, then merge
 git switch main
 git pull --ff-only origin main
+```
+
+#### Run the live DeepSeek checks manually before tagging
+
+Run these commands from the release checkout on macOS or Linux with Node.js,
+Cargo, Python 3 for the TUI PTY, and a DeepSeek API key with credit. The harnesses
+look for `RISSO_API_KEY`, `ORCA_API_KEY`, then `DEEPSEEK_API_KEY`, followed by
+`DEEPSEEK_API_KEY` in the resolved Risso home's `auth.json`. Use a live credential
+and clear `ORCA_RELEASE_FAKE_SCENARIO` before running the checks.
+
+Build the binary once. Each command uses that binary and makes billed requests.
+The e2e command also builds and runs the `orca-provider` examples
+`summary_render_realapi` and `vision_realapi` and the `orca-runtime` example
+`goal_mode_realapi`. These examples need Cargo and the same DeepSeek key. The
+e2e harness runs them in temporary homes with these commands, so the e2e run
+also covers the examples.
+
+```sh
+cargo run -p orca-provider --example summary_render_realapi
+cargo run -p orca-provider --example vision_realapi
+cargo run -p orca-runtime --example goal_mode_realapi -- --max-budget 0.02
+```
+
+```sh
+cargo build --locked --bin risso
+risso_bin="$PWD/target/debug/risso"
+node scripts/release/real-api-e2e.mjs --skip-build --orca-bin "$risso_bin"
+node scripts/release/real-api-acp-daemon.mjs "$risso_bin"
+node scripts/release/real-api-acp-surface.mjs --bin "$risso_bin"
+node scripts/release/real-api-custom-agent.mjs "$risso_bin"
+node scripts/release/real-api-server-approval-recovery.mjs --bin "$risso_bin"
+node scripts/release/real-api-tui-approval-recovery.mjs --bin "$risso_bin"
+```
+
+Record the results for the release SHA and resolve any failures before creating
+the tag. Run the published-artifact checks in step 8 after CI publishes.
+
+```sh
 git tag -a vX.Y.Z --cleanup=verbatim -F docs/releases/vX.Y.Z.md
 git push origin vX.Y.Z
 ```

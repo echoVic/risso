@@ -102,3 +102,22 @@ test("the post-publish runbook uses the verifier's supported options", () => {
   assert.deepEqual(command.match(/--[a-z-]+/g), ["--version", "--repo"]);
   assert.match(runbook, /checks both npm names, `@blade-ai\/risso` and `@blade-ai\/orca`/);
 });
+
+test("the runbook lists all manual live checks before tagging", () => {
+  const runbook = readFileSync(path.join(root, "docs", "release-process.md"), "utf8");
+  const check = runbook.slice(runbook.indexOf("#### Run the live DeepSeek checks"), runbook.indexOf("git tag -a"));
+  for (const [leg, flags] of [
+    ["e2e", "--skip-build --orca-bin "],
+    ["acp-daemon", ""],
+    ["acp-surface", "--bin "],
+    ["custom-agent", ""],
+    ["server-approval-recovery", "--bin "],
+    ["tui-approval-recovery", "--bin "],
+  ]) {
+    assert.ok(check.includes(`node scripts/release/real-api-${leg}.mjs ${flags}"$risso_bin"`), leg);
+  }
+  for (const prerequisite of ["cargo build --locked --bin risso", "RISSO_API_KEY", "Python 3",
+    "summary_render_realapi", "vision_realapi", "goal_mode_realapi"]) {
+    assert.ok(check.includes(prerequisite), prerequisite);
+  }
+});
