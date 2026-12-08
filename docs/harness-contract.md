@@ -280,14 +280,14 @@ not affect the status or exit code.
 The event explicitly reports `resumable`. It is true only after the completion
 record has been successfully synced to saved history and a `session_id` is
 available. `resume` then contains `session_id` and `command`. The command is
-`risso exec resume`, or `orca exec resume` when launched as `orca`. Command hints
-that ask the user to type a command follow the same launched name. Harnesses
-run the command as given, passing the session ID as a separate argument and
-the answer as the next argument when needed. Otherwise `resume_unavailable_reason`
-explains `history_disabled`, `history_write_failed`, or `history_not_confirmed`
-for a completion emitted outside the normal turn commit path. An allocated id
-alone is not recovery evidence. In text mode, a non-success exit with a session ID
-prints the same command for the launch name:
+`risso exec resume`, or `orca exec resume` when launched as `orca`. Command
+hints that ask the user to type a command follow the same launched name.
+Harnesses run the command as given, passing the session ID as a separate
+argument and the answer as the next argument when needed. Otherwise
+`resume_unavailable_reason` explains `history_disabled`, `history_write_failed`,
+or `history_not_confirmed` for a completion emitted outside the normal turn
+commit path. An allocated id alone is not recovery evidence. In text mode, a
+non-success exit with a session ID prints the same command for the launch name:
 
 ```text
 To continue this session, run: risso exec resume <session-id>
