@@ -11301,7 +11301,7 @@ while :; do :; done
             thread::sleep(Duration::from_millis(200));
             let child = Command::new("sh")
                 .arg("-c")
-                .arg("sleep 30")
+                .arg("exec sleep 30")
                 .spawn()
                 .expect("spawn launching worker fixture");
             launcher.adopt_subagent_worker(&task_id, child)
@@ -11330,7 +11330,7 @@ while :; do :; done
             thread::sleep(Duration::from_millis(100));
             let child = Command::new("sh")
                 .arg("-c")
-                .arg("sleep 30")
+                .arg("exec sleep 30")
                 .spawn()
                 .expect("spawn detached worker fixture");
             launcher.adopt_subagent_worker(&task_id, child)
@@ -11385,7 +11385,7 @@ while :; do :; done
         let task = parent.create_subagent("crashing async work".to_string(), None);
         let child = Command::new("sh")
             .arg("-c")
-            .arg("sleep 30")
+            .arg("exec sleep 30")
             .spawn()
             .expect("spawn crashing worker fixture");
         let child_pid = child.id();

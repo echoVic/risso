@@ -1666,7 +1666,7 @@ fn foreground_interrupt_does_not_stop_registered_async_subagent_worker() {
     let task = registry.create_subagent("durable async child".to_string(), None);
     let mut child = std::process::Command::new("sh")
         .arg("-c")
-        .arg("sleep 5")
+        .arg("exec sleep 5")
         .spawn()
         .expect("spawn async worker fixture");
     let pid = child.id();

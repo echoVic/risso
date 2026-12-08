@@ -2223,8 +2223,8 @@ impl Drop for HeldFixture {
 
 /// Leave a child of this process between fork and exec, as the owner's own
 /// launch of the workflow host can be at the moment the owner is killed. Until
-/// it execs, that child shares every descriptor of this process, including the
-/// lock behind the surface owner lease (issue #119). Returns once it exists.
+/// it execs, that child holds the lock behind the surface owner lease
+/// (issue #119). Its stdout and stderr are separate from the test capture.
 #[cfg(unix)]
 fn leave_a_child_between_fork_and_exec() {
     use std::io::Read;
@@ -2233,6 +2233,9 @@ fn leave_a_child_between_fork_and_exec() {
 
     let (mut forked, signal) = std::io::pipe().expect("fork signal pipe");
     let mut child = Command::new("true");
+    child
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     // SAFETY: write and sleep are async-signal-safe, and the pipe stays open
     // in the forked child until it execs.
     unsafe {

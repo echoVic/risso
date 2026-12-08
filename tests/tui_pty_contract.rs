@@ -1476,30 +1476,22 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
     ) {
         assert!(!marker.exists());
         let (started, trigger, code) = if matches!(scenario, ReturnScenario::QuitByKeyboard) {
-            process.write(b"\x03").unwrap();
-            // Discard the pre-signal frame. The quit state must be observed from
-            // PTY bytes emitted after this Ctrl+C, not stale running content.
+            // Discard the captured frame and any PTY chunks already queued.
+            process.drain_output(&mut output);
             output.clear();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                let frame = reconstruct_screen(&output);
-                if !frame.contains("Main is running") && !frame.contains("Esc interrupt") {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "turns did not settle: {frame}");
-                if let Some(chunk) = process.receive_output(Duration::from_millis(100)) {
-                    output.extend_from_slice(&chunk);
-                }
-            }
-            assert_screen_has_text(
+            process.write(b"\x03").unwrap();
+            wait_for_screen(
                 &process,
                 &mut output,
-                "This agent has finished",
-                "keyboard quit did not render the cancelled agent state",
+                |frame| {
+                    frame.contains("This agent has finished")
+                        && frame.contains("Main is idle · Esc return")
+                },
+                "the cancelled agent and main did not settle",
             );
-            process.write(b"\x03").unwrap();
-            // The previous running frame can still contain a stale quit prompt.
+            process.drain_output(&mut output);
             output.clear();
+            process.write(b"\x03").unwrap();
             assert_screen_has_text(
                 &process,
                 &mut output,
@@ -3391,8 +3383,10 @@ fn tui_sigterm_during_a_turn_interrupts_it() {
     let turn = wait_for_a_turn_record(home.path(), "\"type\":\"turn_started\"");
     process.drain_output(&mut output);
     let signalled_at = output.len();
+    let signalled = Instant::now();
     process.sigterm();
     let status = process.wait_for_exit(Duration::from_secs(5));
+    eprintln!("SIGTERM to exit {:.3} s", signalled.elapsed().as_secs_f64());
     process.close_io_and_join();
     process.drain_output(&mut output);
 
@@ -3691,13 +3685,14 @@ fn screen_contains(output: &[u8], expected: &str) -> bool {
 }
 
 // Minimal ANSI interpreter: honours cursor positioning (CSI row;col H) and the
-// erase-screen (CSI 2 J) sequence, dropping other CSI/OSC controls. Enough to
-// materialize the visible grid our TUI paints.
+// erase-screen (CSI 2 J) sequence and alternate-screen switches. Other CSI/OSC
+// controls are ignored.
 fn reconstruct_screen(output: &[u8]) -> String {
     use std::collections::BTreeMap;
     let text = String::from_utf8_lossy(output);
     let mut grid: BTreeMap<(usize, usize), char> = BTreeMap::new();
     let (mut row, mut col) = (1usize, 1usize);
+    let mut main_screen = None;
     let bytes: Vec<char> = text.chars().collect();
     let mut i = 0;
     while i < bytes.len() {
@@ -3738,11 +3733,18 @@ fn reconstruct_screen(output: &[u8]) -> String {
                             .unwrap_or(1)
                             .max(1);
                     }
-                    'J' => {
-                        if params == "2" {
-                            grid.clear();
+                    'h' if matches!(params.as_str(), "?47" | "?1047" | "?1049")
+                        && main_screen.is_none() =>
+                    {
+                        main_screen = Some((std::mem::take(&mut grid), row, col));
+                        (row, col) = (1, 1);
+                    }
+                    'l' if matches!(params.as_str(), "?47" | "?1047" | "?1049") => {
+                        if let Some((saved, saved_row, saved_col)) = main_screen.take() {
+                            (grid, row, col) = (saved, saved_row, saved_col);
                         }
                     }
+                    'J' if params == "2" => grid.clear(),
                     _ => {}
                 }
                 i = j + 1;
@@ -3778,6 +3780,18 @@ fn reconstruct_screen(output: &[u8]) -> String {
         lines.push(line.trim_end().to_string());
     }
     lines.join("\n")
+}
+
+#[test]
+fn screen_reconstruction_preserves_main_across_alternate_screen_switches() {
+    for mode in [47, 1047, 1049] {
+        let mut bytes = format!("main\x1b[?{mode}h");
+        assert_eq!(reconstruct_screen(bytes.as_bytes()), "");
+        bytes.push_str("editor\x1b[2;1Hscratch");
+        assert_eq!(reconstruct_screen(bytes.as_bytes()), "editor\nscratch");
+        bytes.push_str(&format!("\x1b[?{mode}l restored"));
+        assert_eq!(reconstruct_screen(bytes.as_bytes()), "main restored");
+    }
 }
 
 fn surface_terminal(
@@ -4017,6 +4031,7 @@ fn tui_review_o_opens_the_editor_and_returns() {
     );
     // The reconstructed screen still contains Review's pre-editor heading.
     // Start with fresh PTY output so the repaint proves the handoff finished.
+    process.drain_output(&mut output);
     output.clear();
     process.write(b"input for editor\r").unwrap();
     assert_screen_shows(
@@ -4053,6 +4068,7 @@ fn tui_review_returns_from_the_editor_after_a_focus_report() {
         "EDITOR READY",
         "editor owns the terminal",
     );
+    process.drain_output(&mut output);
     output.clear();
     process.write(b"\r").unwrap();
     assert_screen_shows(
@@ -4401,10 +4417,10 @@ fn tui_console_ctrl_s_search_opens_the_exact_match_and_restores_threads() {
         "opening restores the full Threads list and clears the query",
     );
     process.write(b"/status\r").unwrap();
-    assert_screen_shows(
+    wait_for_screen(
         &process,
         &mut output,
-        &expected,
+        |screen| screen.contains("Usage & status") && screen.contains(&expected),
         "the login conversation ID was resumed",
     );
     process.write(b"\x1b").unwrap();
@@ -4467,10 +4483,10 @@ fn tui_console_preview_then_enter_resumes_that_session() {
         "Enter switches to the previewed conversation",
     );
     process.write(b"/status\r").unwrap();
-    assert_screen_shows(
+    wait_for_screen(
         &process,
         &mut output,
-        &selected.unwrap(),
+        |screen| screen.contains("Usage & status") && screen.contains(selected.as_deref().unwrap()),
         "the matching conversation ID was resumed",
     );
     process.write(b"\x1b").unwrap();
@@ -5010,10 +5026,10 @@ fn tui_launch_resume_finds_the_current_project_and_resumes_the_confirmed_id() {
         "resume completed",
     );
     process.write(b"/status\r").unwrap();
-    assert_screen_shows(
+    wait_for_screen(
         &process,
         &mut output,
-        &selected,
+        |screen| screen.contains("Usage & status") && screen.contains(&selected),
         "the confirmed session ID was resumed",
     );
     process.write(&[0x1b]).unwrap();
@@ -5083,11 +5099,12 @@ done
         "Takes effect in new sessions.",
         "MCP save notice",
     );
+    assert_screen_has_text(&process, &mut output, "Add a server", "MCP panel is open");
     process.write(&[0x1b]).unwrap();
     wait_for_screen(
         &process,
         &mut output,
-        |screen| !screen.contains("Takes effect in new sessions."),
+        |screen| !screen.contains("Add a server"),
         "MCP surface did not close",
     );
     offered(&mut process, &mut output);
@@ -5111,6 +5128,7 @@ done
         "connected",
         "new conversation's docs connection",
     );
+    assert_screen_has_text(&process, &mut output, "Add a server", "MCP panel is open");
     process.write(&[0x1b]).unwrap();
     wait_for_screen(
         &process,
