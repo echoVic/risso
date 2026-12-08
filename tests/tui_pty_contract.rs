@@ -4004,6 +4004,9 @@ fn tui_review_o_opens_the_editor_and_returns() {
         "EDITOR READY",
         "editor owns the terminal",
     );
+    // The reconstructed screen still contains Review's pre-editor heading.
+    // Start with fresh PTY output so the repaint proves the handoff finished.
+    output.clear();
     process.write(b"input for editor\r").unwrap();
     assert_screen_shows(
         &process,
@@ -4039,6 +4042,7 @@ fn tui_review_returns_from_the_editor_after_a_focus_report() {
         "EDITOR READY",
         "editor owns the terminal",
     );
+    output.clear();
     process.write(b"\r").unwrap();
     assert_screen_shows(
         &process,
