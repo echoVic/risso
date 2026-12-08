@@ -951,7 +951,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn set_mode(path: &Path, mode: u32) {
+    fn set_mode(path: &Path, mode: libc::mode_t) {
         let path = CString::new(path.to_string_lossy().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::chmod(path.as_ptr(), mode) }, 0);
     }
