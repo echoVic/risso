@@ -2115,7 +2115,7 @@ fn workflow_launch_replay_uses_surface_identity_when_activation_store_is_missing
 fn workflow_crash_fixture_command() -> Command {
     // Keep the fixture's diagnostics on its explicit stdio. On Windows the
     // test's original capture handles must not also enter as extra handles.
-    orca_platform::process::clear_current_process_std_handle_inheritance().unwrap();
+    orca_platform::process::clear_current_process_std_handle_inheritance();
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args(["--exact", "typed_workflow_crash_fixture", "--nocapture"])

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 #[cfg(not(windows))]
 use std::process::Child;
 use std::process::Command as ProcessCommand;
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -32,7 +32,9 @@ use orca_core::config::RunConfig;
 use orca_core::cost_types::UsageTotals;
 use orca_core::event_schema::{EventFactory, RunStatus};
 use orca_core::event_sink::EventSink;
-use orca_core::execution_broker::{ExecutionBroker, LaunchError};
+use orca_core::execution_broker::ExecutionBroker;
+#[cfg(not(windows))]
+use orca_core::execution_broker::LaunchError;
 use orca_core::subagent_types::SubagentType;
 use orca_core::task_types::BackgroundTaskSummary;
 use orca_core::thread_identity::TurnId;
@@ -41,7 +43,7 @@ use orca_core::tool_types;
 use crate::agent_child::{
     ChildAgentExecutor, ChildAgentRequest, ChildAgentRuntime, ChildAgentRuntimeContext,
 };
-#[cfg(test)]
+#[cfg(all(unix, test))]
 use crate::agent_continuation::compute_continuation_compatibility_hash;
 use crate::agent_continuation::{
     AgentContinuationId, AgentPromptId, AgentTerminal, ChildAgentCoordinator,
@@ -1857,11 +1859,8 @@ fn spawn_async_subagent_worker_via_runner(
     Ok((child, process_job))
 }
 
-#[cfg(any(not(windows), test))]
-fn prepare_async_subagent_worker_command(
-    command: &mut ProcessCommand,
-    #[cfg_attr(windows, allow(unused_variables))] agent_id: &str,
-) {
+#[cfg(not(windows))]
+fn prepare_async_subagent_worker_command(command: &mut ProcessCommand, agent_id: &str) {
     orca_tools::process::prepare_non_interactive_command(command);
     #[cfg(unix)]
     command.arg0(crate::tasks::subagent_worker_process_name(agent_id));

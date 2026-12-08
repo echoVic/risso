@@ -9,7 +9,7 @@ use crate::capability::{
 };
 use orca_platform::process::ProcessJob;
 #[cfg(windows)]
-use orca_platform::process::{ProcessStdio, ScopedChild};
+use orca_platform::process::{DetachedProcessOptions, ProcessStdio, ScopedChild};
 #[cfg(not(windows))]
 type ScopedChild = Child;
 
@@ -140,14 +140,14 @@ impl ExecutionBroker {
         &self,
         command: Command,
         capability: EffectiveCapability,
-        #[cfg(windows)] streams: [ProcessStdio; 3],
+        #[cfg(windows)] options: impl Into<DetachedProcessOptions>,
     ) -> Result<BrokerLaunch<ScopedChild>, LaunchError> {
         self.launch_detached_inner(
             command,
             capability,
             false,
             #[cfg(windows)]
-            streams,
+            options,
         )
     }
 
@@ -225,13 +225,13 @@ impl ExecutionBroker {
         mut command: Command,
         capability: EffectiveCapability,
         allow_user_trusted: bool,
-        #[cfg(windows)] streams: [ProcessStdio; 3],
+        #[cfg(windows)] options: impl Into<DetachedProcessOptions>,
     ) -> Result<BrokerLaunch<ScopedChild>, LaunchError> {
         self.validate_capability(&capability, allow_user_trusted)?;
         crate::workspace_identity::attach_stable_cwd(&mut command, &capability.cwd)
             .map_err(LaunchError::Cwd)?;
         #[cfg(windows)]
-        let spawned = ProcessJob::spawn_detached(&command, streams);
+        let spawned = ProcessJob::spawn_detached(&command, options);
         #[cfg(not(windows))]
         let spawned = ProcessJob::spawn_detached(&mut command);
         let (child, process_job) = spawned.map_err(LaunchError::Spawn)?;
@@ -359,7 +359,7 @@ impl ExecutionBroker {
         request_id: impl Into<String>,
         cwd: impl Into<PathBuf>,
         capabilities: crate::capability::CapabilitySet,
-        #[cfg(windows)] streams: [ProcessStdio; 3],
+        #[cfg(windows)] options: impl Into<DetachedProcessOptions>,
     ) -> Result<BrokerLaunch<ScopedChild>, LaunchError> {
         let effective = Self::user_trusted_capability(request_id, cwd, capabilities)?;
         self.launch_detached_inner(
@@ -367,7 +367,7 @@ impl ExecutionBroker {
             effective,
             true,
             #[cfg(windows)]
-            streams,
+            options,
         )
     }
 

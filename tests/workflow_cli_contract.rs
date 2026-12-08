@@ -284,15 +284,57 @@ fn workflow_run_returns_before_slow_workflow_completes() {
     );
 }
 
+struct WorkflowReleaseMarker<'a>(&'a mut tempfile::TempDir);
+
+impl WorkflowReleaseMarker<'_> {
+    fn path(&self) -> &std::path::Path {
+        self.0.path()
+    }
+
+    fn marker_path(&self) -> std::path::PathBuf {
+        self.path().join("release")
+    }
+}
+
+impl Drop for WorkflowReleaseMarker<'_> {
+    fn drop(&mut self) {
+        if fs::write(self.marker_path(), b"release").is_ok() && thread::panicking() {
+            // Keep the marker visible to a detached worker after unwinding.
+            self.0.disable_cleanup(true);
+        }
+    }
+}
+
+#[test]
+fn workflow_release_marker_survives_test_unwind() {
+    let mut temp = tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let panic = std::panic::catch_unwind(move || {
+        let _release = WorkflowReleaseMarker(&mut temp);
+        panic!("simulate failure before workflow stop");
+    });
+    assert!(panic.is_err());
+    let marker = fs::read(root.join("release"));
+    if root.exists() {
+        fs::remove_dir_all(root).unwrap();
+    }
+    assert_eq!(
+        marker.expect("release marker must outlive the panicking test"),
+        b"release"
+    );
+}
+
 #[test]
 fn workflow_stop_requests_real_background_stop() {
-    let temp = tempdir().unwrap();
-    let home = temp.path().join("home");
-    let script = temp.path().join("stoppable.js");
+    let mut temp = tempdir().unwrap();
+    let release = WorkflowReleaseMarker(&mut temp);
+    let root = release.path();
+    let home = root.join("home");
+    let script = root.join("stoppable.js");
     // Keep the first mock model call running until the stop request cancels it.
     let marker_prompt = format!(
         "mock_stream_release_marker {}",
-        temp.path().join("release").display()
+        release.marker_path().display()
     );
     let marker_prompt = serde_json::to_string(&marker_prompt).unwrap();
     fs::write(
@@ -322,7 +364,7 @@ fn workflow_stop_requests_real_background_stop() {
     };
 
     let run = Command::new(env!("CARGO_BIN_EXE_risso"))
-        .current_dir(temp.path())
+        .current_dir(root)
         .env("ORCA_HOME", &home)
         .env_remove("RISSO_HOME")
         .env_remove("RISSO_INVOKED_AS")
@@ -344,7 +386,7 @@ fn workflow_stop_requests_real_background_stop() {
 
     // Poll until the run is active so the stop request provably lands on a live
     // task while the first model call is still streaming.
-    wait_until_active(temp.path(), Some(&home), task_id);
+    wait_until_active(root, Some(&home), task_id);
 
     #[cfg(windows)]
     let extra_eof = {
@@ -379,7 +421,7 @@ fn workflow_stop_requests_real_background_stop() {
     };
 
     let stop = Command::new(env!("CARGO_BIN_EXE_risso"))
-        .current_dir(temp.path())
+        .current_dir(root)
         .env("ORCA_HOME", &home)
         .env_remove("RISSO_HOME")
         .env_remove("RISSO_INVOKED_AS")
@@ -393,15 +435,15 @@ fn workflow_stop_requests_real_background_stop() {
         Some(0),
         "stop failed: stderr={} show={}",
         String::from_utf8_lossy(&stop.stderr),
-        workflow_show(temp.path(), Some(&home), task_id)
+        workflow_show(root, Some(&home), task_id)
     );
     let stop_value: Value = serde_json::from_slice(&stop.stdout).unwrap();
     assert_eq!(stop_value["status"], "stop_requested");
     assert_eq!(stop_value["taskId"], task_id);
     assert_eq!(stop_value["runId"], run_id);
 
-    wait_for_workflow_terminal_status(temp.path(), Some(&home), task_id);
-    let stopped = workflow_show(temp.path(), Some(&home), task_id);
+    wait_for_workflow_terminal_status(root, Some(&home), task_id);
+    let stopped = workflow_show(root, Some(&home), task_id);
     assert_eq!(stopped["status"], "stopped");
     #[cfg(windows)]
     assert!(

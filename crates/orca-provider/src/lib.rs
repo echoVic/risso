@@ -726,18 +726,18 @@ async fn call_streaming_async_with_output_budget(
                 let started =
                     ProviderStep::MessageDelta("Mock release-marker stream started.".to_string());
                 on_step(&started);
-                while !release_marker.exists() {
-                    if !sleep_with_cancel(Duration::from_millis(10), cancel).await {
-                        return ProviderResponse {
-                            steps: vec![started],
-                            assistant_content: Some(
-                                "Mock release-marker stream started.".to_string(),
-                            ),
-                            assistant_reasoning: None,
-                            tool_calls: Vec::new(),
-                            usage: None,
-                        };
-                    }
+                // A crashed test cannot release the marker. Normal tests release
+                // it within their much shorter test deadlines.
+                if !wait_for_mock_release_marker(&release_marker, cancel, Duration::from_secs(120))
+                    .await
+                {
+                    return ProviderResponse {
+                        steps: vec![started],
+                        assistant_content: Some("Mock release-marker stream started.".to_string()),
+                        assistant_reasoning: None,
+                        tool_calls: Vec::new(),
+                        usage: None,
+                    };
                 }
                 let completed =
                     ProviderStep::MessageDelta("Mock release-marker stream completed.".to_string());
@@ -833,6 +833,23 @@ async fn call_streaming_async_with_output_budget(
             },
         },
     }
+}
+
+async fn wait_for_mock_release_marker(
+    path: &std::path::Path,
+    cancel: &CancelToken,
+    timeout: Duration,
+) -> bool {
+    tokio::time::timeout(timeout, async {
+        while !path.exists() {
+            if !sleep_with_cancel(Duration::from_millis(10), cancel).await {
+                return false;
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false)
 }
 
 async fn sleep_with_cancel(delay: Duration, cancel: &CancelToken) -> bool {
@@ -2959,6 +2976,20 @@ mod tests {
                 cache_tokens: 10,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn mock_stream_release_marker_stops_waiting_when_the_marker_is_never_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("missing");
+        let cancel = CancelToken::new();
+        let released = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_mock_release_marker(&marker, &cancel, Duration::from_millis(30)),
+        )
+        .await
+        .expect("mock stream did not stop waiting for a missing release marker");
+        assert!(!released, "a missing marker must not report release");
     }
 
     #[test]

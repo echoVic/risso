@@ -2,10 +2,7 @@ mod cli;
 
 fn main() {
     #[cfg(windows)]
-    if let Err(error) = orca_runtime::command::clear_current_process_std_handle_inheritance() {
-        eprintln!("risso: failed to isolate standard handles: {error}");
-        std::process::exit(1);
-    }
+    orca_runtime::command::clear_current_process_std_handle_inheritance();
 
     // Dropped by hand: `process::exit` runs no destructors, and the console
     // outlives this process.

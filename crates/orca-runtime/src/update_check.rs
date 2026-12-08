@@ -254,6 +254,10 @@ pub fn run_update(action: &UpdateAction) -> UpdateRunOutcome {
     run_update_command(action.command())
 }
 
+#[cfg(any(windows, test))]
+const WINDOWS_UPDATER_PROCESS_GROUP: orca_platform::process::WindowsProcessGroup =
+    orca_platform::process::WindowsProcessGroup::New;
+
 fn run_update_command(update_command: UpdateCommand) -> UpdateRunOutcome {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let broker = ExecutionBroker::with_backend(
@@ -270,7 +274,10 @@ fn run_update_command(update_command: UpdateCommand) -> UpdateRunOutcome {
         "update-check",
         cwd,
         CapabilitySet::read_only(),
-        std::array::from_fn(|_| orca_platform::process::ProcessStdio::Inherit),
+        orca_platform::process::DetachedProcessOptions {
+            streams: std::array::from_fn(|_| orca_platform::process::ProcessStdio::Inherit),
+            process_group: WINDOWS_UPDATER_PROCESS_GROUP,
+        },
     );
     #[cfg(not(windows))]
     let launched =
@@ -693,6 +700,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn windows_updater_uses_a_new_process_group() {
+        assert_eq!(
+            WINDOWS_UPDATER_PROCESS_GROUP.creation_flags(),
+            0x0000_0200,
+            "Windows installer must ignore Ctrl+C sent to the shell's process group",
+        );
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_updater_survives_launcher_exit() {
@@ -722,6 +738,9 @@ mod tests {
                 "update_check::tests::windows_updater_survives_launcher_exit",
             ])
             .env(MARKER_ENV, &marker)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .unwrap();
         assert!(status.success());

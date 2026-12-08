@@ -8,10 +8,8 @@ mod windows {
     use std::process::Command;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, INVALID_HANDLE_VALUE, STILL_ACTIVE,
-        SetHandleInformation, WAIT_OBJECT_0,
+        CloseHandle, HANDLE, INVALID_HANDLE_VALUE, STILL_ACTIVE, WAIT_OBJECT_0,
     };
-    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::System::Console::{COORD, HPCON};
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows_sys::Win32::System::Pipes::CreatePipe;
@@ -21,7 +19,7 @@ mod windows {
         STARTUPINFOW, TerminateProcess, WaitForSingleObject,
     };
 
-    use crate::process::{ProcessAttributeList, ProcessJob};
+    use crate::process::{ProcessAttributeList, ProcessJob, lock_windows_spawn};
 
     const INFINITE: u32 = 0xffff_ffff;
     const KERNEL32_DLL: &[u16] = &[
@@ -193,7 +191,8 @@ mod windows {
             ProcessJob::create_unassigned(job_name)?
         };
         let mut attributes = ProcessAttributeList::new(2)?;
-        attributes.set_pseudo_console(pty.console.raw())?;
+        // SAFETY: pty owns the pseudoconsole past the attribute list's lifetime.
+        unsafe { attributes.set_pseudo_console(pty.console.raw())? };
         attributes.set_job(process_job.raw_handle())?;
         let startup = STARTUPINFOEXW {
             StartupInfo: STARTUPINFOW {
@@ -211,6 +210,7 @@ mod windows {
         let cwd = command.get_current_dir().map(wide_path);
         let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let flags = CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
+        let spawn = lock_windows_spawn();
         if unsafe {
             CreateProcessW(
                 std::ptr::null(),
@@ -229,6 +229,7 @@ mod windows {
             return Err(io::Error::last_os_error());
         }
 
+        drop(spawn);
         let process = OwnedHandle::new(info.hProcess);
         let thread = OwnedHandle::new(info.hThread);
         drop(thread);
@@ -254,13 +255,6 @@ mod windows {
         fn new(cols: Option<u16>, rows: Option<u16>) -> io::Result<Self> {
             let (console_input, mut parent_input) = create_pipe_pair()?;
             let (mut parent_output, console_output) = create_pipe_pair()?;
-            for handle in [parent_input.raw(), parent_output.raw()] {
-                if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT as HANDLE_FLAGS, 0) }
-                    == 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-            }
             let console = PseudoConsole::new(console_input, console_output, cols, rows)?;
             Ok(Self {
                 console,
@@ -282,14 +276,9 @@ mod windows {
     }
 
     fn create_pipe_pair() -> io::Result<(OwnedHandle, OwnedHandle)> {
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: std::ptr::null_mut(),
-            bInheritHandle: 1,
-        };
         let mut read = std::ptr::null_mut();
         let mut write = std::ptr::null_mut();
-        if unsafe { CreatePipe(&mut read, &mut write, &attributes, 0) } == 0 {
+        if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) } == 0 {
             Err(io::Error::last_os_error())
         } else {
             Ok((OwnedHandle::new(read), OwnedHandle::new(write)))

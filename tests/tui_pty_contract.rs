@@ -4092,6 +4092,12 @@ fn tui_review_returns_from_the_editor_after_a_focus_report() {
     else {
         return;
     };
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "← Overview · Review",
+        "Review before editor",
+    );
     process.write(b"o\x1b[I").unwrap();
     assert_screen_shows(
         &process,
@@ -4099,8 +4105,10 @@ fn tui_review_returns_from_the_editor_after_a_focus_report() {
         "EDITOR READY",
         "editor owns the terminal",
     );
-    process.drain_output(&mut output);
-    output.clear();
+    assert!(
+        !reconstruct_screen(&output).contains("← Overview · Review"),
+        "the editor's main screen still shows stale Review content",
+    );
     process.write(b"\r").unwrap();
     assert_screen_shows(
         &process,

@@ -7,10 +7,13 @@ use std::os::windows::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::ptr::{null, null_mut};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use super::WindowsProcessGroup;
 
 use windows_sys::Win32::Foundation::{
-    DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-    SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Console::{
     GetStdHandle, HPCON, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
@@ -24,6 +27,14 @@ use windows_sys::Win32::System::Threading::{
     PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION, ResumeThread, STARTF_USESTDHANDLES,
     STARTUPINFOEXW, STARTUPINFOW, TerminateProcess, UpdateProcThreadAttribute, WaitForSingleObject,
 };
+
+/// Serializes the inheritable-handle window with other platform spawns. Std's
+/// own lock is private. Spawns outside this boundary can still inherit a native
+/// child's handles if they race that short window.
+pub fn lock_windows_spawn() -> MutexGuard<'static, ()> {
+    static SPAWN: Mutex<()> = Mutex::new(());
+    SPAWN.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Owns the attribute list and the storage for its handle arrays through CreateProcessW.
 pub struct ProcessAttributeList {
@@ -105,7 +116,10 @@ impl ProcessAttributeList {
         Ok(())
     }
 
-    pub fn set_pseudo_console(&mut self, console: HPCON) -> io::Result<()> {
+    /// # Safety
+    /// `console` must be a live pseudoconsole and remain valid until this
+    /// attribute list is dropped.
+    pub unsafe fn set_pseudo_console(&mut self, console: HPCON) -> io::Result<()> {
         // This attribute takes the HPCON itself, not the address of a handle.
         unsafe {
             self.update(
@@ -130,6 +144,20 @@ pub enum ProcessStdio {
     Null,
     Pipe,
     File(File),
+}
+
+pub struct DetachedProcessOptions {
+    pub streams: [ProcessStdio; 3],
+    pub process_group: WindowsProcessGroup,
+}
+
+impl From<[ProcessStdio; 3]> for DetachedProcessOptions {
+    fn from(streams: [ProcessStdio; 3]) -> Self {
+        Self {
+            streams,
+            process_group: WindowsProcessGroup::Inherit,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -183,14 +211,18 @@ impl ScopedChild {
 
 pub(super) fn spawn(
     command: &Command,
-    streams: [ProcessStdio; 3],
+    options: DetachedProcessOptions,
     job: Option<HANDLE>,
 ) -> io::Result<ScopedChild> {
     use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
 
     let cwd = command
         .get_current_dir()
-        .map(|dir| wide(dir.as_os_str()))
+        .map(|dir| {
+            wide(dir.as_os_str()).map(|path| {
+                super::windows_current_dir::normalize_windows_current_dir(path, is_absolute_exact)
+            })
+        })
         .transpose()?;
     let (program, mut line) = launch_command(command)?;
     for (key, value) in command.get_envs() {
@@ -200,70 +232,77 @@ pub(super) fn spawn(
         }
     }
     let environment = crate::terminal::environment_block(command);
-    let [stdin, stdout, stderr] = streams;
+    let [stdin, stdout, stderr] = options.streams;
     let (stdin, parent_stdin) = prepare_stream(stdin, STD_INPUT_HANDLE)?;
     let (stdout, parent_stdout) = prepare_stream(stdout, STD_OUTPUT_HANDLE)?;
     let (stderr, parent_stderr) = prepare_stream(stderr, STD_ERROR_HANDLE)?;
-    let raw = |handle: &Option<OwnedHandle>| {
-        handle
-            .as_ref()
-            .map_or(null_mut(), AsRawHandle::as_raw_handle)
+    let info = {
+        let _spawn = lock_windows_spawn();
+        let stdin = stdin.inherit()?;
+        let stdout = stdout.inherit()?;
+        let stderr = stderr.inherit()?;
+        let raw = |handle: &Option<OwnedHandle>| {
+            handle
+                .as_ref()
+                .map_or(null_mut(), AsRawHandle::as_raw_handle)
+        };
+        let [stdin_raw, stdout_raw, stderr_raw] = [&stdin, &stdout, &stderr].map(raw);
+        let handles: Vec<_> = [stdin_raw, stdout_raw, stderr_raw]
+            .into_iter()
+            .filter(|handle| !handle.is_null())
+            .collect();
+        let inherit = !handles.is_empty();
+        let mut attributes = if inherit {
+            let mut list = ProcessAttributeList::new(1)?;
+            list.set_handle_list(handles)?;
+            Some(list)
+        } else {
+            None
+        };
+        let mut startup = STARTUPINFOEXW {
+            StartupInfo: STARTUPINFOW {
+                cb: if inherit {
+                    size_of::<STARTUPINFOEXW>()
+                } else {
+                    size_of::<STARTUPINFOW>()
+                } as u32,
+                dwFlags: STARTF_USESTDHANDLES,
+                hStdInput: stdin_raw,
+                hStdOutput: stdout_raw,
+                hStdError: stderr_raw,
+                ..Default::default()
+            },
+            lpAttributeList: attributes
+                .as_mut()
+                .map_or(null_mut(), ProcessAttributeList::as_mut_ptr),
+        };
+        let mut info = PROCESS_INFORMATION::default();
+        let mut flags = CREATE_UNICODE_ENVIRONMENT | options.process_group.creation_flags();
+        if inherit {
+            flags |= EXTENDED_STARTUPINFO_PRESENT;
+        }
+        if job.is_some() {
+            flags |= CREATE_SUSPENDED;
+        }
+        if unsafe {
+            CreateProcessW(
+                program.as_ptr(),
+                line.as_mut_ptr(),
+                null(),
+                null(),
+                i32::from(inherit),
+                flags,
+                environment.as_ptr().cast(),
+                cwd.as_ref().map_or(null(), |path| path.as_ptr()),
+                &mut startup.StartupInfo,
+                &mut info,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        info
     };
-    let [stdin_raw, stdout_raw, stderr_raw] = [&stdin, &stdout, &stderr].map(raw);
-    let handles: Vec<_> = [stdin_raw, stdout_raw, stderr_raw]
-        .into_iter()
-        .filter(|handle| !handle.is_null())
-        .collect();
-    let inherit = !handles.is_empty();
-    let mut attributes = if inherit {
-        let mut list = ProcessAttributeList::new(1)?;
-        list.set_handle_list(handles)?;
-        Some(list)
-    } else {
-        None
-    };
-    let mut startup = STARTUPINFOEXW {
-        StartupInfo: STARTUPINFOW {
-            cb: if inherit {
-                size_of::<STARTUPINFOEXW>()
-            } else {
-                size_of::<STARTUPINFOW>()
-            } as u32,
-            dwFlags: STARTF_USESTDHANDLES,
-            hStdInput: stdin_raw,
-            hStdOutput: stdout_raw,
-            hStdError: stderr_raw,
-            ..Default::default()
-        },
-        lpAttributeList: attributes
-            .as_mut()
-            .map_or(null_mut(), ProcessAttributeList::as_mut_ptr),
-    };
-    let mut info = PROCESS_INFORMATION::default();
-    let mut flags = CREATE_UNICODE_ENVIRONMENT;
-    if inherit {
-        flags |= EXTENDED_STARTUPINFO_PRESENT;
-    }
-    if job.is_some() {
-        flags |= CREATE_SUSPENDED;
-    }
-    if unsafe {
-        CreateProcessW(
-            program.as_ptr(),
-            line.as_mut_ptr(),
-            null(),
-            null(),
-            i32::from(inherit),
-            flags,
-            environment.as_ptr().cast(),
-            cwd.as_ref().map_or(null(), |path| path.as_ptr()),
-            &mut startup.StartupInfo,
-            &mut info,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
     let thread = unsafe { OwnedHandle::from_raw_handle(info.hThread) };
     let mut child = ScopedChild {
         process: unsafe { OwnedHandle::from_raw_handle(info.hProcess) },
@@ -286,38 +325,44 @@ pub(super) fn spawn(
     Ok(child)
 }
 
-fn prepare_stream(
-    stream: ProcessStdio,
-    id: u32,
-) -> io::Result<(Option<OwnedHandle>, Option<File>)> {
+enum ChildStream {
+    Standard(u32),
+    Owned(OwnedHandle),
+}
+
+impl ChildStream {
+    fn inherit(&self) -> io::Result<Option<OwnedHandle>> {
+        let raw = match self {
+            Self::Standard(id) => unsafe { GetStdHandle(*id) },
+            Self::Owned(handle) => handle.as_raw_handle(),
+        };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return Ok(None);
+        }
+        let process = unsafe { GetCurrentProcess() };
+        let mut duplicate = null_mut();
+        if unsafe {
+            DuplicateHandle(
+                process,
+                raw,
+                process,
+                &mut duplicate,
+                0,
+                1,
+                DUPLICATE_SAME_ACCESS,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Some(unsafe { OwnedHandle::from_raw_handle(duplicate) }))
+    }
+}
+
+fn prepare_stream(stream: ProcessStdio, id: u32) -> io::Result<(ChildStream, Option<File>)> {
     let input = id == STD_INPUT_HANDLE;
     let handle = match stream {
-        ProcessStdio::Inherit => {
-            let handle = unsafe { GetStdHandle(id) };
-            if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-                return Ok((None, None));
-            }
-            let process = unsafe { GetCurrentProcess() };
-            let mut duplicate = null_mut();
-            if unsafe {
-                DuplicateHandle(
-                    process,
-                    handle,
-                    process,
-                    &mut duplicate,
-                    0,
-                    1,
-                    DUPLICATE_SAME_ACCESS,
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            return Ok((
-                Some(unsafe { OwnedHandle::from_raw_handle(duplicate) }),
-                None,
-            ));
-        }
+        ProcessStdio::Inherit => return Ok((ChildStream::Standard(id), None)),
         ProcessStdio::Null => OpenOptions::new()
             .read(input)
             .write(!input)
@@ -333,26 +378,22 @@ fn prepare_stream(
             let read = unsafe { OwnedHandle::from_raw_handle(read) };
             let write = unsafe { OwnedHandle::from_raw_handle(write) };
             let (child, parent) = if input { (read, write) } else { (write, read) };
-            set_inheritable(&child)?;
-            return Ok((Some(child), Some(File::from(parent))));
+            return Ok((ChildStream::Owned(child), Some(File::from(parent))));
         }
     };
-    set_inheritable(&handle)?;
-    Ok((Some(handle), None))
+    Ok((ChildStream::Owned(handle), None))
 }
 
-fn set_inheritable(handle: &OwnedHandle) -> io::Result<()> {
-    if unsafe {
-        SetHandleInformation(
-            handle.as_raw_handle(),
-            HANDLE_FLAG_INHERIT,
-            HANDLE_FLAG_INHERIT,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+fn is_absolute_exact(path: &[u16]) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::GetFullPathNameW;
+
+    let Ok(capacity) = u32::try_from(path.len()) else {
+        return false;
+    };
+    let mut normalized = vec![0; path.len()];
+    let len =
+        unsafe { GetFullPathNameW(path.as_ptr(), capacity, normalized.as_mut_ptr(), null_mut()) };
+    len != 0 && len as usize == path.len() - 1 && normalized == path
 }
 
 fn launch_command(command: &Command) -> io::Result<(Vec<u16>, Vec<u16>)> {

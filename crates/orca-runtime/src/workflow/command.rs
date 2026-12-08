@@ -1,8 +1,8 @@
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command as ProcessCommand;
-#[cfg(any(not(windows), test))]
+#[cfg(not(windows))]
 use std::process::Stdio;
 use std::time::SystemTime;
 
@@ -835,17 +835,17 @@ fn spawn_workflow_worker(
         return 1;
     }
 
-    let stdout = match child.stdout.take() {
+    let mut stdout = match child.stdout.take() {
         Some(stdout) => stdout,
         None => {
             eprintln!("risso: workflow worker did not expose stdout");
             return 1;
         }
     };
-    let mut reader = BufReader::new(stdout);
-    let mut first_line = String::new();
-    match reader.read_line(&mut first_line) {
-        Ok(0) => {
+    match orca_platform::process::read_child_pipe_line(&mut stdout, || {
+        Ok(child.try_wait()?.is_some())
+    }) {
+        Ok(line) if line.is_empty() => {
             let status = child.wait().ok();
             // The worker's own stderr is the only place the real cause appears (missing
             // script, unreadable config, no node, …); quote it instead of a bare message.
@@ -870,7 +870,7 @@ fn spawn_workflow_worker(
             );
             1
         }
-        Ok(_) => {
+        Ok(first_line) => {
             print!("{}", first_line);
             0
         }
