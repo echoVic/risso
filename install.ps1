@@ -215,7 +215,7 @@ try {
         if ($env:RISSO_NO_ORCA_ALIAS -ne "1") {
             Install-OrcaBinary $installPath (Join-Path $InstallDir "orca.exe") -Alias
         } else {
-            $oldOrca = Get-Command orca.exe -CommandType Application -ErrorAction SilentlyContinue
+            $oldOrca = Get-Command orca -CommandType Application -ErrorAction SilentlyContinue
             if ($oldOrca -and ((& $oldOrca.Source --version 2>$null) -match '^orca 0\.5\.')) {
                 Write-Host "Alias disabled: $($oldOrca.Source) still runs Orca 0.5.x."
             }
