@@ -13,8 +13,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import expected  # noqa: E402
 
 
-def checkout(files: dict[str, str]) -> Path:
-    root = Path(tempfile.mkdtemp(prefix="code-mode-expected-"))
+def checkout(test: unittest.TestCase, files: dict[str, str]) -> Path:
+    directory = tempfile.TemporaryDirectory(prefix="code-mode-expected-")
+    test.addCleanup(directory.cleanup)
+    root = Path(directory.name)
     for name, text in files.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -24,7 +26,7 @@ def checkout(files: dict[str, str]) -> Path:
 
 class UserTrustedLaunches(unittest.TestCase):
     def setUp(self):
-        self.root = checkout({
+        self.root = checkout(self, {
             "crates/orca-runtime/src/hooks.rs": "broker.launch_user_trusted(a);",
             "crates/orca-runtime/src/workflow/host.rs":
                 "x.launch_user_trusted(a); y.launch_user_trusted(b);",
@@ -73,7 +75,7 @@ class UserTrustedLaunches(unittest.TestCase):
 
 class WorkflowEvents(unittest.TestCase):
     def setUp(self):
-        self.root = checkout({
+        self.root = checkout(self, {
             "crates/orca-core/src/event_schema.rs": """
                 #[serde(rename = "workflow.started")] Started,
                 #[serde(rename = "workflow.phase.completed")] PhaseCompleted,
@@ -117,7 +119,7 @@ class WorkflowEvents(unittest.TestCase):
 
     def test_a_missing_schema_file_is_an_error(self):
         with self.assertRaises(OSError):
-            expected.is_right("workflow-events", "", checkout({}))
+            expected.is_right("workflow-events", "", checkout(self, {}))
 
     PROSE = ("Found them: 2 `EventType` serde renames "
              "(`crates/orca-core/src/event_schema.rs:226-253`). "
@@ -152,7 +154,7 @@ class WorkflowEvents(unittest.TestCase):
 
 class NetworkTools(unittest.TestCase):
     def setUp(self):
-        self.root = checkout({
+        self.root = checkout(self, {
             "crates/orca-tools/src/registry.rs": """
                 registry.register(BuiltinTool::new(builtin_spec(
                     "read_file", "Read.", json!({}), CapabilitySet::read_only_fs(),
@@ -194,7 +196,7 @@ class NetworkTools(unittest.TestCase):
 
 class LargestTestFiles(unittest.TestCase):
     def setUp(self):
-        self.root = checkout({
+        self.root = checkout(self, {
             f"tests/t{count}.rs": "#[test]\nfn x() {}\n" * count for count in (9, 7, 5, 4, 3, 1)
         })
 
@@ -213,7 +215,7 @@ class LargestTestFiles(unittest.TestCase):
 
 class CredentialScrubSites(unittest.TestCase):
     def setUp(self):
-        self.root = checkout({
+        self.root = checkout(self, {
             "crates/orca-platform/src/process.rs":
                 "pub fn remove_credential_env(c: &mut Command) {}\nfn t() { remove_credential_env(&mut c); }",
             "crates/orca-tools/src/bash.rs": "process::remove_credential_env(&mut command);",
@@ -256,7 +258,7 @@ class EmptyAnswer(unittest.TestCase):
     a checkout that lacks them is an error."""
 
     def setUp(self):
-        self.root = checkout({
+        self.root = checkout(self, {
             "crates/orca-runtime/src/hooks.rs": "x.launch_user_trusted(a);",
             "crates/orca-core/src/event_schema.rs": '#[serde(rename = "workflow.started")] Started,',
             "crates/orca-tools/src/registry.rs":
@@ -271,7 +273,7 @@ class EmptyAnswer(unittest.TestCase):
                 self.assertFalse(expected.is_right(task, "", self.root))
 
     def test_a_checkout_without_the_files_raises(self):
-        empty = checkout({})
+        empty = checkout(self, {})
         for task in expected.CHECKS:
             with self.subTest(task=task):
                 with self.assertRaises(Exception):
