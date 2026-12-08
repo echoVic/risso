@@ -8,7 +8,7 @@ test("the PowerShell installer accepts every Windows updater argument", () => {
   const updater = read("crates/orca-runtime/src/update_check.rs");
   const start = updater.indexOf("fn windows_standalone_update_command(");
   assert.ok(start >= 0, "could not find the Windows standalone updater");
-  const windowsUpdater = updater.slice(start);
+  const windowsUpdater = updater.slice(start).replace(/[ \t]*\\[ \t]*\r?\n[ \t]*/g, " ");
   const invocation = windowsUpdater.match(/-OutFile \$tmp; & \$tmp([^;]+);/);
   assert.ok(invocation, "could not find the updater command after & $tmp");
   const command = invocation[1].replace(/\{(\w+)\}/g, (_, name) => {
