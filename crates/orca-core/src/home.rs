@@ -507,6 +507,7 @@ mod tests {
         for current in risso_shapes {
             for old in legacy_shapes.clone() {
                 let account = tempfile::tempdir().unwrap();
+                #[cfg(unix)]
                 let external = tempfile::tempdir().unwrap();
                 let risso = account.path().join(".risso");
                 let orca = account.path().join(".orca");
