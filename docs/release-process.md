@@ -80,12 +80,14 @@ days off to `WEEKDAY_HOLIDAYS`.
 
 ### 5. Update the website
 
-Edit `site/src/shared.ts`:
-- Set `releaseVersion` to `"vX.Y.Z"`
-- Add a new entry at the top of the `releases` array
-
-Edit `site/src/changelog/Changelog.tsx`:
-- Add a `"vX.Y.Z": "..."` entry at the top of **both** the English and Chinese `summaries` objects
+- In `site/src/shared.ts`, set `releaseVersion` to `"vX.Y.Z"`. Add the entry
+  at the top of `releases`, or update it if it already exists, and set its
+  `date` to the actual release date during release prep.
+- In `site/src/changelog/Changelog.tsx`, add or update the `"vX.Y.Z": "..."`
+  entry in both the English and Chinese `summaries` objects.
+- Update the release metadata in these files.
+  - In `site/public/sitemap.xml`, set the `<lastmod>` values to the release date.
+  - In `site/index.html`, set `SoftwareApplication.softwareVersion` to `X.Y.Z`.
 
 Verify the site builds:
 
@@ -97,7 +99,7 @@ npm --prefix site run check:seo
 Commit:
 
 ```sh
-git add site/src/shared.ts site/src/changelog/Changelog.tsx
+git add site/src/shared.ts site/src/changelog/Changelog.tsx site/public/sitemap.xml site/index.html
 git commit -m "chore(site): add vX.Y.Z to changelog and release list"
 ```
 
@@ -108,6 +110,43 @@ git push -u origin <release-branch>
 # open the pull request, wait for required Linux and Windows checks, then merge
 git switch main
 git pull --ff-only origin main
+```
+
+#### Run the live DeepSeek checks manually before tagging
+
+Run these commands from the release checkout on macOS or Linux with Node.js,
+Cargo, Python 3 for the TUI PTY, and a DeepSeek API key with credit. The harnesses
+look for `RISSO_API_KEY`, `ORCA_API_KEY`, then `DEEPSEEK_API_KEY`, followed by
+`DEEPSEEK_API_KEY` in the resolved Risso home's `auth.json`. Use a live credential
+and clear `ORCA_RELEASE_FAKE_SCENARIO` before running the checks.
+
+Build the release binary once. Each harness uses that binary and makes billed
+requests. The e2e harness also runs
+`cargo run -p orca-provider --example summary_render_realapi`,
+`cargo run -p orca-provider --example vision_realapi`, and
+`cargo run -p orca-runtime --example goal_mode_realapi -- --max-budget 0.02`
+in temporary homes. The e2e run covers all three, so skip separate runs. If you
+run one on its own, create a directory with `mktemp -d`, set `RISSO_HOME` and
+`ORCA_HOME` to that directory for the command, and pass the key as an environment
+variable such as `RISSO_API_KEY`.
+
+```sh
+cargo build --release --locked --bin risso
+risso_bin="$PWD/target/release/risso"
+node scripts/release/real-api-e2e.mjs --skip-build --orca-bin "$risso_bin"
+node scripts/release/real-api-acp-daemon.mjs "$risso_bin"
+node scripts/release/real-api-acp-surface.mjs --bin "$risso_bin"
+node scripts/release/real-api-custom-agent.mjs "$risso_bin"
+node scripts/release/real-api-server-approval-recovery.mjs --bin "$risso_bin"
+node scripts/release/real-api-tui-approval-recovery.mjs --bin "$risso_bin"
+```
+
+Record the results for the release SHA and resolve any failures before creating
+the tag. Run the published-artifact checks in step 8 after CI publishes.
+
+#### Create and push the release tag
+
+```sh
 git tag -a vX.Y.Z --cleanup=verbatim -F docs/releases/vX.Y.Z.md
 git push origin vX.Y.Z
 ```
@@ -145,10 +184,13 @@ gh run list --repo echoVic/risso --limit 5
 ```sh
 node scripts/release/verify-published.mjs \
   --version X.Y.Z \
-  --repo echoVic/risso \
-  --package @blade-ai/risso \
-  --bin risso
+  --repo echoVic/risso
 ```
+
+The script checks both npm names, `@blade-ai/risso` and `@blade-ai/orca`.
+Run `node scripts/release/verify-public-real-api.mjs --version X.Y.Z` against
+the published build as the post-publish real-API check. It uses the same
+credential lookup described above.
 
 npm can take over ten minutes to serve a new version everywhere, so the
 checks retry for up to 15 minutes. To rerun the release's checks without

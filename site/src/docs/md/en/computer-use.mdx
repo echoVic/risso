@@ -24,7 +24,7 @@ replace Accessibility permission.
 
 Before Risso first observes or operates an app, it asks for approval, unless a
 permission rule already decides the call or the session is in `full-auto` (see
-[Approval modes](#approval-modes)). The panel offers:
+[Approval modes](#computer-use/approval-modes)). The panel offers:
 
 - `1` **Allow once**: run this call; later calls ask again.
 - `2` **Allow this app this session**: skip approval for this app until you quit.
@@ -60,7 +60,7 @@ and neither does `full-auto`. Patterned allow rules, including exact app ids,
 wildcards such as `*`, and an explicit `#secure` target, also leave this check
 in place. Only a whole-tool allow rule for `computer`,
 without a `pattern`, preapproves it for apps that do not run commands. A matching deny rule still takes
-precedence; see [permission rules](approval-modes.md#permission-rules). Outside
+precedence; see [permission rules](#approval-modes/permission-rules). Outside
 `full-auto`, no allow rule preapproves password entry in your existing windows.
 In `full-auto`, it uses the ordinary `bundle#secure` target, which the
 whole-tool rule can preapprove for apps that do not run commands. Window deny

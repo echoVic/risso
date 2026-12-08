@@ -14,7 +14,7 @@ The Risso home is written as `<home>` throughout these docs. Risso chooses it in
 3. `~/.orca` while it resolves to a directory other than Risso’s compatibility link.
 4. `~/.risso` otherwise.
 
-A blank home override uses the account default in steps 2–4.
+A blank home override uses the account default in steps 2–4. See [Migrating from Orca](#quickstart/migrating-from-orca) to move an existing home.
 
 The user configuration is `<home>/config.toml` and the local auth file is `<home>/auth.json`. In a trusted workspace, Risso looks for `.risso/config.toml`
 first, then `.orca/config.toml`. Project configuration may tune
@@ -80,7 +80,7 @@ output = 1.5
 ```
 
 A `[models."<name>".pricing]` table needs all three prices and applies at every
-hour. See [Models](models.md#cost-estimates) for how estimates are made.
+hour. See [Models](#models/cost-estimates) for how estimates are made.
 
 ## Computer use (macOS)
 
@@ -96,7 +96,7 @@ foreground_fallback = false
 `foreground_fallback` defaults to `true`: actions that need the foreground
 briefly switch to the target app and then restore the previous app and pointer.
 Set it to `false` to refuse those actions, including all Command shortcuts.
-See [Computer Use](computer-use.md) for system permissions, app and window
+See [Computer Use](#computer-use) for system permissions, app and window
 approval, and disabling the tool with a deny rule.
 
 ## File checkpoints (`/rewind`)
@@ -146,7 +146,7 @@ deny and prompt rules apply to password entry in that window outside
 whole-tool `computer` allow rule can preapprove for apps that do not run
 commands. Window deny and prompt rules do not apply there; app deny and prompt
 rules still apply. See
-[Approval modes](approval-modes.md#permission-rules) for matching and the
+[Approval modes](#approval-modes/permission-rules) for matching and the
 command-running-app and secure-input exceptions.
 
 ## Subagents
@@ -206,7 +206,7 @@ The local auth file can contain a JSON object with a `DEEPSEEK_API_KEY` member:
 Do not commit credentials. `risso doctor --format json` reports credential
 presence and source only; it never emits the credential value.
 
-The shells and commands the agent runs never inherit `RISSO_API_KEY`,
+The shells and commands the agent runs never inherit `RISSO_API_KEY` (or `ORCA_API_KEY`),
 `DEEPSEEK_API_KEY` or `BRAVE_SEARCH_API_KEY`, so a command that prints its
 environment cannot reveal them. If your own project's tests read one of these
 variables, give them the value another way, such as a project `.env` file or a

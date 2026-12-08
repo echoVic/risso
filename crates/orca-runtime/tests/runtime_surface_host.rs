@@ -163,6 +163,7 @@ fn explicit_history_disabled_one_shot_starts_an_ephemeral_typed_surface() {
             .env(EPHEMERAL_CONFIG_CHILD_ENV, "1")
             .env(EPHEMERAL_CONFIG_CWD_ENV, cwd.path())
             .env("ORCA_HOME", home.path())
+            .env(test_home_guard::FIXTURE_HOME, home.path())
             .env_remove("RISSO_HOME")
             .env_remove("RISSO_INVOKED_AS")
             .env_remove("RISSO_NPM_BRIDGE")
@@ -952,7 +953,10 @@ fn typed_workflow_launch_untrusted_workspace_preserves_trust_advice() {
         SurfaceMutationErrorCode::UnknownWorkflow
     );
     assert!(error.error().message.as_str().contains("not trusted"));
-    assert!(error.error().message.as_str().contains("risso trust add"));
+    assert!(error.error().message.as_str().contains(&format!(
+        "{} trust add",
+        orca_core::brand::launched_command_name()
+    )));
     assert_eq!(error.error().winning_request_id, None);
     assert_eq!(error.error().current_revision, None);
     WorkflowLaunchFixture::assert_nothing_launched(&before, &fixture.snapshot());
@@ -1654,6 +1658,8 @@ fn cold_owner_takeover_reconciles_crashed_workflow_task_and_operation() {
         .arg("typed_workflow_crash_fixture")
         .arg("--nocapture")
         .env("ORCA_WORKFLOW_CRASH_FIXTURE", "1")
+        .env("ORCA_HOME", home.path())
+        .env(test_home_guard::FIXTURE_HOME, home.path())
         .env("ORCA_WORKFLOW_CRASH_HOME", home.path())
         .env("ORCA_WORKFLOW_CRASH_CWD", cwd.path())
         .env("ORCA_WORKFLOW_CRASH_OUTPUT", &fixture_output)
@@ -1751,6 +1757,8 @@ fn cold_owner_takeover_settles_workflow_when_task_exists_but_run_state_is_missin
         .arg("typed_workflow_crash_fixture")
         .arg("--nocapture")
         .env("ORCA_WORKFLOW_CRASH_FIXTURE", "1")
+        .env("ORCA_HOME", home.path())
+        .env(test_home_guard::FIXTURE_HOME, home.path())
         .env("ORCA_WORKFLOW_CRASH_HOME", home.path())
         .env("ORCA_WORKFLOW_CRASH_CWD", cwd.path())
         .env("ORCA_WORKFLOW_CRASH_OUTPUT", &fixture_output)
@@ -1872,6 +1880,8 @@ fn cold_owner_takeover_preserves_durable_workflow_success_before_projection() {
             .arg("--nocapture")
             .env("ORCA_WORKFLOW_CRASH_FIXTURE", "1")
             .env("ORCA_WORKFLOW_HOLD_FIXTURE", "1")
+            .env("ORCA_HOME", home.path())
+            .env(test_home_guard::FIXTURE_HOME, home.path())
             .env("ORCA_WORKFLOW_CRASH_HOME", home.path())
             .env("ORCA_WORKFLOW_CRASH_CWD", cwd.path())
             .env("ORCA_WORKFLOW_CRASH_OUTPUT", &fixture_output)
@@ -2017,6 +2027,8 @@ fn workflow_launch_replay_uses_surface_identity_when_activation_store_is_missing
             .arg("--nocapture")
             .env("ORCA_WORKFLOW_CRASH_FIXTURE", "1")
             .env("ORCA_WORKFLOW_HOLD_FIXTURE", "1")
+            .env("ORCA_HOME", home.path())
+            .env(test_home_guard::FIXTURE_HOME, home.path())
             .env("ORCA_WORKFLOW_CRASH_HOME", home.path())
             .env("ORCA_WORKFLOW_CRASH_CWD", cwd.path())
             .env("ORCA_WORKFLOW_CRASH_OUTPUT", &fixture_output)
@@ -2211,8 +2223,8 @@ impl Drop for HeldFixture {
 
 /// Leave a child of this process between fork and exec, as the owner's own
 /// launch of the workflow host can be at the moment the owner is killed. Until
-/// it execs, that child shares every descriptor of this process, including the
-/// lock behind the surface owner lease (issue #119). Returns once it exists.
+/// it execs, that child holds the lock behind the surface owner lease
+/// (issue #119). Its stdout and stderr are separate from the test capture.
 #[cfg(unix)]
 fn leave_a_child_between_fork_and_exec() {
     use std::io::Read;
@@ -2221,6 +2233,9 @@ fn leave_a_child_between_fork_and_exec() {
 
     let (mut forked, signal) = std::io::pipe().expect("fork signal pipe");
     let mut child = Command::new("true");
+    child
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     // SAFETY: write and sleep are async-signal-safe, and the pipe stays open
     // in the forked child until it execs.
     unsafe {
@@ -2333,3 +2348,6 @@ fn directory_tree_has_files(path: &std::path::Path) -> bool {
         path.is_file() || (path.is_dir() && directory_tree_has_files(&path))
     })
 }
+
+#[path = "../src/test_home_guard.rs"]
+mod test_home_guard;

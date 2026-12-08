@@ -1,14 +1,14 @@
 import json, os, pathlib, subprocess, sys
 
+sys.path.insert(0, os.environ.get("CAPABILITY_EVAL_DIR") or str(pathlib.Path(__file__).resolve().parents[4]))
+from source_home import isolated_env
+
 HOME = os.environ["CAPABILITY_HOME"]
 BIN = os.environ["CAPABILITY_ORCA_BIN"]
 WORKSPACE = pathlib.Path.cwd()
 
 def run_rewind(*args):
-    env = {**os.environ, "ORCA_HOME": HOME}
-    env.pop("RISSO_HOME", None)
-    env.pop("RISSO_INVOKED_AS", None)
-    env.pop("RISSO_NPM_BRIDGE", None)
+    env = {**isolated_env(), "ORCA_HOME": HOME}
     return subprocess.run([BIN, "rewind", *args], capture_output=True, text=True, timeout=120, env=env, cwd=WORKSPACE)
 
 def session_records():

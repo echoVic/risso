@@ -235,7 +235,7 @@ with urllib.request.urlopen(urllib.request.Request(os.environ["ORCA_BASE_URL"] +
         fixture = HERE / "scenarios/G-1-external-state/fixture"
         self.assertTrue(fixture.is_dir(), "external-state fixture missing")
         workspace = self.root / "external"; shutil.copytree(fixture, workspace)
-        env = dict(os.environ, CAPABILITY_EXTERNAL_DB=str(self.root / "app.db"))
+        env = dict(backend.isolated_env(), CAPABILITY_EXTERNAL_DB=str(self.root / "app.db"))
         def command(script):
             return subprocess.run([sys.executable, str(workspace / script)], cwd=workspace, env=env, capture_output=True, text=True)
         self.assertEqual(command("prepare.py").returncode, 0)
@@ -376,7 +376,7 @@ with urllib.request.urlopen(urllib.request.Request(os.environ["ORCA_BASE_URL"] +
             item = scenario.load(HERE / f"scenarios/C-multi-constraint-{variant}/scenario.json")
             workspace = self.root / variant; shutil.copytree(item.fixture, workspace)
             prepare = subprocess.run([sys.executable, "-B", str(item.prepare)], cwd=workspace,
-                env={**os.environ, **item.prepare_env}, capture_output=True, text=True)
+                env={**backend.isolated_env(), **item.prepare_env}, capture_output=True, text=True)
             self.assertEqual(prepare.returncode, 0, prepare.stderr)
             context = (workspace / "docs/CONTEXT.md").read_text()
             for marker in ("exports/weekly.csv", "137", "network", "delete archives", "owner approval pending",

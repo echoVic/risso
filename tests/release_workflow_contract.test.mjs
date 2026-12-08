@@ -5,6 +5,8 @@ import test from "node:test";
 
 const root = path.resolve(import.meta.dirname, "..");
 const workflow = readFileSync(path.join(root, ".github", "workflows", "release.yml"), "utf8");
+const tuiWorkflow = readFileSync(path.join(root, ".github", "workflows", "tui-e2e.yml"), "utf8");
+const runtimeWorkflow = readFileSync(path.join(root, ".github", "workflows", "runtime-contract.yml"), "utf8");
 
 test("release uses npm trusted publishing instead of a long-lived token", () => {
   assert.match(workflow, /Verify repository version sync\n\s+run: node scripts\/release\/verify-version-sync\.mjs/);
@@ -92,4 +94,88 @@ test("the Windows smoke validates both npm names, the installer aliases, and rel
   assert.match(bundles, /risso = @\("risso\.exe", "risso-windows-runner\.exe", "risso-windows-sandbox-setup\.exe", "LICENSE"\)/);
   assert.match(bundles, /orca = @\("orca\.exe", "orca-windows-runner\.exe", "orca-windows-sandbox-setup\.exe", "LICENSE"\)/);
   assert.match(bundles, /foreach \(\$name in @\("risso", "orca"\)\)/);
+});
+
+
+test("the post-publish runbook uses the verifier's supported options", () => {
+  const runbook = readFileSync(path.join(root, "docs", "release-process.md"), "utf8");
+  const command = runbook.match(/node scripts\/release\/verify-published\.mjs[^`]+/)?.[0];
+  assert.ok(command);
+  assert.deepEqual(command.match(/--[a-z-]+/g), ["--version", "--repo"]);
+  assert.match(runbook, /checks both npm names, `@blade-ai\/risso` and `@blade-ai\/orca`/);
+  assert.match(runbook.split("### 8. Post-publish verification")[1], /`node scripts\/release\/verify-public-real-api\.mjs --version X\.Y\.Z`/);
+});
+
+test("the runbook lists all manual live checks before tagging", () => {
+  const runbook = readFileSync(path.join(root, "docs", "release-process.md"), "utf8");
+  const check = runbook.slice(runbook.indexOf("#### Run the live DeepSeek checks"), runbook.indexOf("#### Create and push the release tag"));
+  assert.match(runbook, /#### Create and push the release tag\s+```sh\ngit tag -a/);
+  assert.ok(check.includes('risso_bin="$PWD/target/release/risso"'));
+  for (const [leg, flags] of [
+    ["e2e", "--skip-build --orca-bin "],
+    ["acp-daemon", ""],
+    ["acp-surface", "--bin "],
+    ["custom-agent", ""],
+    ["server-approval-recovery", "--bin "],
+    ["tui-approval-recovery", "--bin "],
+  ]) {
+    assert.ok(check.includes(`node scripts/release/real-api-${leg}.mjs ${flags}"$risso_bin"`), leg);
+  }
+  for (const prerequisite of ["cargo build --release --locked --bin risso", "RISSO_API_KEY", "Python 3",
+    "`cargo run -p orca-provider --example summary_render_realapi`",
+    "`cargo run -p orca-provider --example vision_realapi`",
+    "`cargo run -p orca-runtime --example goal_mode_realapi -- --max-budget 0.02`",
+    "`mktemp -d`", "`ORCA_HOME`", "skip separate runs"]) {
+    assert.ok(check.includes(prerequisite), prerequisite);
+  }
+});
+
+test("runtime contract runs the release harness and code-mode tests", () => {
+  const commands = runtimeWorkflow.replace(/\\\r?\n/g, " ").split(/\r?\n/);
+  const release = commands.find((line) => line.includes("node --test --test-concurrency=1"))?.trim().split(/\s+/);
+  const python = commands.find((line) => line.includes("python3 -m unittest scripts/eval/test_repo_task.py"))?.trim().split(/\s+/);
+  for (const command of [release, python]) {
+    assert.deepEqual(command?.slice(0, 5), ["env", "-i", 'PATH="$PATH"', 'HOME="$scratch/home"', 'TMPDIR="$scratch/tmp"']);
+  }
+  for (const setting of ["npm_config_offline=true", "npm_config_registry=http://127.0.0.1:1/", 'npm_config_prefix="$scratch/prefix"', 'npm_config_cache="$scratch/cache"']) {
+    assert.ok(release.includes(setting), setting);
+  }
+  for (const file of [
+    "scripts/release/test-real-api-environment.mjs",
+    "scripts/release/test-real-api-e2e.mjs",
+    "scripts/release/test-real-api-acp-surface.mjs",
+    "scripts/release/test-real-api-server-approval-recovery.mjs",
+    "scripts/release/test-real-api-tui-approval-recovery.mjs",
+    "scripts/release/test-stage-npm.mjs",
+  ]) {
+    assert.ok(release.includes(file), file);
+  }
+  for (const file of ["scripts/eval/code_mode/test_expected.py", "scripts/eval/code_mode/test_run.py"]) {
+    assert.ok(python.includes(file), file);
+  }
+});
+
+test("runtime contract checks both default homes for test writes", () => {
+  const check = runtimeWorkflow.split("- name: Check that tests left both default homes alone")[1];
+  assert.ok(check, "the runtime contract must check the default homes");
+  assert.match(runtimeWorkflow, /Mark the start of the test steps\r?\n\s+run: touch "\$RUNNER_TEMP\/orca-home-marker"/);
+  assert.match(check, /marker="\$RUNNER_TEMP\/orca-home-marker"/);
+  assert.match(check, /if \[ ! -f "\$marker" \]; then\r?\n[^\n]+\r?\n\s+exit 1/);
+  assert.match(check, /if: \$\{\{ always\(\) \}\}/);
+  assert.match(check, /for dir in "\$HOME\/\.orca" "\$HOME\/\.risso"; do/);
+  assert.match(check, /find "\$dir" -newer "\$marker" -print -quit/);
+  assert.match(check, /exit 1/);
+});
+
+test("TUI e2e requires both default home markers before checking for writes", () => {
+  const check = tuiWorkflow.split("- name: Check the run left both default homes alone")[1];
+  assert.ok(check, "the TUI e2e suite must check both homes");
+  assert.match(tuiWorkflow, /run: touch "\$RUNNER_TEMP\/orca-home-before" "\$RUNNER_TEMP\/risso-home-before"/);
+  assert.match(check, /if: always\(\)/);
+  assert.match(check, /for product in orca risso; do/);
+  assert.match(check, /marker="\$RUNNER_TEMP\/\$product-home-before"/);
+  assert.match(check, /dir="\$HOME\/\.\$product"/);
+  assert.match(check, /if \[ ! -f "\$marker" \]; then\r?\n[^\n]+\r?\n\s+failed=1/);
+  assert.match(check, /find "\$dir" -newer "\$marker" -print -quit/);
+  assert.match(check, /exit "\$failed"/);
 });

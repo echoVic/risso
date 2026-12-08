@@ -3322,6 +3322,7 @@ mod tests {
         assert!(!second_in_process);
 
         let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_remove("ORCA_HOME")
             .args([
                 "--exact",
                 "goal_actor::tests::goal_runtime_lease_child_probe",

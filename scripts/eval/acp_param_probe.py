@@ -30,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 
 def free_port() -> int:
@@ -124,16 +125,12 @@ def main() -> int:
     provider = mock_provider.serve(port, str(out_dir / "provider-requests.jsonl"))
     home, work = tempfile.mkdtemp(prefix="orca-acp-home-"), tempfile.mkdtemp(prefix="orca-acp-work-")
     sock = str(Path(home) / "acp" / "daemon.sock")
-    env = dict(os.environ)
+    env = isolated_env()
     env.update({
         "ORCA_HOME": home,
         "ORCA_API_KEY": "acp-param-probe",
         "ORCA_BASE_URL": f"http://127.0.0.1:{port}",
     })
-    env.pop("RISSO_HOME", None)
-    env.pop("RISSO_INVOKED_AS", None)
-    env.pop("RISSO_NPM_BRIDGE", None)
-    env.pop("DEEPSEEK_API_KEY", None)
 
     checks: list[tuple[str, bool, str, str]] = []
     results: list[dict] = []

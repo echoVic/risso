@@ -87,6 +87,14 @@ impl ProcessJob {
         Ok((child, Self { platform }))
     }
 
+    /// Creates the Windows runner's unnamed job after the runtime has already
+    /// authorized the launch and handed the request to the helper.
+    #[cfg(windows)]
+    pub fn spawn_unnamed_runner_child(command: &mut Command) -> io::Result<(Child, Self)> {
+        let (child, platform) = platform::ProcessJob::spawn(command, None)?;
+        Ok((child, Self { platform }))
+    }
+
     /// Attaches an existing process to a new boundary.
     ///
     /// This cannot contain code that ran before assignment. Prefer [`Self::spawn`]
@@ -143,13 +151,32 @@ pub const CREDENTIAL_ENV_VARS: [&str; 4] = [
     "BRAVE_SEARCH_API_KEY",
 ];
 
-/// Removes Orca's credentials from `command`'s environment, whether inherited
-/// or already set on it: agent shells and Orca's helpers never need them. A
-/// caller that does mean to pass one sets it after this call.
+/// Removes Orca's credentials and launch markers from a user-tool command.
+/// A caller that means to pass a credential sets it after this call.
 pub fn remove_credential_env(command: &mut Command) {
     for name in CREDENTIAL_ENV_VARS {
         command.env_remove(name);
     }
+    remove_launch_marker_env(command);
+}
+
+const LAUNCH_MARKER_ENV_VARS: [&str; 4] = [
+    "RISSO_INVOKED_AS",
+    "RISSO_NPM_BRIDGE",
+    "RISSO_MANAGED_BY_NPM",
+    "ORCA_MANAGED_BY_NPM",
+];
+
+pub fn remove_launch_marker_env(command: &mut Command) {
+    for name in LAUNCH_MARKER_ENV_VARS {
+        command.env_remove(name);
+    }
+}
+
+pub fn is_launch_marker_env(name: &std::ffi::OsStr) -> bool {
+    LAUNCH_MARKER_ENV_VARS
+        .iter()
+        .any(|marker| name.eq_ignore_ascii_case(marker))
 }
 
 /// Whether `name` is one of Orca's credential variables. Matching ignores

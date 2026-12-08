@@ -3731,6 +3731,7 @@ mod tests {
 
     fn spawn_append_probe(path: &Path, worker: u64, count: u64) -> Child {
         Command::new(std::env::current_exe().expect("test executable"))
+            .env_remove("ORCA_HOME")
             .args([
                 "--exact",
                 "thread_store::writer::tests::thread_store_append_probe_child",

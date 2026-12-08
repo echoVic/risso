@@ -32423,6 +32423,7 @@ mod tests {
                     .arg("--test-threads=1")
                     .env(SUSPENDED_OPERATION_RECOVERY_CHILD_ENV, phase)
                     .env("ORCA_HOME", home.path())
+                    .env(crate::test_home_guard::FIXTURE_HOME, home.path())
                     .env_remove("RISSO_HOME")
                     .env_remove("RISSO_INVOKED_AS")
                     .env_remove("RISSO_NPM_BRIDGE")
@@ -32813,6 +32814,7 @@ mod tests {
                 .arg("--test-threads=1")
                 .env(BACKGROUND_PROVIDER_RECOVERY_CHILD_ENV, phase)
                 .env("ORCA_HOME", home.path())
+                .env(crate::test_home_guard::FIXTURE_HOME, home.path())
                 .env_remove("RISSO_HOME")
                 .env_remove("RISSO_INVOKED_AS")
                 .env_remove("RISSO_NPM_BRIDGE")
@@ -33529,6 +33531,7 @@ mod tests {
                     .arg("--test-threads=1")
                     .env(DURABLE_PROVIDER_OUTCOME_RECOVERY_CHILD_ENV, &phase)
                     .env("ORCA_HOME", home.path())
+                    .env(crate::test_home_guard::FIXTURE_HOME, home.path())
                     .env_remove("RISSO_HOME")
                     .env_remove("RISSO_INVOKED_AS")
                     .env_remove("RISSO_NPM_BRIDGE")
@@ -35391,6 +35394,7 @@ mod tests {
                 "foreground typed provider task",
             )
             .expect("start typed task foreground thread");
+        let release = ReleaseMarker(cwd.path().join("release-provider"));
         let surface = thread.surface();
         let attachment = fresh_surface_attachment_with_capabilities(
             &surface,
@@ -35411,11 +35415,12 @@ mod tests {
                     surface_request_id(),
                     surface_user_turn_intent(
                         &attachment.baseline.snapshot,
-                        "mock_stream_delay_ms 500 test_provider_completion_notify_delay_ms=1500",
+                        &format!("mock_stream_release_marker {}", release.0.display()),
                     ),
                 )
                 .expect("reserve typed task foreground operation"),
         );
+        let hold_notification = hold_provider_completion_notification(&reserved.operation_id);
         let admitted = committed_surface_value(
             attachment
                 .client
@@ -35432,6 +35437,7 @@ mod tests {
         else {
             panic!("typed task foreground operation was queued");
         };
+        wait_for_background_cancel_race_prefix(&surface, &first_generation);
         let _ = committed_surface_value(
             attachment
                 .client
@@ -35481,7 +35487,8 @@ mod tests {
                 .is_backgrounded,
             "registry visibility must follow the durable surface ownership commit"
         );
-        let delta_deadline = Instant::now() + Duration::from_secs(1);
+        release.release();
+        let delta_deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
         loop {
             let saw_foreground_delta = subscription.try_recv().is_some_and(|item| {
                 matches!(
@@ -35492,7 +35499,7 @@ mod tests {
                                 &event.event,
                                 surface::SurfaceEvent::Assistant(
                                     surface::AssistantPatch::Delta { text, .. }
-                                ) if text.as_str() == "Mock slow stream completed."
+                                ) if text.as_str() == "Mock release-marker stream completed."
                             )
                         })
                 )
@@ -35570,6 +35577,7 @@ mod tests {
             rebackgrounded_task.background_fence.as_ref() == Some(&background_fence),
             "task must recover the retained runtime background owner"
         );
+        drop(hold_notification);
         let wait_client = attachment.client.clone();
         let wait_operation_id = reserved.operation_id;
         let (wait_tx, wait_rx) = mpsc::sync_channel(1);
@@ -35596,7 +35604,7 @@ mod tests {
             matches!(
                 item,
                 surface::SurfaceItem::AssistantMessage { text, .. }
-                    if text.as_str().contains("Mock slow stream completed.")
+                    if text.as_str().contains("Mock release-marker stream completed.")
             )
         }));
         host.shutdown()
@@ -38306,6 +38314,7 @@ mod tests {
                     ])
                     .env(PHASE, phase)
                     .env("ORCA_HOME", home.path())
+                    .env(crate::test_home_guard::FIXTURE_HOME, home.path())
                     .env_remove("RISSO_HOME")
                     .env_remove("RISSO_INVOKED_AS")
                     .env_remove("RISSO_NPM_BRIDGE")
@@ -42320,6 +42329,7 @@ mod tests {
             std::fs::create_dir(&cwd).unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .current_dir(cwd)
+                .env_remove("ORCA_HOME")
                 .env(CHILD, "1")
                 .args([
                     "--exact",
@@ -43237,6 +43247,7 @@ mod tests {
                 .arg("--test-threads=1")
                 .env(TERMINAL_FAILURE_CHILD_ENV, phase)
                 .env("ORCA_HOME", home.path())
+                .env(crate::test_home_guard::FIXTURE_HOME, home.path())
                 .env_remove("RISSO_HOME")
                 .env_remove("RISSO_INVOKED_AS")
                 .env_remove("RISSO_NPM_BRIDGE")
@@ -43270,6 +43281,7 @@ mod tests {
                 .arg("--test-threads=1")
                 .env(PREPARED_TERMINAL_CHILD_ENV, phase)
                 .env("ORCA_HOME", home.path())
+                .env(crate::test_home_guard::FIXTURE_HOME, home.path())
                 .env_remove("RISSO_HOME")
                 .env_remove("RISSO_INVOKED_AS")
                 .env_remove("RISSO_NPM_BRIDGE")
@@ -43298,6 +43310,7 @@ mod tests {
             .arg("--test-threads=1")
             .env(EMPTY_THREAD_OWNER_RECOVERY_CHILD_ENV, "1")
             .env("ORCA_HOME", home.path())
+            .env(crate::test_home_guard::FIXTURE_HOME, home.path())
             .env_remove("RISSO_HOME")
             .env_remove("RISSO_INVOKED_AS")
             .env_remove("RISSO_NPM_BRIDGE")
@@ -43403,6 +43416,7 @@ mod tests {
                 .arg("--test-threads=1")
                 .env(RESERVATION_TERMINAL_FAILURE_CHILD_ENV, phase)
                 .env("ORCA_HOME", home.path())
+                .env(crate::test_home_guard::FIXTURE_HOME, home.path())
                 .env_remove("RISSO_HOME")
                 .env_remove("RISSO_INVOKED_AS")
                 .env_remove("RISSO_NPM_BRIDGE")
@@ -44861,6 +44875,7 @@ mod tests {
                 .arg("--test-threads=1")
                 .env(PREPARED_TERMINALIZATION_RESTART_CHILD_ENV, phase)
                 .env("ORCA_HOME", home.path())
+                .env(crate::test_home_guard::FIXTURE_HOME, home.path())
                 .env_remove("RISSO_HOME")
                 .env_remove("RISSO_INVOKED_AS")
                 .env_remove("RISSO_NPM_BRIDGE")
@@ -48975,6 +48990,7 @@ mod tests {
                 .arg("--test-threads=2")
                 .env(SEED, cwd.path())
                 .env("ORCA_HOME", home)
+                .env(crate::test_home_guard::FIXTURE_HOME, home)
                 .env_remove("RISSO_HOME")
                 .env_remove("RISSO_INVOKED_AS")
                 .env_remove("RISSO_NPM_BRIDGE")
@@ -53250,7 +53266,10 @@ done
                     if broken == "MCP server 'broken': MCP server closed stdout"
                         && gone.starts_with("failed to start MCP server 'gone': ")
                         && remote
-                            == "MCP server requires login: run 'risso mcp login remote', or log in from /mcp"
+                            == &format!(
+                                "MCP server requires login: run '{} mcp login remote', or log in from /mcp",
+                                orca_core::brand::launched_command_name()
+                            )
             ),
             "{warnings:?}"
         );

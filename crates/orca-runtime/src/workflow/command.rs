@@ -1341,6 +1341,7 @@ mod tests {
         assert_eq!(found.session_dir(), session_dir);
 
         let output = ProcessCommand::new(std::env::current_exe().unwrap())
+            .env_remove("ORCA_HOME")
             .args(["--exact", "workflow::command::tests::workflow_restart_worker_reuses_legacy_cache_and_task_lists_in_a_mixed_workspace", "--nocapture"])
             .env(WORKSPACE, &cwd)
             .env(RUN_ID, &run_id)

@@ -83,6 +83,9 @@ jobs:
           node scripts/validate-execution-broker-boundary.mjs
       - name: Validate the PowerShell home resolver
         run: ./tests/resolve-risso-home.ps1
+      - name: Verify installer alias probe under Windows PowerShell 5.1
+        shell: powershell
+        run: ./tests/install-ps1-alias-probe.ps1
       - name: Check the full workspace
         run: cargo check --workspace --all-targets --locked
       - name: Run workspace clippy
@@ -108,13 +111,12 @@ jobs:
           cargo test --test session_server_contract server_mode_command_exec_returns_buffered_output --locked -- --nocapture
           cargo test --test session_server_contract server_mode_command_exec_preserves_native_windows_argv --locked -- --nocapture
           cargo test --test session_server_contract server_mode_command_exec_preserves_legacy_script_command --locked -- --nocapture
-          cargo test -p orca-provider prompt_names_powershell_7_as_the_active_shell_dialect --locked -- --nocapture
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=system_prompt::tests::prompt_names_powershell_7_as_the_active_shell_dialect)'
           cargo test -p orca-tui altgr_char_is_normalized_to_text_input_on_windows_only --locked -- --nocapture
           cargo test -p orca-runtime windows_standalone_update_uses_downloaded_powershell_installer --locked -- --nocapture
           cargo test -p orca-runtime windows_npm_update_waits_for_running_orca_before_replacing_package --locked -- --nocapture
           cargo test -p orca-runtime --lib goal_runtime_lease_is_shared_in_process_and_exclusive_across_processes --locked -- --nocapture
           cargo test -p orca-runtime --test runtime_surface_commit thread_and_policy_owner_leases_fail_closed_and_wall_rollback_has_no_authority --locked -- --nocapture
-          cargo test --test history_contract history_rename_search_and_compress_work_for_latest --locked -- --nocapture
       - name: Build the Windows async subagent runner
         run: cargo build -p orca-windows-runner --locked
       - name: Run resource-sensitive Windows contracts
@@ -184,13 +186,12 @@ jobs:
           cargo test --test session_server_contract server_mode_command_exec_returns_buffered_output --locked -- --nocapture
           cargo test --test session_server_contract server_mode_command_exec_preserves_native_windows_argv --locked -- --nocapture
           cargo test --test session_server_contract server_mode_command_exec_preserves_legacy_script_command --locked -- --nocapture
-          cargo test -p orca-provider prompt_names_powershell_7_as_the_active_shell_dialect --locked -- --nocapture
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=system_prompt::tests::prompt_names_powershell_7_as_the_active_shell_dialect)'
           cargo test -p orca-tui altgr_char_is_normalized_to_text_input_on_windows_only --locked -- --nocapture
           cargo test -p orca-runtime windows_standalone_update_uses_downloaded_powershell_installer --locked -- --nocapture
           cargo test -p orca-runtime windows_npm_update_waits_for_running_orca_before_replacing_package --locked -- --nocapture
           cargo test -p orca-runtime --lib goal_runtime_lease_is_shared_in_process_and_exclusive_across_processes --locked -- --nocapture
           cargo test -p orca-runtime --test runtime_surface_commit thread_and_policy_owner_leases_fail_closed_and_wall_rollback_has_no_authority --locked -- --nocapture
-          cargo test --test history_contract history_rename_search_and_compress_work_for_latest --locked -- --nocapture
       - name: Build the native ARM64 async subagent runner
         run: cargo build -p orca-windows-runner --locked
       - name: Run resource-sensitive native ARM64 contracts

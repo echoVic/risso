@@ -1515,6 +1515,7 @@ fn cold_recovery_discards_durable_partial_assistant_stream() {
             .arg("--test-threads=1")
             .env(ASSISTANT_STREAM_RESTART_CHILD, "1")
             .env("ORCA_HOME", home)
+            .env(test_home_guard::FIXTURE_HOME, home)
             .env_remove("RISSO_HOME")
             .env_remove("RISSO_INVOKED_AS")
             .env_remove("RISSO_NPM_BRIDGE")
@@ -1741,6 +1742,7 @@ fn completed_tool_lifecycle_recovers_without_generation_reexecution() {
             .arg("--test-threads=1")
             .env(TOOL_COMPLETION_RESTART_CHILD, "1")
             .env("ORCA_HOME", home)
+            .env(test_home_guard::FIXTURE_HOME, home)
             .env_remove("RISSO_HOME")
             .env_remove("RISSO_INVOKED_AS")
             .env_remove("RISSO_NPM_BRIDGE")
@@ -2474,6 +2476,7 @@ fn cold_recovery_cancels_unavailable_interaction_before_failing_operation() {
             .arg("--test-threads=1")
             .env(INTERACTION_RESTART_CHILD, "1")
             .env("ORCA_HOME", home)
+            .env(test_home_guard::FIXTURE_HOME, home)
             .env_remove("RISSO_HOME")
             .env_remove("RISSO_INVOKED_AS")
             .env_remove("RISSO_NPM_BRIDGE")
@@ -2548,6 +2551,7 @@ fn cold_recovery_fails_operation_when_resolved_live_only_payload_is_lost() {
             .arg("--test-threads=1")
             .env(RESOLVED_INTERACTION_RESTART_CHILD, "1")
             .env("ORCA_HOME", home)
+            .env(test_home_guard::FIXTURE_HOME, home)
             .env_remove("RISSO_HOME")
             .env_remove("RISSO_INVOKED_AS")
             .env_remove("RISSO_NPM_BRIDGE")
@@ -2623,6 +2627,7 @@ fn cold_recovery_rematerializes_provider_tool_before_cancelling_unavailable_appr
             .arg("--test-threads=1")
             .env(EFFECT_APPROVAL_RESTART_CHILD, "1")
             .env("ORCA_HOME", home)
+            .env(test_home_guard::FIXTURE_HOME, home)
             .env_remove("RISSO_HOME")
             .env_remove("RISSO_INVOKED_AS")
             .env_remove("RISSO_NPM_BRIDGE")
@@ -2694,6 +2699,7 @@ fn cold_recovery_fails_closed_after_effect_allow_loses_live_only_waiter() {
             .arg("--test-threads=1")
             .env(RESOLVED_EFFECT_APPROVAL_RESTART_CHILD, "1")
             .env("ORCA_HOME", home)
+            .env(test_home_guard::FIXTURE_HOME, home)
             .env_remove("RISSO_HOME")
             .env_remove("RISSO_INVOKED_AS")
             .env_remove("RISSO_NPM_BRIDGE")
@@ -2754,6 +2760,7 @@ fn cold_recovery_rematerializes_provider_tool_before_cancelling_unavailable_perm
             .arg("--test-threads=1")
             .env(EFFECT_PERMISSION_RESTART_CHILD, "1")
             .env("ORCA_HOME", home)
+            .env(test_home_guard::FIXTURE_HOME, home)
             .env_remove("RISSO_HOME")
             .env_remove("RISSO_INVOKED_AS")
             .env_remove("RISSO_NPM_BRIDGE")
@@ -2825,6 +2832,7 @@ fn cold_recovery_fails_closed_after_permission_allow_loses_live_only_waiter() {
             .arg("--test-threads=1")
             .env(RESOLVED_EFFECT_PERMISSION_RESTART_CHILD, "1")
             .env("ORCA_HOME", home)
+            .env(test_home_guard::FIXTURE_HOME, home)
             .env_remove("RISSO_HOME")
             .env_remove("RISSO_INVOKED_AS")
             .env_remove("RISSO_NPM_BRIDGE")
@@ -5025,3 +5033,6 @@ fn test_config(cwd: PathBuf, history_mode: HistoryMode) -> RunConfig {
         auto_memory: false,
     }
 }
+
+#[path = "../src/test_home_guard.rs"]
+mod test_home_guard;

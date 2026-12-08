@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -17,11 +18,35 @@ function writeExecutable(filePath, contents) {
 try {
   const binDir = path.join(tempDir, "bin");
   mkdirSync(binDir, { recursive: true });
+  const account = path.join(tempDir, "account");
+  const source = path.join(tempDir, "source");
+  const fixtureKey = "offline-release-fixture";
+  mkdirSync(account);
+  mkdirSync(source);
+  writeFileSync(path.join(source, "auth.json"), JSON.stringify({ DEEPSEEK_API_KEY: fixtureKey }));
+  const env = {
+    HOME: account,
+    TMPDIR: tempDir,
+    RISSO_HOME: source,
+    PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
+    RISSO_BASE_URL: "http://127.0.0.1:1",
+    ORCA_BASE_URL: "http://127.0.0.1:2",
+    RISSO_MODEL: "unexpected-risso-model",
+    ORCA_MODEL: "unexpected-orca-model",
+  };
   const logPath = path.join(tempDir, "calls.log");
 
   writeExecutable(
     path.join(binDir, "cargo"),
     `#!/bin/sh
+for value in "$RISSO_BASE_URL" "$ORCA_BASE_URL" "$RISSO_MODEL" "$ORCA_MODEL"; do
+  [ -z "$value" ] || exit 51
+done
+if [ "$1" = run ]; then
+  [ "$RISSO_API_KEY" = '${fixtureKey}' ] && [ "$ORCA_API_KEY" = '${fixtureKey}' ] || exit 52
+  [ -d "$RISSO_HOME" ] && [ "$RISSO_HOME" = "$ORCA_HOME" ] && [ "$RISSO_HOME" != '${source}' ] || exit 53
+  [ "$(cat "$RISSO_HOME/config.toml")" = "$(printf 'update_check = false\\nauto_memory = false\\n')" ] || exit 54
+fi
 printf 'cargo %s\\n' "$*" >> "${logPath}"
 case "$*" in
   "build --bin risso") exit 0 ;;
@@ -51,9 +76,20 @@ esac
   writeExecutable(
     orcaBin,
     `#!/usr/bin/env node
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import assert from "node:assert/strict";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import readline from "node:readline";
 
+assert.equal(process.env.HOME, ${JSON.stringify(account)});
+assert.equal(process.env.RISSO_API_KEY, ${JSON.stringify(fixtureKey)});
+assert.equal(process.env.ORCA_API_KEY, ${JSON.stringify(fixtureKey)});
+assert.equal(process.env.RISSO_HOME, process.env.ORCA_HOME);
+assert.notEqual(process.env.RISSO_HOME, ${JSON.stringify(source)});
+assert.ok(existsSync(process.env.RISSO_HOME));
+assert.equal(readFileSync(process.env.RISSO_HOME + "/config.toml", "utf8"), "update_check = false\\nauto_memory = false\\n");
+for (const name of ["RISSO_BASE_URL", "ORCA_BASE_URL", "RISSO_MODEL", "ORCA_MODEL", "DEEPSEEK_API_KEY"]) {
+  assert.ok(!(name in process.env), name + " reached the release child");
+}
 const logPath = ${JSON.stringify(logPath)};
 const args = process.argv.slice(2);
 appendFileSync(logPath, \`orca \${args.join(" ")}\\n\`);
@@ -624,10 +660,7 @@ if (args[0] === "--mode" && args[1] === "server") {
     ],
     {
       cwd: repoRoot,
-      env: {
-        ...process.env,
-        PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
-      },
+      env,
       encoding: "utf8",
     },
   );
@@ -747,8 +780,7 @@ if (args[0] === "--mode" && args[1] === "server") {
       {
         cwd: repoRoot,
         env: {
-          ...process.env,
-          PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
+          ...env,
           ORCA_FAKE_BAD_CLI: "1",
         },
         encoding: "utf8",
@@ -784,8 +816,7 @@ if (args[0] === "--mode" && args[1] === "server") {
       {
         cwd: repoRoot,
         env: {
-          ...process.env,
-          PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
+          ...env,
           ORCA_FAKE_GOAL_PAUSE_REASON: "infrastructure",
         },
         encoding: "utf8",
@@ -821,8 +852,7 @@ if (args[0] === "--mode" && args[1] === "server") {
       {
         cwd: repoRoot,
         env: {
-          ...process.env,
-          PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
+          ...env,
           ORCA_FAKE_GOAL_REJECTED_PERSISTED_INTENTS: "1",
         },
         encoding: "utf8",
@@ -840,7 +870,8 @@ if (args[0] === "--mode" && args[1] === "server") {
     }
   }
 
-  console.log("real-api-e2e release checks ok");
+  assert.equal(readFileSync(path.join(source, "auth.json"), "utf8"), JSON.stringify({ DEEPSEEK_API_KEY: fixtureKey }));
+  console.log("real-api-e2e release checks ok with fixture credentials and isolated child environments");
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
 }

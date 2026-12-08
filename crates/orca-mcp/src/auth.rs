@@ -69,6 +69,7 @@ impl McpAuthKind {
 /// server shares it, so a refreshed token serves them all.
 pub(crate) struct RemoteAuth {
     server_name: String,
+    command_name: &'static str,
     source: AuthSource,
 }
 
@@ -118,6 +119,7 @@ impl RemoteAuth {
     pub(crate) fn resolve(
         config: &McpServerConfig,
         credentials_path: Option<PathBuf>,
+        command_name: &'static str,
     ) -> Result<Self, String> {
         let source = if configured_headers(config)?.contains_key(AUTHORIZATION) {
             AuthSource::Configured
@@ -128,6 +130,7 @@ impl RemoteAuth {
         };
         Ok(Self {
             server_name: config.name.clone(),
+            command_name,
             source,
         })
     }
@@ -194,12 +197,38 @@ impl RemoteAuth {
     }
 
     fn login_required(&self) -> String {
-        login_required_message(orca_core::brand::launched_command_name(), &self.server_name)
+        login_required_message(self.command_name, &self.server_name)
     }
 }
 
 pub(crate) fn login_required_message(command: &str, server_name: &str) -> String {
     format!("{MCP_AUTH_REQUIRED}: run '{command} mcp login {server_name}', or log in from /mcp")
+}
+
+/// Formats an auth-required error for model-facing tool output. Aggregate
+/// resource listings may prefix an error with the server name.
+pub fn model_auth_error(error: String) -> String {
+    use orca_core::brand::{COMMAND_NAME, LEGACY_COMMAND_NAME};
+
+    let Some((prefix, hint)) = (if is_auth_required(&error) {
+        Some(("", error.as_str()))
+    } else {
+        error
+            .split_once(": ")
+            .filter(|(_, hint)| is_auth_required(hint))
+    }) else {
+        return error;
+    };
+    let legacy = format!("{MCP_AUTH_REQUIRED}: run '{LEGACY_COMMAND_NAME} mcp login ");
+    let Some(rest) = hint.strip_prefix(&legacy) else {
+        return error;
+    };
+    let canonical = format!("{MCP_AUTH_REQUIRED}: run '{COMMAND_NAME} mcp login {rest}");
+    if prefix.is_empty() {
+        canonical
+    } else {
+        format!("{prefix}: {canonical}")
+    }
 }
 
 impl StoredLogin {
@@ -294,8 +323,23 @@ mod tests {
         );
     }
 
-    const LOGIN_REQUIRED: &str =
-        "MCP server requires login: run 'risso mcp login docs', or log in from /mcp";
+    #[test]
+    fn model_auth_error_uses_the_canonical_command() {
+        let canonical = login_required_message("risso", "docs");
+        let legacy = login_required_message("orca", "docs");
+        assert_eq!(model_auth_error(legacy.clone()), canonical);
+        assert_eq!(
+            model_auth_error(format!("docs: {legacy}")),
+            format!("docs: {canonical}")
+        );
+        assert_eq!(model_auth_error(canonical.clone()), canonical);
+        let unrelated = "server said run 'orca mcp login docs'";
+        assert_eq!(model_auth_error(unrelated.into()), unrelated);
+    }
+
+    fn expected_login_hint() -> String {
+        login_required_message(orca_core::brand::launched_command_name(), "docs")
+    }
 
     /// A login stored for the server, with `access_token` and the refresh
     /// token `rt-1`.
@@ -404,7 +448,7 @@ mod tests {
             .initialize()
             .expect_err("a server that turns every token away must fail");
 
-        assert_eq!(error, LOGIN_REQUIRED);
+        assert_eq!(error, expected_login_hint());
         assert_eq!(
             server.trail(),
             ["POST /mcp", "POST /token", "POST /mcp"],
@@ -428,7 +472,7 @@ mod tests {
             .expect_err("a refused refresh must fail");
 
         assert!(is_auth_required(&error), "{error}");
-        assert_eq!(error, LOGIN_REQUIRED);
+        assert_eq!(error, expected_login_hint());
         assert_eq!(
             server.trail(),
             ["POST /token"],
@@ -457,7 +501,7 @@ mod tests {
             .initialize()
             .expect_err("a login removed from the store must not be refreshed");
 
-        assert_eq!(error, LOGIN_REQUIRED);
+        assert_eq!(error, expected_login_hint());
         assert!(server.requests().is_empty(), "{:?}", server.trail());
         assert_eq!(
             load_mcp_credential(&credentials, "docs", &server.mcp_url()).expect("read"),
@@ -560,7 +604,7 @@ mod tests {
             .initialize()
             .expect_err("a server that asks for a login must fail");
 
-        assert_eq!(error, LOGIN_REQUIRED);
+        assert_eq!(error, expected_login_hint());
         assert_eq!(server.requests()[0].header("authorization"), None);
     }
 

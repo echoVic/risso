@@ -39,6 +39,8 @@ import sys
 import time
 from pathlib import Path
 
+from source_home import api_key, isolated_env, source_home
+
 REPO = Path(__file__).resolve().parents[2]
 WORKTREES = REPO / ".worktrees"
 RESULTS = REPO / "jobs" / "eval-repo-tasks"
@@ -302,27 +304,6 @@ def agent_invocation(
     return command, prompt
 
 
-def api_key() -> str | None:
-    override = os.environ.get("RISSO_HOME", os.environ.get("ORCA_HOME", ""))
-    home = Path.home() / ".risso"
-    legacy = home.with_name(".orca")
-    if override.strip():
-        home = Path(override)
-    elif not (home.is_dir() and any(
-        (home / marker).is_file() for marker in (".risso-home", "migrated-from-orca.json")
-    )) and legacy.is_dir() and (
-        not legacy.is_symlink() or os.path.realpath(legacy) != os.path.realpath(home)
-    ):
-        home = legacy
-    auth = home / "auth.json"
-    if not auth.exists():
-        return None
-    try:
-        return json.loads(auth.read_text(encoding="utf-8")).get("DEEPSEEK_API_KEY")
-    except (OSError, json.JSONDecodeError):
-        return None
-
-
 def prepare(sha: str, worktree_override: str | None = None) -> dict:
     """Check out the fix's parent commit in a worktree (fresh or an existing one).
 
@@ -452,7 +433,7 @@ def gold_reference(
     tree = Path(info["worktree"])
     GOLD_DIR.mkdir(parents=True, exist_ok=True)
 
-    limited_env = dict(os.environ)
+    limited_env = isolated_env()
     limited_env["CARGO_BUILD_JOBS"] = "6"
     if shared := os.environ.get("ORCA_EVAL_TARGET_DIR"):
         limited_env["CARGO_TARGET_DIR"] = shared
@@ -533,7 +514,7 @@ def run(
     (out_dir / "issue.md").write_text(prompt, encoding="utf-8")
 
     # Baseline: the tests the fix touched must fail (or not exist) before the fix.
-    limited_env = dict(os.environ)
+    limited_env = isolated_env()
     limited_env["CARGO_BUILD_JOBS"] = "6"
     # Optional shared target dir (registry dependencies are then compiled once
     # for all worktrees). Local crates still rebuild per worktree because cargo
@@ -597,10 +578,12 @@ def run(
         return summary
 
 
-    env = dict(os.environ)
+    env = isolated_env()
     env["PATH"] = f"{Path(binary).resolve().parent}{os.pathsep}{env.get('PATH','')}"
-    if container and (key := api_key()):
+    if key := api_key():
         env["DEEPSEEK_API_KEY"] = key
+    if not container:
+        env["ORCA_HOME"] = str(source_home())
     started = time.time()
     # Popen + communicate (not subprocess.run) so a timed-out agent still yields its
     # partial trajectory: `run()` discards captured output when it kills the child, and

@@ -18,13 +18,11 @@ const TARGETS = [
 function parseArgs(argv) {
   // npm can take over ten minutes after a publish to serve every version to
   // `npm view`, `npm pack`, and `npm install` alike, so wait up to 15 minutes.
-  const args = { version: null, repo: "echoVic/risso", packageName: "@blade-ai/risso", bin: "risso", retries: 60, retryDelayMs: 15000 };
+  const args = { version: null, repo: "echoVic/risso", retries: 60, retryDelayMs: 15000 };
   for (let index = 0; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === "--version") args.version = argv[++index];
     else if (arg === "--repo") args.repo = argv[++index];
-    else if (arg === "--package") args.packageName = argv[++index];
-    else if (arg === "--bin") args.bin = argv[++index];
     else if (arg === "--retries") args.retries = Number.parseInt(argv[++index], 10);
     else if (arg === "--retry-delay-ms") args.retryDelayMs = Number.parseInt(argv[++index], 10);
     else throw new Error(`Unknown argument: ${arg}`);
@@ -156,12 +154,8 @@ async function main() {
       }
     }
 
-    const smokePackages = new Map([[args.packageName, args.bin]]);
     for (const bin of ["risso", "orca"]) {
       const packageName = `@blade-ai/${bin}`;
-      if (!smokePackages.has(packageName)) smokePackages.set(packageName, bin);
-    }
-    for (const [packageName, bin] of smokePackages) {
       const installDir = path.join(tempDir, `install-${bin}`);
       mkdirSync(installDir);
       writeFileSync(path.join(installDir, "package.json"), '{"private":true}\n');

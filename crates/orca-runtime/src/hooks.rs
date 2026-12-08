@@ -182,6 +182,7 @@ impl HookRunner {
                     command.env(name, value);
                 }
             }
+            orca_platform::process::remove_launch_marker_env(&mut command);
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
             orca_tools::process::prepare_non_interactive_command(&mut command);
             let broker = ExecutionBroker::with_backend(

@@ -3158,6 +3158,7 @@ mod tests {
                 continue;
             };
             let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .env_remove("ORCA_HOME")
                 .args([
                     "--exact",
                     "terminal_service::tests::drop_joins_supervisor_and_kills_process_tree",

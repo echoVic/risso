@@ -42,9 +42,10 @@ moved into `archive/<run-id>/` before setup. Per-task outputs are moved to
 `evidence/<task>/previous-outputs/`; draft.txt is reset. The generated uncompressed
 PDF has a correct xref and two page objects; PDFKit independently checks its page
 count. Auto memory is disabled in the temporary home for reproducibility.
-HOME and TMPDIR are preserved. `~/.orca` is never written. Only the live child
-exec wrapper reads `DEEPSEEK_API_KEY` from `~/.orca/auth.json`, keeps it in memory,
-and injects it into Orca; it never appears in tmux command arguments or reports.
+HOME and TMPDIR are preserved. `~/.orca` is never written. The parent process checks `RISSO_API_KEY`, `ORCA_API_KEY`, and `DEEPSEEK_API_KEY` in that order,
+then checks `auth.json` in the [Risso home](../../../README.md#migrating-from-orca). A private one-shot
+socket passes the key to the launcher, which sets it in the TUI environment.
+The key stays out of tmux command arguments and reports.
 
 The Python foreground loop owns task advancement. Each task completes this
 sequence before another starts: reset → preflight → service health → fresh TUI →

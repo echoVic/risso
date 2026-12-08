@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { sourceApiKey, withoutProviderSettings } from "./source-home.mjs";
 
 const repoRoot = path.resolve(import.meta.dirname, "..", "..");
 const args = { version: null, timeoutMs: 300000, selfTestFakeHarness: false };
@@ -14,13 +15,12 @@ for (let index = 2; index < process.argv.length; index += 1) {
   else throw new Error(`Unknown argument: ${process.argv[index]}`);
 }
 if (!args.version || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(args.version)) throw new Error("Missing or invalid --version");
-if (!process.env.ORCA_API_KEY) throw new Error("ORCA_API_KEY is required for public real-API verification");
+const apiKey = sourceApiKey();
+if (!apiKey) throw new Error("DeepSeek credentials are required for public real-API verification");
 if (process.env.ORCA_RELEASE_FAKE_SCENARIO && !args.selfTestFakeHarness) {
   throw new Error("ORCA_RELEASE_FAKE_SCENARIO is forbidden for public real-API verification");
 }
-const apiKey = process.env.ORCA_API_KEY;
-const publicEnv = { ...process.env };
-delete publicEnv.ORCA_API_KEY;
+const publicEnv = withoutProviderSettings();
 delete publicEnv.ORCA_RELEASE_FAKE_SCENARIO;
 
 const tempDir = mkdtempSync(path.join(os.tmpdir(), "orca-public-real-api-"));
@@ -44,6 +44,7 @@ try {
       cwd: tempDir,
       env: {
         ...publicEnv,
+        RISSO_API_KEY: apiKey,
         ORCA_API_KEY: apiKey,
         ...(args.selfTestFakeHarness ? { ORCA_RELEASE_FAKE_SCENARIO: "ok" } : {}),
       },

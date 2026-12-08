@@ -25,6 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 
 def free_port() -> int:
@@ -69,13 +70,9 @@ def main() -> int:
                 f" --base-url http://127.0.0.1:{port} --api-key context-probe"
                 f" --cwd {shlex.quote(cwd)} --no-history -- {shlex.quote(prompt)}"
             )
-            env = dict(os.environ)
+            env = isolated_env()
             env["ORCA_HOME"] = home
-            env.pop("RISSO_HOME", None)
-            env.pop("RISSO_INVOKED_AS", None)
-            env.pop("RISSO_NPM_BRIDGE", None)
             env["PATH"] = f"{Path(binary).parent}{os.pathsep}{env.get('PATH','')}"
-            env.pop("DEEPSEEK_API_KEY", None)
             completed = subprocess.run(
                 ["/bin/sh", "-c", command],
                 capture_output=True,

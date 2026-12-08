@@ -389,6 +389,8 @@ pub mod task_output;
 mod task_owner;
 pub mod tasks;
 pub mod termination_signals;
+#[cfg(test)]
+mod test_home_guard;
 pub mod thread;
 pub mod thread_store;
 pub mod tool_execution;

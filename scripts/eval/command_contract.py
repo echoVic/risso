@@ -24,6 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 CASES = [
     {
@@ -127,12 +128,8 @@ def run_case(binary: str, port: int, case: dict, timeout: float, out_file: Path)
         ticks.unlink()
     post: dict = {}
     with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as cwd:
-        env = dict(os.environ)
+        env = isolated_env()
         env["ORCA_HOME"] = home
-        env.pop("RISSO_HOME", None)
-        env.pop("RISSO_INVOKED_AS", None)
-        env.pop("RISSO_NPM_BRIDGE", None)
-        env.pop("DEEPSEEK_API_KEY", None)
         command = [
             binary,
             "exec",

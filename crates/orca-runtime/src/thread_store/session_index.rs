@@ -175,10 +175,37 @@ fn list_page_filtered(
     title_filter: Option<TitleFilter<'_>>,
     cwd: Option<&str>,
 ) -> io::Result<SessionSummaryPage> {
+    list_page_filtered_with(
+        home,
+        offset,
+        limit,
+        include_archived,
+        title_filter,
+        cwd,
+        #[cfg(test)]
+        || Ok(()),
+    )
+}
+
+fn list_page_filtered_with(
+    home: &Path,
+    offset: usize,
+    limit: usize,
+    include_archived: bool,
+    title_filter: Option<TitleFilter<'_>>,
+    cwd: Option<&str>,
+    #[cfg(test)] after_backfill_flag: impl FnOnce() -> io::Result<()>,
+) -> io::Result<SessionSummaryPage> {
     let mut connection = open_index(home)?;
     seed_recent_if_empty(&mut connection, home, include_archived)?;
     let (mut refreshed, refresh_pending) =
         refresh_cached_summaries(&mut connection, include_archived)?;
+    // The worker commits its rows and completion flag in the same transaction.
+    // Read the flag first so an earlier view of the rows can never be reported
+    // as complete if that transaction commits during the page read.
+    let backfill_complete = !refresh_pending && backfill_complete(&connection)?;
+    #[cfg(test)]
+    after_backfill_flag()?;
     spawn_backfill_if_needed(home.to_path_buf());
 
     let page_size = limit.max(1);
@@ -314,8 +341,6 @@ fn list_page_filtered(
 
     let has_more = sessions.len() > page_size;
     sessions.truncate(page_size);
-    // A later batch can uncover additional matches, just like backfill.
-    let backfill_complete = !refresh_pending && backfill_complete(&connection)?;
     let next_offset =
         (has_more || !backfill_complete).then(|| offset.saturating_add(sessions.len()));
     Ok(SessionSummaryPage {
@@ -1455,6 +1480,34 @@ mod tests {
         let page = list_page_filtered(home.path(), 0, 20, false, None, Some(cwd)).unwrap();
         assert_eq!(page.sessions.len(), 1);
         assert_eq!(page.sessions[0].session_id, "session-01");
+    }
+
+    #[test]
+    fn project_page_sees_rows_committed_after_sampling_backfill_flag() {
+        let home = tempfile::tempdir().unwrap();
+        let project = home.path().join("project");
+        let summary = write_legacy_session_in(home.path(), 0, &project);
+        let other = write_legacy_session_in(home.path(), 1, home.path());
+        let connection = open_index(home.path()).unwrap();
+        upsert_summary_with_connection(&connection, &other).unwrap();
+        assert!(!backfill_complete(&connection).unwrap());
+
+        let cwd = summary.cwd.as_str();
+        let page = list_page_filtered_with(home.path(), 0, 20, false, None, Some(cwd), || {
+            backfill(home.path(), true)
+        })
+        .unwrap();
+        assert_eq!(page.sessions.len(), 1);
+        assert_eq!(page.sessions[0].session_id, summary.session_id);
+        assert!(
+            !page.backfill_complete,
+            "the page reports the flag sampled before the backfill"
+        );
+        assert_eq!(page.next_offset, Some(1));
+
+        let complete = list_page_filtered(home.path(), 0, 20, false, None, Some(cwd)).unwrap();
+        assert!(complete.backfill_complete);
+        assert_eq!(complete.sessions[0].session_id, summary.session_id);
     }
 
     #[test]

@@ -1,3 +1,8 @@
+[profile.default]
+# Give the output collector time to observe EOF under CI load. Custom
+# profiles inherit this grace period, and nextest still reports open pipes.
+leak-timeout = "3s"
+
 [profile.ci]
 default-filter = "not (binary(=orca_tui) | binary(=tui_pty_contract))"
 fail-fast = false

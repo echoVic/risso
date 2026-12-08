@@ -24,6 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 
 def free_port() -> int:
@@ -213,16 +214,12 @@ def main() -> int:
     server = mock_provider.serve(port, f"{args.out}-requests.jsonl")
     home, work, other = tempfile.mkdtemp(), tempfile.mkdtemp(), tempfile.mkdtemp()
     sock = str(Path(home) / "acp" / "daemon.sock")
-    env = dict(os.environ)
+    env = isolated_env()
     env.update({
         "ORCA_HOME": home,
         "ORCA_API_KEY": "daemon-probe",
         "ORCA_BASE_URL": f"http://127.0.0.1:{port}",
     })
-    env.pop("RISSO_HOME", None)
-    env.pop("RISSO_INVOKED_AS", None)
-    env.pop("RISSO_NPM_BRIDGE", None)
-    env.pop("DEEPSEEK_API_KEY", None)
     failures = 0
 
     def attach(*extra: str) -> subprocess.CompletedProcess:

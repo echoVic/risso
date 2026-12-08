@@ -46,13 +46,17 @@ pré-compilados também estão disponíveis no [GitHub Releases](https://github.
 
 Na primeira execução interativa após a atualização, escolha **Migrate now** quando a opção aparecer. O Risso move o diretório de dados padrão de `~/.orca` para `~/.risso`, incluindo configurações, credenciais, sessões, histórico, tarefas, metas e memória. `~/.orca` permanece como um link de compatibilidade. Se você definiu `RISSO_HOME` ou `ORCA_HOME`, o diretório indicado continua em uso.
 
-Execute `risso migrate` para migrar manualmente, retomar uma migração interrompida ou reparar um diretório já migrado. Use `risso migrate --dry-run` para ver as mudanças e `risso migrate --rollback` para devolver o diretório padrão ao local anterior.
+Execute `risso migrate` para migrar manualmente, retomar uma migração interrompida ou reparar um diretório já migrado. Use `risso migrate --dry-run` para ver as mudanças e `risso migrate --rollback` para devolver o diretório padrão ao local anterior. Use `risso migrate --yes` para migrar em um script.
 
 Sem um caminho explícito, `<home>` é `~/.risso` assim que o Risso o cria ou migra. Caso contrário, usa `~/.orca` enquanto resolver para um diretório diferente do link de compatibilidade do Risso e `~/.risso` quando isso não ocorrer. O Risso só consulta `ORCA_HOME` se `RISSO_HOME` não estiver definida. Um valor em branco seleciona o caminho padrão.
 
 Se `~/.risso` contiver arquivos sem ainda ser o diretório do Risso, a migração os incorpora ao diretório do Orca antes de movê-lo. Se `~/.risso` já for o diretório do Risso e um Orca antigo tiver criado um diretório real em `~/.orca`, os dados do Orca são incorporados ao Risso. Em cada conflito, vale a versão do diretório em uso. O comando lista cada caminho relativo em conflito e guarda os itens em `<home>/merge-backups/<YYYYMMDD-HHMMSS>[-N]`, e a reversão preserva o backup. Se um arquivo ou link incompatível bloquear `~/.risso`, feche o Risso e mova arquivos ou links que bloqueiam o caminho para um local seguro. Se não for possível ler o diretório, corrija as permissões antes de tentar novamente.
 
 Com o pacote de transição do npm, apenas `orca` está disponível até a troca de pacote. Execute `orca migrate`. `--rollback` registra que o aviso foi dispensado, então ele deixa de aparecer na inicialização. Para voltar à série 0.5.x no npm, execute `npm install -g @blade-ai/orca@0.5`, pois `@blade-ai/orca@latest` agora é o pacote de transição.
+
+Ao escolher **Migrate now** depois de iniciar pelo pacote de transição do npm, o assistente troca o pacote ao fim da migração, exibe “Done. Start Risso with `risso`.” e encerra. No Windows, a troca termina depois que a janela fecha. Se você executar `orca migrate`, troque o pacote manualmente com o comando npm abaixo.
+
+Se o projeto só tem `.orca/`, os novos arquivos do projeto continuam sendo gravados nessa pasta. Para mudar, renomeie a pasta para `.risso/`.
 
 - Na série 0.6.x, as variáveis `RISSO_*` têm prioridade e as `ORCA_*` continuam sendo lidas como alternativa.
 - Use `.risso/` para o estado do projeto. O Risso continua lendo `.orca/` por compatibilidade.
@@ -89,7 +93,7 @@ para a tela e todas as teclas.
 
 ### Usar o Risso a partir do Pilion Browser
 
-[Pilion Browser](https://github.com/echoVic/pilion-browser) é um navegador de desktop que funciona como cliente ACP. A predefinição encaminha `DEEPSEEK_API_KEY` e expõe as próprias abas ao Risso como ferramentas MCP (`browser_snapshot`, `browser_screenshot`, navegar, clicar, digitar), com aprovação antes de cada ação e transferência para o humano. Os instaladores para macOS, Windows e Linux estão na [página de versões do Pilion](https://github.com/echoVic/pilion-browser/releases).
+[Pilion Browser](https://github.com/echoVic/pilion-browser) é um navegador de desktop que funciona como cliente ACP. A predefinição integrada **Orca** encaminha `DEEPSEEK_API_KEY` e expõe as próprias abas ao Risso como ferramentas MCP (`browser_snapshot`, `browser_screenshot`, navegar, clicar, digitar), com aprovação antes de cada ação e transferência para o humano. Os instaladores para macOS, Windows e Linux estão na [página de versões do Pilion](https://github.com/echoVic/pilion-browser/releases).
 
 Quando `orca` está disponível, a predefinição **Orca** executa `orca --mode=acp`. Os instaladores nativos criam esse alias. O pacote `@blade-ai/risso` instala apenas `risso`, e a troca de pacote npm descrita acima remove o pacote de transição `@blade-ai/orca`. Depois da troca, adicione um comando local personalizado para `risso --mode=acp` nas configurações de Agent do Pilion. Use `risso` (ou seu caminho absoluto) como comando e `["--mode=acp"]` como argumentos.
 

@@ -1,8 +1,10 @@
 #!/usr/bin/env sh
 set -eu
 
-repo="${RISSO_REPO-${ORCA_REPO-echoVic/risso}}"
-version="${RISSO_VERSION-${ORCA_VERSION-latest}}"
+repo="${RISSO_REPO-${ORCA_REPO-}}"
+repo="${repo:-echoVic/risso}"
+version="${RISSO_VERSION-${ORCA_VERSION-}}"
+version="${version:-latest}"
 # Both modes use the same prompt-free installer.
 non_interactive="${RISSO_NON_INTERACTIVE-${ORCA_NON_INTERACTIVE-}}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
@@ -60,10 +62,14 @@ download() {
       status=$?
     fi
     http_status="$(cat "$status_file" 2>/dev/null || :)"
-    if [ -s "$error_file" ]; then cat "$error_file" >&2; fi
+    if [ "$http_status" != 404 ] && [ -s "$error_file" ]; then cat "$error_file" >&2; fi
     rm -f "$status_file" "$error_file"
     case "$http_status" in
-      2??) return 0 ;;
+      2??)
+        if [ "$status" -eq 0 ]; then return 0; fi
+        err "download failed for $url (curl exit $status after HTTP $http_status)"
+        return 1
+        ;;
       404) return 2 ;;
     esac
     if [ "$http_status" != 000 ] && [ -n "$http_status" ]; then
@@ -80,10 +86,14 @@ download() {
       status=$?
     fi
     http_status="$(awk '/^[[:space:]]*HTTP\// { status=$2 } END { print status }' "$response_file")"
-    if [ "$status" -ne 0 ] && [ -s "$response_file" ]; then cat "$response_file" >&2; fi
+    if [ "$status" -ne 0 ] && [ "$http_status" != 404 ] && [ -s "$response_file" ]; then cat "$response_file" >&2; fi
     rm -f "$response_file"
     case "$http_status" in
-      2??) return 0 ;;
+      2??)
+        if [ "$status" -eq 0 ]; then return 0; fi
+        err "download failed for $url (wget exit $status after HTTP $http_status)"
+        return 1
+        ;;
       404) return 2 ;;
     esac
     if [ -n "$http_status" ]; then
@@ -211,6 +221,10 @@ main() {
       ln -s risso "$alias_dir/orca"
       replace_file "$alias_dir/orca" "$alias_path"
     fi
+  elif [ "$binary" = risso ] && old_orca="$(command -v orca)" && [ -f "$old_orca" ]; then
+    case "$("$old_orca" --version </dev/null 2>/dev/null || :)" in
+      "orca 0.5."*) say "Alias disabled: ${old_orca} still runs Orca 0.5.x." ;;
+    esac
   fi
 
   say "Installed ${install_path}"

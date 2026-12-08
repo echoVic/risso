@@ -17,10 +17,6 @@ use super::book::{self, CACHE_VERSION, CachedRates, PricingCache};
 use super::rates::Rates;
 
 pub const DEFAULT_URL: &str = "https://models.dev/api.json";
-/// Replaces [`DEFAULT_URL`]; also lets a development build refresh, which is
-/// how tests point it at a local fixture. `off` (case-insensitive) disables
-/// refresh in every build; repository Cargo processes default to `off`.
-pub const URL_ENV: &str = "ORCA_PRICING_URL";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BODY_BYTES: u64 = 32 * 1024 * 1024;
 

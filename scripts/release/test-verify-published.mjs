@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 
+import { withoutRissoSettings } from "./source-home.mjs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import test from "node:test";
 
 const repoRoot = path.resolve(import.meta.dirname, "..", "..");
 const script = path.join(repoRoot, "scripts", "release", "verify-published.mjs");
-const tempDir = mkdtempSync(path.join(os.tmpdir(), "orca-verify-published-test-"));
-const version = "0.6.1-rc.1";
 const targets = [
   ["darwin-arm64", "aarch64-apple-darwin", "risso", "tar.gz"],
   ["darwin-x64", "x86_64-apple-darwin", "risso", "tar.gz"],
@@ -24,7 +24,9 @@ function sha(filePath, algorithm = "sha256", encoding = "hex") { return createHa
 function tar(source, destination, entries = ["."]) { execFileSync("tar", ["-C", source, "-czf", destination, ...entries]); }
 
 
-try {
+function exercise(version, t) {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "orca-verify-published-test-"));
+  t.after(() => rmSync(tempDir, { recursive: true, force: true }));
   const fixture = path.join(tempDir, "fixture");
   const releaseDir = path.join(fixture, "release");
   const npmDir = path.join(fixture, "npm");
@@ -73,13 +75,15 @@ try {
   }
 
   executable(path.join(binDir, "gh"), `#!/usr/bin/env node
-import { appendFileSync, copyFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import path from "node:path";
 const a = process.argv.slice(2), fixture = process.env.ORCA_VERIFY_FIXTURE;
 if (a[0] === "release" && a[1] === "view") {
   let assets = readdirSync(path.join(fixture, "release")).map(name => ({ name }));
   if (process.env.ORCA_VERIFY_SCENARIO === "missing-asset") assets = assets.filter(a => !a.name.includes("linux-x64.tgz"));
-  console.log(JSON.stringify({ tagName: "v${version}", url: "https://example.test", isDraft: false, isPrerelease: process.env.ORCA_VERIFY_SCENARIO !== "wrong-prerelease", assets }));
+  console.log(JSON.stringify({ tagName: "v${version}", url: "https://example.test", isDraft: false, isPrerelease: ${version.includes("-")} !== (process.env.ORCA_VERIFY_SCENARIO === "wrong-prerelease"), assets }));
 } else if (a[0] === "api") {
   const scenario = process.env.ORCA_VERIFY_SCENARIO;
   if (a[1].includes("/compare/")) console.log(scenario === "wrong-target" ? "diverged" : scenario === "main-ahead" ? "ahead" : "identical");
@@ -88,6 +92,12 @@ if (a[0] === "release" && a[1] === "view") {
   const out = a[a.indexOf("--dir") + 1];
   for (const name of readdirSync(path.join(fixture, "release"))) copyFileSync(path.join(fixture, "release", name), path.join(out, name));
   if (process.env.ORCA_VERIFY_SCENARIO === "checksum-failure") writeFileSync(path.join(out, "orca-aarch64-apple-darwin.tar.gz.sha256"), "0".repeat(64) + "  bad\\n");
+  if (process.env.ORCA_VERIFY_SCENARIO === "wrong-archive-member") {
+    const archive = path.join(out, "orca-aarch64-apple-darwin.tar.gz");
+    execFileSync("tar", ["-C", ${JSON.stringify(path.join(tempDir, "release-orca-darwin-arm64"))}, "-czf", archive, "LICENSE"]);
+    const digest = createHash("sha256").update(readFileSync(archive)).digest("hex");
+    writeFileSync(archive + ".sha256", digest + "  " + path.basename(archive) + "\\n");
+  }
   if (process.env.ORCA_VERIFY_SCENARIO === "mismatched-npm-asset") appendFileSync(path.join(out, "blade-ai-orca-${version}.tgz"), "different");
 } else process.exit(42);
 `);
@@ -130,11 +140,11 @@ if (a[0] === "view") {
 } else process.exit(43);
 `);
 
-  function invoke(scenario = "ok", retries = 1, extraArgs = []) {
+  function invoke(scenario = "ok", retries = 1) {
     try {
-      const output = execFileSync(process.execPath, [script, "--version", version, "--repo", "echoVic/blade-deepseek", "--retries", String(retries), "--retry-delay-ms", "0", ...extraArgs], {
+      const output = execFileSync(process.execPath, [script, "--version", version, "--repo", "echoVic/blade-deepseek", "--retries", String(retries), "--retry-delay-ms", "0"], {
         cwd: repoRoot,
-        env: { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, ORCA_VERIFY_FIXTURE: fixture, ORCA_VERIFY_SCENARIO: scenario },
+        env: { ...withoutRissoSettings(), PATH: `${binDir}${path.delimiter}${process.env.PATH}`, ORCA_VERIFY_FIXTURE: fixture, ORCA_VERIFY_SCENARIO: scenario },
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -143,7 +153,7 @@ if (a[0] === "view") {
   }
   const success = invoke();
   if (!success.ok || !success.output.includes("Published release verified")) throw new Error(`positive verification failed: ${success.output}`);
-  const reordered = invoke("registry-key-order", 1, ["--package", "@blade-ai/orca", "--bin", "orca"]);
+  const reordered = invoke("registry-key-order");
   if (!reordered.ok || !reordered.output.includes("Published release verified")) throw new Error(`registry key order was rejected: ${reordered.output}`);
   // Main may gain commits after the tag, before the check runs or is rerun.
   const mainAhead = invoke("main-ahead");
@@ -154,6 +164,7 @@ if (a[0] === "view") {
     ["missing-asset", "missing asset"],
     ["wrong-target", "not in the history of main"],
     ["checksum-failure", "Checksum failure"],
+    ["wrong-archive-member", "Risso/Orca archive member mismatch"],
     ["mismatched-npm-asset", "GitHub/npm tarball mismatch"],
     ["bad-integrity", "registry integrity mismatch"],
     ["wrong-prerelease", "wrong tag, draft, or prerelease state"],
@@ -165,7 +176,8 @@ if (a[0] === "view") {
     const result = invoke(scenario);
     if (result.ok || !result.output.includes(expected)) throw new Error(`${scenario} was not rejected: ${result.output}`);
   }
-  console.log("verify-published release checks ok");
-} finally {
-  rmSync(tempDir, { recursive: true, force: true });
+}
+
+for (const version of ["0.6.1-rc.1", "0.6.1"]) {
+  test(`verify-published release scenarios for ${version}`, (t) => exercise(version, t));
 }

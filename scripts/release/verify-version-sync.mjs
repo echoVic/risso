@@ -21,9 +21,11 @@ function capture(relative, pattern, label) {
 
 const cargoVersion = capture("Cargo.toml", /^version\s*=\s*"([^"]+)"/m, "Cargo version");
 const bridge = JSON.parse(read("npm/orca/package.json"));
+const risso = JSON.parse(read("npm/risso/package.json"));
+const platforms = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64"];
 const checks = [
   ["Cargo.lock root package", capture("Cargo.lock", /name = "orca-agent"\nversion = "([^"]+)"/, "Cargo.lock root version")],
-  ["npm/risso package", JSON.parse(read("npm/risso/package.json")).version],
+  ["npm/risso package", risso.version],
   ["npm/orca package", bridge.version],
   ["npm/orca @blade-ai/risso pin", bridge.dependencies?.["@blade-ai/risso"]],
   ["site releaseVersion", capture("site/src/shared.ts", /releaseVersion = "v([^"]+)"/, "site releaseVersion")],
@@ -33,6 +35,17 @@ const checks = [
 const failures = checks
   .filter(([, actual]) => actual !== cargoVersion)
   .map(([label, actual]) => `${label}: expected ${cargoVersion}, got ${actual}`);
+const pins = risso.optionalDependencies ?? {};
+for (const platform of platforms) {
+  const alias = `@blade-ai/risso-${platform}`;
+  const expected = `npm:@blade-ai/risso@${cargoVersion}-${platform}`;
+  if (pins[alias] !== expected) failures.push(`${alias}: expected ${expected}, got ${pins[alias]}`);
+}
+for (const alias of Object.keys(pins)) {
+  if (!platforms.some((platform) => alias === `@blade-ai/risso-${platform}`)) {
+    failures.push(`unexpected optional dependency ${alias}`);
+  }
+}
 for (const [relative, label] of [
   [`docs/releases/v${cargoVersion}.md`, "release note"],
 ]) {

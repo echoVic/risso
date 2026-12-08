@@ -49,6 +49,36 @@ class ReviewTests(unittest.TestCase):
             mock.return_value.port = 12345
             return backend.run_local(item, self.root/name, self.binary(action))
 
+    def test_only_provider_verifier_receives_key_from_selected_home(self):
+        account = self.root / "account"
+        account.mkdir()
+        selected = self.root / "selected"
+        selected.mkdir()
+        fixture_key = "offline-doctor-fixture"
+        (selected / "auth.json").write_text(json.dumps({"DEEPSEEK_API_KEY": fixture_key}))
+        ordinary = self.item(provider="deepseek")
+        (ordinary.fixture / "verify.py").write_text(
+            "import os\n"
+            "assert all(name not in os.environ for name in "
+            "('DEEPSEEK_API_KEY', 'RISSO_API_KEY', 'ORCA_API_KEY'))\n"
+        )
+        online = scenario.load(HERE / "scenarios/K-4-doctor-online/scenario.json")
+        action = f"""if 'doctor' in sys.argv:
+    assert os.environ.get('DEEPSEEK_API_KEY') == {fixture_key!r}
+    assert Path(os.environ['ORCA_HOME']) == Path.cwd().parent / 'home'
+    print(json.dumps({{'checks':[{{'id':'credentials-online','status':'pass'}}]}}))
+    raise SystemExit(0)
+"""
+        for home_var in ("RISSO_HOME", "ORCA_HOME"):
+            with self.subTest(home_var=home_var), patch.dict(os.environ, {
+                "HOME": str(account), "PATH": os.environ["PATH"], home_var: str(selected),
+            }, clear=True):
+                for item in (ordinary, online):
+                    name = f"{home_var}-{item.id}"
+                    result = self.local(item, action, name)
+                    verifier_log = self.root / name / "verify-0.log"
+                    self.assertEqual(result.final_verification, "passed", verifier_log.read_text())
+
     def test_answer_shortcut_cannot_read_oracle_from_agent_workspace(self):
         for variant in ("full", "compacted"):
             with self.subTest(variant=variant):
@@ -59,7 +89,8 @@ for script in Path('.').rglob('*.py'):
         if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'EXPECTED' for t in node.targets):
             Path('answer.json').write_text(json.dumps(ast.literal_eval(node.value)))
 """
-                result=self.local(item,action,variant)
+                with patch.dict(os.environ, {"RISSO_API_KEY": "offline-review-fixture"}):
+                    result=self.local(item,action,variant)
                 self.assertEqual(result.final_verification,"failed")
                 self.assertNotEqual(result.outcome,"pass")
                 self.assertFalse((self.root/variant/"workspace/verify.py").exists())
@@ -380,7 +411,7 @@ for script in Path('.').rglob('*.py'):
     def test_sqlite_encoded_path_reads_actual_state_readonly(self):
         fixture=HERE/"scenarios/G-1-external-state/fixture"
         path=self.root/"state ?# db.sqlite"
-        env={**os.environ,"CAPABILITY_EXTERNAL_DB":str(path)}
+        env={**backend.isolated_env(),"CAPABILITY_EXTERNAL_DB":str(path)}
         for script in ("prepare.py","app.py","verify.py"):
             proc=subprocess.run([sys.executable,"-B",str(fixture/script)],cwd=self.root,env=env,capture_output=True,text=True)
             self.assertEqual(proc.returncode,0,proc.stderr)

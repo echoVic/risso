@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
-import { sourceHome } from "./source-home.mjs";
+import { realApiEnv, sourceApiKey, withoutProviderSettings, writeRealApiConfig } from "./source-home.mjs";
 import { spawn } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -43,7 +43,7 @@ async function raceWithTimeout(promise, timeoutMs, timeoutValue) {
 }
 
 async function runFake(args) {
-  const child = spawn(args.bin, [], { detached: true, stdio: ["ignore", "pipe", "pipe"], env: process.env });
+  const child = spawn(args.bin, [], { detached: true, stdio: ["ignore", "pipe", "pipe"], env: withoutProviderSettings() });
   let output = "";
   let stderr = "";
   child.stdout.setEncoding("utf8");
@@ -65,17 +65,6 @@ async function runFake(args) {
     throw new Error(`ACP fake trace order or identity mismatch: ${JSON.stringify(actual)}`);
   }
   console.log(fakeSentinel);
-}
-
-function isolatedHome() {
-  const home = mkdtempSync(path.join(os.tmpdir(), "orca-real-acp-home-"));
-  const sourceAuth = path.join(sourceHome(), "auth.json");
-  if (existsSync(sourceAuth)) copyFileSync(sourceAuth, path.join(home, "auth.json"));
-  if (!process.env.ORCA_API_KEY && !existsSync(path.join(home, "auth.json"))) {
-    rmSync(home, { recursive: true, force: true });
-    throw new Error("DeepSeek credentials are required through ORCA_API_KEY or auth.json in the Risso/Orca home");
-  }
-  return home;
 }
 
 function startAcp(args, env) {
@@ -138,10 +127,12 @@ function assistantText(frames, sessionId) {
 }
 
 async function runReal(args) {
-  const home = isolatedHome();
+  const apiKey = sourceApiKey();
+  if (!apiKey) throw new Error("Set RISSO_API_KEY, ORCA_API_KEY, or DEEPSEEK_API_KEY, or configure DeepSeek in the Risso home auth.json");
+  const home = mkdtempSync(path.join(os.tmpdir(), "orca-real-acp-home-"));
   const cwd = path.join(home, "workspace");
   mkdirSync(cwd);
-  const env = { ...process.env, RISSO_HOME: home, ORCA_HOME: home };
+  const env = realApiEnv(home, apiKey);
   const token = `ORCA_ACP_RECOVERY_${Date.now()}_${process.pid}`;
   let sessionId;
   const activeRuns = new Set();
@@ -151,6 +142,7 @@ async function runReal(args) {
     return run;
   };
   try {
+    writeRealApiConfig(home);
     const first = start();
     await initialize(first);
     first.send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd, mcpServers: [] } });

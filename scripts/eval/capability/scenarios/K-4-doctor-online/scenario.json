@@ -7,6 +7,9 @@
   "verify": [
     "python3 verify.py"
   ],
+  "verify_env": {
+    "CAPABILITY_VERIFY_PROVIDER": "1"
+  },
   "limits": {
     "wall_seconds": 600,
     "verify_seconds": 120

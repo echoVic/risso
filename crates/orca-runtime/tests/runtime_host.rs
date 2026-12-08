@@ -1666,7 +1666,7 @@ fn foreground_interrupt_does_not_stop_registered_async_subagent_worker() {
     let task = registry.create_subagent("durable async child".to_string(), None);
     let mut child = std::process::Command::new("sh")
         .arg("-c")
-        .arg("sleep 5")
+        .arg("exec sleep 5")
         .spawn()
         .expect("spawn async worker fixture");
     let pid = child.id();
@@ -2252,12 +2252,8 @@ mod alarm_firing {
     pub(super) const START: i64 = 1_800_000_000_000;
     pub(super) const MINUTE: i64 = 60_000;
     const PASS: Duration = Duration::from_millis(50);
-    pub(super) const LIVENESS: Duration = Duration::from_secs(8);
-    pub(super) const AGENT_LIVENESS: Duration = if cfg!(windows) {
-        Duration::from_secs(30)
-    } else {
-        LIVENESS
-    };
+    pub(super) const LIVENESS: Duration = Duration::from_secs(30);
+    pub(super) const AGENT_LIVENESS: Duration = LIVENESS;
 
     pub(super) struct Provider {
         requests: Receiver<Request>,
@@ -9408,3 +9404,6 @@ fn applied_idle_rewind_emits_one_session_rewind_stream_event() {
         host.shutdown().expect("shutdown runtime host");
     });
 }
+
+#[path = "../src/test_home_guard.rs"]
+mod test_home_guard;

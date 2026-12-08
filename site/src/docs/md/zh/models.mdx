@@ -20,7 +20,7 @@ DeepSeek-V4.1-Flash，支持图像理解并采用 Flash 价格。旧名称
 
 状态栏和 `usage.updated` 事件里的成本是按美元估算的，`--max-cost-usd` 也用这个值。估算按 DeepSeek 公布的价格：输入（缓存未命中）、输入（缓存命中）和输出分别计价；周一至周五北京时间 9:00–12:00 和 14:00–18:00 为高峰时段，价格是空闲时段的两倍，中国法定节假日除外。周末和节假日全天按空闲价。
 
-DeepSeek 的联网搜索、网页抓取和 OCR 在 token 之外单独计费（搜索和抓取按次，OCR 按页），同样计入估算。这几项是 Risso 内置的价格，不分时段，也不受价格刷新和 `[models."<名称>".pricing]` 影响，见[联网搜索与网页抓取](configuration.md#联网搜索与网页抓取)和[读取文档和图片](configuration.md#读取文档和图片)。
+DeepSeek 的联网搜索、网页抓取和 OCR 在 token 之外单独计费（搜索和抓取按次，OCR 按页），同样计入估算。这几项是 Risso 内置的价格，不分时段，也不受价格刷新和 `[models."<名称>".pricing]` 影响，见[联网搜索与网页抓取](#configuration/联网搜索与网页抓取)和[读取文档和图片](#configuration/读取文档和图片)。
 
 估算是一个总数，这部分费用也会单独列出。一旦产生了费用，`/cost` 和 `/status` 会显示工具服务费，以及对应计费的搜索次数、抓取次数和 OCR 页数；每个 `usage.updated` 事件带有 `service_cost_usd`（`estimated_cost_usd` 中属于服务费的部分）和 `service_usage`（计费的 `deepseek_searches`、`deepseek_fetches`、`deepseek_ocr_pages`）。
 
@@ -83,4 +83,4 @@ risso exec \
   "重构解析器"
 ~~~
 
-模型、凭据、endpoint 与信任的优先级见[配置说明](configuration.md)。
+模型、凭据、endpoint 与信任的优先级见[配置说明](#configuration)。

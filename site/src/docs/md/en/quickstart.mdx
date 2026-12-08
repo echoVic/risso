@@ -24,12 +24,15 @@ irm https://rissoagent.dev/install.ps1 | iex
 
 On the first interactive launch after upgrading, choose **Migrate now** when prompted. Risso moves or merges your data into `~/.risso` and leaves a compatibility link at `~/.orca`. An explicit [Risso home](#configuration) skips migration.
 
-Run `risso migrate` to start manually, resume an interrupted move, or repair a migrated home. Use `risso migrate --dry-run` to preview the move and `risso migrate --rollback` to move the default home back.
+Run `risso migrate` to start manually, resume an interrupted move, or repair a migrated home. Use `risso migrate --dry-run` to preview the move and `risso migrate --rollback` to move the default home back. Use `risso migrate --yes` when running from a script.
 
-- In 0.6.x, `RISSO_*` variables take precedence and `ORCA_*` variables are still read as fallbacks.
-- Use `.risso/` for project state. Risso still reads `.orca/` for compatibility.
-- The `orca` alias works through 0.6.x when installed by a native installer or the npm bridge. Start new scripts with `risso`.
-- To switch npm packages manually, install the new package first. Removing the bridge also removes the npm-provided `orca` alias.
+If you still have the npm bridge, run `orca migrate`. After choosing **Migrate now** through the bridge at startup, the prompt switches npm packages and exits with “Done. Start Risso with `risso`.” On Windows, the switch finishes after the window closes. `orca migrate` leaves the npm package in place. To switch npm packages manually, install the new package first, using the command below.
+
+Use `.risso/` for project state. Risso still reads `.orca/` for compatibility. Start new scripts with `risso`.
+
+A project with only `.orca/` keeps writing new project files there. Rename it to `.risso/` to switch.
+
+In 0.6.x, `RISSO_*` variables take precedence and `ORCA_*` variables remain available as fallbacks. Native installers and the npm bridge provide the `orca` alias through 0.6.x. Uninstalling the bridge removes its alias.
 
 ```sh
 npm install -g @blade-ai/risso@0.6 && npm uninstall -g @blade-ai/orca
@@ -100,7 +103,7 @@ use `/trust` only after reviewing a folder and its intended permissions.
 The first run in a folder asks you to trust it or continue untrusted. Then type
 a task and press `Enter`. With an empty input, `?` lists every key; `/` opens
 the command menu, `@` mentions a file, and `Shift+Tab` changes the approval
-mode. See [Terminal UI](terminal-ui.md) for a tour of the screen.
+mode. See [Terminal UI](#terminal-ui) for a tour of the screen.
 
 ## Run headlessly
 
@@ -119,6 +122,6 @@ Continue a recorded headless session with:
 risso exec resume SESSION_ID "Continue from the checkpoint"
 ```
 
-See the [CLI Reference](cli-reference.md) for the exact public command and
-option surface, and [Configuration](configuration.md) for configuration
+See the [CLI Reference](#cli-reference) for the exact public command and
+option surface, and [Configuration](#configuration) for configuration
 precedence and trust rules.

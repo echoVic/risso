@@ -69,13 +69,17 @@ re-parsing; legacy string commands use the resolved shell dialect.
 
 On the first interactive launch after upgrading, choose **Migrate now** when prompted. Risso moves the default `~/.orca` directory to `~/.risso`, including settings, credentials, sessions, history, tasks, goals, and memory. It leaves a compatibility link at `~/.orca`. An explicit `RISSO_HOME` or `ORCA_HOME` keeps your configured home in use.
 
-Run `risso migrate` to start manually, resume an interrupted move, or repair a migrated home. Use `risso migrate --dry-run` to preview the move and `risso migrate --rollback` to move the default home back.
+Run `risso migrate` to start manually, resume an interrupted move, or repair a migrated home. Use `risso migrate --dry-run` to preview the move and `risso migrate --rollback` to move the default home back. Use `risso migrate --yes` for scripted migration with non-interactive input.
 
 With no explicit override, `<home>` is `~/.risso` once Risso has created or migrated it. Otherwise it is `~/.orca` while it resolves to a directory other than Risso’s compatibility link, and `~/.risso` otherwise. An override uses `RISSO_HOME` first, or `ORCA_HOME` if `RISSO_HOME` is unset. A blank override selects the default.
 
 If an unmarked `~/.risso` contains files, migration merges them into the Orca home before moving it. If `~/.risso` is already a Risso home and an older Orca has left a real `~/.orca` directory, migration merges the other way. The active home wins at each clashing path. The command prints each clashing relative path and stores the losing entries in `<home>/merge-backups/<YYYYMMDD-HHMMSS>[-N]`. Rollback leaves the backup in place. If a file or unsupported link blocks `~/.risso`, close Risso, move a blocking file or link to a safe location, or fix the directory permissions, then retry the migration.
 
 If you still have the npm bridge, only `orca` is available until you switch packages, so run `orca migrate`. `--rollback` records a dismissal so the startup offer does not return. To go back to the 0.5.x npm package, run `npm install -g @blade-ai/orca@0.5` because `@blade-ai/orca@latest` is now the bridge.
+
+After choosing **Migrate now** through the npm bridge, the prompt switches npm packages and exits with “Done. Start Risso with `risso`.” On Windows, the switch finishes after the window closes. `orca migrate` leaves the npm package in place. To switch it manually, use the npm command below.
+
+A project with only `.orca/` keeps writing new project files there. Rename that folder to `.risso/` to switch.
 
 - In 0.6.x, `RISSO_*` variables take precedence and `ORCA_*` variables are still read as fallbacks.
 - Use `.risso/` for project state. Risso still reads `.orca/` for compatibility.
@@ -280,7 +284,7 @@ in `risso exec`, the app server, ACP, and the daemon.
 
 ### Use Risso from Pilion Browser
 
-[Pilion Browser](https://github.com/echoVic/pilion-browser) is a desktop browser that works as an ACP client. The preset forwards `DEEPSEEK_API_KEY`, and exposes its own tabs to Risso as MCP tools (`browser_snapshot`, `browser_screenshot`, navigate, click, type) with approval-before-action and human takeover. Installers for macOS, Windows and Linux are on the [Pilion releases page](https://github.com/echoVic/pilion-browser/releases).
+[Pilion Browser](https://github.com/echoVic/pilion-browser) is a desktop browser that works as an ACP client. The built-in **Orca** preset forwards `DEEPSEEK_API_KEY` and exposes its own tabs to Risso as MCP tools (`browser_snapshot`, `browser_screenshot`, navigate, click, type) with approval-before-action and human takeover. Installers for macOS, Windows and Linux are on the [Pilion releases page](https://github.com/echoVic/pilion-browser/releases).
 
 When `orca` is available, the built-in **Orca** preset runs `orca --mode=acp`. Native installers provide the alias. The `@blade-ai/risso` package installs only `risso`, and the npm switch above removes the `@blade-ai/orca` bridge. After switching, in Pilion’s Agent settings, add a custom local command for `risso --mode=acp`: set the command to `risso` (or its absolute path) and the arguments to `["--mode=acp"]`.
 

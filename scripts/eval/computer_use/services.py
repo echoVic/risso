@@ -11,6 +11,9 @@ import time
 from urllib.parse import parse_qs
 from urllib.request import urlopen
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from source_home import isolated_env
+
 SOCKET = 'orca-cu-eval'
 
 
@@ -20,7 +23,7 @@ class Tmux:
 
     def call(self, *args, check=True):
         r = subprocess.run(['tmux', '-L', SOCKET, '-f', '/dev/null', *map(str, args)],
-                           capture_output=True, text=True, timeout=10)
+                           capture_output=True, text=True, timeout=10, env=isolated_env())
         if check and r.returncode:
             raise RuntimeError(f'tmux {args[0]} failed: {r.stderr.strip()}')
         return r.stdout.strip()

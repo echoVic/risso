@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 const repoRoot = path.resolve(import.meta.dirname, "..", "..");
 const harness = path.join(repoRoot, "scripts", "release", "real-api-tui-approval-recovery.mjs");
 const tempDir = mkdtempSync(path.join(os.tmpdir(), "orca-real-tui-harness-test-"));
+process.on("exit", () => rmSync(tempDir, { recursive: true, force: true }));
+const account = path.join(tempDir, "account");
+mkdirSync(account);
+const env = { HOME: account, PATH: process.env.PATH };
 const fakeBin = path.join(tempDir, "fake-orca.mjs");
 
 writeFileSync(
@@ -65,7 +69,7 @@ function invoke(scenario, timeoutMs = 10000) {
           cwd: repoRoot,
           encoding: "utf8",
           env: {
-            ...process.env,
+            ...env,
             ORCA_RELEASE_FAKE_SCENARIO: scenario,
             ORCA_RELEASE_FAKE_LOG: path.join(tempDir, `${scenario}.log`),
           },
@@ -113,6 +117,7 @@ const relative = (() => {
   try {
     execFileSync(process.execPath, [harness, "--bin", "relative/orca"], {
       cwd: repoRoot,
+      env,
       stdio: "pipe",
     });
     return true;

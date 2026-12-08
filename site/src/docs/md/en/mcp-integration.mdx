@@ -29,7 +29,7 @@ an environment variable read at connect time instead of storing a token in
 the config file.
 
 `risso mcp add` does not set capabilities, timeouts, or
-[tool filters](#tool-filters). A new server defaults to a read-only capability
+[tool filters](#mcp-integration/tool-filters). A new server defaults to a read-only capability
 set; grant only what the integration needs by editing the entry
 `risso mcp add` created:
 
@@ -90,7 +90,7 @@ bearer_token_env_var = "SEARCH_TOKEN"   # --bearer-token-env-var
 name = "tracker"
 transport = "http"
 url = "https://tracker.example.test/mcp"
-oauth_client_id = "orca-cli"            # --client-id
+oauth_client_id = "my-client-id"        # --client-id
 oauth_callback_port = 51000             # --callback-port
 ~~~
 
@@ -142,7 +142,7 @@ connecting too, and so does `Ctrl+C` while `risso exec` waits for them.
 
 ## Manage servers in the TUI
 
-In the TUI, `/mcp` opens the searchable `servers`, `tools`, and `prompts` tabs. Select **Add a server**, fill in the form, and press `Enter` to save to the user configuration. Adding, enabling, disabling, removing, and changing tool loading take effect in new sessions. For existing connections, `Ctrl+R` reconnects, `Ctrl+L` starts or cancels OAuth login, and `Ctrl+X` logs out. See [Terminal UI](terminal-ui.md#mcp-servers) for the full controls.
+In the TUI, `/mcp` opens the searchable `servers`, `tools`, and `prompts` tabs. Select **Add a server**, fill in the form, and press `Enter` to save to the user configuration. Adding, enabling, disabling, removing, and changing tool loading take effect in new sessions. For existing connections, `Ctrl+R` reconnects, `Ctrl+L` starts or cancels OAuth login, and `Ctrl+X` logs out. See [Terminal UI](#terminal-ui/mcp-servers) for the full controls.
 
 ## Prompts
 
@@ -160,7 +160,7 @@ server reports an error, the conversation says so and nothing is sent.
 dropped, though its request runs to its end on the server. A prompt can run
 before your first message: what it returns is that message, and starts the
 conversation. See
-[Terminal UI](terminal-ui.md#mcp-prompts) for the argument rules and limits.
+[Terminal UI](#terminal-ui/mcp-prompts) for the argument rules and limits.
 
 ## Resources
 
@@ -303,7 +303,7 @@ such a rule by hand, name the tool as Risso does, as the `/mcp` details show
 it: lowercase, with every run of other characters turned into `_`. Risso reads
 a rule's `mcp__` name the same way, so `mcp__GitHub__createIssue` also names
 `mcp__github__createissue`. See
-[Permission rules](approval-modes.md#permission-rules). If the rule cannot be
+[Permission rules](#approval-modes/permission-rules). If the rule cannot be
 saved (an existing config that fails to parse, for example), the call still
 runs and the rest of this session still skips the prompt; the conversation
 explains that saving the rule failed.

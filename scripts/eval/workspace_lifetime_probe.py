@@ -27,6 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 # 40 one-second ticks: long enough to observe after the session ends.
 SERVICE = "i=0; while [ $i -lt 40 ]; do echo tick-$i >> {marker}; i=$((i+1)); sleep 1; done; echo finished"
@@ -48,12 +49,8 @@ def tick_count(marker: Path) -> int:
 def run_case(binary: str, port: int, lifetime: str | None) -> dict:
     work = tempfile.mkdtemp()
     marker = Path(work) / "ticks"
-    env = dict(os.environ)
+    env = isolated_env()
     env["ORCA_HOME"] = tempfile.mkdtemp()
-    env.pop("RISSO_HOME", None)
-    env.pop("RISSO_INVOKED_AS", None)
-    env.pop("RISSO_NPM_BRIDGE", None)
-    env.pop("DEEPSEEK_API_KEY", None)
     command = SERVICE.format(marker=marker)
     tokens = [
         "FIMODE=tool_script",

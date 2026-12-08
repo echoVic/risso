@@ -189,10 +189,12 @@ fn parse_max_budget() -> Result<u64, String> {
 }
 
 fn load_api_key() -> Option<String> {
-    if let Ok(key) = std::env::var("DEEPSEEK_API_KEY")
-        && !key.is_empty()
-    {
-        return Some(key);
+    for name in ["RISSO_API_KEY", "ORCA_API_KEY", "DEEPSEEK_API_KEY"] {
+        if let Ok(key) = std::env::var(name)
+            && !key.trim().is_empty()
+        {
+            return Some(key);
+        }
     }
     let auth_path = orca_core::config::file::auth_path()?;
     let content = std::fs::read_to_string(auth_path).ok()?;

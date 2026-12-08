@@ -92,7 +92,7 @@ CLI 选项优先于环境变量、受信任项目配置、用户配置和内置�
 | `6` Always allow the `<server>` server (saved) | 仅 MCP 工具提供。执行，本会话内该服务器上的所有工具都不再询问，改为保存一条覆盖整个服务器的允许规则。 |
 | `7` Always allow this app (saved) | 仅 computer use 提供。执行，本会话允许该应用，并保存一条精确匹配其 bundle id 的 allow 规则。 |
 
-MCP 工具的调用里，选项 `5`、`6` 取代 `2` 的位置：MCP 工具调用的目标就是工具自己的名字，再次允许这一次调用，允许的不会比 `3` 更多。规则保存失败时（比如现有配置解析不了），这次调用仍会执行，本会话也仍然不再询问；界面会说明规则未能保存的原因。规则的形状见[权限规则](#权限规则)。
+MCP 工具的调用里，选项 `5`、`6` 取代 `2` 的位置：MCP 工具调用的目标就是工具自己的名字，再次允许这一次调用，允许的不会比 `3` 更多。规则保存失败时（比如现有配置解析不了），这次调用仍会执行，本会话也仍然不再询问；界面会说明规则未能保存的原因。规则的形状见[权限规则](#approval-modes/权限规则)。
 
 `computer` 调用有应用目标时，选项是 `1` Allow once、`2` Allow this app this session、
 `3` Allow all apps this session、`7` Always allow this app (saved)、`5` Always allow
@@ -106,7 +106,7 @@ computer 调用后，即使这个面板还开着，Risso 的 Esc 监听也会停
 窗口面板不提供保存或所有应用的选项。
 在 `full-auto` 之外，应用、通配符和整个工具的 allow 规则都不覆盖这些窗口，
 只有精确窗口 allow 才行。`full-auto` 不询问窗口，密码输入的规则见下文。
-归属规则和已知限制见[你的窗口](computer-use.md#你的窗口)。
+归属规则和已知限制见[你的窗口](#computer-use/你的窗口)。
 
 在 `full-auto` 之外，终端和 IDE 需要针对该应用本身的授权：`1`、`2` 或 `7`，
 或者 `pattern` 为精确 bundle id 的 allow 规则。**Allow all apps this session**、
@@ -121,7 +121,7 @@ computer 调用后，即使这个面板还开着，Risso 的 Esc 监听也会停
 allow 规则预先批准。`full-auto` 中，密码输入使用普通的 `bundle#secure` 目标，
 因此上述整个工具规则可以预先批准不能执行命令的应用的密码输入。
 窗口 deny 和 prompt 规则（`bundle#window:<id>`）此时不适用；应用 deny 和 prompt
-规则仍生效。匹配的 deny 规则仍优先。详见[Computer use](computer-use.md#应用授权)。
+规则仍生效。匹配的 deny 规则仍优先。详见[Computer use](#computer-use/应用授权)。
 
 驱动因坐标操作或过期观察，在投递时才发现密码框时，会拒绝未批准的输入。
 需要重新观察，再以密码框的元素 id 重试并请求审批。
@@ -134,11 +134,11 @@ allow 规则预先批准。`full-auto` 中，密码输入使用普通的 `bundle
 
 ## Plan 模式
 
-在 plan 模式下，Risso 只读地调查，可能会先问几个澄清问题，最后给出计划。随后 **Plan ready** 对话框让你选择：实现计划（切回进入 plan 之前的模式；如果会话一开始就在 plan 模式，则切到 auto-edit），或者留在 plan 模式继续完善。对话进行到一半也可以切到 plan 模式。详见[终端界面](terminal-ui.md)。
+在 plan 模式下，Risso 只读地调查，可能会先问几个澄清问题，最后给出计划。随后 **Plan ready** 对话框让你选择：实现计划（切回进入 plan 之前的模式；如果会话一开始就在 plan 模式，则切到 auto-edit），或者留在 plan 模式继续完善。对话进行到一半也可以切到 plan 模式。详见[终端界面](#terminal-ui)。
 
 对于 `computer`，plan 模式只允许 `list_apps` 和 `observe`。`list_apps` 不需要应用授权；
 `observe` 会请求应用授权，已有适用规则或授权时除外。观察你的已有窗口还需要这个窗口自己的授权。规则不能放开 plan 模式下的其他
-computer 动作。`full-auto` 下的应用调用不再请求应用授权，详见[Computer use](computer-use.md#审批模式)。
+computer 动作。`full-auto` 下的应用调用不再请求应用授权，详见[Computer use](#computer-use/审批模式)。
 
 ## 权限规则
 
@@ -196,4 +196,4 @@ risso trust add --cwd ./project
 risso trust remove --cwd ./project
 ~~~
 
-优先级和存储位置见[配置说明](configuration.md)。
+优先级和存储位置见[配置说明](#configuration)。

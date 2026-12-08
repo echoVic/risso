@@ -10,10 +10,6 @@ on:
       - "src/**"
       - "crates/**"
       - "tests/**"
-      - "tests/install_sh_contract.test.mjs"
-      - "tests/source_home.test.mjs"
-      - "tests/resolve-risso-home.ps1"
-      - "tests/release_workflow_contract.test.mjs"
       - "terminal_bench/**"
       - "npm/orca/**"
       - "npm/risso/**"
@@ -35,10 +31,6 @@ on:
       - "src/**"
       - "crates/**"
       - "tests/**"
-      - "tests/install_sh_contract.test.mjs"
-      - "tests/source_home.test.mjs"
-      - "tests/resolve-risso-home.ps1"
-      - "tests/release_workflow_contract.test.mjs"
       - "terminal_bench/**"
       - "npm/orca/**"
       - "npm/risso/**"
@@ -74,7 +66,7 @@ jobs:
       - name: Install test runtime dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y ripgrep bubblewrap
+          sudo apt-get install -y ripgrep bubblewrap tmux wget
       - name: Validate reviewed artifacts and current inventories
         run: |
           node scripts/test-validate-runtime-surface-contract.mjs
@@ -92,9 +84,27 @@ jobs:
       - name: Validate repository adapters and hygiene
         run: |
           python3 -m unittest discover -s terminal_bench -p 'test_*.py' -v
-          python3 -m unittest scripts/eval/test_repo_task.py terminal_bench/test_orca_agent.py
+          python3 -m unittest discover -s scripts/eval/computer_use -p test_environment.py
           node scripts/test-repository-hygiene.mjs
-          node --test tests/npm_launcher_contract.test.mjs tests/release_workflow_contract.test.mjs tests/install_sh_contract.test.mjs tests/source_home.test.mjs
+          node --test tests/npm_launcher_contract.test.mjs tests/release_workflow_contract.test.mjs tests/install_sh_contract.test.mjs tests/install_ps1_contract.test.mjs tests/source_home.test.mjs tests/pages_workflow_contract.test.mjs
+      - name: Run offline release and eval fixture tests
+        run: |
+          scratch=$(mktemp -d)
+          trap 'rm -rf "$scratch"' EXIT
+          mkdir -p "$scratch/home" "$scratch/tmp"
+          env -i PATH="$PATH" HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+            python3 -m unittest scripts/eval/test_repo_task.py terminal_bench/test_orca_agent.py \
+              scripts/eval/code_mode/test_expected.py scripts/eval/code_mode/test_run.py
+          env -i PATH="$PATH" HOME="$scratch/home" TMPDIR="$scratch/tmp" \
+            npm_config_offline=true npm_config_registry=http://127.0.0.1:1/ \
+            npm_config_prefix="$scratch/prefix" npm_config_cache="$scratch/cache" \
+            node --test --test-concurrency=1 \
+              scripts/release/test-smoke-npm.mjs scripts/release/test-verify-version-sync.mjs \
+              scripts/release/test-verify-published.mjs scripts/release/test-verify-public-real-api.mjs \
+              scripts/release/test-real-api-environment.mjs scripts/release/test-real-api-e2e.mjs \
+              scripts/release/test-real-api-acp-surface.mjs \
+              scripts/release/test-real-api-server-approval-recovery.mjs \
+              scripts/release/test-real-api-tui-approval-recovery.mjs scripts/release/test-stage-npm.mjs
       - name: Run TUI library gate
         env:
           RUST_BACKTRACE: "1"
@@ -115,8 +125,22 @@ jobs:
           cargo test -p orca-runtime --test subagent_observability_contract --locked -- --test-threads=1
           cargo test -p orca-runtime --test runtime_surface_interaction --locked -- --test-threads=1
           cargo test --test subagent_contract --locked -- --test-threads=1
-      - name: Check that tests left the user's Orca home alone
+      - name: Check that tests left both default homes alone
+        if: ${{ always() }}
         run: |
-          if [ -e "$HOME/.orca" ] && [ -n "$(find "$HOME/.orca" -newer "$RUNNER_TEMP/orca-home-marker" -print -quit)" ]; then
-            echo "tests wrote to $HOME/.orca:"; find "$HOME/.orca" -newer "$RUNNER_TEMP/orca-home-marker" | head -50; exit 1
+          marker="$RUNNER_TEMP/orca-home-marker"
+          if [ ! -f "$marker" ]; then
+            echo "Missing test home marker at $marker" >&2
+            exit 1
+          fi
+          leaked=0
+          for dir in "$HOME/.orca" "$HOME/.risso"; do
+            if [ -e "$dir" ] && [ -n "$(find "$dir" -newer "$marker" -print -quit)" ]; then
+              echo "tests wrote to $dir:"
+              find "$dir" -newer "$marker" | sed -n '1,50p'
+              leaked=1
+            fi
+          done
+          if [ "$leaked" -ne 0 ]; then
+            exit 1
           fi

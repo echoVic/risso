@@ -5035,7 +5035,7 @@ done
         let detached = task_registry.create_subagent("detached worker".to_string(), None);
         let worker = Command::new("sh")
             .arg("-c")
-            .arg("sleep 30")
+            .arg("exec sleep 30")
             .spawn()
             .expect("spawn the worker's process");
         let worker_pid = worker.id();

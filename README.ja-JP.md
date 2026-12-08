@@ -46,13 +46,17 @@ npm パッケージは macOS、Linux、Windows の ARM64 / x64 に対応して�
 
 更新後の初回の対話起動で移行の案内が表示されたら、**Migrate now** を選んでください。Risso は既定のデータディレクトリを `~/.orca` から `~/.risso` へ移し、設定、認証情報、セッション、履歴、タスク、目標、メモリを引き継ぎます。`~/.orca` には互換用のリンクが残ります。`RISSO_HOME` または `ORCA_HOME` を指定している場合は、そのディレクトリを引き続き使います。
 
-`risso migrate` で手動移行、中断した移行の再開、移行済みディレクトリの修復ができます。`risso migrate --dry-run` で変更を確認し、`risso migrate --rollback` で既定のディレクトリを元の場所へ戻せます。
+`risso migrate` で手動移行、中断した移行の再開、移行済みディレクトリの修復ができます。`risso migrate --dry-run` で変更を確認し、`risso migrate --rollback` で既定のディレクトリを元の場所へ戻せます。スクリプトから移行する場合は `risso migrate --yes` を使ってください。
 
 明示的な指定がなければ、`<home>` は Risso が作成または移行した `~/.risso` です。それ以外では、`~/.orca` が `~/.risso` と同じ場所を指す互換リンクではなく、ディレクトリとして解決できる場合は `~/.orca` を使い、そうでなければ `~/.risso` を使います。`RISSO_HOME` が未設定の場合だけ `ORCA_HOME` を参照し、空白の指定では既定の場所を使います。
 
 未登録の `~/.risso` にファイルがあれば、移行で Orca のホームに統合してから移動します。`~/.risso` がすでに Risso のホームで、旧版 Orca が実ディレクトリ `~/.orca` を作った場合は、Orca のデータを Risso のホームに統合します。同じパスでは使用中のホームの内容を優先し、競合する相対パスを一つずつ表示し、競合した内容は `<home>/merge-backups/<YYYYMMDD-HHMMSS>[-N]` に保存します。ロールバックでもバックアップは残ります。Risso を終了してから、`~/.risso` を塞ぐファイルや未対応リンクを安全な場所に移してください。ディレクトリを読めない場合は権限を修正し、移行を再実行してください。
 
 npm の移行用パッケージでは、切り替えまで `orca` だけが使えるため、`orca migrate` を実行してください。`--rollback` は案内を非表示にする設定を記録するため、次回起動時に案内は表示されません。npm で 0.5.x に戻すには `npm install -g @blade-ai/orca@0.5` を実行してください。`@blade-ai/orca@latest` は現在、移行用パッケージです。
+
+npm の移行用パッケージから起動し、**Migrate now** を選ぶと、移行後に npm パッケージが切り替わり、「Done. Start Risso with `risso`.」と表示して終了します。Windows ではウィンドウを閉じた後に切り替えが完了します。`orca migrate` で移行した場合は、下記の npm コマンドで手動で切り替えてください。
+
+プロジェクトに `.orca/` だけがある場合、新しいプロジェクトファイルもそこに書き込まれます。切り替えるにはフォルダー名を `.risso/` に変更してください。
 
 - 0.6.x では `RISSO_*` を優先し、未設定なら `ORCA_*` も読み込みます。
 - プロジェクトの状態には `.risso/` を使います。互換性のため `.orca/` も読み込まれます。
@@ -86,7 +90,7 @@ TUI では `@` でファイル、Skills、Plugins、MCP Resources を検索で�
 
 ### Pilion Browser から Risso を使う
 
-[Pilion Browser](https://github.com/echoVic/pilion-browser) は ACP クライアントとして動作するデスクトップブラウザーです。プリセットは `DEEPSEEK_API_KEY` を転送し、自身のタブを MCP ツール（`browser_snapshot`、`browser_screenshot`、ナビゲート、クリック、入力）として Risso に公開します。操作前の承認と人間による引き継ぎに対応しています。macOS、Windows、Linux のインストーラーは [Pilion のリリースページ](https://github.com/echoVic/pilion-browser/releases) にあります。
+[Pilion Browser](https://github.com/echoVic/pilion-browser) は ACP クライアントとして動作するデスクトップブラウザーです。組み込みの **Orca** プリセットは `DEEPSEEK_API_KEY` を転送し、自身のタブを MCP ツール（`browser_snapshot`、`browser_screenshot`、ナビゲート、クリック、入力）として Risso に公開します。操作前の承認と人間による引き継ぎに対応しています。macOS、Windows、Linux のインストーラーは [Pilion のリリースページ](https://github.com/echoVic/pilion-browser/releases) にあります。
 
 `orca` が利用できる場合、組み込みの **Orca** プリセットは `orca --mode=acp` を実行します。ネイティブインストーラーはこのエイリアスを作成します。`@blade-ai/risso` がインストールするのは `risso` のみで、上の npm 切り替え手順では移行用の `@blade-ai/orca` パッケージが削除されます。切り替え後は、Pilion の Agent 設定で `risso --mode=acp` をカスタムローカルコマンドとして追加してください。コマンドには `risso`（またはその絶対パス）、引数には `["--mode=acp"]` を指定します。
 
