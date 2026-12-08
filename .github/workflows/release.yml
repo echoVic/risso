@@ -65,7 +65,7 @@ jobs:
           node scripts/test-validate-runtime-surface-contract.mjs
           node scripts/validate-runtime-surface-contract.mjs
           cargo metadata --locked --format-version 1 > /dev/null
-          cargo test -p orca-tui runtime_surface_contract --lib --locked
+          cargo nextest run -p orca-tui --lib --locked --no-tests=fail --retries 0 -E 'test(=surface_boundary_tests::runtime_surface_contract_user_actions_are_exactly_classified_with_required_recovery_variants)'
       - name: Validate repository adapters and hygiene
         if: github.event_name == 'workflow_dispatch'
         run: |
@@ -88,12 +88,17 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets --locked -j 1
           cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0
-          cargo test -p orca-runtime --lib generation_stop_terminal_mapping_preserves_not_started_reasons --locked -- --test-threads=1
-          cargo test -p orca-runtime --lib surface_goal_terminal_checkpoint_failure_recovers_exact_verified_batch --locked -- --test-threads=1
-          cargo test -p orca-runtime --test runtime_host --locked -- --test-threads=1
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 --test-threads=1 -E 'test(=runtime_surface::commit::tests::generation_stop_terminal_mapping_preserves_not_started_reasons)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 --test-threads=1 -E 'test(=runtime_host::tests::surface_goal_terminal_checkpoint_failure_recovers_exact_verified_batch)'
           cargo test -p orca-runtime --test subagent_observability_contract --locked -- --test-threads=1
           cargo test -p orca-runtime --test runtime_surface_interaction --locked -- --test-threads=1
           cargo test --test subagent_contract --locked -- --test-threads=1
+      - name: Rerun runtime host contracts serially
+        if: github.event_name == 'workflow_dispatch'
+        timeout-minutes: 12
+        env:
+          RUST_BACKTRACE: "1"
+        run: cargo test -p orca-runtime --test runtime_host --locked -- --test-threads=1
 
   version:
     runs-on: ubuntu-latest
@@ -195,11 +200,11 @@ jobs:
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=system_prompt::tests::prompt_names_powershell_7_as_the_active_shell_dialect)'
-          cargo test -p orca-tui altgr_char_is_normalized_to_text_input_on_windows_only --locked -- --nocapture
-          cargo test -p orca-runtime windows_standalone_update_uses_downloaded_powershell_installer --locked -- --nocapture
-          cargo test -p orca-runtime windows_npm_update_waits_for_running_orca_before_replacing_package --locked -- --nocapture
-          cargo test -p orca-runtime --lib goal_runtime_lease_is_shared_in_process_and_exclusive_across_processes --locked -- --nocapture
-          cargo test -p orca-runtime --test runtime_surface_commit thread_and_policy_owner_leases_fail_closed_and_wall_rollback_has_no_authority --locked -- --nocapture
+          cargo nextest run -p orca-tui --lib --locked --no-tests=fail --retries 0 -E 'test(=composer_input_actions::windows_input_tests::altgr_char_is_normalized_to_text_input_on_windows_only)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=update_check::tests::windows_standalone_update_uses_downloaded_powershell_installer)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=update_check::tests::windows_npm_update_waits_for_running_orca_before_replacing_package)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=goal_actor::tests::goal_runtime_lease_is_shared_in_process_and_exclusive_across_processes)'
+          cargo nextest run -p orca-runtime --test runtime_surface_commit --locked --no-tests=fail --retries 0 -E 'test(=thread_and_policy_owner_leases_fail_closed_and_wall_rollback_has_no_authority)'
           cargo build -p orca-windows-runner --locked
           cargo nextest run -p orca-tui --lib --locked --profile ci-serial --retries 0
           cargo nextest run --test tui_pty_contract --locked --profile ci-serial --no-tests=pass --retries 0
@@ -212,17 +217,17 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo test -p orca-platform --locked -- --nocapture
           cargo test -p orca-windows-sandbox --locked -- --nocapture
-          cargo test -p orca-tools sandbox --locked -- --nocapture
-          cargo test -p orca-runtime native_windows_shells_accept_capability_sandbox_modes --locked -- --nocapture
-          cargo test -p orca-runtime restricted_windows_pty_session_keeps_terminal_and_resizes --locked -- --nocapture
-          cargo test -p orca-runtime native_pty_capabilities_match_supported_hosts --locked -- --nocapture
-          cargo test --test session_server_contract server_mode_reports_shell_capabilities --locked -- --nocapture
+          cargo nextest run -p orca-tools --locked --no-tests=fail --retries 0 -E 'test(/sandbox/)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=shell_session::tests::native_windows_shells_accept_capability_sandbox_modes)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=shell_session::tests::restricted_windows_pty_session_keeps_terminal_and_resizes)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=shell_session::tests::native_pty_capabilities_match_supported_hosts)'
+          cargo nextest run --test session_server_contract --locked --no-tests=fail --retries 0 -E 'test(=server_mode_reports_shell_capabilities)'
           cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=system_prompt::tests::prompt_names_powershell_7_as_the_active_shell_dialect)'
-          cargo test -p orca-tui altgr_char_is_normalized_to_text_input_on_windows_only --locked -- --nocapture
-          cargo test -p orca-runtime windows_standalone_update_uses_downloaded_powershell_installer --locked -- --nocapture
-          cargo test -p orca-runtime windows_npm_update_waits_for_running_orca_before_replacing_package --locked -- --nocapture
-          cargo test -p orca-runtime --lib goal_runtime_lease_is_shared_in_process_and_exclusive_across_processes --locked -- --nocapture
-          cargo test -p orca-runtime --test runtime_surface_commit thread_and_policy_owner_leases_fail_closed_and_wall_rollback_has_no_authority --locked -- --nocapture
+          cargo nextest run -p orca-tui --lib --locked --no-tests=fail --retries 0 -E 'test(=composer_input_actions::windows_input_tests::altgr_char_is_normalized_to_text_input_on_windows_only)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=update_check::tests::windows_standalone_update_uses_downloaded_powershell_installer)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=update_check::tests::windows_npm_update_waits_for_running_orca_before_replacing_package)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=goal_actor::tests::goal_runtime_lease_is_shared_in_process_and_exclusive_across_processes)'
+          cargo nextest run -p orca-runtime --test runtime_surface_commit --locked --no-tests=fail --retries 0 -E 'test(=thread_and_policy_owner_leases_fail_closed_and_wall_rollback_has_no_authority)'
           cargo build -p orca-windows-runner --locked
           cargo nextest run -p orca-tui --lib --locked --profile ci-serial --retries 0
           cargo nextest run --test tui_pty_contract --locked --profile ci-serial --no-tests=pass --retries 0

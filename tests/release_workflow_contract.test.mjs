@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
@@ -120,6 +122,65 @@ test("Windows x64 CI runs the HTTP installer contract under Windows PowerShell 5
   assert.ok(x64, "Windows CI must define the native x64 job");
   assert.match(x64, /Verify installer downloads under Windows PowerShell 5\.1\s+shell: powershell\s+run: node --test tests\/install_ps1_http_contract\.test\.mjs/,
     "Windows x64 must exercise the HTTP installer fixture in CI");
+});
+
+test("Windows CI and release dry-runs fail when a named Rust filter matches no tests", () => {
+  const cargoSubstringFilter = /^\s*cargo test (?:-p [\w-]+ |--test [\w-]+ |--lib |--locked )*[\w:]+(?: |$)/m;
+  for (const [name, source] of [["Windows CI", windowsWorkflow], ["Release dry-run", workflow]]) {
+    assert.doesNotMatch(source, cargoSubstringFilter, `${name} must use nextest for named filters so empty selections fail`);
+    const selected = source.split(/\r?\n/).filter((line) => line.includes("cargo nextest run") && line.includes("-E 'test("));
+    assert.ok(selected.length, `${name} must run the named Rust contracts`);
+    for (const command of selected) {
+      assert.match(command, /--no-tests=fail\b/, `${name} must fail if this filter is empty: ${command.trim()}`);
+    }
+  }
+});
+
+test("the release dry-run bounds the serial runtime_host rerun", () => {
+  const step = workflow.split(/\r?\n      - name:/).find((block) =>
+    block.includes("cargo test -p orca-runtime --test runtime_host --locked -- --test-threads=1"));
+  assert.ok(step, "the release dry-run must retain the serial runtime_host rerun");
+  assert.match(step, /\n\s+timeout-minutes: [1-9]\d*\b/, "the serial runtime_host rerun must have a step timeout");
+});
+
+test("both Windows jobs check the default homes after the test steps", () => {
+  const [, x64, arm64] = windowsWorkflow.split(/\r?\n  native-(?:x64|arm64):/);
+  for (const [name, job] of [["x64", x64], ["ARM64", arm64]]) {
+    assert.ok(job, `Windows CI must define the native ${name} job`);
+    const marker = job.indexOf("node scripts/check-ci-test-homes.mjs mark");
+    assert.ok(marker !== -1 && marker < job.indexOf("- name: Validate reviewed platform boundaries"),
+      `Windows ${name} must mark the default homes before running tests`);
+    assert.match(job, /Check that tests left both default homes alone\s+if: \$\{\{ always\(\) \}\}\s+run: node scripts\/check-ci-test-homes\.mjs check\s*$/,
+      `Windows ${name} must check both homes even after a failed test step`);
+  }
+});
+
+test("the Windows home check catches a new home and writes inside an existing home", (t) => {
+  const scratch = mkdtempSync(path.join(os.tmpdir(), "ci-test-homes-"));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const profile = path.join(scratch, "profile");
+  const orca = path.join(profile, ".orca");
+  const risso = path.join(profile, ".risso");
+  mkdirSync(orca, { recursive: true });
+  const config = path.join(orca, "config.toml");
+  writeFileSync(config, "update_check = false\n");
+  const run = (mode) => spawnSync(process.execPath, [path.join(root, "scripts/check-ci-test-homes.mjs"), mode], {
+    env: { ...process.env, USERPROFILE: profile, RUNNER_TEMP: scratch },
+    encoding: "utf8", timeout: 5_000,
+  });
+  const missingMarker = run("check");
+  assert.equal(missingMarker.status, 1);
+  assert.match(missingMarker.stderr, /Missing test home marker/, "the check must fail without a baseline marker");
+  assert.equal(run("mark").status, 0, "mark must record the start of the tests");
+  assert.equal(run("check").status, 0, "an untouched pre-existing home must pass");
+
+  writeFileSync(config, "update_check = true\n");
+  mkdirSync(risso);
+  const changed = run("check");
+  assert.equal(changed.status, 1, "writes to the default homes must fail the guard");
+  assert.ok(changed.stderr.includes(`tests wrote to ${orca}:`) && changed.stderr.includes(config),
+    "the guard must report writes inside an existing .orca home");
+  assert.ok(changed.stderr.includes(`tests wrote to ${risso}:`), "the guard must report a newly created .risso home");
 });
 
 
