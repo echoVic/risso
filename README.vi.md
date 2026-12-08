@@ -46,13 +46,17 @@ Gói npm hỗ trợ macOS, Linux và Windows trên ARM64 và x64. Các tệp d�
 
 Trong lần khởi chạy tương tác đầu tiên sau khi cập nhật, chọn **Migrate now** khi thấy lời nhắc. Risso chuyển thư mục dữ liệu mặc định từ `~/.orca` sang `~/.risso`, bao gồm cấu hình, thông tin xác thực, phiên làm việc, lịch sử, tác vụ, mục tiêu và bộ nhớ. Một liên kết tương thích vẫn nằm ở `~/.orca`. Nếu bạn đặt `RISSO_HOME` hoặc `ORCA_HOME`, thư mục đã chỉ định vẫn được dùng.
 
-Chạy `risso migrate` để chuyển dữ liệu thủ công, tiếp tục sau khi bị gián đoạn hoặc sửa thư mục đã chuyển. Dùng `risso migrate --dry-run` để xem trước và `risso migrate --rollback` để đưa thư mục mặc định về vị trí cũ.
+Chạy `risso migrate` để chuyển dữ liệu thủ công, tiếp tục sau khi bị gián đoạn hoặc sửa thư mục đã chuyển. Dùng `risso migrate --dry-run` để xem trước và `risso migrate --rollback` để đưa thư mục mặc định về vị trí cũ. Dùng `risso migrate --yes` khi chạy lệnh chuyển dữ liệu trong tập lệnh.
 
 Khi không chỉ định đường dẫn, `<home>` là `~/.risso` sau khi Risso tạo hoặc di chuyển thư mục vào đó. Nếu chưa, Risso dùng `~/.orca` khi đường dẫn này dẫn đến một thư mục khác `~/.risso`. Các trường hợp còn lại dùng `~/.risso`. `ORCA_HOME` chỉ được đọc khi chưa đặt `RISSO_HOME`. Giá trị trống chọn đường dẫn mặc định.
 
 Nếu `~/.risso` có tệp nhưng chưa được xác nhận là thư mục của Risso, quá trình di chuyển sẽ hợp nhất các tệp đó vào thư mục Orca trước khi chuyển thư mục. Nếu `~/.risso` đã là thư mục Risso và Orca cũ tạo một thư mục thực tại `~/.orca`, dữ liệu Orca được hợp nhất vào Risso. Mỗi đường dẫn trùng ưu tiên bản trong thư mục đang dùng. Lệnh in từng đường dẫn tương đối bị xung đột và lưu các mục đó tại `<home>/merge-backups/<YYYYMMDD-HHMMSS>[-N]`. Hoàn tác vẫn giữ bản sao lưu đó. Nếu một tệp hoặc liên kết không được hỗ trợ chặn `~/.risso`, hãy đóng Risso và chuyển tệp hoặc liên kết đang chặn sang nơi an toàn. Nếu không đọc được thư mục, hãy sửa quyền trước khi thử lại.
 
 Khi dùng gói cầu nối npm, bạn chỉ có lệnh `orca` cho đến khi chuyển gói, nên hãy chạy `orca migrate`. `--rollback` lưu dấu đã bỏ qua lời nhắc, nên lời nhắc sẽ không hiện lại khi khởi động. Để quay lại bản 0.5.x trên npm, chạy `npm install -g @blade-ai/orca@0.5` vì `@blade-ai/orca@latest` hiện là gói cầu nối.
+
+Khi hoàn tất quá trình chuyển dữ liệu qua gói cầu nối npm, trình hướng dẫn đổi gói npm, hiện “Done. Start Risso with `risso`.” rồi thoát. Trên Windows, việc đổi gói có thể hoàn tất sau khi đóng cửa sổ.
+
+Nếu dự án chỉ có `.orca/`, các tệp dự án mới vẫn được lưu tại đó. Hãy đổi tên thư mục thành `.risso/` để chuyển sang đường dẫn mới.
 
 - Trong dòng 0.6.x, biến `RISSO_*` được ưu tiên. Risso vẫn đọc các biến `ORCA_*` khi biến tương ứng chưa được đặt.
 - Dùng `.risso/` cho trạng thái dự án. Risso vẫn đọc `.orca/` để tương thích.
@@ -88,7 +92,7 @@ Trung) để biết màn hình và các phím.
 
 ### Dùng Risso từ Pilion Browser
 
-[Pilion Browser](https://github.com/echoVic/pilion-browser) là một trình duyệt desktop hoạt động như một ACP client. Cấu hình có sẵn chuyển tiếp `DEEPSEEK_API_KEY`, và cung cấp các tab của chính nó cho Risso dưới dạng công cụ MCP (`browser_snapshot`, `browser_screenshot`, điều hướng, nhấp, gõ) kèm phê duyệt trước hành động và bàn giao cho con người. Bộ cài đặt cho macOS, Windows và Linux có tại [trang phát hành của Pilion](https://github.com/echoVic/pilion-browser/releases).
+[Pilion Browser](https://github.com/echoVic/pilion-browser) là một trình duyệt desktop hoạt động như một ACP client. Cấu hình **Orca** có sẵn chuyển tiếp `DEEPSEEK_API_KEY` và cung cấp các tab của chính nó cho Risso dưới dạng công cụ MCP (`browser_snapshot`, `browser_screenshot`, điều hướng, nhấp, gõ) kèm phê duyệt trước hành động và bàn giao cho con người. Bộ cài đặt cho macOS, Windows và Linux có tại [trang phát hành của Pilion](https://github.com/echoVic/pilion-browser/releases).
 
 Khi có lệnh `orca`, cấu hình có sẵn **Orca** chạy `orca --mode=acp`. Trình cài đặt gốc tạo bí danh này. Gói `@blade-ai/risso` chỉ cài `risso`, và lệnh chuyển gói npm ở trên gỡ gói cầu nối `@blade-ai/orca`. Sau khi chuyển, hãy thêm lệnh cục bộ tùy chỉnh cho `risso --mode=acp` trong phần cài đặt Agent của Pilion. Đặt lệnh là `risso` (hoặc đường dẫn tuyệt đối tới chương trình) và đối số là `["--mode=acp"]`.
 

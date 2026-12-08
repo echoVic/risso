@@ -82,7 +82,9 @@ days off to `WEEKDAY_HOLIDAYS`.
 
 Edit `site/src/shared.ts`:
 - Set `releaseVersion` to `"vX.Y.Z"`
-- Add a new entry at the top of the `releases` array
+- Add a new entry at the top of the `releases` array and set its `date` to the actual release date during release prep.
+- Set the `<lastmod>` values in `site/public/sitemap.xml` to the same release date.
+- Set `SoftwareApplication.softwareVersion` in `site/index.html` to `X.Y.Z`.
 
 Edit `site/src/changelog/Changelog.tsx`:
 - Add a `"vX.Y.Z": "..."` entry at the top of **both** the English and Chinese `summaries` objects
@@ -97,7 +99,7 @@ npm --prefix site run check:seo
 Commit:
 
 ```sh
-git add site/src/shared.ts site/src/changelog/Changelog.tsx
+git add site/src/shared.ts site/src/changelog/Changelog.tsx site/public/sitemap.xml site/index.html
 git commit -m "chore(site): add vX.Y.Z to changelog and release list"
 ```
 

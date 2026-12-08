@@ -56,13 +56,17 @@ PowerShell 5.1 仅适用于不需要 AppContainer 隔离的显式配置。协议
 
 升级后首次交互启动时，如果出现迁移提示，选择 **Migrate now**。默认数据目录 `~/.orca` 会移到 `~/.risso`，其中的配置、凭据、会话、历史、任务、目标和记忆会一起迁移，旧路径会保留一个兼容链接。显式设置 `RISSO_HOME` 或 `ORCA_HOME` 时，继续使用指定的目录。
 
-运行 `risso migrate` 可手动迁移、继续中断的迁移或修复迁移后的目录。用 `risso migrate --dry-run` 预览，用 `risso migrate --rollback` 把默认目录移回原处。
+运行 `risso migrate` 可手动迁移、继续中断的迁移或修复迁移后的目录。用 `risso migrate --dry-run` 预览，用 `risso migrate --rollback` 把默认目录移回原处。 在脚本中运行迁移时，使用 `risso migrate --yes`。
 
 未显式指定目录时，`<home>` 是 Risso 已经创建或迁移过的 `~/.risso`。否则，只要 `~/.orca` 解析为目录且不是指向 `~/.risso` 的兼容链接，就使用 `~/.orca`，最后使用 `~/.risso`。优先读取 `RISSO_HOME`，仅在未设置时读取 `ORCA_HOME`。值为空白时使用默认目录。
 
 如果 `~/.risso` 里有零散文件，迁移会先把它们合并到 Orca 主目录，再将目录移到 `~/.risso`。如果 `~/.risso` 已是 Risso 主目录，且旧版 Orca 又创建了实体目录 `~/.orca`，则把 Orca 数据合并到 Risso 主目录。同路径冲突时保留当前主目录的版本，命令逐条输出冲突的相对路径，并把冲突版本保存在 `<home>/merge-backups/<YYYYMMDD-HHMMSS>[-N]`。回滚会保留备份。如果 `~/.risso` 被文件或不受支持的链接占用，请关闭 Risso，将占用该路径的文件或链接移到安全位置，再重试。如果无法读取目录，请修复权限后再试。
 
 使用 npm 过渡包时，切换前只有 `orca` 命令，请运行 `orca migrate`。`--rollback` 会记录已关闭迁移提示，启动时不再询问。要退回 npm 版 0.5.x，请运行 `npm install -g @blade-ai/orca@0.5`，因为 `@blade-ai/orca@latest` 现在是过渡包。
+
+通过 npm 过渡包启动并完成迁移后，迁移提示会切换 npm 包，然后显示「Done. Start Risso with `risso`.」并退出。在 Windows 上，切换也可能在窗口关闭后完成。
+
+项目中只有 `.orca/` 时，新文件仍写入该目录。要切换，先将目录重命名为 `.risso/`。
 
 - 在 0.6.x 中优先读取 `RISSO_*`，未设置时仍读取 `ORCA_*`。
 - 项目状态优先放在 `.risso/`，也兼容已有的 `.orca/`。
@@ -180,7 +184,7 @@ Shell 命令不能联网。`full-auto` 有完整访问权限，卡片上会单�
 
 ### 在 Pilion Browser 中使用 Risso
 
-[Pilion Browser](https://github.com/echoVic/pilion-browser) 是一个作为 ACP 客户端的桌面浏览器。预设会转发 `DEEPSEEK_API_KEY`，并把自己的标签页作为 MCP 工具（`browser_snapshot`、`browser_screenshot`、导航、点击、输入）交给 Risso 操作，支持操作前确认和人工接管。macOS、Windows、Linux 安装包见 [Pilion Releases](https://github.com/echoVic/pilion-browser/releases)。
+[Pilion Browser](https://github.com/echoVic/pilion-browser) 是一个作为 ACP 客户端的桌面浏览器。内置的 **Orca** 预设会转发 `DEEPSEEK_API_KEY`，并把自己的标签页作为 MCP 工具（`browser_snapshot`、`browser_screenshot`、导航、点击、输入）交给 Risso 操作，支持操作前确认和人工接管。macOS、Windows、Linux 安装包见 [Pilion Releases](https://github.com/echoVic/pilion-browser/releases)。
 
 如果 `orca` 命令可用，Pilion 内置的 **Orca** 预设会运行 `orca --mode=acp`。原生安装脚本会创建这个别名。`@blade-ai/risso` 只安装 `risso`，上面的 npm 切换命令会移除 `@blade-ai/orca` 过渡包。切换后，在 Pilion 的 Agent 设置中添加自定义本地命令 `risso --mode=acp`。命令填 `risso`（或它的绝对路径），启动参数填 `["--mode=acp"]`。
 
