@@ -605,7 +605,10 @@ fn is_corrupt_database(error: &rusqlite::Error) -> bool {
 }
 
 fn open_and_initialize(path: &Path) -> rusqlite::Result<Connection> {
-    let mut connection = Connection::open(path)?;
+    initialize_index(Connection::open(path)?)
+}
+
+pub(crate) fn initialize_index(mut connection: Connection) -> rusqlite::Result<Connection> {
     connection.busy_timeout(Duration::from_secs(2))?;
     connection.execute_batch(
         "PRAGMA journal_mode = WAL;

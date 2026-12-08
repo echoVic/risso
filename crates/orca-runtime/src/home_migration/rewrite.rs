@@ -6,7 +6,10 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde_json::Value;
 
 use super::{MigrationStep, at_path, optional, write_private};
-use crate::thread_store::{session_index::DATABASE_FILENAME, storage_identity_for_path};
+use crate::thread_store::{
+    session_index::{self, DATABASE_FILENAME},
+    storage_identity_for_path,
+};
 use MigrationStep::{RewriteSessionIndex, RewriteTaskSessions};
 
 pub(super) fn rebase(path: &str, from: &Path, to: &Path) -> Option<String> {
@@ -139,7 +142,8 @@ fn rewrite_index(
     to: &Path,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> rusqlite::Result<u64> {
-    let mut connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let mut connection = session_index::initialize_index(connection)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let rows: Vec<(String, String, String, String, i64)> = transaction
         .prepare(
@@ -317,7 +321,10 @@ pub(super) fn rewrite_task_sessions(
         if let Some(mut tasks) = load_tasks(&path, on_warning)?
             && rebase_json_path_fields(&mut tasks, from, to) > 0
         {
-            write_private(RewriteTaskSessions, &path, tasks.to_string().as_bytes())?;
+            let rewritten = serde_json::to_vec_pretty(&tasks)
+                .map_err(io::Error::other)
+                .map_err(at_path(RewriteTaskSessions, &path))?;
+            write_private(RewriteTaskSessions, &path, &rewritten)?;
             changed += 1;
         }
         on_progress(index as u64 + 1, total);
@@ -378,6 +385,98 @@ mod tests {
             "/u/.orca/task-sessions/t1 is locked by another process"
         );
         assert_eq!(value["items"][0]["path"], "/elsewhere/x");
+    }
+
+    #[test]
+    fn schema_three_session_index_is_opened_through_the_product_upgrade_path() {
+        let account = tempfile::tempdir().unwrap();
+        let from = account.path().join(".orca");
+        let to = account.path().join(".risso");
+        std::fs::create_dir(&to).unwrap();
+        let db = to.join(DATABASE_FILENAME);
+        let connection = Connection::open(&db).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE index_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO index_meta VALUES('schema_version', '3');
+                 CREATE TABLE sessions (
+                     path TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                     archived INTEGER NOT NULL, title TEXT NOT NULL,
+                     created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL,
+                     summary_json TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO sessions VALUES(?1, 'old-session', 0, 'old', 1, 1, '{}')",
+                [from.join("sessions/old.jsonl").to_string_lossy()],
+            )
+            .unwrap();
+        drop(connection);
+
+        assert_eq!(
+            rewrite_session_index(&to, &from, &to, &mut |_, _| {}).unwrap(),
+            0
+        );
+        let upgraded = Connection::open(db).unwrap();
+        let version: String = upgraded
+            .query_row(
+                "SELECT value FROM index_meta WHERE key = 'schema_version'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(version, "6");
+        assert!(
+            upgraded
+                .prepare("SELECT storage_identity FROM sessions")
+                .is_ok()
+        );
+        drop(upgraded);
+
+        let transcript = to.join("sessions/old.jsonl");
+        fs::create_dir(transcript.parent().unwrap()).unwrap();
+        let mut meta = crate::history::create_meta(&to, "deepseek", None, "Schema 3 session");
+        meta.session_id = "old-session".into();
+        let mut record = serde_json::to_value(meta).unwrap();
+        record["type"] = json!("session.meta");
+        fs::write(&transcript, format!("{record}\n")).unwrap();
+        session_index::backfill(&to, true).unwrap();
+        let rebuilt = Connection::open(to.join(DATABASE_FILENAME)).unwrap();
+        let path = rebuilt
+            .query_row(
+                "SELECT path FROM sessions WHERE session_id = 'old-session'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap();
+        assert_eq!(Path::new(&path), transcript);
+    }
+
+    #[test]
+    fn task_session_rewrite_keeps_the_pretty_json_format() {
+        let account = tempfile::tempdir().unwrap();
+        let from = account.path().join(".orca");
+        let to = account.path().join(".risso");
+        let tasks = from.join("task-sessions/session/tasks.json");
+        std::fs::create_dir_all(tasks.parent().unwrap()).unwrap();
+        let source_path = from.join("operations/task.json");
+        let source = serde_json::to_vec(&json!({
+            "task": {"path": source_path.to_string_lossy()}
+        }))
+        .unwrap();
+        std::fs::write(&tasks, source).unwrap();
+
+        assert_eq!(
+            rewrite_task_sessions(&from, &from, &to, &mut |_, _| {}, &mut |_| {}).unwrap(),
+            1
+        );
+
+        let rewritten = std::fs::read_to_string(tasks).unwrap();
+        assert!(rewritten.contains("\n  \"task\""), "{rewritten}");
+        let expected = json!({"task": {"path": to.join("operations/task.json")}});
+        assert_eq!(rewritten, serde_json::to_string_pretty(&expected).unwrap());
     }
 
     #[test]

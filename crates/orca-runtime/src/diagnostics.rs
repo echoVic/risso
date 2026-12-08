@@ -653,11 +653,19 @@ fn check_completed_migration(
             }
             check
         }
-        Err(_) => warn_check(
-            HOME_MIGRATION,
-            "cannot read the migration plan for ~/.risso",
-            None,
-        ),
+        Err(error) => {
+            let (path, cause) =
+                home_migration::path_error_details(&error).unwrap_or((home, &error));
+            warn_check(
+                HOME_MIGRATION,
+                format!(
+                    "cannot read the migration plan at {}: {}",
+                    display_path(account_home, path),
+                    display_error(account_home, cause)
+                ),
+                None,
+            )
+        }
     }
 }
 
@@ -951,6 +959,32 @@ mod tests {
         );
         assert!(!paths.from.exists());
         assert_eq!(fs::read(marker).unwrap(), before);
+    }
+
+    #[test]
+    fn check_home_migration_names_the_index_path_when_its_plan_cannot_be_read() {
+        let home = account();
+        let paths = MigrationPaths {
+            from: home.path().join(".orca"),
+            to: home.path().join(".risso"),
+        };
+        fs::create_dir(&paths.from).unwrap();
+        migrate(&paths, no_processes, &mut |_| {}).unwrap();
+        let index = paths
+            .to
+            .join(crate::thread_store::session_index::DATABASE_FILENAME);
+        fs::write(&index, b"not a sqlite database").unwrap();
+
+        let check = check_home_migration_in(home.path(), &no_home_env, "orca");
+
+        assert_eq!(check.status, DiagnosticStatus::Warn);
+        assert!(
+            check
+                .detail
+                .contains("cannot read the migration plan at ~/.risso/sessions-index.sqlite3"),
+            "{}",
+            check.detail
+        );
     }
 
     #[test]
