@@ -501,6 +501,12 @@ pub fn dismiss(paths: &MigrationPaths) -> io::Result<()> {
     write_private(MigrationStep::PlanMigration, &dismissal, b"")
 }
 
+/// Return the recorded path and underlying cause of a migration I/O error.
+pub fn path_error_details(error: &io::Error) -> Option<(&Path, &io::Error)> {
+    let error = error.get_ref()?.downcast_ref::<PlanPathError>()?;
+    Some((&error.path, &error.source))
+}
+
 /// Move the default home forward, or finish the direction recorded in a journal.
 pub fn migrate(
     paths: &MigrationPaths,
@@ -1176,6 +1182,50 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+#[cfg(all(test, unix))]
+struct DirectoryMode {
+    directory: fs::File,
+    original: fs::Permissions,
+}
+
+#[cfg(all(test, unix))]
+impl DirectoryMode {
+    fn set(path: &Path, mode: u32) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Keep the directory handle so restoration also works after a rename.
+        let directory = fs::File::open(path).unwrap();
+        let original = directory.metadata().unwrap().permissions();
+        let guard = Self {
+            directory,
+            original,
+        };
+        guard
+            .directory
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .unwrap();
+        guard
+    }
+
+    fn assert_restored(self) {
+        let directory = self.directory.try_clone().unwrap();
+        let original = self.original.clone();
+        drop(self);
+        assert_eq!(
+            directory.metadata().unwrap().permissions(),
+            original,
+            "fixture directory permissions were not restored"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+impl Drop for DirectoryMode {
+    fn drop(&mut self) {
+        let _ = self.directory.set_permissions(self.original.clone());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1183,9 +1233,6 @@ mod tests {
     use crate::command::migrate::tests::{account, add_session, no_processes, write_journal};
     use crate::command::migrate::{MigrateRequest, run_in};
     use crate::diagnostics::check_home_migration_in;
-    #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
-
     #[cfg(unix)]
     fn make_foreign_link(link: &Path, target: &Path) -> bool {
         std::os::unix::fs::symlink(target, link).unwrap();
@@ -1227,6 +1274,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rollback_in_a_read_only_home_advises_retrying_the_rollback() {
+        use std::os::unix::fs::PermissionsExt;
+
         if unsafe { libc::geteuid() } == 0 {
             return;
         }
@@ -1236,9 +1285,12 @@ mod tests {
         fs::write(paths.from.join("data"), b"kept").unwrap();
         migrate(&paths, no_processes, &mut |_| {}).unwrap();
 
-        fs::set_permissions(&paths.to, fs::Permissions::from_mode(0o555)).unwrap();
+        let permissions = DirectoryMode::set(&paths.to, 0o555);
+        assert_eq!(
+            fs::metadata(&paths.to).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
         let (code, text) = run_cli(account.path(), true);
-        fs::set_permissions(&paths.to, fs::Permissions::from_mode(0o700)).unwrap();
 
         assert_eq!(code, 1, "{text}");
         assert!(
@@ -1252,6 +1304,7 @@ mod tests {
             "{text}"
         );
         assert!(!paths.to.join(JOURNAL_FILE).exists());
+        permissions.assert_restored();
         let (code, text) = run_cli(account.path(), true);
         assert_eq!(code, 0, "{text}");
         assert_eq!(fs::read(paths.from.join("data")).unwrap(), b"kept");
@@ -1260,6 +1313,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn forward_migration_in_a_read_only_home_advises_retrying_before_journaling() {
+        use std::os::unix::fs::PermissionsExt;
+
         if unsafe { libc::geteuid() } == 0 {
             return;
         }
@@ -1268,9 +1323,12 @@ mod tests {
         fs::create_dir(&paths.from).unwrap();
         fs::write(paths.from.join("data"), b"kept").unwrap();
 
-        fs::set_permissions(&paths.from, fs::Permissions::from_mode(0o555)).unwrap();
+        let permissions = DirectoryMode::set(&paths.from, 0o555);
+        assert_eq!(
+            fs::metadata(&paths.from).unwrap().permissions().mode() & 0o777,
+            0o555
+        );
         let (code, text) = run_cli(account.path(), false);
-        fs::set_permissions(&paths.from, fs::Permissions::from_mode(0o700)).unwrap();
 
         assert_eq!(code, 1, "{text}");
         assert!(
@@ -1284,6 +1342,7 @@ mod tests {
             "{text}"
         );
         assert!(!paths.from.join(JOURNAL_FILE).exists());
+        permissions.assert_restored();
         let (code, text) = run_cli(account.path(), false);
         assert_eq!(code, 0, "{text}");
         assert_eq!(fs::read(paths.to.join("data")).unwrap(), b"kept");
@@ -1326,38 +1385,11 @@ mod tests {
     }
 
     #[cfg(unix)]
-    struct PermissionRestoredTempDir {
-        restore: Vec<PathBuf>,
-        account: tempfile::TempDir,
-    }
-
-    #[cfg(unix)]
-    impl PermissionRestoredTempDir {
-        fn path(&self) -> &Path {
-            self.account.path()
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for PermissionRestoredTempDir {
-        fn drop(&mut self) {
-            for path in &self.restore {
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-            }
-        }
-    }
-
-    #[cfg(unix)]
     fn incomplete_merge_with_private_subdirectory(
+        account: &Path,
         winner: merge::MergeWinner,
-    ) -> PermissionRestoredTempDir {
-        use std::os::unix::fs::PermissionsExt;
-
-        let mut account = PermissionRestoredTempDir {
-            restore: Vec::new(),
-            account: account(),
-        };
-        let paths = MigrationPaths::in_account(account.path());
+    ) -> DirectoryMode {
+        let paths = MigrationPaths::in_account(account);
         fs::create_dir(&paths.from).unwrap();
         fs::create_dir(&paths.to).unwrap();
         let (winner_home, loser_home, location) = match winner {
@@ -1371,9 +1403,7 @@ mod tests {
             fs::create_dir(home.join("private")).unwrap();
             fs::write(home.join("private/data"), b"fixture").unwrap();
         }
-        let private = loser_home.join("private");
-        account.restore.push(private.clone());
-        fs::set_permissions(&private, fs::Permissions::from_mode(0o0)).unwrap();
+        let permissions = DirectoryMode::set(&loser_home.join("private"), 0o000);
         let journal = serde_json::json!({
             "from": paths.from,
             "to": paths.to,
@@ -1392,17 +1422,45 @@ mod tests {
             }]
         });
         fs::write(location.join(JOURNAL_FILE), journal.to_string()).unwrap();
-        account
+        permissions
+    }
+
+    #[cfg(unix)]
+    struct TempHomeCleanup(PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for TempHomeCleanup {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+
+            let private = self.0.join(".risso/private");
+            if private.exists() {
+                let _ = fs::set_permissions(&private, fs::Permissions::from_mode(0o700));
+            }
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     #[cfg(unix)]
     #[test]
     fn unreadable_merge_fixture_restores_permissions_before_temp_home_cleanup() {
-        let home = incomplete_merge_with_private_subdirectory(merge::MergeWinner::Orca);
-        let path = home.path().to_path_buf();
-        drop(home);
+        let account = account();
+        let path = account.path().to_path_buf();
+        let cleanup = TempHomeCleanup(path.clone());
+        let unwind = std::panic::catch_unwind(|| {
+            let _account = account;
+            let _permissions =
+                incomplete_merge_with_private_subdirectory(&path, merge::MergeWinner::Orca);
+            std::panic::panic_any("permission fixture unwind");
+        });
+        assert_eq!(
+            unwind.unwrap_err().downcast_ref::<&str>(),
+            Some(&"permission fixture unwind")
+        );
+        let was_left_behind = path.exists();
+        drop(cleanup);
         assert!(
-            !path.exists(),
+            !was_left_behind,
             "temp home was left behind: {}",
             path.display()
         );
@@ -1415,14 +1473,16 @@ mod tests {
             return;
         }
         for interrupted in [false, true] {
-            let account = incomplete_merge_with_private_subdirectory(merge::MergeWinner::Orca);
+            let account = account();
+            let permissions = incomplete_merge_with_private_subdirectory(
+                account.path(),
+                merge::MergeWinner::Orca,
+            );
             let paths = MigrationPaths::in_account(account.path());
             if !interrupted {
                 fs::remove_file(paths.from.join(JOURNAL_FILE)).unwrap();
             }
             let (code, text) = run_cli(account.path(), false);
-            fs::set_permissions(paths.to.join("private"), fs::Permissions::from_mode(0o700))
-                .unwrap();
             assert_eq!(code, 1, "{text}");
             let failure = text.lines().next().unwrap();
             assert!(
@@ -1435,6 +1495,7 @@ mod tests {
                 "{text}"
             );
             assert!(!text.contains("to finish"), "{text}");
+            permissions.assert_restored();
         }
     }
 
@@ -1444,13 +1505,10 @@ mod tests {
         if unsafe { libc::geteuid() } == 0 {
             return;
         }
-        let account = incomplete_merge_with_private_subdirectory(merge::MergeWinner::Risso);
+        let account = account();
+        let permissions =
+            incomplete_merge_with_private_subdirectory(account.path(), merge::MergeWinner::Risso);
         let (code, text) = run_cli(account.path(), false);
-        fs::set_permissions(
-            account.path().join(".orca/private"),
-            fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
         assert_eq!(code, 1, "{text}");
         assert!(text.contains("~/.orca/private"), "{text}");
         assert!(
@@ -1458,6 +1516,7 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("Fix the permissions of ~/.risso"), "{text}");
+        permissions.assert_restored();
     }
 
     #[cfg(unix)]
@@ -1473,9 +1532,8 @@ mod tests {
         fs::create_dir_all(&common).unwrap();
         fs::write(paths.from.join("common").join("winner"), b"winner").unwrap();
         fs::write(common.join("new"), b"new").unwrap();
-        fs::set_permissions(&common, fs::Permissions::from_mode(0o555)).unwrap();
+        let permissions = DirectoryMode::set(&common, 0o555);
         let (code, text) = run_cli(account.path(), false);
-        fs::set_permissions(&common, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(code, 1, "{text}");
         assert!(
             text.contains("Migration failed: Merge homes at ~/.risso/common:"),
@@ -1489,6 +1547,7 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("to continue"), "{text}");
+        permissions.assert_restored();
         let (code, text) = run_cli(account.path(), false);
         assert_eq!(code, 0, "{text}");
         assert_eq!(
@@ -1510,15 +1569,11 @@ mod tests {
         fs::write(paths.from.join("winner"), b"winner").unwrap();
         fs::create_dir_all(&private).unwrap();
         fs::write(private.join("data"), b"data").unwrap();
-        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        let permissions = DirectoryMode::set(&private, 0o000);
         let planned = plan(&paths);
         let result = migrate(&paths, no_processes, &mut |_| {});
-        for directory in [&private, &paths.from.join("private")] {
-            if directory.is_dir() {
-                fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
-            }
-        }
         assert_eq!(planned.unwrap().merge.unwrap().entries, 1);
+        permissions.assert_restored();
         // Some filesystems allow this directory rename even with mode 000.
         if let Err(error) = result {
             assert!(
@@ -1544,8 +1599,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn rollback_plan_errors_use_the_rollback_step_label() {
-        use std::os::unix::fs::PermissionsExt;
-
         if unsafe { libc::geteuid() } == 0 {
             return;
         }
@@ -1553,13 +1606,8 @@ mod tests {
         let home = account.path().join(".risso");
         fs::create_dir_all(home.join("task-sessions")).unwrap();
         fs::write(home.join(MARKER_FILE), b"{}").unwrap();
-        fs::set_permissions(home.join("task-sessions"), fs::Permissions::from_mode(0o0)).unwrap();
+        let permissions = DirectoryMode::set(&home.join("task-sessions"), 0o000);
         let (code, text) = run_cli(account.path(), true);
-        fs::set_permissions(
-            home.join("task-sessions"),
-            fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
         assert_eq!(code, 1, "{text}");
         assert!(
             text.starts_with("Migration failed: Update task sessions at ~/.risso/task-sessions:"),
@@ -1568,6 +1616,7 @@ mod tests {
         let command = orca_core::brand::launched_command_name();
         assert!(text.contains(&format!("Fix the permissions of ~/.risso/task-sessions, then run `{command} migrate --rollback`.")), "{text}");
         assert!(!text.contains("Merge homes"), "{text}");
+        permissions.assert_restored();
     }
 
     #[cfg(unix)]
@@ -1581,15 +1630,15 @@ mod tests {
         let tasks = paths.from.join("task-sessions");
         fs::create_dir_all(tasks.join("s1")).unwrap();
         fs::write(tasks.join("s1").join("tasks.json"), b"{}").unwrap();
-        fs::set_permissions(&tasks, fs::Permissions::from_mode(0o000)).unwrap();
+        let permissions = DirectoryMode::set(&tasks, 0o000);
         let (code, text) = run_cli(account.path(), false);
-        fs::set_permissions(&tasks, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(code, 1, "{text}");
         let failure = text.lines().next().unwrap();
         assert!(
             failure.starts_with("Migration failed: Update task sessions at ~/.orca/task-sessions:"),
             "{text}"
         );
+        permissions.assert_restored();
         assert_eq!(
             failure.matches("~/.orca/task-sessions").count(),
             1,
@@ -1616,8 +1665,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn repair_plan_errors_use_the_repair_step_label() {
-        use std::os::unix::fs::PermissionsExt;
-
         if unsafe { libc::geteuid() } == 0 {
             return;
         }
@@ -1626,19 +1673,15 @@ mod tests {
         fs::create_dir_all(home.join("task-sessions")).unwrap();
         fs::write(home.join(MARKER_FILE), b"{}").unwrap();
         fs::write(home.join(HOME_MARKER_FILE), b"").unwrap();
-        fs::set_permissions(home.join("task-sessions"), fs::Permissions::from_mode(0o0)).unwrap();
+        let permissions = DirectoryMode::set(&home.join("task-sessions"), 0o000);
         let (code, text) = run_cli(account.path(), false);
-        fs::set_permissions(
-            home.join("task-sessions"),
-            fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
         assert_eq!(code, 1, "{text}");
         assert!(
             text.starts_with("Migration failed: Update task sessions at ~/.risso/task-sessions:"),
             "{text}"
         );
         assert!(!text.contains("Merge homes"), "{text}");
+        permissions.assert_restored();
     }
 
     #[test]

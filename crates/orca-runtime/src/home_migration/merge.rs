@@ -1074,7 +1074,9 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
-    use std::os::unix::fs::PermissionsExt;
+    use super::super::DirectoryMode;
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
     #[test]
     fn taken_backup_name_gets_a_suffix() {
@@ -1425,9 +1427,9 @@ mod tests {
             let account = tempfile::tempdir().unwrap();
             let source = account.path().join("source");
             let target_parent = account.path().join("target");
-            fs::create_dir(&source).unwrap();
+            fs::DirBuilder::new().mode(0o700).create(&source).unwrap();
             fs::create_dir(&target_parent).unwrap();
-            fs::set_permissions(&source, fs::Permissions::from_mode(0o750)).unwrap();
+            let permissions = DirectoryMode::set(&source, 0o750);
             let previous_umask = unsafe { libc::umask(0o077) };
             create_directory_like(&source, &target_parent.join("created")).unwrap();
             unsafe { libc::umask(previous_umask) };
@@ -1440,6 +1442,7 @@ mod tests {
                     & 0o777,
                 0o700
             );
+            permissions.assert_restored();
             return;
         }
 
@@ -1550,9 +1553,11 @@ mod tests {
         if unsafe { libc::geteuid() } == 0 {
             return;
         }
-        for (winner, read_only_home) in [
-            (MergeWinner::Orca, "~/.orca"),
-            (MergeWinner::Risso, "~/.risso"),
+        for (winner, read_only_winner, read_only_home) in [
+            (MergeWinner::Orca, true, "~/.orca"),
+            (MergeWinner::Orca, false, "~/.risso"),
+            (MergeWinner::Risso, true, "~/.risso"),
+            (MergeWinner::Risso, false, "~/.orca"),
         ] {
             let account = tempfile::tempdir().unwrap();
             let paths = MigrationPaths::in_account(account.path());
@@ -1561,10 +1566,11 @@ mod tests {
             if winner == MergeWinner::Risso {
                 fs::write(paths.to.join(HOME_MARKER_FILE), b"").unwrap();
             }
-            fs::write(winner.homes(&paths).0.join("winner"), b"winner").unwrap();
-            fs::write(winner.homes(&paths).1.join("loser"), b"loser").unwrap();
-            let read_only = winner.homes(&paths).0.to_path_buf();
-            fs::set_permissions(&read_only, fs::Permissions::from_mode(0o555)).unwrap();
+            let (home, loser) = winner.homes(&paths);
+            fs::write(home.join("winner"), b"winner").unwrap();
+            fs::write(loser.join("loser"), b"loser").unwrap();
+            let read_only = if read_only_winner { home } else { loser };
+            let permissions = DirectoryMode::set(read_only, 0o555);
 
             let mut journal = Journal {
                 from: paths.from.clone(),
@@ -1577,11 +1583,15 @@ mod tests {
             let error = run_with_volume_check(
                 &paths,
                 &mut journal,
-                &mut winner.homes(&paths).0.to_path_buf(),
+                &mut home.to_path_buf(),
                 None,
                 &mut |_| panic!("merge started"),
                 |_, _| Ok(true),
                 |_, _| {
+                    assert!(
+                        read_only_winner,
+                        "probe creation should fail in a read-only loser home"
+                    );
                     Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
                         "rename denied",
@@ -1589,10 +1599,17 @@ mod tests {
                 },
             )
             .unwrap_err();
-            fs::set_permissions(&read_only, fs::Permissions::from_mode(0o700)).unwrap();
 
             let text = crate::command::migrate::display_migration_error(account.path(), &error);
-            assert!(text.contains(read_only_home), "{text}");
+            assert!(
+                matches!(&error, MigrationError::PathIo { step: MergeHomes, path, error }
+                    if path == read_only && error.kind() == io::ErrorKind::PermissionDenied),
+                "read-only home {read_only_home} should be named in the probe error: {text}"
+            );
+            assert!(
+                text.starts_with(&format!("Merge homes at {read_only_home}: ")),
+                "{text}"
+            );
             assert!(!text.contains(PROBE_PREFIX), "{text}");
             let status = super::super::migration_status_in(account.path(), &|_| None);
             let advice = crate::command::migrate::failure_guidance(
@@ -1607,6 +1624,7 @@ mod tests {
                 format!("Fix the permissions of {read_only_home}, then run `risso migrate`.")
             );
             assert!(!advice.contains(PROBE_PREFIX), "{advice}");
+            permissions.assert_restored();
         }
     }
 
@@ -1621,14 +1639,14 @@ mod tests {
         let parent = account.path().join("target");
         fs::create_dir(&source).unwrap();
         fs::create_dir(&parent).unwrap();
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+        let permissions = DirectoryMode::set(&parent, 0o555);
         let error = create_directory_like(&source, &parent.join("created")).unwrap_err();
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
         let error = step_error(MigrationStep::MergeHomes, error);
         assert!(
             matches!(&error, MigrationError::PathIo { path, .. } if path == &parent),
             "{error}"
         );
+        permissions.assert_restored();
     }
 
     #[cfg(unix)]
@@ -1640,15 +1658,15 @@ mod tests {
         let account = tempfile::tempdir().unwrap();
         let parent = account.path().join("home");
         fs::create_dir(&parent).unwrap();
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+        let permissions = DirectoryMode::set(&parent, 0o555);
         let directory = parent.join("merge-backups");
         let error = ensure_backup_directory(&directory).unwrap_err();
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
         let error = step_error(MigrationStep::BackupMerge, error);
         assert!(
             matches!(&error, MigrationError::PathIo { path, .. } if path == &parent),
             "{error}"
         );
+        permissions.assert_restored();
     }
 
     #[test]

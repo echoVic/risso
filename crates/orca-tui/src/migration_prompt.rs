@@ -359,7 +359,8 @@ pub fn run_before_launch(app_version: &str) -> Option<i32> {
 
     #[cfg(unix)]
     let _signals = crate::cli::quit_before_the_tui_on_termination_signals();
-    let prompt = Prompt::new(io::stdout(), terminal_event, true);
+    let mut prompt = Prompt::new(io::stdout(), terminal_event, true);
+    prompt.warnings = Box::new(io::stderr());
     let switch_npm = matches!(
         current_update_action(),
         UpdateAction::SwitchNpmPackage { .. }
@@ -450,11 +451,12 @@ fn interact(
             }
             Some(OfferChoice::DontAskAgain) => {
                 prompt.leave_raw_mode()?;
-                if let Err(_error) = home_migration::dismiss(paths) {
+                if let Err(error) = home_migration::dismiss(paths) {
                     let _ = write_dismissal_warning(
-                        &mut io::stderr().lock(),
+                        &mut prompt.warnings,
                         account_home(from, to),
                         from,
+                        &error,
                     );
                 }
                 return Ok(None);
@@ -528,19 +530,22 @@ fn interact(
     }
 }
 
-fn dismissal_warning(account_home: &Path, home: &Path) -> String {
-    format!(
-        "Risso couldn't save the \"Don't ask again\" choice because {} refused the write. The prompt will show again at the next launch.",
-        display_path(account_home, home)
-    )
-}
-
 fn write_dismissal_warning(
     out: &mut impl Write,
     account_home: &Path,
-    home: &Path,
+    legacy_home: &Path,
+    error: &io::Error,
 ) -> io::Result<()> {
-    writeln!(out, "warning: {}", dismissal_warning(account_home, home))
+    let (path, cause) = home_migration::path_error_details(error).unwrap_or((legacy_home, error));
+    let path = display_path(account_home, path);
+    let detail = match cause.get_ref().and_then(|error| error.downcast_ref()) {
+        Some(orca_platform::PlatformError::InvalidPathIdentity { reason, .. }) => reason.clone(),
+        _ => cause.to_string(),
+    };
+    writeln!(
+        out,
+        "warning: Risso couldn't save the \"Don't ask again\" choice at {path}: {detail}. The prompt will show again at the next launch."
+    )
 }
 
 fn wait_after_failure(
@@ -848,6 +853,7 @@ type KeySource<'a> = dyn FnMut(Option<Duration>) -> io::Result<Option<Event>> + 
 
 struct Prompt<'a> {
     out: Box<dyn Write + 'a>,
+    warnings: Box<dyn Write + 'a>,
     keys: Box<KeySource<'a>>,
     rows: u16,
     raw_mode: Option<RawModeGuard>,
@@ -862,6 +868,7 @@ impl<'a> Prompt<'a> {
     ) -> Self {
         Self {
             out: Box::new(out),
+            warnings: Box::new(io::sink()),
             keys: Box::new(keys),
             rows: 0,
             raw_mode: None,
@@ -942,6 +949,7 @@ fn frame_rows(text: &str, columns: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    #[cfg(unix)]
     use std::ffi::CString;
     use std::fs;
     use std::path::{Path, PathBuf};
@@ -960,9 +968,48 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn set_mode(path: &Path, mode: libc::mode_t) {
-        let path = CString::new(path.to_string_lossy().as_bytes()).unwrap();
-        assert_eq!(unsafe { libc::chmod(path.as_ptr(), mode) }, 0);
+    struct DirectoryMode {
+        directory: fs::File,
+        original: fs::Permissions,
+    }
+
+    #[cfg(unix)]
+    impl DirectoryMode {
+        fn set(path: &Path, mode: libc::mode_t) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+
+            let directory = fs::File::open(path).unwrap();
+            let original = directory.metadata().unwrap().permissions();
+            let guard = Self {
+                directory,
+                original,
+            };
+            let path = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::chmod(path.as_ptr(), mode) }, 0);
+            assert_eq!(
+                guard.directory.metadata().unwrap().permissions().mode() & 0o777,
+                u32::from(mode)
+            );
+            guard
+        }
+
+        fn assert_restored(self) {
+            let directory = self.directory.try_clone().unwrap();
+            let original = self.original.clone();
+            drop(self);
+            assert_eq!(
+                directory.metadata().unwrap().permissions(),
+                original,
+                "fixture directory permissions were not restored"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for DirectoryMode {
+        fn drop(&mut self) {
+            let _ = self.directory.set_permissions(self.original.clone());
+        }
     }
 
     fn test_steps(direction: MigrationDirection) -> Vec<MigrationStep> {
@@ -1062,16 +1109,55 @@ mod tests {
             to: account.path().join(".risso"),
         };
         fs::create_dir(&paths.from).unwrap();
-        set_mode(&paths.from, 0o555);
-        let error = orca_runtime::home_migration::dismiss(&paths).unwrap_err();
-        set_mode(&paths.from, 0o700);
-        let mut output = Vec::new();
-        write_dismissal_warning(&mut output, account.path(), &paths.from).unwrap();
+        let permissions = DirectoryMode::set(&paths.from, 0o555);
         assert_eq!(
-            String::from_utf8(output).unwrap(),
-            "warning: Risso couldn't save the \"Don't ask again\" choice because ~/.orca refused the write. The prompt will show again at the next launch.\n"
+            choose_dont_ask_again(&paths),
+            "warning: Risso couldn't save the \"Don't ask again\" choice at ~/.orca: create atomic temporary file in destination directory: Permission denied (os error 13). The prompt will show again at the next launch.\n"
         );
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        permissions.assert_restored();
+    }
+
+    #[test]
+    fn dont_ask_again_warning_names_the_blocked_marker_and_cause() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths {
+            from: account.path().join(".orca"),
+            to: account.path().join(".risso"),
+        };
+        fs::create_dir_all(paths.from.join(home_migration::DISMISSED_FILE)).unwrap();
+        assert_eq!(
+            choose_dont_ask_again(&paths),
+            "warning: Risso couldn't save the \"Don't ask again\" choice at ~/.orca/.risso-migration-dismissed: destination exists and is not a regular file. The prompt will show again at the next launch.\n"
+        );
+    }
+
+    fn choose_dont_ask_again(paths: &MigrationPaths) -> String {
+        let mut warnings = Vec::new();
+        let mut prompt = Prompt::new(
+            io::sink(),
+            |timeout| {
+                assert!(timeout.is_none(), "dismissal should never start migration");
+                Ok(Some(Event::Key(key(KeyCode::Char('3')))))
+            },
+            false,
+        );
+        prompt.warnings = Box::new(&mut warnings);
+        assert_eq!(
+            interact(
+                paths,
+                Some(PendingShape::Absent),
+                None,
+                "0.6.0",
+                &mut prompt,
+                no_processes,
+                false,
+            )
+            .unwrap(),
+            None,
+            "dismissal failure should allow launch"
+        );
+        drop(prompt);
+        String::from_utf8(warnings).unwrap()
     }
 
     #[test]
@@ -1089,9 +1175,12 @@ mod tests {
         };
         let mut output = Vec::new();
         write_quit_outcome(&mut output, Err(error), account, true, &status).unwrap();
+        let command = launched_command_name();
         assert_eq!(
             String::from_utf8(output).unwrap(),
-            "Migration failed: Move home at ~/.risso: permission denied\nFix the permissions of ~/.risso, then run `risso migrate --rollback`.\n"
+            format!(
+                "Migration failed: Move home at ~/.risso: permission denied\nFix the permissions of ~/.risso, then run `{command} migrate --rollback`.\n"
+            )
         );
     }
 
@@ -1100,7 +1189,10 @@ mod tests {
     fn quit_outcome_windows_access_denied_includes_combined_guidance() {
         let account = Path::new(r"C:\account");
         let status = MigrationStatus::Incomplete {
-            paths: MigrationPaths::in_account(account),
+            paths: MigrationPaths {
+                from: account.join(".orca"),
+                to: account.join(".risso"),
+            },
             direction: MigrationDirection::Forward,
         };
         let kind = io::Error::from_raw_os_error(5).kind();
@@ -1132,7 +1224,10 @@ mod tests {
     fn quit_outcome_windows_sharing_violation_only_advises_closing_programs() {
         let account = Path::new(r"C:\account");
         let status = MigrationStatus::Incomplete {
-            paths: MigrationPaths::in_account(account),
+            paths: MigrationPaths {
+                from: account.join(".orca"),
+                to: account.join(".risso"),
+            },
             direction: MigrationDirection::Forward,
         };
         let error = MigrationError::PathIo {
@@ -1296,8 +1391,6 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn incomplete_case_a_plan_error_screen_continues_after_enter() {
-        use std::os::unix::fs::PermissionsExt;
-
         if unsafe { libc::geteuid() } == 0 {
             return;
         }
@@ -1329,7 +1422,7 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+        let permissions = DirectoryMode::set(&blocked, 0o000);
         let mut output = Vec::new();
         let mut prompt = Prompt::new(
             &mut output,
@@ -1351,7 +1444,6 @@ mod tests {
             no_processes,
             false,
         );
-        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
         drop(prompt);
 
         assert_eq!(result.unwrap(), None);
@@ -1375,6 +1467,7 @@ mod tests {
             "{text}"
         );
         assert!(paths.from.join(home_migration::JOURNAL_FILE).is_file());
+        permissions.assert_restored();
     }
 
     #[test]
