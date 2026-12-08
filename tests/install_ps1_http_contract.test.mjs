@@ -1,0 +1,285 @@
+import assert from "node:assert/strict";
+import { execFile, execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+
+const installScript = path.resolve(import.meta.dirname, "../install.ps1");
+const requestedVersion = "v0.6.0";
+const digest = (bytes) => createHash("sha256").update(bytes).digest("hex");
+
+async function serveRelease(t, target, {
+  modern, legacy, modernStatus = 200, legacyStatus = 200, badChecksum = false,
+  repo = "echoVic/risso", releasePath = `download/${requestedVersion}`,
+}) {
+  const requests = [];
+  const url = `/${repo}/releases/${releasePath}`;
+  const modernName = `risso-${target}.zip`;
+  const legacyName = `orca-${target}.zip`;
+  const responses = new Map([
+    [`${url}/${modernName}`, [modernStatus, modern]],
+    [`${url}/${legacyName}`, [legacyStatus, legacy]],
+    [`${url}/${modernName}.sha256`, [200, `${badChecksum ? "0".repeat(64) : digest(modern)}  ${modernName}\n`]],
+    [`${url}/${legacyName}.sha256`, [200, `${digest(legacy)}  ${legacyName}\n`]],
+  ]);
+  const server = createServer((request, response) => {
+    requests.push(request.url);
+    const [status, body] = responses.get(request.url) ?? [404];
+    response.writeHead(status, { "content-type": "application/octet-stream" });
+    response.end(status === 200 ? body : `HTTP ${status}`);
+  });
+  server.listen(0, "127.0.0.1");
+  t.after(() => {
+    server.closeAllConnections();
+    return new Promise((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  });
+  await once(server, "listening");
+  return { origin: `http://127.0.0.1:${server.address().port}`, requests, url, modernName, legacyName };
+}
+
+function assertRequests(release, ...names) {
+  assert.deepEqual(release.requests, names.map((name) => `${release.url}/${name}`),
+    "installer must request only the expected archives and checksums in order");
+}
+
+test("the Windows installer HTTP fixture serves versioned archives, errors and SHA-256 sidecars", async (t) => {
+  const modern = Buffer.from("modern bundle bytes");
+  const legacy = Buffer.from("legacy bundle bytes");
+  const target = "x86_64-pc-windows-msvc";
+  for (const mode of [
+    { modernStatus: 200, legacyStatus: 200 },
+    { modernStatus: 404, legacyStatus: 200 },
+    { modernStatus: 500, legacyStatus: 200 },
+    { modernStatus: 404, legacyStatus: 404 },
+    { modernStatus: 200, legacyStatus: 200, badChecksum: true, repo: "legacy/override", releasePath: "latest/download" },
+  ]) {
+    const release = await serveRelease(t, target, { modern, legacy, ...mode });
+    const get = (name) => fetch(`${release.origin}${release.url}/${name}`);
+    const names = [];
+    for (const [name, status, bytes] of [
+      [release.modernName, mode.modernStatus, modern], [release.legacyName, mode.legacyStatus, legacy],
+    ]) {
+      const response = await get(name);
+      names.push(name);
+      assert.equal(response.status, status, `${name} must return the scenario's HTTP status`);
+      if (status !== 200) {
+        await response.text();
+        continue;
+      }
+      assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes, `${name} must serve the fixture bytes`);
+      const sidecar = `${name}.sha256`;
+      const checksum = await get(sidecar);
+      names.push(sidecar);
+      assert.equal(checksum.status, 200, `${name} must have a checksum sidecar`);
+      const expected = mode.badChecksum && name === release.modernName ? "0".repeat(64) : digest(bytes);
+      assert.equal(await checksum.text(), `${expected}  ${name}\n`, `${name} must serve the expected SHA-256`);
+    }
+    assertRequests(release, ...names);
+  }
+});
+
+// Build native --version stubs with Windows PowerShell's in-box C# compiler.
+// A second Risso version lets the reinstall check distinguish a refreshed alias.
+const buildFixtures = String.raw`
+$ErrorActionPreference = 'Stop'
+function New-VersionExe([string]$Name, [string]$First, [string]$Second = '') {
+    $code = @"
+using System;
+public static class Fixture$Name {
+    public static int Main(string[] args) {
+        if (args.Length != 1 || args[0] != "--version") return 1;
+        Console.WriteLine("$First");
+        if ("$Second".Length > 0) Console.WriteLine("$Second");
+        return 0;
+    }
+}
+"@
+    Add-Type -TypeDefinition $code -OutputAssembly (Join-Path $PSScriptRoot "$Name.exe") -OutputType ConsoleApplication
+}
+function New-Bundle([string]$Name, [string]$Prefix, [string]$Exe) {
+    $stage = Join-Path $PSScriptRoot $Name
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "$Exe.exe") -Destination (Join-Path $stage "$Prefix.exe")
+    foreach ($member in "$Prefix-windows-runner.exe", "$Prefix-windows-sandbox-setup.exe", 'LICENSE') {
+        Set-Content -LiteralPath (Join-Path $stage $member) -Value 'fixture'
+    }
+    Compress-Archive -Path (Join-Path $stage '*') -DestinationPath (Join-Path $PSScriptRoot "$Name.zip")
+}
+New-VersionExe Risso 'risso 0.6.0'
+New-VersionExe RissoNext 'risso 0.6.1'
+New-VersionExe Orca 'orca 0.5.34'
+New-VersionExe Pilion 'orca 0.4.31'
+New-VersionExe Foreign 'Screen reader 46' 'orca 0.5.34'
+New-Bundle modern risso Risso
+New-Bundle refresh risso RissoNext
+New-Bundle legacy orca Orca
+`;
+
+// Test-only URL hook, like the curl/wget wrappers in the shell contract.
+// Rewrite only the origin. Pass the real HTTP response or exception to install.ps1.
+const runFixture = String.raw`
+$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) {
+    throw 'The installer contract requires Windows PowerShell 5.1'
+}
+function Invoke-WebRequest {
+    param([switch]$UseBasicParsing, [uri]$Uri, [string]$OutFile)
+    if ($Uri.Scheme -ne 'https' -or $Uri.Host -ne 'github.com') { throw "Unexpected download origin: $Uri" }
+    Microsoft.PowerShell.Utility\Invoke-WebRequest -UseBasicParsing -Uri ($env:RISSO_TEST_SERVER + $Uri.PathAndQuery) -OutFile $OutFile
+}
+try {
+    & $env:RISSO_TEST_INSTALLER -NonInteractive
+    exit $LASTEXITCODE
+} catch {
+    [Console]::Error.WriteLine($_.Exception.Message)
+    exit 1
+}
+`;
+
+const powershellArgs = ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"];
+
+function runInstall(powershell, wrapper, cwd, env) {
+  return new Promise((resolve, reject) => {
+    execFile(powershell, [...powershellArgs, wrapper], { cwd, env, timeout: 45_000 }, (error, stdout, stderr) => {
+      if (error && typeof error.code !== "number") {
+        reject(error);
+      } else {
+        resolve({ status: error?.code ?? 0, output: `${stdout}\n${stderr}` });
+      }
+    });
+  });
+}
+
+function assertAlias(result, alias, expected) {
+  assert.equal(result.status, 0, result.output);
+  assert.ok(existsSync(alias), "upgrade must create or refresh orca.exe");
+  assert.equal(execFileSync(alias, ["--version"], { encoding: "utf8", timeout: 5_000 }).trim(), expected,
+    "the alias must run the newly installed Risso binary");
+  assert.ok(result.output.split(/\r?\n/).some((line) => line.includes(alias) && line.includes("RISSO_NO_ORCA_ALIAS=1")),
+    "creating the alias must report its path and opt-out on the same line");
+}
+
+function assertNotice(result, binary, version) {
+  assert.ok(result.output.split(/\r?\n/).some((line) => line.includes(binary) &&
+    line.includes(version) && line.includes("still runs older Orca")), "notice must report the older Orca path and exact version");
+}
+
+test("install.ps1 HTTP contract under Windows PowerShell 5.1", { skip: process.platform !== "win32", timeout: 180_000 }, async (t) => {
+  const target = { x64: "x86_64-pc-windows-msvc", arm64: "aarch64-pc-windows-msvc" }[process.arch];
+  assert.ok(target, "the fixture needs a native Windows Node build");
+  const root = mkdtempSync(path.join(os.tmpdir(), "risso installer "));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const systemRoot = process.env.SystemRoot;
+  const powershell = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const buildScript = path.join(root, "build-fixtures.ps1");
+  const wrapper = path.join(root, "run-fixture.ps1");
+  writeFileSync(buildScript, buildFixtures);
+  writeFileSync(wrapper, runFixture);
+  const systemEnv = { SystemRoot: systemRoot, TEMP: root, TMP: root, USERPROFILE: root, LOCALAPPDATA: root };
+  execFileSync(powershell, [...powershellArgs, buildScript], { cwd: root, env: systemEnv, timeout: 45_000 });
+  const modern = readFileSync(path.join(root, "modern.zip"));
+  const legacy = readFileSync(path.join(root, "legacy.zip"));
+  const refresh = readFileSync(path.join(root, "refresh.zip"));
+
+  async function installCase(t, { local, onPath, overrides, previous, ...releaseOptions } = {}) {
+    const release = await serveRelease(t, target, { modern, legacy, ...releaseOptions });
+    const cwd = previous?.cwd ?? mkdtempSync(path.join(root, "case-"));
+    const installDir = path.join(cwd, "bin");
+    const earlierPath = path.join(cwd, "earlier");
+    mkdirSync(installDir, { recursive: true });
+    mkdirSync(earlierPath, { recursive: true });
+    const alias = path.join(installDir, "orca.exe");
+    const pathOrca = path.join(earlierPath, "orca.exe");
+    if (local) copyFileSync(path.join(root, `${local}.exe`), alias);
+    if (onPath) copyFileSync(path.join(root, `${onPath}.exe`), pathOrca);
+    const result = await runInstall(powershell, wrapper, cwd, {
+      ...systemEnv, PATH: [earlierPath, installDir, path.join(systemRoot, "System32")].join(";"),
+      PATHEXT: ".COM;.EXE;.BAT;.CMD", INSTALL_DIR: installDir, RISSO_VERSION: requestedVersion,
+      RISSO_TEST_INSTALLER: installScript, RISSO_TEST_SERVER: release.origin, ...overrides,
+    });
+    return { result, release, alias, pathOrca, cwd, risso: path.join(installDir, "risso.exe") };
+  }
+
+  await t.test("404 falls back to the legacy archive", async (t) => {
+    const { result, release, alias, risso } = await installCase(t, { modernStatus: 404 });
+    assert.equal(result.status, 0, result.output);
+    assertRequests(release, release.modernName, release.legacyName, `${release.legacyName}.sha256`);
+    assert.match(result.output, /orca 0\.5\.34/, "the fallback must run the legacy executable");
+    assert.equal(existsSync(alias), true, "404 must install orca.exe from the legacy archive");
+    assert.equal(existsSync(risso), false, "the legacy archive must use the legacy executable name");
+  });
+
+  for (const { name, options, diagnostic } of [
+    { name: "500 stops before legacy fallback", options: { modernStatus: 500 }, diagnostic: /500/ },
+    { name: "wrong checksum stops before installation", options: { badChecksum: true }, diagnostic: /Checksum mismatch for risso-/ },
+    { name: "both 404s name the version and archives", options: { modernStatus: 404, legacyStatus: 404 } },
+  ]) {
+    await t.test(name, async (t) => {
+      const { result, release, alias, risso } = await installCase(t, options);
+      assert.notEqual(result.status, 0, `${name} must fail the installation`);
+      assert.equal(existsSync(alias) || existsSync(risso), false, `${name} must leave the install unchanged`);
+      if (options.badChecksum) {
+        assertRequests(release, release.modernName, `${release.modernName}.sha256`);
+      } else if (options.legacyStatus === 404) {
+        assertRequests(release, release.modernName, release.legacyName);
+        assert.ok(result.output.split(/\r?\n/).some((line) =>
+          [requestedVersion, release.modernName, release.legacyName].every((value) => line.includes(value))),
+          "the missing-release error must name the requested version and both archives");
+      } else {
+        assertRequests(release, release.modernName);
+      }
+      if (diagnostic) assert.match(result.output, diagnostic, `${name} must explain the failure`);
+    });
+  }
+
+  for (const { name, options } of [
+    { name: "fresh install leaves orca.exe absent" },
+    { name: "blank Risso overrides defer to Orca overrides", options: { repo: "fixture/legacy", overrides: {
+      RISSO_REPO: "", RISSO_VERSION: "", ORCA_REPO: "fixture/legacy", ORCA_VERSION: requestedVersion,
+    } } },
+    { name: "blank Orca overrides defer to the defaults", options: { releasePath: "latest/download", overrides: {
+      RISSO_VERSION: "", ORCA_REPO: "", ORCA_VERSION: "",
+    } } },
+  ]) {
+    await t.test(name, async (t) => {
+      const { result, release, alias, risso } = await installCase(t, options);
+      assertRequests(release, release.modernName, `${release.modernName}.sha256`);
+      assert.equal(result.status, 0, result.output);
+      assert.equal(existsSync(risso), true, "the modern archive must install risso.exe");
+      assert.equal(existsSync(alias), false, "fresh installation must leave orca.exe absent");
+    });
+  }
+
+  await t.test("installed Orca 0.5 is replaced and a Risso alias is refreshed", async (t) => {
+    const upgrade = await installCase(t, { local: "Orca" });
+    assertAlias(upgrade.result, upgrade.alias, "risso 0.6.0");
+    const reinstall = await installCase(t, { modern: refresh, previous: upgrade });
+    assertAlias(reinstall.result, reinstall.alias, "risso 0.6.1");
+  });
+
+  await t.test("a foreign orca.exe stays in place despite a PATH upgrade", async (t) => {
+    const { result, alias, pathOrca } = await installCase(t, { local: "Foreign", onPath: "Orca" });
+    assert.equal(result.status, 0, result.output);
+    assert.equal(digest(readFileSync(alias)), digest(readFileSync(path.join(root, "Foreign.exe"))),
+      "a foreign executable must be preserved when only a later version line resembles Orca");
+    assert.ok(result.output.includes(`Left existing command at ${alias} in place.`), "the installer must report leaving a foreign orca.exe alone");
+    assertNotice(result, pathOrca, "orca 0.5.34");
+  });
+
+  await t.test("Orca 0.5 elsewhere on PATH creates an alias and a notice", async (t) => {
+    const { result, alias, pathOrca } = await installCase(t, { onPath: "Orca" });
+    assertAlias(result, alias, "risso 0.6.0");
+    assertNotice(result, pathOrca, "orca 0.5.34");
+  });
+
+  await t.test("the alias opt-out still reports the older Orca on PATH", async (t) => {
+    const { result, alias, pathOrca } = await installCase(t, { onPath: "Pilion", overrides: { RISSO_NO_ORCA_ALIAS: "1" } });
+    assert.equal(result.status, 0, result.output);
+    assert.equal(existsSync(alias), false, "the opt-out must prevent alias creation on upgrade");
+    assertNotice(result, pathOrca, "orca 0.4.31");
+  });
+});

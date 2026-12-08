@@ -1,10 +1,8 @@
 #!/usr/bin/env sh
 set -eu
 
-repo="${RISSO_REPO-${ORCA_REPO-}}"
-repo="${repo:-echoVic/risso}"
-version="${RISSO_VERSION-${ORCA_VERSION-}}"
-version="${version:-latest}"
+repo="${RISSO_REPO:-${ORCA_REPO:-echoVic/risso}}"
+version="${RISSO_VERSION:-${ORCA_VERSION:-latest}}"
 # Both modes use the same prompt-free installer.
 non_interactive="${RISSO_NON_INTERACTIVE-${ORCA_NON_INTERACTIVE-}}"
 INSTALL_DIR="${INSTALL_DIR:-$HOME/.local/bin}"
@@ -143,6 +141,35 @@ replace_file() {
   esac
 }
 
+orca_version() {
+  [ -f "$1" ] || return 0
+  "$1" --version </dev/null 2>/dev/null | awk 'NR == 1 { print }'
+}
+
+install_orca_alias() {
+  [ "${RISSO_NO_ORCA_ALIAS-}" != 1 ] || return 0
+  if [ -e "$alias_path" ] || [ -L "$alias_path" ]; then
+    if [ -L "$alias_path" ] && [ "$alias_path" -ef "$install_path" ]; then
+      :
+    else
+      case "$(orca_version "$alias_path")" in
+        "orca 0."*|"risso "*) ;;
+        *) say "Left existing command at ${alias_path} in place."; return 0 ;;
+      esac
+    fi
+  else
+    case "$(orca_version "$(command -v orca || :)")" in
+      "orca 0."*) ;;
+      *) return 0 ;;
+    esac
+  fi
+
+  alias_dir="$(mktemp -d "${INSTALL_DIR}/.risso-alias.XXXXXX")"
+  ln -s risso "$alias_dir/orca"
+  replace_file "$alias_dir/orca" "$alias_path"
+  say "Installed Orca alias at ${alias_path}. Set RISSO_NO_ORCA_ALIAS=1 to skip it."
+}
+
 main() {
   need_cmd uname
   need_cmd tar
@@ -171,10 +198,16 @@ main() {
   if download "${base_url}/${archive}" "${tmp_dir}/${archive}"; then
     :
   elif [ "$?" -eq 2 ]; then
+    risso_archive="$archive"
     binary=orca
     archive="${binary}-${target}.tar.gz"
     say "Downloading legacy archive ${base_url}/${archive}"
-    if ! download "${base_url}/${archive}" "${tmp_dir}/${archive}"; then
+    if download "${base_url}/${archive}" "${tmp_dir}/${archive}"; then
+      :
+    elif [ "$?" -eq 2 ]; then
+      err "No release archives for version ${version}: ${risso_archive} and ${archive} returned HTTP 404."
+      exit 1
+    else
       err "could not download ${archive}"
       exit 1
     fi
@@ -212,19 +245,15 @@ main() {
   replace_file "$staged_binary" "$install_path"
   staged_binary=""
 
-  if [ "$binary" = risso ] && [ "${RISSO_NO_ORCA_ALIAS-}" != 1 ]; then
+  if [ "$binary" = risso ]; then
     alias_path="${INSTALL_DIR}/orca"
-    if [ -d "$alias_path" ] && [ ! -L "$alias_path" ]; then
-      err "skipping orca alias: ${alias_path} is a directory"
-    else
-      alias_dir="$(mktemp -d "${INSTALL_DIR}/.risso-alias.XXXXXX")"
-      ln -s risso "$alias_dir/orca"
-      replace_file "$alias_dir/orca" "$alias_path"
+    install_orca_alias
+    if old_orca="$(command -v orca)" && [ "$old_orca" != "$alias_path" ]; then
+      old_version="$(orca_version "$old_orca")"
+      case "$old_version" in
+        "orca 0."*) say "${old_orca} still runs older Orca (${old_version})." ;;
+      esac
     fi
-  elif [ "$binary" = risso ] && old_orca="$(command -v orca)" && [ -f "$old_orca" ]; then
-    case "$("$old_orca" --version </dev/null 2>/dev/null || :)" in
-      "orca 0.5."*) say "Alias disabled: ${old_orca} still runs Orca 0.5.x." ;;
-    esac
   fi
 
   say "Installed ${install_path}"

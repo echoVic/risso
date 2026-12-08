@@ -5,6 +5,8 @@ import test from "node:test";
 
 const root = path.resolve(import.meta.dirname, "..");
 const workflow = readFileSync(path.join(root, ".github", "workflows", "release.yml"), "utf8");
+const verifyWorkflow = readFileSync(path.join(root, ".github", "workflows", "verify-release.yml"), "utf8");
+const windowsWorkflow = readFileSync(path.join(root, ".github", "workflows", "windows-ci.yml"), "utf8");
 const tuiWorkflow = readFileSync(path.join(root, ".github", "workflows", "tui-e2e.yml"), "utf8");
 const runtimeWorkflow = readFileSync(path.join(root, ".github", "workflows", "runtime-contract.yml"), "utf8");
 
@@ -94,6 +96,30 @@ test("the Windows smoke validates both npm names, the installer aliases, and rel
   assert.match(bundles, /risso = @\("risso\.exe", "risso-windows-runner\.exe", "risso-windows-sandbox-setup\.exe", "LICENSE"\)/);
   assert.match(bundles, /orca = @\("orca\.exe", "orca-windows-runner\.exe", "orca-windows-sandbox-setup\.exe", "LICENSE"\)/);
   assert.match(bundles, /foreach \(\$name in @\("risso", "orca"\)\)/);
+});
+
+test("the published installer smokes exercise both fresh installs and upgrades", () => {
+  for (const [name, source] of [["Release", workflow], ["Verify release", verifyWorkflow]]) {
+    const unix = source.split("- name: Smoke the published shell installer")[1]?.split("- name:")[0];
+    assert.ok(unix, `${name} must run the shell installer smoke`);
+    assert.match(unix, /sh install\.sh\s+test ! -e "\$INSTALL_DIR\/orca"\s+test ! -L "\$INSTALL_DIR\/orca"/,
+      `${name} must check that a fresh shell install leaves orca absent`);
+    assert.match(unix, /cp "\$INSTALL_DIR\/risso" "\$INSTALL_DIR\/orca"\s+sh install\.sh\s+test "\$\(readlink "\$INSTALL_DIR\/orca"\)" = risso/,
+      `${name} must seed an upgrade before checking the shell alias`);
+    const windows = source.split("- name: Smoke the published PowerShell installer")[1]?.split("- name:")[0];
+    assert.ok(windows, `${name} must run the PowerShell installer smoke`);
+    assert.match(windows, /& \.\/install\.ps1 @installer\s+if \(Test-Path -LiteralPath \$aliasPath\)/,
+      `${name} must check that a fresh PowerShell install leaves orca.exe absent`);
+    assert.match(windows, /Copy-Item -LiteralPath \$rissoPath -Destination \$aliasPath\s+& \.\/install\.ps1 @installer\s+foreach/,
+      `${name} must seed an upgrade before checking the Windows alias`);
+  }
+});
+
+test("Windows x64 CI runs the HTTP installer contract under Windows PowerShell 5.1", () => {
+  const x64 = windowsWorkflow.split("  native-x64:")[1]?.split("  native-arm64:")[0];
+  assert.ok(x64, "Windows CI must define the native x64 job");
+  assert.match(x64, /Verify installer downloads under Windows PowerShell 5\.1\s+shell: powershell\s+run: node --test tests\/install_ps1_http_contract\.test\.mjs/,
+    "Windows x64 must exercise the HTTP installer fixture in CI");
 });
 
 

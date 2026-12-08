@@ -36,8 +36,12 @@ jobs:
         run: |
           export INSTALL_DIR="$RUNNER_TEMP/risso-installer-smoke/bin"
           sh install.sh
-          test "$(readlink "$INSTALL_DIR/orca")" = risso
+          test ! -e "$INSTALL_DIR/orca"
+          test ! -L "$INSTALL_DIR/orca"
           test "$("$INSTALL_DIR/risso" --version)" = "risso $RISSO_VERSION"
+          cp "$INSTALL_DIR/risso" "$INSTALL_DIR/orca"
+          sh install.sh
+          test "$(readlink "$INSTALL_DIR/orca")" = risso
           test "$("$INSTALL_DIR/orca" --version)" = "risso $RISSO_VERSION"
 
   verify-windows:
@@ -88,13 +92,20 @@ jobs:
         shell: powershell
         run: |
           $root = Join-Path $env:RUNNER_TEMP "orca-installer-smoke"
-          & ./install.ps1 `
-            -Repo "${{ github.repository }}" `
-            -Version "${{ inputs.version }}" `
-            -InstallDir (Join-Path $root "bin") `
-            -NonInteractive
+          $installer = @{
+            Repo = "${{ github.repository }}"
+            Version = "${{ inputs.version }}"
+            InstallDir = Join-Path $root "bin"
+            NonInteractive = $true
+          }
+          $rissoPath = Join-Path $installer.InstallDir "risso.exe"
+          $aliasPath = Join-Path $installer.InstallDir "orca.exe"
+          & ./install.ps1 @installer
+          if (Test-Path -LiteralPath $aliasPath) { throw "Fresh installation created $aliasPath" }
+          Copy-Item -LiteralPath $rissoPath -Destination $aliasPath
+          & ./install.ps1 @installer
           foreach ($name in @("risso.exe", "orca.exe")) {
-            $output = & (Join-Path $root "bin/$name") --version
+            $output = & (Join-Path $installer.InstallDir $name) --version
             if ($LASTEXITCODE -ne 0 -or $output -ne "risso ${{ inputs.version }}") { throw "Unexpected $name version: $output" }
           }
       - name: Smoke the installed native Windows runner and sandbox lifecycle
