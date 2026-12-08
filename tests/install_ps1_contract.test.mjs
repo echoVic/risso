@@ -24,3 +24,8 @@ test("the PowerShell installer accepts every Windows updater argument", () => {
     assert.match(paramBlock, new RegExp(`^\\s*\\[\\w+\\]\\$${name}\\b`, "im"), `missing -${name}`);
   }
 });
+
+// Actions exits with the last native status after invoking a PowerShell step.
+test("the alias probe explicitly succeeds after its expected native failure", () => {
+  assert.match(read("tests/install-ps1-alias-probe.ps1"), /Write-Output [^\n]+\n\s+exit 0\n} finally/);
+});

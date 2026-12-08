@@ -21,6 +21,7 @@ try {
     $version = Get-OrcaVersion $exe
     if ($null -ne $version) { throw "Failed probe returned: $version" }
     Write-Output 'Legacy Orca alias probe passed with ErrorActionPreference=Stop'
+    exit 0
 } finally {
     Remove-Item -LiteralPath $dir -Recurse -Force
 }
