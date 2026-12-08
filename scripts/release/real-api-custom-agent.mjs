@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { sourceApiKey, withoutRissoSettings } from "./source-home.mjs";
+import { realApiEnv, sourceApiKey, withoutProviderSettings } from "./source-home.mjs";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -105,7 +105,7 @@ async function cleanupWorkers() {
       const pid = task.worker_pid;
       if (!Number.isSafeInteger(pid) || pid <= 1) continue;
       const owned = () => {
-        const probe = spawnSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8" });
+        const probe = spawnSync("ps", ["-p", String(pid), "-o", "command="], { env: withoutProviderSettings(), encoding: "utf8" });
         assert.ifError(probe.error);
         const command = probe.stdout.trim();
         return command.startsWith(`${bin} subagent-worker `)
@@ -144,7 +144,7 @@ try {
   const token = `FROZEN_AGENT_${Date.now()}`;
   const definition = path.join(home, "agents", "contract-proof.md");
   writeFileSync(definition, `---\nname: contract-proof\ndescription: Return the identifier stored in immutable agent instructions\ntools: []\nmodel: deepseek-flash\n---\nYour only task is to return this identifier: ${token}\nEvery answer must contain exactly that identifier, with no explanation, reasoning, Markdown, or tool calls. You have no tools and must not inspect tasks or files.\n`);
-  const env = { ...withoutRissoSettings(), RISSO_HOME: home, ORCA_HOME: home, RISSO_API_KEY: key, ORCA_API_KEY: key };
+  const env = realApiEnv(home, key);
   let identity;
   let original;
   let previous;

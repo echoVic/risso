@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 
-import { sourceApiKey, sourceHome, withoutRissoSettings } from "./source-home.mjs";
+import { realApiEnv, sourceApiKey, withoutProviderSettings } from "./source-home.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import {
-  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -119,7 +118,7 @@ function runBuild(args) {
     return;
   }
 
-  run("cargo", ["build", "--bin", "risso"], { timeoutMs: args.timeoutMs });
+  run("cargo", ["build", "--bin", "risso"], { env: withoutProviderSettings(), timeoutMs: args.timeoutMs });
   console.log("Build verified");
 }
 
@@ -130,6 +129,7 @@ function runProviderSummary(args) {
   }
 
   const output = run("cargo", ["run", "-p", "orca-provider", "--example", "summary_render_realapi"], {
+    env: realApiEnv(args.home, args.key),
     timeoutMs: args.timeoutMs,
   });
   if (!output.includes("ALL TARGETS MET")) {
@@ -145,6 +145,7 @@ function runProviderVision(args) {
   }
 
   const output = run("cargo", ["run", "-p", "orca-provider", "--example", "vision_realapi"], {
+    env: realApiEnv(args.home, args.key),
     timeoutMs: args.timeoutMs,
   });
   if (!output.includes("vision smoke ok:")) {
@@ -185,11 +186,6 @@ function runGoalMode(args) {
   }
 
   const home = mkdtempSync(path.join(os.tmpdir(), "orca-goal-mode-e2e-"));
-  const sourceAuthPath = path.join(sourceHome(), "auth.json");
-  if (existsSync(sourceAuthPath)) {
-    copyFileSync(sourceAuthPath, path.join(home, "auth.json"));
-  }
-
   try {
     const output = run(
       "cargo",
@@ -203,7 +199,7 @@ function runGoalMode(args) {
         "--max-budget",
         args.maxBudget,
       ],
-      { env: { ...withoutRissoSettings(), ORCA_API_KEY: sourceApiKey(), RISSO_HOME: home, ORCA_HOME: home }, timeoutMs: args.timeoutMs },
+      { env: realApiEnv(home, args.key), timeoutMs: args.timeoutMs },
     );
     const lines = output.split(/\r?\n/);
     const scenarioLines = lines.filter((line) =>
@@ -383,7 +379,7 @@ function runCli(args) {
       args.maxBudget,
       `Reply with exactly: ${cliSentinel}`,
     ],
-    { timeoutMs: args.timeoutMs },
+    { env: realApiEnv(args.home, args.key), timeoutMs: args.timeoutMs },
   );
   const events = parseJsonLines(output, "CLI");
   const text = events
@@ -405,10 +401,6 @@ function runHistoryReplay(args) {
   }
 
   const home = mkdtempSync(path.join(os.tmpdir(), "orca-history-replay-e2e-"));
-  const sourceAuthPath = path.join(sourceHome(), "auth.json");
-  if (existsSync(sourceAuthPath)) {
-    copyFileSync(sourceAuthPath, path.join(home, "auth.json"));
-  }
   const sessionDir = path.join(home, "sessions", "2026", "07", "11");
   const sessionPath = path.join(
     sessionDir,
@@ -475,7 +467,7 @@ function runHistoryReplay(args) {
         `Do not call tools or retry prior work. Reply with exactly: ${historyReplaySentinel}`,
       ],
       {
-        env: { ...withoutRissoSettings(), ORCA_API_KEY: sourceApiKey(), RISSO_HOME: home, ORCA_HOME: home },
+        env: realApiEnv(home, args.key),
         timeoutMs: args.timeoutMs,
       },
     );
@@ -511,7 +503,7 @@ function runHistoryReplay(args) {
       },
     });
     const inspectOutput = run(args.orcaBin, ["--mode", "server"], {
-      env: { ...withoutRissoSettings(), ORCA_API_KEY: sourceApiKey(), RISSO_HOME: home, ORCA_HOME: home },
+      env: realApiEnv(home, args.key),
       input: `${inspectRequest}\n`,
       stdio: ["pipe", "pipe", "pipe"],
       timeoutMs: args.timeoutMs,
@@ -557,7 +549,7 @@ function readStableThreadProjection(args, home, threadId, label) {
     },
   ];
   const output = run(args.orcaBin, ["--mode", "server"], {
-    env: { ...withoutRissoSettings(), ORCA_API_KEY: sourceApiKey(), RISSO_HOME: home, ORCA_HOME: home },
+    env: realApiEnv(home, args.key),
     input: `${requests.map((request) => JSON.stringify(request)).join("\n")}\n`,
     stdio: ["pipe", "pipe", "pipe"],
     timeoutMs: args.timeoutMs,
@@ -663,11 +655,7 @@ function runStableThreadIdentityResume(args) {
   }
 
   const home = mkdtempSync(path.join(os.tmpdir(), "orca-stable-thread-identity-e2e-"));
-  const sourceAuthPath = path.join(sourceHome(), "auth.json");
-  if (existsSync(sourceAuthPath)) {
-    copyFileSync(sourceAuthPath, path.join(home, "auth.json"));
-  }
-  const env = { ...withoutRissoSettings(), ORCA_API_KEY: sourceApiKey(), RISSO_HOME: home, ORCA_HOME: home };
+  const env = realApiEnv(home, args.key);
 
   try {
     const firstOutput = run(
@@ -815,6 +803,7 @@ function runServerSubmit(args) {
     prompt: `Reply with exactly: ${serverSentinel}`,
   });
   const output = run(args.orcaBin, ["--mode", "server"], {
+    env: realApiEnv(args.home, args.key),
     input: `${request}\n`,
     stdio: ["pipe", "pipe", "pipe"],
     timeoutMs: args.timeoutMs,
@@ -832,11 +821,12 @@ function runServerSubmit(args) {
   console.log(`Server real API e2e verified: ${serverSentinel}`);
 }
 
-async function runServerThread(args) {
+async function runServerThread(args, home) {
   const child = spawn(args.orcaBin, ["--mode", "server"], {
     cwd: repoRoot,
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
+    env: realApiEnv(home, args.key),
   });
 
   let stderr = "";
@@ -855,6 +845,7 @@ async function runServerThread(args) {
     child.on("error", reject);
     child.on("close", (code, signal) => resolve({ code, signal }));
   });
+  let result;
 
   const stdout = readline.createInterface({ input: child.stdout });
   const iterator = stdout[Symbol.asyncIterator]();
@@ -1722,10 +1713,13 @@ async function runServerThread(args) {
   } finally {
     child.stdin.end();
     stdout.close();
-    clearTimeout(timeout);
+    try {
+      result = await closed;
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
-  const result = await closed;
   if (timedOut) {
     throw new Error(`Server thread real API e2e timed out after ${args.timeoutMs}ms${stderr ? `\nstderr:\n${stderr}` : ""}`);
   }
@@ -1756,19 +1750,27 @@ async function runServer(args) {
   }
 
   runServerSubmit(args);
-  await runServerThread(args);
+  const home = path.join(args.home, "server-thread");
+  mkdirSync(home);
+  await runServerThread(args, home);
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  runBuild(args);
-  runProviderSummary(args);
-  runProviderVision(args);
-  runGoalMode(args);
-  runCli(args);
-  runHistoryReplay(args);
-  runStableThreadIdentityResume(args);
-  await runServer(args);
+  args.key = sourceApiKey();
+  args.home = mkdtempSync(path.join(os.tmpdir(), "risso-release-e2e-"));
+  try {
+    runBuild(args);
+    runProviderSummary(args);
+    runProviderVision(args);
+    runGoalMode(args);
+    runCli(args);
+    runHistoryReplay(args);
+    runStableThreadIdentityResume(args);
+    await runServer(args);
+  } finally {
+    rmSync(args.home, { recursive: true, force: true });
+  }
 }
 
 try {

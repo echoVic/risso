@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { sourceHome, sourceApiKey, withoutRissoSettings } from "../scripts/release/source-home.mjs";
+import { sourceHome, sourceApiKey, withoutProviderSettings, withoutRissoSettings } from "../scripts/release/source-home.mjs";
 
 function exercise(t, resolve) {
   const account = mkdtempSync(path.join(tmpdir(), "risso-home-port-"));
@@ -68,4 +68,14 @@ test("child environments exclude host Risso overrides and keep explicit harness 
     ORCA_RELEASE_FAKE_SCENARIO: "fixture", PATH: "/fixture/bin" };
   assert.deepEqual(withoutRissoSettings(env), { ORCA_RELEASE_FAKE_SCENARIO: "fixture", PATH: "/fixture/bin" });
   assert.equal(env.RISSO_API_KEY, "host-key");
+});
+
+test("release children drop provider settings from all supported prefixes", () => {
+  const settings = Object.fromEntries(["RISSO", "ORCA", "DEEPSEEK"].flatMap((prefix) =>
+    ["API_KEY", "BASE_URL", "MODEL", "REASONING_EFFORT"].map((suffix) => [`${prefix}_${suffix}`, "host-fixture"]),
+  ));
+  const controls = { PATH: "/fixture/bin", ORCA_RELEASE_FAKE_SCENARIO: "fixture" };
+  const env = { ...settings, ...controls, RISSO_HOME: "/fixture/source", ORCA_HOME: "/fixture/legacy" };
+  assert.deepEqual(withoutProviderSettings(env), controls);
+  assert.equal(sourceApiKey(env, "/unused"), "host-fixture");
 });

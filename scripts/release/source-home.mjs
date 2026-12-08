@@ -38,3 +38,20 @@ export function sourceApiKey(env = process.env, account = os.homedir(), names = 
 export function withoutRissoSettings(env = process.env) {
   return Object.fromEntries(Object.entries(env).filter(([name]) => !name.startsWith("RISSO_") && name !== "NODE_OPTIONS"));
 }
+
+export function withoutProviderSettings(env = process.env) {
+  const names = new Set([
+    "ORCA_API_KEY", "ORCA_BASE_URL", "ORCA_MODEL", "ORCA_REASONING_EFFORT", "ORCA_HOME",
+    "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "DEEPSEEK_MODEL", "DEEPSEEK_REASONING_EFFORT",
+  ]);
+  return Object.fromEntries(Object.entries(withoutRissoSettings(env)).filter(([name]) => !names.has(name)));
+}
+
+export function realApiEnv(home, key) {
+  return {
+    ...withoutProviderSettings(),
+    RISSO_HOME: home,
+    ORCA_HOME: home,
+    ...(key ? { RISSO_API_KEY: key, ORCA_API_KEY: key } : {}),
+  };
+}

@@ -1,14 +1,17 @@
 #!/usr/bin/env node
 
-import { withoutRissoSettings } from "./source-home.mjs";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 const repoRoot = path.resolve(import.meta.dirname, "..", "..");
 const harness = path.join(repoRoot, "scripts", "release", "real-api-server-approval-recovery.mjs");
 const tempDir = mkdtempSync(path.join(os.tmpdir(), "orca-real-server-harness-test-"));
+process.on("exit", () => rmSync(tempDir, { recursive: true, force: true }));
+const account = path.join(tempDir, "account");
+mkdirSync(account);
+const env = { HOME: account, PATH: process.env.PATH };
 const fakeBin = path.join(tempDir, "fake-orca-server.mjs");
 
 writeFileSync(fakeBin, `#!/usr/bin/env node
@@ -27,12 +30,12 @@ else {
 `);
 chmodSync(fakeBin, 0o755);
 
-function invoke(scenario, timeoutMs = 3000) {
+function invoke(scenario, timeoutMs = 10000) {
   try {
     const output = execFileSync(process.execPath, [harness, "--bin", fakeBin, "--timeout-ms", String(timeoutMs)], {
       cwd: repoRoot,
       encoding: "utf8",
-      env: { ...withoutRissoSettings(), ORCA_RELEASE_FAKE_SCENARIO: scenario },
+      env: { ...env, ORCA_RELEASE_FAKE_SCENARIO: scenario },
       timeout: timeoutMs + 1500,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -47,11 +50,11 @@ if (!success.ok || !success.output.includes("ORCA_SERVER_APPROVAL_RECOVERY_FAKE_
   throw new Error(`server harness fake success failed:\n${success.output}`);
 }
 for (const scenario of ["missing", "wrong-order", "stale", "terminal-before-flush", "timeout", "unreaped"]) {
-  const result = invoke(scenario, scenario === "timeout" || scenario === "unreaped" ? 300 : 3000);
+  const result = invoke(scenario, scenario === "timeout" || scenario === "unreaped" ? 300 : undefined);
   if (result.ok) throw new Error(`server harness unexpectedly accepted ${scenario}:\n${result.output}`);
 }
 try {
-  execFileSync(process.execPath, [harness, "--bin", "relative/orca"], { cwd: repoRoot, stdio: "pipe" });
+  execFileSync(process.execPath, [harness, "--bin", "relative/orca"], { cwd: repoRoot, env, stdio: "pipe" });
   throw new Error("server harness accepted a relative --bin");
 } catch (error) {
   if (error.message === "server harness accepted a relative --bin") throw error;

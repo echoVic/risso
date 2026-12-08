@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { sourceApiKey, withoutRissoSettings } from "./source-home.mjs";
+import { realApiEnv, sourceApiKey } from "./source-home.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
@@ -153,7 +153,7 @@ async function main() {
   mkdirSync(cwd, { mode: 0o700 });
   writeFileSync(path.join(root, "ownership.json"), JSON.stringify({ purpose: "ACP acceptance", root, process: process.pid }), { mode: 0o600 });
   writeFileSync(path.join(home, "config.toml"), "update_check = false\nauto_memory = false\n", { mode: 0o600 });
-  const env = { ...withoutRissoSettings(), RISSO_HOME: home, ORCA_HOME: home, RISSO_API_KEY: key, ORCA_API_KEY: key };
+  const env = realApiEnv(home, key);
   const socket = path.join(root, "daemon.sock");
   const daemonArgs = ["--model", "deepseek-flash", "daemon", "--cwd", cwd, "--socket", socket];
   let daemon = start(daemonArgs, env);

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { sourceApiKey, withoutRissoSettings } from "./source-home.mjs";
+import { realApiEnv, sourceApiKey, withoutProviderSettings } from "./source-home.mjs";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -43,7 +43,7 @@ async function raceWithTimeout(promise, timeoutMs, timeoutValue) {
 }
 
 async function runFake(args) {
-  const child = spawn(args.bin, [], { detached: true, stdio: ["ignore", "pipe", "pipe"], env: withoutRissoSettings() });
+  const child = spawn(args.bin, [], { detached: true, stdio: ["ignore", "pipe", "pipe"], env: withoutProviderSettings() });
   let output = "";
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => { output += chunk; });
@@ -113,7 +113,7 @@ async function runReal(args) {
   const home = isolatedHome();
   const cwd = path.join(home, "workspace");
   mkdirSync(cwd);
-  const env = { ...withoutRissoSettings(), RISSO_HOME: home, ORCA_HOME: home, RISSO_API_KEY: apiKey, ORCA_API_KEY: apiKey };
+  const env = realApiEnv(home, apiKey);
   const token = `ORCA_SERVER_RECOVERY_${Date.now()}_${process.pid}`;
   const outputFile = path.join(cwd, "approved.txt");
   let threadId;

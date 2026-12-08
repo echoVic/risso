@@ -58,7 +58,10 @@ echo SERVER_HARNESS shutdown_complete connection-2
 `);
   chmodSync(npm, 0o755);
   const account = path.join(tempDir, "account");
+  const source = path.join(tempDir, "source");
   mkdirSync(account);
+  mkdirSync(source);
+  writeFileSync(path.join(source, "auth.json"), JSON.stringify({ DEEPSEEK_API_KEY: "offline-public-release" }));
   const baseEnv = { HOME: account, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, ORCA_RELEASE_FAKE_SCENARIO: "ok" };
   try {
     execFileSync(process.execPath, [script, "--version", "9.8.7"], { cwd: repoRoot, env: baseEnv, stdio: "pipe" });
@@ -81,7 +84,7 @@ echo SERVER_HARNESS shutdown_complete connection-2
   for (const brand of ["risso", "orca"]) {
     const output = execFileSync(process.execPath, [script, "--version", "9.8.7", "--self-test-fake-harness"], {
       cwd: repoRoot,
-      env: { ...baseEnv, ORCA_FIXTURE_VERSION_BRAND: brand, RISSO_API_KEY: "fixture-key" },
+      env: { ...baseEnv, ORCA_FIXTURE_VERSION_BRAND: brand, RISSO_HOME: source },
       encoding: "utf8",
     });
     if (!output.includes("Public real API self-test verified") || output.includes("Public real API verified:")) throw new Error(`public verifier self-test failed: ${output}`);
