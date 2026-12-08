@@ -10,7 +10,8 @@ use crossterm::{cursor, queue, terminal};
 use orca_core::brand::{COMMAND_NAME, invoked_as_legacy_command, launched_command_name};
 use orca_platform::shell::executable_on_path;
 use orca_runtime::command::migrate::{
-    clash_lines, conflict_message, display_error, display_path, failure_guidance,
+    clash_lines, conflict_message, display_error, display_migration_error, display_path,
+    failure_guidance,
 };
 use orca_runtime::home_migration::{
     self, MigrationDirection, MigrationError, MigrationEvent, MigrationPaths, MigrationReport,
@@ -306,7 +307,7 @@ fn write_failed(
     write!(
         out,
         "Migration failed: {}",
-        display_error(account_home(from, to), error)
+        display_migration_error(account_home(from, to), error)
     )
 }
 
@@ -358,7 +359,23 @@ pub fn run_before_launch(app_version: &str) -> Option<i32> {
 
     #[cfg(unix)]
     let _signals = crate::cli::quit_before_the_tui_on_termination_signals();
-    match interact(&paths, shape, resume, app_version) {
+    let mut prompt = Prompt::new(io::stdout(), terminal_event, true);
+    let switch_npm = matches!(
+        current_update_action(),
+        UpdateAction::SwitchNpmPackage { .. }
+    );
+    let result = prompt.enter_raw_mode().and_then(|()| {
+        interact(
+            &paths,
+            shape,
+            resume,
+            app_version,
+            &mut prompt,
+            home_migration::list_system_processes,
+            switch_npm,
+        )
+    });
+    match result {
         Ok(code) => code,
         Err(error) => {
             eprintln!(
@@ -368,6 +385,15 @@ pub fn run_before_launch(app_version: &str) -> Option<i32> {
             Some(1)
         }
     }
+}
+
+fn terminal_event(timeout: Option<Duration>) -> io::Result<Option<Event>> {
+    if let Some(timeout) = timeout
+        && !event::poll(timeout)?
+    {
+        return Ok(None);
+    }
+    event::read().map(Some)
 }
 
 fn conflict_launch_note(command: &str, status: &MigrationStatus) -> Option<String> {
@@ -392,11 +418,13 @@ fn interact(
     shape: Option<PendingShape>,
     resume: Option<MigrationDirection>,
     app_version: &str,
+    prompt: &mut Prompt<'_>,
+    list: home_migration::ProcessLister,
+    switch_npm: bool,
 ) -> io::Result<Option<i32>> {
-    let mut prompt = Prompt::new()?;
     let MigrationPaths { from, to } = paths;
     if let Some(shape) = shape {
-        match read_offer(&mut prompt, paths, shape)? {
+        match read_offer(prompt, paths, shape)? {
             None => {
                 prompt.leave_raw_mode()?;
                 return Ok(Some(QUIT));
@@ -416,32 +444,26 @@ fn interact(
         }
     }
 
-    let switch_npm = resume != Some(MigrationDirection::Rollback)
-        && matches!(
-            current_update_action(),
-            UpdateAction::SwitchNpmPackage { .. }
-        );
+    let switch_npm = switch_npm && resume != Some(MigrationDirection::Rollback);
     loop {
         let preparation = match home_migration::migration_preparation(paths) {
             Ok(preparation) => preparation,
             Err(error) => {
-                let view = ProgressView::new(switch_npm, Vec::new());
-                let step = if resume == Some(MigrationDirection::Rollback) {
-                    MigrationStep::MoveHome
-                } else {
-                    MigrationStep::PlanMigration
-                };
-                let migration_error = home_migration::plan_error(step, error);
-                let mut view = view;
+                let mut view = ProgressView::new(switch_npm, Vec::new());
+                let migration_error = home_migration::plan_error(
+                    resume.unwrap_or(MigrationDirection::Forward),
+                    error,
+                );
                 view.resume = resume;
-                return wait_after_failure(&mut prompt, paths, &view, &migration_error);
+                return wait_after_failure(prompt, paths, &view, &migration_error);
             }
         };
         let planned_backup = preparation.backup;
         let mut view = ProgressView::new(switch_npm, preparation.steps);
         view.resume = resume;
         view.planned_backup = planned_backup.clone();
-        let Some(result) = run_migration(&mut prompt, paths, &mut view, planned_backup.as_deref())?
+        let Some(result) =
+            run_migration(prompt, paths, &mut view, planned_backup.as_deref(), list)?
         else {
             prompt.leave_raw_mode()?;
             writeln!(
@@ -451,6 +473,7 @@ fn interact(
             return Ok(Some(QUIT));
         };
         view.finish();
+        view.planned_backup = None;
         if view.quitting {
             prompt.draw(|out| write_progress(out, from, to, &view))?;
             prompt.leave_raw_mode()?;
@@ -464,10 +487,9 @@ fn interact(
         }
         match result {
             Ok(report) => {
-                view.planned_backup = None;
                 view.merge_clashes = report.merge_clashes;
                 view.merge_backups = report.merge_backups;
-                return finish_migration(&mut prompt, paths, &mut view, app_version);
+                return finish_migration(prompt, paths, &mut view, app_version);
             }
             Err(MigrationError::Running(processes)) => {
                 let key = prompt.read_key(
@@ -480,7 +502,7 @@ fn interact(
                 prompt.leave_raw_mode()?;
                 return Ok(is_quit_key(key).then_some(QUIT));
             }
-            Err(error) => return wait_after_failure(&mut prompt, paths, &view, &error),
+            Err(error) => return wait_after_failure(prompt, paths, &view, &error),
         }
     }
 }
@@ -498,7 +520,7 @@ fn wait_after_failure(
         .filter(|path| path.symlink_metadata().is_ok_and(|entry| entry.is_dir()))
         .map(|path| display_path(account, path))
         .collect::<Vec<_>>();
-    let status = home_migration::migration_status();
+    let status = home_migration::migration_status_in(account, &|_| None);
     let key = prompt.read_key(
         |out| {
             write_failure_screen(
@@ -566,8 +588,8 @@ fn read_offer(
     };
     draw(prompt, highlighted)?;
     loop {
-        match event::read()? {
-            Event::Key(key) => match offer_key(highlighted, key) {
+        match (prompt.keys)(None)? {
+            Some(Event::Key(key)) => match offer_key(highlighted, key) {
                 OfferKey::Move(next) => {
                     highlighted = next;
                     draw(prompt, highlighted)?;
@@ -576,7 +598,7 @@ fn read_offer(
                 OfferKey::Choose(choice) => return Ok(Some(choice)),
                 OfferKey::Quit => return Ok(None),
             },
-            Event::Resize(..) => draw(prompt, highlighted)?,
+            Some(Event::Resize(..)) => draw(prompt, highlighted)?,
             _ => {}
         }
     }
@@ -584,37 +606,13 @@ fn read_offer(
 
 type MigrationResult = Result<MigrationReport, MigrationError>;
 
-fn run_planned_migration(
-    paths: &MigrationPaths,
-    list: home_migration::ProcessLister,
-    backup: Option<&Path>,
-    on_event: &mut dyn FnMut(MigrationEvent),
-) -> MigrationResult {
-    home_migration::migrate_with_backup(paths, list, backup, on_event)
-}
-
 enum WorkerMessage {
     Event(MigrationEvent),
     Finished(MigrationResult),
 }
 
 fn run_migration(
-    prompt: &mut Prompt,
-    paths: &MigrationPaths,
-    view: &mut ProgressView,
-    backup: Option<&Path>,
-) -> io::Result<Option<MigrationResult>> {
-    run_migration_with_list(
-        prompt,
-        paths,
-        view,
-        backup,
-        home_migration::list_system_processes,
-    )
-}
-
-fn run_migration_with_list(
-    prompt: &mut Prompt,
+    prompt: &mut Prompt<'_>,
     paths: &MigrationPaths,
     view: &mut ProgressView,
     backup: Option<&Path>,
@@ -630,7 +628,7 @@ fn run_migration_with_list(
     std::thread::Builder::new()
         .name("home-migration".into())
         .spawn(move || {
-            let result = run_planned_migration(
+            let result = home_migration::migrate_with_backup(
                 &worker_paths,
                 list,
                 worker_backup.as_deref(),
@@ -653,13 +651,8 @@ fn run_migration_with_list(
                 return Err(io::Error::other("migration worker stopped unexpectedly"));
             }
         };
-        let event_ready = match event::poll(timeout) {
-            Ok(ready) => ready,
-            Err(_error) if cfg!(test) => false,
-            Err(error) => return Err(error),
-        };
-        if event_ready {
-            match event::read()? {
+        if let Some(event) = (prompt.keys)(Some(timeout))? {
+            match event {
                 Event::Resize(..) => draw(prompt, view)?,
                 Event::Key(key) if is_quit_key(key) => {
                     if view.quitting {
@@ -700,6 +693,13 @@ fn write_quit_outcome(
             for line in clash_lines(account_home, &report.merge_clashes, 20) {
                 writeln!(out, "{line}")?;
             }
+            for backup in report.merge_backups {
+                writeln!(
+                    out,
+                    "Merge backup at {}.",
+                    display_path(account_home, &backup)
+                )?;
+            }
             Ok(())
         }
         Err(MigrationError::Running(processes)) => {
@@ -716,7 +716,7 @@ fn write_quit_outcome(
         Err(error) => writeln!(
             out,
             "Migration failed: {}",
-            display_error(account_home, error)
+            display_migration_error(account_home, &error)
         ),
     }
 }
@@ -783,33 +783,47 @@ fn wait_for_enter(
     Ok(is_quit_key(key).then_some(QUIT))
 }
 
-struct Prompt {
-    out: io::Stdout,
+type KeySource<'a> = dyn FnMut(Option<Duration>) -> io::Result<Option<Event>> + 'a;
+
+struct Prompt<'a> {
+    out: Box<dyn Write + 'a>,
+    keys: Box<KeySource<'a>>,
     rows: u16,
     raw_mode: Option<RawModeGuard>,
+    terminal: bool,
 }
 
-impl Prompt {
-    fn new() -> io::Result<Self> {
-        let mut prompt = Self {
-            out: io::stdout(),
+impl<'a> Prompt<'a> {
+    fn new(
+        out: impl Write + 'a,
+        keys: impl FnMut(Option<Duration>) -> io::Result<Option<Event>> + 'a,
+        terminal: bool,
+    ) -> Self {
+        Self {
+            out: Box::new(out),
+            keys: Box::new(keys),
             rows: 0,
             raw_mode: None,
-        };
-        prompt.enter_raw_mode()?;
-        Ok(prompt)
+            terminal,
+        }
     }
 
     fn enter_raw_mode(&mut self) -> io::Result<()> {
-        terminal::enable_raw_mode()?;
-        self.raw_mode = Some(RawModeGuard);
+        if self.terminal {
+            terminal::enable_raw_mode()?;
+            self.raw_mode = Some(RawModeGuard);
+        }
         Ok(())
     }
 
     fn leave_raw_mode(&mut self) -> io::Result<()> {
-        let result = queue!(self.out, cursor::MoveToColumn(0))
-            .and_then(|()| self.out.write_all(b"\r\n"))
-            .and_then(|()| self.out.flush());
+        let result = (|| {
+            if self.terminal {
+                queue!(self.out, cursor::MoveToColumn(0))?;
+            }
+            self.out.write_all(b"\r\n")?;
+            self.out.flush()
+        })();
         self.rows = 0;
         self.raw_mode.take();
         result
@@ -822,12 +836,12 @@ impl Prompt {
     ) -> io::Result<KeyEvent> {
         self.draw(&draw)?;
         loop {
-            match event::read()? {
-                Event::Key(key) if key.kind != KeyEventKind::Release && accepts(key) => {
+            match (self.keys)(None)? {
+                Some(Event::Key(key)) if key.kind != KeyEventKind::Release && accepts(key) => {
                     return Ok(key);
                 }
-                Event::Resize(..) => self.draw(&draw)?,
-                _ => {}
+                Some(Event::Resize(..)) => self.draw(&draw)?,
+                Some(_) | None => {}
             }
         }
     }
@@ -835,6 +849,10 @@ impl Prompt {
     fn draw(&mut self, write_frame: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> io::Result<()> {
         let mut frame = Vec::new();
         write_frame(&mut frame)?;
+        if !self.terminal {
+            frame.extend_from_slice(b"\r\n");
+            return self.out.write_all(&frame);
+        }
         let text = std::str::from_utf8(&frame).map_err(io::Error::other)?;
         let (columns, _) = terminal::size().unwrap_or((80, 24));
         let rows = frame_rows(text, columns.max(1).into());
@@ -892,12 +910,10 @@ mod tests {
         Ok(Vec::new())
     }
 
-    #[test]
-    fn run_migration_handoff_uses_the_prepared_backup_name() {
-        let account = tempfile::tempdir().unwrap();
+    fn resumed_merge_fixture(account: &Path) -> MigrationPaths {
         let paths = MigrationPaths {
-            from: account.path().join(".orca"),
-            to: account.path().join(".risso"),
+            from: account.join(".orca"),
+            to: account.join(".risso"),
         };
         fs::create_dir(&paths.from).unwrap();
         fs::create_dir(&paths.to).unwrap();
@@ -924,23 +940,108 @@ mod tests {
             .to_string(),
         )
         .unwrap();
-        let preparation = home_migration::migration_preparation(&paths).unwrap();
-        let backup = preparation.backup.unwrap();
-        let mut view = ProgressView::new(false, preparation.steps);
-        view.planned_backup = Some(backup.clone());
-        let mut prompt = Prompt {
-            out: io::stdout(),
-            rows: 0,
-            raw_mode: None,
-        };
+        paths
+    }
 
-        let result =
-            run_migration_with_list(&mut prompt, &paths, &mut view, Some(&backup), no_processes)
-                .unwrap()
-                .unwrap()
-                .unwrap();
+    #[test]
+    fn interact_handoff_uses_the_planned_backup_name() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = resumed_merge_fixture(account.path());
+        home_migration::set_test_backup_stamps(&paths.to, &["20261208-120000", "20261208-120001"]);
+        let mut output = Vec::new();
+        let mut prompt = Prompt::new(
+            &mut output,
+            |timeout: Option<Duration>| {
+                Ok(timeout.is_none().then(|| Event::Key(key(KeyCode::Enter))))
+            },
+            false,
+        );
+        let result = interact(
+            &paths,
+            None,
+            Some(MigrationDirection::Forward),
+            "0.6.0",
+            &mut prompt,
+            no_processes,
+            false,
+        );
+        drop(prompt);
+        home_migration::set_test_backup_stamps(&paths.to, &[]);
 
-        assert_eq!(result.merge_backups, [backup]);
+        assert_eq!(result.unwrap(), None);
+        let text = String::from_utf8(output).unwrap();
+        let expected = "~/.risso/merge-backups/20261208-120000";
+        assert!(
+            text.contains(&format!("Back up remaining entries in {expected}.")),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("Merge backup at {expected}.")),
+            "{text}"
+        );
+        assert_eq!(
+            fs::read(
+                paths
+                    .to
+                    .join("merge-backups")
+                    .join("20261208-120000")
+                    .join("config.toml")
+            )
+            .unwrap(),
+            b"clash"
+        );
+    }
+
+    #[test]
+    fn quitting_during_a_merge_clears_the_plan_and_reports_the_backup() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = resumed_merge_fixture(account.path());
+        let mut output = Vec::new();
+        let mut quit_sent = false;
+        let mut prompt = Prompt::new(
+            &mut output,
+            |timeout| {
+                assert!(
+                    timeout.is_some(),
+                    "quitting should not wait for a key after the run"
+                );
+                Ok((!std::mem::replace(&mut quit_sent, true)).then(|| Event::Key(ctrl('c'))))
+            },
+            false,
+        );
+        let result = interact(
+            &paths,
+            None,
+            Some(MigrationDirection::Forward),
+            "0.6.0",
+            &mut prompt,
+            no_processes,
+            false,
+        )
+        .unwrap();
+        drop(prompt);
+
+        assert_eq!(result, Some(QUIT));
+        assert!(quit_sent);
+        let text = String::from_utf8(output).unwrap();
+        let (before, final_frame) = text.rsplit_once("Finishing the migration").unwrap();
+        assert!(
+            before.contains("Back up remaining entries in ~/.risso/merge-backups/"),
+            "{text}"
+        );
+        assert!(
+            !final_frame.contains("Back up remaining entries in "),
+            "{final_frame}"
+        );
+        assert!(final_frame.contains("Migration finished."), "{final_frame}");
+        assert!(
+            final_frame.contains("Clash: config.toml saved at ~/.risso/merge-backups/"),
+            "{final_frame}"
+        );
+        assert!(
+            final_frame.contains("Merge backup at ~/.risso/merge-backups/"),
+            "{final_frame}"
+        );
     }
 
     #[cfg(unix)]
@@ -948,62 +1049,93 @@ mod tests {
     fn incomplete_case_a_plan_error_screen_continues_after_enter() {
         use std::os::unix::fs::PermissionsExt;
 
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
         let account = tempfile::tempdir().unwrap();
-        let from = account.path().join(".orca");
-        let to = account.path().join(".risso");
-        fs::create_dir(&from).unwrap();
-        fs::create_dir(&to).unwrap();
-        let blocked = to.join("private");
-        fs::create_dir(&blocked).unwrap();
-        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o0)).unwrap();
         let paths = MigrationPaths {
-            from: from.clone(),
-            to: to.clone(),
+            from: account.path().join(".orca"),
+            to: account.path().join(".risso"),
         };
+        fs::create_dir_all(paths.from.join("private")).unwrap();
+        let blocked = paths.to.join("private");
+        fs::create_dir_all(&blocked).unwrap();
+        fs::write(blocked.join("data"), b"loser").unwrap();
         fs::write(
-            from.join(orca_runtime::home_migration::JOURNAL_FILE),
+            paths.from.join(home_migration::JOURNAL_FILE),
             serde_json::json!({
-                "from": &from,
-                "to": &to,
+                "from": &paths.from,
+                "to": &paths.to,
                 "direction": "Forward",
-                "startedAtMs": 1
+                "startedAtMs": 1,
+                "merges": [{
+                    "winner": "Orca",
+                    "keepIndex": false,
+                    "backup": null,
+                    "clashes": [],
+                    "walked": false,
+                    "complete": false
+                }]
             })
             .to_string(),
         )
         .unwrap();
-        let status = orca_runtime::home_migration::migration_status_in(account.path(), &|_| None);
-        let error = MigrationError::PlanIo {
-            step: MigrationStep::PlanMigration,
-            path: to.join("private"),
-            error: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
-        };
-        let mut view = ProgressView::new(false, Vec::new());
-        view.resume = Some(MigrationDirection::Forward);
-        let mut out = Vec::new();
-        write_failure_screen(
-            &mut out,
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+        let mut output = Vec::new();
+        let mut prompt = Prompt::new(
+            &mut output,
+            |timeout| {
+                assert!(
+                    timeout.is_none(),
+                    "a plan error should stop before starting the worker"
+                );
+                Ok(Some(Event::Key(key(KeyCode::Enter))))
+            },
+            false,
+        );
+        let result = interact(
             &paths,
-            &view,
-            &error,
-            &["~/.orca".into(), "~/.risso".into()],
-            &status,
-            "risso",
-        )
-        .unwrap();
-        fs::set_permissions(to.join("private"), fs::Permissions::from_mode(0o700)).unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("Finishing the migration"), "{text}");
-        assert!(text.contains("~/.risso/private"), "{text}");
-        assert_eq!(failure_screen_continuation(KeyCode::Enter), None);
+            None,
+            Some(MigrationDirection::Forward),
+            "0.6.0",
+            &mut prompt,
+            no_processes,
+            false,
+        );
+        fs::set_permissions(&blocked, fs::Permissions::from_mode(0o700)).unwrap();
+        drop(prompt);
+
+        assert_eq!(result.unwrap(), None);
+        let text = String::from_utf8(output).unwrap();
+        assert!(text.starts_with("Finishing the migration"), "{text}");
+        let failure = text
+            .lines()
+            .find(|line| line.starts_with("Migration failed:"))
+            .unwrap();
+        assert!(
+            failure.starts_with("Migration failed: Merge homes at ~/.risso/private:"),
+            "{text}"
+        );
+        assert_eq!(failure.matches("~/.risso/private").count(), 1, "{text}");
+        assert!(
+            text.contains("Fix the permissions of ~/.risso/private"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Press Enter to continue or q to quit."),
+            "{text}"
+        );
+        assert!(paths.from.join(home_migration::JOURNAL_FILE).is_file());
     }
 
     #[test]
     fn finish_screens_show_result_backups_and_clashes_without_planning_text() {
+        let account = Path::new("/account");
         let paths = MigrationPaths {
-            from: PathBuf::from("/account/.orca"),
-            to: PathBuf::from("/account/.risso"),
+            from: account.join(".orca"),
+            to: account.join(".risso"),
         };
-        let backup = PathBuf::from("/account/.risso/merge-backups/20261208-120000");
+        let backup = paths.to.join("merge-backups").join("20261208-120000");
         let mut view = ProgressView::new(false, Vec::new());
         view.planned_backup = Some(backup.clone());
         let mut before = Vec::new();
@@ -1049,42 +1181,16 @@ mod tests {
     #[test]
     fn resumed_merge_records_the_planned_backup_before_the_walk() {
         let account = tempfile::tempdir().unwrap();
-        let paths = MigrationPaths {
-            from: account.path().join(".orca"),
-            to: account.path().join(".risso"),
-        };
-        fs::create_dir(&paths.from).unwrap();
-        fs::create_dir(&paths.to).unwrap();
-        fs::write(paths.to.join("config.toml"), b"winner").unwrap();
-        fs::write(paths.from.join("config.toml"), b"clash").unwrap();
-        fs::write(paths.from.join("older-only"), b"move").unwrap();
-        fs::write(paths.to.join(home_migration::HOME_MARKER_FILE), b"").unwrap();
+        let paths = resumed_merge_fixture(account.path());
         let journal_path = paths.to.join(home_migration::JOURNAL_FILE);
-        fs::write(
-            &journal_path,
-            serde_json::json!({
-                "from": &paths.from,
-                "to": &paths.to,
-                "direction": "Forward",
-                "startedAtMs": 1,
-                "merges": [{
-                    "winner": "Risso",
-                    "keepIndex": false,
-                    "backup": null,
-                    "clashes": [],
-                    "walked": false,
-                    "complete": false
-                }]
-            })
-            .to_string(),
-        )
-        .unwrap();
-
         let preparation = home_migration::migration_preparation(&paths).unwrap();
         let planned_backup = preparation.backup.unwrap();
         let mut observed_backup = None;
-        let report =
-            run_planned_migration(&paths, no_processes, Some(&planned_backup), &mut |event| {
+        let report = home_migration::migrate_with_backup(
+            &paths,
+            no_processes,
+            Some(&planned_backup),
+            &mut |event| {
                 if matches!(
                     event,
                     MigrationEvent::StepStarted(MigrationStep::MergeHomes)
@@ -1093,8 +1199,9 @@ mod tests {
                         serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
                     observed_backup = journal["merges"][0]["backup"].as_str().map(PathBuf::from);
                 }
-            })
-            .unwrap();
+            },
+        )
+        .unwrap();
 
         assert_eq!(observed_backup.as_deref(), Some(planned_backup.as_path()));
         assert_eq!(report.merge_backups, [planned_backup]);

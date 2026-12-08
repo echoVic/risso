@@ -153,12 +153,11 @@ fn run_with_io(
     let plan = match plan {
         Ok(plan) => plan,
         Err(error) => {
-            let step = match operation {
-                Operation::Move(MigrationDirection::Rollback) => MigrationStep::MoveHome,
-                Operation::Repair => MigrationStep::RewriteTaskSessions,
-                Operation::Move(MigrationDirection::Forward) => MigrationStep::PlanMigration,
+            let direction = match operation {
+                Operation::Move(direction) => direction,
+                Operation::Repair => Forward,
             };
-            let migration_error = home_migration::plan_error(step, error);
+            let migration_error = home_migration::plan_error(direction, error);
             write_failure(out, account_home, env, &migration_error)?;
             return Ok(1);
         }
@@ -262,17 +261,18 @@ fn write_failure(
     error: &(dyn std::error::Error + 'static),
 ) -> io::Result<()> {
     let status = home_migration::migration_status_in(account_home, env);
+    let migration_error = error.downcast_ref::<MigrationError>();
     let guidance = failure_guidance(
         orca_core::brand::launched_command_name(),
         account_home,
         &status,
-        error.downcast_ref::<MigrationError>(),
+        migration_error,
     );
-    writeln!(
-        out,
-        "Migration failed: {}\n{guidance}",
-        display_error(account_home, error)
-    )
+    let failure = migration_error.map_or_else(
+        || display_error(account_home, error),
+        |error| display_migration_error(account_home, error),
+    );
+    writeln!(out, "Migration failed: {failure}\n{guidance}")
 }
 
 #[derive(Clone, Copy)]
@@ -540,18 +540,42 @@ pub fn failure_guidance(
     status: &MigrationStatus,
     error: Option<&MigrationError>,
 ) -> String {
-    if let Some(MigrationError::PlanIo { step, path, error }) = error {
+    if let Some(MigrationError::PlanIo {
+        path,
+        error,
+        direction,
+        ..
+    }) = error
+    {
         let path = display_path(account_home, path);
-        let command = if *step == MigrationStep::MoveHome {
-            format!("`{command} migrate --rollback`")
+        let suffix = if *direction == MigrationDirection::Rollback {
+            " --rollback"
         } else {
-            format!("`{command} migrate`")
+            ""
         };
+        if home_migration::journal_mismatch(error).is_some() {
+            return format!(
+                "If no migration for this account is in progress, move {path} aside, then run `{command} migrate{suffix}`."
+            );
+        }
         return match error.kind() {
             io::ErrorKind::PermissionDenied => {
-                format!("Fix the permissions of {path}, then run {command}.")
+                format!("Fix the permissions of {path}, then run `{command} migrate{suffix}`.")
             }
-            _ => format!("Resolve the error above at {path}, then run {command}."),
+            _ => {
+                format!("Resolve the error above at {path}, then run `{command} migrate{suffix}`.")
+            }
+        };
+    }
+    if let Some(MigrationError::PathIo { path, error, .. }) = error {
+        let path = display_path(account_home, path);
+        return match error.kind() {
+            io::ErrorKind::PermissionDenied => {
+                format!("Fix the permissions of {path}, then run `{command} migrate`.")
+            }
+            _ => format!(
+                "Resolve the error above at {path}, then run `{command} migrate` to continue."
+            ),
         };
     }
     if let Some(MigrationError::Conflict(path)) = error {
@@ -585,27 +609,13 @@ pub fn failure_guidance(
             display_path(account_home, path)
         );
     }
-    if matches!(error, Some(MigrationError::Io { error, .. } | MigrationError::PlanIo { error, .. }) if error.kind() == io::ErrorKind::InvalidData)
+    if matches!(error, Some(MigrationError::Io { error, .. }) if error.kind() == io::ErrorKind::InvalidData)
     {
         return "Correct the invalid migration data named above before retrying.".into();
     }
     if let MigrationStatus::Incomplete { .. } = status
-        && let Some(MigrationError::Io { error, .. }) = error
+        && let Some(MigrationError::Io { .. }) = error
     {
-        let message = error.to_string();
-        if let Some(path) = message.strip_prefix("cannot read migration path ") {
-            let path = path.split_once(": ").map_or(path, |(path, _)| path);
-            if error.kind() == io::ErrorKind::PermissionDenied {
-                return format!(
-                    "Fix the permissions of {}, then run `{command} migrate`.",
-                    display_error(account_home, path)
-                );
-            }
-            return format!(
-                "Resolve the error above at {}, then run `{command} migrate` to continue.",
-                display_error(account_home, path)
-            );
-        }
         return format!("Resolve the error above, then run `{command} migrate` to continue.");
     }
     match status {
@@ -618,6 +628,10 @@ pub fn failure_guidance(
         MigrationStatus::Conflict(paths) => conflict_message(command, paths),
         MigrationStatus::NotNeeded => "Resolve the error above before retrying.".into(),
     }
+}
+
+pub fn display_migration_error(account_home: &Path, error: &MigrationError) -> String {
+    error.format_with_paths(|path| display_path(account_home, path))
 }
 
 fn status_paths(status: &MigrationStatus) -> MigrationPaths {
@@ -696,10 +710,21 @@ fn can_merge_older_home(paths: &MigrationPaths) -> bool {
 
 /// Shorten a path under the account home to its `~` spelling.
 pub fn display_path(account_home: &Path, path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        let path = display_absolute_path(path);
+        let account = display_absolute_path(account_home);
+        return display_path_in_home(Path::new(&account), Path::new(&path));
+    }
+    #[cfg(not(windows))]
+    display_path_in_home(account_home, path)
+}
+
+fn display_path_in_home(account_home: &Path, path: &Path) -> String {
     match path.strip_prefix(account_home) {
         Ok(relative) if relative.as_os_str().is_empty() => "~".into(),
         Ok(relative) => format!("~/{}", display_relative_path(relative)),
-        Err(_) => display_absolute_path(path),
+        Err(_) => path.to_string_lossy().into_owned(),
     }
 }
 
@@ -715,15 +740,13 @@ fn display_relative_path(path: &Path) -> String {
     }
 }
 
+#[cfg(windows)]
 fn display_absolute_path(path: &Path) -> String {
-    let text = path.to_string_lossy().into_owned();
-    #[cfg(windows)]
-    {
-        text.replace("\\\\?\\UNC\\", "\\\\").replace("\\\\?\\", "")
-    }
-    #[cfg(not(windows))]
-    {
-        text
+    let text = path.to_string_lossy();
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(&text).into()
     }
 }
 
@@ -895,8 +918,9 @@ pub(crate) mod tests {
         };
         let permission = MigrationError::PlanIo {
             step: MigrationStep::MergeHomes,
-            path: account.join(".orca/private"),
+            path: account.join(".orca").join("private"),
             error: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+            direction: MigrationDirection::Forward,
         };
         assert_eq!(
             failure_guidance("risso", account, &status, Some(&permission)),
@@ -905,8 +929,9 @@ pub(crate) mod tests {
 
         let other = MigrationError::PlanIo {
             step: MigrationStep::MergeHomes,
-            path: account.join(".orca/entry"),
+            path: account.join(".orca").join("entry"),
             error: io::Error::other("device error"),
+            direction: MigrationDirection::Forward,
         };
         assert_eq!(
             failure_guidance("risso", account, &status, Some(&other)),
@@ -914,9 +939,10 @@ pub(crate) mod tests {
         );
 
         let rollback = MigrationError::PlanIo {
-            step: MigrationStep::MoveHome,
-            path: account.join(".risso/task-sessions"),
+            step: MigrationStep::RewriteTaskSessions,
+            path: account.join(".risso").join("task-sessions"),
             error: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
+            direction: MigrationDirection::Rollback,
         };
         assert_eq!(
             failure_guidance(
@@ -936,22 +962,19 @@ pub(crate) mod tests {
             paths: default_paths(account),
             direction: MigrationDirection::Forward,
         };
-        let permission = MigrationError::Io {
+        let permission = MigrationError::PathIo {
             step: MigrationStep::RewriteTaskSessions,
-            error: io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "cannot read migration path /account/.orca/task-sessions: denied",
-            ),
+            path: account.join(".orca").join("task-sessions"),
+            error: io::Error::new(io::ErrorKind::PermissionDenied, "denied"),
         };
         assert_eq!(
             failure_guidance("risso", account, &status, Some(&permission)),
             "Fix the permissions of ~/.orca/task-sessions, then run `risso migrate`."
         );
-        let other = MigrationError::Io {
+        let other = MigrationError::PathIo {
             step: MigrationStep::RewriteTaskSessions,
-            error: io::Error::other(
-                "cannot read migration path /account/.orca/task-sessions: input/output error",
-            ),
+            path: account.join(".orca").join("task-sessions"),
+            error: io::Error::other("input/output error"),
         };
         assert_eq!(
             failure_guidance("risso", account, &status, Some(&other)),
@@ -976,12 +999,18 @@ pub(crate) mod tests {
         {
             let account = Path::new(r"C:\account");
             assert_eq!(
-                display_path(account, &account.join("nested/file")),
+                display_path(account, &account.join("nested").join("file")),
                 "~/nested/file"
             );
+            let extended = Path::new(r"\\?\C:\account").join("nested").join("file");
+            assert_eq!(display_path(account, &extended), "~/nested/file");
             assert_eq!(
-                display_path(account, Path::new(r"\\?\D:\outside\custom")),
+                display_path(account, &Path::new(r"\\?\D:\outside").join("custom")),
                 r"D:\outside\custom"
+            );
+            assert_eq!(
+                display_path(account, &Path::new(r"\\?\UNC\server\share").join("custom")),
+                r"\\server\share\custom"
             );
             assert_eq!(
                 display_error(account, r"\\?\D:\outside\custom"),
@@ -1020,7 +1049,7 @@ pub(crate) mod tests {
         )
         .unwrap();
 
-        home_migration::set_test_backup_stamps(["20261208-120000", "20261208-120001"]);
+        home_migration::set_test_backup_stamps(&paths.to, &["20261208-120000", "20261208-120001"]);
 
         let (code, text) = invoke(
             account.path(),
@@ -1043,7 +1072,8 @@ pub(crate) mod tests {
             .find_map(|line| line.strip_prefix("Merge backup at "))
             .unwrap()
             .trim_end_matches('.');
-        home_migration::set_test_backup_stamps([] as [&str; 0]);
+        home_migration::set_test_backup_stamps(&paths.to, &[]);
+        assert_eq!(planned, "~/.risso/merge-backups/20261208-120000", "{text}");
         assert_eq!(used, planned, "{text}");
     }
 
@@ -1529,19 +1559,51 @@ pub(crate) mod tests {
             paths: paths.clone(),
             direction: MigrationDirection::Forward,
         };
-        let error = MigrationError::Io {
+        let error = MigrationError::PathIo {
             step: MigrationStep::MergeHomes,
-            error: io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!(
-                    "cannot read migration path {}: permission denied",
-                    paths.to.display()
-                ),
-            ),
+            path: paths.to.clone(),
+            error: io::Error::new(io::ErrorKind::PermissionDenied, "permission denied"),
         };
         let text = failure_guidance("risso", home.path(), &status, Some(&error));
         assert!(text.contains("Fix the permissions of ~/.risso"), "{text}");
         assert!(!text.contains("to finish"), "{text}");
+    }
+
+    #[test]
+    fn journal_mismatch_guidance_names_the_journal_and_recorded_paths() {
+        let home = account();
+        let paths = default_paths(home.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::write(
+            paths.from.join(JOURNAL_FILE),
+            serde_json::json!({
+                "from": home.path().join("other").join(".orca"),
+                "to": home.path().join("other").join(".risso"),
+                "direction": "Forward",
+                "startedAtMs": 1
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (code, text) = invoke(
+            home.path(),
+            MigrateRequest {
+                yes: true,
+                ..Default::default()
+            },
+            unexpected_process_list,
+            false,
+            b"",
+        );
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.starts_with("Migration failed: Plan migration at ~/.orca/.risso-migration.json: records a migration from ~/other/.orca to ~/other/.risso for a different account\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("If no migration for this account is in progress, move ~/.orca/.risso-migration.json aside, then run `{} migrate`.", orca_core::brand::launched_command_name())),
+            "{text}"
+        );
     }
 
     #[test]

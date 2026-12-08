@@ -340,13 +340,14 @@ fn a_failed_forward_rename_removes_the_source_journal() {
         fs::set_permissions(account.path(), fs::Permissions::from_mode(0o700)).unwrap();
         let error = result.unwrap_err();
         assert!(matches!(
-            error,
-            MigrationError::Io {
+            &error,
+            MigrationError::PathIo {
                 step: MigrationStep::MoveHome,
+                path,
                 ..
-            }
+            } if path == account.path()
         ));
-        assert!(error.to_string().starts_with("Move home: "));
+        assert!(error.to_string().starts_with("Move home at "));
         assert!(!paths.from.join(JOURNAL_FILE).exists());
         assert!(!paths.from.join(HOME_MARKER_FILE).exists());
         assert!(matches!(
