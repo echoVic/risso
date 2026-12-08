@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use super::{
     DISMISSED_FILE, HOME_MARKER_FILE, JOURNAL_FILE, Journal, MARKER_FILE, MergeClash,
     MigrationDirection, MigrationError, MigrationEvent, MigrationPaths, MigrationReport,
-    MigrationStep, at_path, optional, path_io, real_directory, run_step, step_error, write_journal,
+    MigrationStep, at_path, optional, path_io, read_only_parent, real_directory, run_step,
+    step_error, write_journal,
 };
 use crate::thread_store::session_index::DATABASE_FILENAME;
 use MigrationStep::{BackupMerge, MergeHomes};
@@ -251,13 +252,9 @@ fn run_with_volume_check(
                         error: cross_device_error(),
                     });
                 }
-                return Err(step_error(
-                    prepare,
-                    rename_error(prepare, &probe, &probe_target, error),
-                ));
+                return Err(path_io(prepare, loser, error));
             }
-            fs::remove_file(&probe_target)
-                .map_err(|error| path_io(prepare, &probe_target, error))?;
+            fs::remove_file(&probe_target).map_err(|error| path_io(prepare, home, error))?;
             let keep_index = both_indexes(home, loser);
             let previous = if winner == MergeWinner::Risso && location != home {
                 read_completed(home).map_err(|e| step_error(prepare, e))?
@@ -431,13 +428,11 @@ fn remove_stale_probes(home: &Path) -> io::Result<()> {
             .starts_with(PROBE_PREFIX)
         {
             let path = entry.path();
-            let metadata = path
-                .symlink_metadata()
-                .map_err(at_path(MergeHomes, &path))?;
+            let metadata = path.symlink_metadata().map_err(at_path(MergeHomes, home))?;
             if metadata.is_dir() {
-                fs::remove_dir_all(&path).map_err(at_path(MergeHomes, &path))?;
+                fs::remove_dir_all(&path).map_err(at_path(MergeHomes, home))?;
             } else {
-                fs::remove_file(&path).map_err(at_path(MergeHomes, &path))?;
+                fs::remove_file(&path).map_err(at_path(MergeHomes, home))?;
             }
         }
     }
@@ -786,22 +781,14 @@ fn move_entry(source: &Path, target: &Path) -> io::Result<bool> {
 pub(super) fn rename_error(
     step: MigrationStep,
     source: &Path,
-    _target: &Path,
+    target: &Path,
     error: io::Error,
 ) -> io::Error {
-    #[cfg(unix)]
-    if error.kind() == io::ErrorKind::PermissionDenied {
-        // A rename needs write access to both containing directories.
-        for parent in [source.parent(), _target.parent()].into_iter().flatten() {
-            if parent
-                .metadata()
-                .is_ok_and(|metadata| metadata.permissions().readonly())
-            {
-                return at_path(step, parent)(error);
-            }
-        }
-    }
-    at_path(step, source)(error)
+    // A rename needs write access to both containing directories.
+    let path = read_only_parent(source, &error)
+        .or_else(|| read_only_parent(target, &error))
+        .unwrap_or(source);
+    at_path(step, path)(error)
 }
 
 const COMPANION_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
@@ -1288,7 +1275,7 @@ mod tests {
         fs::create_dir(&paths.from).unwrap();
         fs::create_dir_all(paths.to.join("common")).unwrap();
         fs::write(paths.from.join("winner"), b"winner").unwrap();
-        fs::write(paths.to.join("common/data"), b"unchanged").unwrap();
+        fs::write(paths.to.join("common").join("data"), b"unchanged").unwrap();
         let journal = Journal {
             from: paths.from.clone(),
             to: paths.to.clone(),
@@ -1372,7 +1359,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn backup_read_errors_keep_the_sharing_violation_hint_and_raw_code() {
+    fn backup_read_errors_keep_the_raw_code_without_retry_text() {
         let account = tempfile::tempdir().unwrap();
         let loser = account.path().join(".orca");
         let backup = account
@@ -1405,17 +1392,12 @@ mod tests {
                 "{error}"
             );
             let text = crate::command::migrate::display_migration_error(account.path(), &error);
-            assert!(
-                text.starts_with(
-                    "Back up remaining entries at ~/.risso/merge-backups/20261208-120000:"
-                ),
-                "{text}"
-            );
-            assert!(
-                text.contains(
-                    "close programs that use files in the Orca or Risso home, then retry"
-                ),
-                "{text}"
+            assert_eq!(
+                text,
+                format!(
+                    "Back up remaining entries at ~/.risso/merge-backups/20261208-120000: {}",
+                    io::Error::from_raw_os_error(code)
+                )
             );
         }
     }
@@ -1448,15 +1430,21 @@ mod tests {
             return;
         }
 
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "home_migration::merge::tests::directory_permissions_are_applied_at_creation_time",
             ])
             .env(CHILD_ENV, "1")
-            .status()
+            .output()
             .unwrap();
-        assert!(status.success(), "child test exited with {status}");
+        assert!(
+            output.status.success(),
+            "child test exited with {}\nstdout:\n{}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
@@ -1487,6 +1475,59 @@ mod tests {
             matches!(result, Err(MigrationError::Io { step: MigrationStep::MergeHomes, error })
             if error.kind() == io::ErrorKind::CrossesDevices)
         );
+        assert!(journal.merges.is_empty());
+    }
+
+    #[test]
+    fn failed_probe_rename_names_the_loser_home() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::create_dir(&paths.to).unwrap();
+        fs::write(paths.to.join("data"), b"loser").unwrap();
+        let mut journal = Journal {
+            from: paths.from.clone(),
+            to: paths.to.clone(),
+            direction: MigrationDirection::Forward,
+            started_at_ms: 0,
+            merges: Vec::new(),
+            historical_merges: Vec::new(),
+        };
+
+        let error = run_with_volume_check(
+            &paths,
+            &mut journal,
+            &mut paths.from.clone(),
+            None,
+            &mut |_| panic!("merge started"),
+            |_, _| Ok(true),
+            |probe, target| {
+                assert_eq!(probe.parent(), Some(paths.to.as_path()));
+                assert_eq!(target.parent(), Some(paths.from.as_path()));
+                assert!(probe.is_file());
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "rename denied",
+                ))
+            },
+        )
+        .unwrap_err();
+
+        let text = crate::command::migrate::display_migration_error(account.path(), &error);
+        assert_eq!(text, "Merge homes at ~/.risso: rename denied");
+        let status = super::super::migration_status_in(account.path(), &|_| None);
+        let advice = crate::command::migrate::failure_guidance(
+            "risso",
+            account.path(),
+            &status,
+            MigrationDirection::Forward,
+            Some(&error),
+        );
+        assert_eq!(
+            advice,
+            "Fix the permissions of ~/.risso, then run `risso migrate`."
+        );
+        assert_eq!(fs::read_dir(&paths.to).unwrap().count(), 1);
         assert!(journal.merges.is_empty());
     }
 

@@ -12,6 +12,8 @@ use std::os::fd::AsRawFd;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
+use orca_core::capability::{CapabilitySet, EnforcementState};
+use orca_core::execution_broker::{BrokerLaunch, ExecutionBroker, LaunchError};
 use orca_platform::process::ProcessJob;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -323,13 +325,27 @@ pub struct ServerTestClient {
 }
 
 impl ServerTestClient {
-    pub fn spawn(command: &mut Command, home: Option<TempDir>) -> io::Result<Self> {
+    pub fn spawn(command: Command, home: Option<TempDir>) -> io::Result<Self> {
         #[cfg(unix)]
-        {
+        let command = {
+            let mut command = command;
             command.process_group(0);
-        }
+            command
+        };
 
-        let (child, process_job) = ProcessJob::spawn(command)?;
+        let cwd = match command.get_current_dir() {
+            Some(cwd) => cwd.to_path_buf(),
+            None => std::env::current_dir()?,
+        };
+        let broker = ExecutionBroker::with_backend(EnforcementState::Advisory, "server-contract");
+        let BrokerLaunch {
+            child, process_job, ..
+        } = broker
+            .launch_user_trusted(command, "server-contract", cwd, CapabilitySet::read_only())
+            .map_err(|error| match error {
+                LaunchError::Cwd(error) | LaunchError::Spawn(error) => error,
+                error => io::Error::other(format!("server test launch rejected: {error:?}")),
+            })?;
         let mut guard = SpawnedChildGuard::new(child, process_job);
         let stdin = guard.child.as_mut().and_then(|child| child.stdin.take());
         let stdout = guard
@@ -1423,7 +1439,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        ServerTestClient::spawn(&mut command, None).expect("spawn scripted server")
+        ServerTestClient::spawn(command, None).expect("spawn scripted server")
     }
 
     #[test]

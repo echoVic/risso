@@ -359,29 +359,44 @@ pub fn run_before_launch(app_version: &str) -> Option<i32> {
 
     #[cfg(unix)]
     let _signals = crate::cli::quit_before_the_tui_on_termination_signals();
-    let mut prompt = Prompt::new(io::stdout(), terminal_event, true);
+    let prompt = Prompt::new(io::stdout(), terminal_event, true);
     let switch_npm = matches!(
         current_update_action(),
         UpdateAction::SwitchNpmPackage { .. }
     );
-    let result = prompt.enter_raw_mode().and_then(|()| {
-        interact(
-            &paths,
-            shape,
-            resume,
-            app_version,
-            &mut prompt,
-            home_migration::list_system_processes,
-            switch_npm,
-        )
-    });
-    match result {
-        Ok(code) => code,
-        Err(error) => {
+    run_prompt(
+        prompt,
+        |prompt| {
+            interact(
+                &paths,
+                shape,
+                resume,
+                app_version,
+                prompt,
+                home_migration::list_system_processes,
+                switch_npm,
+            )
+        },
+        |error| {
             eprintln!(
                 "warning: migration prompt: {}",
                 display_error(account_home(&paths.from, &paths.to), error)
             );
+        },
+    )
+}
+
+fn run_prompt(
+    mut prompt: Prompt<'_>,
+    interact: impl FnOnce(&mut Prompt<'_>) -> io::Result<Option<i32>>,
+    warn: impl FnOnce(io::Error),
+) -> Option<i32> {
+    let result = prompt.enter_raw_mode().and_then(|()| interact(&mut prompt));
+    drop(prompt);
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            warn(error);
             Some(1)
         }
     }
@@ -561,7 +576,13 @@ fn write_failure_screen(
     } else {
         write!(out, "\r\nData is in {}.", homes.join(" and "))?;
     }
-    let guidance = failure_guidance(command, account_home(from, to), status, Some(error));
+    let guidance = failure_guidance(
+        command,
+        account_home(from, to),
+        status,
+        view.resume.unwrap_or(MigrationDirection::Forward),
+        Some(error),
+    );
     write!(
         out,
         "\r\n{guidance}\r\nPress Enter to continue or q to quit."
@@ -880,6 +901,7 @@ fn frame_rows(text: &str, columns: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -908,6 +930,77 @@ mod tests {
 
     fn no_processes() -> io::Result<Vec<(u32, String)>> {
         Ok(Vec::new())
+    }
+
+    fn wait_for_test_poll(timeout: Duration) {
+        std::thread::sleep(timeout.min(Duration::from_millis(10)));
+    }
+
+    #[test]
+    fn timed_key_poll_waits_for_a_short_timeout() {
+        let timeout = Duration::from_millis(10);
+        let start = std::time::Instant::now();
+        wait_for_test_poll(timeout);
+        assert!(start.elapsed() >= timeout);
+    }
+
+    #[test]
+    fn interact_error_drops_the_prompt_before_the_launch_warning() {
+        struct PromptOutput<'a>(&'a Cell<bool>);
+
+        impl Write for PromptOutput<'_> {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl Drop for PromptOutput<'_> {
+            fn drop(&mut self) {
+                self.0.set(true);
+            }
+        }
+
+        let account = Path::new("fixture");
+        let paths = MigrationPaths {
+            from: account.join(".orca"),
+            to: account.join(".risso"),
+        };
+        let dropped = Cell::new(false);
+        let prompt = Prompt::new(
+            PromptOutput(&dropped),
+            |_| Err(io::Error::other("key source failed")),
+            false,
+        );
+        let mut warned = false;
+        let outcome = run_prompt(
+            prompt,
+            |prompt| {
+                interact(
+                    &paths,
+                    Some(PendingShape::Absent),
+                    None,
+                    "0.6.0",
+                    prompt,
+                    no_processes,
+                    false,
+                )
+            },
+            |error| {
+                // The terminal prompt releases its raw mode guard when dropped.
+                assert!(
+                    dropped.get(),
+                    "the prompt is still alive during the warning"
+                );
+                assert_eq!(error.to_string(), "key source failed");
+                warned = true;
+            },
+        );
+        assert_eq!(outcome, Some(1));
+        assert!(warned);
     }
 
     fn resumed_merge_fixture(account: &Path) -> MigrationPaths {
@@ -951,8 +1044,12 @@ mod tests {
         let mut output = Vec::new();
         let mut prompt = Prompt::new(
             &mut output,
-            |timeout: Option<Duration>| {
-                Ok(timeout.is_none().then(|| Event::Key(key(KeyCode::Enter))))
+            |timeout| match timeout {
+                Some(timeout) => {
+                    wait_for_test_poll(timeout);
+                    Ok(None)
+                }
+                None => Ok(Some(Event::Key(key(KeyCode::Enter)))),
             },
             false,
         );
@@ -1001,10 +1098,7 @@ mod tests {
         let mut prompt = Prompt::new(
             &mut output,
             |timeout| {
-                assert!(
-                    timeout.is_some(),
-                    "quitting should not wait for a key after the run"
-                );
+                wait_for_test_poll(timeout.expect("quitting should not wait after the run"));
                 Ok((!std::mem::replace(&mut quit_sent, true)).then(|| Event::Key(ctrl('c'))))
             },
             false,
@@ -1298,7 +1392,7 @@ mod tests {
             ),
             (
                 mk_incomplete(MigrationDirection::Rollback),
-                "Resolve the error above, then run `orca migrate` to continue.",
+                "Resolve the error above, then run `orca migrate --rollback` to continue.",
             ),
         ];
         let error = MigrationError::Io {
@@ -1307,10 +1401,14 @@ mod tests {
         };
         for (status, guidance) in cases {
             let mut out = Vec::new();
+            let mut view = ProgressView::new(false, test_steps(MigrationDirection::Forward));
+            if let MigrationStatus::Incomplete { direction, .. } = &status {
+                view.resume = Some(*direction);
+            }
             write_failure_screen(
                 &mut out,
                 &paths,
-                &ProgressView::new(false, test_steps(MigrationDirection::Forward)),
+                &view,
                 &error,
                 &["~/.orca".into()],
                 &status,

@@ -291,6 +291,7 @@ fn create_temporary(
     }
     Err(PlatformError::Io {
         kind: io::ErrorKind::AlreadyExists,
+        raw_os_error: None,
         message: "could not allocate a unique atomic temporary file name".to_string(),
     })
 }
@@ -402,6 +403,7 @@ mod platform {
     pub(super) fn lock_atomic_write() -> Result<MutexGuard<'static, ()>, PlatformError> {
         ATOMIC_WRITE_LOCK.lock().map_err(|_| PlatformError::Io {
             kind: io::ErrorKind::Other,
+            raw_os_error: None,
             message: "atomic write lock poisoned".to_string(),
         })
     }

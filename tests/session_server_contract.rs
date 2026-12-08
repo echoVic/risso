@@ -109,7 +109,9 @@ impl OrcaCommand {
                     .expect("provision Windows sandbox setup for server contract workspace");
             }
         }
-        ServerTestClient::spawn(&mut self.command, self.home.take())
+        let command =
+            std::mem::replace(&mut self.command, Command::new(env!("CARGO_BIN_EXE_risso")));
+        ServerTestClient::spawn(command, self.home.take())
     }
 
     fn get_envs(&self) -> std::process::CommandEnvs<'_> {

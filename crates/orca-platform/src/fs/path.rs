@@ -646,11 +646,13 @@ mod windows {
         if written as usize >= buffer.len() {
             return Err(PlatformError::Io {
                 kind: std::io::ErrorKind::InvalidData,
+                raw_os_error: None,
                 message: "final path changed while reading its handle identity".to_string(),
             });
         }
         String::from_utf16(&buffer[..written as usize]).map_err(|error| PlatformError::Io {
             kind: std::io::ErrorKind::InvalidData,
+            raw_os_error: None,
             message: format!("final path from handle is not valid UTF-16: {error}"),
         })
     }

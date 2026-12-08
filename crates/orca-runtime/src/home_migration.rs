@@ -188,14 +188,19 @@ pub(crate) struct JournalMismatch {
     to: PathBuf,
 }
 
+impl JournalMismatch {
+    fn format_with_paths(&self, display_path: impl Fn(&Path) -> String) -> String {
+        format!(
+            "records a migration from {} to {} for a different account",
+            display_path(&self.from),
+            display_path(&self.to)
+        )
+    }
+}
+
 impl fmt::Display for JournalMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "records a migration from {} to {} for a different account",
-            self.from.display(),
-            self.to.display()
-        )
+        f.write_str(&self.format_with_paths(|path| path.display().to_string()))
     }
 }
 
@@ -231,21 +236,16 @@ impl MigrationError {
             ),
             Self::NotMigrated => "the Orca home has not been migrated".into(),
             Self::Io { step, error } => {
-                format!("{}: {}", step_label(*step), runtime_io_detail(*step, error))
+                format!("{}: {error}", step_label(*step))
             }
             Self::PathIo { step, path, error }
             | Self::PlanIo {
                 step, path, error, ..
             } => {
-                let detail = match journal_mismatch(error) {
-                    Some(mismatch) => format!(
-                        "records a migration from {} to {} for a different account",
-                        display_path(&mismatch.from),
-                        display_path(&mismatch.to)
-                    ),
-                    None if matches!(self, Self::PathIo { .. }) => runtime_io_detail(*step, error),
-                    None => error.to_string(),
-                };
+                let detail = journal_mismatch(error).map_or_else(
+                    || error.to_string(),
+                    |mismatch| mismatch.format_with_paths(&display_path),
+                );
                 format!("{} at {}: {detail}", step_label(*step), display_path(path))
             }
         }
@@ -498,7 +498,7 @@ pub fn dismiss(paths: &MigrationPaths) -> io::Result<()> {
     if dismissal.is_file() {
         return Ok(());
     }
-    write_private(&dismissal, b"")
+    write_private(MigrationStep::PlanMigration, &dismissal, b"")
 }
 
 /// Move the default home forward, or finish the direction recorded in a journal.
@@ -710,7 +710,7 @@ fn move_directory(
         .map_err(|error| path_io(step, &marker, error))?
         .is_some();
     if journal.direction == MigrationDirection::Forward {
-        write_private(&marker, b"").map_err(|error| path_io(step, &marker, error))?;
+        write_private(step, &marker, b"").map_err(|error| step_error(step, error))?;
     }
     write_journal(from, journal, step).map_err(|error| step_error(step, error))?;
     match destination {
@@ -834,7 +834,7 @@ fn finish(journal: &Journal) -> io::Result<()> {
     match journal.direction {
         MigrationDirection::Forward => {
             optional(fs::remove_file(&dismissal)).map_err(at_path(step, &dismissal))?;
-            write_private(&home_marker, b"").map_err(at_path(step, &home_marker))?;
+            write_private(step, &home_marker, b"")?;
             let mut completed_journal = journal.clone();
             for merge in &mut completed_journal.merges {
                 if let Some(backup) = &merge.backup
@@ -855,8 +855,10 @@ fn finish(journal: &Journal) -> io::Result<()> {
                 state: "done",
                 migrated_at_ms: now_ms(),
             };
-            write_private(&file, &serde_json::to_vec(&complete)?).map_err(at_path(step, &file))?;
-            move_file_for_cleanup(&file, &marker).map_err(at_path(step, &marker))
+            write_private(step, &file, &serde_json::to_vec(&complete)?)?;
+            move_file_for_cleanup(&file, &marker).map_err(|error| {
+                at_path(step, read_only_parent(&marker, &error).unwrap_or(&marker))(error)
+            })
         }
         MigrationDirection::Rollback => {
             optional(fs::remove_file(&marker)).map_err(at_path(step, &marker))?;
@@ -881,7 +883,7 @@ fn finish(journal: &Journal) -> io::Result<()> {
             } else {
                 serde_json::to_vec(&rollback_journal)?
             };
-            write_private(&dismissal, &saved).map_err(at_path(step, &dismissal))?;
+            write_private(step, &dismissal, &saved)?;
             // Keep the journal discoverable until the rollback has finished.
             fs::remove_file(&file).map_err(at_path(step, &file))?;
             #[cfg(unix)]
@@ -893,7 +895,7 @@ fn finish(journal: &Journal) -> io::Result<()> {
 
 fn write_journal(home: &Path, journal: &Journal, step: MigrationStep) -> io::Result<()> {
     let file = home.join(JOURNAL_FILE);
-    write_private(&file, &serde_json::to_vec(journal)?).map_err(at_path(step, &file))
+    write_private(step, &file, &serde_json::to_vec(journal)?)
 }
 
 fn locate_journal(paths: &MigrationPaths) -> io::Result<Option<(PathBuf, Journal)>> {
@@ -964,6 +966,12 @@ fn locate_journal(paths: &MigrationPaths) -> io::Result<Option<(PathBuf, Journal
 
 fn at_path(step: MigrationStep, path: &Path) -> impl FnOnce(io::Error) -> io::Error + '_ {
     move |source| {
+        if source
+            .get_ref()
+            .is_some_and(|error| error.is::<PlanPathError>())
+        {
+            return source;
+        }
         io::Error::new(
             source.kind(),
             PlanPathError {
@@ -1116,20 +1124,6 @@ fn step_error(step: MigrationStep, error: io::Error) -> MigrationError {
     }
 }
 
-fn runtime_io_detail(_step: MigrationStep, error: &io::Error) -> String {
-    #[cfg(windows)]
-    if matches!(
-        _step,
-        MigrationStep::MoveHome | MigrationStep::MergeHomes | MigrationStep::BackupMerge
-    ) && matches!(error.raw_os_error(), Some(5 | 32 | 33))
-    {
-        return format!(
-            "close programs that use files in the Orca or Risso home, then retry: {error}"
-        );
-    }
-    error.to_string()
-}
-
 pub fn step_label(step: MigrationStep) -> &'static str {
     match step {
         MigrationStep::PlanMigration => "Plan migration",
@@ -1152,13 +1146,26 @@ fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
+fn read_only_parent<'a>(_path: &'a Path, _error: &io::Error) -> Option<&'a Path> {
+    #[cfg(unix)]
+    if _error.kind() == io::ErrorKind::PermissionDenied {
+        return _path.parent().filter(|parent| {
+            parent
+                .metadata()
+                .is_ok_and(|metadata| metadata.permissions().readonly())
+        });
+    }
+    None
+}
+
+fn write_private(step: MigrationStep, path: &Path, bytes: &[u8]) -> io::Result<()> {
     atomic_write_private(path, bytes, AtomicWritePolicy::ReplaceDestination).map_err(|error| {
         let kind = match &error {
             orca_platform::PlatformError::Io { kind, .. } => *kind,
             _ => io::ErrorKind::Other,
         };
-        io::Error::new(kind, error)
+        let error = io::Error::new(kind, error);
+        at_path(step, read_only_parent(path, &error).unwrap_or(path))(error)
     })
 }
 
@@ -1215,6 +1222,91 @@ mod tests {
             &mut out,
         );
         (code, String::from_utf8(out).unwrap())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rollback_in_a_read_only_home_advises_retrying_the_rollback() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::write(paths.from.join("data"), b"kept").unwrap();
+        migrate(&paths, no_processes, &mut |_| {}).unwrap();
+
+        fs::set_permissions(&paths.to, fs::Permissions::from_mode(0o555)).unwrap();
+        let (code, text) = run_cli(account.path(), true);
+        fs::set_permissions(&paths.to, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains("Migration failed: Move home at ~/.risso:"),
+            "{text}"
+        );
+        let command = orca_core::brand::launched_command_name();
+        assert_eq!(
+            text.lines().last().unwrap(),
+            format!("Fix the permissions of ~/.risso, then run `{command} migrate --rollback`."),
+            "{text}"
+        );
+        assert!(!paths.to.join(JOURNAL_FILE).exists());
+        let (code, text) = run_cli(account.path(), true);
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(fs::read(paths.from.join("data")).unwrap(), b"kept");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forward_migration_in_a_read_only_home_advises_retrying_before_journaling() {
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let account = account();
+        let paths = MigrationPaths::in_account(account.path());
+        fs::create_dir(&paths.from).unwrap();
+        fs::write(paths.from.join("data"), b"kept").unwrap();
+
+        fs::set_permissions(&paths.from, fs::Permissions::from_mode(0o555)).unwrap();
+        let (code, text) = run_cli(account.path(), false);
+        fs::set_permissions(&paths.from, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(code, 1, "{text}");
+        assert!(
+            text.contains("Migration failed: Move home at ~/.orca:"),
+            "{text}"
+        );
+        let command = orca_core::brand::launched_command_name();
+        assert_eq!(
+            text.lines().last().unwrap(),
+            format!("Fix the permissions of ~/.orca, then run `{command} migrate`."),
+            "{text}"
+        );
+        assert!(!paths.from.join(JOURNAL_FILE).exists());
+        let (code, text) = run_cli(account.path(), false);
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(fs::read(paths.to.join("data")).unwrap(), b"kept");
+    }
+
+    #[test]
+    fn wrapping_a_path_error_again_keeps_its_original_context() {
+        #[cfg(unix)]
+        let code = libc::EACCES;
+        #[cfg(windows)]
+        let code = 5;
+
+        let paths = MigrationPaths::in_account(Path::new("fixture"));
+        let entry = paths.from.join("task-sessions");
+        let error =
+            at_path(MigrationStep::RewriteTaskSessions, &entry)(io::Error::from_raw_os_error(code));
+        let error = at_path(MigrationStep::PlanMigration, &paths.from)(error);
+        let error = plan_error(MigrationDirection::Forward, error);
+        assert!(
+            matches!(&error, MigrationError::PlanIo { step: MigrationStep::RewriteTaskSessions, path, error, .. }
+            if path == &entry && error.raw_os_error() == Some(code)),
+            "{error}"
+        );
     }
 
     struct GuidanceShapeCoverage(Vec<&'static str>);
@@ -1397,6 +1489,7 @@ mod tests {
                     "risso",
                     account.path(),
                     &status,
+                    MigrationDirection::Forward,
                     Some(&error)
                 ),
                 "Fix the permissions of ~/.risso/private, then run `risso migrate`."
@@ -1733,6 +1826,7 @@ mod tests {
             command,
             account.path(),
             &status,
+            MigrationDirection::Rollback,
             Some(&error),
         );
         assert!(guidance.contains("clear the obstruction"), "{guidance}");

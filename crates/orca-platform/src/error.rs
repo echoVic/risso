@@ -28,6 +28,7 @@ pub enum PlatformError {
     },
     Io {
         kind: io::ErrorKind,
+        raw_os_error: Option<i32>,
         message: String,
     },
 }
@@ -36,6 +37,7 @@ impl PlatformError {
     pub fn io(operation: &str, error: io::Error) -> Self {
         Self::Io {
             kind: error.kind(),
+            raw_os_error: error.raw_os_error(),
             message: format!("{operation}: {error}"),
         }
     }

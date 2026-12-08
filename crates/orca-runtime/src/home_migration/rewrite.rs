@@ -317,8 +317,7 @@ pub(super) fn rewrite_task_sessions(
         if let Some(mut tasks) = load_tasks(&path, on_warning)?
             && rebase_json_path_fields(&mut tasks, from, to) > 0
         {
-            write_private(&path, tasks.to_string().as_bytes())
-                .map_err(at_path(RewriteTaskSessions, &path))?;
+            write_private(RewriteTaskSessions, &path, tasks.to_string().as_bytes())?;
             changed += 1;
         }
         on_progress(index as u64 + 1, total);
