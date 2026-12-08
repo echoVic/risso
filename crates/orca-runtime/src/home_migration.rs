@@ -1353,7 +1353,10 @@ mod tests {
     ) -> PermissionRestoredTempDir {
         use std::os::unix::fs::PermissionsExt;
 
-        let account = account();
+        let mut account = PermissionRestoredTempDir {
+            restore: Vec::new(),
+            account: account(),
+        };
         let paths = MigrationPaths::in_account(account.path());
         fs::create_dir(&paths.from).unwrap();
         fs::create_dir(&paths.to).unwrap();
@@ -1368,7 +1371,9 @@ mod tests {
             fs::create_dir(home.join("private")).unwrap();
             fs::write(home.join("private/data"), b"fixture").unwrap();
         }
-        fs::set_permissions(loser_home.join("private"), fs::Permissions::from_mode(0o0)).unwrap();
+        let private = loser_home.join("private");
+        account.restore.push(private.clone());
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o0)).unwrap();
         let journal = serde_json::json!({
             "from": paths.from,
             "to": paths.to,
@@ -1387,10 +1392,7 @@ mod tests {
             }]
         });
         fs::write(location.join(JOURNAL_FILE), journal.to_string()).unwrap();
-        PermissionRestoredTempDir {
-            restore: vec![loser_home.join("private")],
-            account,
-        }
+        account
     }
 
     #[cfg(unix)]
