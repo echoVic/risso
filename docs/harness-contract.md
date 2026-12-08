@@ -364,12 +364,11 @@ exactly-once (restore repairs them as indeterminate).
 When a session records history, the runtime captures one file checkpoint per
 turn. Before a write-class tool (`edit`, `write_file`) applies a change, the
 pre-image of the target file is stored as a content-addressed blob under
-`<home>/rewind/sessions/<session_id>/objects/<sha256>` in the
-[resolved home](#configuration).
-When the turn ends, the runtime appends a `session.snapshot` transcript record.
-The bounded workspace observation reports edits from Bash commands, external
-tools, and other processes as untracked paths. Rewind only restores captured
-paths.
+`<home>/rewind/sessions/<session_id>/objects/<sha256>` in the [resolved
+home](#configuration). When the turn ends, the runtime appends a
+`session.snapshot` transcript record. The bounded workspace observation reports
+edits from Bash commands, external tools, and other processes as untracked
+paths. Rewind only restores captured paths.
 
 Capture is configured by the `[rewind]` table of the effective configuration
 (user `config.toml`, and for a trusted workspace `.risso/config.toml`):
