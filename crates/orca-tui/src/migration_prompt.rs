@@ -68,7 +68,7 @@ fn offer_key(highlighted: OfferChoice, key: KeyEvent) -> OfferKey {
     if is_quit_key(key) {
         return Quit;
     }
-    if !key.modifiers.is_empty() {
+    if !key_modifiers_allow_plain_input(key) {
         return Ignore;
     }
     match key.code {
@@ -93,7 +93,7 @@ fn offer_key(highlighted: OfferChoice, key: KeyEvent) -> OfferKey {
 fn is_quit_key(key: KeyEvent) -> bool {
     key.kind != KeyEventKind::Release
         && key.modifiers == KeyModifiers::CONTROL
-        && matches!(key.code, KeyCode::Char('c' | 'd'))
+        && matches!(key.code, KeyCode::Char('c' | 'C' | 'd' | 'D'))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,7 +331,14 @@ fn write_failed(
 }
 
 fn plain_key(key: KeyEvent, code: KeyCode) -> bool {
-    key.kind != KeyEventKind::Release && key.modifiers.is_empty() && key.code == code
+    key.kind != KeyEventKind::Release && key.code == code && key_modifiers_allow_plain_input(key)
+}
+
+fn key_modifiers_allow_plain_input(key: KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Char(_) => key.modifiers.difference(KeyModifiers::SHIFT).is_empty(),
+        _ => key.modifiers.is_empty(),
+    }
 }
 
 fn failure_screen_key(key: KeyEvent) -> bool {
@@ -448,6 +455,7 @@ fn run_prompt(
 
 struct MigrationWorker {
     list: home_migration::ProcessLister,
+    // A panic leaves this set, so a disconnected worker exits with code 1.
     running: Arc<AtomicBool>,
 }
 
@@ -1013,6 +1021,8 @@ mod tests {
     use std::ffi::CString;
     use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use orca_runtime::home_migration::{MigrationEvent, MigrationStep, RunningProcess};
@@ -1025,6 +1035,71 @@ mod tests {
 
     fn ctrl(character: char) -> KeyEvent {
         KeyEvent::new(KeyCode::Char(character), KeyModifiers::CONTROL)
+    }
+
+    fn shift(character: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(character), KeyModifiers::SHIFT)
+    }
+
+    static PROCESS_LISTER_ENTERED: AtomicBool = AtomicBool::new(false);
+    static PROCESS_LISTER_RELEASED: AtomicBool = AtomicBool::new(false);
+    static PANICKING_PROCESS_LISTER_ENTERED: AtomicBool = AtomicBool::new(false);
+
+    fn latched_no_processes() -> io::Result<Vec<(u32, String)>> {
+        PROCESS_LISTER_ENTERED.store(true, Ordering::Release);
+        while !PROCESS_LISTER_RELEASED.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        Ok(Vec::new())
+    }
+
+    fn panicking_process_lister() -> io::Result<Vec<(u32, String)>> {
+        PANICKING_PROCESS_LISTER_ENTERED.store(true, Ordering::Release);
+        panic!("fixture process lister panic");
+    }
+
+    fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while !condition() {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+
+    struct ProcessListerLatch {
+        running: Arc<AtomicBool>,
+    }
+
+    impl ProcessListerLatch {
+        fn new(worker: &MigrationWorker) -> Self {
+            PROCESS_LISTER_ENTERED.store(false, Ordering::Release);
+            PROCESS_LISTER_RELEASED.store(false, Ordering::Release);
+            Self {
+                running: Arc::clone(&worker.running),
+            }
+        }
+
+        fn is_blocked(&self) -> bool {
+            PROCESS_LISTER_ENTERED.load(Ordering::Acquire)
+                && !PROCESS_LISTER_RELEASED.load(Ordering::Acquire)
+                && self.running.load(Ordering::Acquire)
+        }
+
+        fn release_and_wait(&self) -> bool {
+            PROCESS_LISTER_RELEASED.store(true, Ordering::Release);
+            wait_until(Duration::from_secs(10), || {
+                !self.running.load(Ordering::Acquire)
+            })
+        }
+    }
+
+    impl Drop for ProcessListerLatch {
+        fn drop(&mut self) {
+            let _ = self.release_and_wait();
+        }
     }
 
     #[cfg(unix)]
@@ -1174,11 +1249,6 @@ mod tests {
         assert!(warned);
     }
 
-    fn slow_no_processes() -> io::Result<Vec<(u32, String)>> {
-        std::thread::sleep(Duration::from_millis(100));
-        Ok(Vec::new())
-    }
-
     fn one_running_process() -> io::Result<Vec<(u32, String)>> {
         Ok(vec![(4182, "risso".into())])
     }
@@ -1191,6 +1261,8 @@ mod tests {
             to: account.path().join(".risso"),
         };
         fs::create_dir(&paths.from).unwrap();
+        let worker = MigrationWorker::new(latched_no_processes);
+        let latch = ProcessListerLatch::new(&worker);
         let mut offer_sent = false;
         let prompt = Prompt::new(
             io::sink(),
@@ -1199,13 +1271,19 @@ mod tests {
                     offer_sent = true;
                     Ok(Some(Event::Key(key(KeyCode::Enter))))
                 }
-                Some(_) => Err(io::Error::other("key source failed while worker runs")),
+                Some(_) => {
+                    if !wait_until(Duration::from_secs(10), || {
+                        PROCESS_LISTER_ENTERED.load(Ordering::Acquire)
+                    }) {
+                        return Err(io::Error::other("process lister did not enter its latch"));
+                    }
+                    Err(io::Error::other("key source failed while worker runs"))
+                }
                 _ => Err(io::Error::other("unexpected key poll")),
             },
             false,
         );
         let mut warned = false;
-        let worker = MigrationWorker::new(slow_no_processes);
         let outcome = run_prompt(
             prompt,
             &worker,
@@ -1225,14 +1303,17 @@ mod tests {
                 warned = true;
             },
         );
-        std::thread::sleep(Duration::from_millis(200));
-
+        assert!(latch.is_blocked(), "the lister must still hold the worker");
         assert_eq!(
             outcome,
             Some(1),
             "an active migration worker must stop startup"
         );
         assert!(warned);
+        assert!(
+            latch.release_and_wait(),
+            "the worker must return before the temporary home is removed"
+        );
     }
 
     #[test]
@@ -1288,6 +1369,68 @@ mod tests {
             "a finished worker leaves the home safe to open"
         );
         assert!(warned);
+    }
+
+    #[test]
+    fn a_panicked_migration_worker_stops_startup_and_warns() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths {
+            from: account.path().join(".orca"),
+            to: account.path().join(".risso"),
+        };
+        fs::create_dir(&paths.from).unwrap();
+        PANICKING_PROCESS_LISTER_ENTERED.store(false, Ordering::Release);
+        let mut offer_sent = false;
+        let prompt = Prompt::new(
+            io::sink(),
+            |timeout| match timeout {
+                None if !offer_sent => {
+                    offer_sent = true;
+                    Ok(Some(Event::Key(key(KeyCode::Enter))))
+                }
+                Some(_) => {
+                    assert!(wait_until(Duration::from_secs(10), || {
+                        PANICKING_PROCESS_LISTER_ENTERED.load(Ordering::Acquire)
+                    }));
+                    Ok(None)
+                }
+                _ => Err(io::Error::other("unexpected key poll")),
+            },
+            false,
+        );
+        let worker = MigrationWorker::new(panicking_process_lister);
+        let mut warning = None;
+
+        let outcome = run_prompt(
+            prompt,
+            &worker,
+            |prompt, worker| {
+                interact(
+                    &paths,
+                    Some(PendingShape::Absent),
+                    None,
+                    "0.6.0",
+                    prompt,
+                    false,
+                    worker,
+                )
+            },
+            |error| warning = Some(error.to_string()),
+        );
+
+        assert_eq!(
+            outcome,
+            Some(1),
+            "an unknown worker outcome must stop startup"
+        );
+        assert_eq!(
+            warning.as_deref(),
+            Some("migration worker stopped unexpectedly")
+        );
+        assert!(
+            worker.is_running(),
+            "a panicked worker must remain marked active"
+        );
     }
 
     #[test]
@@ -1410,12 +1553,17 @@ mod tests {
             failure_screen_continuation(key(KeyCode::Char('q'))),
             Some(1)
         );
+        assert_eq!(failure_screen_continuation(shift('q')), Some(1));
         assert_eq!(failure_screen_continuation(ctrl('c')), Some(1));
         assert_eq!(failure_screen_continuation(ctrl('d')), Some(1));
+        assert_eq!(failure_screen_continuation(ctrl('C')), Some(1));
+        assert_eq!(failure_screen_continuation(ctrl('D')), Some(1));
         assert_eq!(failure_screen_continuation(key(KeyCode::Enter)), None);
         assert!(!failure_screen_key(ctrl('q')));
         assert!(!blocked_screen_key(ctrl('l')));
         assert!(!blocked_screen_key(ctrl('r')));
+        assert!(blocked_screen_key(shift('r')));
+        assert!(blocked_screen_key(shift('l')));
         assert!(blocked_screen_key(key(KeyCode::Char('l'))));
     }
 
@@ -1446,6 +1594,30 @@ mod tests {
         assert_eq!(
             offer_key(OfferChoice::MigrateNow, ctrl('d')),
             OfferKey::Quit
+        );
+        assert_eq!(
+            offer_key(OfferChoice::MigrateNow, ctrl('C')),
+            OfferKey::Quit
+        );
+        assert_eq!(
+            offer_key(OfferChoice::MigrateNow, ctrl('D')),
+            OfferKey::Quit
+        );
+        assert_eq!(
+            offer_key(OfferChoice::MigrateNow, shift('1')),
+            OfferKey::Choose(OfferChoice::MigrateNow)
+        );
+        assert_eq!(
+            offer_key(OfferChoice::MigrateNow, shift('j')),
+            OfferKey::Move(OfferChoice::RemindLater)
+        );
+        assert_eq!(
+            offer_key(OfferChoice::MigrateNow, shift('2')),
+            OfferKey::Choose(OfferChoice::RemindLater)
+        );
+        assert_eq!(
+            offer_key(OfferChoice::MigrateNow, shift('3')),
+            OfferKey::Choose(OfferChoice::DontAskAgain)
         );
     }
 
@@ -1616,7 +1788,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(output).unwrap(),
             format!(
-                "Migration failed: Move home at ~/.risso: fixture denied\nClose every Risso or Orca window, including any running as administrator, that uses files in the Orca or Risso home, or fix the permissions of ~/.risso, then run `{command} migrate` to continue.\n"
+                "Migration failed: Move home at ~/.risso: fixture denied\nClose every Risso or Orca window, including any running as administrator, and any other program that uses files in the Orca or Risso home, or fix the permissions of ~/.risso, then run `{command} migrate` to continue.\n"
             )
         );
     }
@@ -1650,7 +1822,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(output).unwrap(),
             format!(
-                "Migration failed: Move home at ~/.risso: fixture sharing violation\nClose every Risso or Orca window, including any running as administrator, that uses files in the Orca or Risso home, then run `{command} migrate` to continue.\n"
+                "Migration failed: Move home at ~/.risso: fixture sharing violation\nClose every Risso or Orca window, including any running as administrator, and any other program that uses files in the Orca or Risso home, then run `{command} migrate` to continue.\n"
             )
         );
     }
