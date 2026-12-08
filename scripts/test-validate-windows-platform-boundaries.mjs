@@ -391,6 +391,7 @@ const atomicJobSpawnContracts = [
   ["crates/orca-runtime/src/hooks.rs", "launch_user_trusted("],
   ["crates/orca-runtime/src/subagent_async_worker.rs", "launch_user_trusted("],
   ["crates/orca-runtime/src/subagent_async_worker.rs", "launch_user_trusted_worker("],
+  ["crates/orca-runtime/src/update_check.rs", "launch_user_trusted_detached("],
   ["crates/orca-runtime/src/workflow/command.rs", "launch_user_trusted_detached("],
   ["crates/orca-runtime/src/workflow/host.rs", "launch_user_trusted("],
   ["crates/orca-runtime/src/shell_session.rs", "broker.launch(process, capability)"],

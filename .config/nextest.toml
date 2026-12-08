@@ -1,6 +1,5 @@
 [profile.default]
-# Give the output collector time to observe EOF under CI load. Custom
-# profiles inherit this grace period, and nextest still reports open pipes.
+# Give the output collector more time to observe EOF during local load runs.
 leak-timeout = "3s"
 
 [profile.ci]

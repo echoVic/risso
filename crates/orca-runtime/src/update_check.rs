@@ -251,35 +251,42 @@ fn update_preflight_with(
 }
 
 pub fn run_update(action: &UpdateAction) -> UpdateRunOutcome {
-    let update_command = action.command();
+    run_update_command(action.command())
+}
+
+fn run_update_command(update_command: UpdateCommand) -> UpdateRunOutcome {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let broker = ExecutionBroker::with_backend(
         orca_core::capability::EnforcementState::Advisory,
         "update-user-trusted",
     );
-    let launched = match broker.launch_user_trusted(
-        {
-            let mut command = Command::new(update_command.program);
-            command.args(&update_command.args);
-            command
-        },
+    let mut command = Command::new(update_command.program);
+    command.args(&update_command.args);
+    // The Windows installer waits for this process to exit before replacing
+    // the installed executable. It has its own lifetime after reporting start.
+    #[cfg(windows)]
+    let launched = broker.launch_user_trusted_detached(
+        command,
         "update-check",
         cwd,
         CapabilitySet::read_only(),
-    ) {
-        Ok(launched) => launched,
-        Err(LaunchError::Spawn(error)) => return UpdateRunOutcome::StartFailed(error.to_string()),
-        Err(error) => return UpdateRunOutcome::StartFailed(format!("{error:?}")),
-    };
-    let mut child = launched.child;
-    if cfg!(windows) {
-        return UpdateRunOutcome::Started;
-    }
+        std::array::from_fn(|_| orca_platform::process::ProcessStdio::Inherit),
+    );
+    #[cfg(not(windows))]
+    let launched =
+        broker.launch_user_trusted(command, "update-check", cwd, CapabilitySet::read_only());
 
-    match child.wait() {
-        Ok(status) if status.success() => UpdateRunOutcome::Updated,
-        Ok(status) => UpdateRunOutcome::Failed(status.code()),
-        Err(error) => UpdateRunOutcome::StartFailed(error.to_string()),
+    match launched {
+        #[cfg(windows)]
+        Ok(_) => UpdateRunOutcome::Started,
+        #[cfg(not(windows))]
+        Ok(mut launched) => match launched.child.wait() {
+            Ok(status) if status.success() => UpdateRunOutcome::Updated,
+            Ok(status) => UpdateRunOutcome::Failed(status.code()),
+            Err(error) => UpdateRunOutcome::StartFailed(error.to_string()),
+        },
+        Err(LaunchError::Spawn(error)) => UpdateRunOutcome::StartFailed(error.to_string()),
+        Err(error) => UpdateRunOutcome::StartFailed(format!("{error:?}")),
     }
 }
 
@@ -684,6 +691,48 @@ mod tests {
                 .iter()
                 .any(|arg| arg.contains("Invoke-Expression"))
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_updater_survives_launcher_exit() {
+        const MARKER_ENV: &str = "RISSO_TEST_UPDATER_FINISHED";
+        if let Some(marker) = std::env::var_os(MARKER_ENV) {
+            let script = format!(
+                "Wait-Process -Id {} -ErrorAction SilentlyContinue; Set-Content -LiteralPath {} -Value finished",
+                std::process::id(),
+                powershell_single_quoted(Path::new(&marker)),
+            );
+            assert_eq!(
+                run_update_command(UpdateCommand {
+                    program: "powershell.exe",
+                    args: windows_powershell_args(script),
+                    display: String::new(),
+                }),
+                UpdateRunOutcome::Started,
+            );
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("finished");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "update_check::tests::windows_updater_survives_launcher_exit",
+            ])
+            .env(MARKER_ENV, &marker)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !fs::read_to_string(&marker).is_ok_and(|text| text.trim() == "finished") {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the updater did not finish after the launcher exited",
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     #[cfg(windows)]
