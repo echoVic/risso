@@ -2,7 +2,8 @@
 
 use std::io::{self, IsTerminal, Write};
 use std::path::Path;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -67,6 +68,9 @@ fn offer_key(highlighted: OfferChoice, key: KeyEvent) -> OfferKey {
     if is_quit_key(key) {
         return Quit;
     }
+    if !key.modifiers.is_empty() {
+        return Ignore;
+    }
     match key.code {
         KeyCode::Up | KeyCode::Char('k') => Move(match highlighted {
             MigrateNow => DontAskAgain,
@@ -88,7 +92,7 @@ fn offer_key(highlighted: OfferChoice, key: KeyEvent) -> OfferKey {
 
 fn is_quit_key(key: KeyEvent) -> bool {
     key.kind != KeyEventKind::Release
-        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && key.modifiers == KeyModifiers::CONTROL
         && matches!(key.code, KeyCode::Char('c' | 'd'))
 }
 
@@ -396,17 +400,19 @@ pub fn run_before_launch(app_version: &str) -> Option<i32> {
         current_update_action(),
         UpdateAction::SwitchNpmPackage { .. }
     );
+    let worker = MigrationWorker::new(home_migration::list_system_processes);
     run_prompt(
         prompt,
-        |prompt| {
+        &worker,
+        |prompt, worker| {
             interact(
                 &paths,
                 shape,
                 resume,
                 app_version,
                 prompt,
-                home_migration::list_system_processes,
                 switch_npm,
+                worker,
             )
         },
         |error| {
@@ -420,20 +426,41 @@ pub fn run_before_launch(app_version: &str) -> Option<i32> {
 
 fn run_prompt(
     mut prompt: Prompt<'_>,
-    interact: impl FnOnce(&mut Prompt<'_>) -> io::Result<Option<i32>>,
+    worker: &MigrationWorker,
+    interact: impl FnOnce(&mut Prompt<'_>, &MigrationWorker) -> io::Result<Option<i32>>,
     warn: impl FnOnce(io::Error),
 ) -> Option<i32> {
-    let result = prompt.enter_raw_mode().and_then(|()| interact(&mut prompt));
+    let result = prompt
+        .enter_raw_mode()
+        .and_then(|()| interact(&mut prompt, worker));
     match result {
         Ok(code) => code,
         Err(error) => {
-            // A worker may still be changing the home after a prompt I/O error.
-            let exit_code = prompt.worker_started.then_some(1);
+            // Do not start the TUI while a migration worker may still change the home.
+            let exit_code = worker.is_running().then_some(1);
             let _ = prompt.leave_raw_mode();
             drop(prompt);
             warn(error);
             exit_code
         }
+    }
+}
+
+struct MigrationWorker {
+    list: home_migration::ProcessLister,
+    running: Arc<AtomicBool>,
+}
+
+impl MigrationWorker {
+    fn new(list: home_migration::ProcessLister) -> Self {
+        Self {
+            list,
+            running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::Acquire)
     }
 }
 
@@ -469,8 +496,8 @@ fn interact(
     resume: Option<MigrationDirection>,
     app_version: &str,
     prompt: &mut Prompt<'_>,
-    list: home_migration::ProcessLister,
     switch_npm: bool,
+    worker: &MigrationWorker,
 ) -> io::Result<Option<i32>> {
     let MigrationPaths { from, to } = paths;
     if let Some(shape) = shape {
@@ -516,7 +543,7 @@ fn interact(
         let mut view = ProgressView::new(switch_npm, preparation.steps, resume);
         view.planned_backup = planned_backup.clone();
         let Some(result) =
-            run_migration(prompt, paths, &mut view, planned_backup.as_deref(), list)?
+            run_migration(prompt, paths, &mut view, planned_backup.as_deref(), worker)?
         else {
             prompt.leave_raw_mode()?;
             writeln!(
@@ -679,7 +706,7 @@ fn run_migration(
     paths: &MigrationPaths,
     view: &mut ProgressView,
     backup: Option<&Path>,
-    list: home_migration::ProcessLister,
+    worker: &MigrationWorker,
 ) -> io::Result<Option<MigrationResult>> {
     let draw = |prompt: &mut Prompt, view: &ProgressView| {
         prompt.draw(|out| write_progress(out, &paths.from, &paths.to, view))
@@ -688,7 +715,10 @@ fn run_migration(
     let (sender, receiver) = mpsc::channel();
     let worker_paths = paths.clone();
     let worker_backup = backup.map(Path::to_path_buf);
-    std::thread::Builder::new()
+    let list = worker.list;
+    let worker_state = Arc::clone(&worker.running);
+    worker.running.store(true, Ordering::Release);
+    let worker_thread = std::thread::Builder::new()
         .name("home-migration".into())
         .spawn(move || {
             let result = home_migration::migrate_with_backup(
@@ -699,9 +729,13 @@ fn run_migration(
                     let _ = sender.send(WorkerMessage::Event(event));
                 },
             );
+            worker_state.store(false, Ordering::Release);
             let _ = sender.send(WorkerMessage::Finished(result));
-        })?;
-    prompt.worker_started = true;
+        });
+    if let Err(error) = worker_thread {
+        worker.running.store(false, Ordering::Release);
+        return Err(error);
+    }
     loop {
         let mut received_update = false;
         loop {
@@ -833,7 +867,7 @@ fn finish_migration(
             UpdateRunOutcome::Started => {
                 writeln!(
                     prompt.out,
-                    "The package switch finishes after this window closes. Start Risso with `risso` afterwards."
+                    "Upgrade started. After Risso exits, the installer will finish and print its result in this window. Start Risso with `risso` afterwards."
                 )?;
                 return Ok(Some(0));
             }
@@ -863,7 +897,9 @@ fn wait_for_enter(
     prompt: &mut Prompt,
     draw: impl Fn(&mut Vec<u8>) -> io::Result<()>,
 ) -> io::Result<Option<i32>> {
-    let key = prompt.read_key(draw, |key| is_quit_key(key) || key.code == KeyCode::Enter)?;
+    let key = prompt.read_key(draw, |key| {
+        is_quit_key(key) || plain_key(key, KeyCode::Enter)
+    })?;
     prompt.leave_raw_mode()?;
     Ok(is_quit_key(key).then_some(QUIT))
 }
@@ -877,7 +913,6 @@ struct Prompt<'a> {
     rows: u16,
     raw_mode: Option<RawModeGuard>,
     terminal: bool,
-    worker_started: bool,
 }
 
 impl<'a> Prompt<'a> {
@@ -893,7 +928,6 @@ impl<'a> Prompt<'a> {
             rows: 0,
             raw_mode: None,
             terminal,
-            worker_started: false,
         }
     }
 
@@ -1068,12 +1102,12 @@ mod tests {
     fn interact_error_drops_the_prompt_before_the_launch_warning() {
         struct PromptOutput<'a> {
             dropped: &'a Cell<bool>,
-            on_new_line: &'a Cell<bool>,
+            writes: &'a std::cell::RefCell<Vec<Vec<u8>>>,
         }
 
         impl Write for PromptOutput<'_> {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.on_new_line.set(bytes.ends_with(b"\r\n"));
+                self.writes.borrow_mut().push(bytes.to_vec());
                 Ok(bytes.len())
             }
 
@@ -1094,27 +1128,29 @@ mod tests {
             to: account.join(".risso"),
         };
         let dropped = Cell::new(false);
-        let on_new_line = Cell::new(false);
+        let writes = std::cell::RefCell::new(Vec::<Vec<u8>>::new());
         let prompt = Prompt::new(
             PromptOutput {
                 dropped: &dropped,
-                on_new_line: &on_new_line,
+                writes: &writes,
             },
             |_| Err(io::Error::other("key source failed")),
             false,
         );
         let mut warned = false;
+        let worker = MigrationWorker::new(no_processes);
         let outcome = run_prompt(
             prompt,
-            |prompt| {
+            &worker,
+            |prompt, worker| {
                 interact(
                     &paths,
                     Some(PendingShape::Absent),
                     None,
                     "0.6.0",
                     prompt,
-                    no_processes,
                     false,
+                    worker,
                 )
             },
             |error| {
@@ -1123,12 +1159,134 @@ mod tests {
                     dropped.get(),
                     "the prompt is still alive during the warning"
                 );
-                assert!(on_new_line.get(), "the warning would append to the prompt");
+                let writes = writes.borrow();
+                assert!(
+                    writes
+                        .windows(2)
+                        .any(|pair| pair[0] == b"\r\n" && pair[1] == b"\r\n"),
+                    "leave_raw_mode must write a separate newline after the drawn frame"
+                );
                 assert_eq!(error.to_string(), "key source failed");
                 warned = true;
             },
         );
         assert_eq!(outcome, None);
+        assert!(warned);
+    }
+
+    fn slow_no_processes() -> io::Result<Vec<(u32, String)>> {
+        std::thread::sleep(Duration::from_millis(100));
+        Ok(Vec::new())
+    }
+
+    fn one_running_process() -> io::Result<Vec<(u32, String)>> {
+        Ok(vec![(4182, "risso".into())])
+    }
+
+    #[test]
+    fn key_source_error_while_worker_runs_stops_startup() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths {
+            from: account.path().join(".orca"),
+            to: account.path().join(".risso"),
+        };
+        fs::create_dir(&paths.from).unwrap();
+        let mut offer_sent = false;
+        let prompt = Prompt::new(
+            io::sink(),
+            |timeout| match timeout {
+                None if !offer_sent => {
+                    offer_sent = true;
+                    Ok(Some(Event::Key(key(KeyCode::Enter))))
+                }
+                Some(_) => Err(io::Error::other("key source failed while worker runs")),
+                _ => Err(io::Error::other("unexpected key poll")),
+            },
+            false,
+        );
+        let mut warned = false;
+        let worker = MigrationWorker::new(slow_no_processes);
+        let outcome = run_prompt(
+            prompt,
+            &worker,
+            |prompt, worker| {
+                interact(
+                    &paths,
+                    Some(PendingShape::Absent),
+                    None,
+                    "0.6.0",
+                    prompt,
+                    false,
+                    worker,
+                )
+            },
+            |error| {
+                assert_eq!(error.to_string(), "key source failed while worker runs");
+                warned = true;
+            },
+        );
+        std::thread::sleep(Duration::from_millis(200));
+
+        assert_eq!(
+            outcome,
+            Some(1),
+            "an active migration worker must stop startup"
+        );
+        assert!(warned);
+    }
+
+    #[test]
+    fn key_source_error_after_worker_finishes_opens_startup() {
+        let account = tempfile::tempdir().unwrap();
+        let paths = MigrationPaths {
+            from: account.path().join(".orca"),
+            to: account.path().join(".risso"),
+        };
+        fs::create_dir(&paths.from).unwrap();
+        let mut offer_sent = false;
+        let prompt = Prompt::new(
+            io::sink(),
+            |timeout| match timeout {
+                None if !offer_sent => {
+                    offer_sent = true;
+                    Ok(Some(Event::Key(key(KeyCode::Enter))))
+                }
+                None => Err(io::Error::other("key source failed after worker")),
+                Some(_) => Ok(None),
+            },
+            false,
+        );
+        let mut warned = false;
+        let worker = MigrationWorker::new(one_running_process);
+        let outcome = run_prompt(
+            prompt,
+            &worker,
+            |prompt, worker| {
+                let result = interact(
+                    &paths,
+                    Some(PendingShape::Absent),
+                    None,
+                    "0.6.0",
+                    prompt,
+                    false,
+                    worker,
+                );
+                assert!(
+                    !worker.is_running(),
+                    "worker state must clear before the blocked screen reads keys"
+                );
+                result
+            },
+            |error| {
+                assert_eq!(error.to_string(), "key source failed after worker");
+                warned = true;
+            },
+        );
+
+        assert_eq!(
+            outcome, None,
+            "a finished worker leaves the home safe to open"
+        );
         assert!(warned);
     }
 
@@ -1192,6 +1350,34 @@ mod tests {
     }
 
     #[test]
+    fn started_npm_switch_explains_result_window_and_restart_command() {
+        let account = Path::new("fixture");
+        let paths = MigrationPaths {
+            from: account.join(".orca"),
+            to: account.join(".risso"),
+        };
+        let mut output = Vec::new();
+        let mut prompt = Prompt::new(&mut output, |_| Ok(None), false);
+        let mut view = ProgressView::new(true, vec![MigrationStep::Finish], None);
+
+        let result = finish_migration(&mut prompt, &paths, &mut view, "0.6.0", |_| {
+            UpdateRunOutcome::Started
+        });
+
+        assert_eq!(result.unwrap(), Some(0));
+        drop(prompt);
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains("Upgrade started. After Risso exits, the installer will finish and print its result in this window."),
+            "{text}"
+        );
+        assert!(
+            text.contains("Start Risso with `risso` afterwards."),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn read_key_ignores_release_events() {
         let mut events = [
             Event::Key(KeyEvent::new_with_kind(
@@ -1229,7 +1415,88 @@ mod tests {
         assert_eq!(failure_screen_continuation(key(KeyCode::Enter)), None);
         assert!(!failure_screen_key(ctrl('q')));
         assert!(!blocked_screen_key(ctrl('l')));
+        assert!(!blocked_screen_key(ctrl('r')));
         assert!(blocked_screen_key(key(KeyCode::Char('l'))));
+    }
+
+    #[test]
+    fn offer_keys_ignore_modifiers_except_ctrl_c_and_ctrl_d() {
+        for modified in [
+            ctrl('j'),
+            ctrl('k'),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::Char('!'), KeyModifiers::SHIFT),
+            KeyEvent::new(
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+        ] {
+            assert_eq!(
+                offer_key(OfferChoice::MigrateNow, modified),
+                OfferKey::Ignore,
+                "modified key {modified:?} must not operate the offer"
+            );
+        }
+        assert_eq!(
+            offer_key(OfferChoice::MigrateNow, ctrl('c')),
+            OfferKey::Quit
+        );
+        assert_eq!(
+            offer_key(OfferChoice::MigrateNow, ctrl('d')),
+            OfferKey::Quit
+        );
+    }
+
+    #[test]
+    fn wait_for_enter_ignores_modified_enter_keys() {
+        let reads = Cell::new(0);
+        let mut events = [
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)),
+            Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+            Event::Key(key(KeyCode::Enter)),
+        ]
+        .into_iter();
+        let mut prompt = Prompt::new(
+            io::sink(),
+            |_| {
+                reads.set(reads.get() + 1);
+                Ok(events.next())
+            },
+            false,
+        );
+
+        assert_eq!(wait_for_enter(&mut prompt, |_| Ok(())).unwrap(), None);
+        assert_eq!(reads.get(), 4, "only plain Enter should confirm");
+    }
+
+    #[test]
+    fn quit_outcome_running_processes_lists_each_process() {
+        let mut output = Vec::new();
+        write_quit_outcome(
+            &mut output,
+            Err(MigrationError::Running(vec![
+                RunningProcess {
+                    pid: 4182,
+                    name: "orca".into(),
+                },
+                RunningProcess {
+                    pid: 5120,
+                    name: "risso".into(),
+                },
+            ])),
+            Path::new("/account"),
+            false,
+            &MigrationStatus::NotNeeded,
+        )
+        .unwrap();
+
+        assert_eq!(
+            String::from_utf8(output).unwrap(),
+            "Can't migrate while these are running: 4182  orca, 5120  risso\n"
+        );
     }
 
     #[cfg(unix)]
@@ -1284,8 +1551,8 @@ mod tests {
                 None,
                 "0.6.0",
                 &mut prompt,
-                no_processes,
                 false,
+                &MigrationWorker::new(no_processes),
             )
             .unwrap(),
             None,
@@ -1383,7 +1650,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(output).unwrap(),
             format!(
-                "Migration failed: Move home at ~/.risso: fixture sharing violation\nClose programs that use files in the Orca or Risso home, then run `{command} migrate` to continue.\n"
+                "Migration failed: Move home at ~/.risso: fixture sharing violation\nClose every Risso or Orca window, including any running as administrator, that uses files in the Orca or Risso home, then run `{command} migrate` to continue.\n"
             )
         );
     }
@@ -1444,8 +1711,8 @@ mod tests {
             Some(MigrationDirection::Forward),
             "0.6.0",
             &mut prompt,
-            no_processes,
             false,
+            &MigrationWorker::new(no_processes),
         );
         drop(prompt);
         home_migration::set_test_backup_stamps(&paths.to, &[]);
@@ -1494,8 +1761,8 @@ mod tests {
             Some(MigrationDirection::Forward),
             "0.6.0",
             &mut prompt,
-            no_processes,
             false,
+            &MigrationWorker::new(no_processes),
         )
         .unwrap();
         drop(prompt);
@@ -1578,8 +1845,8 @@ mod tests {
             Some(MigrationDirection::Forward),
             "0.6.0",
             &mut prompt,
-            no_processes,
             false,
+            &MigrationWorker::new(no_processes),
         );
         drop(prompt);
 
