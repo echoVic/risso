@@ -157,8 +157,11 @@ test("runtime contract runs the release harness and code-mode tests", () => {
 test("runtime contract checks both default homes for test writes", () => {
   const check = runtimeWorkflow.split("- name: Check that tests left both default homes alone")[1];
   assert.ok(check, "the runtime contract must check the default homes");
+  assert.match(runtimeWorkflow, /Mark the start of the test steps\r?\n\s+run: touch "\$RUNNER_TEMP\/orca-home-marker"/);
+  assert.match(check, /marker="\$RUNNER_TEMP\/orca-home-marker"/);
+  assert.match(check, /if \[ ! -f "\$marker" \]; then\r?\n[^\n]+\r?\n\s+exit 1/);
   assert.match(check, /if: \$\{\{ always\(\) \}\}/);
   assert.match(check, /for dir in "\$HOME\/\.orca" "\$HOME\/\.risso"; do/);
-  assert.match(check, /find "\$dir" -newer "\$RUNNER_TEMP\/orca-home-marker" -print -quit/);
+  assert.match(check, /find "\$dir" -newer "\$marker" -print -quit/);
   assert.match(check, /exit 1/);
 });

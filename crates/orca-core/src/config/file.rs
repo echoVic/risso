@@ -776,6 +776,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn effective_config_env_lock_recovers_from_poison() {
+        const CHILD: &str = "RISSO_TEST_POISON_CONFIG_ENV_LOCK";
+        if std::env::var_os(CHILD).is_some() {
+            let panic = std::panic::catch_unwind(|| {
+                let _lock = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+                panic!("poison the config environment mutex");
+            });
+            assert!(panic.is_err());
+            assert!(EFFECTIVE_CONFIG_ENV_LOCK.is_poisoned());
+            let _guard = lock_effective_config_env();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config::file::tests::effective_config_env_lock_recovers_from_poison",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
     /// Runs `test` with `ORCA_BASE_URL` set to `value` and the legacy
     /// `DEEPSEEK_BASE_URL` cleared, restoring both afterwards.
     fn with_base_url_env<T>(value: &str, test: impl FnOnce() -> T) -> T {

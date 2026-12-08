@@ -130,11 +130,12 @@ jobs:
         run: |
           marker="$RUNNER_TEMP/orca-home-marker"
           if [ ! -f "$marker" ]; then
-            exit 0
+            echo "Missing test home marker at $marker" >&2
+            exit 1
           fi
           leaked=0
           for dir in "$HOME/.orca" "$HOME/.risso"; do
-            if [ -e "$dir" ] && [ -n "$(find "$dir" -newer "$RUNNER_TEMP/orca-home-marker" -print -quit)" ]; then
+            if [ -e "$dir" ] && [ -n "$(find "$dir" -newer "$marker" -print -quit)" ]; then
               echo "tests wrote to $dir:"
               find "$dir" -newer "$marker" | sed -n '1,50p'
               leaked=1
