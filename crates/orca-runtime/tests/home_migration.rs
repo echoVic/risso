@@ -860,7 +860,10 @@ fn repair_merges_duplicate_index_paths_for_the_same_session() {
 }
 
 #[test]
-#[ignore = "requires access to the system process table outside the sandbox"]
+#[cfg_attr(
+    not(windows),
+    ignore = "requires access to the system process table outside the sandbox"
+)]
 fn real_process_lister_includes_current_process() {
     let processes = list_system_processes().unwrap();
     assert!(
