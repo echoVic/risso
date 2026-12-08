@@ -2096,6 +2096,10 @@ footer a:hover {
   color: var(--fg);
 }
 
+.docs-markdown :is(h1, h2, h3, h4, h5, h6)[id] {
+  scroll-margin-top: 5rem;
+}
+
 .docs-markdown h2 {
   font-size: 1.375rem;
   font-weight: 700;

@@ -17,7 +17,7 @@ Computer use 只在 macOS 14 及以上、交互式 TUI 的主会话中可用。�
 ## 应用授权
 
 第一次观察或操作应用前，Risso 会请求授权；已有权限规则决定这次调用，或会话处于
-`full-auto`（见[审批模式](#审批模式)）时除外。面板提供六个选项：
+`full-auto`（见[审批模式](#computer-use/审批模式)）时除外。面板提供六个选项：
 
 - `1` **Allow once**（仅这一次）：执行当前调用，下次仍会询问。
 - `2` **Allow this app this session**（本会话允许该应用）：退出前不再询问该应用的授权。
@@ -50,7 +50,7 @@ decision = "allow"
 应用授权（包括所有应用的授权）和 `full-auto` 都不能预先批准密码输入。带 `pattern`
 的 allow 规则也不能，包括精确应用 id、`*` 这样的通配符和显式的 `#secure` 目标。对不能执行命令的应用，只有整个工具的 allow 规则，即 `tool = "computer"`、
 `decision = "allow"` 且不写 `pattern`，能预先批准。匹配的 deny 规则仍优先，详见
-[权限规则](approval-modes.md#权限规则)。在 `full-auto` 之外，你的已有窗口中的密码输入
+[权限规则](#approval-modes/权限规则)。在 `full-auto` 之外，你的已有窗口中的密码输入
 不能被任何 allow 规则预先批准。`full-auto` 中，它使用普通的 `bundle#secure` 目标，
 上述整个工具规则可以预先批准不能执行命令的应用的密码输入。
 窗口 deny 和 prompt 规则（`bundle#window:<id>`）此时不适用；应用 deny 和 prompt 规则仍生效。

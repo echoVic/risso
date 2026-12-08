@@ -33,7 +33,7 @@ the script directly. Workflow scripts are JavaScript modules with a declared
 metadata export, not YAML files. Keep the script, its verifier logic, and its
 input schema under version control.
 
-The model's `Workflow` tool accepts a saved workflow `name` without path separators. `.` and `..` are invalid names. A model-supplied `scriptPath` must resolve inside the workspace, a trusted ancestor's `.risso/workflows`, or your user workflows directory. You can still pass a path directly to `risso workflow run`. Risso refuses draft IDs with path components and reads draft metadata and scripts from the session directory. The Workflow host runs the prepared script bytes after checking their digest. Replacing the user workflows directory after first use causes later Workflow reads to be refused.
+The model's `Workflow` tool accepts a saved workflow `name` without path separators. `.` and `..` are invalid names. A model-supplied `scriptPath` must resolve inside the workspace, a trusted ancestor’s `.risso/workflows` (or `.orca/workflows`), or your user workflows directory. You can still pass a path directly to `risso workflow run`. Risso refuses draft IDs with path components and reads draft metadata and scripts from the session directory. The Workflow host runs the prepared script bytes after checking their digest. Replacing the user workflows directory after first use causes later Workflow reads to be refused.
 
 ## Shared execution capacity
 

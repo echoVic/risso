@@ -68,7 +68,7 @@ decision, and a summary of `risso doctor`.
 
 Trusting a folder lets Risso load that project's configuration, instructions,
 skills, agents, and workflows. It does not enable or bypass the OS sandbox.
-See [Approval modes](approval-modes.md) and [Configuration](configuration.md).
+See [Approval modes](#approval-modes) and [Configuration](#configuration).
 
 Nothing runs until you have answered (and, when no API key is set, entered
 one): a prompt given on the command line, as in `risso "fix the failing test"`,
@@ -173,7 +173,7 @@ panel:
 │ › 1  Allow once               run it now                                 │
 │   2  Allow this exact call    remember only this exact call              │
 │   3  Allow edit this session  skip approval for this tool until you quit │
-│   4  Deny                     ask Risso for another way                   │
+│   4  Deny                     ask Risso for another way                  │
 │                                                                          │
 │ ↑↓ move · 1/2/3/4 pick · Enter confirm · Esc deny                        │
 ╰──────────────────────────────────────────────────────────────────────────╯
@@ -192,14 +192,14 @@ apps this session, the saved app and all-app options, and Deny. Terminal and
 IDE panels omit the all-app options. Your existing windows instead offer only
 **Allow this window once**, **Allow this window this session**, and **Deny**;
 there is no saved window option. Password entry offers only **Allow typing
-this once** and **Deny**. See [Approval modes](approval-modes.md) for scopes and
-[Your windows](computer-use.md#your-windows) for known limits.
+this once** and **Deny**. See [Approval modes](#approval-modes) for scopes and
+[Your windows](#computer-use/your-windows) for known limits.
 
 `Shift+Tab` cycles the approval mode: suggest → auto-edit → full-auto → plan.
 Entering full-auto asks for confirmation first. While waiting for approval,
 the shortcut opens Full Access confirmation directly; after confirming, answer
 the original request once to continue. See
-[Approval modes](approval-modes.md) for what each mode allows.
+[Approval modes](#approval-modes) for what each mode allows.
 
 ## Background work and the tasks dock
 
@@ -357,7 +357,7 @@ attached to a daemon session over ACP.
 
 `/side` opens a side conversation for a quick question that should not change
 the main one. `Ctrl+/` switches between the two, and `Ctrl+C` closes the side
-conversation. See [Side conversations](side-conversations.md).
+conversation. See [Side conversations](#side-conversations).
 
 ## MCP servers
 
@@ -438,7 +438,7 @@ With the console hidden, `/resume` opens Sessions for the current project. `/res
 Use `risso --resume <id>` to reopen an archived conversation, even if it is compressed.
 You can reopen the same archive more than once. `/compact` compacts the model's
 context and leaves the conversation's visible history in place. See
-[Conversation continuity](session-commands.md) for command-line resume.
+[Conversation continuity](#session-commands) for command-line resume.
 
 ## Model, skills, usage, and goals
 

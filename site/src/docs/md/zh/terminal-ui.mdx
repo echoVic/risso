@@ -64,7 +64,7 @@ Overview 显示工作树的增删行数、计划的步骤数（有计划时）�
 ╰──────────────────────────────────────────────────────────────────╯
 ~~~
 
-信任一个目录，意味着允许 Risso 加载该项目自带的配置、指令、skills、agents 和 workflows。它不会开启、也不会绕过操作系统沙箱。详见[审批模式](approval-modes.md)和[配置说明](configuration.md)。
+信任一个目录，意味着允许 Risso 加载该项目自带的配置、指令、skills、agents 和 workflows。它不会开启、也不会绕过操作系统沙箱。详见[审批模式](#approval-modes)和[配置说明](#configuration)。
 
 在你作出选择之前（没有设置 API key 时，还要填好它），什么都不会运行：命令行里带的提示词（例如 `risso "修复失败的测试"`）要等你确认之后才发送，用 `--continue` 或 `--resume` 指定的会话也要到那时才打开，MCP 服务器同样要等。选 `E` 退出，提示词不会发送，会话不会打开，服务器一个都不会启动。
 
@@ -142,7 +142,7 @@ Overview 显示工作树的增删行数、计划的步骤数（有计划时）�
 │ › 1  Allow once               run it now                                 │
 │   2  Allow this exact call    remember only this exact call              │
 │   3  Allow edit this session  skip approval for this tool until you quit │
-│   4  Deny                     ask Risso for another way                   │
+│   4  Deny                     ask Risso for another way                  │
 │                                                                          │
 │ ↑↓ move · 1/2/3/4 pick · Enter confirm · Esc deny                        │
 ╰──────────────────────────────────────────────────────────────────────────╯
@@ -155,9 +155,9 @@ Computer 应用面板提供允许一次、本会话允许该应用、本会话�
 应用规则，以及拒绝。终端和 IDE 不提供所有应用的选项。你的已有窗口只提供
 **Allow this window once**、**Allow this window this session** 和 **Deny**，
 没有保存窗口的选项。密码输入只提供 **Allow typing this once** 和 **Deny**。
-授权范围见[审批模式](approval-modes.md)，窗口限制见[你的窗口](computer-use.md#你的窗口)。
+授权范围见[审批模式](#approval-modes)，窗口限制见[你的窗口](#computer-use/你的窗口)。
 
-`Shift+Tab` 依次切换审批模式：suggest → auto-edit → full-auto → plan。切到 full-auto 前会先请你确认。等待审批时，这个快捷键直接打开 Full Access 确认；确认后再回答一次原请求即可继续。各模式允许做什么，见[审批模式](approval-modes.md)。
+`Shift+Tab` 依次切换审批模式：suggest → auto-edit → full-auto → plan。切到 full-auto 前会先请你确认。等待审批时，这个快捷键直接打开 Full Access 确认；确认后再回答一次原请求即可继续。各模式允许做什么，见[审批模式](#approval-modes)。
 
 ## 后台任务与任务 dock
 
@@ -259,7 +259,7 @@ Risso 提问时，用数字键或 `↑`/`↓` 加 `Enter` 回答；`←`/`→` �
 
 ## 侧边对话
 
-`/side` 打开一个侧边对话，用来问一些不想影响主对话的问题。`Ctrl+/` 在两者之间切换，`Ctrl+C` 关闭侧边对话。详见[侧边对话](side-conversations.md)。
+`/side` 打开一个侧边对话，用来问一些不想影响主对话的问题。`Ctrl+/` 在两者之间切换，`Ctrl+C` 关闭侧边对话。详见[侧边对话](#side-conversations)。
 
 ## MCP 服务器
 
@@ -305,7 +305,7 @@ Risso 请服务器填好这个 prompt，把返回的内容当作你的消息发�
 控制台隐藏时，`/resume` 打开当前项目的会话列表。`/resume parser` 会用 `parser` 作为初始搜索词。`Ctrl+S` 会打开并激活 Sessions 搜索框。`Ctrl+A` 查看所有项目，`Enter` 恢复会话，`Ctrl+F` 分叉，`Ctrl+R` 重命名，`Ctrl+E` 确认后归档，`Ctrl+D` 确认后删除。按 `Ctrl+G` 查看已归档会话，在归档列表中按 `Ctrl+E` 可直接取消归档，再按 `Ctrl+G` 回到未归档列表。`/new` 开始新会话，`/fork <标题>` 和 `/rename <标题>` 作用于当前会话。
 
 即使归档文件已经压缩，也可以用 `risso --resume <id>` 打开，之后还能用同一个 ID 再次恢复。
-`/compact` 压缩的是模型上下文，界面上的对话记录会保留。从命令行恢复会话，见[会话续传](session-commands.md)。
+`/compact` 压缩的是模型上下文，界面上的对话记录会保留。从命令行恢复会话，见[会话续传](#session-commands)。
 
 ## 模型、技能、用量与目标
 

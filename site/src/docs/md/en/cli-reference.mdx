@@ -119,8 +119,10 @@ active home wins, and the command prints each clashing relative path and stores 
 If a file or unsupported link blocks `~/.risso`, close Risso and move that
 entry to a safe location. If the directory cannot be read, fix its permissions.
 
-The exit code is `0` for success, preview, cancellation, or no work, `1` for
-other errors, `2` when confirmation requires `--yes`, and `3` when other Risso processes must be closed.
+The exit code is `0` for success, preview, cancellation, or a forward migration
+with no work. It is `1` for an error, including `--rollback` with no migration
+to roll back, `2` when confirmation requires `--yes`, and `3` when other Risso or
+Orca processes must be closed.
 
 ## `risso storage`
 
@@ -129,7 +131,7 @@ risso storage [--max-bytes BYTES] [--older-than-days DAYS] [--apply]
 ```
 
 Without `--apply`, this command only previews usage and candidates. See
-[Storage and retention](session-commands.md#storage-and-retention) for the
+[Storage and retention](#session-commands/storage-and-retention) for the
 archive policy, image ownership, and backup contract.
 
 ## `risso rewind`

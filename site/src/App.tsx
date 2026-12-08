@@ -28,7 +28,7 @@ const seoCopy = {
   en: {
     title: "Risso Agent - DeepSeek-native terminal coding agent",
     description:
-      "Risso Agent is a DeepSeek-native local terminal coding agent for long-context coding, multi-turn tool use, prefix-cache friendly prompts, persistent goals, resumable history, and approval-aware automation.",
+      "Risso Agent, formerly Orca Agent, is a DeepSeek-native local terminal coding agent for long-context coding, multi-turn tool use, prefix-cache friendly prompts, persistent goals, resumable history, and approval-aware automation.",
     ogTitle: "Risso Agent - DeepSeek-native terminal coding agent",
     ogDescription:
       "Risso Agent runs DeepSeek-native coding work locally with long context, multi-turn tools, prefix-cache friendly prompts, persistent goals, resumable history, and verifier-gated automation.",
@@ -38,7 +38,7 @@ const seoCopy = {
   zh: {
     title: "Risso Agent - DeepSeek 原生终端代码智能体",
     description:
-      "Risso Agent 是 DeepSeek 原生的本地终端代码智能体，支持长上下文编码、多轮工具调用、前缀缓存友好提示词、持久 goal、可恢复历史和审批可控自动化。",
+      "Risso Agent（原名 Orca Agent）是 DeepSeek 原生的本地终端代码智能体，支持长上下文编码、多轮工具调用、前缀缓存友好提示词、持久 goal、可恢复历史和审批可控自动化。",
     ogTitle: "Risso Agent - DeepSeek 原生终端代码智能体",
     ogDescription:
       "Risso Agent 在本地终端运行 DeepSeek 原生代码任务，覆盖长上下文、多轮工具、前缀缓存友好提示词、持久 goal、可恢复历史和 verifier 校验自动化。",
@@ -74,6 +74,7 @@ const copy = {
       titlePrefix: "Risso Agent —",
       titleHighlight: "DeepSeek-native",
       titleSuffix: "terminal coding agent",
+      formerName: "Formerly Orca.",
       subtitle:
         "Risso is a local terminal coding agent built around DeepSeek: long-context coding, multi-turn tool use, prefix-cache friendly prompts, resumable history, persistent goals, and approval-aware automation in one Rust binary.",
       primary: "Get started",
@@ -294,7 +295,7 @@ const copy = {
         },
         {
           q: "Is Risso Agent the same as projects that share its former name?",
-          a: "No. Risso Agent is the DeepSeek-native terminal coding agent in this repository, published at rissoagent.dev. The stablyai/orca desktop app, Plotly's `orca` package, and the GNOME Orca screen reader are unrelated projects.",
+          a: "No. Risso Agent, formerly Orca Agent, is the DeepSeek-native terminal coding agent in this repository, published at rissoagent.dev. The stablyai/orca desktop app, Plotly's orca package, and the GNOME Orca screen reader are unrelated projects.",
         },
       ],
     },
@@ -357,6 +358,7 @@ const copy = {
       titlePrefix: "Risso Agent —",
       titleHighlight: "DeepSeek 原生",
       titleSuffix: "终端编程智能体",
+      formerName: "原名 Orca。",
       subtitle:
         "Risso 是围绕 DeepSeek 构建的本地终端代码智能体：长上下文编码、多轮工具调用、前缀缓存友好提示词、可恢复历史、持久 goal，以及带审批策略的自动化，都内建在一个 Rust 二进制里。",
       primary: "开始使用",
@@ -576,7 +578,7 @@ const copy = {
         },
         {
           q: "Risso Agent 和使用其旧名称的项目是同一个吗？",
-          a: "不是。Risso Agent 是本仓库的 DeepSeek 原生终端编程智能体，官网为 rissoagent.dev。stablyai/orca 桌面端、Plotly 的 `orca` 包和 GNOME Orca 屏幕阅读器都是无关项目。",
+          a: "不是。Risso Agent（原名 Orca Agent）是本仓库的 DeepSeek 原生终端编程智能体，官网为 rissoagent.dev。stablyai/orca 桌面端、Plotly 的 orca 包和 GNOME Orca 屏幕阅读器都是无关项目。",
         },
       ],
     },
@@ -1167,6 +1169,7 @@ function App() {
             {locale === "zh" ? "" : " "}
             {t.hero.titleSuffix}
           </h1>
+          <p className="eyebrow">{t.hero.formerName}</p>
           <p className="subtitle">{t.hero.subtitle}</p>
 
           <div className="actions">

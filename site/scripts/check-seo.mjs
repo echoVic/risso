@@ -90,8 +90,8 @@ includes(
   "Homepage og:site_name must be Risso Agent",
 );
 check(
-  /<meta\s+name="description"\s+content="Risso Agent is/.test(indexHtml),
-  "Homepage meta description must start with Risso Agent is",
+  /<meta\s+name="description"\s+content="Risso Agent, formerly Orca Agent, is/.test(indexHtml),
+  "Homepage meta description must name Risso Agent and its former name",
 );
 
 check(robotsTxt.includes("User-agent: *"), "robots.txt missing user agent rule");
@@ -114,6 +114,11 @@ check(
   npmPackage.version === latestVersion,
   "npm package version must match the site releaseVersion",
 );
+
+const homepageSchema = indexHtml.match(/<script type="application\/ld\+json">([\s\S]+?)<\/script>/);
+const software = homepageSchema && JSON.parse(homepageSchema[1])["@graph"]
+  .find((entry) => entry["@type"] === "SoftwareApplication");
+check(software?.softwareVersion === npmPackage.version, "Homepage SoftwareApplication version must match the npm package");
 
 // Homepage must expose FAQPage structured data for the FAQ section.
 // The FAQ JSON-LD is rendered by the App component and injected during

@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build && node --stack-size=8192 scripts/prerender.mjs",
     "prerender": "node scripts/prerender.mjs",
-    "check:seo": "node scripts/check-seo.mjs",
+    "check:seo": "node scripts/check-seo.mjs && node scripts/check-docs-links.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

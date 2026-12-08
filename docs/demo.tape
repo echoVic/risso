@@ -12,6 +12,8 @@ Output docs/demo.gif
 
 Require risso
 
+Env NO_COLOR "1"
+
 Set Shell "bash"
 Set FontSize 18
 Set Width 1100

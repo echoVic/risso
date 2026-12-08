@@ -247,10 +247,9 @@ function LoadingSkeleton() {
 
 export default function Docs() {
   const [locale, setLocale] = useState<Locale>(() => detectInitialLocale() as Locale);
-  const [activeId, setActiveId] = useState<string>("overview");
-  const [loaded, setLoaded] = useState<LoadedContent>(() =>
-    getLoadedContent(detectInitialLocale() as Locale, "overview"),
-  );
+  const [route, setRoute] = useState("overview");
+  const [activeId, heading] = route.split("/", 2);
+
 
   const nav = sectionsByLocale[locale];
 
@@ -272,40 +271,34 @@ export default function Docs() {
   }, [locale]);
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    const raw = window.location.hash.replace(/^#/, "").trim();
-    if (raw) setActiveId(raw.split("/")[0]);
+    const readRoute = () => setRoute(window.location.hash.slice(1) || "overview");
+    readRoute();
+    window.addEventListener("hashchange", readRoute);
+    return () => window.removeEventListener("hashchange", readRoute);
   }, []);
 
   useEffect(() => {
-    const onHash = () => {
-      if (typeof window === "undefined") return;
-      const raw = window.location.hash.replace(/^#/, "").trim();
-      if (raw) setActiveId(raw.split("/")[0]);
-    };
-    window.addEventListener("hashchange", onHash);
-    return () => window.removeEventListener("hashchange", onHash);
-  }, []);
-
-  // Content is resolved synchronously from the eager-loaded modules so both
-  // SSR and the client see the section body immediately.
-  useEffect(() => {
-    if (!activeSection) {
-      setLoaded(null);
+    if (!heading) {
+      window.scrollTo(0, 0);
       return;
     }
-    setLoaded(getLoadedContent(locale, activeSection.file));
-  }, [locale, activeSection]);
+    let id: string;
+    try {
+      id = decodeURIComponent(heading);
+    } catch {
+      return;
+    }
+    document.getElementById(id)?.scrollIntoView();
+  }, [activeId, heading, locale]);
 
   const handleNavClick = (id: string) => {
-    setActiveId(id);
-    if (typeof window !== "undefined") {
-      if (window.location.hash !== `#${id}`) {
-        window.history.replaceState(null, "", `#${id}`);
-      }
+    setRoute(id);
+    if (window.location.hash !== `#${id}`) {
+      window.history.replaceState(null, "", `#${id}`);
     }
   };
 
+  const loaded = activeSection ? getLoadedContent(locale, activeSection.file) : null;
   const pageTitle = locale === "zh" ? "Risso Agent 文档" : "Risso Agent Documentation";
   const t = navCopy[locale];
 

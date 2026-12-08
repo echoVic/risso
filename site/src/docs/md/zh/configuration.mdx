@@ -12,7 +12,7 @@ Risso 直接从 TOML 文件和环境变量解析配置。请用编辑器修改 T
 3. 如果 `~/.orca` 解析后是目录且不是指向 `~/.risso` 的兼容链接，使用它。
 4. 其他情况使用 `~/.risso`。
 
-环境变量指定的路径为空白时，按第 2–4 步选择默认目录。
+环境变量指定的路径为空白时，按第 2–4 步选择默认目录。要迁移已有的主目录，请参阅[从 Orca 迁移](#quickstart/从-orca-迁移)。
 
 用户配置文件为 `<home>/config.toml`，本地认证文件为 `<home>/auth.json`。在受信任的工作区中，
 Risso 优先查找 `.risso/config.toml`，其次查找 `.orca/config.toml`。项目配置可以调整
@@ -71,7 +71,7 @@ input_cache_hit = 0.05
 output = 1.5
 ```
 
-`[models."<名称>".pricing]` 必须写全三个价格，且不分时段。估算方法见[模型](models.md#成本估算)。
+`[models."<名称>".pricing]` 必须写全三个价格，且不分时段。估算方法见[模型](#models/成本估算)。
 
 ## Computer use（macOS）
 
@@ -85,7 +85,7 @@ foreground_fallback = false
 
 `foreground_fallback` 默认是 `true`：需要前台的动作会短暂切到目标应用，再恢复原来的
 应用和鼠标位置。设为 `false` 后，这些动作会被拒绝，包括所有 Command 快捷键。
-系统权限、应用与窗口授权，以及用 deny 规则关闭工具的方法，见 [Computer Use](computer-use.md)。
+系统权限、应用与窗口授权，以及用 deny 规则关闭工具的方法，见 [Computer Use](#computer-use)。
 
 ## 文件检查点（`/rewind`）
 
@@ -128,7 +128,7 @@ max_checkpoints = 100     # 每个会话保留的检查点数（最小 1）
 `full-auto` 中，密码输入使用 `bundle#secure`，整个 `computer` 工具的 allow 规则
 可以预先批准不能执行命令的应用的密码输入。窗口 deny 和 prompt 规则此时不适用，
 应用 deny 和 prompt 规则仍生效。匹配方法、可执行命令应用和
-密码输入的例外见[审批模式](approval-modes.md#权限规则)。
+密码输入的例外见[审批模式](#approval-modes/权限规则)。
 
 ## 子代理
 
@@ -175,7 +175,7 @@ export RISSO_API_KEY="sk-..."
 不要提交凭据。`risso doctor --format json` 只报告凭据是否存在和其来源，绝不会输出
 凭据值。
 
-智能体运行的 shell 和命令不会继承 `RISSO_API_KEY`、`DEEPSEEK_API_KEY` 或
+智能体运行的 shell 和命令不会继承 `RISSO_API_KEY`（或 `ORCA_API_KEY`）、`DEEPSEEK_API_KEY` 或
 `BRAVE_SEARCH_API_KEY`，所以打印环境变量的命令也看不到它们。如果你自己项目的测试要读
 其中某个变量，请换一种方式提供，比如项目的 `.env` 文件或另一个名字的变量。
 
