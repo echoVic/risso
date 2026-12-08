@@ -1231,7 +1231,7 @@ mod tests {
     use super::*;
 
     use crate::command::migrate::tests::{account, add_session, no_processes, write_journal};
-    use crate::command::migrate::{MigrateRequest, run_in};
+    use crate::command::migrate::{MigrateRequest, MigrateTerminals, run_in};
     use crate::diagnostics::check_home_migration_in;
     #[cfg(unix)]
     fn make_foreign_link(link: &Path, target: &Path) -> bool {
@@ -1264,7 +1264,10 @@ mod tests {
             &no_env,
             request,
             no_processes,
-            false,
+            MigrateTerminals {
+                stdin_is_terminal: false,
+                stdout_is_terminal: false,
+            },
             &mut &b""[..],
             &mut out,
         );

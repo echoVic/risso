@@ -22,6 +22,12 @@ pub struct MigrateRequest {
     pub rollback: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MigrateTerminals {
+    pub stdin_is_terminal: bool,
+    pub stdout_is_terminal: bool,
+}
+
 pub fn run(request: MigrateRequest) -> i32 {
     let Some(account_home) = dirs::home_dir() else {
         eprintln!("Cannot resolve the account home.");
@@ -33,7 +39,10 @@ pub fn run(request: MigrateRequest) -> i32 {
         &|name| std::env::var_os(name),
         request,
         home_migration::list_system_processes,
-        stdin.is_terminal(),
+        MigrateTerminals {
+            stdin_is_terminal: stdin.is_terminal(),
+            stdout_is_terminal: io::stdout().is_terminal(),
+        },
         &mut stdin.lock(),
         &mut io::stdout().lock(),
     )
@@ -44,19 +53,11 @@ pub fn run_in(
     env: &dyn Fn(&str) -> Option<OsString>,
     request: MigrateRequest,
     list: ProcessLister,
-    stdin_is_terminal: bool,
+    terminals: MigrateTerminals,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> i32 {
-    match run_with_io(
-        account_home,
-        env,
-        request,
-        list,
-        stdin_is_terminal,
-        input,
-        out,
-    ) {
+    match run_with_io(account_home, env, request, list, terminals, input, out) {
         Ok(code) => code,
         Err(error) => {
             let direction = if request.rollback {
@@ -75,7 +76,7 @@ fn run_with_io(
     env: &dyn Fn(&str) -> Option<OsString>,
     request: MigrateRequest,
     list: ProcessLister,
-    stdin_is_terminal: bool,
+    terminals: MigrateTerminals,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
 ) -> io::Result<i32> {
@@ -100,9 +101,11 @@ fn run_with_io(
             paths,
             direction: Forward,
         } if request.rollback => {
-            let command = orca_core::brand::launched_command_name();
-            let guidance = incomplete_guidance(command, &paths, Forward);
-            writeln!(out, "A migration stopped part-way. {guidance}")?;
+            writeln!(
+                out,
+                "{}",
+                incomplete_rollback_message(orca_core::brand::launched_command_name(), &paths)
+            )?;
             return Ok(1);
         }
         Incomplete { paths, direction } => (paths, Operation::Move(direction)),
@@ -180,7 +183,7 @@ fn run_with_io(
         return Ok(0);
     }
     if !request.yes {
-        if !stdin_is_terminal {
+        if !terminals.stdin_is_terminal {
             writeln!(out, "Use --yes to proceed when stdin is not a terminal.")?;
             return Ok(2);
         }
@@ -204,7 +207,7 @@ fn run_with_io(
         counts: (0, 0),
         step_warned: false,
         plan_warnings_remaining: plan.warnings.len(),
-        stdout_is_terminal: io::stdout().is_terminal(),
+        stdout_is_terminal: terminals.stdout_is_terminal,
         out,
         result: Ok(()),
     };
@@ -426,7 +429,11 @@ impl Operation {
             }
         }
         if !report.linked_legacy {
-            writeln!(out, "{}", link_missing_message())?;
+            writeln!(
+                out,
+                "{}",
+                link_missing_message(orca_core::brand::launched_command_name())
+            )?;
         }
         Ok(())
     }
@@ -514,10 +521,17 @@ impl Progress<'_> {
     }
 }
 
-fn link_missing_message() -> String {
+fn incomplete_rollback_message(command: &str, paths: &MigrationPaths) -> String {
+    format!(
+        "A migration stopped part-way. {}",
+        incomplete_guidance(command, paths, MigrationDirection::Forward)
+    )
+}
+
+fn link_missing_message(command: &str) -> String {
     format!(
         "~/.orca is not linked to ~/.risso, so Orca 0.5.x won't find your data. Resolve the warning above, then run `{} migrate` again.",
-        orca_core::brand::launched_command_name()
+        command
     )
 }
 
@@ -932,7 +946,10 @@ pub(crate) mod tests {
             &no_env,
             request,
             list,
-            stdin_is_terminal,
+            MigrateTerminals {
+                stdin_is_terminal,
+                stdout_is_terminal: false,
+            },
             &mut input,
             &mut out,
         );
@@ -1250,6 +1267,69 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(String::from_utf8(out).unwrap().contains(expected));
         }
+    }
+
+    #[test]
+    fn incomplete_rollback_message_uses_the_supplied_command() {
+        let paths = MigrationPaths {
+            from: Path::new("/account").join(".orca"),
+            to: Path::new("/account").join(".risso"),
+        };
+        assert_eq!(
+            incomplete_rollback_message("orca", &paths),
+            "A migration stopped part-way. Run `orca migrate` to finish."
+        );
+    }
+
+    #[test]
+    fn missing_link_message_uses_the_supplied_command() {
+        assert_eq!(
+            link_missing_message("orca"),
+            "~/.orca is not linked to ~/.risso, so Orca 0.5.x won't find your data. Resolve the warning above, then run `orca migrate` again."
+        );
+    }
+
+    #[test]
+    fn migration_progress_uses_the_injected_stdout_terminal_state() {
+        let home = account();
+        let paths = fixture(home.path());
+        let index = rusqlite::Connection::open(
+            paths
+                .from
+                .join(crate::thread_store::session_index::DATABASE_FILENAME),
+        )
+        .unwrap();
+        for row in 0..100 {
+            let path = paths.from.join(format!("sessions/extra-{row}.jsonl"));
+            index
+                .execute(
+                    "INSERT INTO sessions(
+                         path, session_id, archived, title, created_at_ms, updated_at_ms, summary_json
+                     ) VALUES(?1, ?2, 0, '', 0, 0, '{}')",
+                    rusqlite::params![path.to_string_lossy(), format!("session-{row}")],
+                )
+                .unwrap();
+        }
+        drop(index);
+        let mut output = Vec::new();
+        let code = run_in(
+            home.path(),
+            &|_| None,
+            MigrateRequest {
+                yes: true,
+                ..Default::default()
+            },
+            no_processes,
+            MigrateTerminals {
+                stdin_is_terminal: false,
+                stdout_is_terminal: true,
+            },
+            &mut &b""[..],
+            &mut output,
+        );
+        let text = String::from_utf8(output).unwrap();
+        assert_eq!(code, 0, "{text}");
+        assert!(text.contains("Update session index… 100/101"), "{text}");
     }
 
     fn rewrite_progress(terminal: bool) -> String {
@@ -1596,7 +1676,10 @@ pub(crate) mod tests {
         assert!(text.contains("\nWarning: could not link ~/.orca to ~/.risso:"));
         assert!(text.contains("[2/4] Link legacy home… not done (see the warning above)\n"));
         assert!(text.contains("[3/4] Update session index… ok"));
-        assert!(text.ends_with(&format!("{}\n", link_missing_message())));
+        assert!(text.ends_with(&format!(
+            "{}\n",
+            link_missing_message(orca_core::brand::launched_command_name())
+        )));
     }
 
     #[test]
@@ -1737,7 +1820,10 @@ pub(crate) mod tests {
                     ..Default::default()
                 },
                 unexpected_process_list,
-                false,
+                MigrateTerminals {
+                    stdin_is_terminal: false,
+                    stdout_is_terminal: false,
+                },
                 &mut &b""[..],
                 &mut out,
             );
