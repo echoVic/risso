@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::{cursor, queue, terminal};
-use orca_core::brand::{COMMAND_NAME, invoked_as_legacy_command, launched_command_name};
+use orca_core::brand::{
+    COMMAND_NAME, invoked_as_legacy_command, launched_command_name, launched_through_npm_bridge,
+};
 use orca_platform::shell::executable_on_path;
 use orca_runtime::command::migrate::{
     clash_lines, conflict_message, display_error, display_migration_error, display_path,
@@ -365,7 +367,7 @@ pub fn run_before_launch(app_version: &str) -> Option<i32> {
     crate::stdio_guard::clear_stdio_nonblocking();
     let legacy = invoked_as_legacy_command();
     if legacy && io::stderr().is_terminal() {
-        let bridge = std::env::var_os("RISSO_NPM_BRIDGE").is_some();
+        let bridge = launched_through_npm_bridge();
         let path = std::env::var_os("PATH");
         let pathext = std::env::var_os("PATHEXT");
         let note = legacy_launch_note(
@@ -832,7 +834,7 @@ fn finish_migration(
         prompt.draw(|out| write_progress(out, from, to, view))?;
         prompt.leave_raw_mode()?;
         let action = UpdateAction::SwitchNpmPackage {
-            version: app_version.into(),
+            spec: app_version.into(),
         };
         match run_update(&action) {
             UpdateRunOutcome::Updated => {
@@ -1179,7 +1181,7 @@ mod tests {
                 assert_eq!(
                     *action,
                     UpdateAction::SwitchNpmPackage {
-                        version: "0.6.7".into()
+                        spec: "0.6.7".into()
                     }
                 );
                 UpdateRunOutcome::Updated

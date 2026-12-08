@@ -160,11 +160,12 @@ pub fn remove_credential_env(command: &mut Command) {
     remove_launch_marker_env(command);
 }
 
-const LAUNCH_MARKER_ENV_VARS: [&str; 4] = [
-    "RISSO_INVOKED_AS",
-    "RISSO_NPM_BRIDGE",
-    "RISSO_MANAGED_BY_NPM",
-    "ORCA_MANAGED_BY_NPM",
+const LAUNCH_MARKER_ENV_VARS: [&str; 5] = [
+    crate::brand::RISSO_INVOKED_AS_ENV,
+    crate::brand::RISSO_NPM_BRIDGE_ENV,
+    crate::brand::ORCA_NPM_BRIDGE_ENV,
+    crate::brand::RISSO_MANAGED_BY_NPM_ENV,
+    crate::brand::ORCA_MANAGED_BY_NPM_ENV,
 ];
 
 pub fn remove_launch_marker_env(command: &mut Command) {
@@ -907,6 +908,20 @@ mod tests {
             "DEEPSEEK_API_KEY_FILE",
         ] {
             assert!(!is_credential_env(std::ffi::OsStr::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_npm_bridge_marker_is_in_the_launch_scrub_list() {
+        let read = std::cell::RefCell::new(Vec::new());
+        assert!(!crate::brand::launched_through_npm_bridge_with(|name| {
+            read.borrow_mut().push(name.to_owned());
+            None
+        }));
+        let read = read.into_inner();
+        assert!(!read.is_empty());
+        for name in &read {
+            assert!(is_launch_marker_env(std::ffi::OsStr::new(name)), "{name}");
         }
     }
 

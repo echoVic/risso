@@ -17,6 +17,12 @@ pub const LEGACY_NPM_PACKAGE: &str = "@blade-ai/orca";
 pub const GITHUB_REPO: &str = "echoVic/risso";
 pub const SITE_URL: &str = "https://rissoagent.dev";
 
+pub const RISSO_INVOKED_AS_ENV: &str = "RISSO_INVOKED_AS";
+pub const RISSO_NPM_BRIDGE_ENV: &str = "RISSO_NPM_BRIDGE";
+pub const ORCA_NPM_BRIDGE_ENV: &str = "ORCA_NPM_BRIDGE";
+pub const RISSO_MANAGED_BY_NPM_ENV: &str = "RISSO_MANAGED_BY_NPM";
+pub const ORCA_MANAGED_BY_NPM_ENV: &str = "ORCA_MANAGED_BY_NPM";
+
 const ENV_PREFIX: &str = "RISSO_";
 const LEGACY_ENV_PREFIX: &str = "ORCA_";
 
@@ -55,12 +61,20 @@ pub fn invoked_as_legacy_command_with(argv0: Option<&OsStr>, invoked_as: Option<
     }
     argv0
         .and_then(|arg| Path::new(arg).file_stem())
-        .is_some_and(|stem| stem == LEGACY_COMMAND_NAME)
+        .is_some_and(|stem| legacy_command_stem_matches(stem, cfg!(windows)))
+}
+
+fn legacy_command_stem_matches(stem: &OsStr, windows: bool) -> bool {
+    if windows {
+        stem.eq_ignore_ascii_case(OsStr::new(LEGACY_COMMAND_NAME))
+    } else {
+        stem == LEGACY_COMMAND_NAME
+    }
 }
 
 pub fn invoked_as_legacy_command() -> bool {
     let argv0 = std::env::args_os().next();
-    invoked_as_legacy_command_with(argv0.as_deref(), std::env::var_os("RISSO_INVOKED_AS"))
+    invoked_as_legacy_command_with(argv0.as_deref(), std::env::var_os(RISSO_INVOKED_AS_ENV))
 }
 
 pub fn launched_command_name() -> &'static str {
@@ -69,6 +83,18 @@ pub fn launched_command_name() -> &'static str {
     } else {
         COMMAND_NAME
     }
+}
+
+/// An exact `NPM_BRIDGE=1` marker identifies the legacy npm bridge. Package
+/// management is checked separately before selecting an npm update action.
+pub fn launched_through_npm_bridge() -> bool {
+    launched_through_npm_bridge_with(|name| std::env::var_os(name))
+}
+
+pub fn launched_through_npm_bridge_with(get_env: impl Fn(&str) -> Option<OsString>) -> bool {
+    get_env(RISSO_NPM_BRIDGE_ENV)
+        .or_else(|| get_env(ORCA_NPM_BRIDGE_ENV))
+        .is_some_and(|value| value == "1")
 }
 
 #[cfg(test)]
@@ -115,6 +141,26 @@ mod tests {
     }
 
     #[test]
+    fn npm_bridge_marker_requires_exact_one_and_respects_brand_precedence() {
+        assert!(launched_through_npm_bridge_with(env(&[(
+            RISSO_NPM_BRIDGE_ENV,
+            "1"
+        )])));
+        assert!(launched_through_npm_bridge_with(env(&[(
+            ORCA_NPM_BRIDGE_ENV,
+            "1"
+        )])));
+        assert!(!launched_through_npm_bridge_with(env(&[(
+            RISSO_NPM_BRIDGE_ENV,
+            "true"
+        )])));
+        assert!(!launched_through_npm_bridge_with(env(&[
+            (RISSO_NPM_BRIDGE_ENV, ""),
+            (ORCA_NPM_BRIDGE_ENV, "1"),
+        ])));
+    }
+
+    #[test]
     fn legacy_invocation_comes_from_the_bridge_flag_or_argv0() {
         assert!(invoked_as_legacy_command_with(
             Some(OsStr::new("node")),
@@ -145,6 +191,18 @@ mod tests {
                 Some(OsStr::new(r"C:\bin\risso.exe")),
                 None
             ));
+            assert!(invoked_as_legacy_command_with(
+                Some(OsStr::new(r"C:\bin\ORCA.EXE")),
+                None
+            ));
         }
+    }
+
+    #[test]
+    fn legacy_command_stem_comparison_models_windows_case_folding() {
+        assert!(legacy_command_stem_matches(OsStr::new("orca"), false));
+        assert!(!legacy_command_stem_matches(OsStr::new("ORCA"), false));
+        assert!(legacy_command_stem_matches(OsStr::new("ORCA"), true));
+        assert!(!legacy_command_stem_matches(OsStr::new("risso"), true));
     }
 }

@@ -329,9 +329,7 @@ mod tests {
             latest: "0.1.8".to_string(),
             url: "https://example.test/releases/tag/v0.1.8".to_string(),
         };
-        let action = UpdateAction::SwitchNpmPackage {
-            version: "0.6".into(),
-        };
+        let action = UpdateAction::SwitchNpmPackage { spec: "0.6".into() };
 
         write_update_prompt_body(
             &mut output,

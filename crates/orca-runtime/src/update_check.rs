@@ -31,7 +31,7 @@ pub enum UpdatePreflight {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum UpdateAction {
     NpmGlobalLatest,
-    SwitchNpmPackage { version: String },
+    SwitchNpmPackage { spec: String },
     StandaloneInstaller { install_dir: Option<PathBuf> },
 }
 
@@ -58,7 +58,7 @@ impl UpdateAction {
     fn command_for_os(&self, os: OperatingSystem) -> UpdateCommand {
         match self {
             Self::NpmGlobalLatest => npm_update_command(os, "latest", false),
-            Self::SwitchNpmPackage { version } => npm_update_command(os, version, true),
+            Self::SwitchNpmPackage { spec } => npm_update_command(os, spec, true),
             Self::StandaloneInstaller { install_dir } => {
                 standalone_update_command_for_os(install_dir.clone(), os)
             }
@@ -79,11 +79,11 @@ fn update_action_from_env_and_exe(
     get_env: impl Fn(&str) -> Option<std::ffi::OsString>,
     current_exe: Option<&Path>,
 ) -> UpdateAction {
-    if brand::env_var_os_with("MANAGED_BY_NPM", &get_env).is_some() {
-        if brand::env_var_os_with("NPM_BRIDGE", &get_env).is_some_and(|value| value == "1") {
-            UpdateAction::SwitchNpmPackage {
-                version: "0.6".into(),
-            }
+    if get_env(brand::RISSO_MANAGED_BY_NPM_ENV).is_some()
+        || get_env(brand::ORCA_MANAGED_BY_NPM_ENV).is_some()
+    {
+        if brand::launched_through_npm_bridge_with(&get_env) {
+            UpdateAction::SwitchNpmPackage { spec: "0.6".into() }
         } else {
             UpdateAction::NpmGlobalLatest
         }
@@ -174,8 +174,8 @@ fn windows_standalone_update_command_from_site(
     }
 }
 
-fn npm_update_command(os: OperatingSystem, version: &str, switch_package: bool) -> UpdateCommand {
-    let package = format!("{NPM_PACKAGE}@{version}");
+fn npm_update_command(os: OperatingSystem, spec: &str, switch_package: bool) -> UpdateCommand {
+    let package = format!("{NPM_PACKAGE}@{spec}");
     let mut display = format!("npm install -g {package} --registry {NPM_REGISTRY}");
     if switch_package {
         display.push_str(&format!(" && npm uninstall -g {LEGACY_NPM_PACKAGE}"));
@@ -501,9 +501,7 @@ mod tests {
         let action = npm_bridge_action();
         assert_eq!(
             action,
-            UpdateAction::SwitchNpmPackage {
-                version: "0.6".into()
-            }
+            UpdateAction::SwitchNpmPackage { spec: "0.6".into() }
         );
         assert!(
             action
@@ -511,7 +509,7 @@ mod tests {
                 .contains("install -g @blade-ai/risso@0.6")
         );
         let action = UpdateAction::SwitchNpmPackage {
-            version: "0.6.0-rc.1".into(),
+            spec: "0.6.0-rc.1".into(),
         };
         let display = action.command_display();
         let install = display
@@ -531,7 +529,7 @@ mod tests {
     #[test]
     fn windows_npm_bridge_waits_and_uninstalls_only_after_successful_install() {
         let action = UpdateAction::SwitchNpmPackage {
-            version: "0.6.0-rc.1".into(),
+            spec: "0.6.0-rc.1".into(),
         };
         let command = action.command_for_os(OperatingSystem::Windows);
         assert!(command.display.contains("@blade-ai/risso@0.6.0-rc.1"));
