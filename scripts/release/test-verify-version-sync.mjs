@@ -24,13 +24,29 @@ function invoke() {
 try {
   write("Cargo.toml", '[package]\nversion = "1.2.3"\n');
   write("Cargo.lock", '[[package]]\nname = "orca-agent"\nversion = "1.2.3"\n');
-  write("npm/risso/package.json", '{"version":"1.2.3"}\n');
+  const pins = Object.fromEntries(
+    ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-arm64", "win32-x64"].map(
+      (platform) => [`@blade-ai/risso-${platform}`, `npm:@blade-ai/risso@1.2.3-${platform}`],
+    ),
+  );
+  const writeRisso = () => write("npm/risso/package.json", JSON.stringify({ version: "1.2.3", optionalDependencies: pins }));
+  writeRisso();
   write("npm/orca/package.json", '{"version":"1.2.3","dependencies":{"@blade-ai/risso":"1.2.3"}}\n');
   write("site/src/shared.ts", 'export const releaseVersion = "v1.2.3";\nconst releases = [{ version: "v1.2.3" }];\n');
   write("site/src/changelog/Changelog.tsx", 'const notes = { "v1.2.3": "ok" };\n');
   write("docs/releases/v1.2.3.md", "# Orca v1.2.3\n");
   const success = invoke();
   if (!success.ok || !success.output.includes("Version sync verified")) throw new Error(`version sync positive fixture failed: ${success.output}`);
+  const alias = "@blade-ai/risso-linux-x64";
+  const correctPin = pins[alias];
+  for (const wrongPin of ["npm:@blade-ai/risso@1.2.2-linux-x64", undefined]) {
+    pins[alias] = wrongPin;
+    writeRisso();
+    const drift = invoke();
+    if (drift.ok || !drift.output.includes(alias)) throw new Error(`optional pin drift accepted: ${drift.output}`);
+  }
+  pins[alias] = correctPin;
+  writeRisso();
   const missingChecks = [];
   for (const [version, pin, label] of [
     ["1.2.2", "1.2.3", "npm/orca package"],

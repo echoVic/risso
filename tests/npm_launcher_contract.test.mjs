@@ -37,6 +37,35 @@ test("the published package carries every file of the launcher", () => {
   }
 });
 
+async function interruptWhenReady(args, options = {}) {
+  const launcher = spawn(process.execPath, args, { ...options, stdio: ["ignore", "pipe", "pipe"] });
+  let output = "";
+  let errors = "";
+  launcher.stderr.setEncoding("utf8").on("data", (chunk) => { errors += chunk; });
+  const closed = new Promise((resolve) => launcher.once("close", (code, signal) => resolve({ code, signal })));
+  // Give cold executable startup more time than the signal round trip.
+  let timer;
+  try {
+    await new Promise((resolve, reject) => {
+      launcher.once("error", reject);
+      closed.then(({ code, signal }) => reject(new Error(`launcher closed before readiness (${code ?? signal}): ${output}${errors}`)));
+      launcher.stdout.setEncoding("utf8").on("data", (chunk) => {
+        output += chunk;
+        if (output.includes("ready\n")) resolve();
+      });
+      timer = setTimeout(() => reject(new Error(`launcher readiness timed out: ${output}${errors}`)), 45_000);
+    });
+    launcher.kill("SIGINT");
+    assert.deepEqual(await closed, { code: 130, signal: null }, `${output}${errors}`);
+    assert.match(output, /got SIGINT/);
+    return output;
+  } finally {
+    clearTimeout(timer);
+    if (launcher.exitCode === null && launcher.signalCode === null) launcher.kill("SIGKILL");
+    await closed;
+  }
+}
+
 // The launcher as installed: its own files, and a stand-in for the binary
 // where it looks when no platform package is installed. The stand-in says
 // when it is ready, and which signal reached it, and exits with 130 on SIGINT;
@@ -73,31 +102,7 @@ test(
         chmodSync(binary, 0o755);
       }
 
-      const launcher = spawn(process.execPath, [path.join(installed, "bin", "risso.js")], {
-        stdio: ["ignore", "pipe", "inherit"],
-      });
-      let output = "";
-      // "close", not "exit": by then all of the launcher's output has been read.
-      const exited = new Promise((resolve) => launcher.on("close", (code, signal) => resolve({ code, signal })));
-      await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`the binary never started: ${output}`)), 10_000);
-        launcher.stdout.on("data", (chunk) => {
-          output += chunk;
-          if (output.includes("ready")) {
-            clearTimeout(timer);
-            resolve();
-          }
-        });
-      }).catch((error) => {
-        launcher.kill("SIGKILL");
-        throw error;
-      });
-
-      launcher.kill("SIGINT");
-      const { code, signal } = await exited;
-
-      assert.match(output, /got SIGINT/);
-      assert.deepEqual({ code, signal }, { code: 130, signal: null });
+      await interruptWhenReady([path.join(installed, "bin", "risso.js")]);
     } finally {
       rmSync(installed, { recursive: true, force: true });
     }
@@ -153,44 +158,14 @@ test(
       mkdirSync(path.dirname(link), { recursive: true });
       symlinkSync(path.join("..", "@blade-ai", "risso", "bin", "risso.js"), link);
 
-      const launcher = spawn(process.execPath, ["--preserve-symlinks-main", link], {
+      const output = await interruptWhenReady(["--preserve-symlinks-main", link], {
         cwd: project,
         env: { ...process.env, RISSO_NODE_PATH: "risso-node", ORCA_NODE_PATH: "orca-node" },
-        stdio: ["ignore", "pipe", "pipe"],
       });
-      let output = "";
-      let errors = "";
-      launcher.stderr.on("data", (chunk) => {
-        errors += chunk;
-      });
-      const exited = new Promise((resolve) => launcher.on("close", (code, signal) => resolve({ code, signal })));
-      await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error(`the binary never started: ${output}${errors}`)), 10_000);
-        launcher.on("exit", (code) => {
-          clearTimeout(timer);
-          reject(new Error(`the launcher exited with ${code} before the binary started: ${errors}`));
-        });
-        launcher.stdout.on("data", (chunk) => {
-          output += chunk;
-          if (output.includes("ready")) {
-            clearTimeout(timer);
-            resolve();
-          }
-        });
-      }).catch((error) => {
-        launcher.kill("SIGKILL");
-        throw error;
-      });
-
-      launcher.kill("SIGINT");
-      const { code, signal } = await exited;
-
       assert.ok(output.includes("managed=1/1"));
       assert.ok(output.includes(`root=${realpathSync(main)}\n`));
       assert.ok(output.includes(`legacy_root=${realpathSync(main)}\n`));
       assert.ok(output.includes("node=risso-node/risso-node"));
-      assert.match(output, /got SIGINT/);
-      assert.deepEqual({ code, signal }, { code: 130, signal: null });
     } finally {
       rmSync(project, { recursive: true, force: true });
     }

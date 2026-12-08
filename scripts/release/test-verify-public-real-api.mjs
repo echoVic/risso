@@ -26,7 +26,7 @@ const bin = path.join(binDir, "orca");
   writeFileSync(bin, ${JSON.stringify(`#!/bin/sh
 if [ -n "$ORCA_API_KEY" ] && [ -z "$ORCA_RELEASE_FAKE_SCENARIO" ]; then echo key leaked to version probe >&2; exit 92; fi
 if [ "$1" = --version ]; then
-  echo risso 9.8.7
+  echo "\${ORCA_FIXTURE_VERSION_BRAND:-risso} 9.8.7"
   exit 0
 fi
 echo TUI_HARNESS approval_requested request-1
@@ -77,12 +77,14 @@ echo SERVER_HARNESS shutdown_complete connection-2
     if (error.message.includes("accepted ambient fake mode")) throw error;
     if (!`${error.stdout ?? ""}${error.stderr ?? ""}`.includes("ORCA_RELEASE_FAKE_SCENARIO is forbidden")) throw error;
   }
-  const output = execFileSync(process.execPath, [script, "--version", "9.8.7", "--self-test-fake-harness"], {
-    cwd: repoRoot,
-    env: { ...baseEnv, ORCA_API_KEY: "fixture-key" },
-    encoding: "utf8",
-  });
-  if (!output.includes("Public real API self-test verified") || output.includes("Public real API verified:")) throw new Error(`public verifier self-test failed: ${output}`);
+  for (const brand of ["risso", "orca"]) {
+    const output = execFileSync(process.execPath, [script, "--version", "9.8.7", "--self-test-fake-harness"], {
+      cwd: repoRoot,
+      env: { ...baseEnv, ORCA_FIXTURE_VERSION_BRAND: brand, ORCA_API_KEY: "fixture-key" },
+      encoding: "utf8",
+    });
+    if (!output.includes("Public real API self-test verified") || output.includes("Public real API verified:")) throw new Error(`public verifier self-test failed: ${output}`);
+  }
   if (!readFileSync(log, "utf8").includes("install --save-exact @blade-ai/orca@9.8.7")) throw new Error("public verifier did not install the exact version");
   console.log("verify-public-real-api release checks ok");
 } finally {
