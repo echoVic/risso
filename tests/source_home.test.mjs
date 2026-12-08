@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { sourceHome, sourceApiKey } from "../scripts/release/source-home.mjs";
+import { sourceHome, sourceApiKey, withoutRissoSettings } from "../scripts/release/source-home.mjs";
 
 function exercise(t, resolve) {
   const account = mkdtempSync(path.join(tmpdir(), "risso-home-port-"));
@@ -60,4 +60,12 @@ test("release API keys prefer Risso, then Orca, then the marked home", (t) => {
   assert.equal(sourceApiKey({}, account), "file:.orca");
   writeFileSync(path.join(account, ".risso", ".risso-home"), "");
   assert.equal(sourceApiKey({}, account), "file:.risso");
+});
+
+test("child environments exclude host Risso overrides and keep explicit harness controls", () => {
+  const env = { RISSO_API_KEY: "host-key", RISSO_BASE_URL: "http://host.invalid", RISSO_MODEL: "host-model",
+    RISSO_HOME: "/host/home", RISSO_FUTURE_SETTING: "host", NODE_OPTIONS: "--inspect",
+    ORCA_RELEASE_FAKE_SCENARIO: "fixture", PATH: "/fixture/bin" };
+  assert.deepEqual(withoutRissoSettings(env), { ORCA_RELEASE_FAKE_SCENARIO: "fixture", PATH: "/fixture/bin" });
+  assert.equal(env.RISSO_API_KEY, "host-key");
 });

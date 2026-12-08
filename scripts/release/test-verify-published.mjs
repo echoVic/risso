@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { withoutRissoSettings } from "./source-home.mjs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
@@ -143,7 +144,7 @@ if (a[0] === "view") {
     try {
       const output = execFileSync(process.execPath, [script, "--version", version, "--repo", "echoVic/blade-deepseek", "--retries", String(retries), "--retry-delay-ms", "0"], {
         cwd: repoRoot,
-        env: { ...process.env, PATH: `${binDir}${path.delimiter}${process.env.PATH}`, ORCA_VERIFY_FIXTURE: fixture, ORCA_VERIFY_SCENARIO: scenario },
+        env: { ...withoutRissoSettings(), PATH: `${binDir}${path.delimiter}${process.env.PATH}`, ORCA_VERIFY_FIXTURE: fixture, ORCA_VERIFY_SCENARIO: scenario },
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
       });

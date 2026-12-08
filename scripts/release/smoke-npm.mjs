@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { withoutRissoSettings } from "./source-home.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -115,7 +116,7 @@ function main() {
   const tempDir = mkdtempSync(path.join(os.tmpdir(), "risso-npm-smoke-"));
   try {
     const env = {
-      ...process.env,
+      ...withoutRissoSettings(),
       npm_config_prefix: tempDir,
       npm_config_cache: path.join(tempDir, "npm-cache"),
       npm_config_registry: "http://127.0.0.1:1/",

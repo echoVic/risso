@@ -1,3 +1,4 @@
+import { withoutRissoSettings } from "../scripts/release/source-home.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -160,7 +161,7 @@ test(
 
       const output = await interruptWhenReady(["--preserve-symlinks-main", link], {
         cwd: project,
-        env: { ...process.env, RISSO_NODE_PATH: "risso-node", ORCA_NODE_PATH: "orca-node" },
+        env: { ...withoutRissoSettings(), RISSO_NODE_PATH: "risso-node", ORCA_NODE_PATH: "orca-node" },
       });
       assert.ok(output.includes("managed=1/1"));
       assert.ok(output.includes(`root=${realpathSync(main)}\n`));

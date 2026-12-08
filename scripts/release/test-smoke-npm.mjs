@@ -1,3 +1,4 @@
+import { withoutRissoSettings } from "./source-home.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -23,7 +24,7 @@ test("offline smoke installs the staged Risso and Orca tarballs and runs the nat
   mkdirSync(stage);
   mkdirSync(tarballs);
   const env = {
-    ...process.env,
+    ...withoutRissoSettings(),
     npm_config_prefix: temp,
     npm_config_cache: path.join(temp, "npm-cache"),
     npm_config_offline: "true",

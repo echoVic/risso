@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { sourceApiKey } from "./source-home.mjs";
+import { sourceApiKey, withoutRissoSettings } from "./source-home.mjs";
 import { spawn } from "node:child_process";
 import {
   existsSync,
@@ -118,7 +118,7 @@ function validateFakeTrace(output) {
 }
 
 async function runFake(args) {
-  const processRun = spawnCaptured(args.bin, [], { env: process.env }, args.timeoutMs);
+  const processRun = spawnCaptured(args.bin, [], { env: withoutRissoSettings() }, args.timeoutMs);
   const result = await processRun.closed;
   if (result.timedOut) throw new Error("TUI fake child timed out or remained unreaped");
   if (result.code !== 0) {
@@ -237,7 +237,7 @@ async function runReal(args) {
   const cwd = path.join(home, "workspace");
   mkdirSync(cwd);
   const token = `ORCA_TUI_RECOVERY_${Date.now()}_${process.pid}`;
-  const env = { ...process.env, RISSO_HOME: home, ORCA_HOME: home, RISSO_API_KEY: apiKey, ORCA_API_KEY: apiKey, TERM: "xterm-256color" };
+  const env = { ...withoutRissoSettings(), RISSO_HOME: home, ORCA_HOME: home, RISSO_API_KEY: apiKey, ORCA_API_KEY: apiKey, TERM: "xterm-256color" };
   const activeRuns = new Set();
   const startTui = async (tuiArgs) => {
     const run = spawnTui(args.bin, tuiArgs, env, args.timeoutMs, cwd);

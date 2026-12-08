@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { withoutRissoSettings } from "./source-home.mjs";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -625,7 +626,7 @@ if (args[0] === "--mode" && args[1] === "server") {
     {
       cwd: repoRoot,
       env: {
-        ...process.env,
+        ...withoutRissoSettings(),
         PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
       },
       encoding: "utf8",
@@ -747,7 +748,7 @@ if (args[0] === "--mode" && args[1] === "server") {
       {
         cwd: repoRoot,
         env: {
-          ...process.env,
+          ...withoutRissoSettings(),
           PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
           ORCA_FAKE_BAD_CLI: "1",
         },
@@ -784,7 +785,7 @@ if (args[0] === "--mode" && args[1] === "server") {
       {
         cwd: repoRoot,
         env: {
-          ...process.env,
+          ...withoutRissoSettings(),
           PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
           ORCA_FAKE_GOAL_PAUSE_REASON: "infrastructure",
         },
@@ -821,7 +822,7 @@ if (args[0] === "--mode" && args[1] === "server") {
       {
         cwd: repoRoot,
         env: {
-          ...process.env,
+          ...withoutRissoSettings(),
           PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
           ORCA_FAKE_GOAL_REJECTED_PERSISTED_INTENTS: "1",
         },

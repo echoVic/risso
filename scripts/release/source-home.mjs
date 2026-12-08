@@ -32,3 +32,9 @@ export function sourceApiKey(env = process.env, account = os.homedir(), names = 
     if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
   }
 }
+
+// Fixture children receive their product settings explicitly. Keep harness controls
+// such as ORCA_RELEASE_FAKE_SCENARIO while removing inherited Risso overrides.
+export function withoutRissoSettings(env = process.env) {
+  return Object.fromEntries(Object.entries(env).filter(([name]) => !name.startsWith("RISSO_") && name !== "NODE_OPTIONS"));
+}

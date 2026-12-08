@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { withoutRissoSettings } from "./source-home.mjs";
 import { execFileSync } from "node:child_process";
 import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -65,7 +66,7 @@ function invoke(scenario, timeoutMs = 10000) {
           cwd: repoRoot,
           encoding: "utf8",
           env: {
-            ...process.env,
+            ...withoutRissoSettings(),
             ORCA_RELEASE_FAKE_SCENARIO: scenario,
             ORCA_RELEASE_FAKE_LOG: path.join(tempDir, `${scenario}.log`),
           },
