@@ -1024,8 +1024,8 @@ mod tests {
             let path = CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
             assert_eq!(unsafe { libc::chmod(path.as_ptr(), mode) }, 0);
             assert_eq!(
-                guard.directory.metadata().unwrap().permissions().mode() & 0o777,
-                u32::from(mode)
+                u64::from(guard.directory.metadata().unwrap().permissions().mode() & 0o777),
+                u64::from(mode)
             );
             guard
         }

@@ -1317,6 +1317,7 @@ impl McpRegistry {
 
     #[cfg(any(test, feature = "test-utils"))]
     pub fn with_registry_errors_for_test(&self, errors: Vec<String>) -> Self {
+        let launch_command = self.shared.launch_command;
         let mut inner = self.read().clone();
         for server in &mut inner.servers {
             server.errors.clear();
@@ -1324,7 +1325,7 @@ impl McpRegistry {
             server.startup = None;
         }
         inner.errors = errors;
-        Self::from_inner(inner)
+        Self::from_inner_with_command(inner, launch_command)
     }
 
     /// The tools of every connected server, in config order.

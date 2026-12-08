@@ -9,6 +9,14 @@ use std::time::{Duration, Instant};
 
 const STDIO_TEST_STARTUP_TIMEOUT_MS: u64 = 15_000;
 
+#[test]
+fn registry_error_test_copy_keeps_the_legacy_launch_command() {
+    let registry = McpRegistry::from_inner_with_command(McpRegistryInner::default(), "orca");
+    let copy = registry.with_registry_errors_for_test(vec!["fixture failure".into()]);
+
+    assert_eq!(copy.shared.launch_command, "orca");
+}
+
 /// The registry of `configs` once each server has connected or failed.
 fn connected_registry(
     configs: &[McpServerConfig],

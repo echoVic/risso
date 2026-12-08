@@ -39,6 +39,39 @@ fn account_home() -> tempfile::TempDir {
     tempfile::tempdir_in(target).unwrap()
 }
 
+#[cfg(unix)]
+struct DirectoryModeGuard {
+    directory: fs::File,
+    original: fs::Permissions,
+}
+
+#[cfg(unix)]
+impl DirectoryModeGuard {
+    fn new(path: &Path) -> Self {
+        let directory = fs::File::open(path).unwrap();
+        let original = directory.metadata().unwrap().permissions();
+        Self {
+            directory,
+            original,
+        }
+    }
+
+    fn set_mode(&self, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+
+        self.directory
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .unwrap();
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DirectoryModeGuard {
+    fn drop(&mut self) {
+        let _ = self.directory.set_permissions(self.original.clone());
+    }
+}
+
 fn paths_in(account: &Path) -> MigrationPaths {
     MigrationPaths {
         from: account.join(".orca"),
@@ -327,7 +360,6 @@ fn a_failed_forward_rename_removes_the_source_journal() {
     if unsafe { libc::geteuid() } == 0 {
         return;
     }
-    use std::os::unix::fs::PermissionsExt;
     for dismissed in [false, true] {
         let account = account_home();
         let paths = paths_in(account.path());
@@ -335,9 +367,10 @@ fn a_failed_forward_rename_removes_the_source_journal() {
         if dismissed {
             dismiss(&paths).unwrap();
         }
-        fs::set_permissions(account.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let permissions = DirectoryModeGuard::new(account.path());
+        permissions.set_mode(0o500);
         let result = migrate(&paths, no_processes, &mut |_| {});
-        fs::set_permissions(account.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        drop(permissions);
         let error = result.unwrap_err();
         assert!(matches!(
             &error,
