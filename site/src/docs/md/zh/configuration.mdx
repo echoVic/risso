@@ -189,6 +189,8 @@ export RISSO_API_KEY="sk-..."
 | 审批模式 | `RISSO_MODE` |
 | 推理努力级别 | `RISSO_REASONING_EFFORT`、`DEEPSEEK_REASONING_EFFORT` |
 
+在 0.6.x 中，未设置 `RISSO_*` 时，Risso 会先读取对应的 `ORCA_*` 变量，再读取相应的 `DEEPSEEK_*` 回退变量。
+
 无效的 `RISSO_MODE` 或推理努力级别会导致生效配置无法解析。修改环境变量或 TOML 后，
 在执行任务前运行 `risso doctor`。
 
