@@ -179,6 +179,10 @@ fn list_page_filtered(
     seed_recent_if_empty(&mut connection, home, include_archived)?;
     let (mut refreshed, refresh_pending) =
         refresh_cached_summaries(&mut connection, include_archived)?;
+    // The worker commits its rows and completion flag in the same transaction.
+    // Read the flag first so an earlier view of the rows can never be reported
+    // as complete if that transaction commits during the page read.
+    let backfill_complete = !refresh_pending && backfill_complete(&connection)?;
     spawn_backfill_if_needed(home.to_path_buf());
 
     let page_size = limit.max(1);
@@ -314,8 +318,6 @@ fn list_page_filtered(
 
     let has_more = sessions.len() > page_size;
     sessions.truncate(page_size);
-    // A later batch can uncover additional matches, just like backfill.
-    let backfill_complete = !refresh_pending && backfill_complete(&connection)?;
     let next_offset =
         (has_more || !backfill_complete).then(|| offset.saturating_add(sessions.len()));
     Ok(SessionSummaryPage {

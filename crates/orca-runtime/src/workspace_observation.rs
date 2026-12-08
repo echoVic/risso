@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -9,6 +10,8 @@ const MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 const MAX_ENTRIES: usize = 8192;
 use orca_core::project_dirs::PROJECT_DIR_NAMES;
+
+const CAPTURE_BUDGET: Duration = Duration::from_millis(250);
 
 const EXCLUDED_DIRS: &[&str] = &[
     ".git",
@@ -36,7 +39,14 @@ impl Snapshot {
         let _serial = TEST_CAPTURE_MUTEX
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::capture_operation(root, |root| {
+        // Exact-result fixtures allow for scheduler and filesystem delays. The
+        // blocked-worker test exercises the production deadline separately.
+        let budget = if cfg!(test) {
+            Duration::from_secs(10)
+        } else {
+            CAPTURE_BUDGET
+        };
+        Self::capture_operation(root, budget, move |root| {
             let mut snapshot = Self {
                 observed: true,
                 ..Self::default()
@@ -44,7 +54,7 @@ impl Snapshot {
             // All filesystem operations, including root metadata and directory
             // enumeration, may block. Keep them off the operation's thread.
             #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-            unix_walk::capture(&mut snapshot, &root);
+            unix_walk::capture(&mut snapshot, &root, budget);
             #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
             {
                 let _ = root;
@@ -57,6 +67,7 @@ impl Snapshot {
     }
     fn capture_operation(
         root: &Path,
+        budget: Duration,
         operation: impl FnOnce(std::path::PathBuf) -> Self + Send + 'static,
     ) -> Self {
         use std::sync::atomic::Ordering;
@@ -97,9 +108,7 @@ impl Snapshot {
         {
             return unavailable("observation_worker_unavailable");
         }
-        match receiver
-            .recv_timeout(std::time::Duration::from_millis(250).saturating_sub(started.elapsed()))
-        {
+        match receiver.recv_timeout(budget.saturating_sub(started.elapsed())) {
             Ok(snapshot) => snapshot,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => unavailable("observation_budget"),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -266,7 +275,7 @@ mod unix_walk {
         Ok(file)
     }
 
-    pub(super) fn capture(snapshot: &mut Snapshot, root: &Path) {
+    pub(super) fn capture(snapshot: &mut Snapshot, root: &Path, budget: Duration) {
         let started = Instant::now();
         let result = (|| -> io::Result<()> {
             let expected = std::fs::symlink_metadata(root)?;
@@ -283,7 +292,7 @@ mod unix_walk {
             let canonical = root.canonicalize()?;
             let mut file = open_at(libc::AT_FDCWD, c"/", true)?;
             for component in canonical.components() {
-                if started.elapsed() > Duration::from_millis(250) {
+                if started.elapsed() > budget {
                     snapshot.limitations.insert("observation_budget");
                     return Ok(());
                 }
@@ -301,6 +310,7 @@ mod unix_walk {
             let mut scan = Scan {
                 snapshot,
                 started,
+                budget,
                 bytes: 0,
                 entries: 0,
             };
@@ -325,6 +335,7 @@ mod unix_walk {
     struct Scan<'a> {
         snapshot: &'a mut Snapshot,
         started: Instant,
+        budget: Duration,
         bytes: u64,
         entries: usize,
     }
@@ -332,7 +343,7 @@ mod unix_walk {
         fn budget_exhausted(&mut self) -> bool {
             let exhausted = self.entries >= MAX_ENTRIES
                 || self.bytes >= MAX_TOTAL_BYTES
-                || self.started.elapsed() > Duration::from_millis(250);
+                || self.started.elapsed() > self.budget;
             if exhausted {
                 self.snapshot.limitations.insert("observation_budget");
             }
@@ -478,6 +489,7 @@ mod unix_walk {
             let mut scan = Scan {
                 snapshot: &mut snapshot,
                 started: Instant::now(),
+                budget: CAPTURE_BUDGET,
                 bytes: 0,
                 entries: 0,
             };
@@ -543,20 +555,21 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(650));
             let _ = release_tx.send(());
         });
-        let snapshot = Snapshot::capture_operation(Path::new("unused"), move |_| {
-            entered_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-            Snapshot {
-                observed: true,
-                ..Snapshot::default()
-            }
-        });
+        let snapshot =
+            Snapshot::capture_operation(Path::new("unused"), CAPTURE_BUDGET, move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Snapshot {
+                    observed: true,
+                    ..Snapshot::default()
+                }
+            });
         assert!(started.elapsed() < std::time::Duration::from_millis(500));
         let evidence = snapshot.compare(&snapshot);
         assert_eq!(evidence["complete"], false);
         assert_eq!(evidence["changed"], Value::Null);
         assert!(snapshot.limitations.contains("observation_budget"));
-        let other = Snapshot::capture_operation(Path::new("unused"), |_| {
+        let other = Snapshot::capture_operation(Path::new("unused"), CAPTURE_BUDGET, |_| {
             panic!("must not start a second blocked worker")
         });
         assert!(other.limitations.contains("observation_worker_busy"));

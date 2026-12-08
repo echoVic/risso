@@ -35394,6 +35394,7 @@ mod tests {
                 "foreground typed provider task",
             )
             .expect("start typed task foreground thread");
+        let release = ReleaseMarker(cwd.path().join("release-provider"));
         let surface = thread.surface();
         let attachment = fresh_surface_attachment_with_capabilities(
             &surface,
@@ -35414,11 +35415,12 @@ mod tests {
                     surface_request_id(),
                     surface_user_turn_intent(
                         &attachment.baseline.snapshot,
-                        "mock_stream_delay_ms 500 test_provider_completion_notify_delay_ms=1500",
+                        &format!("mock_stream_release_marker {}", release.0.display()),
                     ),
                 )
                 .expect("reserve typed task foreground operation"),
         );
+        let hold_notification = hold_provider_completion_notification(&reserved.operation_id);
         let admitted = committed_surface_value(
             attachment
                 .client
@@ -35435,6 +35437,7 @@ mod tests {
         else {
             panic!("typed task foreground operation was queued");
         };
+        wait_for_background_cancel_race_prefix(&surface, &first_generation);
         let _ = committed_surface_value(
             attachment
                 .client
@@ -35484,7 +35487,8 @@ mod tests {
                 .is_backgrounded,
             "registry visibility must follow the durable surface ownership commit"
         );
-        let delta_deadline = Instant::now() + Duration::from_secs(1);
+        release.release();
+        let delta_deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
         loop {
             let saw_foreground_delta = subscription.try_recv().is_some_and(|item| {
                 matches!(
@@ -35495,7 +35499,7 @@ mod tests {
                                 &event.event,
                                 surface::SurfaceEvent::Assistant(
                                     surface::AssistantPatch::Delta { text, .. }
-                                ) if text.as_str() == "Mock slow stream completed."
+                                ) if text.as_str() == "Mock release-marker stream completed."
                             )
                         })
                 )
@@ -35573,6 +35577,7 @@ mod tests {
             rebackgrounded_task.background_fence.as_ref() == Some(&background_fence),
             "task must recover the retained runtime background owner"
         );
+        drop(hold_notification);
         let wait_client = attachment.client.clone();
         let wait_operation_id = reserved.operation_id;
         let (wait_tx, wait_rx) = mpsc::sync_channel(1);
@@ -35599,7 +35604,7 @@ mod tests {
             matches!(
                 item,
                 surface::SurfaceItem::AssistantMessage { text, .. }
-                    if text.as_str().contains("Mock slow stream completed.")
+                    if text.as_str().contains("Mock release-marker stream completed.")
             )
         }));
         host.shutdown()
