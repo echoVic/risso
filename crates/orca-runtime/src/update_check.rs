@@ -654,6 +654,13 @@ mod tests {
         );
 
         assert_eq!(command.program, "powershell.exe");
+        let script = command.args.last().unwrap();
+        assert!(script.contains("[guid]::NewGuid()"));
+        assert!(script.contains("'.ps1'"));
+        assert!(command.display.starts_with(
+            "powershell.exe -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command \""
+        ));
+        assert!(command.display.ends_with(&format!("{script}\"")));
         assert!(command.args.iter().any(|arg| {
             arg.contains("Invoke-WebRequest")
                 && arg.contains("https://rissoagent.dev/install.ps1")
@@ -715,7 +722,10 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(20);
         let stream = loop {
             match listener.accept() {
-                Ok((stream, _)) => break Some(stream),
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).unwrap();
+                    break Some(stream);
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                     if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
                         break None;
