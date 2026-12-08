@@ -593,18 +593,15 @@ fn wait_after_failure(
         .map(|path| display_path(account, path))
         .collect::<Vec<_>>();
     let status = home_migration::migration_status_in(account, &|_| None);
+    let guidance = failure_guidance(
+        launched_command_name(),
+        account,
+        &status,
+        view.resume.unwrap_or(MigrationDirection::Forward),
+        Some(error),
+    );
     let key = prompt.read_key(
-        |out| {
-            write_failure_screen(
-                out,
-                paths,
-                view,
-                error,
-                &homes,
-                &status,
-                launched_command_name(),
-            )
-        },
+        |out| write_failure_screen(out, paths, view, error, &homes, &guidance),
         failure_screen_key,
     )?;
     prompt.leave_raw_mode()?;
@@ -617,8 +614,7 @@ fn write_failure_screen(
     view: &ProgressView,
     error: &MigrationError,
     homes: &[String],
-    status: &MigrationStatus,
-    command: &str,
+    guidance: &str,
 ) -> io::Result<()> {
     let MigrationPaths { from, to } = paths;
     write_progress(out, from, to, view)?;
@@ -629,13 +625,6 @@ fn write_failure_screen(
     } else {
         write!(out, "\r\nData is in {}.", homes.join(" and "))?;
     }
-    let guidance = failure_guidance(
-        command,
-        account_home(from, to),
-        status,
-        view.resume.unwrap_or(MigrationDirection::Forward),
-        Some(error),
-    );
     write!(
         out,
         "\r\n{guidance}\r\nPress Enter to continue or q to quit."
@@ -1794,26 +1783,32 @@ mod tests {
             step: MigrationStep::MoveHome,
             error: io::Error::other("fixture error"),
         };
-        for (status, guidance) in cases {
+        for (status, expected) in cases {
             let mut out = Vec::new();
             let resume = match &status {
                 MigrationStatus::Incomplete { direction, .. } => Some(*direction),
                 _ => None,
             };
             let view = ProgressView::new(false, test_steps(MigrationDirection::Forward), resume);
+            let guidance = failure_guidance(
+                "orca",
+                account,
+                &status,
+                resume.unwrap_or(MigrationDirection::Forward),
+                Some(&error),
+            );
             write_failure_screen(
                 &mut out,
                 &paths,
                 &view,
                 &error,
                 &["~/.orca".into()],
-                &status,
-                "orca",
+                &guidance,
             )
             .unwrap();
             let text = String::from_utf8(out).unwrap();
             assert!(
-                text.contains(&format!("\r\n{guidance}\r\nPress Enter")),
+                text.contains(&format!("\r\n{expected}\r\nPress Enter")),
                 "{text}"
             );
         }
