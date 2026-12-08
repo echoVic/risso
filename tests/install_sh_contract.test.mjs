@@ -65,6 +65,7 @@ for argument do
   set -- "$@" "$argument"
   shift
 done
+# Avoid retrying a deliberately broken response in this fixture.
 exec "$RISSO_TEST_DOWNLOADER" ${tool === "wget" ? "--tries=1" : ""} "$@"
 `,
   );
@@ -161,6 +162,7 @@ async function runCases(t, tool, target) {
     "regular orca file is replaced by the alias",
     "orca directory is kept with a warning",
     "RISSO_NO_ORCA_ALIAS leaves 0.5.x orca on PATH with a notice",
+    "RISSO_NO_ORCA_ALIAS leaves newer orca on PATH without a notice",
     "blank Risso overrides fall back to defaults",
     "blank Orca overrides fall back to defaults",
     "truncated 200 checksum is a download failure",
@@ -191,8 +193,9 @@ async function runCases(t, tool, target) {
         if (scenario.includes("orca directory")) mkdirSync(path.join(installDir, "orca"));
         const extraEnv = {};
         const oldOrca = path.join(installDir, "orca");
+        const oldVersion = scenario.includes("newer orca") ? "orca 0.6.0" : "orca 0.5.34";
         if (scenario.includes("NO_ORCA")) {
-          writeFileSync(oldOrca, "#!/bin/sh\necho orca 0.5.34\n", { mode: 0o755 });
+          writeFileSync(oldOrca, `#!/bin/sh\necho ${oldVersion}\n`, { mode: 0o755 });
           extraEnv.RISSO_NO_ORCA_ALIAS = "1";
         }
         if (scenario.includes("blank Risso")) {
@@ -228,6 +231,7 @@ async function runCases(t, tool, target) {
           assert.equal(existsSync(path.join(installDir, "orca")), false);
           assert.equal(serverInfo.requests.some((request) => request?.endsWith(`/orca-${target}.tar.gz`)), false);
           assert.match(result.output, /500|HTTP/);
+          if (tool === "wget") assert.match(result.stderr, /HTTP\/1\.[01] 500/);
         } else if (scenario.includes("connection refused")) {
           assert.notEqual(result.status, 0, result.output);
           assert.equal(existsSync(path.join(installDir, "risso")), false);
@@ -241,9 +245,13 @@ async function runCases(t, tool, target) {
         } else if (scenario.includes("NO_ORCA")) {
           assert.equal(result.status, 0, result.output);
           assertInstalled(installDir, "risso");
-          assert.match(result.stdout, /still runs Orca 0\.5\.x/);
-          assert.ok(result.stdout.includes(oldOrca));
-          assert.equal(execFileSync(oldOrca, ["--version"], { encoding: "utf8" }).trim(), "orca 0.5.34");
+          if (oldVersion === "orca 0.5.34") {
+            assert.match(result.stdout, /still runs Orca 0\.5\.x/);
+            assert.ok(result.stdout.includes(oldOrca));
+          } else {
+            assert.doesNotMatch(result.stdout, /Alias disabled|still runs Orca/);
+          }
+          assert.equal(execFileSync(oldOrca, ["--version"], { encoding: "utf8" }).trim(), oldVersion);
         } else if (scenario.includes("truncated")) {
           assert.notEqual(result.status, 0);
           assert.match(result.stderr, /download failed.*\.sha256/);

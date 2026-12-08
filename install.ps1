@@ -6,10 +6,21 @@ param(
     [int]$WaitForPid = 0,
     [switch]$SetupSandbox,
     [switch]$RepairSandbox,
-    [switch]$RemoveSandbox
+    [switch]$RemoveSandbox,
+    # The Windows updater passes this switch. The installer never prompts.
+    [switch]$NonInteractive
 )
 
 $ErrorActionPreference = "Stop"
+
+function Get-OrcaVersion([string]$Executable) {
+    & {
+        # Windows PowerShell 5.1 converts redirected native stderr to errors.
+        $ErrorActionPreference = 'Continue'
+        $PSNativeCommandUseErrorActionPreference = $false
+        & $Executable --version 2>$null
+    }
+}
 
 function Get-OrcaTarget {
     $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
@@ -215,8 +226,8 @@ try {
         if ($env:RISSO_NO_ORCA_ALIAS -ne "1") {
             Install-OrcaBinary $installPath (Join-Path $InstallDir "orca.exe") -Alias
         } else {
-            $oldOrca = Get-Command orca -CommandType Application -ErrorAction SilentlyContinue
-            if ($oldOrca -and ((& $oldOrca.Source --version 2>$null) -match '^orca 0\.5\.')) {
+            $oldOrca = Get-Command orca -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($oldOrca -and ((Get-OrcaVersion $oldOrca.Source) -match '^orca 0\.5\.')) {
                 Write-Host "Alias disabled: $($oldOrca.Source) still runs Orca 0.5.x."
             }
         }

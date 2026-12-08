@@ -86,6 +86,7 @@ download() {
       status=$?
     fi
     http_status="$(awk '/^[[:space:]]*HTTP\// { status=$2 } END { print status }' "$response_file")"
+    if [ "$status" -ne 0 ] && [ "$http_status" != 404 ] && [ -s "$response_file" ]; then cat "$response_file" >&2; fi
     rm -f "$response_file"
     case "$http_status" in
       2??)
