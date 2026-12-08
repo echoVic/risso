@@ -19,7 +19,7 @@ if [[ -z "${ORCA_HOME_SOURCE:-}" ]]; then
   ORCA_HOME_SOURCE="$(python3 -I "$ROOT_DIR/scripts/eval/source_home.py")"
 fi
 
-if [[ ! -f "$ORCA_HOME_SOURCE/auth.json" ]]; then
+if [[ -z "${RISSO_API_KEY:-}${ORCA_API_KEY:-}${DEEPSEEK_API_KEY:-}" && ! -f "$ORCA_HOME_SOURCE/auth.json" ]]; then
   echo "missing auth file: $ORCA_HOME_SOURCE/auth.json" >&2
   exit 1
 fi
@@ -27,7 +27,9 @@ fi
 EVAL_ROOT="$(mktemp -d /tmp/orca-cache-eval.XXXXXX)"
 EMPTY_CWD="$EVAL_ROOT/empty-cwd"
 mkdir -p "$EVAL_ROOT/orca" "$EMPTY_CWD"
-cp "$ORCA_HOME_SOURCE/auth.json" "$EVAL_ROOT/orca/auth.json"
+if [[ -f "$ORCA_HOME_SOURCE/auth.json" ]]; then
+  cp "$ORCA_HOME_SOURCE/auth.json" "$EVAL_ROOT/orca/auth.json"
+fi
 
 cat > "$EVAL_ROOT/orca/config.toml" <<EOF
 update_check = false
