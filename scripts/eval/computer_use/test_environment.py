@@ -15,6 +15,32 @@ from launch import launch_pane
 
 @unittest.skipUnless(shutil.which('tmux'), 'requires tmux')
 class EnvironmentTest(unittest.TestCase):
+    def test_failed_handoff_records_evidence_and_allows_next_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            (base / 'ws').mkdir()
+            (base / 'home').mkdir()
+            with patch.dict(os.environ, {'RISSO_API_KEY': 'fixture-key'}), patch.object(services, 'SOCKET', f'risso-cu-test-{uuid4().hex}'):
+                tmux = services.Tmux()
+                try:
+                    tmux.start()
+                    window = tmux.window
+                    with patch.object(tmux, 'window', side_effect=lambda name, argv: window(name, ['sh', '-c', 'exit 1'])):
+                        with self.assertRaisesRegex(RuntimeError, 'exited before connecting'):
+                            launch_pane(tmux, '/unused', base, 'deepseek', base / 'process.json')
+                    self.assertNotIn('orca', tmux.call('list-windows', '-F', '#{window_name}').splitlines())
+                    self.assertIn('exited before connecting', (base / 'startup-failure.txt').read_text())
+                    self.assertTrue((base / 'final-pane.txt').read_text().strip())
+                    self.assertIn((base / 'final-pane.txt').read_text(), (base / 'startup-failure.txt').read_text())
+                    pane = launch_pane(tmux, '/usr/bin/true', base, 'deepseek', base / 'process.json')
+                    deadline = time.monotonic() + 10
+                    while not (base / 'process.json').exists() and time.monotonic() < deadline:
+                        time.sleep(0.05)
+                    self.assertTrue((base / 'process.json').exists(), tmux.call('capture-pane', '-p', '-t', pane))
+                    self.assertEqual(tmux.call('list-windows', '-F', '#{window_name}').splitlines().count('orca'), 1)
+                finally:
+                    tmux.stop()
+
     def test_live_pane_receives_parent_key_without_inheriting_provider_environment(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)

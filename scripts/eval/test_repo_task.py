@@ -160,5 +160,31 @@ class AgentCommandTest(unittest.TestCase):
         self.assertEqual(stdin, prompt)
 
 
+class ProbeEnvironmentTest(unittest.TestCase):
+    def test_mock_probe_builders_strip_host_risso_settings(self):
+        import ast
+        from source_home import isolated_env
+
+        probes = sorted(Path(__file__).parent.glob("*_probe.py"))
+        probes += [Path(__file__).parent / name for name in ("command_contract.py", "prompt_contract.py", "fault_injection.py")]
+        hostile = {"RISSO_API_KEY": "host-key", "RISSO_BASE_URL": "http://host.invalid", "RISSO_MODEL": "host-model"}
+        required = {"acp_param_probe.py", "daemon_probe.py", "exit_code_probe.py", "mcp_probe.py",
+                    "session_recovery_probe.py", "storage_retention_probe.py", "task_recovery_probe.py", "workflow_probe.py"}
+        with patch.dict(os.environ, hostile):
+            for path in probes:
+                tree = ast.parse(path.read_text())
+                builders = [node for node in ast.walk(tree) if isinstance(node, ast.Assign)
+                            and any(isinstance(target, ast.Name) and target.id == "env" for target in node.targets)
+                            and isinstance(node.value, ast.Call)
+                            and (isinstance(node.value.func, ast.Name) and node.value.func.id in ("dict", "isolated_env"))]
+                if path.name in required:
+                    self.assertTrue(builders, f"no environment builder checked in {path.name}")
+                for builder in builders:
+                    with self.subTest(probe=path.name, line=builder.lineno):
+                        namespace = {"os": os, "isolated_env": isolated_env}
+                        exec(compile(ast.Module(body=[builder], type_ignores=[]), str(path), "exec"), namespace)
+                        self.assertTrue(hostile.keys().isdisjoint(namespace["env"]))
+
+
 if __name__ == "__main__":
     unittest.main()

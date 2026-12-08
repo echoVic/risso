@@ -36,7 +36,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 
 import expected  # noqa: E402
-from source_home import source_home  # noqa: E402
+from source_home import api_key, isolated_env, source_home  # noqa: E402
 
 # One call of a script as the runtime writes it: number, batch mark, tool,
 # arguments, how it ended, how long it took. The number is right-aligned in
@@ -75,10 +75,9 @@ def without_script_table(text: str) -> str:
 
 
 def run_once(binary: str, home: Path, cwd: str, mode: str, prompt: str, timeout: float) -> dict:
-    env = dict(os.environ, ORCA_HOME=str(home))
-    env.pop("RISSO_HOME", None)
-    env.pop("RISSO_INVOKED_AS", None)
-    env.pop("RISSO_NPM_BRIDGE", None)
+    env = dict(isolated_env(), ORCA_HOME=str(home))
+    if key := api_key():
+        env["DEEPSEEK_API_KEY"] = key
     started = time.time()
     try:
         done = subprocess.run(

@@ -25,6 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 MARKER = "sleep 90"
 PROMPT = f"FIMODE=tool_script FITOOL=bash FISLEEP=90"
@@ -57,12 +58,8 @@ def main() -> int:
     try:
         for name, sig in (("SIGINT", signal.SIGINT), ("SIGTERM", signal.SIGTERM)):
             home, work = tempfile.mkdtemp(), tempfile.mkdtemp()
-            env = dict(os.environ)
+            env = isolated_env()
             env["ORCA_HOME"] = home
-            env.pop("RISSO_HOME", None)
-            env.pop("RISSO_INVOKED_AS", None)
-            env.pop("RISSO_NPM_BRIDGE", None)
-            env.pop("DEEPSEEK_API_KEY", None)
             process = subprocess.Popen(
                 [
                     binary, "exec", "--mode", "full-auto", "--output-format", "jsonl",

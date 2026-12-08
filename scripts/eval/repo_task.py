@@ -39,7 +39,7 @@ import sys
 import time
 from pathlib import Path
 
-from source_home import api_key
+from source_home import api_key, isolated_env, source_home
 
 REPO = Path(__file__).resolve().parents[2]
 WORKTREES = REPO / ".worktrees"
@@ -433,7 +433,7 @@ def gold_reference(
     tree = Path(info["worktree"])
     GOLD_DIR.mkdir(parents=True, exist_ok=True)
 
-    limited_env = dict(os.environ)
+    limited_env = isolated_env()
     limited_env["CARGO_BUILD_JOBS"] = "6"
     if shared := os.environ.get("ORCA_EVAL_TARGET_DIR"):
         limited_env["CARGO_TARGET_DIR"] = shared
@@ -514,7 +514,7 @@ def run(
     (out_dir / "issue.md").write_text(prompt, encoding="utf-8")
 
     # Baseline: the tests the fix touched must fail (or not exist) before the fix.
-    limited_env = dict(os.environ)
+    limited_env = isolated_env()
     limited_env["CARGO_BUILD_JOBS"] = "6"
     # Optional shared target dir (registry dependencies are then compiled once
     # for all worktrees). Local crates still rebuild per worktree because cargo
@@ -578,10 +578,12 @@ def run(
         return summary
 
 
-    env = dict(os.environ)
+    env = isolated_env()
     env["PATH"] = f"{Path(binary).resolve().parent}{os.pathsep}{env.get('PATH','')}"
-    if container and (key := api_key()):
+    if key := api_key():
         env["DEEPSEEK_API_KEY"] = key
+    if not container:
+        env["ORCA_HOME"] = str(source_home())
     started = time.time()
     # Popen + communicate (not subprocess.run) so a timed-out agent still yields its
     # partial trajectory: `run()` discards captured output when it kills the child, and

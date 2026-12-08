@@ -357,7 +357,7 @@ def run_local(
         # CAPABILITY_HOME lets a scenario seed the attempt's ORCA_HOME, e.g. a
         # prior session the agent resumes (local backend only: a docker
         # attempt sees the workspace at another path).
-        prepare_process_env = {**os.environ, "CAPABILITY_EXTERNAL_DB": str(attempt_dir / "external-state.sqlite"),
+        prepare_process_env = {**isolated_env(), "CAPABILITY_EXTERNAL_DB": str(attempt_dir / "external-state.sqlite"),
                                "CAPABILITY_HOME": str(home),
                              "CAPABILITY_EVAL_DIR": str(REPO / "scripts" / "eval"), **scenario.prepare_env}
         prepared = subprocess.run(
@@ -399,7 +399,7 @@ def run_local(
         episode = goal_episode.run(scenario, attempt_dir, binary)
         goal_wall = time.monotonic() - goal_started
         verify_env = {
-            **os.environ,
+            **isolated_env(),
             "CAPABILITY_ORCA_BIN": str(binary),
             "CAPABILITY_GOAL_OUTCOME": str(attempt_dir / "goal-outcome.json"),
             "CAPABILITY_ATTEMPT_DIR": str(attempt_dir),
@@ -544,7 +544,7 @@ def run_local(
     verifier_results: list[dict] = []
     verifier_outputs: list[str] = []
     for index, command in enumerate(verifier_commands):
-        verify_process_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "CAPABILITY_ORCA_BIN": str(binary), "CAPABILITY_EXTERNAL_DB": str(attempt_dir / "external-state.sqlite"),
+        verify_process_env = {**isolated_env(), "PYTHONDONTWRITEBYTECODE": "1", "CAPABILITY_ORCA_BIN": str(binary), "CAPABILITY_EXTERNAL_DB": str(attempt_dir / "external-state.sqlite"),
                              "CAPABILITY_ATTEMPT_DIR": str(attempt_dir),
                              "CAPABILITY_HOME": str(home),
                              "CAPABILITY_EVAL_DIR": str(REPO / "scripts" / "eval"),
@@ -552,6 +552,8 @@ def run_local(
                              "CAPABILITY_AGENT_STDOUT": str(stdout_path),
                              "CAPABILITY_AGENT_STDERR": str(stderr_path),
                              **scenario.verify_env}
+        if provider != "mock" and (key := api_key()):
+            verify_process_env["DEEPSEEK_API_KEY"] = key
         try:
             result = subprocess.run(
                 ["bash", "-lc", command], cwd=workspace, capture_output=True, text=True,
@@ -668,7 +670,7 @@ def run_docker(scenario, attempt_dir: Path, binary: Path = DEFAULT_BINARY, provi
     shutil.copytree(scenario.fixture, workspace)
     if scenario.prepare is not None:
         prepared = subprocess.run([sys.executable, str(scenario.prepare)], cwd=workspace, capture_output=True,
-                                  text=True, timeout=120, env={**os.environ, **scenario.prepare_env})
+                                  text=True, timeout=120, env={**isolated_env(), **scenario.prepare_env})
         if prepared.returncode != 0:
             return Attempt(outcome="error", failure_class="environment", wall_seconds=0.0, verify_seconds=0.0,
                            environment_error=f"prepare failed: {prepared.stderr.strip()[:200]}")

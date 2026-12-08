@@ -25,6 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 
 def free_port() -> int:
@@ -165,12 +166,8 @@ def main() -> int:
 
     port = free_port()
     server = mock_provider.serve(port, f"{args.out}-requests.jsonl")
-    env = dict(os.environ)
+    env = isolated_env()
     env["ORCA_HOME"] = tempfile.mkdtemp()
-    env.pop("RISSO_HOME", None)
-    env.pop("RISSO_INVOKED_AS", None)
-    env.pop("RISSO_NPM_BRIDGE", None)
-    env.pop("DEEPSEEK_API_KEY", None)
     cwd = tempfile.mkdtemp()
     client = Server(binary, port, cwd, env)
     failures = 0

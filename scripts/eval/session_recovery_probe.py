@@ -31,6 +31,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 PROMPT = "FIMODE=clean remember this"
 
@@ -66,16 +67,12 @@ def main() -> int:
 
     def fresh_env() -> dict:
         home = tempfile.mkdtemp(prefix="orca-session-recovery-")
-        env = dict(os.environ)
+        env = isolated_env()
         env.update({
             "ORCA_HOME": home,
             "ORCA_API_KEY": "session-recovery-probe",
             "ORCA_BASE_URL": f"http://127.0.0.1:{port}",
         })
-        env.pop("RISSO_HOME", None)
-        env.pop("RISSO_INVOKED_AS", None)
-        env.pop("RISSO_NPM_BRIDGE", None)
-        env.pop("DEEPSEEK_API_KEY", None)
         return env
 
     def run_orca(env: dict, *args: str, cwd: str) -> subprocess.CompletedProcess:

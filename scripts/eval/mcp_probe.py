@@ -30,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 SERVER = str(Path(__file__).resolve().parent / "mock_mcp_server.py")
 
@@ -86,12 +87,8 @@ def main() -> int:
             config.append(f"startup_timeout_ms = {settings['startup_timeout_ms']}")
         (Path(home) / "config.toml").write_text("\n".join(config) + "\n", encoding="utf-8")
 
-        env = dict(os.environ)
+        env = isolated_env()
         env.update({"ORCA_HOME": home, "ORCA_API_KEY": "mcp-probe", "ORCA_BASE_URL": f"http://127.0.0.1:{port}"})
-        env.pop("RISSO_HOME", None)
-        env.pop("RISSO_INVOKED_AS", None)
-        env.pop("RISSO_NPM_BRIDGE", None)
-        env.pop("DEEPSEEK_API_KEY", None)
         env["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{env.get('PATH', '')}"
 
         started = time.time()

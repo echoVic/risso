@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from source_home import isolated_env
 
 
 def main() -> int:
@@ -36,12 +37,8 @@ def main() -> int:
         return 2
 
     home = tempfile.mkdtemp(prefix="orca-trust-probe-")
-    env = dict(os.environ)
+    env = isolated_env()
     env["ORCA_HOME"] = home
-    env.pop("RISSO_HOME", None)
-    env.pop("RISSO_INVOKED_AS", None)
-    env.pop("RISSO_NPM_BRIDGE", None)
-    env.pop("DEEPSEEK_API_KEY", None)
 
     failures = 0
 

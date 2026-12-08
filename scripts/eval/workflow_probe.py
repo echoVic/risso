@@ -33,6 +33,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 TWO_PHASE = """export const meta = { name: 'two', description: 'restart probe', phases: ['alpha', 'beta'] };
 const a = await phase('alpha', async () => agent('FIMODE=clean alpha ok'));
@@ -88,16 +89,12 @@ def main() -> int:
     project_workflow.parent.mkdir(parents=True, exist_ok=True)
     project_workflow.write_text(NAMED)
     dead_port = free_port()  # nothing listens here: a deterministic agent failure
-    env = dict(os.environ)
+    env = isolated_env()
     env.update({
         "ORCA_HOME": home,
         "ORCA_API_KEY": "workflow-probe",
         "ORCA_BASE_URL": f"http://127.0.0.1:{port}",
     })
-    env.pop("RISSO_HOME", None)
-    env.pop("RISSO_INVOKED_AS", None)
-    env.pop("RISSO_NPM_BRIDGE", None)
-    env.pop("DEEPSEEK_API_KEY", None)
     # The project workflow only resolves in a trusted workspace.
     subprocess.run([binary, "trust", "add", "--cwd", work], capture_output=True, env=env, cwd=work)
 

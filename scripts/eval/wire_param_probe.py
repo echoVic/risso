@@ -34,6 +34,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 MARKER = "WIREMARKER"
 os.environ["MOCK_WATCH"] = MARKER
@@ -140,11 +141,8 @@ def main() -> int:
     port = free_port()
     provider = mock_provider.serve(port, request_log, "127.0.0.1")
     tmp = tempfile.mkdtemp(prefix="orca-wire-probe-")
-    env = dict(os.environ)
+    env = isolated_env()
     env["ORCA_HOME"] = os.path.join(tmp, "home")
-    env.pop("RISSO_HOME", None)
-    env.pop("RISSO_INVOKED_AS", None)
-    env.pop("RISSO_NPM_BRIDGE", None)
     os.makedirs(env["ORCA_HOME"], exist_ok=True)
     server = Server(binary, port, tmp, env)
 

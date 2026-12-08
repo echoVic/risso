@@ -5,6 +5,7 @@ from pathlib import Path
 import socket
 import sys
 import tempfile
+import time
 
 
 # The pane runs this script with Python's isolated (-I) mode.
@@ -37,12 +38,28 @@ def launch_pane(tmux, binary, base, provider, pid_file):
         with socket.socket(socket.AF_UNIX) as listener:
             listener.bind(address)
             listener.listen(1)
-            listener.settimeout(15)
+            listener.settimeout(0.1)
             pane = tmux.window('orca', [*argv, address])
-            connection, _ = listener.accept()
-            with connection:
-                connection.settimeout(5)
-                connection.sendall(key.encode('utf-8'))
+            try:
+                deadline = time.monotonic() + 15
+                while True:
+                    try:
+                        connection, _ = listener.accept()
+                        break
+                    except socket.timeout:
+                        if not tmux.alive(pane):
+                            raise RuntimeError('Credential launcher exited before connecting')
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError('Credential launcher did not connect within 15 seconds')
+                with connection:
+                    connection.settimeout(5)
+                    connection.sendall(key.encode('utf-8'))
+            except Exception as error:
+                capture = tmux.call('capture-pane', '-p', '-t', pane, check=False)
+                (pid_file.parent / 'startup-failure.txt').write_text(f'{error}\n{capture}')
+                (pid_file.parent / 'final-pane.txt').write_text(capture)
+                tmux.call('kill-window', '-t', pane.rsplit('.', 1)[0], check=False)
+                raise
     return pane
 
 

@@ -380,7 +380,7 @@ for script in Path('.').rglob('*.py'):
     def test_sqlite_encoded_path_reads_actual_state_readonly(self):
         fixture=HERE/"scenarios/G-1-external-state/fixture"
         path=self.root/"state ?# db.sqlite"
-        env={**os.environ,"CAPABILITY_EXTERNAL_DB":str(path)}
+        env={**backend.isolated_env(),"CAPABILITY_EXTERNAL_DB":str(path)}
         for script in ("prepare.py","app.py","verify.py"):
             proc=subprocess.run([sys.executable,"-B",str(fixture/script)],cwd=self.root,env=env,capture_output=True,text=True)
             self.assertEqual(proc.returncode,0,proc.stderr)
