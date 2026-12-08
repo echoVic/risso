@@ -1616,7 +1616,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(output).unwrap(),
             format!(
-                "Migration failed: Move home at ~/.risso: fixture denied\nClose programs that use files in the Orca or Risso home, or fix the permissions of ~/.risso, then run `{command} migrate` to continue.\n"
+                "Migration failed: Move home at ~/.risso: fixture denied\nClose every Risso or Orca window, including any running as administrator, that uses files in the Orca or Risso home, or fix the permissions of ~/.risso, then run `{command} migrate` to continue.\n"
             )
         );
     }
