@@ -31,6 +31,19 @@ const manifestPath = path.join(
   "docs/superpowers/specs/2026-07-28-native-windows-platform-foundation.manifest.json",
 );
 const baseline = JSON.parse(readFileSync(manifestPath, "utf8"));
+const updaterConsoleControl = baseline.foundation_exceptions.find(
+  ([boundaryId]) => boundaryId === "updater-ctrl-c-console-fixture",
+);
+assert.deepEqual(
+  updaterConsoleControl,
+  [
+    "updater-ctrl-c-console-fixture",
+    "crates/orca-runtime/src/update_check.rs",
+    "windows_console_control",
+    6,
+  ],
+  "the updater Ctrl+C harness must review all six console API calls",
+);
 
 assert.throws(
   () => parseManifestText('{"schema_version":'),

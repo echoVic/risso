@@ -723,8 +723,8 @@ async fn call_streaming_async_with_output_budget(
                 };
             }
             if let Some(release_marker) = mock_stream_release_marker(conversation) {
-                // A crashed test cannot release the marker. Normal tests release
-                // it within their much shorter test deadlines.
+                // A crashed test cannot release the marker. Report expiry as a
+                // non-retryable error so the orphan ends at this deadline.
                 return mock_release_marker_response(
                     &release_marker,
                     cancel,
@@ -842,7 +842,7 @@ async fn mock_release_marker_response(
         Ok(false) => (None, Some(STARTED.to_string())),
         Err(_) => (
             Some(ProviderStep::Error(ProviderError::new(
-                ProviderErrorKind::Timeout,
+                ProviderErrorKind::Other,
                 format!(
                     "Mock release-marker stream timed out after {timeout:?} waiting for its marker"
                 ),
@@ -3009,7 +3009,11 @@ mod tests {
         let error = response
             .error()
             .expect("an expired mock release-marker wait must return a timeout error");
-        assert_eq!(error.kind, ProviderErrorKind::Timeout);
+        assert_eq!(error.kind, ProviderErrorKind::Other);
+        assert!(
+            !error.is_retryable(),
+            "an expired mock release-marker wait must not retry the lost marker"
+        );
         assert!(error.message.contains("timed out after 30ms"), "{error}");
         assert_eq!(streamed_error.as_ref(), Some(error));
     }

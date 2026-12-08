@@ -123,7 +123,7 @@
       "updater-ctrl-c-console-fixture",
       "crates/orca-runtime/src/update_check.rs",
       "windows_console_control",
-      5
+      6
     ],
     [
       "termination-signal-console-fixture",

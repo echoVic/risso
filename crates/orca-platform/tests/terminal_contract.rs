@@ -1,9 +1,40 @@
+fn wait_for_output_quiet(
+    bytes_read: &std::sync::atomic::AtomicUsize,
+    expected_output_seen: &std::sync::atomic::AtomicBool,
+    timeout: std::time::Duration,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+
+    const QUIET_WINDOW: Duration = Duration::from_millis(200);
+    let deadline = Instant::now() + timeout;
+    let mut observed = 0;
+    let mut quiet_since = Instant::now();
+    loop {
+        let current = bytes_read.load(Ordering::Acquire);
+        if current != observed {
+            observed = current;
+            quiet_since = Instant::now();
+        }
+        if expected_output_seen.load(Ordering::Acquire)
+            && observed > 0
+            && quiet_since.elapsed() >= QUIET_WINDOW
+        {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[cfg(windows)]
 mod windows {
     use std::io::Read;
     use std::process::Command;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
     use orca_platform::process::ProcessJob;
@@ -17,10 +48,18 @@ mod windows {
         command.args(["/D", "/S", "/C", "echo ORCA_CONPTY_OK"]);
 
         let mut process = spawn_windows_pty(&command, Some(100), Some(30)).unwrap();
-        let (output_bytes, reader) = output_reader(process.reader);
+        let (output_bytes, expected_output_seen, reader) =
+            output_reader(process.reader, Some("ORCA_CONPTY_OK"));
         process.input.resize(120, 40).unwrap();
         let status = wait_for_exit(&mut process.child, "native ConPTY command");
-        wait_for_output_quiet(&output_bytes, "native ConPTY command");
+        assert!(
+            super::wait_for_output_quiet(
+                &output_bytes,
+                &expected_output_seen,
+                Duration::from_secs(30)
+            ),
+            "native ConPTY command did not produce its expected output and become quiet"
+        );
         process.input.close_terminal();
         let output = reader.join().expect("join ConPTY output reader");
         assert!(status.success(), "ConPTY command failed: {status:?}");
@@ -48,7 +87,7 @@ mod windows {
 
         let mut process = spawn_windows_pty(&command, Some(100), Some(30))
             .expect("ConPTY must accept a verbatim drive cwd");
-        let (_, reader) = output_reader(process.reader);
+        let (_, _, reader) = output_reader(process.reader, None);
         let status = wait_for_exit(&mut process.child, "ConPTY verbatim cwd command");
         process.input.close_terminal();
         let output = reader.join().unwrap();
@@ -123,9 +162,17 @@ mod windows {
 
     fn output_reader(
         mut reader: Box<dyn Read + Send>,
-    ) -> (Arc<AtomicUsize>, std::thread::JoinHandle<String>) {
+        expected_output: Option<&str>,
+    ) -> (
+        Arc<AtomicUsize>,
+        Arc<AtomicBool>,
+        std::thread::JoinHandle<String>,
+    ) {
         let bytes_read = Arc::new(AtomicUsize::new(0));
         let observed = Arc::clone(&bytes_read);
+        let expected_output_seen = Arc::new(AtomicBool::new(false));
+        let expected_seen = Arc::clone(&expected_output_seen);
+        let expected_output = expected_output.map(|text| text.as_bytes().to_vec());
         let handle = std::thread::spawn(move || {
             let mut bytes = Vec::new();
             let mut buffer = [0_u8; 1024];
@@ -135,6 +182,14 @@ mod windows {
                     Ok(count) => {
                         bytes.extend_from_slice(&buffer[..count]);
                         observed.fetch_add(count, Ordering::Release);
+                        if let Some(expected_output) = &expected_output
+                            && !expected_output.is_empty()
+                            && bytes
+                                .windows(expected_output.len())
+                                .any(|window| window == expected_output)
+                        {
+                            expected_seen.store(true, Ordering::Release);
+                        }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(error) => panic!("read ConPTY output: {error}"),
@@ -142,27 +197,30 @@ mod windows {
             }
             String::from_utf8_lossy(&bytes).into_owned()
         });
-        (bytes_read, handle)
+        (bytes_read, expected_output_seen, handle)
     }
+}
 
-    fn wait_for_output_quiet(bytes_read: &AtomicUsize, label: &str) {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut observed = 0;
-        let mut quiet_since = Instant::now();
-        loop {
-            let current = bytes_read.load(Ordering::Acquire);
-            if current != observed {
-                observed = current;
-                quiet_since = Instant::now();
-            }
-            if observed > 0 && quiet_since.elapsed() >= Duration::from_millis(200) {
-                return;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "{label} produced no ConPTY output before the drain deadline"
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
+#[test]
+fn conpty_output_quiet_window_waits_for_expected_marker() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let bytes_read = std::sync::Arc::new(AtomicUsize::new(1));
+    let expected_output_seen = std::sync::Arc::new(AtomicBool::new(false));
+    let delayed_bytes = std::sync::Arc::clone(&bytes_read);
+    let delayed_seen = std::sync::Arc::clone(&expected_output_seen);
+    let delayed_output = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        delayed_bytes.fetch_add(1, Ordering::Release);
+        delayed_seen.store(true, Ordering::Release);
+    });
+    let completed =
+        wait_for_output_quiet(&bytes_read, &expected_output_seen, Duration::from_secs(1));
+    let expected_seen_before_wait_completed = expected_output_seen.load(Ordering::Acquire);
+    delayed_output.join().unwrap();
+    assert!(
+        completed && expected_seen_before_wait_completed,
+        "the quiet window ended before the expected ConPTY output arrived"
+    );
 }

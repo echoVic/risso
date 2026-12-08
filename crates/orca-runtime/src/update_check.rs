@@ -848,6 +848,15 @@ mod tests {
                 "Ctrl+C harness could not allocate a private console: {}",
                 std::io::Error::last_os_error()
             );
+            // Clear an inherited Ctrl+C-ignore attribute before launching the
+            // PowerShell control and updater.
+            // SAFETY: The null-handler form applies to this process's console.
+            assert_ne!(
+                unsafe { SetConsoleCtrlHandler(None, 0) },
+                0,
+                "Ctrl+C harness could not enable console Ctrl+C handling: {}",
+                std::io::Error::last_os_error()
+            );
             // SAFETY: The callback is static and does no work on the console thread.
             assert_ne!(
                 unsafe { SetConsoleCtrlHandler(Some(ignore_ctrl_c), 1) },
