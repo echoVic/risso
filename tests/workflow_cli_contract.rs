@@ -284,21 +284,87 @@ fn workflow_run_returns_before_slow_workflow_completes() {
     );
 }
 
+struct WorkflowReleaseMarker<'a>(&'a mut tempfile::TempDir);
+
+impl WorkflowReleaseMarker<'_> {
+    fn path(&self) -> &std::path::Path {
+        self.0.path()
+    }
+
+    fn marker_path(&self) -> std::path::PathBuf {
+        self.path().join("release")
+    }
+}
+
+impl Drop for WorkflowReleaseMarker<'_> {
+    fn drop(&mut self) {
+        if fs::write(self.marker_path(), b"release").is_ok() && thread::panicking() {
+            // Keep the marker visible to a detached worker after unwinding.
+            self.0.disable_cleanup(true);
+        }
+    }
+}
+
+#[test]
+fn workflow_release_marker_survives_test_unwind() {
+    let mut temp = tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let panic = std::panic::catch_unwind(move || {
+        let _release = WorkflowReleaseMarker(&mut temp);
+        panic!("simulate failure before workflow stop");
+    });
+    assert!(panic.is_err());
+    let marker = fs::read(root.join("release"));
+    if root.exists() {
+        fs::remove_dir_all(root).unwrap();
+    }
+    assert_eq!(
+        marker.expect("release marker must outlive the panicking test"),
+        b"release"
+    );
+}
+
 #[test]
 fn workflow_stop_requests_real_background_stop() {
-    let temp = tempdir().unwrap();
-    let home = temp.path().join("home");
-    let script = temp.path().join("stoppable.js");
-    // The first model call is deterministically slow via the mock provider's
-    // in-provider delay, so the run is reliably active when we request the stop.
+    let mut temp = tempdir().unwrap();
+    let release = WorkflowReleaseMarker(&mut temp);
+    let root = release.path();
+    let home = root.join("home");
+    let script = root.join("stoppable.js");
+    // Keep the first mock model call running until the stop request cancels it.
+    let marker_prompt = format!(
+        "mock_stream_release_marker {}",
+        release.marker_path().display()
+    );
+    let marker_prompt = serde_json::to_string(&marker_prompt).unwrap();
     fs::write(
         &script,
-        "export const meta = { name: 'stoppable', description: 'Stoppable workflow', phases: [] };\nawait agent('mock_stream_delay_ms 6000');\nexport default await agent('second');",
+        format!("export const meta = {{ name: 'stoppable', description: 'Stoppable workflow', phases: [] }};\nawait agent({marker_prompt});\nexport default await agent('second');"),
     )
     .unwrap();
 
+    // This writer is intentionally outside the CLI's three standard handles.
+    // std's Windows launcher passes it to the CLI alongside its captured stdout.
+    #[cfg(windows)]
+    let (extra_read, extra_write) = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        let (read, write) = std::io::pipe().unwrap();
+        assert_ne!(
+            unsafe {
+                SetHandleInformation(
+                    write.as_raw_handle(),
+                    HANDLE_FLAG_INHERIT,
+                    HANDLE_FLAG_INHERIT,
+                )
+            },
+            0
+        );
+        (read, write)
+    };
+
     let run = Command::new(env!("CARGO_BIN_EXE_risso"))
-        .current_dir(temp.path())
+        .current_dir(root)
         .env("ORCA_HOME", &home)
         .env_remove("RISSO_HOME")
         .env_remove("RISSO_INVOKED_AS")
@@ -320,10 +386,42 @@ fn workflow_stop_requests_real_background_stop() {
 
     // Poll until the run is active so the stop request provably lands on a live
     // task while the first model call is still streaming.
-    wait_until_active(temp.path(), Some(&home), task_id);
+    wait_until_active(root, Some(&home), task_id);
+
+    #[cfg(windows)]
+    let extra_eof = {
+        drop(extra_write);
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let result = unsafe {
+                PeekNamedPipe(
+                    extra_read.as_raw_handle(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if result == 0 {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(ERROR_BROKEN_PIPE as i32)
+                );
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
 
     let stop = Command::new(env!("CARGO_BIN_EXE_risso"))
-        .current_dir(temp.path())
+        .current_dir(root)
         .env("ORCA_HOME", &home)
         .env_remove("RISSO_HOME")
         .env_remove("RISSO_INVOKED_AS")
@@ -337,16 +435,21 @@ fn workflow_stop_requests_real_background_stop() {
         Some(0),
         "stop failed: stderr={} show={}",
         String::from_utf8_lossy(&stop.stderr),
-        workflow_show(temp.path(), Some(&home), task_id)
+        workflow_show(root, Some(&home), task_id)
     );
     let stop_value: Value = serde_json::from_slice(&stop.stdout).unwrap();
     assert_eq!(stop_value["status"], "stop_requested");
     assert_eq!(stop_value["taskId"], task_id);
     assert_eq!(stop_value["runId"], run_id);
 
-    wait_for_workflow_terminal_status(temp.path(), Some(&home), task_id);
-    let stopped = workflow_show(temp.path(), Some(&home), task_id);
+    wait_for_workflow_terminal_status(root, Some(&home), task_id);
+    let stopped = workflow_show(root, Some(&home), task_id);
     assert_eq!(stopped["status"], "stopped");
+    #[cfg(windows)]
+    assert!(
+        extra_eof,
+        "running workflow worker retained an unlisted pipe writer"
+    );
 }
 
 #[test]

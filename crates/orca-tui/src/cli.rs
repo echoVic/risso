@@ -200,7 +200,9 @@ fn run_upgrade_command(action: &UpdateAction) -> i32 {
             0
         }
         UpdateRunOutcome::Started => {
-            println!("Upgrade started. Risso will be replaced after this process exits.");
+            println!(
+                "Upgrade started. The installer will finish after Risso exits and print its result in this window."
+            );
             0
         }
         UpdateRunOutcome::Failed(code) => {

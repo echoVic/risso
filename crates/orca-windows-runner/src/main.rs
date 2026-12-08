@@ -135,7 +135,7 @@ fn launch(request: LaunchRequest) -> LaunchResponse {
 #[cfg(windows)]
 fn launch_with_input(request: LaunchRequest, input: &mut impl io::Read) -> LaunchResponse {
     use std::path::Path;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     use std::thread;
 
     let invalid = |message: String| LaunchResponse {
@@ -170,17 +170,15 @@ fn launch_with_input(request: LaunchRequest, input: &mut impl io::Read) -> Launc
         return invalid("runner request contains a NUL character".to_string());
     }
 
+    use orca_platform::process::{ProcessJob, ProcessStdio};
+
     let mut command = Command::new(program);
-    command
-        .args(&request.args)
-        .current_dir(cwd)
-        .stdin(if request.forward_stdin {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(&request.args).current_dir(cwd);
+    let stdin = if request.forward_stdin {
+        ProcessStdio::Pipe
+    } else {
+        ProcessStdio::Null
+    };
     for (key, value) in request.env {
         match value {
             Some(value) => {
@@ -191,12 +189,11 @@ fn launch_with_input(request: LaunchRequest, input: &mut impl io::Read) -> Launc
             }
         }
     }
-    let spawned = match request.job_name.as_deref() {
-        Some(name) => {
-            orca_platform::process::ProcessJob::spawn_named_or_inherited(&mut command, name)
-        }
-        None => orca_platform::process::ProcessJob::spawn_unnamed_runner_child(&mut command),
-    };
+    let spawned = ProcessJob::spawn_scoped_worker(
+        &command,
+        [stdin, ProcessStdio::Pipe, ProcessStdio::Pipe],
+        request.job_name.as_deref(),
+    );
     let (mut child, process_job) = match spawned {
         Ok(value) => value,
         Err(error) => return invalid(format!("runner failed to spawn child: {error}")),

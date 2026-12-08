@@ -3692,7 +3692,9 @@ fn reconstruct_screen(output: &[u8]) -> String {
     let text = String::from_utf8_lossy(output);
     let mut grid: BTreeMap<(usize, usize), char> = BTreeMap::new();
     let (mut row, mut col) = (1usize, 1usize);
-    let mut main_screen = None;
+    let mut inactive = BTreeMap::new();
+    let mut alternate = None;
+    let mut saved_cursor = None;
     let bytes: Vec<char> = text.chars().collect();
     let mut i = 0;
     while i < bytes.len() {
@@ -3734,14 +3736,27 @@ fn reconstruct_screen(output: &[u8]) -> String {
                             .max(1);
                     }
                     'h' if matches!(params.as_str(), "?47" | "?1047" | "?1049")
-                        && main_screen.is_none() =>
+                        && alternate != Some(true) =>
                     {
-                        main_screen = Some((std::mem::take(&mut grid), row, col));
-                        (row, col) = (1, 1);
+                        std::mem::swap(&mut grid, &mut inactive);
+                        alternate = Some(true);
+                        if params == "?1049" {
+                            saved_cursor = Some((row, col));
+                            grid.clear();
+                        }
                     }
-                    'l' if matches!(params.as_str(), "?47" | "?1047" | "?1049") => {
-                        if let Some((saved, saved_row, saved_col)) = main_screen.take() {
-                            (grid, row, col) = (saved, saved_row, saved_col);
+                    'l' if matches!(params.as_str(), "?47" | "?1047" | "?1049")
+                        && alternate != Some(false) =>
+                    {
+                        if params == "?1047" {
+                            grid.clear();
+                        }
+                        std::mem::swap(&mut grid, &mut inactive);
+                        alternate = Some(false);
+                        if params == "?1049"
+                            && let Some(cursor) = saved_cursor.take()
+                        {
+                            (row, col) = cursor;
                         }
                     }
                     'J' if params == "2" => grid.clear(),
@@ -3784,13 +3799,33 @@ fn reconstruct_screen(output: &[u8]) -> String {
 
 #[test]
 fn screen_reconstruction_preserves_main_across_alternate_screen_switches() {
+    assert_eq!(
+        reconstruct_screen(b"main\x1b[2;3H\x1b[?1049heditor"),
+        "\n  editor"
+    );
+    assert_eq!(
+        reconstruct_screen(b"main\x1b[2;3H\x1b[?1049heditor\x1b[4;1H\x1b[?1049lrestored"),
+        "main\n  restored"
+    );
+    for mode in [47, 1047] {
+        let bytes = format!("main\x1b[2;3H\x1b[?{mode}heditor\x1b[3;2H\x1b[?{mode}lrestored");
+        assert_eq!(reconstruct_screen(bytes.as_bytes()), "main\n\n restored");
+    }
+    assert_eq!(
+        reconstruct_screen(b"\x1b[?47hscratch\x1b[?47l\x1b[?47h"),
+        "scratch"
+    );
+    assert_eq!(
+        reconstruct_screen(b"\x1b[?1047hscratch\x1b[?1047l\x1b[?47h"),
+        ""
+    );
+    assert_eq!(
+        reconstruct_screen(b"\x1b[?47hscratch\x1b[?47l\x1b[?1049h"),
+        ""
+    );
     for mode in [47, 1047, 1049] {
-        let mut bytes = format!("main\x1b[?{mode}h");
+        let bytes = format!("editor\x1b[?{mode}l");
         assert_eq!(reconstruct_screen(bytes.as_bytes()), "");
-        bytes.push_str("editor\x1b[2;1Hscratch");
-        assert_eq!(reconstruct_screen(bytes.as_bytes()), "editor\nscratch");
-        bytes.push_str(&format!("\x1b[?{mode}l restored"));
-        assert_eq!(reconstruct_screen(bytes.as_bytes()), "main restored");
     }
 }
 
@@ -4029,10 +4064,6 @@ fn tui_review_o_opens_the_editor_and_returns() {
         "EDITOR READY",
         "editor owns the terminal",
     );
-    // The reconstructed screen still contains Review's pre-editor heading.
-    // Start with fresh PTY output so the repaint proves the handoff finished.
-    process.drain_output(&mut output);
-    output.clear();
     process.write(b"input for editor\r").unwrap();
     assert_screen_shows(
         &process,
@@ -4061,6 +4092,12 @@ fn tui_review_returns_from_the_editor_after_a_focus_report() {
     else {
         return;
     };
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "← Overview · Review",
+        "Review before editor",
+    );
     process.write(b"o\x1b[I").unwrap();
     assert_screen_shows(
         &process,
@@ -4068,8 +4105,10 @@ fn tui_review_returns_from_the_editor_after_a_focus_report() {
         "EDITOR READY",
         "editor owns the terminal",
     );
-    process.drain_output(&mut output);
-    output.clear();
+    assert!(
+        !reconstruct_screen(&output).contains("← Overview · Review"),
+        "the editor's main screen still shows stale Review content",
+    );
     process.write(b"\r").unwrap();
     assert_screen_shows(
         &process,

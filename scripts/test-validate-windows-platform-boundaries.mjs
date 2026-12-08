@@ -31,6 +31,19 @@ const manifestPath = path.join(
   "docs/superpowers/specs/2026-07-28-native-windows-platform-foundation.manifest.json",
 );
 const baseline = JSON.parse(readFileSync(manifestPath, "utf8"));
+const updaterConsoleControl = baseline.foundation_exceptions.find(
+  ([boundaryId]) => boundaryId === "updater-ctrl-c-console-fixture",
+);
+assert.deepEqual(
+  updaterConsoleControl,
+  [
+    "updater-ctrl-c-console-fixture",
+    "crates/orca-runtime/src/update_check.rs",
+    "windows_console_control",
+    6,
+  ],
+  "the updater Ctrl+C harness must review all six console API calls",
+);
 
 assert.throws(
   () => parseManifestText('{"schema_version":'),
@@ -390,6 +403,9 @@ const atomicJobSpawnContracts = [
   ["crates/orca-mcp/src/transport/stdio.rs", "launch_user_trusted("],
   ["crates/orca-runtime/src/hooks.rs", "launch_user_trusted("],
   ["crates/orca-runtime/src/subagent_async_worker.rs", "launch_user_trusted("],
+  ["crates/orca-runtime/src/subagent_async_worker.rs", "launch_user_trusted_worker("],
+  ["crates/orca-runtime/src/update_check.rs", "launch_user_trusted_detached("],
+  ["crates/orca-runtime/src/workflow/command.rs", "launch_user_trusted_detached("],
   ["crates/orca-runtime/src/workflow/host.rs", "launch_user_trusted("],
   ["crates/orca-runtime/src/shell_session.rs", "broker.launch(process, capability)"],
   [
@@ -469,16 +485,42 @@ assert.ok(
   "process waiters must receive the Job lease created at spawn time",
 );
 
+const nativeSpawnSource = readFileSync(
+  path.join(repoRoot, "crates/orca-platform/src/process/windows_spawn.rs"),
+  "utf8",
+);
+for (const marker of ["PROC_THREAD_ATTRIBUTE_HANDLE_LIST", "PROC_THREAD_ATTRIBUTE_JOB_LIST"]) {
+  assert.ok(nativeSpawnSource.includes(marker), `shared Windows attributes must contain ${marker}`);
+}
+assert.ok(
+  nativeSpawnSource.indexOf("AssignProcessToJobObject(job, info.hProcess)") <
+    nativeSpawnSource.indexOf("ResumeThread(thread.as_raw_handle())"),
+  "a restricted Windows child must enter its Job Object before resuming",
+);
 const terminalSource = readFileSync(
   path.join(repoRoot, "crates/orca-platform/src/terminal.rs"),
   "utf8",
+);
+for (const relativePath of [
+  "crates/orca-platform/src/terminal.rs",
+  "crates/orca-windows-sandbox/src/spawn.rs",
+]) {
+  assert.match(
+    readNormalizedSource(relativePath),
+    /let result = \{\s+let _spawn = lock_windows_spawn\(\);\s+unsafe \{\s*\(api\.create\)\(/,
+    `${relativePath} must hold the Windows spawn lock while CreatePseudoConsole starts conhost`,
+  );
+}
+assert.match(
+  terminalSource,
+  /get_current_dir\(\)\s*\.map\(windows_launch_current_dir\)/,
+  "Windows ConPTY must pass its working directory through the shared Win32 normalization",
 );
 assert.ok(
   !terminalSource.includes("portable_pty"),
   "Windows ConPTY ownership must not use a spawn-before-Job abstraction",
 );
 for (const marker of [
-  "PROC_THREAD_ATTRIBUTE_JOB_LIST",
   "ProcessJob::create_unassigned(job_name)",
   "attributes.set_job(process_job.raw_handle())",
   "STARTF_USESTDHANDLES",
@@ -536,7 +578,7 @@ assert.ok(
   runnerSource.includes("native_runner_launches_absolute_windows_program"),
   "Windows runner must include a real native execution contract",
 );
-for (const marker of ["forward_stdin", "MAX_FORWARDED_STDIN_BYTES", "spawn_named_or_inherited"]) {
+for (const marker of ["forward_stdin", "MAX_FORWARDED_STDIN_BYTES", "spawn_scoped_worker"]) {
   assert.ok(
     runnerSource.includes(marker),
     `Windows runner must enforce its bounded stdin/job contract: ${marker}`,

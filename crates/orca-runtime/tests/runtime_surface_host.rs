@@ -1653,11 +1653,7 @@ fn cold_owner_takeover_reconciles_crashed_workflow_task_and_operation() {
     )
     .expect("trusted workflow workspace");
     let fixture_output = home.path().join("workflow-crash-fixture.json");
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .arg("--exact")
-        .arg("typed_workflow_crash_fixture")
-        .arg("--nocapture")
-        .env("ORCA_WORKFLOW_CRASH_FIXTURE", "1")
+    let status = workflow_crash_fixture_command()
         .env("ORCA_HOME", home.path())
         .env(test_home_guard::FIXTURE_HOME, home.path())
         .env("ORCA_WORKFLOW_CRASH_HOME", home.path())
@@ -1752,11 +1748,7 @@ fn cold_owner_takeover_settles_workflow_when_task_exists_but_run_state_is_missin
     )
     .expect("trusted workflow workspace");
     let fixture_output = home.path().join("workflow-missing-state-fixture.json");
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .arg("--exact")
-        .arg("typed_workflow_crash_fixture")
-        .arg("--nocapture")
-        .env("ORCA_WORKFLOW_CRASH_FIXTURE", "1")
+    let status = workflow_crash_fixture_command()
         .env("ORCA_HOME", home.path())
         .env(test_home_guard::FIXTURE_HOME, home.path())
         .env("ORCA_WORKFLOW_CRASH_HOME", home.path())
@@ -1874,11 +1866,7 @@ fn cold_owner_takeover_preserves_durable_workflow_success_before_projection() {
         .path()
         .join("workflow-completed-before-projection.json");
     let mut fixture = HeldFixture(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg("typed_workflow_crash_fixture")
-            .arg("--nocapture")
-            .env("ORCA_WORKFLOW_CRASH_FIXTURE", "1")
+        workflow_crash_fixture_command()
             .env("ORCA_WORKFLOW_HOLD_FIXTURE", "1")
             .env("ORCA_HOME", home.path())
             .env(test_home_guard::FIXTURE_HOME, home.path())
@@ -2021,11 +2009,7 @@ fn workflow_launch_replay_uses_surface_identity_when_activation_store_is_missing
     .expect("trusted workflow workspace");
     let fixture_output = home.path().join("workflow-launch-surface-identity.json");
     let mut fixture = HeldFixture(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg("typed_workflow_crash_fixture")
-            .arg("--nocapture")
-            .env("ORCA_WORKFLOW_CRASH_FIXTURE", "1")
+        workflow_crash_fixture_command()
             .env("ORCA_WORKFLOW_HOLD_FIXTURE", "1")
             .env("ORCA_HOME", home.path())
             .env(test_home_guard::FIXTURE_HOME, home.path())
@@ -2126,6 +2110,17 @@ fn workflow_launch_replay_uses_surface_identity_when_activation_store_is_missing
                 && value.operation_id == Some(operation_id)
     ));
     host.shutdown().expect("shutdown takeover host");
+}
+
+fn workflow_crash_fixture_command() -> Command {
+    // Keep the fixture's diagnostics on its explicit stdio. On Windows the
+    // test's original capture handles must not also enter as extra handles.
+    orca_platform::process::clear_current_process_std_handle_inheritance();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "typed_workflow_crash_fixture", "--nocapture"])
+        .env("ORCA_WORKFLOW_CRASH_FIXTURE", "1");
+    command
 }
 
 #[test]

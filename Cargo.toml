@@ -101,4 +101,5 @@ uuid = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 orca-windows-sandbox = { path = "crates/orca-windows-sandbox" }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Pipes"] }
 # release v0.6.0

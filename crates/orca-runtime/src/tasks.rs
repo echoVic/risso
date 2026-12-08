@@ -4,6 +4,7 @@ use std::fs;
 use std::io;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+#[cfg(any(not(windows), test))]
 use std::process::Child;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1552,9 +1553,69 @@ impl TaskControl {
     }
 }
 
+#[cfg(not(windows))]
+type WorkerChild = Child;
+
+#[cfg(windows)]
+#[derive(Debug)]
+pub(crate) enum WorkerChild {
+    #[cfg(test)]
+    Fixture(Child),
+    Native(orca_platform::process::ScopedChild),
+}
+
+#[cfg(windows)]
+impl From<orca_platform::process::ScopedChild> for WorkerChild {
+    fn from(child: orca_platform::process::ScopedChild) -> Self {
+        Self::Native(child)
+    }
+}
+
+#[cfg(all(windows, test))]
+impl From<Child> for WorkerChild {
+    fn from(child: Child) -> Self {
+        Self::Fixture(child)
+    }
+}
+
+#[cfg(windows)]
+impl WorkerChild {
+    fn id(&self) -> u32 {
+        match self {
+            #[cfg(test)]
+            Self::Fixture(child) => child.id(),
+            Self::Native(child) => child.id(),
+        }
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match self {
+            #[cfg(test)]
+            Self::Fixture(child) => child.wait(),
+            Self::Native(child) => child.wait(),
+        }
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self {
+            #[cfg(test)]
+            Self::Fixture(child) => child.try_wait(),
+            Self::Native(child) => child.try_wait(),
+        }
+    }
+
+    fn kill(&mut self) -> std::io::Result<()> {
+        match self {
+            #[cfg(test)]
+            Self::Fixture(child) => child.kill(),
+            Self::Native(child) => child.kill(),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct OwnedWorker {
-    child: Child,
+    child: WorkerChild,
     process_job: ProcessJob,
 }
 
@@ -5436,9 +5497,10 @@ impl TaskRegistry {
     pub(crate) fn adopt_subagent_worker_with_job(
         &self,
         id: &str,
-        child: Child,
+        child: impl Into<WorkerChild>,
         process_job: ProcessJob,
     ) -> Result<(), String> {
+        let child = child.into();
         let pid = child.id();
         let mut owned_worker = Some(OwnedWorker { child, process_job });
         let worker = self
@@ -7439,7 +7501,10 @@ fn task_summary(record: &TaskRecord) -> BackgroundTaskSummary {
 
 fn terminate_worker(worker: &mut OwnedWorker) {
     let _ = worker.process_job.terminate(137);
+    #[cfg(not(windows))]
     orca_tools::process::kill_child_tree(&mut worker.child);
+    #[cfg(windows)]
+    let _ = worker.child.kill();
 }
 
 /// How long a stop waits for a launching worker to be handed over.
@@ -11538,7 +11603,7 @@ while :; do :; done
             .unwrap();
         let child = Command::new("sh")
             .arg("-c")
-            .arg("sleep 5")
+            .arg("exec sleep 5")
             .spawn()
             .expect("spawn late worker");
 

@@ -1,6 +1,18 @@
+#[cfg(windows)]
+mod windows_spawn;
+#[cfg(windows)]
+pub use windows_spawn::windows_launch_current_dir;
+#[cfg(windows)]
+pub use windows_spawn::{
+    DetachedProcessOptions, ProcessAttributeList, ProcessStdio, ScopedChild, batch_command_line,
+    lock_windows_spawn,
+};
+#[cfg(any(windows, test))]
+mod windows_current_dir;
+
 use std::io::{self, Read};
 use std::process::{Child, Command};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Owns the operating-system process-tree boundary for one spawned child.
 /// Windows uses a Job Object with kill-on-close; other hosts keep this API as
@@ -70,9 +82,44 @@ impl ProcessJob {
     /// Spawns a child in a Windows Job Object whose lifetime is managed by the
     /// child owner rather than by this handle. This is reserved for explicitly
     /// detached user-trusted workers that must outlive their launcher process.
+    #[cfg(not(windows))]
     pub fn spawn_detached(command: &mut Command) -> io::Result<(Child, Self)> {
         let (child, platform) = platform::ProcessJob::spawn_detached(command)?;
         Ok((child, Self { platform }))
+    }
+
+    /// Launches a detached job with only the configured standard streams inherited.
+    #[cfg(windows)]
+    pub fn spawn_detached(
+        command: &Command,
+        options: impl Into<DetachedProcessOptions>,
+    ) -> io::Result<(ScopedChild, Self)> {
+        let job = Self::create_unassigned_detached(None)?;
+        let child = windows_spawn::spawn(command, options.into(), Some(job.raw_handle()))?;
+        Ok((child, job))
+    }
+
+    /// The Windows runner and its worker share this named lifetime boundary.
+    #[cfg(windows)]
+    pub fn spawn_scoped_worker(
+        command: &Command,
+        streams: [ProcessStdio; 3],
+        name: Option<&str>,
+    ) -> io::Result<(ScopedChild, Self)> {
+        if let Some(name) = name {
+            match Self::open_named(name) {
+                Ok(job) if job.platform.contains_current_process()? => {
+                    let child = windows_spawn::spawn(command, streams.into(), None)?;
+                    return Ok((child, job));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        let job = Self::create_unassigned(name)?;
+        let child = windows_spawn::spawn(command, streams.into(), Some(job.raw_handle()))?;
+        Ok((child, job))
     }
 
     /// Spawns into an existing named Windows Job when the current process is
@@ -133,11 +180,30 @@ impl ProcessJob {
     }
 }
 
-/// Prevents subsequently spawned background children from inheriting the
-/// current process's existing standard handles. The handles remain open and
-/// usable by this process.
-pub fn clear_current_process_std_handle_inheritance() -> io::Result<()> {
-    platform::clear_current_process_std_handle_inheritance()
+/// Clears inheritance on the current standard handles where possible. Explicit
+/// `Stdio::inherit()` still works by duplicating the handle for the child.
+/// A Windows process snapshot can enumerate other handles, but it cannot tell
+/// which ones the parent meant to pass through. Long-lived launches use explicit
+/// handle lists instead of modifying those handles.
+pub fn clear_current_process_std_handle_inheritance() {
+    #[cfg(windows)]
+    platform::clear_current_process_std_handle_inheritance();
+}
+
+#[derive(Clone, Copy, Default)]
+pub enum WindowsProcessGroup {
+    #[default]
+    Inherit,
+    New,
+}
+
+impl WindowsProcessGroup {
+    pub const fn creation_flags(self) -> u32 {
+        match self {
+            Self::Inherit => 0,
+            Self::New => 0x0000_0200, // CREATE_NEW_PROCESS_GROUP
+        }
+    }
 }
 
 /// Environment variables that hold a credential Orca itself runs with: the
@@ -234,7 +300,7 @@ pub fn read_child_pipe_interruptibly<R: Read>(
     stop: &AtomicBool,
     buffer: &mut [u8],
 ) -> io::Result<usize> {
-    platform::read_child_pipe_interruptibly(reader, stop, buffer)
+    platform::read_child_pipe_until(reader, || Ok(stop.load(Ordering::Acquire)), buffer)
 }
 
 /// Reads a captured child pipe without making cancellation depend on a
@@ -245,14 +311,57 @@ pub fn read_child_pipe_interruptibly<R: Read + std::os::windows::io::AsRawHandle
     stop: &AtomicBool,
     buffer: &mut [u8],
 ) -> io::Result<usize> {
-    platform::read_child_pipe_interruptibly(reader, stop, buffer)
+    platform::read_child_pipe_until(reader, || Ok(stop.load(Ordering::Acquire)), buffer)
+}
+
+/// Read the first line, draining buffered bytes once the writer process exits.
+/// An unrelated writer may still have the pipe open after that exit. On Unix
+/// the pipe's original status flags are restored before returning.
+pub fn read_child_pipe_line(
+    #[cfg(not(windows))] reader: &mut (impl Read + std::os::fd::AsFd),
+    #[cfg(windows)] reader: &mut (impl Read + std::os::windows::io::AsRawHandle),
+    mut exited: impl FnMut() -> io::Result<bool>,
+) -> io::Result<String> {
+    #[cfg(not(windows))]
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+
+    #[cfg(not(windows))]
+    let original_flags = {
+        let flags = fcntl_getfl(&*reader)?;
+        fcntl_setfl(&*reader, flags | OFlags::NONBLOCK)?;
+        flags
+    };
+    let result = (|| {
+        let mut line = Vec::new();
+        let mut buffer = [0; 4096];
+        loop {
+            let count = platform::read_child_pipe_until(reader, &mut exited, &mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            let bytes = &buffer[..count];
+            if let Some(newline) = bytes.iter().position(|&byte| byte == b'\n') {
+                line.extend_from_slice(&bytes[..=newline]);
+                break;
+            }
+            line.extend_from_slice(bytes);
+        }
+        String::from_utf8(line).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    })();
+    #[cfg(not(windows))]
+    {
+        let restored = fcntl_setfl(&*reader, original_flags);
+        if result.is_ok() {
+            restored?;
+        }
+    }
+    result
 }
 
 #[cfg(not(windows))]
 mod platform {
     use std::io::{self, Read};
     use std::process::{Child, Command, Stdio};
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::Duration;
 
@@ -260,10 +369,6 @@ mod platform {
     pub(super) struct ProcessJob {
         #[cfg(unix)]
         group: u32,
-    }
-
-    pub(super) fn clear_current_process_std_handle_inheritance() -> io::Result<()> {
-        Ok(())
     }
 
     pub(super) fn detach_current_process_stdout() -> io::Result<()> {
@@ -303,18 +408,23 @@ mod platform {
         Ok(())
     }
 
-    pub(super) fn read_child_pipe_interruptibly<R: Read>(
+    pub(super) fn read_child_pipe_until<R: Read>(
         reader: &mut R,
-        stop: &AtomicBool,
+        mut should_stop: impl FnMut() -> io::Result<bool>,
         buffer: &mut [u8],
     ) -> io::Result<usize> {
+        let mut stopping = false;
         loop {
             match reader.read(buffer) {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if stop.load(Ordering::Acquire) {
+                    if stopping {
                         return Ok(0);
                     }
-                    thread::sleep(Duration::from_millis(10));
+                    // The worker can write between the empty read and exit observation.
+                    stopping = should_stop()?;
+                    if !stopping {
+                        thread::sleep(Duration::from_millis(10));
+                    }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 result => return result,
@@ -408,7 +518,6 @@ mod platform {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::process::{Child, Command};
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::thread;
     use std::time::Duration;
 
@@ -447,7 +556,7 @@ mod platform {
     // threads without transferring any borrowed memory.
     unsafe impl Send for ProcessJob {}
 
-    pub(super) fn clear_current_process_std_handle_inheritance() -> io::Result<()> {
+    pub(super) fn clear_current_process_std_handle_inheritance() {
         for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
             let handle = unsafe { GetStdHandle(id) };
             if handle.is_null() || handle == INVALID_HANDLE_VALUE {
@@ -455,16 +564,12 @@ mod platform {
             }
 
             let mut flags = 0;
-            if unsafe { GetHandleInformation(handle, &mut flags) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if flags & HANDLE_FLAG_INHERIT != 0
-                && unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0
+            if unsafe { GetHandleInformation(handle, &mut flags) } != 0
+                && flags & HANDLE_FLAG_INHERIT != 0
             {
-                return Err(io::Error::last_os_error());
+                unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
             }
         }
-        Ok(())
     }
 
     pub(super) fn detach_current_process_stdout() -> io::Result<()> {
@@ -536,14 +641,15 @@ mod platform {
         }
     }
 
-    pub(super) fn read_child_pipe_interruptibly<R: io::Read + AsRawHandle>(
+    pub(super) fn read_child_pipe_until<R: io::Read + AsRawHandle>(
         reader: &mut R,
-        stop: &AtomicBool,
+        mut should_stop: impl FnMut() -> io::Result<bool>,
         buffer: &mut [u8],
     ) -> io::Result<usize> {
         if buffer.is_empty() {
             return Ok(0);
         }
+        let mut stopping = false;
         loop {
             let mut available = 0_u32;
             let peeked = unsafe {
@@ -570,10 +676,14 @@ mod platform {
                 return Err(error);
             }
             if available == 0 {
-                if stop.load(Ordering::Acquire) {
+                if stopping {
                     return Ok(0);
                 }
-                thread::sleep(Duration::from_millis(10));
+                // Peek again after observing exit to drain any final write.
+                stopping = should_stop()?;
+                if !stopping {
+                    thread::sleep(Duration::from_millis(10));
+                }
                 continue;
             }
 
@@ -593,10 +703,6 @@ mod platform {
             Self::spawn_with_lifetime(command, name, true, 0)
         }
 
-        pub(super) fn spawn_detached(command: &mut Command) -> io::Result<(Child, Self)> {
-            Self::spawn_with_lifetime(command, None, false, 0)
-        }
-
         pub(super) fn spawn_without_terminal(command: &mut Command) -> io::Result<(Child, Self)> {
             Self::spawn_with_lifetime(command, None, true, CREATE_NO_WINDOW)
         }
@@ -613,7 +719,7 @@ mod platform {
         ) -> io::Result<(Child, Self)> {
             let job = Self::create_with_lifetime(name, kill_on_close)?;
             command.creation_flags(CREATE_SUSPENDED | flags);
-            let mut child = command.spawn()?;
+            let mut child = spawn_std(command)?;
             let process = child.as_raw_handle().cast();
 
             if unsafe { AssignProcessToJobObject(job.handle, process) } == 0 {
@@ -634,7 +740,7 @@ mod platform {
             name: &str,
         ) -> io::Result<(Child, Self)> {
             match Self::open_named(name) {
-                Ok(job) if job.contains_current_process()? => Ok((command.spawn()?, job)),
+                Ok(job) if job.contains_current_process()? => Ok((spawn_std(command)?, job)),
                 Ok(_) => Self::spawn(command, Some(name)),
                 Err(error) if error.raw_os_error() == Some(2) => Self::spawn(command, Some(name)),
                 Err(error) => Err(error),
@@ -749,7 +855,7 @@ mod platform {
             }
         }
 
-        fn contains_current_process(&self) -> io::Result<bool> {
+        pub(super) fn contains_current_process(&self) -> io::Result<bool> {
             let mut result = 0;
             let inspected =
                 unsafe { IsProcessInJob(GetCurrentProcess(), self.handle, &mut result) };
@@ -767,6 +873,12 @@ mod platform {
                 Ok(())
             }
         }
+    }
+
+    fn spawn_std(command: &mut Command) -> io::Result<Child> {
+        let _spawn = super::lock_windows_spawn();
+        clear_current_process_std_handle_inheritance();
+        command.spawn()
     }
 
     fn validate_name(name: &str) -> io::Result<()> {

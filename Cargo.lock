@@ -2549,6 +2549,7 @@ dependencies = [
  "tempfile",
  "toml 1.1.7+spec-1.1.0",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2723,6 +2724,7 @@ dependencies = [
  "tracing",
  "uuid",
  "walkdir",
+ "windows-sys 0.61.2",
  "zstd",
 ]
 

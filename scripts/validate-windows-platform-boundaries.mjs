@@ -12,6 +12,15 @@ const REVIEWED_OPERATION_PATTERNS = new Map([
     "unix_shell_spawn",
     String.raw`(?:std::process::)?(?:Command|ProcessCommand)::new\("(?:sh|bash)"\)`,
   ],
+  ["windows_handle_list", String.raw`PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize`],
+  ["windows_cwd_normalization", String.raw`\bGetFullPathNameW\(`],
+  ["windows_inheritable_stream", String.raw`\b(?:DuplicateHandle|SetHandleInformation)\(`],
+  ["windows_pipe_creation", String.raw`\bCreatePipe\(`],
+  ["windows_std_handle", String.raw`\b(?:GetHandleInformation|SetStdHandle)\(`],
+  [
+    "windows_console_control",
+    String.raw`(?<!\bfn )\b(?:AllocConsole|FreeConsole|GenerateConsoleCtrlEvent|GetConsoleProcessList|SetConsoleCtrlHandler)\(`,
+  ],
   ["unix_std_api", String.raw`std::os::unix::`],
   [
     "unix_libc_process",
@@ -41,6 +50,15 @@ const REVIEWED_DEFERRED_OWNERS = new Set([
   "windows-test-portability",
 ]);
 const REVIEWED_PLATFORM_OWNER_OPERATIONS = new Map([
+  ["process-handle-list", ["crates/orca-platform/src/process/windows_spawn.rs", "windows_handle_list", 1]],
+  ["process-cwd-equivalence", ["crates/orca-platform/src/process/windows_spawn.rs", "windows_cwd_normalization", 1]],
+  ["process-stream-duplication", ["crates/orca-platform/src/process/windows_spawn.rs", "windows_inheritable_stream", 1]],
+  ["process-pipe-creation", ["crates/orca-platform/src/process/windows_spawn.rs", "windows_pipe_creation", 1]],
+  ["conpty-pipe-creation", ["crates/orca-platform/src/terminal.rs", "windows_pipe_creation", 1]],
+  ["process-std-handle-inheritance", ["crates/orca-platform/src/process.rs", "windows_inheritable_stream", 1]],
+  ["process-std-handle-inspection-and-detachment", ["crates/orca-platform/src/process.rs", "windows_std_handle", 2]],
+  ["process-contract-inheritable-pipe-fixture", ["crates/orca-platform/tests/process_contract.rs", "windows_inheritable_stream", 1]],
+  ["process-contract-stale-std-handle-fixture", ["crates/orca-platform/tests/process_contract.rs", "windows_std_handle", 2]],
   [
     "no-replace-rename-native-primitives",
     ["crates/orca-platform/src/fs/rename.rs", "noreplace_rename_primitive", 3],

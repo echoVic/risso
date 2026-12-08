@@ -1,7 +1,11 @@
 use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as ProcessCommand, Stdio};
+#[cfg(not(windows))]
+use std::process::Child;
+use std::process::Command as ProcessCommand;
+#[cfg(not(windows))]
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -13,6 +17,10 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 
 use orca_platform::process::ProcessJob;
+#[cfg(windows)]
+use orca_platform::process::{ProcessStdio, ScopedChild};
+#[cfg(not(windows))]
+type ScopedChild = Child;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
@@ -24,7 +32,9 @@ use orca_core::config::RunConfig;
 use orca_core::cost_types::UsageTotals;
 use orca_core::event_schema::{EventFactory, RunStatus};
 use orca_core::event_sink::EventSink;
-use orca_core::execution_broker::{ExecutionBroker, LaunchError};
+use orca_core::execution_broker::ExecutionBroker;
+#[cfg(not(windows))]
+use orca_core::execution_broker::LaunchError;
 use orca_core::subagent_types::SubagentType;
 use orca_core::task_types::BackgroundTaskSummary;
 use orca_core::thread_identity::TurnId;
@@ -33,7 +43,7 @@ use orca_core::tool_types;
 use crate::agent_child::{
     ChildAgentExecutor, ChildAgentRequest, ChildAgentRuntime, ChildAgentRuntimeContext,
 };
-#[cfg(test)]
+#[cfg(all(unix, test))]
 use crate::agent_continuation::compute_continuation_compatibility_hash;
 use crate::agent_continuation::{
     AgentContinuationId, AgentPromptId, AgentTerminal, ChildAgentCoordinator,
@@ -1650,7 +1660,7 @@ fn wait_for_adoption(
 
 fn spawn_async_subagent_worker(
     context: AsyncSubagentWorkerSpawnContext<'_>,
-) -> Result<(Child, ProcessJob), String> {
+) -> Result<(ScopedChild, ProcessJob), String> {
     let AsyncSubagentWorkerSpawnContext {
         config,
         cwd,
@@ -1784,7 +1794,7 @@ fn spawn_async_subagent_worker_via_runner(
     agent_id: &str,
     api_key: Option<&str>,
     capabilities: CapabilitySet,
-) -> Result<(Child, ProcessJob), String> {
+) -> Result<(ScopedChild, ProcessJob), String> {
     let executable_dir = current_exe
         .parent()
         .ok_or_else(|| "risso executable has no installation directory".to_string())?;
@@ -1804,12 +1814,8 @@ fn spawn_async_subagent_worker_via_runner(
         forward_stdin: api_key.is_some(),
     };
     let mut command = ProcessCommand::new(runner);
-    prepare_async_subagent_worker_command(&mut command, agent_id);
     command
         .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
         .env_remove("RISSO_API_KEY")
         .env_remove("ORCA_API_KEY")
         .env_remove("DEEPSEEK_API_KEY");
@@ -1818,11 +1824,12 @@ fn spawn_async_subagent_worker_via_runner(
         "subagent-windows-runner",
     );
     let launched = broker
-        .launch_user_trusted_named(
+        .launch_user_trusted_worker(
             command,
             format!("subagent:{agent_id}"),
             cwd,
             capabilities,
+            [ProcessStdio::Pipe, ProcessStdio::Null, ProcessStdio::Null],
             &crate::tasks::async_worker_job_name(agent_id),
         )
         .map_err(|error| format!("failed to spawn Windows runner: {error:?}"))?;
@@ -1845,17 +1852,15 @@ fn spawn_async_subagent_worker_via_runner(
             Ok(())
         });
     if let Err(error) = result {
-        orca_tools::process::kill_child_tree(&mut child);
+        let _ = child.kill();
         let _ = child.wait();
         return Err(error);
     }
     Ok((child, process_job))
 }
 
-fn prepare_async_subagent_worker_command(
-    command: &mut ProcessCommand,
-    #[cfg_attr(windows, allow(unused_variables))] agent_id: &str,
-) {
+#[cfg(not(windows))]
+fn prepare_async_subagent_worker_command(command: &mut ProcessCommand, agent_id: &str) {
     orca_tools::process::prepare_non_interactive_command(command);
     #[cfg(unix)]
     command.arg0(crate::tasks::subagent_worker_process_name(agent_id));

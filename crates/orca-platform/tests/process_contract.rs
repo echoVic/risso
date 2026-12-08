@@ -224,8 +224,7 @@ fn windows_background_capture_parent_helper() {
     // start of this test binary, which is unrelated to the handle-inheritance
     // behavior under test.
     let started = Instant::now();
-    orca_platform::process::clear_current_process_std_handle_inheritance()
-        .expect("clear inherited std handles");
+    orca_platform::process::clear_current_process_std_handle_inheritance();
     let child = std::process::Command::new(std::env::current_exe().expect("test executable"))
         .args([
             "--exact",
@@ -357,4 +356,378 @@ impl ChildWaitTimeout for std::process::Child {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
+}
+
+#[cfg(windows)]
+mod windows_handle_inheritance {
+    use std::io::{Read, Write};
+    use std::os::windows::io::AsRawHandle;
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use orca_platform::process::{
+        ProcessJob, ProcessStdio, clear_current_process_std_handle_inheritance,
+        read_child_pipe_interruptibly,
+    };
+    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+
+    fn helper(role: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([
+            "--exact",
+            "windows_handle_inheritance::fixture",
+            "--nocapture",
+        ]);
+        command.env("RISSO_PROCESS_CONTRACT_ROLE", role);
+        command
+    }
+
+    #[test]
+    fn fixture() {
+        match std::env::var("RISSO_PROCESS_CONTRACT_ROLE").as_deref() {
+            Ok("block") => {
+                std::io::stdout().write_all(b"fixture ready\n").unwrap();
+                let _ = std::io::stdin().read(&mut [0]).unwrap();
+            }
+            Ok("detached") => check_detached_pipe_inheritance(),
+            Ok("stale") => check_stale_standard_handle(),
+            Ok("cwd") => std::fs::write("cwd-marker", b"started").unwrap(),
+            Ok("spawn-lock") => check_spawn_lock(),
+            Ok("inherit") => {
+                clear_current_process_std_handle_inheritance();
+                let status = helper("echo").stdout(Stdio::inherit()).status().unwrap();
+                assert!(status.success());
+            }
+            Ok("echo") => std::io::stdout()
+                .write_all(b"explicit stdout works\n")
+                .unwrap(),
+            Ok("hold") => {
+                let marker = std::env::var_os("RISSO_PROCESS_CONTRACT_RELEASE").unwrap();
+                let ready = std::path::PathBuf::from(&marker).with_extension("ready");
+                std::fs::write(ready, b"ready").unwrap();
+                let deadline = Instant::now() + Duration::from_secs(90);
+                while !std::path::Path::new(&marker).exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            Ok("redirect") => {
+                clear_current_process_std_handle_inheritance();
+                let marker = std::env::var_os("RISSO_PROCESS_CONTRACT_RELEASE").unwrap();
+                let child = helper("hold")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .unwrap();
+                let ready = std::path::PathBuf::from(&marker).with_extension("ready");
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while !ready.exists() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "redirected child failed to start"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                println!("redirected child ready {}", child.id());
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn detached_launch_does_not_inherit_an_extra_pipe() {
+        assert_helper("detached");
+    }
+
+    fn check_detached_pipe_inheritance() {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        assert_ne!(
+            unsafe {
+                SetHandleInformation(
+                    writer.as_raw_handle(),
+                    HANDLE_FLAG_INHERIT,
+                    HANDLE_FLAG_INHERIT,
+                )
+            },
+            0
+        );
+        let (mut child, job) = ProcessJob::spawn_detached(
+            &helper("block"),
+            [ProcessStdio::Pipe, ProcessStdio::Null, ProcessStdio::Null],
+        )
+        .unwrap();
+        drop(writer);
+        let eof = pipe_eof(&mut reader);
+        let alive = child.try_wait().unwrap().is_none();
+        job.terminate(1).unwrap();
+        child.wait().unwrap();
+        assert!(alive, "detached fixture exited before the check");
+        assert!(eof, "detached child retained an unlisted pipe writer");
+    }
+
+    fn assert_helper(role: &str) {
+        let output = helper(role).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{role} role failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[test]
+    fn a_stale_standard_handle_does_not_prevent_managed_spawn() {
+        assert_helper("stale");
+    }
+
+    #[allow(deprecated)]
+    fn check_stale_standard_handle() {
+        use windows_sys::Win32::Foundation::GetHandleInformation;
+        use windows_sys::Win32::System::Console::{STD_INPUT_HANDLE, SetStdHandle};
+
+        let (reader, writer) = std::io::pipe().unwrap();
+        let stale = reader.as_raw_handle();
+        drop(reader);
+        // SAFETY: SetStdHandle stores the value. The spawn below redirects stdin.
+        assert_ne!(unsafe { SetStdHandle(STD_INPUT_HANDLE, stale) }, 0);
+        assert_eq!(
+            unsafe { GetHandleInformation(stale, &mut 0) },
+            0,
+            "fixture handle must be stale"
+        );
+        clear_current_process_std_handle_inheritance();
+        let (mut child, _job) = ProcessJob::spawn(helper("echo").stdin(Stdio::null()))
+            .expect("a stale standard handle must not prevent managed spawn");
+        drop(writer);
+        assert!(child.wait().unwrap().success());
+    }
+
+    #[test]
+    fn native_worker_spawn_accepts_a_verbatim_drive_cwd() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().canonicalize().unwrap();
+        assert!(cwd.to_string_lossy().starts_with(r"\\?\"));
+        let (mut child, _job) = ProcessJob::spawn_scoped_worker(
+            helper("cwd").current_dir(&cwd),
+            [ProcessStdio::Null, ProcessStdio::Null, ProcessStdio::Null],
+            None,
+        )
+        .expect("native worker must accept a verbatim drive cwd");
+        assert!(child.wait().unwrap().success());
+        assert_eq!(std::fs::read(cwd.join("cwd-marker")).unwrap(), b"started");
+    }
+
+    #[test]
+    fn native_and_managed_spawns_share_a_poison_tolerant_lock() {
+        assert_helper("spawn-lock");
+    }
+
+    #[allow(deprecated)]
+    fn check_spawn_lock() {
+        use orca_platform::process::lock_windows_spawn;
+        use std::sync::mpsc;
+
+        // This role runs no sibling test, so the deliberate poison stays here.
+        std::panic::catch_unwind(|| {
+            let _spawn = lock_windows_spawn();
+            panic!("poison spawn lock");
+        })
+        .unwrap_err();
+        let locked = lock_windows_spawn();
+        let (attempting, started) = mpsc::channel();
+        let (done, results) = mpsc::channel();
+        // A deadlocked spawn must not block unwinding in this isolated role.
+        let threads = [false, true].map(|native| {
+            let attempting = attempting.clone();
+            let done = done.clone();
+            std::thread::spawn(move || {
+                attempting.send(()).unwrap();
+                if native {
+                    let (mut child, _job) = ProcessJob::spawn_detached(
+                        &helper("echo"),
+                        [ProcessStdio::Null, ProcessStdio::Null, ProcessStdio::Null],
+                    )
+                    .unwrap();
+                    done.send(()).unwrap();
+                    assert!(child.wait().unwrap().success());
+                } else {
+                    let (mut child, _job) = ProcessJob::spawn(&mut helper("echo")).unwrap();
+                    done.send(()).unwrap();
+                    assert!(child.wait().unwrap().success());
+                }
+            })
+        });
+        drop((attempting, done));
+        started.recv().unwrap();
+        started.recv().unwrap();
+        let early = results.recv_timeout(Duration::from_millis(500));
+        drop(locked);
+        assert!(
+            matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "native and managed spawns must wait for the same platform lock"
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for _ in 0..2 {
+            results
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .expect("native and managed spawns must return after the lock is released");
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+    }
+
+    fn pipe_eof<R: Read + AsRawHandle + Send>(reader: &mut R) -> bool {
+        let stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(|| read_child_pipe_interruptibly(reader, &stop, &mut [0]));
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let finished = handle.is_finished();
+            stop.store(true, Ordering::Release);
+            let read = handle.join().unwrap().unwrap();
+            finished && read == 0
+        })
+    }
+
+    #[test]
+    fn redirected_child_does_not_keep_its_launchers_stdout_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("release");
+        let mut parent = helper("redirect")
+            .env("RISSO_PROCESS_CONTRACT_RELEASE", &marker)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let status = parent.wait().unwrap();
+        let mut stdout = parent.stdout.take().unwrap();
+        // Drain the test harness output before checking whether its writer closed.
+        let stop = AtomicBool::new(false);
+        let eof = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| {
+                let mut buffer = [0; 1024];
+                while read_child_pipe_interruptibly(&mut stdout, &stop, &mut buffer).unwrap() != 0 {
+                }
+            });
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let finished = handle.is_finished();
+            stop.store(true, Ordering::Release);
+            finished
+        });
+        std::fs::write(&marker, b"release").unwrap();
+        assert!(status.success());
+        assert!(eof, "redirected child retained the launcher's stdout");
+    }
+
+    #[test]
+    fn clearing_standard_handles_preserves_explicit_stdout_inheritance() {
+        let output = helper("inherit").output().unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("explicit stdout works"));
+    }
+}
+
+#[test]
+fn launch_receipt_pipe_fixture() {
+    use std::io::{Read, Write};
+
+    match std::env::var("RISSO_RECEIPT_PIPE_ROLE").as_deref() {
+        Ok("hold") => {
+            let _ = std::io::stdin().read(&mut [0]).unwrap();
+        }
+        Ok("receipt") => std::io::stderr().write_all(b"receipt").unwrap(),
+        Ok("silent") => {}
+        _ => return,
+    }
+    // Test harness status text must not close over the receipt protocol.
+    std::process::exit(0);
+}
+
+fn launch_receipt_fixture(role: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "launch_receipt_pipe_fixture", "--quiet"])
+        .env("RISSO_RECEIPT_PIPE_ROLE", role);
+    command
+}
+
+#[test]
+fn launch_receipt_read_ends_when_the_worker_exits_with_another_writer_alive() {
+    // A quiet libtest still writes its banner to stdout. Send only the fixture
+    // protocol through the test pipe by using an inherited stderr instead.
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    for (role, expected) in [("silent", ""), ("receipt", "receipt")] {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let mut holder = launch_receipt_fixture("hold")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(writer.try_clone().unwrap()))
+            .spawn()
+            .unwrap();
+        let mut worker = launch_receipt_fixture(role)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(writer))
+            .spawn()
+            .unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let read = std::thread::spawn(move || {
+            let result = orca_platform::process::read_child_pipe_line(&mut reader, || {
+                Ok(worker.try_wait()?.is_some())
+            });
+            send.send(result).unwrap();
+            assert!(worker.wait().unwrap().success());
+        });
+        let result = receive.recv_timeout(Duration::from_secs(30));
+        let was_alive = holder.try_wait().unwrap().is_none();
+        holder.stdin.take();
+        holder.wait().unwrap();
+        read.join().unwrap();
+        assert!(was_alive, "the other writer must still be alive");
+        assert_eq!(
+            result
+                .expect("the receipt read waited for an unrelated pipe writer")
+                .unwrap(),
+            expected,
+            "the read must drain a partial line written before worker exit",
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn child_pipe_line_restores_unix_status_flags() {
+    use std::io::{self, Write};
+
+    use orca_platform::process::read_child_pipe_line;
+    use rustix::fs::fcntl_getfl;
+
+    let (mut reader, mut writer) = io::pipe().unwrap();
+    let original_flags = fcntl_getfl(&reader).unwrap();
+    writer.write_all(b"receipt\n").unwrap();
+
+    let line = read_child_pipe_line(&mut reader, || Ok(false)).unwrap();
+    assert_eq!(line, "receipt\n");
+    assert_eq!(
+        fcntl_getfl(&reader).unwrap(),
+        original_flags,
+        "a successful receipt read must restore the pipe's original status flags"
+    );
+
+    let error = read_child_pipe_line(&mut reader, || Err(io::Error::other("exit check failed")))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "exit check failed");
+    assert_eq!(
+        fcntl_getfl(&reader).unwrap(),
+        original_flags,
+        "a failed receipt read must restore the pipe's original status flags"
+    );
 }

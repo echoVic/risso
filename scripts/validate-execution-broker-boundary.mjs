@@ -33,7 +33,7 @@ export function validateExecutionBrokerBoundary({ sourceOverrides = new Map() } 
     const source = sourceOverrides.has(relativePath)
       ? sourceOverrides.get(relativePath)
       : readFileSync(path.join(repoRoot, relativePath), "utf8");
-    const directCalls = [...source.matchAll(/\bProcessJob::spawn(?:_named)?\s*\(/g)];
+    const directCalls = [...source.matchAll(/\bProcessJob::spawn(?:_named|_detached|_scoped_worker)?\s*\(/g)];
     if (directCalls.length > 0 && !allowedDirectProcessJob.has(relativePath)) {
       fail(`direct ProcessJob launch in ${relativePath}; use ExecutionBroker`);
     }
