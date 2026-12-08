@@ -33,8 +33,10 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 
 sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
 
 import expected  # noqa: E402
+from source_home import source_home  # noqa: E402
 
 # One call of a script as the runtime writes it: number, batch mark, tool,
 # arguments, how it ended, how long it took. The number is right-aligned in
@@ -194,7 +196,7 @@ def main() -> int:
     parser.add_argument("--binary", required=True)
     parser.add_argument("--cwd", required=True, help="checkout the questions are asked about")
     parser.add_argument("--out", required=True)
-    parser.add_argument("--home", default=str(Path.home() / ".orca"))
+    parser.add_argument("--home", type=Path)
     parser.add_argument("--mode", default="auto-edit",
                         help="approval mode; `plan` leaves the model without a shell")
     parser.add_argument("--repeat", type=int, default=1)
@@ -210,7 +212,8 @@ def main() -> int:
         expected.is_right(task["id"], "", Path(args.cwd))
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    homes = {"off": make_home(Path(args.home), False), "on": make_home(Path(args.home), True)}
+    source = args.home if args.home is not None else source_home()
+    homes = {"off": make_home(source, False), "on": make_home(source, True)}
     rows = []
     try:
         for task in tasks:

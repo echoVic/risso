@@ -97,6 +97,7 @@ class MockProvider:
     def stop(self) -> None:
         if self.process.poll() is None:
             self.process.kill()
+            self.process.wait(timeout=5)
 
 
 def agent_env(home: Path, provider: str, mock: MockProvider | None, extra_path: Path | None = None) -> dict[str, str]:

@@ -63,7 +63,7 @@ fn main() {
     );
 
     let first = call(ProviderKind::DeepSeek, &conversation, &config);
-    let first_usage = first.usage.clone().unwrap_or_default();
+    let first_usage = first.usage.unwrap_or_default();
     let Some(first_content) = first.assistant_content.clone() else {
         eprintln!("first DeepSeek request did not return assistant content: {first:?}");
         std::process::exit(1);
@@ -78,7 +78,7 @@ fn main() {
     conversation.add_user("Now answer only: cache verification complete.".to_string());
 
     let second = call(ProviderKind::DeepSeek, &conversation, &config);
-    let second_usage = second.usage.clone().unwrap_or_default();
+    let second_usage = second.usage.unwrap_or_default();
     println!(
         "first prompt_tokens={} cache_tokens={}; second prompt_tokens={} cache_tokens={}",
         first_usage.input_tokens,

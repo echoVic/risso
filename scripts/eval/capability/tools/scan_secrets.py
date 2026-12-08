@@ -49,6 +49,7 @@ def scan(roots: list[pathlib.Path], key: str | None) -> dict:
     return {
         "scanned_files": scanned,
         "exact_key_hits": exact,
+        "exact_key_checked": key is not None,
         "authorization_bearer_hits": bearer,
         "sk_token_hits": sk_tokens,
         "ok": not exact,

@@ -16,15 +16,7 @@ if [[ ! -x "$ORCA_BIN" ]]; then
 fi
 
 if [[ -z "${ORCA_HOME_SOURCE:-}" ]]; then
-  ORCA_HOME_SOURCE="$(python3 -I - "$ROOT_DIR/scripts/eval" <<'PYTHON'
-import sys
-
-sys.path.insert(0, sys.argv[1])
-from source_home import source_home
-
-print(source_home())
-PYTHON
-)"
+  ORCA_HOME_SOURCE="$(python3 -I "$ROOT_DIR/scripts/eval/source_home.py")"
 fi
 
 if [[ ! -f "$ORCA_HOME_SOURCE/auth.json" ]]; then

@@ -75,7 +75,13 @@ class AuthHomeTest(unittest.TestCase):
             result = subprocess.run([sys.executable, str(scanner), "--json", str(artifacts)],
                                     env=env, capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 1, result.stderr)
-            self.assertEqual(json.loads(result.stdout)["exact_key_hits"], [str(artifacts / "artifact.txt")])
+            payload = json.loads(result.stdout)
+            self.assertEqual(payload["exact_key_hits"], [str(artifacts / "artifact.txt")])
+            self.assertTrue(payload["exact_key_checked"])
+            result = subprocess.run([sys.executable, str(scanner), "--json", str(artifacts)],
+                                    env={"HOME": directory}, capture_output=True, text=True, check=True)
+            self.assertIn("Exact-key scan unavailable", result.stderr)
+            self.assertFalse(json.loads(result.stdout)["exact_key_checked"])
 
 
 @unittest.skipUnless(shutil.which("tmux"), "requires tmux")

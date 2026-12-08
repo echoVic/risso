@@ -1,5 +1,7 @@
 """Resolve host credentials and strip host provider settings from eval children."""
 
+from __future__ import annotations
+
 import json
 import os
 from pathlib import Path
@@ -41,3 +43,7 @@ def isolated_env() -> dict[str, str]:
         if not key.startswith(("RISSO_", "ORCA_", "DEEPSEEK_", "OPENAI_", "ANTHROPIC_"))
         and key != "NODE_OPTIONS"
     }
+
+
+if __name__ == "__main__":
+    print(source_home())
