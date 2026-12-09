@@ -72,12 +72,12 @@ fn offer_key(highlighted: OfferChoice, key: KeyEvent) -> OfferKey {
         return Ignore;
     }
     match key.code {
-        KeyCode::Up | KeyCode::Char('k') => Move(match highlighted {
+        KeyCode::Up | KeyCode::Char('k' | 'K') => Move(match highlighted {
             MigrateNow => DontAskAgain,
             RemindLater => MigrateNow,
             DontAskAgain => RemindLater,
         }),
-        KeyCode::Down | KeyCode::Char('j') => Move(match highlighted {
+        KeyCode::Down | KeyCode::Char('j' | 'J') => Move(match highlighted {
             MigrateNow => RemindLater,
             RemindLater => DontAskAgain,
             DontAskAgain => MigrateNow,
@@ -313,7 +313,7 @@ fn write_blocked(out: &mut impl Write, processes: &[RunningProcess]) -> io::Resu
 fn format_running_processes(processes: &[RunningProcess]) -> Vec<String> {
     processes
         .iter()
-        .map(|process| format!("{}  {}", process.pid, process.name))
+        .map(|process| format!("{}  {}", process.pid, process.display_name()))
         .collect()
 }
 
@@ -331,7 +331,11 @@ fn write_failed(
 }
 
 fn plain_key(key: KeyEvent, code: KeyCode) -> bool {
-    key.kind != KeyEventKind::Release && key.code == code && key_modifiers_allow_plain_input(key)
+    let matches_code = match (key.code, code) {
+        (KeyCode::Char(actual), KeyCode::Char(expected)) => actual.eq_ignore_ascii_case(&expected),
+        _ => key.code == code,
+    };
+    key.kind != KeyEventKind::Release && matches_code && key_modifiers_allow_plain_input(key)
 }
 
 fn key_modifiers_allow_plain_input(key: KeyEvent) -> bool {
@@ -488,13 +492,18 @@ fn conflict_launch_note(command: &str, status: &MigrationStatus) -> Option<Strin
     Some(format!("note: {}", conflict_message(command, paths)))
 }
 
-fn legacy_launch_note(bridge: bool, risso_on_path: bool) -> &'static str {
+fn legacy_launch_note(bridge: bool, risso_on_path: bool) -> String {
     if risso_on_path {
         "note: Orca is now Risso. `orca` keeps working through 0.6.x; use `risso` from now on."
+            .into()
     } else if bridge {
-        "note: Orca is now Risso. `orca` keeps working through 0.6.x; to switch to `risso`, run `npm install -g @blade-ai/risso@0.6 && npm uninstall -g @blade-ai/orca`."
+        format!(
+            "note: Orca is now Risso. `orca` keeps working through 0.6.x; to switch to `risso`, run {}.",
+            UpdateAction::SwitchNpmPackage { spec: "0.6".into() }.command_display()
+        )
     } else {
         "note: Orca is now Risso. `orca` keeps working through 0.6.x; reinstall with the Risso installer (https://github.com/echoVic/risso) to get `risso`."
+            .into()
     }
 }
 
@@ -891,7 +900,7 @@ fn finish_migration(
                 )?;
             }
         }
-        writeln!(prompt.out, "Run `{}`", action.command_display())?;
+        writeln!(prompt.out, "Run {}", action.command_display())?;
         prompt.enter_raw_mode()?;
         return wait_for_enter(prompt, |out| write!(out, "{PRESS_ENTER}"));
     }
@@ -1043,11 +1052,21 @@ mod tests {
 
     static PROCESS_LISTER_ENTERED: AtomicBool = AtomicBool::new(false);
     static PROCESS_LISTER_RELEASED: AtomicBool = AtomicBool::new(false);
+    static MERGE_QUIT_LISTER_ENTERED: AtomicBool = AtomicBool::new(false);
+    static MERGE_QUIT_LISTER_RELEASED: AtomicBool = AtomicBool::new(false);
     static PANICKING_PROCESS_LISTER_ENTERED: AtomicBool = AtomicBool::new(false);
 
     fn latched_no_processes() -> io::Result<Vec<(u32, String)>> {
         PROCESS_LISTER_ENTERED.store(true, Ordering::Release);
         while !PROCESS_LISTER_RELEASED.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        Ok(Vec::new())
+    }
+
+    fn latched_merge_quit_no_processes() -> io::Result<Vec<(u32, String)>> {
+        MERGE_QUIT_LISTER_ENTERED.store(true, Ordering::Release);
+        while !MERGE_QUIT_LISTER_RELEASED.load(Ordering::Acquire) {
             std::thread::yield_now();
         }
         Ok(Vec::new())
@@ -1071,25 +1090,37 @@ mod tests {
 
     struct ProcessListerLatch {
         running: Arc<AtomicBool>,
+        entered: &'static AtomicBool,
+        released: &'static AtomicBool,
     }
 
     impl ProcessListerLatch {
         fn new(worker: &MigrationWorker) -> Self {
-            PROCESS_LISTER_ENTERED.store(false, Ordering::Release);
-            PROCESS_LISTER_RELEASED.store(false, Ordering::Release);
+            Self::new_with_flags(worker, &PROCESS_LISTER_ENTERED, &PROCESS_LISTER_RELEASED)
+        }
+
+        fn new_with_flags(
+            worker: &MigrationWorker,
+            entered: &'static AtomicBool,
+            released: &'static AtomicBool,
+        ) -> Self {
+            entered.store(false, Ordering::Release);
+            released.store(false, Ordering::Release);
             Self {
                 running: Arc::clone(&worker.running),
+                entered,
+                released,
             }
         }
 
         fn is_blocked(&self) -> bool {
-            PROCESS_LISTER_ENTERED.load(Ordering::Acquire)
-                && !PROCESS_LISTER_RELEASED.load(Ordering::Acquire)
+            self.entered.load(Ordering::Acquire)
+                && !self.released.load(Ordering::Acquire)
                 && self.running.load(Ordering::Acquire)
         }
 
         fn release_and_wait(&self) -> bool {
-            PROCESS_LISTER_RELEASED.store(true, Ordering::Release);
+            self.released.store(true, Ordering::Release);
             wait_until(Duration::from_secs(10), || {
                 !self.running.load(Ordering::Acquire)
             })
@@ -1163,14 +1194,6 @@ mod tests {
 
     fn wait_for_test_poll(timeout: Duration) {
         std::thread::sleep(timeout.min(Duration::from_millis(10)));
-    }
-
-    #[test]
-    fn timed_key_poll_waits_for_a_short_timeout() {
-        let timeout = Duration::from_millis(10);
-        let start = std::time::Instant::now();
-        wait_for_test_poll(timeout);
-        assert!(start.elapsed() >= timeout);
     }
 
     #[test]
@@ -1521,6 +1544,38 @@ mod tests {
     }
 
     #[test]
+    fn failed_npm_switch_prints_both_recovery_commands() {
+        let account = Path::new("fixture");
+        let paths = MigrationPaths {
+            from: account.join(".orca"),
+            to: account.join(".risso"),
+        };
+        let mut output = Vec::new();
+        let mut prompt = Prompt::new(
+            &mut output,
+            |_| Ok(Some(Event::Key(key(KeyCode::Enter)))),
+            false,
+        );
+        let mut view = ProgressView::new(true, vec![MigrationStep::Finish], None);
+
+        assert_eq!(
+            finish_migration(&mut prompt, &paths, &mut view, "0.6.0", |_| {
+                UpdateRunOutcome::Failed(Some(1))
+            })
+            .unwrap(),
+            None
+        );
+        drop(prompt);
+        let text = String::from_utf8(output).unwrap();
+        assert!(
+            text.contains(
+                "Run `npm install -g @blade-ai/risso@0.6`, then `npm uninstall -g @blade-ai/orca`"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn read_key_ignores_release_events() {
         let mut events = [
             Event::Key(KeyEvent::new_with_kind(
@@ -1554,6 +1609,14 @@ mod tests {
             Some(1)
         );
         assert_eq!(failure_screen_continuation(shift('q')), Some(1));
+        assert_eq!(
+            failure_screen_continuation(key(KeyCode::Char('Q'))),
+            Some(1)
+        );
+        assert_eq!(
+            failure_screen_continuation(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT,)),
+            Some(1)
+        );
         assert_eq!(failure_screen_continuation(ctrl('c')), Some(1));
         assert_eq!(failure_screen_continuation(ctrl('d')), Some(1));
         assert_eq!(failure_screen_continuation(ctrl('C')), Some(1));
@@ -1564,6 +1627,8 @@ mod tests {
         assert!(!blocked_screen_key(ctrl('r')));
         assert!(blocked_screen_key(shift('r')));
         assert!(blocked_screen_key(shift('l')));
+        assert!(blocked_screen_key(key(KeyCode::Char('R'))));
+        assert!(blocked_screen_key(shift('L')));
         assert!(blocked_screen_key(key(KeyCode::Char('l'))));
     }
 
@@ -1574,7 +1639,6 @@ mod tests {
             ctrl('k'),
             KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
             KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
-            KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT),
             KeyEvent::new(KeyCode::Char('!'), KeyModifiers::SHIFT),
             KeyEvent::new(
                 KeyCode::Char('c'),
@@ -1609,6 +1673,20 @@ mod tests {
         );
         assert_eq!(
             offer_key(OfferChoice::MigrateNow, shift('j')),
+            OfferKey::Move(OfferChoice::RemindLater)
+        );
+        assert_eq!(
+            offer_key(
+                OfferChoice::MigrateNow,
+                KeyEvent::new(KeyCode::Char('J'), KeyModifiers::NONE),
+            ),
+            OfferKey::Move(OfferChoice::RemindLater)
+        );
+        assert_eq!(
+            offer_key(
+                OfferChoice::MigrateNow,
+                KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT),
+            ),
             OfferKey::Move(OfferChoice::RemindLater)
         );
         assert_eq!(
@@ -1658,6 +1736,10 @@ mod tests {
                     pid: 5120,
                     name: "risso".into(),
                 },
+                RunningProcess {
+                    pid: 6384,
+                    name: "orca-subagent-worker-task-1234".into(),
+                },
             ])),
             Path::new("/account"),
             false,
@@ -1667,7 +1749,7 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(output).unwrap(),
-            "Can't migrate while these are running: 4182  orca, 5120  risso\n"
+            "Can't migrate while these are running: 4182  orca, 5120  risso, 6384  Risso background subagent worker task-1234\n"
         );
     }
 
@@ -1918,12 +2000,37 @@ mod tests {
         let account = tempfile::tempdir().unwrap();
         let paths = resumed_merge_fixture(account.path());
         let mut output = Vec::new();
+        let worker = MigrationWorker::new(latched_merge_quit_no_processes);
+        let latch = ProcessListerLatch::new_with_flags(
+            &worker,
+            &MERGE_QUIT_LISTER_ENTERED,
+            &MERGE_QUIT_LISTER_RELEASED,
+        );
         let mut quit_sent = false;
         let mut prompt = Prompt::new(
             &mut output,
             |timeout| {
-                wait_for_test_poll(timeout.expect("quitting should not wait after the run"));
-                Ok((!std::mem::replace(&mut quit_sent, true)).then(|| Event::Key(ctrl('c'))))
+                let timeout = timeout.expect("quitting should continue polling the worker");
+                if !quit_sent {
+                    wait_for_test_poll(timeout);
+                    assert!(wait_until(Duration::from_secs(10), || {
+                        MERGE_QUIT_LISTER_ENTERED.load(Ordering::Acquire)
+                    }));
+                    quit_sent = true;
+                    return Ok(Some(Event::Key(ctrl('c'))));
+                }
+                if MERGE_QUIT_LISTER_RELEASED.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                assert!(
+                    latch.is_blocked(),
+                    "the worker must wait after Ctrl+C, entered={}, released={}, running={}",
+                    MERGE_QUIT_LISTER_ENTERED.load(Ordering::Acquire),
+                    MERGE_QUIT_LISTER_RELEASED.load(Ordering::Acquire),
+                    worker.is_running()
+                );
+                MERGE_QUIT_LISTER_RELEASED.store(true, Ordering::Release);
+                Ok(None)
             },
             false,
         );
@@ -1934,10 +2041,11 @@ mod tests {
             "0.6.0",
             &mut prompt,
             false,
-            &MigrationWorker::new(no_processes),
+            &worker,
         )
         .unwrap();
         drop(prompt);
+        assert!(latch.release_and_wait(), "migration worker must finish");
 
         assert_eq!(result, Some(QUIT));
         assert!(quit_sent);
@@ -2187,6 +2295,10 @@ mod tests {
         for (bridge, on_path, expected) in cases {
             assert!(legacy_launch_note(bridge, on_path).contains(expected));
         }
+        assert_eq!(
+            legacy_launch_note(true, false),
+            "note: Orca is now Risso. `orca` keeps working through 0.6.x; to switch to `risso`, run `npm install -g @blade-ai/risso@0.6`, then `npm uninstall -g @blade-ai/orca`."
+        );
     }
 
     #[test]

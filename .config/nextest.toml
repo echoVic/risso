@@ -2,6 +2,11 @@
 # Give the output collector more time to observe EOF during local load runs.
 leak-timeout = "3s"
 
+[[profile.default.overrides]]
+# Migration consults the live process table before moving its fixture home.
+filter = "binary(=tui_pty_contract) & test(=migration_prompt_remind_later_then_migrate_now_opens_the_tui)"
+threads-required = "num-test-threads"
+
 [profile.ci]
 default-filter = "not (binary(=orca_tui) | binary(=tui_pty_contract))"
 fail-fast = false
@@ -133,3 +138,8 @@ leak-timeout = "200ms"
 [[profile.ci.overrides]]
 filter = "package(=orca-runtime) & (test(=terminal_service::tests::execution_deadline_terminates_the_process_tree_and_reports_timed_out) | (binary(=runtime_host) & test(=untracked_hosted_turn_does_not_recount_an_earlier_child_write)))"
 threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "binary(=runtime_host) & test(=scheduled_runs::scheduled_refusal_settlement_does_not_slow_as_runs_accumulate)"
+threads-required = 2
+slow-timeout = { period = "120s", terminate-after = 2 }

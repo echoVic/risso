@@ -230,6 +230,7 @@ mod tests {
         for name in [
             "RISSO_INVOKED_AS",
             "RISSO_NPM_BRIDGE",
+            "ORCA_NPM_BRIDGE",
             "RISSO_MANAGED_BY_NPM",
             "ORCA_MANAGED_BY_NPM",
         ] {

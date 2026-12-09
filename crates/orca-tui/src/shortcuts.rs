@@ -780,10 +780,31 @@ fn scope_has_registered_binding(scope: ShortcutScope) -> bool {
 }
 
 fn match_binding<T: Copy>(event: KeyEvent, bindings: &[(T, KeyBinding)]) -> Option<T> {
-    bindings
-        .iter()
-        .find(|(_, binding)| binding.is_press(event))
-        .map(|(action, _)| *action)
+    let lookup = |event| {
+        bindings
+            .iter()
+            .find(|(_, binding)| binding.is_press(event))
+            .map(|(action, _)| *action)
+    };
+    lookup(event).or_else(|| {
+        let KeyCode::Char(character) = event.code else {
+            return None;
+        };
+        // Some terminals report Shift with a Caps Lock letter. Give an
+        // explicit shifted binding first claim on the event.
+        if character.is_ascii_uppercase()
+            && event
+                .modifiers
+                .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+        {
+            lookup(KeyEvent {
+                modifiers: event.modifiers.difference(KeyModifiers::SHIFT),
+                ..event
+            })
+        } else {
+            None
+        }
+    })
 }
 
 fn normalize_key_parts(key: KeyCode, mut modifiers: KeyModifiers) -> (KeyCode, KeyModifiers) {
@@ -798,7 +819,9 @@ fn normalize_key_parts(key: KeyCode, mut modifiers: KeyModifiers) -> (KeyCode, K
     }
 
     if ch.is_ascii_uppercase() {
-        modifiers.insert(KeyModifiers::SHIFT);
+        if !modifiers.contains(KeyModifiers::CONTROL) {
+            modifiers.insert(KeyModifiers::SHIFT);
+        }
         return (KeyCode::Char(ch.to_ascii_lowercase()), modifiers);
     }
 
@@ -837,6 +860,7 @@ mod tests {
 
         assert!(binding.is_press(key(KeyCode::Char('A'), KeyModifiers::NONE)));
         assert!(binding.is_press(key(KeyCode::Char('A'), KeyModifiers::SHIFT)));
+        assert!(!binding.is_press(key(KeyCode::Char('a'), KeyModifiers::NONE)));
     }
 
     #[test]
@@ -848,6 +872,40 @@ mod tests {
         };
 
         assert!(!binding.is_press(release));
+    }
+
+    #[test]
+    fn control_letter_shortcuts_accept_caps_lock_and_keep_shifted_bindings_distinct() {
+        assert_eq!(
+            global_shortcut(key(KeyCode::Char('C'), KeyModifiers::CONTROL)),
+            Some(GlobalShortcut::Cancel)
+        );
+        assert_eq!(
+            global_shortcut(key(
+                KeyCode::Char('C'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )),
+            Some(GlobalShortcut::Cancel)
+        );
+        assert_eq!(
+            idle_shortcut(key(KeyCode::Char('O'), KeyModifiers::CONTROL)),
+            Some(IdleShortcut::ExpandToolOutput)
+        );
+        assert_eq!(
+            idle_shortcut(key(
+                KeyCode::Char('O'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )),
+            Some(IdleShortcut::ExpandAll)
+        );
+        let release = KeyEvent {
+            kind: KeyEventKind::Release,
+            ..key(
+                KeyCode::Char('C'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )
+        };
+        assert_eq!(global_shortcut(release), None);
     }
 
     #[test]

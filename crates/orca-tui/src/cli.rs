@@ -99,9 +99,7 @@ fn prompt_for_update(info: &UpdateInfo) -> io::Result<UpdatePromptChoice> {
             if key.kind == KeyEventKind::Release {
                 continue;
             }
-            if key.modifiers.contains(KeyModifiers::CONTROL)
-                && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
-            {
+            if is_update_quit_key(key) {
                 break UpdatePromptChoice::Quit;
             }
             match key.code {
@@ -122,6 +120,12 @@ fn prompt_for_update(info: &UpdateInfo) -> io::Result<UpdatePromptChoice> {
     stdout.execute(cursor::MoveToColumn(0))?;
     writeln!(stdout)?;
     Ok(choice)
+}
+
+fn is_update_quit_key(key: crossterm::event::KeyEvent) -> bool {
+    key.kind != KeyEventKind::Release
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('c' | 'C' | 'd' | 'D'))
 }
 
 fn render_update_prompt(
@@ -184,16 +188,17 @@ fn write_update_choice_row(
     let marker = if selected { ">" } else { " " };
     write!(writer, "{marker} {number}. {label}")?;
     if let Some(detail) = detail {
-        write!(writer, " (runs \u{60}{detail}\u{60})")?;
+        if detail.contains("`, then `") {
+            write!(writer, " (runs {detail})")?;
+        } else {
+            write!(writer, " (runs \u{60}{detail}\u{60})")?;
+        }
     }
     write!(writer, "\r\n")
 }
 
 fn run_upgrade_command(action: &UpdateAction) -> i32 {
-    println!(
-        "Updating Risso via \u{60}{}\u{60}...",
-        action.command_display()
-    );
+    println!("Updating Risso via {}...", action.command_display());
     match run_update(action) {
         UpdateRunOutcome::Updated => {
             println!("Upgrade successful. Please restart risso.");
@@ -324,6 +329,24 @@ mod tests {
     }
 
     #[test]
+    fn update_prompt_quit_keys_accept_caps_lock_letters() {
+        use crossterm::event::KeyEvent;
+
+        assert!(is_update_quit_key(KeyEvent::new(
+            KeyCode::Char('C'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(is_update_quit_key(KeyEvent::new(
+            KeyCode::Char('D'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        )));
+        assert!(!is_update_quit_key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::NONE,
+        )));
+    }
+
+    #[test]
     fn update_prompt_body_lists_all_choices_and_runtime_command() {
         let mut output = Vec::new();
         let info = UpdateInfo {
@@ -343,8 +366,7 @@ mod tests {
 
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("Update available! 0.1.7 -> 0.1.8\r\n"));
-        assert!(output.contains("> 1. Update now (runs `npm install -g @blade-ai/risso@0.6"));
-        assert!(output.contains("&& npm uninstall -g @blade-ai/orca`)"));
+        assert!(output.contains("> 1. Update now (runs `npm install -g @blade-ai/risso@0.6`, then `npm uninstall -g @blade-ai/orca`)"));
         assert!(output.contains("  2. Skip\r\n"));
         assert!(output.contains("  3. Skip until next version\r\n"));
     }

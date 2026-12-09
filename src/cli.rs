@@ -1228,8 +1228,7 @@ pub fn run() -> i32 {
         && !matches!(cli.command, Some(Command::Doctor(_) | Command::Migrate(_)))
         && let Err(error) = orca_core::home::claim_startup_home()
     {
-        eprintln!("risso: could not claim the default home: {error}");
-        return 1;
+        eprintln!("risso: warning: could not claim the default home: {error}");
     }
 
     if matches!(cli.mode.as_deref(), Some("server")) {
@@ -1410,8 +1409,7 @@ pub fn run() -> i32 {
                 return code;
             }
             if let Err(error) = orca_core::home::claim_startup_home() {
-                eprintln!("risso: could not claim the default home: {error}");
-                return 1;
+                eprintln!("risso: warning: could not claim the default home: {error}");
             }
             let resume_without_selector = cli.resume.as_deref() == Some("");
             let request = orca_runtime::command::launch::InteractiveLaunchRequest {

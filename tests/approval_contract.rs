@@ -3,8 +3,11 @@ use std::process::Command;
 use serde_json::Value;
 use tempfile::TempDir;
 
+#[path = "support/brand_env.rs"]
+mod brand_env;
 #[path = "support/restricted_shell.rs"]
 mod restricted_shell;
+use brand_env::remove_brand_env;
 use restricted_shell::host_refuses_restricted_shells;
 
 /// The mock's shell call that waits up to 30 s for its command. A plain
@@ -32,13 +35,13 @@ fn yolo_runs_a_host_shell_without_approval_despite_suggest_config() {
         marker.display()
     );
     for args in [vec!["exec", "--yolo"], vec!["--yolo", "exec"]] {
-        let output = Command::new(env!("CARGO_BIN_EXE_risso"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+        remove_brand_env(&mut command);
+        let output = command
             .env("ORCA_HOME", home.path())
-            .env_remove("RISSO_HOME")
             .env_remove("RISSO_INVOKED_AS")
             .env_remove("RISSO_NPM_BRIDGE")
             .env("ORCA_MODE", "suggest")
-            .env_remove("ORCA_SHELL")
             .args(args)
             .args(["--output-format", "jsonl", "--provider", "mock", "--cwd"])
             .arg(cwd.path())
@@ -74,12 +77,12 @@ fn yolo_resumes_a_saved_suggest_session_with_host_access() {
         orca_core::config::folder_trust::TrustLevel::Trusted,
     )
     .expect("trust workspace");
-    let seed = Command::new(env!("CARGO_BIN_EXE_risso"))
+    let mut seed_command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    remove_brand_env(&mut seed_command);
+    let seed = seed_command
         .env("ORCA_HOME", home.path())
-        .env_remove("RISSO_HOME")
         .env_remove("RISSO_INVOKED_AS")
         .env_remove("RISSO_NPM_BRIDGE")
-        .env_remove("ORCA_SHELL")
         .args(["exec", "--provider", "mock", "--mode", "suggest", "--cwd"])
         .arg(cwd.path())
         .arg("remember this task")
@@ -91,13 +94,13 @@ fn yolo_resumes_a_saved_suggest_session_with_host_access() {
         "{SHELL_CALL_WAITING_FOR_ITS_COMMAND} echo RESUMED_HOST_ACCESS > \"{}\"",
         marker.display()
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    remove_brand_env(&mut command);
+    let output = command
         .env("ORCA_HOME", home.path())
-        .env_remove("RISSO_HOME")
         .env_remove("RISSO_INVOKED_AS")
         .env_remove("RISSO_NPM_BRIDGE")
         .env("ORCA_MODE", "suggest")
-        .env_remove("ORCA_SHELL")
         .args([
             "exec",
             "resume",
@@ -134,9 +137,10 @@ fn yolo_preserves_an_explicit_shell_deny_rule() {
         "[[permissions.rules]]\ntool = \"bash\"\npattern = \"echo *\"\ndecision = \"deny\"\n",
     )
     .expect("deny rule");
-    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    remove_brand_env(&mut command);
+    let output = command
         .env("ORCA_HOME", home.path())
-        .env_remove("RISSO_HOME")
         .env_remove("RISSO_INVOKED_AS")
         .env_remove("RISSO_NPM_BRIDGE")
         .env_remove("ORCA_SHELL")

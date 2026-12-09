@@ -49,3 +49,23 @@ fn startup_claim_uses_the_resolved_default_home() {
     run_trust(&mut risso(account.path()));
     assert!(marker.is_file());
 }
+
+#[test]
+fn startup_claim_failure_warns_and_continues_with_a_read_only_command() {
+    let account = tempfile::tempdir().unwrap();
+    let marker = account.path().join(".risso/.risso-home");
+    fs::create_dir_all(&marker).unwrap();
+
+    let output = risso(account.path())
+        .args(["mcp", "list"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("warning: could not claim the default home"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

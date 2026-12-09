@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "support/brand_env.rs"]
+mod brand_env;
+
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -11,9 +14,121 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use brand_env::remove_brand_env;
 
 const PROMPT: &str = "typed TUI PTY submit";
 const ASSISTANT_SENTINEL: &str = "Mock runtime completed the headless harness contract.";
+
+#[test]
+fn migration_prompt_remind_later_then_migrate_now_opens_the_tui() {
+    let home = tempfile::tempdir().expect("temporary account home");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let legacy = home.path().join(".orca");
+    let current = home.path().join(".risso");
+    std::fs::create_dir(&legacy).unwrap();
+    std::fs::write(legacy.join("config.toml"), "mode = \"suggest\"\n").unwrap();
+
+    for choice in ["2", "1"] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+        command
+            .args(["--provider", "mock", "--cwd"])
+            .arg(cwd.path());
+        let mut process = PtyProcess::spawn_account_home_command(command, home.path())
+            .expect("spawn TUI migration prompt");
+        let mut output = Vec::new();
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Remind me next time",
+            "migration offer did not open",
+        );
+        process
+            .write(choice.as_bytes())
+            .expect("choose migration prompt action");
+
+        if choice == "2" {
+            accept_new_workspace(&mut process, &mut output);
+            assert!(legacy.join("config.toml").is_file());
+            assert!(
+                !current.exists(),
+                "the reminder must leave the home in place"
+            );
+            assert_screen_shows(
+                &process,
+                &mut output,
+                "Message Risso",
+                "TUI did not open after choosing Remind me next time",
+            );
+        } else {
+            assert_screen_has_text(
+                &process,
+                &mut output,
+                "Done. Press Enter to start Risso.",
+                "migration did not finish with the Done prompt",
+            );
+            process.write(b"\r").expect("start Risso after migration");
+            assert_screen_shows(
+                &process,
+                &mut output,
+                "Message Risso",
+                "TUI did not open after Migrate now",
+            );
+            assert!(current.join("config.toml").is_file());
+            assert_eq!(
+                legacy.canonicalize().unwrap(),
+                current.canonicalize().unwrap()
+            );
+        }
+
+        arm_idle_exit(&mut process, &mut output);
+        assert_eq!(
+            process.wait_for_exit(Duration::from_secs(5)).code(),
+            Some(130)
+        );
+        process.close_io_and_join();
+    }
+}
+
+#[test]
+fn startup_claim_failure_warns_and_opens_the_interactive_tui() {
+    let home = tempfile::tempdir().expect("temporary account home");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let risso = home.path().join(".risso");
+    std::fs::create_dir(&risso).unwrap();
+    std::fs::create_dir(risso.join(".risso-home")).unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    command
+        .args(["--provider", "mock", "--cwd"])
+        .arg(cwd.path());
+    let mut process = PtyProcess::spawn_account_home_command(command, home.path())
+        .expect("spawn TUI with an obstructed home marker");
+    let mut output = Vec::new();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "review this workspace security boundary",
+        "the command did not continue after its home claim failed",
+    );
+    let text = String::from_utf8_lossy(&output);
+    assert!(
+        text.contains("warning: could not claim the default home"),
+        "{text}"
+    );
+    process.write(b"\r").expect("trust the workspace");
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Message Risso",
+        "interactive TUI did not open after the warning",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+}
 
 #[test]
 fn tui_defaults_to_full_access_and_preserves_the_mode_when_resuming() {
@@ -34,9 +149,8 @@ fn tui_defaults_to_full_access_and_preserves_the_mode_when_resuming() {
             "default.txt"
         });
         let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+        remove_brand_env(&mut command);
         command
-            .env_remove("ORCA_SHELL")
-            .env_remove("ORCA_MODE")
             .args(["--provider", "mock", "--cwd"])
             .arg(cwd.path());
         if resume {
@@ -94,8 +208,8 @@ fn tui_resume_preserves_saved_suggest_despite_the_full_access_default() {
     record_suggest_with_model_settings(home.path(), cwd.path());
     std::fs::remove_file(home.path().join("config.toml")).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    remove_brand_env(&mut command);
     command
-        .env_remove("ORCA_MODE")
         .args(["--continue", "--provider", "mock", "--cwd"])
         .arg(cwd.path())
         .arg("resume the saved suggest settings");
@@ -137,8 +251,8 @@ fn tui_yolo_resumes_with_full_auto_without_a_mode_confirmation() {
     record_suggest_with_model_settings(home.path(), cwd.path());
     let marker = outside.path().join("tui-yolo.txt");
     let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    remove_brand_env(&mut command);
     command
-        .env_remove("ORCA_SHELL")
         .args(["--yolo", "--continue", "--provider", "mock", "--cwd"])
         .arg(cwd.path())
         .arg(format!(
@@ -179,8 +293,9 @@ fn exec_yolo_overrides_saved_runtime_settings_on_resume() {
     std::fs::write(home.path().join("config.toml"), "mode = \"suggest\"\n").unwrap();
     record_suggest_with_model_settings(home.path(), cwd.path());
     let marker = outside.path().join("exec-yolo-settings.txt");
-    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
-        .env_remove("ORCA_SHELL")
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    remove_brand_env(&mut command);
+    let output = command
         .env("ORCA_HOME", home.path())
         .env_remove("RISSO_HOME")
         .env_remove("RISSO_INVOKED_AS")
@@ -220,8 +335,8 @@ fn exec_yolo_overrides_saved_runtime_settings_on_resume() {
 
 fn record_suggest_with_model_settings(home: &std::path::Path, cwd: &std::path::Path) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    remove_brand_env(&mut command);
     command
-        .env_remove("ORCA_MODE")
         .args(["--provider", "mock", "--cwd"])
         .arg(cwd)
         .arg("remember settings task");
@@ -1499,8 +1614,14 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
                 "keyboard quit was not armed",
             );
             let started = Instant::now();
-            process.write(b"\x03").unwrap();
-            (started, "keyboard (last Ctrl+C)", 130)
+            let status = await_ctrl_c_exit(&mut process, Duration::from_secs(10));
+            eprintln!(
+                "running agent and main: keyboard Ctrl+C retries to exit {:.3} s",
+                started.elapsed().as_secs_f64()
+            );
+            assert_eq!(status.code(), Some(130));
+            process.close_io_and_join();
+            return;
         } else {
             let started = Instant::now();
             process.sigterm();
@@ -5280,7 +5401,23 @@ impl PtyProcess {
     }
 
     /// Runs `command` on a terminal of its own, with `home` as its ORCA_HOME.
-    fn spawn_command(mut command: Command, home: &std::path::Path) -> io::Result<Self> {
+    fn spawn_command(command: Command, home: &std::path::Path) -> io::Result<Self> {
+        Self::spawn_with_home(command, Some(home), None)
+    }
+
+    fn spawn_account_home_command(
+        command: Command,
+        account_home: &std::path::Path,
+    ) -> io::Result<Self> {
+        Self::spawn_with_home(command, None, Some(account_home))
+    }
+
+    fn spawn_with_home(
+        mut command: Command,
+        home_override: Option<&std::path::Path>,
+        account_home: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
+        remove_brand_env(&mut command);
         let (master, slave) = open_pty(120, 40)?;
         let stdout = duplicate_fd(&slave)?;
         let stderr = duplicate_fd(&slave)?;
@@ -5288,11 +5425,22 @@ impl PtyProcess {
         let mut terminal_reader = File::from(master);
         let stdin = File::from(slave);
 
+        if let Some(home) = home_override {
+            command.env("ORCA_HOME", home);
+        } else {
+            command
+                .env(
+                    "HOME",
+                    account_home.expect("account HOME for migration prompt"),
+                )
+                .env_remove("ORCA_HOME")
+                .env_remove("CARGO_MANIFEST_DIR");
+        }
         let child = command
-            .env("ORCA_HOME", home)
             .env_remove("RISSO_HOME")
             .env_remove("RISSO_INVOKED_AS")
             .env_remove("RISSO_NPM_BRIDGE")
+            .env_remove("ORCA_NPM_BRIDGE")
             .env("ORCA_API_KEY", "pty-test-key")
             .env("TERM", "xterm-256color")
             .stdin(Stdio::from(stdin))
@@ -5512,7 +5660,11 @@ fn send_ctrl_c_or_observe_idle_exit(process: &mut PtyProcess, action: &str) -> b
 }
 
 fn await_idle_ctrl_c_exit(process: &mut PtyProcess) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let _ = await_ctrl_c_exit(process, Duration::from_secs(2));
+}
+
+fn await_ctrl_c_exit(process: &mut PtyProcess, timeout: Duration) -> ExitStatus {
+    let deadline = Instant::now() + timeout;
     loop {
         match process.write(&[0x03]) {
             Ok(()) => {}
@@ -5523,17 +5675,17 @@ fn await_idle_ctrl_c_exit(process: &mut PtyProcess) {
                         Some(130),
                         "idle Ctrl-C closed the PTY with {error}, but TUI exited with {status}"
                     );
-                    return;
+                    return status;
                 }
             }
         }
         if let Some(status) = process.try_wait().expect("poll idle Ctrl-C exit") {
             assert_eq!(status.code(), Some(130), "TUI exited with {status}");
-            return;
+            return status;
         }
         assert!(
             Instant::now() < deadline,
-            "TUI did not consume idle Ctrl-C within 2s"
+            "TUI did not consume Ctrl+C within {timeout:?}"
         );
         std::thread::sleep(Duration::from_millis(25));
     }

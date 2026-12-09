@@ -994,8 +994,11 @@ mod tests {
             exclude_slash_tmp: context.exclude_slash_tmp,
             allowed_unix_socket_roots: context.allowed_unix_socket_roots,
         });
-        let expected = "(deny file-read* file-write* (subpath";
-        assert!(profile.contains(expected), "{profile}");
+        let expected = format!(
+            r#"(deny file-read* file-write* (subpath "{}"))"#,
+            risso.display()
+        );
+        assert!(profile.contains(&expected), "{profile}");
         assert!(backup_auth.starts_with(&risso));
         if available() {
             let command = format!("/bin/cat '{}'", backup_auth.display());

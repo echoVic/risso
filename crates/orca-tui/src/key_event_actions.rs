@@ -49,14 +49,14 @@ pub(crate) fn handle_transcript_search_key(key: KeyEvent, state: &mut AppState) 
             state.search_previous();
         }
         KeyCode::Enter => state.search_next(),
-        KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Char('g' | 'G') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             if key.modifiers.contains(KeyModifiers::SHIFT) {
                 state.search_previous();
             } else {
                 state.search_next();
             }
         }
-        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             state.transcript.search.clear_query();
             state.refresh_transcript_search();
         }
@@ -531,13 +531,13 @@ mod tests {
         );
         assert_eq!(state.transcript.search.active_ordinal(), first);
         handle_transcript_search_key(
-            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('G'), KeyModifiers::CONTROL),
             &mut state,
         );
         assert_ne!(state.transcript.search.active_ordinal(), first);
         handle_transcript_search_key(
             KeyEvent::new(
-                KeyCode::Char('g'),
+                KeyCode::Char('G'),
                 KeyModifiers::CONTROL | KeyModifiers::SHIFT,
             ),
             &mut state,
