@@ -4957,9 +4957,9 @@
       "ReadTerminal",
       "current",
       [
-        "crates/orca-tui/src/protocol.rs:1162",
-        "crates/orca-tui/src/action_dispatcher.rs:685",
-        "crates/orca-tui/src/operation_controller.rs:445",
+        "crates/orca-tui/src/protocol.rs:1171",
+        "crates/orca-tui/src/action_dispatcher.rs:691",
+        "crates/orca-tui/src/operation_controller.rs:450",
         "crates/orca-tui/src/hosted_controller.rs:1204"
       ],
       "authoritative_read",
@@ -4976,9 +4976,9 @@
       "StopTerminalTask",
       "current",
       [
-        "crates/orca-tui/src/protocol.rs:1164",
-        "crates/orca-tui/src/action_dispatcher.rs:697",
-        "crates/orca-tui/src/operation_controller.rs:468",
+        "crates/orca-tui/src/protocol.rs:1173",
+        "crates/orca-tui/src/action_dispatcher.rs:705",
+        "crates/orca-tui/src/operation_controller.rs:482",
         "crates/orca-tui/src/hosted_controller.rs:1210"
       ],
       "task_mutation",
