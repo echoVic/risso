@@ -1134,7 +1134,9 @@ mod tests {
         })
         .expect("sandbox plan");
         let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
-        let arguments = ["100%", "%PATH%", "a%20b"];
+        // The last argument would close its own quotes if `%CMDCMDLINE:~-1%` expanded
+        // to `"`, which would let `&echo injected` run as a second command.
+        let arguments = ["100%", "%PATH%", "a%20b", "x%CMDCMDLINE:~-1%&echo injected"];
         let env = BTreeMap::from([("PATH".into(), Some(temp.path().display().to_string()))]);
 
         for argument in arguments {
@@ -1159,7 +1161,7 @@ mod tests {
             assert!(status.success(), "{error}");
             assert!(
                 output.is_empty(),
-                "batch fixture wrote unexpected stdout: {output:?}"
+                "batch argument {argument:?} must not run a second command: {output:?}"
             );
         }
 

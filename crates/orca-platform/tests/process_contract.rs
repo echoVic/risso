@@ -40,7 +40,9 @@ fn detached_batch_arguments_round_trip_without_expansion() {
         "@echo off\r\n>>\"%~dp0arguments.txt\" echo \"%~1\"\r\n",
     )
     .expect("write batch fixture");
-    let arguments = ["100%", "%PATH%", "a%20b"];
+    // The last argument would close its own quotes if `%CMDCMDLINE:~-1%` expanded
+    // to `"`, which would let `&echo injected` run as a second command.
+    let arguments = ["100%", "%PATH%", "a%20b", "x%CMDCMDLINE:~-1%&echo injected"];
     let stdout = temp.path().join("stdout");
     let stderr = temp.path().join("stderr");
 
@@ -73,9 +75,11 @@ fn detached_batch_arguments_round_trip_without_expansion() {
         };
 
         assert!(status.success(), "{}", read_to_string(&stderr).unwrap());
+        let output = read(&stdout).unwrap();
         assert!(
-            read(&stdout).unwrap().is_empty(),
-            "batch fixture wrote unexpected stdout"
+            output.is_empty(),
+            "batch argument {argument:?} must not run a second command: {:?}",
+            String::from_utf8_lossy(&output)
         );
     }
 
