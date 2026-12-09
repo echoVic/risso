@@ -497,14 +497,17 @@ mod tests {
     }
 
     #[test]
-    fn uppercase_control_motion_preserves_explicit_shift_selection() {
-        for modifiers in [
-            KeyModifiers::CONTROL,
-            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+    fn kitty_ctrl_b_preserves_shift_selection() {
+        for (bytes, selecting) in [
+            (b"\x1b[98:66;6u".as_slice(), true),
+            (b"\x1b[98;6u", true),
+            (b"\x1b[98;5u", false),
+            (b"\x1b[98;69u", false),
+            (b"\x1b[98:66;70u", true),
         ] {
             let (mut state, config, theme, mut vim, mut textarea) =
                 editor_fixture("draft", "draft".len(), false);
-            let key = KeyEvent::new(KeyCode::Char('B'), modifiers);
+            let key = crate::input_adapter::decode_key(bytes);
             assert!(handle_composer_editor_shortcut(
                 &Event::Key(key),
                 &key,
@@ -517,7 +520,8 @@ mod tests {
             assert_eq!(textarea_cursor_byte_index(&textarea), "draf".len());
             assert_eq!(
                 textarea.is_selecting(),
-                modifiers.contains(KeyModifiers::SHIFT)
+                selecting,
+                "kitty Ctrl+B selection for {key:?}"
             );
         }
     }

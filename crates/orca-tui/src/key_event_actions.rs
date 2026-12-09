@@ -549,6 +549,39 @@ mod tests {
     }
 
     #[test]
+    fn kitty_ctrl_g_uses_shift_to_search_backward() {
+        for (bytes, backward) in [
+            (b"\x1b[103:71;6u".as_slice(), true),
+            (b"\x1b[103;5u", false),
+            (b"\x1b[103;69u", false),
+            (b"\x1b[103:71;70u", true),
+        ] {
+            let mut state = state_with_search_matches();
+            state.replace_transcript_search_query("a");
+            state.refresh_transcript_search();
+            let search = &state.transcript.search;
+            let count = search.match_count();
+            assert!(
+                count > 2,
+                "search needs distinct forward and backward matches"
+            );
+            let start = search.active_index().unwrap();
+            let expected = (start + if backward { count - 1 } else { 1 }) % count;
+
+            let key = crate::input_adapter::decode_key(bytes);
+            assert_eq!(
+                handle_transcript_search_key(key, &mut state),
+                SearchKeyFlow::Handled
+            );
+            assert_eq!(
+                state.transcript.search.active_index(),
+                Some(expected),
+                "kitty Ctrl+G took the wrong direction for {key:?}"
+            );
+        }
+    }
+
+    #[test]
     fn search_ctrl_g_precedes_running_interrupt_and_ctrl_c_stays_global() {
         let (action_tx, action_rx) = mpsc::unbounded();
         let mut state = state_with_search_matches();

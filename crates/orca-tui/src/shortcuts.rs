@@ -790,9 +790,9 @@ fn match_binding<T: Copy>(event: KeyEvent, bindings: &[(T, KeyBinding)]) -> Opti
         let KeyCode::Char(character) = event.code else {
             return None;
         };
-        // Some terminals report Shift with a Caps Lock letter. Give an
-        // explicit shifted binding first claim on the event.
-        if character.is_ascii_uppercase()
+        // Prefer an explicit shifted binding. Otherwise keep the unshifted
+        // action available when the terminal reports Shift with a Ctrl letter.
+        if character.is_ascii_alphabetic()
             && event
                 .modifiers
                 .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
@@ -846,6 +846,7 @@ fn c0_control_char_to_ctrl_char(ch: char) -> Option<char> {
 mod tests {
 
     use super::*;
+    use crate::input_adapter::decode_key;
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
@@ -879,7 +880,7 @@ mod tests {
     }
 
     #[test]
-    fn control_letter_shortcuts_accept_caps_lock_and_keep_shifted_bindings_distinct() {
+    fn control_cancel_accepts_legacy_caps_lock_events() {
         assert_eq!(
             global_shortcut(key(KeyCode::Char('C'), KeyModifiers::CONTROL)),
             Some(GlobalShortcut::Cancel)
@@ -891,17 +892,6 @@ mod tests {
             )),
             Some(GlobalShortcut::Cancel)
         );
-        assert_eq!(
-            idle_shortcut(key(KeyCode::Char('O'), KeyModifiers::CONTROL)),
-            Some(IdleShortcut::ExpandToolOutput)
-        );
-        assert_eq!(
-            idle_shortcut(key(
-                KeyCode::Char('O'),
-                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-            )),
-            Some(IdleShortcut::ExpandAll)
-        );
         let release = KeyEvent {
             kind: KeyEventKind::Release,
             ..key(
@@ -910,6 +900,42 @@ mod tests {
             )
         };
         assert_eq!(global_shortcut(release), None);
+    }
+
+    #[test]
+    fn kitty_ctrl_shift_c_falls_back_to_cancel() {
+        for bytes in [b"\x1b[99;6u".as_slice(), b"\x1b[99:67;6u", b"\x1b[99;70u"] {
+            let key = decode_key(bytes);
+            assert_eq!(
+                global_shortcut(key),
+                Some(GlobalShortcut::Cancel),
+                "Ctrl+Shift+C should fall back to cancel for {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn kitty_ctrl_o_distinguishes_shift_from_caps_lock() {
+        for (bytes, expected, caps_lock) in [
+            (b"\x1b[111:79;6u".as_slice(), IdleShortcut::ExpandAll, false),
+            (b"\x1b[111;5u", IdleShortcut::ExpandToolOutput, false),
+            (b"\x1b[111;69u", IdleShortcut::ExpandToolOutput, true),
+            (b"\x1b[111:79;70u", IdleShortcut::ExpandAll, true),
+        ] {
+            let event = decode_key(bytes);
+            assert_eq!(
+                event
+                    .state
+                    .contains(crossterm::event::KeyEventState::CAPS_LOCK),
+                caps_lock,
+                "kitty lock state for {bytes:?}"
+            );
+            assert_eq!(
+                idle_shortcut(event),
+                Some(expected),
+                "kitty Ctrl+O for {event:?}"
+            );
+        }
     }
 
     #[test]

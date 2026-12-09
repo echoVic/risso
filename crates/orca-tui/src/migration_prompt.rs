@@ -412,7 +412,7 @@ pub fn run_before_launch(app_version: &str) -> Option<i32> {
         current_update_action(),
         UpdateAction::SwitchNpmPackage { .. }
     );
-    let worker = MigrationWorker::new(home_migration::list_system_processes);
+    let worker = MigrationWorker::new(list_migration_processes);
     run_prompt(
         prompt,
         &worker,
@@ -434,6 +434,15 @@ pub fn run_before_launch(app_version: &str) -> Option<i32> {
             );
         },
     )
+}
+
+fn list_migration_processes() -> io::Result<Vec<(u32, String)>> {
+    #[cfg(all(debug_assertions, unix))]
+    // PTY contracts use a temporary home and a fixture process table.
+    if let Some(table) = std::env::var_os("RISSO_TEST_MIGRATION_PROCESS_TABLE") {
+        return serde_json::from_slice(&std::fs::read(table)?).map_err(io::Error::other);
+    }
+    home_migration::list_system_processes()
 }
 
 fn run_prompt(

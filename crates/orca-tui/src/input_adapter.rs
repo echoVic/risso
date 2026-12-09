@@ -122,7 +122,12 @@ fn adapt_key(key: QwerttyKeyEvent) -> Option<KeyEvent> {
         && let Some(shifted) = key.shifted_key()
     {
         code = KeyCode::Char(shifted);
-        modifiers.remove(KeyModifiers::SHIFT);
+        // Kitty reports the shifted character separately. Preserve Shift when
+        // Control is also held so Ctrl+Shift+letter remains distinct from
+        // Ctrl+letter in the shortcut resolver.
+        if !modifiers.contains(KeyModifiers::CONTROL) || !shifted.is_ascii_alphabetic() {
+            modifiers.remove(KeyModifiers::SHIFT);
+        }
     }
     let kind = match key.kind() {
         QwerttyKeyEventKind::Press => KeyEventKind::Press,
@@ -206,6 +211,26 @@ fn adapt_mouse_button(button: QwerttyMouseButton) -> Option<MouseButton> {
 }
 
 #[cfg(test)]
+fn decode(bytes: &[u8]) -> Vec<QwerttyEvent> {
+    let mut decoder = qwertty::SemanticDecoder::new();
+    let mut events = decoder.feed(bytes);
+    events.extend(decoder.finish());
+    events
+}
+
+#[cfg(test)]
+pub(crate) fn decode_key(bytes: &[u8]) -> KeyEvent {
+    let mut adapter = InputAdapter::default();
+    let mut events = decode(bytes)
+        .into_iter()
+        .filter_map(|event| adapter.adapt(event));
+    match (events.next(), events.next()) {
+        (Some(Event::Key(key)), None) => key,
+        events => panic!("expected one key for {bytes:?}, got {events:?}"),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use crossterm::event::{
         Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton,
@@ -216,14 +241,7 @@ mod tests {
         KeyEventKind as QwerttyKeyEventKind, Modifiers, SemanticDecoder,
     };
 
-    use super::InputAdapter;
-
-    fn decode(bytes: &[u8]) -> Vec<QwerttyEvent> {
-        let mut decoder = SemanticDecoder::new();
-        let mut events = decoder.feed(bytes);
-        events.extend(decoder.finish());
-        events
-    }
+    use super::{InputAdapter, decode};
 
     fn adapt_key(key: QwerttyKeyEvent) -> KeyEvent {
         let mut adapter = InputAdapter::default();

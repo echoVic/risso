@@ -806,10 +806,13 @@ fn environment_block_from(
 }
 
 fn launch_command(program: &Path, args: &[OsString]) -> io::Result<(PathBuf, Vec<u16>)> {
-    if is_batch_file(program) {
-        return Ok((command_processor(), batch_command_line(program, args)?));
+    // Match the Win32 path interpretation before choosing an argument encoder.
+    let program = std::path::absolute(program)?;
+    if is_batch_file(&program) {
+        return Ok((command_processor(), batch_command_line(&program, args)?));
     }
-    Ok((program.to_path_buf(), command_line(program, args)))
+    let line = command_line(&program, args);
+    Ok((program, line))
 }
 
 fn is_batch_file(program: &Path) -> bool {
@@ -1048,6 +1051,29 @@ mod tests {
     }
 
     #[test]
+    fn batch_launch_normalizes_trailing_dots_and_spaces_before_detection() {
+        let args = ["100%", "%PATH%", "a%20b"].map(OsString::from);
+        for script in [r"C:\Tools\x.cmd.", r"C:\Tools\x.cmd "] {
+            let (application, command_line) =
+                launch_command(Path::new(script), &args).expect("batch launch");
+            let command_line = String::from_utf16_lossy(
+                command_line
+                    .strip_suffix(&[0])
+                    .expect("nul-terminated command line"),
+            );
+            assert_eq!(
+                command_line,
+                r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\x.cmd" "100%%cd:~,%" "%%cd:~,%PATH%%cd:~,%" "a%%cd:~,%20b"""#,
+                "{script:?} must use the hardened encoder with the normalized script path"
+            );
+            assert!(
+                application.ends_with("cmd.exe"),
+                "{script:?}: {application:?}"
+            );
+        }
+    }
+
+    #[test]
     fn batch_command_line_matches_std_quoting_and_rejects_newlines() {
         let command_line = batch_command_line(
             Path::new(r"C:\Tools\npx.cmd"),
@@ -1113,6 +1139,48 @@ mod tests {
 
         assert!(status.success(), "{error}");
         assert!(output.contains("batch:two words"), "{output:?}");
+    }
+
+    #[test]
+    fn restricted_batch_launch_round_trips_with_trailing_dot() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            temp.path().join("x.cmd"),
+            "@echo off\r\necho \"%~1\" \"%~2\" \"%~3\"\r\n",
+        )
+        .expect("write batch fixture");
+        let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode: SandboxFilesystemMode::WorkspaceWrite,
+            cwd: temp.path().to_path_buf(),
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            denied_roots: Vec::new(),
+            network_access: true,
+        })
+        .expect("sandbox plan");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let args = ["100%", "%PATH%", "a%20b"].map(OsString::from);
+        let mut child = SandboxedChild::spawn(SandboxSpawnRequest {
+            program: &temp.path().join("x.cmd."),
+            args: &args,
+            cwd: temp.path(),
+            env: &BTreeMap::new(),
+            plan: &plan,
+            capabilities: &capabilities,
+        })
+        .expect("launch the normalized script in the restricted sandbox");
+        let (stdin, stdout, stderr) = child.take_stdio().expect("stdio");
+        drop(stdin);
+        let stdout = text_reader(stdout, "stdout");
+        let stderr = text_reader(stderr, "stderr");
+        let status = wait_for_pipe_child(&mut child, "normalized batch child");
+        let stdout = stdout.join().expect("join stdout reader");
+        let stderr = stderr.join().expect("join stderr reader");
+        assert!(status.success(), "normalized batch failed: {stderr}");
+        assert_eq!(
+            stdout, "\"100%\" \"%PATH%\" \"a%20b\"\r\n",
+            "the normalized batch script must receive the arguments literally"
+        );
     }
 
     #[test]

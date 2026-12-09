@@ -18,23 +18,76 @@ use brand_env::remove_brand_env;
 
 const PROMPT: &str = "typed TUI PTY submit";
 const ASSISTANT_SENTINEL: &str = "Mock runtime completed the headless harness contract.";
+const MIGRATION_BLOCKER_ROLE: &str = "RISSO_TEST_MIGRATION_BLOCKER";
 
+#[cfg(debug_assertions)]
 #[test]
 fn migration_prompt_remind_later_then_migrate_now_opens_the_tui() {
-    let home = tempfile::tempdir().expect("temporary account home");
-    let cwd = tempfile::tempdir().expect("temporary workspace");
-    let legacy = home.path().join(".orca");
-    let current = home.path().join(".risso");
-    std::fs::create_dir(&legacy).unwrap();
-    std::fs::write(legacy.join("config.toml"), "mode = \"suggest\"\n").unwrap();
+    let fixture = MigrationPromptFixture::new();
+    fixture.with_blocker(|_| {
+        for choice in ["2", "1"] {
+            let mut process = fixture.spawn();
+            let mut output = Vec::new();
+            assert_screen_has_text(
+                &process,
+                &mut output,
+                "Remind me next time",
+                "migration offer did not open",
+            );
+            process
+                .write(choice.as_bytes())
+                .expect("choose migration prompt action");
 
-    for choice in ["2", "1"] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
-        command
-            .args(["--provider", "mock", "--cwd"])
-            .arg(cwd.path());
-        let mut process = PtyProcess::spawn_account_home_command(command, home.path())
-            .expect("spawn TUI migration prompt");
+            if choice == "2" {
+                accept_new_workspace(&mut process, &mut output);
+                assert!(fixture.legacy().join("config.toml").is_file());
+                assert!(
+                    !fixture.current().exists(),
+                    "the reminder must leave the home in place"
+                );
+                assert_screen_shows(
+                    &process,
+                    &mut output,
+                    "Message Risso",
+                    "TUI did not open after choosing Remind me next time",
+                );
+            } else {
+                assert_screen_has_text(
+                    &process,
+                    &mut output,
+                    "Done. Press Enter to start Risso.",
+                    "migration did not finish with the Done prompt",
+                );
+                process.write(b"\r").expect("start Risso after migration");
+                assert_screen_shows(
+                    &process,
+                    &mut output,
+                    "Message Risso",
+                    "TUI did not open after Migrate now",
+                );
+                assert!(fixture.current().join("config.toml").is_file());
+                assert_eq!(
+                    fixture.legacy().canonicalize().unwrap(),
+                    fixture.current().canonicalize().unwrap()
+                );
+            }
+
+            arm_idle_exit(&mut process, &mut output);
+            assert_eq!(
+                process.wait_for_exit(Duration::from_secs(5)).code(),
+                Some(130)
+            );
+            process.close_io_and_join();
+        }
+    });
+}
+
+#[cfg(not(debug_assertions))]
+#[test]
+fn release_migration_prompt_still_checks_running_processes() {
+    let fixture = MigrationPromptFixture::new();
+    fixture.with_blocker(|pid| {
+        let mut process = fixture.spawn();
         let mut output = Vec::new();
         assert_screen_has_text(
             &process,
@@ -42,50 +95,100 @@ fn migration_prompt_remind_later_then_migrate_now_opens_the_tui() {
             "Remind me next time",
             "migration offer did not open",
         );
-        process
-            .write(choice.as_bytes())
-            .expect("choose migration prompt action");
-
-        if choice == "2" {
-            accept_new_workspace(&mut process, &mut output);
-            assert!(legacy.join("config.toml").is_file());
-            assert!(
-                !current.exists(),
-                "the reminder must leave the home in place"
-            );
-            assert_screen_shows(
-                &process,
-                &mut output,
-                "Message Risso",
-                "TUI did not open after choosing Remind me next time",
-            );
-        } else {
-            assert_screen_has_text(
-                &process,
-                &mut output,
-                "Done. Press Enter to start Risso.",
-                "migration did not finish with the Done prompt",
-            );
-            process.write(b"\r").expect("start Risso after migration");
-            assert_screen_shows(
-                &process,
-                &mut output,
-                "Message Risso",
-                "TUI did not open after Migrate now",
-            );
-            assert!(current.join("config.toml").is_file());
-            assert_eq!(
-                legacy.canonicalize().unwrap(),
-                current.canonicalize().unwrap()
-            );
-        }
-
-        arm_idle_exit(&mut process, &mut output);
+        process.write(b"1").expect("choose Migrate now");
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Can't migrate while these are running",
+            "the release migration must still check the live process table",
+        );
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            &format!("{pid}  "),
+            "the release prompt did not list the Orca fixture",
+        );
+        assert!(fixture.legacy().join("config.toml").is_file());
+        assert!(!fixture.current().exists());
+        process.write(b"\x03").expect("quit blocked migration");
         assert_eq!(
             process.wait_for_exit(Duration::from_secs(5)).code(),
             Some(130)
         );
         process.close_io_and_join();
+    });
+}
+
+struct MigrationPromptFixture {
+    home: tempfile::TempDir,
+    cwd: tempfile::TempDir,
+    process_table: std::path::PathBuf,
+}
+
+impl MigrationPromptFixture {
+    fn new() -> Self {
+        let home = tempfile::tempdir().expect("temporary account home");
+        let cwd = tempfile::tempdir().expect("temporary workspace");
+        let process_table = home.path().join("migration-processes.json");
+        let fixture = Self {
+            home,
+            cwd,
+            process_table,
+        };
+        let legacy = fixture.legacy();
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join("config.toml"), "mode = \"suggest\"\n").unwrap();
+        std::fs::write(&fixture.process_table, "[]").unwrap();
+        fixture
+    }
+
+    fn legacy(&self) -> std::path::PathBuf {
+        self.home.path().join(".orca")
+    }
+
+    fn current(&self) -> std::path::PathBuf {
+        self.home.path().join(".risso")
+    }
+
+    fn spawn(&self) -> PtyProcess {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+        command
+            .args(["--provider", "mock", "--cwd"])
+            .arg(self.cwd.path())
+            .env("RISSO_TEST_MIGRATION_PROCESS_TABLE", &self.process_table);
+        PtyProcess::spawn_account_home_command(command, self.home.path())
+            .expect("spawn TUI migration prompt")
+    }
+
+    fn with_blocker(&self, test: impl FnOnce(u32) + std::panic::UnwindSafe) {
+        // Both /proc and macOS ps see a real Orca executable name. The process
+        // itself only waits for EOF and never reads an application home.
+        let blocker_path = self.home.path().join("orca");
+        std::fs::copy(std::env::current_exe().unwrap(), &blocker_path)
+            .expect("copy test executable for the blocker");
+        let mut blocker = Command::new(blocker_path)
+            .args(["--exact", "migration_blocker_fixture"])
+            .env(MIGRATION_BLOCKER_ROLE, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn an Orca-named process");
+        let pid = blocker.id();
+        let result = std::panic::catch_unwind(|| test(pid));
+        drop(blocker.stdin.take());
+        let status = blocker.wait().expect("reap Orca fixture");
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+        assert!(status.success(), "Orca fixture failed: {status}");
+    }
+}
+
+#[test]
+fn migration_blocker_fixture() {
+    if std::env::var_os(MIGRATION_BLOCKER_ROLE).is_some() {
+        io::copy(&mut io::stdin().lock(), &mut io::sink()).expect("wait for fixture release");
     }
 }
 

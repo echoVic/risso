@@ -237,11 +237,8 @@ fn windows_job_object_descendant_helper() {
 #[cfg(windows)]
 #[test]
 fn windows_background_child_does_not_hold_parent_capture_open() {
-    use std::time::{Duration, Instant};
-
     let temp = tempfile::tempdir().expect("tempdir");
     let child_pid = temp.path().join("background-child-pid");
-    let capture_started = Instant::now();
     let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
         .args([
             "--exact",
@@ -251,7 +248,6 @@ fn windows_background_child_does_not_hold_parent_capture_open() {
         .env("ORCA_BACKGROUND_CHILD_PID", &child_pid)
         .output()
         .expect("run background capture parent");
-    let capture_elapsed = capture_started.elapsed();
 
     assert!(output.status.success(), "helper failed: {output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -266,11 +262,8 @@ fn windows_background_child_does_not_hold_parent_capture_open() {
         .expect("valid pid");
     let child_was_running = windows_process_is_running(pid);
     terminate_windows_process(pid).expect("terminate background fixture");
-    // A capture writer inherited by the child keeps output() waiting for EOF.
-    assert!(
-        capture_elapsed < Duration::from_secs(3),
-        "output() waited for the child's 5-second sleep: {capture_elapsed:?}"
-    );
+    // A capture writer inherited by the child would keep output() waiting for
+    // EOF. Seeing the child still running proves output() returned first.
     assert!(
         child_was_running,
         "background child must outlive the capture"
