@@ -4099,7 +4099,7 @@ fn tui_terminal_drawer_streams_a_background_command() {
     let mut process = PtyProcess::spawn_without_prompt(home.path(), cwd.path()).unwrap();
     let mut output = Vec::new();
     accept_new_workspace(&mut process, &mut output);
-    assert_screen_shows(&process, &mut output, "Message Orca", "composer ready");
+    assert_screen_shows(&process, &mut output, "Message Risso", "composer ready");
     resize_console_wide(&mut process, &mut output);
 
     // Prints `start`, waits for the test, prints `done`, then keeps running.
