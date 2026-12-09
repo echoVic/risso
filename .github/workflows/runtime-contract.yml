@@ -7,16 +7,27 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/config.toml"
       - "src/**"
       - "crates/**"
+      - "examples/**"
       - "tests/**"
       - "terminal_bench/**"
       - "npm/orca/**"
       - "npm/risso/**"
+      - "npm/platform-package.json"
       - "install.sh"
       - "install.ps1"
+      - "README.md"
+      - "LICENSE"
+      - ".gitignore"
+      - "docs/public-cli-manifest.json"
+      - "docs/release-process.md"
+      - "docs/releases/v0.5.11.md"
+      - "site/src/docs/md/**"
       - "scripts/**"
       - "docs/superpowers/plans/2026-07-21-runtime-owned-typed-surface-implementation.md"
+      - "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-contract-design.md"
       - "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract*"
       - ".config/nextest.toml"
       - ".gitattributes"
@@ -32,16 +43,27 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/config.toml"
       - "src/**"
       - "crates/**"
+      - "examples/**"
       - "tests/**"
       - "terminal_bench/**"
       - "npm/orca/**"
       - "npm/risso/**"
+      - "npm/platform-package.json"
       - "install.sh"
       - "install.ps1"
+      - "README.md"
+      - "LICENSE"
+      - ".gitignore"
+      - "docs/public-cli-manifest.json"
+      - "docs/release-process.md"
+      - "docs/releases/v0.5.11.md"
+      - "site/src/docs/md/**"
       - "scripts/**"
       - "docs/superpowers/plans/2026-07-21-runtime-owned-typed-surface-implementation.md"
+      - "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-contract-design.md"
       - "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract*"
       - ".config/nextest.toml"
       - ".gitattributes"
@@ -88,13 +110,13 @@ jobs:
       - name: Validate dependency graph and Rust inventory
         run: |
           cargo metadata --locked --format-version 1 > /dev/null
-          cargo test -p orca-tui runtime_surface_contract --lib --locked
+          cargo nextest run -p orca-tui --lib --locked --no-tests=fail --retries 0 -E 'test(=surface_boundary_tests::runtime_surface_contract_user_actions_are_exactly_classified_with_required_recovery_variants)'
       - name: Validate repository adapters and hygiene
         run: |
           python3 -m unittest discover -s terminal_bench -p 'test_*.py' -v
           python3 -m unittest discover -s scripts/eval/computer_use -p test_environment.py
           node scripts/test-repository-hygiene.mjs
-          node --test tests/npm_launcher_contract.test.mjs tests/release_workflow_contract.test.mjs tests/install_sh_contract.test.mjs tests/install_ps1_contract.test.mjs tests/source_home.test.mjs tests/pages_workflow_contract.test.mjs
+          node --test tests/npm_launcher_contract.test.mjs tests/release_workflow_contract.test.mjs tests/install_sh_contract.test.mjs tests/install_ps1_contract.test.mjs tests/install_ps1_http_contract.test.mjs tests/source_home.test.mjs tests/pages_workflow_contract.test.mjs
       - name: Run offline release and eval fixture tests
         run: |
           scratch=$(mktemp -d)
@@ -129,9 +151,17 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets --locked -j 1
           cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0
-          cargo test -p orca-runtime --lib generation_stop_terminal_mapping_preserves_not_started_reasons --locked -- --test-threads=1
-          cargo test -p orca-runtime --lib surface_goal_terminal_checkpoint_failure_recovers_exact_verified_batch --locked -- --test-threads=1
-          cargo test -p orca-runtime --test runtime_host --locked -- --test-threads=1
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 --test-threads=1 -E 'test(=runtime_surface::commit::tests::generation_stop_terminal_mapping_preserves_not_started_reasons)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 --test-threads=1 -E 'test(=runtime_host::tests::surface_goal_terminal_checkpoint_failure_recovers_exact_verified_batch)'
+      - name: Rerun runtime host contracts serially
+        timeout-minutes: 12
+        env:
+          RUST_BACKTRACE: "1"
+        run: cargo test -p orca-runtime --test runtime_host --locked -- --test-threads=1
+      - name: Rerun integration contracts serially
+        env:
+          RUST_BACKTRACE: "1"
+        run: |
           cargo test -p orca-runtime --test subagent_observability_contract --locked -- --test-threads=1
           cargo test -p orca-runtime --test runtime_surface_interaction --locked -- --test-threads=1
           cargo test --test subagent_contract --locked -- --test-threads=1

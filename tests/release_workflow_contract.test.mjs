@@ -242,14 +242,45 @@ test("runtime contract runs the release harness and code-mode tests", () => {
   }
 });
 
-test("runtime contract watches every workflow its contract tests read", () => {
+test("runtime contract uses fail-closed nextest filters for its named Rust gates", () => {
+  const commands = runtimeWorkflow.split(/\r?\n/).map((line) => line.trim());
+  for (const [packageName, name] of [
+    ["orca-tui", "surface_boundary_tests::runtime_surface_contract_user_actions_are_exactly_classified_with_required_recovery_variants"],
+    ["orca-runtime", "runtime_surface::commit::tests::generation_stop_terminal_mapping_preserves_not_started_reasons"],
+    ["orca-runtime", "runtime_host::tests::surface_goal_terminal_checkpoint_failure_recovers_exact_verified_batch"],
+  ]) {
+    const serial = packageName === "orca-runtime" ? " --test-threads=1" : "";
+    const command = `cargo nextest run -p ${packageName} --lib --locked --no-tests=fail --retries 0${serial} -E 'test(=${name})'`;
+    assert.ok(commands.includes(command), `runtime contract must fail on an empty selection for the exact filter ${name}`);
+  }
+});
+
+test("runtime contract times out its serial runtime_host rerun", () => {
+  const step = runtimeWorkflow.split(/\r?\n      - name:/).find((block) =>
+    block.includes("cargo test -p orca-runtime --test runtime_host --locked -- --test-threads=1"));
+  assert.ok(step, "the runtime contract must retain the serial runtime_host rerun");
+  assert.match(step, /\n\s+timeout-minutes: [1-9]\d*\b/, "the serial runtime_host rerun must have a step timeout");
+});
+
+test("runtime contract watches the workflows and other inputs its gates read", () => {
   const triggers = runtimeWorkflow.match(/  pull_request:\r?\n([\s\S]*?)\r?\n  push:\r?\n([\s\S]*?)\r?\n\r?\npermissions:/);
   assert.ok(triggers, "runtime contract needs both PR and main-push path filters");
   for (const [trigger, block] of [["PR", triggers[1]], ["push", triggers[2]]]) {
-    for (const file of ["tui-e2e.yml", "pages.yml", "site-check.yml", "verify-release.yml"]) {
-      assert.ok(block.includes(`".github/workflows/${file}"`), `${trigger} must run the contract when ${file} changes`);
+    for (const file of [
+      ".github/workflows/tui-e2e.yml", ".github/workflows/pages.yml", ".github/workflows/site-check.yml", ".github/workflows/verify-release.yml",
+      "docs/release-process.md", "npm/platform-package.json", "README.md", "LICENSE", ".gitignore",
+      "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-contract-design.md",
+      "site/src/docs/md/**", "docs/releases/v0.5.11.md", "docs/public-cli-manifest.json", ".cargo/config.toml", "examples/**",
+    ]) {
+      assert.ok(block.includes(`"${file}"`), `${trigger} must run the contract when ${file} changes`);
     }
   }
+});
+
+test("runtime contract runs the cross-platform PowerShell installer fixture", () => {
+  const commands = runtimeWorkflow.split("- name: Validate repository adapters and hygiene")[1]?.split("- name:")[0];
+  assert.match(commands ?? "", /node --test [^\r\n]*\btests\/install_ps1_http_contract\.test\.mjs\b/,
+    "Linux must run the PowerShell installer HTTP fixture self-test");
 });
 
 test("runtime contract runs the capability suite with isolated home and temp directories", () => {
