@@ -321,6 +321,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v5
         with:
           path: dist/artifacts
@@ -338,6 +341,7 @@ jobs:
           name: Risso ${{ github.ref_name }}
           prerelease: ${{ contains(github.ref_name, '-') }}
           make_latest: ${{ !contains(github.ref_name, '-') }}
+          body_path: docs/releases/${{ github.ref_name }}.md
           generate_release_notes: true
           files: dist/release/*
 

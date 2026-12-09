@@ -23,6 +23,13 @@ test("release uses npm trusted publishing instead of a long-lived token", () => 
   assert.doesNotMatch(workflow, /NPM_TOKEN is not configured; npm publish skipped/);
 });
 
+test("GitHub Releases include the versioned release notes", () => {
+  const release = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  npm:"));
+  assert.match(release, /uses: actions\/checkout@v5/);
+  assert.match(release, /body_path: docs\/releases\/\$\{\{ github\.ref_name \}\}\.md/);
+  assert.match(release, /generate_release_notes: true/);
+});
+
 test("npm trust is proven before any public asset exists", () => {
   const trust = workflow.slice(workflow.indexOf("  npm-trust:"), workflow.indexOf("  release:"));
   assert.match(trust, /permissions:\n\s+id-token: write/);
