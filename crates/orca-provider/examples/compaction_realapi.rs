@@ -14,12 +14,8 @@ use orca_provider::context::{self, CompactionKind, ContextConfig};
 use orca_provider::prompt_cache::measure_deepseek_prefix_reuse;
 
 fn load_api_key() -> Option<String> {
-    for name in ["RISSO_API_KEY", "ORCA_API_KEY", "DEEPSEEK_API_KEY"] {
-        if let Ok(key) = std::env::var(name)
-            && !key.is_empty()
-        {
-            return Some(key);
-        }
+    if let Some(key) = orca_core::config::file::environment_api_key() {
+        return Some(key);
     }
     let path = std::env::var_os("ORCA_AUTH_FILE")
         .map(std::path::PathBuf::from)

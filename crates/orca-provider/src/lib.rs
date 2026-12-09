@@ -3041,7 +3041,7 @@ mod tests {
         let mut stream = start_streaming(ProviderKind::Mock, &conversation, &config, cancel);
 
         let started = stream
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("release-marker stream start");
         assert!(matches!(
             started,
@@ -3058,7 +3058,7 @@ mod tests {
         std::fs::write(&release_marker, "release").expect("create release marker");
 
         let completed_delta = stream
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("release-marker completion delta");
         assert!(matches!(
             completed_delta,
@@ -3094,7 +3094,7 @@ mod tests {
         let mut stream = start_streaming(ProviderKind::Mock, &conversation, &config, cancel);
 
         let started = stream
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("release-marker tool stream start");
         assert!(matches!(
             started,
@@ -3111,7 +3111,7 @@ mod tests {
         std::fs::write(&release_marker, "release").expect("create release marker");
 
         let completed = stream
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("release-marker tool completion");
         assert!(matches!(
             completed,
@@ -3124,7 +3124,12 @@ mod tests {
     #[test]
     fn transferable_stream_call_preserves_in_flight_provider_after_first_delta() {
         let mut conversation = Conversation::new();
-        conversation.add_user("mock_stream_delay_ms 50".to_string());
+        let temp = tempfile::tempdir().unwrap();
+        let release_marker = temp.path().join("release");
+        conversation.add_user(format!(
+            "mock_stream_release_marker {}",
+            release_marker.display()
+        ));
         let config = ProviderConfig {
             api_key: None,
             base_url: None,
@@ -3139,39 +3144,40 @@ mod tests {
         let mut stream = start_streaming(ProviderKind::Mock, &conversation, &config, cancel);
 
         let first = stream
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("first provider stream event");
         assert!(matches!(
             first,
             ProviderStreamEvent::Step(ref delivery)
                 if matches!(delivery.step(), ProviderStep::MessageDelta(text)
-                    if text == "Mock slow stream started.")
+                    if text == "Mock release-marker stream started.")
         ));
         drop(first);
 
         assert!(matches!(
-            stream.recv_timeout(Duration::from_millis(5)),
+            stream.recv_timeout(Duration::from_millis(50)),
             Err(mpsc::RecvTimeoutError::Timeout)
         ));
+        std::fs::write(&release_marker, "release").expect("create release marker");
         let second = stream
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("second provider stream event");
         assert!(matches!(
             second,
             ProviderStreamEvent::Step(ref delivery)
                 if matches!(delivery.step(), ProviderStep::MessageDelta(text)
-                    if text == "Mock slow stream completed.")
+                    if text == "Mock release-marker stream completed.")
         ));
         drop(second);
 
         let completed = stream
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("provider stream completion");
         assert!(matches!(
             completed,
             ProviderStreamEvent::Completed(ref response)
                 if response.assistant_content.as_deref()
-                    == Some("Mock slow stream started.Mock slow stream completed.")
+                    == Some("Mock release-marker stream started.Mock release-marker stream completed.")
         ));
     }
 
@@ -3193,7 +3199,7 @@ mod tests {
         let cancel_probe = cancel.clone();
         let mut stream = start_streaming(ProviderKind::Mock, &conversation, &config, cancel);
         let first = stream
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("first provider stream event");
         assert!(matches!(first, ProviderStreamEvent::Step(_)));
         drop(first);

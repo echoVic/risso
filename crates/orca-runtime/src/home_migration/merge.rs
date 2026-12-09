@@ -1452,6 +1452,8 @@ mod tests {
                 "home_migration::merge::tests::directory_permissions_are_applied_at_creation_time",
             ])
             .env(CHILD_ENV, "1")
+            .env_remove("ORCA_HOME")
+            .env_remove("RISSO_HOME")
             .output()
             .unwrap();
         assert!(

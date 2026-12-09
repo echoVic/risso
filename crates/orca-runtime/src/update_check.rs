@@ -176,10 +176,11 @@ fn windows_standalone_update_command_from_site(
 
 fn npm_update_command(os: OperatingSystem, spec: &str, switch_package: bool) -> UpdateCommand {
     let package = format!("{NPM_PACKAGE}@{spec}");
-    let mut display = format!("npm install -g {package} --registry {NPM_REGISTRY}");
-    if switch_package {
-        display.push_str(&format!(" && npm uninstall -g {LEGACY_NPM_PACKAGE}"));
-    }
+    let display = if switch_package {
+        format!("`npm install -g {NPM_PACKAGE}@0.6`, then `npm uninstall -g {LEGACY_NPM_PACKAGE}`")
+    } else {
+        format!("npm install -g {package} --registry {NPM_REGISTRY}")
+    };
 
     if os == OperatingSystem::Windows {
         let mut script = format!(
@@ -198,9 +199,12 @@ fn npm_update_command(os: OperatingSystem, spec: &str, switch_package: bool) -> 
             display,
         }
     } else if switch_package {
+        let command = format!(
+            "npm install -g {package} --registry {NPM_REGISTRY} && npm uninstall -g {LEGACY_NPM_PACKAGE}"
+        );
         UpdateCommand {
             program: "sh",
-            args: vec!["-c".to_string(), display.clone()],
+            args: vec!["-c".to_string(), command],
             display,
         }
     } else {
@@ -541,9 +545,11 @@ mod tests {
             spec: "0.6.0-rc.1".into(),
         };
         let display = action.command_display();
-        let install = display
-            .find("install -g @blade-ai/risso@0.6.0-rc.1")
-            .unwrap();
+        assert_eq!(
+            display,
+            "`npm install -g @blade-ai/risso@0.6`, then `npm uninstall -g @blade-ai/orca`"
+        );
+        let install = display.find("install -g @blade-ai/risso@0.6`").unwrap();
         let uninstall = display.find("uninstall -g @blade-ai/orca").unwrap();
         assert!(install < uninstall);
         assert_eq!(
@@ -561,7 +567,7 @@ mod tests {
             spec: "0.6.0-rc.1".into(),
         };
         let command = action.command_for_os(OperatingSystem::Windows);
-        assert!(command.display.contains("@blade-ai/risso@0.6.0-rc.1"));
+        assert!(command.display.contains("@blade-ai/risso@0.6"));
         assert_eq!(command.program, "powershell.exe");
         let script = command.args.last().unwrap();
         let wait = script.find("Wait-Process -Id").unwrap();
@@ -751,6 +757,8 @@ mod tests {
                 "update_check::tests::windows_updater_survives_launcher_exit",
             ])
             .env(MARKER_ENV, &marker)
+            .env_remove("ORCA_HOME")
+            .env_remove("RISSO_HOME")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -803,6 +811,8 @@ mod tests {
                     "--nocapture",
                 ])
                 .env(ROLE_ENV, temp.path())
+                .env_remove("ORCA_HOME")
+                .env_remove("RISSO_HOME")
                 .stdin(Stdio::null())
                 .stdout(Stdio::from(log.try_clone().unwrap()))
                 .stderr(Stdio::from(log));
@@ -848,7 +858,8 @@ mod tests {
             );
             // Clear an inherited Ctrl+C-ignore attribute before launching the
             // PowerShell control and updater.
-            // SAFETY: The null-handler form applies to this process's console.
+            // SAFETY: The null-handler form clears this process's inherited
+            // Ctrl+C-ignore attribute.
             assert_ne!(
                 unsafe { SetConsoleCtrlHandler(None, 0) },
                 0,

@@ -3,6 +3,7 @@ use std::io;
 use orca_core::brand::{COMMAND_NAME, LEGACY_COMMAND_NAME};
 
 use super::RunningProcess;
+use crate::tasks::SUBAGENT_WORKER_PROCESS_PREFIX;
 
 pub(super) fn product_processes(all: Vec<(u32, String)>, self_pid: u32) -> Vec<RunningProcess> {
     all.into_iter()
@@ -14,6 +15,7 @@ pub(super) fn product_processes(all: Vec<(u32, String)>, self_pid: u32) -> Vec<R
             let lower = basename.to_ascii_lowercase();
             let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
             matches!(stem, COMMAND_NAME | LEGACY_COMMAND_NAME)
+                || stem.starts_with(SUBAGENT_WORKER_PROCESS_PREFIX)
         })
         .map(|(pid, name)| RunningProcess { pid, name })
         .collect()
@@ -155,11 +157,20 @@ mod tests {
             (15, "orca".to_string()),
             (16, r"C:\Program Files\Risso\Risso.Exe".to_string()),
             (17, "orca.json".to_string()),
+            (18, "/usr/bin/orca-subagent-worker-task-1234".to_string()),
+            (
+                19,
+                "/usr/bin/not-orca-subagent-worker-task-1234".to_string(),
+            ),
         ];
         let found = product_processes(all, 15);
         assert_eq!(
             found.iter().map(|p| p.pid).collect::<Vec<_>>(),
-            vec![10, 11, 12, 16]
+            vec![10, 11, 12, 16, 18]
+        );
+        assert_eq!(
+            found.last().unwrap().display_name(),
+            "Risso background subagent worker task-1234"
         );
     }
 

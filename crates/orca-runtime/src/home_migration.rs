@@ -108,6 +108,27 @@ pub struct RunningProcess {
     pub name: String,
 }
 
+impl RunningProcess {
+    pub fn display_name(&self) -> String {
+        let basename = self.name.rsplit(['/', '\\']).next().unwrap_or(&self.name);
+        let stem = basename
+            .rsplit_once('.')
+            .filter(|(_, extension)| extension.eq_ignore_ascii_case("exe"))
+            .map_or(basename, |(stem, _)| stem);
+        if stem
+            .to_ascii_lowercase()
+            .starts_with(crate::tasks::SUBAGENT_WORKER_PROCESS_PREFIX)
+        {
+            format!(
+                "Risso background subagent worker {}",
+                &stem[crate::tasks::SUBAGENT_WORKER_PROCESS_PREFIX.len()..]
+            )
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct MigrationReport {
     pub sessions_rewritten: u64,
@@ -1856,8 +1877,14 @@ mod tests {
         let command = orca_core::brand::launched_command_name();
         let mut covered_shapes = GuidanceShapeCoverage(Vec::new());
         for (shape, expected) in [
-            ("file", "clear the obstruction at ~/.orca".into()),
-            ("foreign-link", "clear the obstruction at ~/.orca".into()),
+            (
+                "file",
+                "move the entry at ~/.orca to a safe location".into(),
+            ),
+            (
+                "foreign-link",
+                "move the entry at ~/.orca to a safe location".into(),
+            ),
             (
                 "compatibility-link",
                 format!("Run `{command} migrate` to finish."),
@@ -1917,7 +1944,10 @@ mod tests {
             MigrationDirection::Rollback,
             Some(&error),
         );
-        assert!(guidance.contains("clear the obstruction"), "{guidance}");
+        assert!(
+            guidance.contains("move the entry at ~/.orca to a safe location"),
+            "{guidance}"
+        );
     }
 
     #[test]

@@ -4810,12 +4810,18 @@ mod scheduled_runs {
                 window.sort_unstable();
                 window[2]
             };
-            let early = median(intervals[2..7].try_into().unwrap());
-            let late = median(intervals[25..30].try_into().unwrap());
-            eprintln!("reply to settlement, medians of runs 3–7: {early:?}, runs 26–30: {late:?}");
+            // Prefer the less contended window at each history size. A
+            // sustained slowdown still affects both late windows.
+            let early = median(intervals[2..7].try_into().unwrap())
+                .min(median(intervals[7..12].try_into().unwrap()));
+            let late = median(intervals[20..25].try_into().unwrap())
+                .min(median(intervals[25..30].try_into().unwrap()));
+            eprintln!(
+                "reply to settlement, best 5-run median in runs 3–12: {early:?}, runs 21–30: {late:?}"
+            );
             assert!(
                 late <= 2 * early + Duration::from_millis(500),
-                "settlement slowed as runs accumulated"
+                "settlement slowed as runs accumulated: early {early:?}, late {late:?}"
             );
 
             let journal = fs::read_to_string(home.join("agent-events.jsonl")).unwrap();

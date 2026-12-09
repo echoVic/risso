@@ -7510,8 +7510,7 @@ fn terminate_worker(worker: &mut OwnedWorker) {
 /// How long a stop waits for a launching worker to be handed over.
 const WORKER_HANDOFF_WAIT: Duration = Duration::from_secs(5);
 
-#[cfg(unix)]
-const SUBAGENT_WORKER_PROCESS_PREFIX: &str = "orca-subagent-worker-";
+pub(crate) const SUBAGENT_WORKER_PROCESS_PREFIX: &str = "orca-subagent-worker-";
 
 #[cfg(unix)]
 pub(crate) fn subagent_worker_process_name(agent_id: &str) -> String {

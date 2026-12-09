@@ -11,12 +11,8 @@ use orca_core::conversation::{Conversation, Message};
 use orca_provider::{ProviderConfig, call};
 
 fn load_api_key() -> Option<String> {
-    for name in ["RISSO_API_KEY", "ORCA_API_KEY", "DEEPSEEK_API_KEY"] {
-        if let Ok(key) = std::env::var(name)
-            && !key.is_empty()
-        {
-            return Some(key);
-        }
+    if let Some(key) = orca_core::config::file::environment_api_key() {
+        return Some(key);
     }
     let path = orca_core::config::file::auth_path()?;
     let content = std::fs::read_to_string(path).ok()?;

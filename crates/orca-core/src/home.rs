@@ -499,13 +499,14 @@ mod tests {
             HOME_MARKER_FILE,
             "file",
         ];
+        #[cfg(not(unix))]
         let legacy_shapes = ["absent", "directory"];
         #[cfg(unix)]
-        let risso_shapes = risso_shapes.into_iter().chain(["link"]);
+        let legacy_shapes = ["absent", "directory", "link", "broken"];
         #[cfg(unix)]
-        let legacy_shapes = legacy_shapes.into_iter().chain(["link", "broken"]);
+        let risso_shapes = risso_shapes.into_iter().chain(["link"]);
         for current in risso_shapes {
-            for old in legacy_shapes.clone() {
+            for &old in &legacy_shapes {
                 let account = tempfile::tempdir().unwrap();
                 #[cfg(unix)]
                 let external = tempfile::tempdir().unwrap();

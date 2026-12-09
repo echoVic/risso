@@ -242,7 +242,7 @@ fn run_with_io(
                     out,
                     "  {}  {}",
                     process.pid,
-                    display_path(account_home, Path::new(&process.name))
+                    display_path(account_home, Path::new(&process.display_name()))
                 )?;
             }
             writeln!(out, "Quit them, then retry.")?;
@@ -615,7 +615,7 @@ pub fn failure_guidance(
             return "Fix the permissions on the Risso home before retrying.".into();
         }
         return format!(
-            "With Risso closed, clear the obstruction at {} before retrying.",
+            "With Risso closed, move the entry at {} to a safe location, then retry.",
             display_path(account_home, path)
         );
     }
@@ -737,7 +737,7 @@ pub(crate) fn incomplete_guidance(
     if let Some(path) = home_migration::forward_obstruction(paths) {
         let account = paths.to.parent().unwrap_or_else(|| Path::new("."));
         return format!(
-            "With Risso closed, clear the obstruction at {} before retrying.",
+            "With Risso closed, move the entry at {} to a safe location, then retry.",
             display_path(account, &path)
         );
     }
@@ -764,7 +764,7 @@ pub fn display_path(account_home: &Path, path: &Path) -> String {
     {
         let path = display_absolute_path(path);
         let account = display_absolute_path(account_home);
-        return display_path_in_home(Path::new(&account), Path::new(&path));
+        display_path_in_home(Path::new(&account), Path::new(&path))
     }
     #[cfg(not(windows))]
     display_path_in_home(account_home, path)
@@ -1877,6 +1877,10 @@ pub(crate) mod tests {
     fn rollback_refuses_case_b_until_the_older_orca_is_merged() {
         let home = account();
         let paths = fixture(home.path());
+        fs::create_dir_all(&paths.to).unwrap();
+        fs::write(paths.to.join(home_migration::HOME_MARKER_FILE), b"").unwrap();
+        fs::write(paths.from.join("initial-clash"), b"older").unwrap();
+        fs::write(paths.to.join("initial-clash"), b"risso").unwrap();
         crate::home_migration::migrate(&paths, no_processes, &mut |_| {}).unwrap();
         #[cfg(unix)]
         fs::remove_file(&paths.from).unwrap();
@@ -1903,6 +1907,30 @@ pub(crate) mod tests {
         );
         assert!(paths.from.join("older-session.jsonl").is_file());
         assert!(paths.to.join(MARKER_FILE).is_file());
+
+        let request = MigrateRequest {
+            yes: true,
+            ..Default::default()
+        };
+        let (code, text) = invoke(home.path(), request, no_processes, false, b"");
+        assert_eq!(
+            code, 0,
+            "forward migration should replace the old marker: {text}"
+        );
+        let marker: serde_json::Value =
+            serde_json::from_slice(&fs::read(paths.to.join(MARKER_FILE)).unwrap()).unwrap();
+        assert_eq!(marker["state"], "done", "{marker}");
+        assert_eq!(
+            marker["historicalMerges"].as_array().unwrap().len(),
+            1,
+            "the replacement marker must retain the earlier merge history: {marker}"
+        );
+        assert_eq!(marker["merges"].as_array().unwrap().len(), 1, "{marker}");
+        assert!(legacy_link_in_place(&paths));
+        assert_eq!(
+            fs::read(paths.to.join("older-session.jsonl")).unwrap(),
+            b"older"
+        );
     }
 
     #[test]
@@ -1954,7 +1982,10 @@ pub(crate) mod tests {
         };
         let (code, text) = invoke(home.path(), request, no_processes, false, b"");
         assert_eq!(code, 1);
-        assert!(text.contains("clear the obstruction"), "{text}");
+        assert!(
+            text.contains("move the entry at ~/.orca to a safe location"),
+            "{text}"
+        );
         assert!(!text.contains("to finish"), "{text}");
         fs::remove_file(obstruction).unwrap();
         assert_eq!(invoke(home.path(), request, no_processes, false, b"").0, 0);

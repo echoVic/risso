@@ -9,12 +9,8 @@ use orca_core::conversation::{Conversation, ImageDetail, ImageInput, ImageSource
 use orca_provider::ProviderConfig;
 
 fn api_key() -> Option<String> {
-    for name in ["RISSO_API_KEY", "ORCA_API_KEY", "DEEPSEEK_API_KEY"] {
-        if let Ok(key) = std::env::var(name)
-            && !key.trim().is_empty()
-        {
-            return Some(key);
-        }
+    if let Some(key) = orca_core::config::file::environment_api_key() {
+        return Some(key);
     }
     let path = orca_core::config::file::auth_path()?;
     let value: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;

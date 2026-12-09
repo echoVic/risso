@@ -399,13 +399,18 @@ pub fn environment_overrides() -> Result<ConfigOverrides, String> {
         mode: crate::brand::env_var("MODE")
             .map(|mode| parse_approval_mode_value(&mode))
             .transpose()?,
-        api_key: product_or_deepseek_env("API_KEY"),
+        api_key: environment_api_key(),
         base_url: product_or_deepseek_env("BASE_URL")
             .and_then(|value| normalize_base_url_override(&value)),
         reasoning_effort: product_or_deepseek_env("REASONING_EFFORT")
             .map(|effort| parse_reasoning_effort(&effort))
             .transpose()?,
     })
+}
+
+/// Resolve the provider API key by environment precedence, including empty values.
+pub fn environment_api_key() -> Option<String> {
+    product_or_deepseek_env("API_KEY")
 }
 
 fn product_or_deepseek_env(suffix: &str) -> Option<String> {
@@ -1019,6 +1024,38 @@ mod tests {
         assert_eq!(environment_overrides().unwrap().model.as_deref(), Some("b"));
         unsafe { std::env::remove_var("ORCA_MODEL") };
         assert_eq!(environment_overrides().unwrap().model.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn empty_risso_api_key_still_wins_over_orca_and_deepseek() {
+        struct Restore([(&'static str, Option<std::ffi::OsString>); 3]);
+
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (name, value) in &self.0 {
+                    unsafe {
+                        match value {
+                            Some(value) => std::env::set_var(name, value),
+                            None => std::env::remove_var(name),
+                        }
+                    }
+                }
+            }
+        }
+
+        let _guard = lock_effective_config_env();
+        let names = ["RISSO_API_KEY", "ORCA_API_KEY", "DEEPSEEK_API_KEY"];
+        let _restore = Restore(names.map(|name| (name, std::env::var_os(name))));
+        unsafe {
+            std::env::set_var("RISSO_API_KEY", "");
+            std::env::set_var("ORCA_API_KEY", "legacy-key");
+            std::env::set_var("DEEPSEEK_API_KEY", "deepseek-key");
+        }
+
+        assert_eq!(
+            environment_overrides().unwrap().api_key.as_deref(),
+            Some("")
+        );
     }
 
     #[test]
