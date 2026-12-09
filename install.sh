@@ -248,7 +248,7 @@ main() {
   if [ "$binary" = risso ]; then
     alias_path="${INSTALL_DIR}/orca"
     install_orca_alias
-    if old_orca="$(command -v orca)" && [ "$old_orca" != "$alias_path" ]; then
+    if old_orca="$(command -v orca)"; then
       old_version="$(orca_version "$old_orca")"
       case "$old_version" in
         "orca 0."*) say "${old_orca} still runs older Orca (${old_version})." ;;

@@ -252,7 +252,7 @@ try {
         $aliasPath = Join-Path $InstallDir "orca.exe"
         Install-OrcaAlias $installPath $aliasPath
         $oldOrca = Get-Command orca -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($oldOrca -and $oldOrca.Source -ne ([IO.Path]::GetFullPath($aliasPath))) {
+        if ($oldOrca) {
             $oldVersion = Get-OrcaVersion $oldOrca.Source
             if ($oldVersion -cmatch '^orca 0\.') {
                 Write-Host "$($oldOrca.Source) still runs older Orca ($oldVersion)."

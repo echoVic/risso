@@ -257,8 +257,10 @@ test("install.ps1 HTTP contract under Windows PowerShell 5.1", { skip: process.p
   await t.test("installed Orca 0.5 is replaced and a Risso alias is refreshed", async (t) => {
     const upgrade = await installCase(t, { local: "Orca" });
     assertAlias(upgrade.result, upgrade.alias, "risso 0.6.0");
+    assert.doesNotMatch(upgrade.result.output, /still runs older Orca/, "a Risso alias must not be reported as older Orca");
     const reinstall = await installCase(t, { modern: refresh, previous: upgrade });
     assertAlias(reinstall.result, reinstall.alias, "risso 0.6.1");
+    assert.doesNotMatch(reinstall.result.output, /still runs older Orca/, "a refreshed Risso alias must not be reported as older Orca");
   });
 
   await t.test("a foreign orca.exe stays in place despite a PATH upgrade", async (t) => {
@@ -281,5 +283,14 @@ test("install.ps1 HTTP contract under Windows PowerShell 5.1", { skip: process.p
     assert.equal(result.status, 0, result.output);
     assert.equal(existsSync(alias), false, "the opt-out must prevent alias creation on upgrade");
     assertNotice(result, pathOrca, "orca 0.4.31");
+  });
+
+  await t.test("the alias opt-out keeps and reports Orca 0.5 in INSTALL_DIR", async (t) => {
+    const { result, alias, risso } = await installCase(t, { local: "Orca", overrides: { RISSO_NO_ORCA_ALIAS: "1" } });
+    assert.equal(result.status, 0, result.output);
+    assert.ok(existsSync(risso), "the opt-out must still install Risso");
+    assert.deepEqual(readFileSync(alias), readFileSync(path.join(root, "Orca.exe")),
+      "the opt-out must leave the installed Orca executable in place");
+    assertNotice(result, alias, "orca 0.5.34");
   });
 });

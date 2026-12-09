@@ -186,6 +186,7 @@ async function runCases(t, tool, target) {
     "orca directory is kept with a warning",
     "Orca 0.5 elsewhere on PATH creates an alias and a notice",
     "RISSO_NO_ORCA_ALIAS leaves Orca 0.4 on PATH with a notice",
+    "RISSO_NO_ORCA_ALIAS keeps Orca 0.5 in INSTALL_DIR with a notice",
     "blank Risso overrides fall back to Orca overrides",
     "blank Orca overrides fall back to defaults",
     "truncated 200 checksum is a download failure",
@@ -222,7 +223,8 @@ async function runCases(t, tool, target) {
         const pathOrca = path.join(wrapperDir, "orca");
         const pathVersion = scenario.includes("Orca 0.4") ? "orca 0.4.31" : "orca 0.5.34";
         const foreignVersion = "Screen reader 46\norca 0.5.34";
-        if (scenario.startsWith("Orca 0.5 in INSTALL_DIR")) writeVersion(alias, "orca 0.5.34");
+        const orcaInInstallDir = scenario.includes("Orca 0.5 in INSTALL_DIR");
+        if (orcaInInstallDir) writeVersion(alias, pathVersion);
         if (scenario.startsWith("reinstall")) symlinkSync(path.join(installDir, "risso"), alias);
         if (scenario.startsWith("foreign orca")) writeVersion(alias, foreignVersion);
         if (scenario.startsWith("orca directory")) mkdirSync(alias);
@@ -252,6 +254,7 @@ async function runCases(t, tool, target) {
           assert.equal(existsSync(alias), false, "fresh install must leave orca absent");
         } else if (scenario.startsWith("Orca 0.5 in") || scenario.startsWith("reinstall")) {
           assertAlias(result, alias, installDir);
+          assert.doesNotMatch(result.stdout, /still runs older Orca/, "a Risso alias must not be reported as older Orca");
         } else if (scenario.startsWith("both archives")) {
           assert.notEqual(result.status, 0, "two missing archives must fail the install");
           assert.ok(serverInfo.requests.some((request) => request.endsWith(`/orca-${target}.tar.gz`)), "both archives must be requested");
@@ -295,9 +298,11 @@ async function runCases(t, tool, target) {
         } else if (scenario.includes("NO_ORCA")) {
           assert.equal(result.status, 0, result.output);
           assertInstalled(installDir, "risso");
-          assert.equal(existsSync(alias), false, "the opt-out must prevent alias creation on upgrade");
-          assertOlderOrcaNotice(result, pathOrca, pathVersion);
-          assert.equal(execFileSync(pathOrca, ["--version"], { encoding: "utf8" }).trim(), pathVersion);
+          assert.equal(existsSync(alias), orcaInInstallDir, "the opt-out must preserve the prior state of the alias path");
+          const oldOrca = orcaInInstallDir ? alias : pathOrca;
+          assert.equal(execFileSync(oldOrca, ["--version"], { encoding: "utf8" }).trim(), pathVersion,
+            "the opt-out must leave the old Orca executable in place");
+          assertOlderOrcaNotice(result, oldOrca, pathVersion);
         } else if (scenario.includes("truncated")) {
           assert.notEqual(result.status, 0);
           assert.match(result.stderr, /download failed.*\.sha256/);
