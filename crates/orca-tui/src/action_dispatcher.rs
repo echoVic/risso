@@ -2417,6 +2417,8 @@ pub(crate) mod tests {
         TuiSurfaceTaskControl,
         String,
     ) {
+        use orca_platform::shell::{ShellKind, ShellResolver};
+
         let home = crate::test_support::isolate_orca_home();
         let host = RuntimeHost::start().expect("runtime host");
         let mut config = crate::test_support::test_run_config();
@@ -2425,9 +2427,20 @@ pub(crate) mod tests {
         let thread = host
             .start_thread(config, "background commands")
             .expect("runtime thread");
+        let command = match ShellResolver::for_current_host_in(home.path())
+            .resolve_from_environment()
+            .expect("resolve fixture shell")
+            .kind()
+        {
+            ShellKind::Posix | ShellKind::GitBash => "sleep 30",
+            ShellKind::PowerShell(_) => "Start-Sleep -Seconds 30",
+            ShellKind::Cmd => "ping 127.0.0.1 -n 31 > nul",
+        };
         thread
             .start_turn(
-                orca_runtime::runtime_host::HostedTurnRequest::new("bash_wait 100 :: sleep 30"),
+                orca_runtime::runtime_host::HostedTurnRequest::new(format!(
+                    "bash_wait 100 :: {command}"
+                )),
                 io::sink(),
             )
             .expect("start the turn")

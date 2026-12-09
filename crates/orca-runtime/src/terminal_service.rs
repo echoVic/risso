@@ -1802,24 +1802,22 @@ fn termination_label(termination: ShellSessionTermination) -> &'static str {
 }
 
 #[cfg(test)]
+pub(crate) fn host_long_running_command() -> &'static str {
+    use orca_platform::shell::{ShellKind, ShellResolver};
+    match ShellResolver::for_current_host()
+        .resolve_from_environment()
+        .expect("resolve host shell")
+        .kind()
+    {
+        ShellKind::Posix | ShellKind::GitBash => "printf ready; sleep 30",
+        ShellKind::PowerShell(_) => "Write-Host -NoNewline 'ready'; Start-Sleep -Seconds 30",
+        ShellKind::Cmd => "echo ready & ping 127.0.0.1 -n 31 > nul",
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    fn host_long_running_command() -> &'static str {
-        match orca_platform::shell::ShellResolver::for_current_host()
-            .resolve_from_environment()
-            .expect("resolve host shell")
-            .kind()
-        {
-            orca_platform::shell::ShellKind::Posix | orca_platform::shell::ShellKind::GitBash => {
-                "printf ready; sleep 30"
-            }
-            orca_platform::shell::ShellKind::PowerShell(_) => {
-                "Write-Host -NoNewline 'ready'; Start-Sleep -Seconds 30"
-            }
-            orca_platform::shell::ShellKind::Cmd => "echo ready & ping 127.0.0.1 -n 31 > nul",
-        }
-    }
 
     fn service(cwd: &Path) -> (TerminalService, TaskRegistry) {
         let registry = TaskRegistry::new_persistent(
@@ -3884,6 +3882,7 @@ mod tests {
 
     /// A running gated command with the given output, wrapped in a service.
     fn service_with_output(cwd: &Path, output: &str) -> (TerminalService, ShellSessionHandle) {
+        let _home = crate::history::redirect_test_orca_home(cwd);
         let registry = TaskRegistry::new_persistent(
             format!("paged-{}", uuid::Uuid::new_v4()),
             cwd.join("tasks"),
@@ -3903,6 +3902,7 @@ mod tests {
     #[test]
     fn background_tasks_lists_commands_that_outlive_their_call() {
         let temp = tempfile::tempdir().expect("tempdir");
+        let _home = crate::history::redirect_test_orca_home(temp.path());
         let (service, _) = service(temp.path());
         let overlay = TurnPermissionOverlay::default();
         assert!(service.background_tasks().expect("list").is_empty());
@@ -4060,6 +4060,7 @@ mod tests {
     #[test]
     fn a_user_stop_queues_a_notice_for_the_model() {
         let temp = tempfile::tempdir().expect("tempdir");
+        let _home = crate::history::redirect_test_orca_home(temp.path());
         let (service, _) = service(temp.path());
         let overlay = TurnPermissionOverlay::default();
         let started = start(
@@ -4085,17 +4086,24 @@ mod tests {
 
     #[test]
     fn a_user_stop_of_an_ended_command_keeps_its_notice() {
+        use orca_platform::shell::{ShellKind, ShellResolver};
+
         let temp = tempfile::tempdir().expect("tempdir");
+        let _home = crate::history::redirect_test_orca_home(temp.path());
         let (service, _) = service(temp.path());
         let overlay = TurnPermissionOverlay::default();
+        let command = match ShellResolver::for_current_host()
+            .resolve_from_environment()
+            .expect("resolve host shell")
+            .kind()
+        {
+            ShellKind::Posix | ShellKind::GitBash => "sleep 0.2; exit 3",
+            ShellKind::PowerShell(_) => "Start-Sleep -Milliseconds 200; exit 3",
+            ShellKind::Cmd => "ping 127.0.0.1 -n 2 > nul & exit /b 3",
+        };
         let started = start(
             &service,
-            request(
-                "sleep 0.2; exit 3",
-                temp.path(),
-                &overlay,
-                ShellTerminalMode::pipe(),
-            ),
+            request(command, temp.path(), &overlay, ShellTerminalMode::pipe()),
             Duration::from_millis(10),
             8 * 1024,
             || false,
@@ -4125,6 +4133,7 @@ mod tests {
     #[test]
     fn a_listed_command_survives_an_output_read_error() {
         let temp = tempfile::tempdir().expect("tempdir");
+        let _home = crate::history::redirect_test_orca_home(temp.path());
         let registry = TaskRegistry::new_persistent(
             format!("failing-{}", uuid::Uuid::new_v4()),
             temp.path().join("tasks"),
