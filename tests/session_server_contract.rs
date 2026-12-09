@@ -3415,9 +3415,21 @@ fn server_mode_command_exec_honors_cwd_and_env_overrides() {
         .find(|event| event["id"] == "cmd" && event["event"] == "command_exec_completed")
         .expect("command_exec_completed event");
     assert_eq!(completed["exitCode"], 0);
+    let expected_cwd = {
+        #[cfg(windows)]
+        {
+            orca_platform::fs::ordinary_windows_path(command_dir.to_str().unwrap())
+                .expect("ordinary Windows command cwd")
+                .into_owned()
+        }
+        #[cfg(not(windows))]
+        {
+            command_dir.display().to_string()
+        }
+    };
     assert_eq!(
         completed["stdout"],
-        format!("{}|request|added|unset", command_dir.display())
+        format!("{expected_cwd}|request|added|unset")
     );
     assert_eq!(completed["stderr"], "");
 }
