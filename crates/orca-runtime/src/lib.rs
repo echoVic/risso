@@ -104,6 +104,7 @@ pub mod subagent_event_relay;
 mod subagent_placement;
 pub mod task_view;
 mod terminal_service;
+pub mod terminal_view;
 
 pub fn shell_readiness_warning(config: &orca_core::config::RunConfig) -> Option<String> {
     shell_readiness::ShellReadiness::for_config(config).startup_warning()

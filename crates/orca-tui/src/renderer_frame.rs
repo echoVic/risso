@@ -114,9 +114,12 @@ impl RendererFrameOwner {
             self.scheduler.did_animate(now);
         }
 
+        // The console polls main's background commands while it is open.
+        let terminal_wait = crate::console::terminal::tick(state, now).unwrap_or(Duration::MAX);
         self.scheduler
             .poll_timeout(now, animation_active)
             .min(pricing_wait)
+            .min(terminal_wait)
     }
 
     pub(crate) fn mark_dirty(&mut self) {

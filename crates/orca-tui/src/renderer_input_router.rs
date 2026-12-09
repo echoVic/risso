@@ -3095,13 +3095,16 @@ mod tests {
     }
 
     #[test]
-    fn threads_click_replaces_shell_output_with_the_saved_preview() {
+    fn threads_click_shows_the_saved_preview_above_the_drawer() {
         let mut fixture = console_threads_fixture();
         open_overview_shell(&mut fixture);
         click_console_row(&mut fixture, "Saved parser tests", 2);
         let frame = draw_surface_fixture(&mut fixture, 160, 40);
         assert!(frame.contains("Preview · Enter to switch"), "{frame}");
-        assert!(!crate::console::overview::shell_output_open(&fixture.state));
+        assert!(
+            frame.contains("▾ Terminal") && crate::console::terminal::is_open(&fixture.state),
+            "{frame}"
+        );
         click_console_row(&mut fixture, "Saved parser tests", 2);
         assert!(matches!(
             fixture.action_rx.try_recv(),
@@ -4084,6 +4087,478 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_running_background_command_appears_in_the_overview() {
+        use orca_runtime::terminal_view::{TerminalTaskState, TerminalTaskView};
+        let mut fixture = console_threads_fixture();
+        // The console fixture's state comes from `golden_state`; route its
+        // actions to the fixture's receiver.
+        fixture.state.event_tx = fixture.action_tx.clone();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        crate::console::terminal::tick(&mut fixture.state, std::time::Instant::now());
+        let request = fixture
+            .action_rx
+            .try_iter()
+            .find_map(|action| match action {
+                UserAction::ReadTerminal(request) => Some(request),
+                _ => None,
+            })
+            .expect("the console reads the list of background commands");
+        crate::console::terminal::apply_read(
+            &mut fixture.state,
+            request,
+            Ok(crate::protocol::TerminalReadResult {
+                thread_id: "main-thread".into(),
+                tasks: Some(vec![TerminalTaskView {
+                    task_id: "dev".into(),
+                    description: "npm run dev".into(),
+                    started_at_ms: 1,
+                    state: TerminalTaskState::Running,
+                    output_bytes: 0,
+                }]),
+                page: None,
+            }),
+        );
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("Background tasks · 1") && frame.contains("npm run dev · running"),
+            "{frame}"
+        );
+    }
+
+    /// The console with the drawer open on a running dev server, beside an
+    /// ended test run.
+    fn drawer_fixture() -> Fixture {
+        use orca_runtime::terminal_view::{
+            TerminalOutputPage, TerminalTaskState, TerminalTaskView,
+        };
+        let mut fixture = console_threads_fixture();
+        fixture.state.event_tx = fixture.action_tx.clone();
+        let now_ms = orca_runtime::pricing::rates::off_peak_instant().timestamp_millis();
+        let tasks = vec![
+            TerminalTaskView {
+                task_id: "dev".into(),
+                description: "npm run dev".into(),
+                started_at_ms: now_ms - 12_000,
+                state: TerminalTaskState::Running,
+                output_bytes: 0,
+            },
+            TerminalTaskView {
+                task_id: "test".into(),
+                description: "cargo test".into(),
+                started_at_ms: now_ms - 50_000,
+                state: TerminalTaskState::Failed { code: Some(2) },
+                output_bytes: 0,
+            },
+        ];
+        draw_surface_fixture(&mut fixture, 160, 40);
+        crate::console::terminal::open_on(&mut fixture.state, "dev");
+        crate::console::terminal::tick(&mut fixture.state, Instant::now());
+        let request = fixture
+            .action_rx
+            .try_iter()
+            .find_map(|action| match action {
+                UserAction::ReadTerminal(request) => Some(request),
+                _ => None,
+            })
+            .expect("the drawer reads its command");
+        let text = "\n  VITE v5.4.2  ready in 312 ms\n\n  ➜  Local:   http://localhost:5173/\n  ➜  Network: use --host to expose\n";
+        crate::console::terminal::apply_read(
+            &mut fixture.state,
+            request,
+            Ok(crate::protocol::TerminalReadResult {
+                thread_id: "main-thread".into(),
+                tasks: Some(tasks),
+                page: Some(TerminalOutputPage {
+                    task_id: "dev".into(),
+                    text: text.into(),
+                    offset: 0,
+                    next_offset: text.len(),
+                    omitted_before: 0,
+                    eof: false,
+                    state: TerminalTaskState::Running,
+                }),
+            }),
+        );
+        fixture
+    }
+
+    #[test]
+    fn the_conversation_keeps_the_rows_above_the_drawer() {
+        let mut fixture = drawer_fixture();
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        let rows: Vec<&str> = frame.lines().collect();
+        let header = rows
+            .iter()
+            .position(|row| row.contains("▾ Terminal"))
+            .unwrap_or_else(|| panic!("{frame}"));
+        // The center has 39 rows under the top bar, so the drawer takes 13.
+        assert_eq!(header, 1 + 39 - 13, "{frame}");
+        assert!(rows[header - 1].contains("deepseek-flash · max"), "{frame}");
+        assert!(rows[header].contains("running · 12s"), "{frame}");
+        assert!(frame.contains("Local:   http://localhost:5173/"), "{frame}");
+        assert!(
+            frame.contains("Add the regression case"),
+            "the composer stays: {frame}"
+        );
+    }
+
+    #[test]
+    fn terminal_drawer_goldens() {
+        for (width, height, name) in [
+            (160, 40, "console-terminal-drawer-160x40"),
+            (120, 34, "console-terminal-drawer-120x34"),
+            (100, 24, "console-terminal-drawer-100x24"),
+        ] {
+            let mut fixture = drawer_fixture();
+            let frame = draw_surface_fixture(&mut fixture, width, height);
+            crate::test_support::assert_golden(name, &frame);
+        }
+    }
+
+    /// Answers the drawer's next read with `text` appended to the dev server's
+    /// output, `step` seconds on so the read is due.
+    fn feed_drawer(fixture: &mut Fixture, step: u64, text: &str) {
+        use orca_runtime::terminal_view::{TerminalOutputPage, TerminalTaskState};
+        crate::console::terminal::tick(
+            &mut fixture.state,
+            Instant::now() + std::time::Duration::from_secs(step),
+        );
+        let request = fixture
+            .action_rx
+            .try_iter()
+            .find_map(|action| match action {
+                UserAction::ReadTerminal(request) => Some(request),
+                _ => None,
+            })
+            .expect("a due read");
+        let tasks = crate::console::terminal::listed(&fixture.state).to_vec();
+        let offset = request.offset;
+        crate::console::terminal::apply_read(
+            &mut fixture.state,
+            request,
+            Ok(crate::protocol::TerminalReadResult {
+                thread_id: "main-thread".into(),
+                tasks: Some(tasks),
+                page: Some(TerminalOutputPage {
+                    task_id: "dev".into(),
+                    text: text.into(),
+                    offset,
+                    next_offset: offset + text.len(),
+                    omitted_before: 0,
+                    eof: false,
+                    state: TerminalTaskState::Running,
+                }),
+            }),
+        );
+    }
+
+    fn console_focus(fixture: &Fixture) -> crate::console::ConsoleFocus {
+        fixture.state.console.as_ref().unwrap().focus
+    }
+
+    fn focus_drawer(fixture: &mut Fixture) {
+        while console_focus(fixture) != crate::console::ConsoleFocus::Drawer {
+            surface_key(fixture, KeyCode::Tab, KeyModifiers::NONE);
+        }
+    }
+
+    fn drawer_header(fixture: &mut Fixture) -> String {
+        let frame = draw_surface_fixture(fixture, 160, 40);
+        frame
+            .lines()
+            .find(|row| row.contains("▾ Terminal"))
+            .unwrap_or_else(|| panic!("{frame}"))
+            .to_owned()
+    }
+
+    #[test]
+    fn opening_a_background_command_focuses_the_drawer() {
+        for click in [false, true] {
+            let mut fixture = drawer_fixture();
+            crate::console::terminal::close(&mut fixture.state);
+            if click {
+                click_console_row(&mut fixture, "cargo test · exit 2", 117);
+            } else {
+                focus_overview(&mut fixture);
+                let frame = draw_surface_fixture(&mut fixture, 160, 40);
+                let rows: Vec<&str> = frame.lines().collect();
+                let target = rows
+                    .iter()
+                    .position(|row| row.contains("cargo test · exit 2"))
+                    .unwrap();
+                let first = rows
+                    .iter()
+                    .position(|row| row.contains("Review · "))
+                    .unwrap();
+                for _ in first..target {
+                    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+                }
+                surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+            }
+            assert!(
+                crate::console::terminal::is_open(&fixture.state),
+                "click={click}"
+            );
+            assert_eq!(
+                console_focus(&fixture),
+                crate::console::ConsoleFocus::Drawer
+            );
+            assert!(
+                drawer_header(&mut fixture).ends_with("exit 2│"),
+                "click={click}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_drawer_follows_new_output_until_scrolled_up() {
+        let mut fixture = drawer_fixture();
+        focus_drawer(&mut fixture);
+        let lines: String = (1..=40).map(|n| format!("build line {n:02}\n")).collect();
+        feed_drawer(&mut fixture, 1, &lines);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("build line 40") && !frame.contains("build line 20"),
+            "{frame}"
+        );
+
+        surface_key(&mut fixture, KeyCode::Up, KeyModifiers::NONE);
+        feed_drawer(&mut fixture, 2, "build line 41\n");
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            !frame.contains("build line 41"),
+            "the view stays put: {frame}"
+        );
+        assert!(frame.contains("build line 39"), "{frame}");
+        assert!(drawer_header(&mut fixture).contains("End to follow"));
+    }
+
+    #[test]
+    fn key_releases_do_not_move_or_stop_in_the_drawer() {
+        use crossterm::event::{KeyEvent, KeyEventKind};
+        let mut fixture = drawer_fixture();
+        focus_drawer(&mut fixture);
+        let lines: String = (1..=40).map(|n| format!("build line {n:02}\n")).collect();
+        feed_drawer(&mut fixture, 1, &lines);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        let release = |code| {
+            Event::Key(KeyEvent {
+                kind: KeyEventKind::Release,
+                ..KeyEvent::new(code, KeyModifiers::NONE)
+            })
+        };
+        surface_key(&mut fixture, KeyCode::Up, KeyModifiers::NONE);
+        route_surface_event(&mut fixture, release(KeyCode::Up));
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("build line 39") && !frame.contains("build line 40"),
+            "one row up: {frame}"
+        );
+        assert!(frame.contains("build line 29"), "only one row: {frame}");
+        route_surface_event(&mut fixture, release(KeyCode::Char('x')));
+        assert!(
+            fixture.state.confirm.is_none(),
+            "a release does not ask to stop"
+        );
+    }
+
+    #[test]
+    fn a_held_view_stays_on_its_lines_when_old_output_is_dropped() {
+        let mut fixture = drawer_fixture();
+        focus_drawer(&mut fixture);
+        let first: String = (0..20_000).map(|n| format!("line {n:06}\n")).collect();
+        feed_drawer(&mut fixture, 1, &first);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        for _ in 0..5 {
+            surface_key(&mut fixture, KeyCode::Up, KeyModifiers::NONE);
+        }
+        let top_line = |fixture: &mut Fixture| {
+            let frame = draw_surface_fixture(fixture, 160, 40);
+            let lines: Vec<&str> = frame.lines().collect();
+            let header = lines
+                .iter()
+                .position(|line| line.contains("▾ Terminal"))
+                .unwrap();
+            lines[header + 1].to_owned()
+        };
+        let held = top_line(&mut fixture);
+        // Enough new output that the oldest kept lines are dropped.
+        let more: String = (20_000..22_000).map(|n| format!("line {n:06}\n")).collect();
+        feed_drawer(&mut fixture, 2, &more);
+        assert_eq!(top_line(&mut fixture), held);
+    }
+
+    #[test]
+    fn end_resumes_following() {
+        let mut fixture = drawer_fixture();
+        focus_drawer(&mut fixture);
+        let lines: String = (1..=40).map(|n| format!("build line {n:02}\n")).collect();
+        feed_drawer(&mut fixture, 1, &lines);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Home, KeyModifiers::NONE);
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("VITE v5.4.2"));
+        feed_drawer(&mut fixture, 2, "build line 41\n");
+        surface_key(&mut fixture, KeyCode::End, KeyModifiers::NONE);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("build line 41"), "{frame}");
+        assert!(!drawer_header(&mut fixture).contains("End to follow"));
+    }
+
+    #[test]
+    fn left_and_right_switch_commands() {
+        let mut fixture = drawer_fixture();
+        focus_drawer(&mut fixture);
+        surface_key(&mut fixture, KeyCode::Right, KeyModifiers::NONE);
+        assert!(drawer_header(&mut fixture).ends_with("exit 2│"));
+        surface_key(&mut fixture, KeyCode::Left, KeyModifiers::NONE);
+        assert!(drawer_header(&mut fixture).ends_with("running · 12s│"));
+    }
+
+    #[test]
+    fn x_asks_before_stopping_and_confirming_sends_the_stop() {
+        let mut fixture = drawer_fixture();
+        focus_drawer(&mut fixture);
+        while fixture.action_rx.try_recv().is_ok() {}
+        surface_key(&mut fixture, KeyCode::Char('x'), KeyModifiers::NONE);
+        let confirm = fixture.state.confirm.as_ref().expect("a confirmation");
+        assert_eq!(confirm.title, "Stop npm run dev");
+        assert_eq!(confirm.confirm_label, "Stop");
+        // Enter before the confirmation is drawn does nothing.
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(fixture.action_rx.try_recv().is_err());
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains("The process is ended. The model sees the command as stopped."),
+            "{frame}"
+        );
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(matches!(
+            fixture.action_rx.try_recv(),
+            Ok(UserAction::StopTerminalTask { task_id }) if task_id == "dev"
+        ));
+    }
+
+    #[test]
+    fn x_on_an_ended_command_says_it_has_ended() {
+        let mut fixture = drawer_fixture();
+        focus_drawer(&mut fixture);
+        surface_key(&mut fixture, KeyCode::Right, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Char('x'), KeyModifiers::NONE);
+        assert!(fixture.state.confirm.is_none());
+        assert!(drawer_header(&mut fixture).contains("This command has ended."));
+    }
+
+    #[test]
+    fn a_stop_result_is_said_in_the_drawer() {
+        for (result, said) in [
+            (Ok(true), "Stopped npm run dev."),
+            (Ok(false), "npm run dev had already ended."),
+            (Err("could not stop".to_owned()), "could not stop"),
+        ] {
+            let mut fixture = drawer_fixture();
+            fixture.state.update(TuiEvent::TerminalStopped {
+                task_id: "dev".into(),
+                result,
+            });
+            assert!(drawer_header(&mut fixture).contains(said), "{said}");
+        }
+    }
+
+    #[test]
+    fn esc_closes_the_drawer_and_focuses_the_composer() {
+        let mut fixture = drawer_fixture();
+        focus_drawer(&mut fixture);
+        surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!crate::console::terminal::is_open(&fixture.state));
+        assert_eq!(
+            console_focus(&fixture),
+            crate::console::ConsoleFocus::Center
+        );
+    }
+
+    #[test]
+    fn tab_moves_through_the_drawer() {
+        use crate::console::ConsoleFocus::{Center, Details, Drawer, Threads};
+        let mut fixture = drawer_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        // The Threads fixture starts with Threads focused.
+        fixture.state.console.as_mut().unwrap().focus = Center;
+        for expected in [Drawer, Details, Threads, Center] {
+            surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+            assert_eq!(console_focus(&fixture), expected);
+        }
+        crate::console::terminal::close(&mut fixture.state);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(
+            console_focus(&fixture),
+            Details,
+            "a closed drawer is skipped"
+        );
+    }
+
+    #[test]
+    fn clicking_a_drawer_tab_selects_it() {
+        let mut fixture = drawer_fixture();
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        let (row, line) = frame
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains("▾ Terminal"))
+            .unwrap();
+        let byte = line.find("cargo test").unwrap();
+        let column = unicode_width::UnicodeWidthStr::width(&line[..byte]) as u16 + 2;
+        route_surface_event(&mut fixture, mouse_down(column, row as u16));
+        assert_eq!(
+            console_focus(&fixture),
+            crate::console::ConsoleFocus::Drawer
+        );
+        assert!(drawer_header(&mut fixture).ends_with("exit 2│"));
+    }
+
+    #[test]
+    fn clicking_the_drawer_title_closes_it() {
+        let mut fixture = drawer_fixture();
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        let (row, line) = frame
+            .lines()
+            .enumerate()
+            .find(|(_, line)| line.contains("▾ Terminal"))
+            .unwrap();
+        let byte = line.find("▾ Terminal").unwrap();
+        let column = unicode_width::UnicodeWidthStr::width(&line[..byte]) as u16 + 1;
+        route_surface_event(&mut fixture, mouse_down(column, row as u16));
+        assert!(!crate::console::terminal::is_open(&fixture.state));
+    }
+
+    #[test]
+    fn wheel_scrolls_the_drawer() {
+        let mut fixture = drawer_fixture();
+        let lines: String = (1..=40).map(|n| format!("build line {n:02}\n")).collect();
+        feed_drawer(&mut fixture, 1, &lines);
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        let row = frame
+            .lines()
+            .position(|line| line.contains("build line 40"))
+            .unwrap();
+        fixture
+            .route(
+                BatchedInputEvent::ScrollAt {
+                    lines: -3,
+                    column: 60,
+                    row: row as u16,
+                },
+                Instant::now(),
+                || Ok(()),
+            )
+            .unwrap();
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            !frame.contains("build line 40") && frame.contains("build line 37"),
+            "{frame}"
+        );
+    }
+
     fn open_overview_shell(fixture: &mut Fixture) {
         let mut tasks = fixture.state.workflow_tasks().to_vec();
         tasks.push(
@@ -4095,55 +4570,7 @@ mod tests {
         );
         fixture.state.apply_workflow_tasks_for_test(tasks);
         click_console_row(fixture, "Shell command · done", 117);
-        assert!(crate::console::overview::shell_output_open(&fixture.state));
-    }
-
-    #[test]
-    fn overview_shell_output_scrolls_and_reopens_at_the_top() {
-        use crate::transcript_state::ChatMessage;
-        let mut fixture = console_threads_fixture();
-        fixture.state.push_message(ChatMessage::ToolCall {
-            id: "command".into(),
-            name: "bash".into(),
-            status: "completed".into(),
-            target: None,
-            output: Some(
-                serde_json::json!({
-                    "task_id": "shell", "state": "completed", "return_reason": "completed",
-                    "output": (0..64).map(|n| format!("Output line {n:02}\n")).collect::<String>(),
-                })
-                .to_string(),
-            ),
-            diff: None,
-            kind: None,
-            expanded: true,
-        });
-        open_overview_shell(&mut fixture);
-        let frame = draw_surface_fixture(&mut fixture, 160, 40);
-        assert!(
-            frame.contains("Output line 00") && !frame.contains("Output line 63"),
-            "{frame}"
-        );
-        surface_key(&mut fixture, KeyCode::PageDown, KeyModifiers::NONE);
-        let frame = draw_surface_fixture(&mut fixture, 160, 40);
-        assert!(
-            frame.contains("Output line 63") && !frame.contains("Output line 00"),
-            "{frame}"
-        );
-        fixture
-            .route(
-                BatchedInputEvent::ScrollAt {
-                    lines: -3,
-                    column: 60,
-                    row: 5,
-                },
-                Instant::now(),
-                || Ok(()),
-            )
-            .unwrap();
-        assert!(!draw_surface_fixture(&mut fixture, 160, 40).contains("Output line 63"));
-        click_console_row(&mut fixture, "Shell command · done", 117);
-        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains("Output line 00"));
+        assert!(crate::console::terminal::is_open(&fixture.state));
     }
 
     #[test]
@@ -4212,7 +4639,35 @@ mod tests {
     }
 
     #[test]
-    fn overview_items_and_conversation_changes_replace_shell_output() {
+    fn focusing_the_drawer_keeps_a_saved_agent_conversation_open() {
+        let mut fixture = console_threads_fixture();
+        fixture
+            .state
+            .replace_session_identity_for_test(Some("saved".into()), None);
+        open_overview_shell(&mut fixture);
+        click_console_row(&mut fixture, "Saved helper", 117);
+        let read_only = "Agent conversation, read only";
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(
+            frame.contains(read_only) && frame.contains("▾ Terminal"),
+            "{frame}"
+        );
+        // A click in the drawer's body gives it the keyboard.
+        let row = frame
+            .lines()
+            .position(|line| line.contains("▾ Terminal"))
+            .unwrap()
+            + 2;
+        route_surface_event(&mut fixture, mouse_down(60, row as u16));
+        assert_eq!(
+            console_focus(&fixture),
+            crate::console::ConsoleFocus::Drawer
+        );
+        assert!(draw_surface_fixture(&mut fixture, 160, 40).contains(read_only));
+    }
+
+    #[test]
+    fn overview_items_and_agent_views_keep_the_drawer() {
         for label in [
             "Review the test case · running",
             "Usage ·",
@@ -4236,10 +4691,7 @@ mod tests {
             }
             open_overview_shell(&mut fixture);
             click_console_row(&mut fixture, label, 117);
-            assert!(
-                !crate::console::overview::shell_output_open(&fixture.state),
-                "{label}"
-            );
+            assert!(crate::console::terminal::is_open(&fixture.state), "{label}");
             if label == "Saved helper" {
                 assert!(
                     draw_surface_fixture(&mut fixture, 160, 40)
@@ -4253,7 +4705,12 @@ mod tests {
         fixture.state.update(TuiEvent::ChildFocusChanged {
             task_id: Some("reviewer".into()),
         });
-        assert!(!crate::console::overview::shell_output_open(&fixture.state));
+        assert!(crate::console::terminal::is_open(&fixture.state));
+        // Opening an agent, `/side` or returning to main resets the projection.
+        fixture.state.reset_view_projection();
+        assert!(crate::console::terminal::is_open(&fixture.state));
+        fixture.state.update(TuiEvent::NewSessionStarted);
+        assert!(!crate::console::terminal::is_open(&fixture.state));
     }
 
     #[test]
@@ -4780,6 +5237,26 @@ mod tests {
             frame.contains("Push review-demo") && frame.contains("2 commits to origin/review-demo")
         );
         crate::test_support::assert_golden("console-review-push-confirm-160x40", &frame);
+    }
+
+    #[test]
+    fn a_paste_with_the_drawer_focused_stays_out_of_the_commit_form() {
+        let mut fixture = console_conversation_fixture();
+        draw_surface_fixture(&mut fixture, 160, 40);
+        console_key(&mut fixture, 't');
+        crate::console::review::fixture_review_groups(&mut fixture.state);
+        draw_surface_fixture(&mut fixture, 160, 40);
+        surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+        surface_key(&mut fixture, KeyCode::Char('c'), KeyModifiers::NONE);
+        for character in "Update parser".chars() {
+            surface_key(&mut fixture, KeyCode::Char(character), KeyModifiers::NONE);
+        }
+        crate::console::terminal::open_and_focus(&mut fixture.state, "dev");
+        route_surface_event(&mut fixture, Event::Paste("pasted text".into()));
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        assert!(frame.contains("Message  Update parser"), "{frame}");
+        assert!(!frame.contains("pasted text"), "{frame}");
     }
 
     #[test]

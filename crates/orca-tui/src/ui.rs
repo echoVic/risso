@@ -5447,7 +5447,7 @@ fn render_activity(frame: &mut Frame, area: Rect, activity_lines: &[Line<'static
     frame.render_widget(paragraph, area);
 }
 
-fn format_elapsed_compact(elapsed_secs: u64) -> String {
+pub(crate) fn format_elapsed_compact(elapsed_secs: u64) -> String {
     if elapsed_secs < 60 {
         return format!("{elapsed_secs}s");
     }
@@ -17343,6 +17343,7 @@ mod tests {
             ("console/review.rs", include_str!("console/review.rs")),
             ("console/details.rs", include_str!("console/details.rs")),
             ("console/overview.rs", include_str!("console/overview.rs")),
+            ("console/terminal.rs", include_str!("console/terminal.rs")),
             ("shortcuts.rs", include_str!("shortcuts.rs")),
             ("recap_view.rs", include_str!("recap_view.rs")),
             ("surface_view.rs", include_str!("surface_view.rs")),

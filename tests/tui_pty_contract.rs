@@ -4088,6 +4088,96 @@ fn resize_console_wide(process: &mut PtyProcess, output: &mut Vec<u8>) {
     );
 }
 
+/// A command the model left running shows its output in the console's
+/// terminal drawer as it prints, and the drawer can stop it.
+#[test]
+fn tui_terminal_drawer_streams_a_background_command() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "mode = \"full-auto\"\n")
+        .expect("configure full-auto mode");
+    let mut process = PtyProcess::spawn_without_prompt(home.path(), cwd.path()).unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    assert_screen_shows(&process, &mut output, "Message Orca", "composer ready");
+    resize_console_wide(&mut process, &mut output);
+
+    // Prints `start`, waits for the test, prints `done`, then keeps running.
+    process
+        .write(
+            b"bash_wait 200 :: echo drawer-start; while [ ! -f release ]; do sleep 0.05; done; echo drawer-done; sleep 30\r",
+        )
+        .unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Mock completed after tool execution.",
+        "the turn that left the command running did not end",
+    );
+    process.write(b"\x14").unwrap();
+    let is_running_row = |line: &str| {
+        let right = line.chars().skip(113).collect::<String>();
+        right.contains("echo drawer-start") && right.contains("· running")
+    };
+    let frame = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.lines().any(is_running_row),
+        "the Overview did not list the running command",
+    );
+    let row = frame.lines().position(is_running_row).unwrap() + 1;
+    process
+        .write(format!("\x1b[<0;116;{row}M\x1b[<0;116;{row}m").as_bytes())
+        .unwrap();
+    let drawer_shows = |screen: &str, text: &str| {
+        screen
+            .lines()
+            .skip_while(|line| !line.contains("▾ Terminal"))
+            .skip(1)
+            .any(|line| line.contains(text))
+    };
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| drawer_shows(screen, "drawer-start"),
+        "the drawer did not show the command's output",
+    );
+    std::fs::write(cwd.path().join("release"), "").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| drawer_shows(screen, "drawer-done"),
+        "the drawer did not show output printed after the call returned",
+    );
+
+    process.write(b"x").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "The process is ended. The model sees the command as stopped.",
+        "x did not ask before stopping",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Stopped echo drawer-start",
+        "the drawer did not say the command stopped",
+    );
+    process.write(b"\x1b[B").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen
+                .lines()
+                .find(|line| line.contains("▾ Terminal"))
+                .is_some_and(|line| line.trim_end().trim_end_matches('│').ends_with("stopped"))
+        },
+        "the drawer's state did not read stopped",
+    );
+}
+
 #[test]
 fn tui_console_overview_click_opens_a_running_agents_conversation() {
     let (mut process, mut output, _home, cwd) = surface_terminal(None);

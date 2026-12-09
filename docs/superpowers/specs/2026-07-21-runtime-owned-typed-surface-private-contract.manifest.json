@@ -272,6 +272,8 @@
       "FollowUpTask",
       "ForegroundTask",
       "ReadTaskTranscript",
+      "ReadTerminal",
+      "StopTerminalTask",
       "RespondToInteraction",
       "Backtrack",
       "ListRewindCheckpoints",
@@ -4952,6 +4954,44 @@
       "remove_direct_transcript_path_access"
     ],
     [
+      "ReadTerminal",
+      "current",
+      [
+        "crates/orca-tui/src/protocol.rs:1162",
+        "crates/orca-tui/src/action_dispatcher.rs:685",
+        "crates/orca-tui/src/operation_controller.rs:445",
+        "crates/orca-tui/src/hosted_controller.rs:1204"
+      ],
+      "authoritative_read",
+      "UserAction::ReadTerminal(TerminalReadRequest{token,task_id,offset,list})",
+      "terminal_tasks() and read_terminal_output(task_id, offset, max_bytes)",
+      "RuntimeThreadHandle::terminal_tasks and RuntimeThreadHandle::read_terminal_output",
+      [],
+      [],
+      "TerminalRead{request,result}",
+      "the console's terminal drawer shows main's background commands and pages of their output; a failed read keeps what was shown",
+      "uses_runtime_authority"
+    ],
+    [
+      "StopTerminalTask",
+      "current",
+      [
+        "crates/orca-tui/src/protocol.rs:1164",
+        "crates/orca-tui/src/action_dispatcher.rs:697",
+        "crates/orca-tui/src/operation_controller.rs:468",
+        "crates/orca-tui/src/hosted_controller.rs:1210"
+      ],
+      "task_mutation",
+      "UserAction::StopTerminalTask{task_id}",
+      "stop_terminal_task(task_id)",
+      "RuntimeThreadHandle::stop_terminal_task",
+      [],
+      [],
+      "TerminalStopped{task_id,result}",
+      "the terminal drawer says whether the command was stopped or had already ended",
+      "uses_runtime_authority"
+    ],
+    [
       "RespondToInteraction",
       "current",
       [
@@ -8028,7 +8068,7 @@
   ],
   "phase_0a_manifest_invariants": [
     "source_facts has exactly 59 unique variants matching EventType source facts",
-    "closed_inventory.current_tui_user_actions has exactly 60 unique variants matching UserAction at baseline",
+    "closed_inventory.current_tui_user_actions has exactly 62 unique variants matching UserAction at baseline",
     "thread_commands has exactly 22 unique names matching closed_inventory.surface_commands",
     "host_commands has exactly 24 unique names matching closed_inventory.surface_host_commands including ControlJsonlTurn",
     "every row length equals its declared column count and every inventory id is unique",

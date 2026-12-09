@@ -261,6 +261,12 @@ impl AppState {
             } => {
                 crate::console::preview::apply_loaded(self, &session_id, token, result);
             }
+            TuiEvent::TerminalRead { request, result } => {
+                crate::console::terminal::apply_read(self, request, result);
+            }
+            TuiEvent::TerminalStopped { task_id, result } => {
+                crate::console::terminal::apply_stopped(self, &task_id, result);
+            }
             TuiEvent::ReviewLoaded { token, result } => {
                 crate::console::review::apply_snapshot(self, token, result);
             }
@@ -321,7 +327,6 @@ impl AppState {
             } => {
                 if active != self.side_conversation_visible {
                     crate::console::review::conversation_changed(self);
-                    crate::console::overview::close_shell_output(self);
                     self.invalidate_recap();
                 }
                 if available {
@@ -388,6 +393,7 @@ impl AppState {
                 }
             }
             TuiEvent::NewSessionStarted => {
+                crate::console::terminal::conversation_changed(self);
                 self.clear_command_surface();
                 self.mention_bindings.clear();
                 self.atomic_skill_tokens.clear();

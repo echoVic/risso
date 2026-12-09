@@ -20,7 +20,7 @@ Press `Ctrl+T` from the conversation to open the console. Press it again to retu
 | At least 100 columns and 24 rows | Threads and conversation. Overview opens over the conversation when focused. |
 | Below 100 columns or below 24 rows | Conversation and command panels. The console returns when the terminal grows again. |
 
-`Tab` cycles from Threads to the conversation to Overview and back. Open command pages and composer menus handle `Tab` themselves. `Shift+Tab` in the conversation cycles the approval mode. A command page handles mouse clicks and scrolling until you close it.
+`Tab` cycles from Threads to the conversation, to the terminal drawer when it is open, to Overview and back. Open command pages and composer menus handle `Tab` themselves. `Shift+Tab` in the conversation cycles the approval mode. A command page handles mouse clicks and scrolling until you close it.
 
 Threads groups conversations by project. Click a project header to expand or collapse it. Click a conversation to preview it, then click it again or press `Enter` to switch when the current workspace and conversation allow it. Other-project conversations open as read-only previews. To search conversations, press `Ctrl+S` while the console is visible, press `/` while Threads is focused, or click `⌕ Search threads`. An open composer menu keeps focus, and command pages that bind `Ctrl+S` use it for their own action. Type to filter, use `↑` / `↓`, `Ctrl+P` / `Ctrl+N`, or `PgUp` / `PgDn` to preview matches, then press `Enter` to open one. `Esc` closes search and restores the previous selection. `Ctrl+U` clears the query, and `Backspace` on an empty query closes search. `/resume parser` opens the same search with `parser` entered. When the console is hidden, `Ctrl+S` opens Sessions with its search active. Conversations over 32 MiB can still be opened when eligible.
 
@@ -29,6 +29,8 @@ Click `+ New thread` or select it and press `Enter`. While a turn is running, Th
 Overview summarizes the working tree, plan steps when available, and session spend and cache hits. Use `↑` and `↓` to select a row, then press `Enter` or click it. **Review** shows working-tree changes and Git actions. **Plan** shows the current or most recent plan. **Usage** shows session totals and recent completed foreground turns. `/cost` and the Threads Usage shortcut both open Usage.
 
 In Overview, expand **Subagents** to see the agents for the conversation. Opening a live agent takes you to its conversation, where you can send it a message. `Esc` returns to the main conversation. Saved agent conversations open read-only. **Background tasks** in Overview shows up to five tasks with their status by default. Choose **See all** to expand the list in place and **Show fewer** to return to five. Open a task to inspect it.
+
+Opening a shell command from **Background tasks** opens the terminal drawer under the conversation. It shows the command's output as it prints, while it runs and after it ends, with a tab for each of the main conversation's background commands and how the selected one stands: `running · 12s`, `exit 2`, `stopped` or `timed out`. The output follows new lines until you scroll up; `End` follows again. `←` and `→` switch commands, `x` stops the selected command after you confirm, and `Esc` closes the drawer. Click a tab to switch to it, or click `▾ Terminal` to close the drawer. Colours are not shown, and a progress line that redraws itself shows its last state. The drawer keeps the last 256 KiB of each command and opens a long one near its end. If Risso no longer has a command's output, for example after you resume the conversation, the drawer shows what the conversation recorded.
 
 `←` or `Esc` goes back one level in a detail view. `Esc` from Overview moves focus to the conversation. In Threads search, `Esc` closes search and restores the previous selection. Press it again to move focus to the conversation. In command pages, `Esc` closes the innermost form, search, or preview first. Use `Ctrl+T` to close the console.
 
@@ -226,7 +228,9 @@ running in the background, but not in the dock. Its row in the conversation
 says `still running` until the command ends, and then how it ended, also while
 you are idle: nothing after exit 0, otherwise `exit N`, `timed out`, `stopped`,
 `cancelled`, or `failed` when no exit code is known. After a resume, a row
-whose command was still running when Risso exited says `state unknown`.
+whose command was still running when Risso exited says `state unknown`. In the
+console, Overview lists these commands under **Background tasks**, and opening
+one shows its live output in the terminal drawer.
 
 `/agents` opens the Agent Workspace, which lists every task with its status.
 Select one and press `Enter`:
