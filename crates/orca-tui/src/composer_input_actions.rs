@@ -497,6 +497,32 @@ mod tests {
     }
 
     #[test]
+    fn uppercase_control_motion_preserves_explicit_shift_selection() {
+        for modifiers in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        ] {
+            let (mut state, config, theme, mut vim, mut textarea) =
+                editor_fixture("draft", "draft".len(), false);
+            let key = KeyEvent::new(KeyCode::Char('B'), modifiers);
+            assert!(handle_composer_editor_shortcut(
+                &Event::Key(key),
+                &key,
+                &mut state,
+                &config,
+                &mut textarea,
+                &mut vim,
+                &theme,
+            ));
+            assert_eq!(textarea_cursor_byte_index(&textarea), "draf".len());
+            assert_eq!(
+                textarea.is_selecting(),
+                modifiers.contains(KeyModifiers::SHIFT)
+            );
+        }
+    }
+
+    #[test]
     fn word_deletion_keeps_an_identifier_with_underscores_together() {
         for (text, left) in [
             ("cargo test foo_bar", "cargo test "),

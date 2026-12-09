@@ -639,7 +639,8 @@ mod cleanup_move_tests {
         std::fs::write(&source, b"new contents").unwrap();
         std::fs::write(&destination, b"old contents").unwrap();
 
-        move_file_for_cleanup(&source, &destination).unwrap();
+        move_file_for_cleanup(&source, &destination)
+            .expect("cleanup move must replace the old destination");
 
         assert!(!source.exists(), "source must be moved");
         assert_eq!(

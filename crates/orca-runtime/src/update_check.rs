@@ -549,9 +549,6 @@ mod tests {
             display,
             "`npm install -g @blade-ai/risso@0.6`, then `npm uninstall -g @blade-ai/orca`"
         );
-        let install = display.find("install -g @blade-ai/risso@0.6`").unwrap();
-        let uninstall = display.find("uninstall -g @blade-ai/orca").unwrap();
-        assert!(install < uninstall);
         assert_eq!(
             action.command_for_os(OperatingSystem::Linux).args,
             [
@@ -567,7 +564,10 @@ mod tests {
             spec: "0.6.0-rc.1".into(),
         };
         let command = action.command_for_os(OperatingSystem::Windows);
-        assert!(command.display.contains("@blade-ai/risso@0.6"));
+        assert_eq!(
+            command.display,
+            "`npm install -g @blade-ai/risso@0.6`, then `npm uninstall -g @blade-ai/orca`"
+        );
         assert_eq!(command.program, "powershell.exe");
         let script = command.args.last().unwrap();
         let wait = script.find("Wait-Process -Id").unwrap();

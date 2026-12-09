@@ -39,6 +39,7 @@ fn yolo_runs_a_host_shell_without_approval_despite_suggest_config() {
         remove_brand_env(&mut command);
         let output = command
             .env("ORCA_HOME", home.path())
+            .env_remove("RISSO_HOME")
             .env_remove("RISSO_INVOKED_AS")
             .env_remove("RISSO_NPM_BRIDGE")
             .env("ORCA_MODE", "suggest")
@@ -81,6 +82,7 @@ fn yolo_resumes_a_saved_suggest_session_with_host_access() {
     remove_brand_env(&mut seed_command);
     let seed = seed_command
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .env_remove("RISSO_INVOKED_AS")
         .env_remove("RISSO_NPM_BRIDGE")
         .args(["exec", "--provider", "mock", "--mode", "suggest", "--cwd"])
@@ -98,6 +100,7 @@ fn yolo_resumes_a_saved_suggest_session_with_host_access() {
     remove_brand_env(&mut command);
     let output = command
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .env_remove("RISSO_INVOKED_AS")
         .env_remove("RISSO_NPM_BRIDGE")
         .env("ORCA_MODE", "suggest")
@@ -141,9 +144,9 @@ fn yolo_preserves_an_explicit_shell_deny_rule() {
     remove_brand_env(&mut command);
     let output = command
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
         .env_remove("RISSO_INVOKED_AS")
         .env_remove("RISSO_NPM_BRIDGE")
-        .env_remove("ORCA_SHELL")
         .args(["exec", "--yolo", "--output-format", "jsonl"])
         .args(["--provider", "mock", "--cwd"])
         .arg(cwd.path())

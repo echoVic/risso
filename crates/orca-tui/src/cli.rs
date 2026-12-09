@@ -136,14 +136,14 @@ fn render_update_prompt(
 ) -> io::Result<()> {
     stdout.execute(cursor::MoveToColumn(0))?;
     stdout.execute(terminal::Clear(terminal::ClearType::FromCursorDown))?;
-    write_update_prompt_body(stdout, info, highlighted, &action.command_display())
+    write_update_prompt_body(stdout, info, highlighted, action)
 }
 
 fn write_update_prompt_body(
     writer: &mut impl Write,
     info: &UpdateInfo,
     highlighted: UpdatePromptChoice,
-    command_display: &str,
+    action: &UpdateAction,
 ) -> io::Result<()> {
     write!(
         writer,
@@ -156,7 +156,7 @@ fn write_update_prompt_body(
         writer,
         1,
         "Update now",
-        Some(command_display),
+        Some(&update_command_hint(action)),
         highlighted == UpdatePromptChoice::UpdateNow,
     )?;
     write_update_choice_row(
@@ -188,17 +188,22 @@ fn write_update_choice_row(
     let marker = if selected { ">" } else { " " };
     write!(writer, "{marker} {number}. {label}")?;
     if let Some(detail) = detail {
-        if detail.contains("`, then `") {
-            write!(writer, " (runs {detail})")?;
-        } else {
-            write!(writer, " (runs \u{60}{detail}\u{60})")?;
-        }
+        write!(writer, " (runs {detail})")?;
     }
     write!(writer, "\r\n")
 }
 
+fn update_command_hint(action: &UpdateAction) -> String {
+    let display = action.command_display();
+    if matches!(action, UpdateAction::SwitchNpmPackage { .. }) {
+        display
+    } else {
+        format!("`{display}`")
+    }
+}
+
 fn run_upgrade_command(action: &UpdateAction) -> i32 {
-    println!("Updating Risso via {}...", action.command_display());
+    println!("Updating Risso via {}...", update_command_hint(action));
     match run_update(action) {
         UpdateRunOutcome::Updated => {
             println!("Upgrade successful. Please restart risso.");
@@ -356,13 +361,8 @@ mod tests {
         };
         let action = UpdateAction::SwitchNpmPackage { spec: "0.6".into() };
 
-        write_update_prompt_body(
-            &mut output,
-            &info,
-            UpdatePromptChoice::UpdateNow,
-            &action.command_display(),
-        )
-        .unwrap();
+        write_update_prompt_body(&mut output, &info, UpdatePromptChoice::UpdateNow, &action)
+            .unwrap();
 
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("Update available! 0.1.7 -> 0.1.8\r\n"));

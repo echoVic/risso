@@ -46,7 +46,10 @@ fn detached_batch_arguments_round_trip_without_expansion() {
 
     for argument in arguments {
         let mut command = Command::new(&script);
-        command.arg(argument).current_dir(temp.path());
+        command
+            .arg(argument)
+            .env("PATH", temp.path())
+            .current_dir(temp.path());
         let (mut child, _job) = ProcessJob::spawn_detached(
             &command,
             [

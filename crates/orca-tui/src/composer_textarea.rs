@@ -111,7 +111,13 @@ pub(crate) fn textarea_cursor_byte_index(textarea: &TextArea) -> usize {
 /// `TextArea::input` for the composer. Left, Right, Up and Down, and their
 /// Ctrl+B, Ctrl+F, Ctrl+P and Ctrl+N forms, with or without Shift, move
 /// through `move_composer_cursor`.
-pub(crate) fn composer_input(textarea: &mut TextArea, input: Input) -> bool {
+pub(crate) fn composer_input(textarea: &mut TextArea, mut input: Input) -> bool {
+    if input.ctrl
+        && !input.alt
+        && let Key::Char(character) = input.key
+    {
+        input.key = Key::Char(character.to_ascii_lowercase());
+    }
     let movement = match (input.key, input.ctrl, input.alt) {
         (Key::Right, false, false) | (Key::Char('f'), true, false) => CursorMove::Forward,
         (Key::Left, false, false) | (Key::Char('b'), true, false) => CursorMove::Back,

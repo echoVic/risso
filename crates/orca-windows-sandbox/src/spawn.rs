@@ -1135,6 +1135,7 @@ mod tests {
         .expect("sandbox plan");
         let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
         let arguments = ["100%", "%PATH%", "a%20b"];
+        let env = BTreeMap::from([("PATH".into(), Some(temp.path().display().to_string()))]);
 
         for argument in arguments {
             let args = [OsString::from(argument)];
@@ -1142,7 +1143,7 @@ mod tests {
                 program: &script,
                 args: &args,
                 cwd: temp.path(),
-                env: &BTreeMap::new(),
+                env: &env,
                 plan: &plan,
                 capabilities: &capabilities,
             })
