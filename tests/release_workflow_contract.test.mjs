@@ -283,6 +283,7 @@ test("runtime contract watches the workflows and other inputs its gates read", (
     for (const file of [
       ".github/workflows/tui-e2e.yml", ".github/workflows/pages.yml", ".github/workflows/site-check.yml", ".github/workflows/verify-release.yml",
       "docs/release-process.md", "npm/platform-package.json", "README.md", "LICENSE", ".gitignore",
+      "docs/superpowers/specs/2026-07-28-native-windows-platform-foundation.manifest.json",
       "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-contract-design.md",
       "site/src/docs/md/", "docs/releases/", "docs/public-cli-manifest.json", ".cargo/config.toml", "examples/",
     ]) {
