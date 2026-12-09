@@ -419,7 +419,7 @@ impl ChildWaitTimeout for std::process::Child {
 #[cfg(windows)]
 mod windows_handle_inheritance {
     use std::io::{Read, Write};
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::process::{Command, Stdio};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
@@ -428,7 +428,12 @@ mod windows_handle_inheritance {
         ProcessJob, ProcessStdio, clear_current_process_std_handle_inheritance,
         read_child_pipe_interruptibly,
     };
-    use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+    use windows_sys::Win32::Foundation::{
+        HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
 
     fn helper(role: &str) -> Command {
         let mut command = Command::new(std::env::current_exe().unwrap());
@@ -462,15 +467,12 @@ mod windows_handle_inheritance {
                 .unwrap(),
             Ok("hold") => {
                 let marker = std::env::var_os("RISSO_PROCESS_CONTRACT_RELEASE").unwrap();
-                let ready = std::path::PathBuf::from(&marker).with_extension("ready");
-                std::fs::write(ready, b"ready").unwrap();
                 let deadline = Instant::now() + Duration::from_secs(90);
                 while !std::path::Path::new(&marker).exists() && Instant::now() < deadline {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
-            // This fixture intentionally leaves its child alive. The parent
-            // test releases it only after the captured pipe reaches EOF.
+            // The outer test owns the job and releases this child after EOF.
             #[allow(clippy::zombie_processes)]
             Ok("redirect") => {
                 clear_current_process_std_handle_inheritance();
@@ -481,16 +483,8 @@ mod windows_handle_inheritance {
                     .stderr(Stdio::null())
                     .spawn()
                     .unwrap();
-                let ready = std::path::PathBuf::from(&marker).with_extension("ready");
-                let deadline = Instant::now() + Duration::from_secs(30);
-                while !ready.exists() {
-                    assert!(
-                        Instant::now() < deadline,
-                        "redirected child failed to start"
-                    );
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                println!("redirected child ready {}", child.id());
+                let pid_path = std::path::PathBuf::from(marker).with_extension("pid");
+                std::fs::write(pid_path, child.id().to_string()).unwrap();
             }
             _ => {}
         }
@@ -642,36 +636,9 @@ mod windows_handle_inheritance {
     fn pipe_eof<R: Read + AsRawHandle + Send>(reader: &mut R) -> bool {
         let stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            let handle = scope.spawn(|| read_child_pipe_interruptibly(reader, &stop, &mut [0]));
-            let deadline = Instant::now() + Duration::from_secs(30);
-            while !handle.is_finished() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            let finished = handle.is_finished();
-            stop.store(true, Ordering::Release);
-            let read = handle.join().unwrap().unwrap();
-            finished && read == 0
-        })
-    }
-
-    #[test]
-    fn redirected_child_does_not_keep_its_launchers_stdout_open() {
-        let temp = tempfile::tempdir().unwrap();
-        let marker = temp.path().join("release");
-        let mut parent = helper("redirect")
-            .env("RISSO_PROCESS_CONTRACT_RELEASE", &marker)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let status = parent.wait().unwrap();
-        let mut stdout = parent.stdout.take().unwrap();
-        // Drain the test harness output before checking whether its writer closed.
-        let stop = AtomicBool::new(false);
-        let eof = std::thread::scope(|scope| {
             let handle = scope.spawn(|| {
                 let mut buffer = [0; 1024];
-                while read_child_pipe_interruptibly(&mut stdout, &stop, &mut buffer).unwrap() != 0 {
-                }
+                while read_child_pipe_interruptibly(reader, &stop, &mut buffer).unwrap() != 0 {}
             });
             let deadline = Instant::now() + Duration::from_secs(30);
             while !handle.is_finished() && Instant::now() < deadline {
@@ -679,11 +646,69 @@ mod windows_handle_inheritance {
             }
             let finished = handle.is_finished();
             stop.store(true, Ordering::Release);
+            handle.join().unwrap();
             finished
-        });
+        })
+    }
+
+    #[test]
+    fn redirected_child_does_not_keep_its_launchers_output_pipes_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("release");
+        // Give the launcher only its own pipes. A plain std spawn can also
+        // copy nextest's inheritable capture handles as extra handles.
+        let (mut parent, _job) = ProcessJob::spawn_scoped_worker(
+            helper("redirect").env("RISSO_PROCESS_CONTRACT_RELEASE", &marker),
+            [ProcessStdio::Null, ProcessStdio::Pipe, ProcessStdio::Pipe],
+            None,
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = parent.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "redirect launcher did not exit");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(status.success(), "redirect launcher failed: {status}");
+        let pid = std::fs::read_to_string(marker.with_extension("pid"))
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        // SAFETY: The PID comes from the fixture. OpenProcess returns an
+        // owned process handle on success, with permission to wait on it.
+        let child = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        assert!(
+            !child.is_null(),
+            "open redirected child {pid}: {}",
+            std::io::Error::last_os_error()
+        );
+        let child = unsafe { OwnedHandle::from_raw_handle(child) };
+
+        let stdout_eof = pipe_eof(parent.stdout.as_mut().unwrap());
+        let stderr_eof = pipe_eof(parent.stderr.as_mut().unwrap());
+        // SAFETY: The owned handle remains valid and has SYNCHRONIZE access.
+        let was_running = unsafe { WaitForSingleObject(child.as_raw_handle(), 0) } == WAIT_TIMEOUT;
         std::fs::write(&marker, b"release").unwrap();
-        assert!(status.success());
-        assert!(eof, "redirected child retained the launcher's stdout");
+        // SAFETY: The test still owns the synchronizable handle.
+        let exit = unsafe { WaitForSingleObject(child.as_raw_handle(), 30_000) };
+        assert_eq!(
+            exit, WAIT_OBJECT_0,
+            "redirected child did not exit after release"
+        );
+        assert!(
+            was_running,
+            "redirected child exited before both EOF checks"
+        );
+        assert!(
+            stdout_eof,
+            "redirected child retained the launcher's stdout"
+        );
+        assert!(
+            stderr_eof,
+            "redirected child retained the launcher's stderr"
+        );
     }
 
     #[test]

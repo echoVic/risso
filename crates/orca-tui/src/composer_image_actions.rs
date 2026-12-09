@@ -6,6 +6,7 @@ use crate::clipboard_image::ImagePasteRequest;
 use crate::composer_textarea::{textarea_cursor_byte_index, textarea_text};
 use crate::image_preview::{ImageViewerState, VIEWER_PAN_STEP};
 use crate::protocol::UserAction;
+use crate::shortcuts::{GlobalShortcut, global_shortcut};
 use crate::transcript_state::ChatMessage;
 use crate::types::{AppState, AppStatus, PanelMode};
 
@@ -34,7 +35,7 @@ pub(crate) fn handle_image_viewer_key(key: KeyEvent, state: &mut AppState) -> bo
     if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
         return true;
     }
-    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+    if global_shortcut(key) == Some(GlobalShortcut::Cancel) {
         return false;
     }
     if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
@@ -232,6 +233,19 @@ mod tests {
             &textarea,
         ));
         assert!(state.image_viewer.is_some());
+        for event in [
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('C'), KeyModifiers::CONTROL),
+            KeyEvent::new(
+                KeyCode::Char('C'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ),
+        ] {
+            assert!(
+                !handle_image_viewer_key(event, &mut state),
+                "the image viewer must let the global Ctrl+C handler receive {event:?}"
+            );
+        }
         assert!(handle_image_viewer_key(
             KeyEvent::new(KeyCode::Char('+'), KeyModifiers::NONE),
             &mut state,

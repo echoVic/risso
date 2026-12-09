@@ -807,6 +807,13 @@ fn match_binding<T: Copy>(event: KeyEvent, bindings: &[(T, KeyBinding)]) -> Opti
     })
 }
 
+pub(crate) fn fold_ascii_letter(code: KeyCode) -> KeyCode {
+    match code {
+        KeyCode::Char(character) => KeyCode::Char(character.to_ascii_lowercase()),
+        _ => code,
+    }
+}
+
 fn normalize_key_parts(key: KeyCode, mut modifiers: KeyModifiers) -> (KeyCode, KeyModifiers) {
     let KeyCode::Char(ch) = key else {
         return (key, modifiers);
@@ -818,14 +825,11 @@ fn normalize_key_parts(key: KeyCode, mut modifiers: KeyModifiers) -> (KeyCode, K
         }
     }
 
-    if ch.is_ascii_uppercase() {
-        if !modifiers.contains(KeyModifiers::CONTROL) {
-            modifiers.insert(KeyModifiers::SHIFT);
-        }
-        return (KeyCode::Char(ch.to_ascii_lowercase()), modifiers);
+    if ch.is_ascii_uppercase() && !modifiers.contains(KeyModifiers::CONTROL) {
+        modifiers.insert(KeyModifiers::SHIFT);
     }
 
-    (key, modifiers)
+    (fold_ascii_letter(key), modifiers)
 }
 
 fn c0_control_char_to_ctrl_char(ch: char) -> Option<char> {

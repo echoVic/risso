@@ -26,6 +26,7 @@ use orca_runtime::update_check::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::cli::RawModeGuard;
+use crate::shortcuts::fold_ascii_letter;
 
 const QUIT: i32 = 130;
 const PRESS_ENTER: &str = "Press Enter to start Risso.";
@@ -71,13 +72,13 @@ fn offer_key(highlighted: OfferChoice, key: KeyEvent) -> OfferKey {
     if !key_modifiers_allow_plain_input(key) {
         return Ignore;
     }
-    match key.code {
-        KeyCode::Up | KeyCode::Char('k' | 'K') => Move(match highlighted {
+    match fold_ascii_letter(key.code) {
+        KeyCode::Up | KeyCode::Char('k') => Move(match highlighted {
             MigrateNow => DontAskAgain,
             RemindLater => MigrateNow,
             DontAskAgain => RemindLater,
         }),
-        KeyCode::Down | KeyCode::Char('j' | 'J') => Move(match highlighted {
+        KeyCode::Down | KeyCode::Char('j') => Move(match highlighted {
             MigrateNow => RemindLater,
             RemindLater => DontAskAgain,
             DontAskAgain => MigrateNow,
@@ -93,7 +94,7 @@ fn offer_key(highlighted: OfferChoice, key: KeyEvent) -> OfferKey {
 fn is_quit_key(key: KeyEvent) -> bool {
     key.kind != KeyEventKind::Release
         && key.modifiers == KeyModifiers::CONTROL
-        && matches!(key.code, KeyCode::Char('c' | 'C' | 'd' | 'D'))
+        && matches!(fold_ascii_letter(key.code), KeyCode::Char('c' | 'd'))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,14 +332,14 @@ fn write_failed(
 }
 
 fn plain_key(key: KeyEvent, code: KeyCode) -> bool {
-    let matches_code = match (key.code, code) {
-        (KeyCode::Char(actual), KeyCode::Char(expected)) => actual.eq_ignore_ascii_case(&expected),
-        _ => key.code == code,
-    };
-    key.kind != KeyEventKind::Release && matches_code && key_modifiers_allow_plain_input(key)
+    key.kind != KeyEventKind::Release
+        && key_modifiers_allow_plain_input(key)
+        && fold_ascii_letter(key.code) == fold_ascii_letter(code)
 }
 
 fn key_modifiers_allow_plain_input(key: KeyEvent) -> bool {
+    // Crossterm's Windows parser retains Shift on character events, and Caps
+    // Lock letters arrive uppercase. Apply the same rules to both forms.
     match key.code {
         KeyCode::Char(_) => key.modifiers.difference(KeyModifiers::SHIFT).is_empty(),
         _ => key.modifiers.is_empty(),
@@ -1603,40 +1604,53 @@ mod tests {
     }
 
     #[test]
-    fn failed_screen_quit_keys_ignore_modifiers_except_ctrl_c_and_ctrl_d() {
-        assert_eq!(
-            failure_screen_continuation(key(KeyCode::Char('q'))),
-            Some(1)
-        );
-        assert_eq!(failure_screen_continuation(shift('q')), Some(1));
-        assert_eq!(
-            failure_screen_continuation(key(KeyCode::Char('Q'))),
-            Some(1)
-        );
-        assert_eq!(
-            failure_screen_continuation(KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::SHIFT,)),
-            Some(1)
-        );
-        assert_eq!(failure_screen_continuation(ctrl('c')), Some(1));
-        assert_eq!(failure_screen_continuation(ctrl('d')), Some(1));
-        assert_eq!(failure_screen_continuation(ctrl('C')), Some(1));
-        assert_eq!(failure_screen_continuation(ctrl('D')), Some(1));
+    fn failed_screen_accepts_shift_and_caps_lock_ignores_other_modifiers_and_quits_on_ctrl_c_or_d()
+    {
+        for quit in [
+            key(KeyCode::Char('q')),
+            shift('q'),
+            key(KeyCode::Char('Q')),
+            shift('Q'),
+        ] {
+            assert!(
+                failure_screen_key(quit),
+                "failed screen must accept {quit:?}"
+            );
+            assert_eq!(failure_screen_continuation(quit), Some(1));
+        }
+        for quit in [ctrl('c'), ctrl('d'), ctrl('C'), ctrl('D')] {
+            assert_eq!(failure_screen_continuation(quit), Some(1));
+        }
         assert_eq!(failure_screen_continuation(key(KeyCode::Enter)), None);
-        assert!(!failure_screen_key(ctrl('q')));
-        assert!(!blocked_screen_key(ctrl('l')));
-        assert!(!blocked_screen_key(ctrl('r')));
-        assert!(blocked_screen_key(shift('r')));
-        assert!(blocked_screen_key(shift('l')));
-        assert!(blocked_screen_key(key(KeyCode::Char('R'))));
-        assert!(blocked_screen_key(shift('L')));
-        assert!(blocked_screen_key(key(KeyCode::Char('l'))));
+        for ignored in [
+            ctrl('q'),
+            ctrl('Q'),
+            KeyEvent::new(KeyCode::Char('Q'), KeyModifiers::ALT),
+        ] {
+            assert!(!failure_screen_key(ignored));
+        }
     }
 
     #[test]
-    fn offer_keys_ignore_modifiers_except_ctrl_c_and_ctrl_d() {
+    fn blocked_screen_accepts_shift_and_caps_lock_for_retry_and_launch() {
+        for letter in ['r', 'R', 'l', 'L'] {
+            for action in [key(KeyCode::Char(letter)), shift(letter)] {
+                assert!(
+                    blocked_screen_key(action),
+                    "blocked screen must accept {action:?}"
+                );
+            }
+            assert!(!blocked_screen_key(ctrl(letter)));
+        }
+    }
+
+    #[test]
+    fn offer_accepts_shift_and_caps_lock_ignores_other_modifiers_and_quits_on_ctrl_c_or_d() {
         for modified in [
             ctrl('j'),
             ctrl('k'),
+            ctrl('J'),
+            ctrl('K'),
             KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
             KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
             KeyEvent::new(KeyCode::Char('!'), KeyModifiers::SHIFT),
@@ -1651,52 +1665,29 @@ mod tests {
                 "modified key {modified:?} must not operate the offer"
             );
         }
-        assert_eq!(
-            offer_key(OfferChoice::MigrateNow, ctrl('c')),
-            OfferKey::Quit
-        );
-        assert_eq!(
-            offer_key(OfferChoice::MigrateNow, ctrl('d')),
-            OfferKey::Quit
-        );
-        assert_eq!(
-            offer_key(OfferChoice::MigrateNow, ctrl('C')),
-            OfferKey::Quit
-        );
-        assert_eq!(
-            offer_key(OfferChoice::MigrateNow, ctrl('D')),
-            OfferKey::Quit
-        );
-        assert_eq!(
-            offer_key(OfferChoice::MigrateNow, shift('1')),
-            OfferKey::Choose(OfferChoice::MigrateNow)
-        );
-        assert_eq!(
-            offer_key(OfferChoice::MigrateNow, shift('j')),
-            OfferKey::Move(OfferChoice::RemindLater)
-        );
-        assert_eq!(
-            offer_key(
-                OfferChoice::MigrateNow,
-                KeyEvent::new(KeyCode::Char('J'), KeyModifiers::NONE),
-            ),
-            OfferKey::Move(OfferChoice::RemindLater)
-        );
-        assert_eq!(
-            offer_key(
-                OfferChoice::MigrateNow,
-                KeyEvent::new(KeyCode::Char('J'), KeyModifiers::SHIFT),
-            ),
-            OfferKey::Move(OfferChoice::RemindLater)
-        );
-        assert_eq!(
-            offer_key(OfferChoice::MigrateNow, shift('2')),
-            OfferKey::Choose(OfferChoice::RemindLater)
-        );
-        assert_eq!(
-            offer_key(OfferChoice::MigrateNow, shift('3')),
-            OfferKey::Choose(OfferChoice::DontAskAgain)
-        );
+        for quit in [ctrl('c'), ctrl('d'), ctrl('C'), ctrl('D')] {
+            assert_eq!(offer_key(OfferChoice::MigrateNow, quit), OfferKey::Quit);
+        }
+        for (letter, choice) in [
+            ('j', OfferChoice::RemindLater),
+            ('J', OfferChoice::RemindLater),
+            ('k', OfferChoice::DontAskAgain),
+            ('K', OfferChoice::DontAskAgain),
+        ] {
+            for movement in [key(KeyCode::Char(letter)), shift(letter)] {
+                assert_eq!(
+                    offer_key(OfferChoice::MigrateNow, movement),
+                    OfferKey::Move(choice),
+                    "the offer must move on {movement:?}"
+                );
+            }
+        }
+        for (digit, choice) in ['1', '2', '3'].into_iter().zip(OfferChoice::ALL) {
+            assert_eq!(
+                offer_key(OfferChoice::MigrateNow, shift(digit)),
+                OfferKey::Choose(choice)
+            );
+        }
     }
 
     #[test]
