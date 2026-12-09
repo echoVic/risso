@@ -40,7 +40,7 @@ fn detached_batch_arguments_round_trip_without_expansion() {
         "@echo off\r\n>>\"%~dp0arguments.txt\" echo \"%~1\"\r\n",
     )
     .expect("write batch fixture");
-    let arguments = ["100%", "%PATH%", "a%20b"];
+    let arguments = ["100%", "%PATH%", "a%20b", "x%CMDCMDLINE:~-1%&echo injected"];
     let stdout = temp.path().join("stdout");
     let stderr = temp.path().join("stderr");
 

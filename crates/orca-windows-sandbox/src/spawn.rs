@@ -1134,7 +1134,7 @@ mod tests {
         })
         .expect("sandbox plan");
         let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
-        let arguments = ["100%", "%PATH%", "a%20b"];
+        let arguments = ["100%", "%PATH%", "a%20b", "x%CMDCMDLINE:~-1%&echo injected"];
         let env = BTreeMap::from([("PATH".into(), Some(temp.path().display().to_string()))]);
 
         for argument in arguments {
