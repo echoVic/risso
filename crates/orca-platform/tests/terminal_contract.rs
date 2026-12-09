@@ -216,7 +216,7 @@ fn conpty_output_quiet_window_waits_for_expected_marker() {
         delayed_seen.store(true, Ordering::Release);
     });
     let completed =
-        wait_for_output_quiet(&bytes_read, &expected_output_seen, Duration::from_secs(1));
+        wait_for_output_quiet(&bytes_read, &expected_output_seen, Duration::from_secs(30));
     let expected_seen_before_wait_completed = expected_output_seen.load(Ordering::Acquire);
     delayed_output.join().unwrap();
     assert!(

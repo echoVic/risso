@@ -26,6 +26,70 @@ fn named_or_inherited_spawn_owns_a_child_process() {
 
 #[cfg(windows)]
 #[test]
+fn detached_batch_arguments_round_trip_without_expansion() {
+    use std::fs::{File, read, read_to_string, write};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use orca_platform::process::{ProcessJob, ProcessStdio};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let script = temp.path().join("write-argument.cmd");
+    write(
+        &script,
+        "@echo off\r\n>>\"%~dp0arguments.txt\" echo \"%~1\"\r\n",
+    )
+    .expect("write batch fixture");
+    let arguments = ["100%", "%PATH%", "a%20b"];
+    let stdout = temp.path().join("stdout");
+    let stderr = temp.path().join("stderr");
+
+    for argument in arguments {
+        let mut command = Command::new(&script);
+        command.arg(argument).current_dir(temp.path());
+        let (mut child, _job) = ProcessJob::spawn_detached(
+            &command,
+            [
+                ProcessStdio::Null,
+                ProcessStdio::File(File::create(&stdout).unwrap()),
+                ProcessStdio::File(File::create(&stderr).unwrap()),
+            ],
+        )
+        .expect("spawn detached batch file");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll batch child") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().expect("stop timed-out batch child");
+                child.wait().expect("reap timed-out batch child");
+                panic!("detached batch did not exit within 30s");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        assert!(status.success(), "{}", read_to_string(&stderr).unwrap());
+        assert!(
+            read(&stdout).unwrap().is_empty(),
+            "batch fixture wrote unexpected stdout"
+        );
+    }
+
+    let expected = arguments
+        .iter()
+        .map(|argument| format!("\"{argument}\"\r\n"))
+        .collect::<String>();
+    assert_eq!(
+        read_to_string(temp.path().join("arguments.txt")).unwrap(),
+        expected,
+        "the batch script must receive each percent-containing argument exactly"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+#[allow(deprecated)]
 fn windows_job_object_can_terminate_a_child_tree() {
     use std::time::{Duration, Instant};
 
@@ -87,6 +151,7 @@ fn windows_job_object_can_terminate_a_child_tree() {
 
 #[cfg(windows)]
 #[test]
+#[allow(deprecated)]
 fn windows_spawned_child_enters_job_before_running_user_code() {
     use std::time::Duration;
 
@@ -165,10 +230,11 @@ fn windows_job_object_descendant_helper() {
 #[cfg(windows)]
 #[test]
 fn windows_background_child_does_not_hold_parent_capture_open() {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     let temp = tempfile::tempdir().expect("tempdir");
     let child_pid = temp.path().join("background-child-pid");
+    let capture_started = Instant::now();
     let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
         .args([
             "--exact",
@@ -178,6 +244,7 @@ fn windows_background_child_does_not_hold_parent_capture_open() {
         .env("ORCA_BACKGROUND_CHILD_PID", &child_pid)
         .output()
         .expect("run background capture parent");
+    let capture_elapsed = capture_started.elapsed();
 
     assert!(output.status.success(), "helper failed: {output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -185,45 +252,33 @@ fn windows_background_child_does_not_hold_parent_capture_open() {
         stdout.contains("parent-exit"),
         "parent marker missing: {stdout}"
     );
-    // The parent reports how long it stayed open from the start of its own
-    // work. Measuring that internal window (rather than this subprocess's total
-    // wall time) keeps the deadline free of the test binary's cold-start cost:
-    // if the background child still held the capture pipe open, this would be
-    // near the child's 5s sleep instead of the sub-millisecond spawn-and-exit.
-    let parent_open = stdout
-        .lines()
-        .find_map(|line| line.strip_prefix("parent-open-micros="))
-        .and_then(|micros| micros.trim().parse::<u64>().ok())
-        .map(Duration::from_micros)
-        .unwrap_or_else(|| panic!("parent-open-micros marker missing: {stdout}"));
-    assert!(
-        parent_open < Duration::from_secs(2),
-        "captured parent output stayed open for {parent_open:?}"
-    );
-
     let pid = std::fs::read_to_string(&child_pid)
         .expect("background child pid")
         .trim()
         .parse::<u32>()
         .expect("valid pid");
-    assert!(windows_process_is_running(pid));
+    let child_was_running = windows_process_is_running(pid);
     terminate_windows_process(pid).expect("terminate background fixture");
+    // A capture writer inherited by the child keeps output() waiting for EOF.
+    assert!(
+        capture_elapsed < Duration::from_secs(3),
+        "output() waited for the child's 5-second sleep: {capture_elapsed:?}"
+    );
+    assert!(
+        child_was_running,
+        "background child must outlive the capture"
+    );
 }
 
 #[cfg(windows)]
 #[test]
+// The outer test checks that output() returns before this child exits.
+#[allow(clippy::zombie_processes)]
 fn windows_background_capture_parent_helper() {
-    use std::time::Instant;
-
     let Some(child_pid) = std::env::var_os("ORCA_BACKGROUND_CHILD_PID") else {
         return;
     };
 
-    // Start timing only once this helper begins its own work, so the parent
-    // test measures how long the capturing parent stays open — not the cold
-    // start of this test binary, which is unrelated to the handle-inheritance
-    // behavior under test.
-    let started = Instant::now();
     orca_platform::process::clear_current_process_std_handle_inheritance();
     let child = std::process::Command::new(std::env::current_exe().expect("test executable"))
         .args([
@@ -238,7 +293,6 @@ fn windows_background_capture_parent_helper() {
         .spawn()
         .expect("spawn background child");
     std::fs::write(child_pid, child.id().to_string()).expect("write child pid");
-    println!("parent-open-micros={}", started.elapsed().as_micros());
     println!("parent-exit");
 }
 
@@ -252,6 +306,7 @@ fn windows_background_capture_child_helper() {
 
 #[cfg(windows)]
 #[test]
+#[allow(deprecated)]
 fn windows_child_pipe_read_observes_stop_before_pipe_eof() {
     use std::sync::{
         Arc,
@@ -411,6 +466,9 @@ mod windows_handle_inheritance {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
+            // This fixture intentionally leaves its child alive. The parent
+            // test releases it only after the captured pipe reaches EOF.
+            #[allow(clippy::zombie_processes)]
             Ok("redirect") => {
                 clear_current_process_std_handle_inheritance();
                 let marker = std::env::var_os("RISSO_PROCESS_CONTRACT_RELEASE").unwrap();

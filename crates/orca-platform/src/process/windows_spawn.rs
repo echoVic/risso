@@ -257,7 +257,7 @@ pub(super) fn spawn(
         } else {
             None
         };
-        let mut startup = STARTUPINFOEXW {
+        let startup = STARTUPINFOEXW {
             StartupInfo: STARTUPINFOW {
                 cb: if inherit {
                     size_of::<STARTUPINFOEXW>()
@@ -292,7 +292,7 @@ pub(super) fn spawn(
                 flags,
                 environment.as_ptr().cast(),
                 cwd.as_ref().map_or(null(), |path| path.as_ptr()),
-                &mut startup.StartupInfo,
+                &startup.StartupInfo,
                 &mut info,
             )
         } == 0
@@ -315,8 +315,9 @@ pub(super) fn spawn(
             || unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX
         {
             let error = io::Error::last_os_error();
-            let _ = child.kill();
-            let _ = child.wait();
+            if child.kill().is_ok() {
+                let _ = child.wait();
+            }
             return Err(error);
         }
     }
@@ -515,62 +516,81 @@ fn wide(value: &OsStr) -> io::Result<Vec<u16>> {
 }
 
 pub fn batch_command_line(program: &Path, args: &[OsString]) -> io::Result<Vec<u16>> {
-    let program = program.to_string_lossy();
-    if program.contains('"') || program.ends_with('\\') {
+    let program = wide(program.as_os_str())?;
+    let program = program
+        .strip_suffix(&[0])
+        .expect("wide path has terminator");
+    if program.contains(&(b'"' as u16)) || program.last() == Some(&(b'\\' as u16)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Windows batch paths may not contain quotes or end with a backslash",
         ));
     }
-    let mut line = String::from("cmd.exe /E:ON /V:OFF /D /S /C \"\"");
-    line.push_str(&program);
-    line.push('"');
+    // /S strips the intentional outer quote pair after /C, preserving the
+    // quoted batch path and its arguments as one command string.
+    let mut line: Vec<u16> = "cmd.exe /E:ON /V:OFF /D /S /C \"\""
+        .encode_utf16()
+        .collect();
+    line.extend_from_slice(program);
+    line.push(b'"' as u16);
     for arg in args {
-        line.push(' ');
-        append_batch_arg(&mut line, &arg.to_string_lossy())?;
+        line.push(b' ' as u16);
+        append_batch_arg(&mut line, arg)?;
     }
-    line.push('"');
-    Ok(line.encode_utf16().chain(std::iter::once(0)).collect())
+    line.push(b'"' as u16);
+    line.push(0);
+    Ok(line)
 }
 
-fn append_batch_arg(line: &mut String, arg: &str) -> io::Result<()> {
-    if arg.chars().any(|ch| matches!(ch, '\r' | '\n')) {
+fn append_batch_arg(line: &mut Vec<u16>, arg: &OsStr) -> io::Result<()> {
+    let units: Vec<u16> = arg.encode_wide().collect();
+    if units.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Windows process argument contains NUL",
+        ));
+    }
+    // Reject CR and LF before encoding: cmd can truncate the argument list
+    // at either. Only regular arguments are accepted by this builder.
+    if units.iter().any(|unit| matches!(unit, 0x0d | 0x0a)) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Windows batch arguments may not contain newlines",
         ));
     }
     let safe_punctuation = "#$*+-./:?@\\_";
-    let quote = arg.is_empty()
-        || arg.ends_with('\\')
-        || arg.chars().any(|ch| {
+    let quote = units.is_empty()
+        || units.last() == Some(&(b'\\' as u16))
+        || char::decode_utf16(units.iter().copied()).any(|decoded| {
+            let Ok(ch) = decoded else {
+                return false;
+            };
             (ch.is_ascii() && !(ch.is_ascii_alphanumeric() || safe_punctuation.contains(ch)))
                 || ch.is_control()
         });
     if quote {
-        line.push('"');
+        line.push(b'"' as u16);
     }
     let mut backslashes = 0;
-    for ch in arg.chars() {
-        if ch == '\\' {
+    for unit in units {
+        if unit == b'\\' as u16 {
             backslashes += 1;
-            continue;
-        }
-        if ch == '"' {
-            line.push_str(&"\\".repeat(backslashes * 2));
-            line.push('"');
         } else {
-            line.push_str(&"\\".repeat(backslashes));
-            if ch == '%' {
-                line.push_str("%%cd:~,%");
+            if unit == b'"' as u16 {
+                line.extend(std::iter::repeat_n(b'\\' as u16, backslashes));
+                line.push(b'"' as u16);
+            } else if unit == b'%' as u16 {
+                // Match std's append_bat_arg. The percent below completes
+                // the empty substring expansion used to preserve a literal %.
+                line.extend("%%cd:~,".encode_utf16());
             }
+            backslashes = 0;
         }
-        line.push(ch);
-        backslashes = 0;
+        line.push(unit);
     }
-    line.push_str(&"\\".repeat(backslashes * if quote { 2 } else { 1 }));
     if quote {
-        line.push('"');
+        line.extend(std::iter::repeat_n(b'\\' as u16, backslashes));
+        line.push(b'"' as u16);
     }
     Ok(())
 }

@@ -921,7 +921,7 @@ mod tests {
     use crate::{SandboxFilesystemMode, WindowsSandboxPolicyInput};
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -1041,9 +1041,41 @@ mod tests {
         );
 
         assert!(application.ends_with("cmd.exe"), "{application:?}");
-        assert!(command_line.starts_with("cmd.exe /E:ON /V:OFF /D /S /C \"\"C:\\Tools\\npx.cmd\""));
-        assert!(command_line.contains("\"two words\""));
-        assert!(command_line.contains("100%%cd:~,%%"));
+        assert_eq!(
+            command_line,
+            r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\npx.cmd" plain "two words" "100%%cd:~,%"""#
+        );
+    }
+
+    #[test]
+    fn batch_command_line_matches_std_quoting_and_rejects_newlines() {
+        let command_line = batch_command_line(
+            Path::new(r"C:\Tools\npx.cmd"),
+            &[
+                OsString::from("plain"),
+                OsString::from("two words"),
+                OsString::from("100%"),
+                OsString::from(r#"a\"b"#),
+                OsString::from(r"C:\"),
+                OsString::new(),
+            ],
+        )
+        .expect("batch command line");
+        let command_line =
+            String::from_utf16(command_line.strip_suffix(&[0]).unwrap()).expect("valid UTF-16");
+        assert_eq!(
+            command_line,
+            r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\npx.cmd" plain "two words" "100%%cd:~,%" "a\\""b" "C:\\" """"#
+        );
+        for newline in ["line\rreturn", "line\nfeed"] {
+            assert_eq!(
+                batch_command_line(Path::new(r"C:\Tools\npx.cmd"), &[OsString::from(newline)],)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "newline argument {newline:?} must be refused"
+            );
+        }
     }
 
     #[test]
@@ -1081,6 +1113,64 @@ mod tests {
 
         assert!(status.success(), "{error}");
         assert!(output.contains("batch:two words"), "{output:?}");
+    }
+
+    #[test]
+    fn restricted_batch_arguments_round_trip_without_expansion() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let script = temp.path().join("write-argument.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\n>>\"%~dp0arguments.txt\" echo \"%~1\"\r\n",
+        )
+        .expect("write batch fixture");
+        let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode: SandboxFilesystemMode::WorkspaceWrite,
+            cwd: temp.path().to_path_buf(),
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            denied_roots: Vec::new(),
+            network_access: true,
+        })
+        .expect("sandbox plan");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let arguments = ["100%", "%PATH%", "a%20b"];
+
+        for argument in arguments {
+            let args = [OsString::from(argument)];
+            let mut child = SandboxedChild::spawn(SandboxSpawnRequest {
+                program: &script,
+                args: &args,
+                cwd: temp.path(),
+                env: &BTreeMap::new(),
+                plan: &plan,
+                capabilities: &capabilities,
+            })
+            .expect("restricted batch child");
+            let (stdin, stdout, stderr) = child.take_stdio().expect("stdio");
+            drop(stdin);
+            let output_reader = text_reader(stdout, "stdout");
+            let error_reader = text_reader(stderr, "stderr");
+            let status = wait_for_pipe_child(&mut child, "sandbox batch child");
+            let output = output_reader.join().expect("join stdout reader");
+            let error = error_reader.join().expect("join stderr reader");
+
+            assert!(status.success(), "{error}");
+            assert!(
+                output.is_empty(),
+                "batch fixture wrote unexpected stdout: {output:?}"
+            );
+        }
+
+        let expected = arguments
+            .iter()
+            .map(|argument| format!("\"{argument}\"\r\n"))
+            .collect::<String>();
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("arguments.txt")).unwrap(),
+            expected,
+            "the batch script must receive each percent-containing argument exactly"
+        );
     }
 
     #[test]
@@ -1122,10 +1212,10 @@ mod tests {
         )
         .expect("restricted ConPTY child");
         let (mut input, output) = child.take_pty().expect("pty transport");
-        let (output_bytes, reader) = output_reader(output);
+        let (expected_output_seen, reader) = output_reader(output, "restricted-conpty-ok");
         input.resize(120, 40).expect("resize live ConPTY");
         let status = wait_for_pty_child(&mut child, "restricted ConPTY child");
-        wait_for_output_quiet(&output_bytes, "restricted ConPTY child");
+        wait_for_output_marker(&expected_output_seen, "restricted ConPTY child");
         input.close_terminal();
         let text = reader.join().expect("join ConPTY output reader");
         assert!(status.success(), "{text}");
@@ -1284,10 +1374,10 @@ mod tests {
         )
         .expect("AppContainer ConPTY child");
         let (mut input, output) = child.take_pty().expect("pty transport");
-        let (output_bytes, reader) = output_reader(output);
+        let (expected_output_seen, reader) = output_reader(output, "appcontainer-conpty-ok");
         input.resize(120, 40).expect("resize live ConPTY");
         let status = wait_for_pty_child(&mut child, "AppContainer ConPTY child");
-        wait_for_output_quiet(&output_bytes, "AppContainer ConPTY child");
+        wait_for_output_marker(&expected_output_seen, "AppContainer ConPTY child");
         input.close_terminal();
         let text = reader.join().expect("join ConPTY output reader");
         assert!(status.success(), "{text}");
@@ -1469,9 +1559,11 @@ mod tests {
 
     fn output_reader(
         mut output: Box<dyn Read + Send>,
-    ) -> (Arc<AtomicUsize>, std::thread::JoinHandle<String>) {
-        let bytes_read = Arc::new(AtomicUsize::new(0));
-        let observed = Arc::clone(&bytes_read);
+        expected: &str,
+    ) -> (Arc<AtomicBool>, std::thread::JoinHandle<String>) {
+        let expected_output_seen = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&expected_output_seen);
+        let expected = expected.as_bytes().to_vec();
         let handle = std::thread::spawn(move || {
             let mut bytes = Vec::new();
             let mut buffer = [0_u8; 1024];
@@ -1480,7 +1572,12 @@ mod tests {
                     Ok(0) => break,
                     Ok(count) => {
                         bytes.extend_from_slice(&buffer[..count]);
-                        observed.fetch_add(count, Ordering::Release);
+                        if bytes
+                            .windows(expected.len())
+                            .any(|window| window == expected)
+                        {
+                            observed.store(true, Ordering::Release);
+                        }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => panic!("read sandbox ConPTY output: {error}"),
@@ -1488,7 +1585,7 @@ mod tests {
             }
             String::from_utf8_lossy(&bytes).into_owned()
         });
-        (bytes_read, handle)
+        (expected_output_seen, handle)
     }
 
     fn text_reader(
@@ -1534,22 +1631,12 @@ mod tests {
         }
     }
 
-    fn wait_for_output_quiet(bytes_read: &AtomicUsize, label: &str) {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut observed = 0;
-        let mut quiet_since = Instant::now();
-        loop {
-            let current = bytes_read.load(Ordering::Acquire);
-            if current != observed {
-                observed = current;
-                quiet_since = Instant::now();
-            }
-            if observed > 0 && quiet_since.elapsed() >= Duration::from_millis(200) {
-                return;
-            }
+    fn wait_for_output_marker(expected_output_seen: &AtomicBool, label: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !expected_output_seen.load(Ordering::Acquire) {
             assert!(
                 Instant::now() < deadline,
-                "{label} produced no ConPTY output before the drain deadline"
+                "{label} did not produce its expected output marker"
             );
             std::thread::sleep(Duration::from_millis(10));
         }

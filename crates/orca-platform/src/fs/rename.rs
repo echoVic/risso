@@ -11,7 +11,7 @@ use std::path::Path;
 pub fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
-        return linux::rename_noreplace(source, destination);
+        linux::rename_noreplace(source, destination)
     }
     #[cfg(target_os = "macos")]
     {
@@ -19,7 +19,7 @@ pub fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
     }
     #[cfg(windows)]
     {
-        return windows::rename_noreplace(source, destination);
+        windows::rename_noreplace(source, destination)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
@@ -82,6 +82,9 @@ mod linux {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source contains NUL"))?;
         let destination = CString::new(destination.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "destination contains NUL"))?;
+        // SAFETY: Both C strings are NUL-terminated and live through the
+        // syscall. The directory descriptors and the no-replace flag are
+        // valid constants from libc.
         let result = unsafe {
             libc::syscall(
                 libc::SYS_renameat2,
@@ -129,6 +132,8 @@ mod macos {
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "source contains NUL"))?;
         let destination = CString::new(destination.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "destination contains NUL"))?;
+        // SAFETY: Both C strings are NUL-terminated and live through the call,
+        // and RENAME_EXCL is the supported no-replace flag for renamex_np.
         let result = unsafe { renamex_np(source.as_ptr(), destination.as_ptr(), RENAME_EXCL) };
         if result == 0 {
             return Ok(());
@@ -154,6 +159,8 @@ mod windows {
     pub(super) fn rename_noreplace(source: &Path, destination: &Path) -> io::Result<()> {
         let source = wide(source);
         let destination = wide(destination);
+        // SAFETY: `wide` returns NUL-terminated paths that live through the
+        // call, and MOVEFILE_WRITE_THROUGH is a valid MoveFileExW flag.
         let result = unsafe {
             MoveFileExW(
                 source.as_ptr(),

@@ -89,6 +89,10 @@ impl ProcessJob {
     }
 
     /// Launches a detached job with only the configured standard streams inherited.
+    ///
+    /// On Windows, the native launcher starts from the parent's environment
+    /// and applies the entries from `get_envs()`. It does not observe
+    /// `env_clear()` or pass through `creation_flags()`.
     #[cfg(windows)]
     pub fn spawn_detached(
         command: &Command,
@@ -100,6 +104,10 @@ impl ProcessJob {
     }
 
     /// The Windows runner and its worker share this named lifetime boundary.
+    ///
+    /// On Windows, the native launcher starts from the parent's environment
+    /// and applies the entries from `get_envs()`. It does not observe
+    /// `env_clear()` or pass through `creation_flags()`.
     #[cfg(windows)]
     pub fn spawn_scoped_worker(
         command: &Command,
