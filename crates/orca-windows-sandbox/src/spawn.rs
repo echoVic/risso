@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
 use orca_platform::process::{
-    ProcessAttributeList, ProcessJob, batch_command_line, lock_windows_spawn,
-    windows_launch_current_dir,
+    ProcessAttributeList, ProcessJob, batch_command_line, is_windows_batch_file,
+    lock_windows_spawn, windows_launch_current_dir,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE,
@@ -808,17 +808,11 @@ fn environment_block_from(
 fn launch_command(program: &Path, args: &[OsString]) -> io::Result<(PathBuf, Vec<u16>)> {
     // Match the Win32 path interpretation before choosing an argument encoder.
     let program = std::path::absolute(program)?;
-    if is_batch_file(&program) {
+    if is_windows_batch_file(&program) {
         return Ok((command_processor(), batch_command_line(&program, args)?));
     }
     let line = command_line(&program, args);
     Ok((program, line))
-}
-
-fn is_batch_file(program: &Path) -> bool {
-    program.extension().is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
-    })
 }
 
 fn command_processor() -> PathBuf {
@@ -1074,6 +1068,34 @@ mod tests {
     }
 
     #[test]
+    fn batch_launch_uses_suffixes_without_requiring_a_stem() {
+        for (script, expected) in [
+            (
+                r"C:\Tools\.cmd",
+                r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\.cmd" "100%%cd:~,%" "%%cd:~,%PATH%%cd:~,%" "a%%cd:~,%20b"""#,
+            ),
+            (
+                r"C:\Tools\.BAT",
+                r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\.BAT" "100%%cd:~,%" "%%cd:~,%PATH%%cd:~,%" "a%%cd:~,%20b"""#,
+            ),
+            (
+                r"C:\Tools\x.Cmd",
+                r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\x.Cmd" "100%%cd:~,%" "%%cd:~,%PATH%%cd:~,%" "a%%cd:~,%20b"""#,
+            ),
+        ] {
+            let args = ["100%", "%PATH%", "a%20b"].map(OsString::from);
+            let (application, line) =
+                launch_command(Path::new(script), &args).expect("batch launch");
+            assert!(application.ends_with("cmd.exe"), "{application:?}");
+            assert_eq!(
+                String::from_utf16(&line[..line.len() - 1]).unwrap(),
+                expected,
+                "{script:?} must select the hardened encoder"
+            );
+        }
+    }
+
+    #[test]
     fn batch_command_line_matches_std_quoting_and_rejects_newlines() {
         let command_line = batch_command_line(
             Path::new(r"C:\Tools\npx.cmd"),
@@ -1180,6 +1202,48 @@ mod tests {
         assert_eq!(
             stdout, "\"100%\" \"%PATH%\" \"a%20b\"\r\n",
             "the normalized batch script must receive the arguments literally"
+        );
+    }
+
+    #[test]
+    fn restricted_stemless_batch_arguments_round_trip() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            temp.path().join(".cmd"),
+            "@echo off\r\necho \"%~1\" \"%~2\" \"%~3\"\r\n",
+        )
+        .expect("write batch fixture");
+        let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode: SandboxFilesystemMode::WorkspaceWrite,
+            cwd: temp.path().to_path_buf(),
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            denied_roots: Vec::new(),
+            network_access: true,
+        })
+        .expect("sandbox plan");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let args = ["100%", "%PATH%", "a%20b"].map(OsString::from);
+        let mut child = SandboxedChild::spawn(SandboxSpawnRequest {
+            program: &temp.path().join(".cmd"),
+            args: &args,
+            cwd: temp.path(),
+            env: &BTreeMap::new(),
+            plan: &plan,
+            capabilities: &capabilities,
+        })
+        .expect("launch the stemless script in the restricted sandbox");
+        let (stdin, stdout, stderr) = child.take_stdio().expect("stdio");
+        drop(stdin);
+        let stdout = text_reader(stdout, "stdout");
+        let stderr = text_reader(stderr, "stderr");
+        let status = wait_for_pipe_child(&mut child, "stemless batch child");
+        let stdout = stdout.join().expect("join stdout reader");
+        let stderr = stderr.join().expect("join stderr reader");
+        assert!(status.success(), "stemless batch failed: {stderr}");
+        assert_eq!(
+            stdout, "\"100%\" \"%PATH%\" \"a%20b\"\r\n",
+            "the stemless batch script must receive the arguments literally"
         );
     }
 

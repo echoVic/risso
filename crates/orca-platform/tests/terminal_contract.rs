@@ -43,6 +43,32 @@ mod windows {
     };
 
     #[test]
+    fn conpty_batch_arguments_round_trip_after_path_normalization() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        for (fixture, supplied) in [("x.cmd", "x.cmd."), ("x.cmd", "x.cmd "), (".cmd", ".cmd")] {
+            std::fs::write(
+                temp.path().join(fixture),
+                "@echo off\r\n>\"%~dp0arguments.txt\" echo \"%~1\" \"%~2\" \"%~3\"\r\n",
+            )
+            .expect("write batch fixture");
+            let mut command = Command::new(temp.path().join(supplied));
+            command.args(["100%", "%PATH%", "a%20b"]);
+            let mut process = spawn_windows_pty(&command, Some(100), Some(30))
+                .expect("ConPTY must use the hardened batch launcher");
+            let (_, _, reader) = output_reader(process.reader, None);
+            let status = wait_for_exit(&mut process.child, "ConPTY batch child");
+            process.input.close_terminal();
+            let output = reader.join().expect("join ConPTY batch output reader");
+            assert!(status.success(), "{supplied:?}: {status:?}\n{output}");
+            assert_eq!(
+                std::fs::read_to_string(temp.path().join("arguments.txt")).unwrap(),
+                "\"100%\" \"%PATH%\" \"a%20b\"\r\n",
+                "ConPTY must pass batch arguments literally to {supplied:?}"
+            );
+        }
+    }
+
+    #[test]
     fn conpty_runs_native_command_and_supports_resize() {
         let mut command = Command::new("cmd.exe");
         command.args(["/D", "/S", "/C", "echo ORCA_CONPTY_OK"]);

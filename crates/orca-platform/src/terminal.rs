@@ -19,7 +19,8 @@ mod windows {
     };
 
     use crate::process::{
-        ProcessAttributeList, ProcessJob, lock_windows_spawn, windows_launch_current_dir,
+        ProcessAttributeList, ProcessJob, lock_windows_spawn, windows_launch_command,
+        windows_launch_current_dir,
     };
 
     const INFINITE: u32 = 0xffff_ffff;
@@ -185,6 +186,7 @@ mod windows {
         job_name: Option<&str>,
         detached: bool,
     ) -> io::Result<SpawnedWindowsPty> {
+        let (program, mut command_line) = windows_launch_command(command)?;
         let cwd = command
             .get_current_dir()
             .map(windows_launch_current_dir)
@@ -210,13 +212,12 @@ mod windows {
             },
             lpAttributeList: attributes.as_mut_ptr(),
         };
-        let mut command_line = command_line(command);
         let mut environment = environment_block(command);
         let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let flags = CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
         if unsafe {
             CreateProcessW(
-                std::ptr::null(),
+                program.as_ptr(),
                 command_line.as_mut_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),

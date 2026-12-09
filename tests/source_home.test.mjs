@@ -1,10 +1,35 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { sourceHome, sourceApiKey, withoutProviderSettings, withoutRissoSettings } from "../scripts/release/source-home.mjs";
+
+test("the migration process-table fixture reader stays exclusive to debug builds", () => {
+  const root = new URL("../crates/orca-tui/src/", import.meta.url);
+  const hook = "RISSO_TEST_MIGRATION_PROCESS_TABLE";
+  const readers = readdirSync(root, { recursive: true })
+    .filter((file) => file.endsWith(".rs"))
+    .flatMap((file) => {
+      const source = readFileSync(new URL(file, root), "utf8");
+      return source.includes(hook) ? [{ file, source }] : [];
+    });
+  assert.deepEqual(readers.map(({ file }) => file), ["migration_prompt.rs"]);
+  const source = readers[0].source;
+  assert.equal(source.split(hook).length - 1, 1, "every fixture reader must be guarded");
+  const implementation = source.match(/^fn list_migration_processes\(\)[\s\S]*?^\}/m)?.[0];
+  const code = implementation
+    ?.replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/\/\/[^\n]*/g, "")
+    .replace(/\s+/g, "");
+  assert.equal(code,
+    'fnlist_migration_processes()->io::Result<Vec<(u32,String)>>{'
+      + '#[cfg(all(debug_assertions,unix))]ifletSome(table)=std::env::var_os("' + hook + '"){'
+      + 'returnserde_json::from_slice(&std::fs::read(table)?).map_err(io::Error::other);}'
+      + 'home_migration::list_system_processes()}',
+    "the process-table fixture reader must stay directly gated by cfg(all(debug_assertions, unix))");
+});
 
 function exercise(t, resolve) {
   const account = mkdtempSync(path.join(tmpdir(), "risso-home-port-"));

@@ -404,15 +404,12 @@ fn is_absolute_exact(path: &[u16]) -> bool {
     len != 0 && len as usize == path.len() - 1 && normalized == path
 }
 
-fn launch_command(command: &Command) -> io::Result<(Vec<u16>, Vec<u16>)> {
+pub(crate) fn launch_command(command: &Command) -> io::Result<(Vec<u16>, Vec<u16>)> {
     let program = resolve_program(command)?;
     for arg in command.get_args() {
         wide(arg)?;
     }
-    if program
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
-    {
+    if super::is_windows_batch_file(&program) {
         use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
         let shell = system_directory(GetSystemDirectoryW)?.join("cmd.exe");
         let line = batch_command_line(
@@ -593,4 +590,39 @@ fn append_batch_arg(line: &mut Vec<u16>, arg: &OsStr) -> io::Result<()> {
         line.push(b'"' as u16);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_launch_uses_suffixes_without_requiring_a_stem() {
+        for (script, expected) in [
+            (
+                r"C:\Tools\.cmd",
+                r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\.cmd" "100%%cd:~,%" "%%cd:~,%PATH%%cd:~,%" "a%%cd:~,%20b"""#,
+            ),
+            (
+                r"C:\Tools\.BAT",
+                r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\.BAT" "100%%cd:~,%" "%%cd:~,%PATH%%cd:~,%" "a%%cd:~,%20b"""#,
+            ),
+            (
+                r"C:\Tools\x.Cmd",
+                r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\x.Cmd" "100%%cd:~,%" "%%cd:~,%PATH%%cd:~,%" "a%%cd:~,%20b"""#,
+            ),
+        ] {
+            let mut command = Command::new(script);
+            command.args(["100%", "%PATH%", "a%20b"]);
+            let (application, line) = launch_command(&command).expect("batch launch");
+            let application =
+                PathBuf::from(OsString::from_wide(&application[..application.len() - 1]));
+            assert!(application.ends_with("cmd.exe"), "{application:?}");
+            assert_eq!(
+                String::from_utf16(&line[..line.len() - 1]).unwrap(),
+                expected,
+                "{script:?} must select the hardened encoder"
+            );
+        }
+    }
 }

@@ -96,6 +96,52 @@ fn detached_batch_arguments_round_trip_without_expansion() {
 
 #[cfg(windows)]
 #[test]
+fn detached_stemless_batch_arguments_round_trip() {
+    use std::fs::{File, read_to_string, write};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use orca_platform::process::{ProcessJob, ProcessStdio};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let script = temp.path().join(".cmd");
+    write(&script, "@echo off\r\necho \"%~1\" \"%~2\" \"%~3\"\r\n")
+        .expect("write stemless batch fixture");
+    let stdout = temp.path().join("stdout");
+    let stderr = temp.path().join("stderr");
+    let mut command = Command::new(&script);
+    command.args(["100%", "%PATH%", "a%20b"]);
+    let (mut child, _job) = ProcessJob::spawn_detached(
+        &command,
+        [
+            ProcessStdio::Null,
+            ProcessStdio::File(File::create(&stdout).unwrap()),
+            ProcessStdio::File(File::create(&stderr).unwrap()),
+        ],
+    )
+    .expect("spawn detached stemless batch file");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll stemless batch child") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().expect("stop timed-out stemless batch child");
+            child.wait().expect("reap timed-out stemless batch child");
+            panic!("detached stemless batch did not exit within 30s");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(status.success(), "{}", read_to_string(&stderr).unwrap());
+    assert_eq!(
+        read_to_string(stdout).unwrap(),
+        "\"100%\" \"%PATH%\" \"a%20b\"\r\n",
+        "a batch script named .cmd must receive percent-containing arguments literally"
+    );
+}
+
+#[cfg(windows)]
+#[test]
 #[allow(deprecated)]
 fn windows_job_object_can_terminate_a_child_tree() {
     use std::time::{Duration, Instant};

@@ -1,6 +1,8 @@
 #[cfg(windows)]
 mod windows_spawn;
 #[cfg(windows)]
+pub(crate) use windows_spawn::launch_command as windows_launch_command;
+#[cfg(windows)]
 pub use windows_spawn::windows_launch_current_dir;
 #[cfg(windows)]
 pub use windows_spawn::{
@@ -13,6 +15,22 @@ mod windows_current_dir;
 use std::io::{self, Read};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Tests the batch suffix of a program already normalized with
+/// [`std::path::absolute`]. This follows std's case-insensitive suffix rule,
+/// including `.cmd` and `.bat` names with no stem.
+#[cfg(any(windows, test))]
+pub fn is_windows_batch_file(program: &std::path::Path) -> bool {
+    // OsStr's encoded bytes preserve these ASCII suffixes, including when the
+    // Windows path contains an unpaired surrogate earlier in its name.
+    matches!(
+        program.as_os_str().as_encoded_bytes().last_chunk::<4>(),
+        Some(
+            [b'.', b'c' | b'C', b'm' | b'M', b'd' | b'D']
+                | [b'.', b'b' | b'B', b'a' | b'A', b't' | b'T']
+        )
+    )
+}
 
 /// Owns the operating-system process-tree boundary for one spawned child.
 /// Windows uses a Job Object with kill-on-close; other hosts keep this API as
@@ -970,6 +988,22 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_batch_suffix_includes_names_without_stems() {
+        for name in [".cmd", ".BAT", "x.Cmd", "x.bAt", "C:\\Tools\\.cmd"] {
+            assert!(
+                is_windows_batch_file(std::path::Path::new(name)),
+                "{name:?} must select the hardened Windows batch encoder"
+            );
+        }
+        for name in ["cmd", "bat", "x.cmd.exe", "xcmd", "x.cmd ", "x.cmd."] {
+            assert!(
+                !is_windows_batch_file(std::path::Path::new(name)),
+                "{name:?} has no batch suffix after normalization"
+            );
+        }
+    }
 
     #[test]
     fn remove_credential_env_strips_every_orca_credential() {
