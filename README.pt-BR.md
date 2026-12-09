@@ -33,6 +33,8 @@ No Windows PowerShell:
 irm https://rissoagent.dev/install.ps1 | iex
 ```
 
+Ao atualizar uma instalação existente do Orca com um instalador nativo, o comando `orca` continua disponível para executar o Risso. Para pular a criação do alias, defina `RISSO_NO_ORCA_ALIAS=1` antes de executar o instalador.
+
 No diretório de um projeto, configure o sandbox restrito com:
 
 ```powershell
@@ -52,9 +54,13 @@ Sem um caminho explícito, `<home>` é `~/.risso` assim que o Risso o cria ou mi
 
 Se `~/.risso` contiver arquivos sem ainda ser o diretório do Risso, a migração os incorpora ao diretório do Orca antes de movê-lo. Se `~/.risso` já for o diretório do Risso e um Orca antigo tiver criado um diretório real em `~/.orca`, os dados do Orca são incorporados ao Risso. Em cada conflito, vale a versão do diretório em uso. O comando lista cada caminho relativo em conflito e guarda os itens em `<home>/merge-backups/<YYYYMMDD-HHMMSS>[-N]`, e a reversão preserva o backup. Se um arquivo ou link incompatível bloquear `~/.risso`, feche o Risso e mova arquivos ou links que bloqueiam o caminho para um local seguro. Se não for possível ler o diretório, corrija as permissões antes de tentar novamente.
 
-Com o pacote de transição do npm, apenas `orca` está disponível até a troca de pacote. Execute `orca migrate`. `--rollback` registra que o aviso foi dispensado, então ele deixa de aparecer na inicialização. Para voltar à série 0.5.x no npm, execute `npm install -g @blade-ai/orca@0.5`, pois `@blade-ai/orca@latest` agora é o pacote de transição.
+Se você ainda usa o pacote de transição do npm, execute `orca migrate`. `--rollback` registra que você dispensou o aviso de migração na inicialização. Para voltar à série 0.5.x no npm, primeiro execute `orca migrate --rollback` ou `risso migrate --rollback`, conforme o comando disponível. Depois execute `npm install -g @blade-ai/orca@0.5`. Para que a série 0.5.x deixe de oferecer a atualização para o pacote de transição, defina `update_check = false` em `~/.orca/config.toml`.
 
-Ao escolher **Migrate now** depois de iniciar pelo pacote de transição do npm, o assistente troca o pacote ao fim da migração, exibe “Done. Start Risso with `risso`.” e encerra. No Windows, a troca termina depois que a janela fecha. Se você executar `orca migrate`, troque o pacote manualmente com o comando npm abaixo.
+Se você iniciar pelo pacote de transição do npm e escolher **Migrate now**, o Risso inicia a troca de pacote quando a migração termina com sucesso. No macOS e no Linux, depois da troca, ele exibe “Done. Start Risso with `risso`.” e encerra. No Windows, ele exibe “Upgrade started.” e o instalador termina na mesma janela depois que o Risso encerra. Mantenha a janela aberta até o npm exibir o resultado e depois execute `risso`. `orca migrate` mantém o pacote npm atual. Para trocá-lo manualmente, execute os dois comandos abaixo em ordem.
+
+Se você instalou o Orca 0.5.x no Windows com o instalador independente, execute `irm https://rissoagent.dev/install.ps1 | iex` no PowerShell para atualizar. A atualização oferecida pelo Orca 0.5.x pode não iniciar o novo instalador.
+
+Se você instalou o Orca 0.5.x pelo npm, use os comandos de troca de pacote abaixo para atualizar. Um binário 0.5.x que ficou instalado ainda pode ser executado pelo link de compatibilidade. Remova-o após a atualização.
 
 Se o projeto só tem `.orca/`, os novos arquivos do projeto continuam sendo gravados nessa pasta. Para mudar, renomeie a pasta para `.risso/`.
 
@@ -64,7 +70,8 @@ Se o projeto só tem `.orca/`, os novos arquivos do projeto continuam sendo grav
 - Para trocar de pacote npm manualmente, instale primeiro o novo. Remover o pacote de transição também remove o alias `orca` que ele fornece.
 
 ```sh
-npm install -g @blade-ai/risso@0.6 && npm uninstall -g @blade-ai/orca
+npm install -g @blade-ai/risso@0.6
+npm uninstall -g @blade-ai/orca
 ```
 
 ## Uso
@@ -95,7 +102,7 @@ para a tela e todas as teclas.
 
 [Pilion Browser](https://github.com/echoVic/pilion-browser) é um navegador de desktop que funciona como cliente ACP. A predefinição integrada **Orca** encaminha `DEEPSEEK_API_KEY` e expõe as próprias abas ao Risso como ferramentas MCP (`browser_snapshot`, `browser_screenshot`, navegar, clicar, digitar), com aprovação antes de cada ação e transferência para o humano. Os instaladores para macOS, Windows e Linux estão na [página de versões do Pilion](https://github.com/echoVic/pilion-browser/releases).
 
-Quando `orca` está disponível, a predefinição **Orca** executa `orca --mode=acp`. Os instaladores nativos criam esse alias. O pacote `@blade-ai/risso` instala apenas `risso`, e a troca de pacote npm descrita acima remove o pacote de transição `@blade-ai/orca`. Depois da troca, adicione um comando local personalizado para `risso --mode=acp` nas configurações de Agent do Pilion. Use `risso` (ou seu caminho absoluto) como comando e `["--mode=acp"]` como argumentos.
+Quando `orca` está disponível, a predefinição **Orca** executa `orca --mode=acp`. Uma atualização do Orca pelo instalador nativo pode manter esse alias. O pacote `@blade-ai/risso` instala apenas `risso`, e a troca de pacote npm descrita acima remove o pacote de transição `@blade-ai/orca`. Depois da troca, adicione um comando local personalizado para `risso --mode=acp` nas configurações de Agent do Pilion. Use `risso` (ou seu caminho absoluto) como comando e `["--mode=acp"]` como argumentos.
 
 Se o comando `orca` não estiver disponível, a predefinição instala e executa sua própria versão fixa `@blade-ai/orca@0.4.31`, uma versão antiga que usa `~/.orca`. Depois da troca, execute `risso` com o comando personalizado acima. O comando personalizado recebe apenas as variáveis de ambiente permitidas pelo Pilion, sem a chave de API. Guarde a chave de API em `<home>/auth.json` ou defina-a no campo env do comando.
 

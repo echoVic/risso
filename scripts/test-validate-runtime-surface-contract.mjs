@@ -3320,7 +3320,7 @@ for (const [relativePath, minimumOccurrences] of [
   for (const command of [
     "node scripts/test-validate-runtime-surface-contract.mjs",
     "node scripts/validate-runtime-surface-contract.mjs",
-    "cargo test -p orca-tui runtime_surface_contract --lib --locked",
+    "cargo nextest run -p orca-tui --lib --locked --no-tests=fail --retries 0 -E 'test(=surface_boundary_tests::runtime_surface_contract_user_actions_are_exactly_classified_with_required_recovery_variants)'",
   ]) {
     assert.ok(workflow.includes(command), `runtime contract workflow must run ${command}`);
   }

@@ -222,6 +222,8 @@ differently named variable.
 | Approval mode | `RISSO_MODE` |
 | Reasoning effort | `RISSO_REASONING_EFFORT`, `DEEPSEEK_REASONING_EFFORT` |
 
+In 0.6.x, Risso reads the corresponding `ORCA_*` variable when the `RISSO_*` variable is unset, before any `DEEPSEEK_*` fallback.
+
 An invalid `RISSO_MODE` or reasoning-effort value prevents effective
 configuration from resolving. Run `risso doctor` after changing environment or
 TOML settings to catch it before a task run.

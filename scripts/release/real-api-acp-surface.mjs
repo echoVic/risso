@@ -129,25 +129,25 @@ function assistantText(frames, sessionId) {
 async function runReal(args) {
   const apiKey = sourceApiKey();
   if (!apiKey) throw new Error("Set RISSO_API_KEY, ORCA_API_KEY, or DEEPSEEK_API_KEY, or configure DeepSeek in the Risso home auth.json");
-  const home = mkdtempSync(path.join(os.tmpdir(), "orca-real-acp-home-"));
-  const cwd = path.join(home, "workspace");
-  mkdirSync(cwd);
-  const env = realApiEnv(home, apiKey);
-  const token = `ORCA_ACP_RECOVERY_${Date.now()}_${process.pid}`;
-  let sessionId;
+  let home;
   const activeRuns = new Set();
-  const start = () => {
-    const run = startAcp(args, env);
-    activeRuns.add(run);
-    return run;
-  };
   try {
+    home = mkdtempSync(path.join(os.tmpdir(), "orca-real-acp-home-"));
+    const cwd = path.join(home, "workspace");
+    mkdirSync(cwd);
+    const env = realApiEnv(home, apiKey);
+    const token = `ORCA_ACP_RECOVERY_${Date.now()}_${process.pid}`;
+    const start = () => {
+      const run = startAcp(args, env);
+      activeRuns.add(run);
+      return run;
+    };
     writeRealApiConfig(home);
     const first = start();
     await initialize(first);
     first.send({ jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd, mcpServers: [] } });
     const created = await first.readUntil((frame) => frame.id === 2, args.timeoutMs, "ACP session/new");
-    sessionId = created.result?.sessionId;
+    const sessionId = created.result?.sessionId;
     if (!sessionId) throw new Error(`ACP session/new missing sessionId: ${JSON.stringify(created)}`);
     first.send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: `Reply with exactly ${token}` }] } });
     const update = await first.readUntil((frame, frames) => frame.method === "session/update" && assistantText(frames, sessionId).includes(token), args.timeoutMs, "ACP prompt update");
@@ -179,7 +179,7 @@ async function runReal(args) {
       run.lines.close();
     }
     await Promise.allSettled(remaining.map((run) => run.exited));
-    rmSync(home, { recursive: true, force: true });
+    if (home) rmSync(home, { recursive: true, force: true });
   }
 }
 

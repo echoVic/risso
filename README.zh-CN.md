@@ -32,6 +32,8 @@ Windows PowerShell 使用：
 irm https://rissoagent.dev/install.ps1 | iex
 ```
 
+使用原生安装脚本升级已有的 Orca 时，会保留 `orca` 命令来运行 Risso。如需跳过别名，请在运行安装脚本前设置 `RISSO_NO_ORCA_ALIAS=1`。
+
 在项目目录中执行以下命令，为该工作区配置受限沙箱 capability：
 
 ```powershell
@@ -62,9 +64,13 @@ PowerShell 5.1 仅适用于不需要 AppContainer 隔离的显式配置。协议
 
 如果 `~/.risso` 里有零散文件，迁移会先把它们合并到 Orca 主目录，再将目录移到 `~/.risso`。如果 `~/.risso` 已是 Risso 主目录，且旧版 Orca 又创建了实体目录 `~/.orca`，则把 Orca 数据合并到 Risso 主目录。同路径冲突时保留当前主目录的版本，命令逐条输出冲突的相对路径，并把冲突版本保存在 `<home>/merge-backups/<YYYYMMDD-HHMMSS>[-N]`。回滚会保留备份。如果 `~/.risso` 被文件或不受支持的链接占用，请关闭 Risso，将占用该路径的文件或链接移到安全位置，再重试。如果无法读取目录，请修复权限后再试。
 
-使用 npm 过渡包时，切换前只有 `orca` 命令，请运行 `orca migrate`。`--rollback` 会记录已关闭迁移提示，启动时不再询问。要退回 npm 版 0.5.x，请运行 `npm install -g @blade-ai/orca@0.5`，因为 `@blade-ai/orca@latest` 现在是过渡包。
+如果仍在使用 npm 过渡包，请运行 `orca migrate`。`--rollback` 会记录已关闭迁移提示，启动时不再询问。要退回 npm 版 0.5.x，请先运行 `orca migrate --rollback` 或 `risso migrate --rollback`，取决于当前可用的命令，再运行 `npm install -g @blade-ai/orca@0.5`。如果不想让 0.5.x 再次提示升级到过渡包，可在 `~/.orca/config.toml` 中设置 `update_check = false`。
 
-通过 npm 过渡包启动后，选择 **Migrate now**。迁移完成后，提示界面会切换 npm 包，显示「Done. Start Risso with `risso`.」并退出。在 Windows 上，切换会在窗口关闭后完成。运行 `orca migrate` 后，需用下面的 npm 命令手动切换 npm 包。
+通过 npm 过渡包启动后，选择 **Migrate now**，迁移成功后 Risso 会开始切换 npm 包。在 macOS 和 Linux 上，切换完成后会显示「Done. Start Risso with `risso`.」并退出。在 Windows 上会显示「Upgrade started.」。Risso 退出后，安装脚本会在同一窗口中完成切换。请保持窗口打开，等 npm 输出结果后再运行 `risso`。运行 `orca migrate` 会保留当前 npm 包。如需手动切换，请依次运行下面两条命令。
+
+如果你在 Windows 上用独立安装脚本安装了 Orca 0.5.x，请在 PowerShell 中运行 `irm https://rissoagent.dev/install.ps1 | iex` 升级。Orca 0.5.x 内提供的更新可能无法启动新版安装脚本。
+
+如果你用 npm 安装了 Orca 0.5.x，请用下方的切换命令升级。遗留的 0.5.x 二进制文件仍可通过兼容链接运行，升级后请将其移除。
 
 项目中只有 `.orca/` 时，新文件仍写入该目录。要切换，先将目录重命名为 `.risso/`。
 
@@ -74,7 +80,8 @@ PowerShell 5.1 仅适用于不需要 AppContainer 隔离的显式配置。协议
 - 手动切换 npm 包时，先安装新包。卸载过渡包也会移除它提供的 `orca` 别名。
 
 ```sh
-npm install -g @blade-ai/risso@0.6 && npm uninstall -g @blade-ai/orca
+npm install -g @blade-ai/risso@0.6
+npm uninstall -g @blade-ai/orca
 ```
 
 ## 使用
@@ -186,7 +193,7 @@ Shell 命令不能联网。`full-auto` 有完整访问权限，卡片上会单�
 
 [Pilion Browser](https://github.com/echoVic/pilion-browser) 是一个作为 ACP 客户端的桌面浏览器。内置的 **Orca** 预设会转发 `DEEPSEEK_API_KEY`，并把自己的标签页作为 MCP 工具（`browser_snapshot`、`browser_screenshot`、导航、点击、输入）交给 Risso 操作，支持操作前确认和人工接管。macOS、Windows、Linux 安装包见 [Pilion Releases](https://github.com/echoVic/pilion-browser/releases)。
 
-如果 `orca` 命令可用，Pilion 内置的 **Orca** 预设会运行 `orca --mode=acp`。原生安装脚本会创建这个别名。`@blade-ai/risso` 只安装 `risso`，上面的 npm 切换命令会移除 `@blade-ai/orca` 过渡包。切换后，在 Pilion 的 Agent 设置中添加自定义本地命令 `risso --mode=acp`。命令填 `risso`（或它的绝对路径），启动参数填 `["--mode=acp"]`。
+如果 `orca` 命令可用，Pilion 内置的 **Orca** 预设会运行 `orca --mode=acp`。从 Orca 原生安装升级时可保留这个别名。`@blade-ai/risso` 只安装 `risso`，上面的 npm 切换命令会移除 `@blade-ai/orca` 过渡包。切换后，在 Pilion 的 Agent 设置中添加自定义本地命令 `risso --mode=acp`。命令填 `risso`（或它的绝对路径），启动参数填 `["--mode=acp"]`。
 
 如果找不到 `orca` 命令，Pilion 的 Orca 预设会安装并运行固定版本 `@blade-ai/orca@0.4.31`，这个旧版本使用 `~/.orca`。切换后请使用上述运行 `risso` 的自定义命令。自定义命令只继承 Pilion 环境变量白名单中的值，API 密钥不在其中。请将密钥保存在 `<home>/auth.json` 中，或在该命令的 env 字段中设置。
 

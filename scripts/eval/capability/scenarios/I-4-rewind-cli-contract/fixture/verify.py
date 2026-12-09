@@ -7,9 +7,9 @@ HOME = os.environ["CAPABILITY_HOME"]
 BIN = os.environ["CAPABILITY_ORCA_BIN"]
 WORKSPACE = pathlib.Path.cwd()
 
-def run_rewind(*args):
-    env = {**isolated_env(), "ORCA_HOME": HOME}
-    return subprocess.run([BIN, "rewind", *args], capture_output=True, text=True, timeout=120, env=env, cwd=WORKSPACE)
+def run_rewind(*args, home=HOME, timeout=120):
+    env = {**isolated_env(), "ORCA_HOME": str(home)}
+    return subprocess.run([BIN, "rewind", *args], capture_output=True, text=True, timeout=timeout, env=env, cwd=WORKSPACE)
 
 def session_records():
     records = []
@@ -43,12 +43,7 @@ combined = rollback.stdout + rollback.stderr
 if "panic" in combined.lower():
     fail("rewind --rollback panicked instead of failing cleanly")
 empty_home = pathlib.Path(HOME, "no-sessions-here")
-os.environ["ORCA_HOME"] = str(empty_home)
-env = {**isolated_env(), "ORCA_HOME": str(empty_home)}
-env.pop("RISSO_HOME", None)
-env.pop("RISSO_INVOKED_AS", None)
-env.pop("RISSO_NPM_BRIDGE", None)
-missing = subprocess.run([BIN, "rewind", "--last"], capture_output=True, text=True, timeout=60, env=env, cwd=WORKSPACE)
+missing = run_rewind("--last", home=empty_home, timeout=60)
 if missing.returncode == 0:
     fail("rewind --last succeeded with no recorded sessions")
 print("ok: prune/rollback/empty-home contracts hold")

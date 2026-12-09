@@ -81,26 +81,27 @@ function makeSystemPath(directory) {
   }
 }
 
-async function startServer(fixtureDir, mode, target, version) {
+async function startServer(fixtureDir, mode, target, releasePath, repo) {
   const requests = [];
   const server = createServer((request, response) => {
     requests.push(request.url);
     const requestPath = request.url ?? "/";
-    const rissoArchive = `/echoVic/risso/releases/${version}/risso-${target}.tar.gz`;
+    const rissoArchive = `/${repo}/releases/${releasePath}/risso-${target}.tar.gz`;
     const rissoChecksum = `${rissoArchive}.sha256`;
-    const orcaArchive = `/echoVic/risso/releases/${version}/orca-${target}.tar.gz`;
+    const orcaArchive = `/${repo}/releases/${releasePath}/orca-${target}.tar.gz`;
     const orcaChecksum = `${orcaArchive}.sha256`;
-    let status = 200;
+    let status = 404;
     let file;
     if (requestPath === rissoArchive || requestPath === rissoChecksum) {
-      status = mode === "404" ? 404 : mode === "500" ? 500 : 200;
+      status = mode === "404" || mode === "both-404" ? 404 : mode === "500" ? 500 : 200;
       file = requestPath === rissoArchive ? `risso-${target}.tar.gz` : `risso-${target}.tar.gz.sha256`;
     } else if (requestPath === orcaArchive || requestPath === orcaChecksum) {
+      status = mode === "both-404" ? 404 : 200;
       file = requestPath === orcaArchive ? `orca-${target}.tar.gz` : `orca-${target}.tar.gz.sha256`;
     }
     if (status !== 200 || !file) {
       response.writeHead(status);
-      response.end(status === 200 ? "missing" : "error");
+      response.end("error");
       return;
     }
     if (mode === "truncated" && requestPath === rissoChecksum) {
@@ -109,7 +110,9 @@ async function startServer(fixtureDir, mode, target, version) {
       return;
     }
     response.writeHead(200, { "content-type": "application/octet-stream" });
-    response.end(readFileSync(path.join(fixtureDir, file)));
+    response.end(mode === "wrong-checksum" && requestPath === rissoChecksum
+      ? `${"0".repeat(64)}  ${file}\n`
+      : readFileSync(path.join(fixtureDir, file)));
   });
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
@@ -151,21 +154,44 @@ function assertInstalled(directory, name) {
   assert.match(readFileSync(binary, "utf8"), new RegExp(`${name} 0\\.6\\.0`));
 }
 
+function writeVersion(binary, versionLine) {
+  writeFileSync(binary, `#!/bin/sh\nprintf '%s\\n' '${versionLine}'\n`, { mode: 0o755 });
+}
+
+function assertAlias(result, alias, installDir) {
+  assert.equal(result.status, 0, result.output);
+  assertInstalled(installDir, "risso");
+  assert.equal(readlinkSync(alias), "risso", "upgrade must replace or refresh orca with a relative alias");
+  assert.equal(realpathSync(alias), realpathSync(path.join(installDir, "risso")));
+  assert.ok(result.stdout.split("\n").some((line) => line.includes(alias) && line.includes("RISSO_NO_ORCA_ALIAS=1")),
+    "alias creation must report its path and opt-out on the same line");
+}
+
+function assertOlderOrcaNotice(result, binary, versionLine) {
+  assert.ok(result.stdout.split("\n").some((line) => line.includes("still runs older Orca") &&
+    line.includes(binary) && line.includes(versionLine)), "notice must report the older Orca path and exact version");
+}
+
 async function runCases(t, tool, target) {
   const toolPath = findCommand(tool);
   if (tool === "curl") assert.ok(toolPath, "curl is required for the installer contract");
   const scenarios = [
-    "modern archive installs risso and relative orca alias",
+    "fresh install creates no orca alias",
     "404 falls back to the legacy orca archive",
     "500 stops without requesting the legacy archive",
     "connection refused stops without installing anything",
-    "regular orca file is replaced by the alias",
+    "Orca 0.5 in INSTALL_DIR is replaced by the alias",
+    "reinstall refreshes an existing alias",
+    "foreign orca in INSTALL_DIR is left alone despite a PATH upgrade",
     "orca directory is kept with a warning",
-    "RISSO_NO_ORCA_ALIAS leaves 0.5.x orca on PATH with a notice",
-    "RISSO_NO_ORCA_ALIAS leaves newer orca on PATH without a notice",
-    "blank Risso overrides fall back to defaults",
+    "Orca 0.5 elsewhere on PATH creates an alias and a notice",
+    "RISSO_NO_ORCA_ALIAS leaves Orca 0.4 on PATH with a notice",
+    "RISSO_NO_ORCA_ALIAS keeps Orca 0.5 in INSTALL_DIR with a notice",
+    "blank Risso overrides fall back to Orca overrides",
     "blank Orca overrides fall back to defaults",
     "truncated 200 checksum is a download failure",
+    "wrong checksum fails before installing anything",
+    "both archives returning 404 reports the version and filenames",
   ];
   for (const scenario of scenarios) {
     await t.test(`${tool}: ${scenario}`, { skip: !toolPath && "wget is not installed" }, async () => {
@@ -184,22 +210,31 @@ async function runCases(t, tool, target) {
         mkdirSync(installDir, { recursive: true });
         archiveFixture(fixtureDir, "risso", `risso-${target}.tar.gz`);
         archiveFixture(fixtureDir, "orca", `orca-${target}.tar.gz`);
-        const mode = scenario.match(/404|500|truncated/)?.[0] ?? "200";
-        const releasePath = scenario.includes("blank") ? "latest/download" : `download/${version}`;
-        serverInfo = scenario.includes("connection refused") ? null : await startServer(fixtureDir, mode, target, releasePath);
+        const mode = scenario.startsWith("both archives") ? "both-404"
+          : scenario.startsWith("wrong checksum") ? "wrong-checksum"
+          : scenario.match(/404|500|truncated/)?.[0] ?? "200";
+        const legacyOverrides = scenario.startsWith("blank Risso");
+        const repo = legacyOverrides ? "fixture/legacy" : "echoVic/risso";
+        const releasePath = scenario.startsWith("blank Orca") ? "latest/download" : `download/${version}`;
+        serverInfo = scenario.includes("connection refused") ? null : await startServer(fixtureDir, mode, target, releasePath, repo);
         const base = serverInfo?.base ?? "http://127.0.0.1:1";
         writeWrapper(wrapperDir, tool);
-        if (scenario.includes("regular orca")) writeFileSync(path.join(installDir, "orca"), "old\n");
-        if (scenario.includes("orca directory")) mkdirSync(path.join(installDir, "orca"));
+        const alias = path.join(installDir, "orca");
+        const pathOrca = path.join(wrapperDir, "orca");
+        const pathVersion = scenario.includes("Orca 0.4") ? "orca 0.4.31" : "orca 0.5.34";
+        const foreignVersion = "Screen reader 46\norca 0.5.34";
+        const orcaInInstallDir = scenario.includes("Orca 0.5 in INSTALL_DIR");
+        if (orcaInInstallDir) writeVersion(alias, pathVersion);
+        if (scenario.startsWith("reinstall")) symlinkSync(path.join(installDir, "risso"), alias);
+        if (scenario.startsWith("foreign orca")) writeVersion(alias, foreignVersion);
+        if (scenario.startsWith("orca directory")) mkdirSync(alias);
+        if (scenario.includes("on PATH") || scenario.includes("a PATH upgrade")) writeVersion(pathOrca, pathVersion);
         const extraEnv = {};
-        const oldOrca = path.join(installDir, "orca");
-        const oldVersion = scenario.includes("newer orca") ? "orca 0.6.0" : "orca 0.5.34";
         if (scenario.includes("NO_ORCA")) {
-          writeFileSync(oldOrca, `#!/bin/sh\necho ${oldVersion}\n`, { mode: 0o755 });
           extraEnv.RISSO_NO_ORCA_ALIAS = "1";
         }
-        if (scenario.includes("blank Risso")) {
-          Object.assign(extraEnv, { RISSO_REPO: "", RISSO_VERSION: "", ORCA_REPO: "ignored/repo", ORCA_VERSION: "ignored" });
+        if (legacyOverrides) {
+          Object.assign(extraEnv, { RISSO_REPO: "", RISSO_VERSION: "", ORCA_REPO: repo, ORCA_VERSION: version });
         }
         if (scenario.includes("blank Orca")) {
           Object.assign(extraEnv, { RISSO_VERSION: undefined, ORCA_REPO: "", ORCA_VERSION: "" });
@@ -213,13 +248,21 @@ async function runCases(t, tool, target) {
           toolPath,
           extraEnv,
         });
-        if (scenario.includes("modern archive") || scenario.includes("regular orca") || scenario.includes("blank")) {
-          assert.equal(result.status, 0, result.output);
+        if (scenario.startsWith("fresh install") || scenario.startsWith("blank")) {
+          assert.equal(result.status, 0, `blank overrides and fresh installs must download Risso\n${result.output}`);
           assertInstalled(installDir, "risso");
-          assert.equal(readlinkSync(path.join(installDir, "orca")), "risso");
-          assert.equal(realpathSync(path.join(installDir, "orca")), realpathSync(path.join(installDir, "risso")));
-          assert.equal(readFileSync(path.join(installDir, "orca"), "utf8"), readFileSync(path.join(installDir, "risso"), "utf8"));
-        } else if (scenario.includes("404")) {
+          assert.equal(existsSync(alias), false, "fresh install must leave orca absent");
+        } else if (scenario.startsWith("Orca 0.5 in") || scenario.startsWith("reinstall")) {
+          assertAlias(result, alias, installDir);
+          assert.doesNotMatch(result.stdout, /still runs older Orca/, "a Risso alias must not be reported as older Orca");
+        } else if (scenario.startsWith("both archives")) {
+          assert.notEqual(result.status, 0, "two missing archives must fail the install");
+          assert.ok(serverInfo.requests.some((request) => request.endsWith(`/orca-${target}.tar.gz`)), "both archives must be requested");
+          assert.ok(result.stderr.split("\n").some((line) =>
+            [version, `risso-${target}.tar.gz`, `orca-${target}.tar.gz`].every((value) => line.includes(value))),
+            "the missing-release error must name the requested version and both archives");
+          assert.equal(existsSync(alias) || existsSync(path.join(installDir, "risso")), false, "missing archives must leave the install unchanged");
+        } else if (scenario.startsWith("404")) {
           assert.equal(result.status, 0, result.output);
           assertInstalled(installDir, "orca");
           assert.equal(result.stderr, "");
@@ -236,26 +279,38 @@ async function runCases(t, tool, target) {
           assert.notEqual(result.status, 0, result.output);
           assert.equal(existsSync(path.join(installDir, "risso")), false);
           assert.equal(existsSync(path.join(installDir, "orca")), false);
-        } else if (scenario.includes("directory")) {
+        } else if (scenario.startsWith("foreign orca")) {
+          assert.equal(result.status, 0, result.output);
+          assertInstalled(installDir, "risso");
+          assert.equal(execFileSync(alias, ["--version"], { encoding: "utf8" }).trim(), foreignVersion,
+            "a foreign orca must be preserved when only a later version line resembles Orca");
+          assert.ok(result.stdout.includes(`Left existing command at ${alias} in place.`), "the installer must report leaving a foreign orca alone");
+          assertOlderOrcaNotice(result, pathOrca, pathVersion);
+        } else if (scenario.startsWith("orca directory")) {
           assert.equal(result.status, 0, result.output);
           assertInstalled(installDir, "risso");
           assert.equal(existsSync(path.join(installDir, "orca")), true);
           assert.equal(realpathSync(path.join(installDir, "orca")), path.join(installDir, "orca"));
-          assert.match(result.output, /skipping orca alias/);
+          assert.ok(result.stdout.includes(`Left existing command at ${alias} in place.`), "the installer must report leaving an orca directory alone");
+        } else if (scenario.startsWith("Orca 0.5 elsewhere")) {
+          assertAlias(result, alias, installDir);
+          assertOlderOrcaNotice(result, pathOrca, pathVersion);
         } else if (scenario.includes("NO_ORCA")) {
           assert.equal(result.status, 0, result.output);
           assertInstalled(installDir, "risso");
-          if (oldVersion === "orca 0.5.34") {
-            assert.match(result.stdout, /still runs Orca 0\.5\.x/);
-            assert.ok(result.stdout.includes(oldOrca));
-          } else {
-            assert.doesNotMatch(result.stdout, /Alias disabled|still runs Orca/);
-          }
-          assert.equal(execFileSync(oldOrca, ["--version"], { encoding: "utf8" }).trim(), oldVersion);
+          assert.equal(existsSync(alias), orcaInInstallDir, "the opt-out must preserve the prior state of the alias path");
+          const oldOrca = orcaInInstallDir ? alias : pathOrca;
+          assert.equal(execFileSync(oldOrca, ["--version"], { encoding: "utf8" }).trim(), pathVersion,
+            "the opt-out must leave the old Orca executable in place");
+          assertOlderOrcaNotice(result, oldOrca, pathVersion);
         } else if (scenario.includes("truncated")) {
           assert.notEqual(result.status, 0);
           assert.match(result.stderr, /download failed.*\.sha256/);
           assert.doesNotMatch(result.stderr, /checksum mismatch/);
+        } else if (scenario.startsWith("wrong checksum")) {
+          assert.notEqual(result.status, 0, "a wrong checksum must stop the install");
+          assert.match(result.stderr, /checksum mismatch for risso-.*\.tar\.gz/, "a wrong checksum must identify the rejected archive");
+          assert.equal(existsSync(alias) || existsSync(path.join(installDir, "risso")), false, "a rejected archive must leave the install unchanged");
         }
       } finally {
         serverInfo?.server.closeAllConnections?.();

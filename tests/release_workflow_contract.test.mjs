@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
 const root = path.resolve(import.meta.dirname, "..");
 const workflow = readFileSync(path.join(root, ".github", "workflows", "release.yml"), "utf8");
+const verifyWorkflow = readFileSync(path.join(root, ".github", "workflows", "verify-release.yml"), "utf8");
+const windowsWorkflow = readFileSync(path.join(root, ".github", "workflows", "windows-ci.yml"), "utf8");
 const tuiWorkflow = readFileSync(path.join(root, ".github", "workflows", "tui-e2e.yml"), "utf8");
 const runtimeWorkflow = readFileSync(path.join(root, ".github", "workflows", "runtime-contract.yml"), "utf8");
 
@@ -96,6 +100,89 @@ test("the Windows smoke validates both npm names, the installer aliases, and rel
   assert.match(bundles, /foreach \(\$name in @\("risso", "orca"\)\)/);
 });
 
+test("the published installer smokes exercise both fresh installs and upgrades", () => {
+  for (const [name, source] of [["Release", workflow], ["Verify release", verifyWorkflow]]) {
+    const unix = source.split("- name: Smoke the published shell installer")[1]?.split("- name:")[0];
+    assert.ok(unix, `${name} must run the shell installer smoke`);
+    assert.match(unix, /sh install\.sh\s+test ! -e "\$INSTALL_DIR\/orca"\s+test ! -L "\$INSTALL_DIR\/orca"/,
+      `${name} must check that a fresh shell install leaves orca absent`);
+    assert.match(unix, /cp "\$INSTALL_DIR\/risso" "\$INSTALL_DIR\/orca"\s+sh install\.sh\s+test "\$\(readlink "\$INSTALL_DIR\/orca"\)" = risso/,
+      `${name} must seed an upgrade before checking the shell alias`);
+    const windows = source.split("- name: Smoke the published PowerShell installer")[1]?.split("- name:")[0];
+    assert.ok(windows, `${name} must run the PowerShell installer smoke`);
+    assert.match(windows, /& \.\/install\.ps1 @installer\s+if \(Test-Path -LiteralPath \$aliasPath\)/,
+      `${name} must check that a fresh PowerShell install leaves orca.exe absent`);
+    assert.match(windows, /Copy-Item -LiteralPath \$rissoPath -Destination \$aliasPath\s+& \.\/install\.ps1 @installer\s+foreach/,
+      `${name} must seed an upgrade before checking the Windows alias`);
+  }
+});
+
+test("Windows x64 CI runs the HTTP installer contract under Windows PowerShell 5.1", () => {
+  const x64 = windowsWorkflow.split("  native-x64:")[1]?.split("  native-arm64:")[0];
+  assert.ok(x64, "Windows CI must define the native x64 job");
+  assert.match(x64, /Verify installer downloads under Windows PowerShell 5\.1\s+shell: powershell\s+run: node --test tests\/install_ps1_http_contract\.test\.mjs/,
+    "Windows x64 must exercise the HTTP installer fixture in CI");
+});
+
+test("Windows CI and release dry-runs fail when a named Rust filter matches no tests", () => {
+  const cargoSubstringFilter = /^\s*cargo test (?:-p [\w-]+ |--test [\w-]+ |--lib |--locked )*[\w:]+(?: |$)/m;
+  for (const [name, source] of [["Windows CI", windowsWorkflow], ["Release dry-run", workflow]]) {
+    assert.doesNotMatch(source, cargoSubstringFilter, `${name} must use nextest for named filters so empty selections fail`);
+    const selected = source.split(/\r?\n/).filter((line) => line.includes("cargo nextest run") && line.includes("-E 'test("));
+    assert.ok(selected.length, `${name} must run the named Rust contracts`);
+    for (const command of selected) {
+      assert.match(command, /--no-tests=fail\b/, `${name} must fail if this filter is empty: ${command.trim()}`);
+    }
+  }
+});
+
+test("the release dry-run bounds the serial runtime_host rerun", () => {
+  const step = workflow.split(/\r?\n      - name:/).find((block) =>
+    block.includes("cargo test -p orca-runtime --test runtime_host --locked -- --test-threads=1"));
+  assert.ok(step, "the release dry-run must retain the serial runtime_host rerun");
+  assert.match(step, /\n\s+timeout-minutes: [1-9]\d*\b/, "the serial runtime_host rerun must have a step timeout");
+});
+
+test("both Windows jobs check the default homes after the test steps", () => {
+  const [, x64, arm64] = windowsWorkflow.split(/\r?\n  native-(?:x64|arm64):/);
+  for (const [name, job] of [["x64", x64], ["ARM64", arm64]]) {
+    assert.ok(job, `Windows CI must define the native ${name} job`);
+    const marker = job.indexOf("node scripts/check-ci-test-homes.mjs mark");
+    assert.ok(marker !== -1 && marker < job.indexOf("- name: Validate reviewed platform boundaries"),
+      `Windows ${name} must mark the default homes before running tests`);
+    assert.match(job, /Check that tests left both default homes alone\s+if: \$\{\{ always\(\) \}\}\s+run: node scripts\/check-ci-test-homes\.mjs check\s*$/,
+      `Windows ${name} must check both homes even after a failed test step`);
+  }
+});
+
+test("the Windows home check catches a new home and writes inside an existing home", (t) => {
+  const scratch = mkdtempSync(path.join(os.tmpdir(), "ci-test-homes-"));
+  t.after(() => rmSync(scratch, { recursive: true, force: true }));
+  const profile = path.join(scratch, "profile");
+  const orca = path.join(profile, ".orca");
+  const risso = path.join(profile, ".risso");
+  mkdirSync(orca, { recursive: true });
+  const config = path.join(orca, "config.toml");
+  writeFileSync(config, "update_check = false\n");
+  const run = (mode) => spawnSync(process.execPath, [path.join(root, "scripts/check-ci-test-homes.mjs"), mode], {
+    env: { ...process.env, USERPROFILE: profile, RUNNER_TEMP: scratch },
+    encoding: "utf8", timeout: 5_000,
+  });
+  const missingMarker = run("check");
+  assert.equal(missingMarker.status, 1);
+  assert.match(missingMarker.stderr, /Missing test home marker/, "the check must fail without a baseline marker");
+  assert.equal(run("mark").status, 0, "mark must record the start of the tests");
+  assert.equal(run("check").status, 0, "an untouched pre-existing home must pass");
+
+  writeFileSync(config, "update_check = true\n");
+  mkdirSync(risso);
+  const changed = run("check");
+  assert.equal(changed.status, 1, "writes to the default homes must fail the guard");
+  assert.ok(changed.stderr.includes(`tests wrote to ${orca}:`) && changed.stderr.includes(config),
+    "the guard must report writes inside an existing .orca home");
+  assert.ok(changed.stderr.includes(`tests wrote to ${risso}:`), "the guard must report a newly created .risso home");
+});
+
 
 test("the post-publish runbook uses the verifier's supported options", () => {
   const runbook = readFileSync(path.join(root, "docs", "release-process.md"), "utf8");
@@ -153,6 +240,74 @@ test("runtime contract runs the release harness and code-mode tests", () => {
   for (const file of ["scripts/eval/code_mode/test_expected.py", "scripts/eval/code_mode/test_run.py"]) {
     assert.ok(python.includes(file), file);
   }
+});
+
+test("runtime contract uses fail-closed nextest filters for its named Rust gates", () => {
+  const commands = runtimeWorkflow.split(/\r?\n/).map((line) => line.trim());
+  for (const [packageName, name] of [
+    ["orca-tui", "surface_boundary_tests::runtime_surface_contract_user_actions_are_exactly_classified_with_required_recovery_variants"],
+    ["orca-runtime", "runtime_surface::commit::tests::generation_stop_terminal_mapping_preserves_not_started_reasons"],
+    ["orca-runtime", "runtime_host::tests::surface_goal_terminal_checkpoint_failure_recovers_exact_verified_batch"],
+  ]) {
+    const serial = packageName === "orca-runtime" ? " --test-threads=1" : "";
+    const command = `cargo nextest run -p ${packageName} --lib --locked --no-tests=fail --retries 0${serial} -E 'test(=${name})'`;
+    assert.ok(commands.includes(command), `runtime contract must fail on an empty selection for the exact filter ${name}`);
+  }
+});
+
+test("runtime contract bounds the second serial runtime_host test step", () => {
+  const step = runtimeWorkflow.split(/\r?\n      - name:/).find((block) =>
+    block.includes("cargo test -p orca-runtime --test runtime_host --locked -- --test-threads=1")
+  );
+  assert.ok(step, "the second serial runtime_host invocation must remain explicit");
+  assert.match(step, /Rerun runtime host contracts serially/);
+  assert.match(step, /timeout-minutes: 12\b/, "the second runtime_host test step must have a 12-minute timeout");
+});
+
+test("site, TUI E2E, Pages, and release verification have no Cargo test name filters", () => {
+  for (const [name, source] of [
+    ["site-check.yml", readFileSync(path.join(root, ".github", "workflows", "site-check.yml"), "utf8")],
+    ["tui-e2e.yml", tuiWorkflow],
+    ["pages.yml", readFileSync(path.join(root, ".github", "workflows", "pages.yml"), "utf8")],
+    ["verify-release.yml", verifyWorkflow],
+  ]) {
+    assert.doesNotMatch(source, /\bcargo\s+(?:test|nextest)\b/,
+      `${name} must not contain a Cargo test command with an unchecked selection`);
+  }
+});
+
+test("runtime contract watches the workflows and other inputs its gates read", () => {
+  const triggers = runtimeWorkflow.match(/  pull_request:\r?\n([\s\S]*?)\r?\n  push:\r?\n([\s\S]*?)\r?\n\r?\npermissions:/);
+  assert.ok(triggers, "runtime contract needs both PR and main-push path filters");
+  for (const [trigger, block] of [["PR", triggers[1]], ["push", triggers[2]]]) {
+    for (const file of [
+      ".github/workflows/tui-e2e.yml", ".github/workflows/pages.yml", ".github/workflows/site-check.yml", ".github/workflows/verify-release.yml",
+      "docs/release-process.md", "npm/platform-package.json", "README.md", "LICENSE", ".gitignore",
+      "docs/superpowers/specs/2026-07-28-native-windows-platform-foundation.manifest.json",
+      "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-contract-design.md",
+      "site/", "docs/releases/", "docs/public-cli-manifest.json", ".cargo/config.toml", "examples/",
+    ]) {
+      const pattern = file.endsWith("/") ? `"${file}**"` : `"${file}"`;
+      assert.ok(block.includes(pattern), `${trigger} must run the contract when ${file} changes`);
+    }
+  }
+});
+
+test("runtime contract runs the cross-platform PowerShell installer fixture", () => {
+  const nodeContracts = runtimeWorkflow.split("- name: Validate repository adapters and hygiene")[1]?.split("- name:")[0];
+  assert.match(nodeContracts ?? "", /node --test [^\r\n]*\btests\/install_ps1_http_contract\.test\.mjs\b/,
+    "Linux must run the PowerShell installer HTTP fixture self-test");
+});
+
+test("runtime contract runs the capability suite with isolated home and temp directories", () => {
+  const offline = runtimeWorkflow.split("- name: Run offline release and eval fixture tests")[1]?.split("- name:")[0];
+  assert.ok(offline, "the offline fixture step must exist");
+  const command = offline.replace(/\\\r?\n/g, " ").split(/\r?\n/)
+    .find((line) => line.includes("unittest discover -s scripts/eval/capability/tests"));
+  assert.deepEqual(command?.trim().split(/\s+/), [
+    "env", "-i", 'PATH="$PATH"', 'HOME="$scratch/home"', 'TMPDIR="$scratch/tmp"',
+    "python3", "-B", "-m", "unittest", "discover", "-s", "scripts/eval/capability/tests", "-v",
+  ], "the offline fixture step must run capability tests with env -i and scratch paths");
 });
 
 test("runtime contract checks both default homes for test writes", () => {

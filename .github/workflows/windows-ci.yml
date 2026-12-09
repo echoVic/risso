@@ -14,6 +14,7 @@ on:
       - "npm/risso/**"
       - "install.ps1"
       - "scripts/release/**"
+      - "scripts/check-ci-test-homes.mjs"
       - "scripts/validate-runtime-surface-contract.mjs"
       - "scripts/test-validate-runtime-surface-contract.mjs"
       - "scripts/validate-execution-broker-boundary.mjs"
@@ -37,6 +38,7 @@ on:
       - "npm/risso/**"
       - "install.ps1"
       - "scripts/release/**"
+      - "scripts/check-ci-test-homes.mjs"
       - "scripts/validate-runtime-surface-contract.mjs"
       - "scripts/test-validate-runtime-surface-contract.mjs"
       - "scripts/validate-execution-broker-boundary.mjs"
@@ -71,6 +73,8 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
+      - name: Mark the start of the test steps
+        run: node scripts/check-ci-test-homes.mjs mark
       - name: Validate reviewed platform boundaries
         run: |
           $ErrorActionPreference = "Stop"
@@ -86,6 +90,9 @@ jobs:
       - name: Verify installer alias probe under Windows PowerShell 5.1
         shell: powershell
         run: ./tests/install-ps1-alias-probe.ps1
+      - name: Verify installer downloads under Windows PowerShell 5.1
+        shell: powershell
+        run: node --test tests/install_ps1_http_contract.test.mjs
       - name: Check the full workspace
         run: cargo check --workspace --all-targets --locked
       - name: Run workspace clippy
@@ -98,25 +105,25 @@ jobs:
           cargo test -p orca-windows-runner --locked -- --nocapture
           cargo test -p orca-windows-sandbox-setup --locked -- --nocapture
           cargo test -p orca-windows-sandbox --locked -- --nocapture
-          cargo test -p orca-tools sandbox --locked -- --nocapture
-          cargo test -p orca-tools --lib windows_resolver_accepts_normal_and_verbatim_paths_with_mixed_separators --locked -- --nocapture
-          cargo test -p orca-tools --lib windows_unc_paths_use_the_workspace_spelling --locked -- --nocapture
-          cargo test -p orca-tools --lib windows_workspace_reads_refuse_a_swapped_root_junction --locked -- --nocapture
-          cargo test -p orca-tools --lib windows_workspace_reads_refuse_a_spill_junction_swap --locked -- --nocapture
-          cargo test -p orca-platform --lib windows_directory_enumeration_uses_its_open_handle_after_a_reparse_swap --locked -- --nocapture
-          cargo test -p orca-runtime native_windows_shells_accept_capability_sandbox_modes --locked -- --nocapture
-          cargo test -p orca-runtime restricted_windows_pty_session_keeps_terminal_and_resizes --locked -- --nocapture
-          cargo test -p orca-runtime native_pty_capabilities_match_supported_hosts --locked -- --nocapture
-          cargo test --test session_server_contract server_mode_reports_shell_capabilities --locked -- --nocapture
-          cargo test --test session_server_contract server_mode_command_exec_returns_buffered_output --locked -- --nocapture
-          cargo test --test session_server_contract server_mode_command_exec_preserves_native_windows_argv --locked -- --nocapture
-          cargo test --test session_server_contract server_mode_command_exec_preserves_legacy_script_command --locked -- --nocapture
+          cargo nextest run -p orca-tools --locked --no-tests=fail --retries 0 -E 'test(/sandbox/)'
+          cargo nextest run -p orca-tools --lib --locked --no-tests=fail --retries 0 -E 'test(=tests::windows_resolver_accepts_normal_and_verbatim_paths_with_mixed_separators)'
+          cargo nextest run -p orca-tools --lib --locked --no-tests=fail --retries 0 -E 'test(=tests::windows_unc_paths_use_the_workspace_spelling)'
+          cargo nextest run -p orca-tools --lib --locked --no-tests=fail --retries 0 -E 'test(=tests::windows_workspace_reads_refuse_a_swapped_root_junction)'
+          cargo nextest run -p orca-tools --lib --locked --no-tests=fail --retries 0 -E 'test(=tests::windows_workspace_reads_refuse_a_spill_junction_swap)'
+          cargo nextest run -p orca-platform --lib --locked --no-tests=fail --retries 0 -E 'test(=fs::directory::windows_tests::windows_directory_enumeration_uses_its_open_handle_after_a_reparse_swap)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=shell_session::tests::native_windows_shells_accept_capability_sandbox_modes)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=shell_session::tests::restricted_windows_pty_session_keeps_terminal_and_resizes)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=shell_session::tests::native_pty_capabilities_match_supported_hosts)'
+          cargo nextest run --test session_server_contract --locked --no-tests=fail --retries 0 -E 'test(=server_mode_reports_shell_capabilities)'
+          cargo nextest run --test session_server_contract --locked --no-tests=fail --retries 0 -E 'test(=server_mode_command_exec_returns_buffered_output)'
+          cargo nextest run --test session_server_contract --locked --no-tests=fail --retries 0 -E 'test(=server_mode_command_exec_preserves_native_windows_argv)'
+          cargo nextest run --test session_server_contract --locked --no-tests=fail --retries 0 -E 'test(=server_mode_command_exec_preserves_legacy_script_command)'
           cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=system_prompt::tests::prompt_names_powershell_7_as_the_active_shell_dialect)'
-          cargo test -p orca-tui altgr_char_is_normalized_to_text_input_on_windows_only --locked -- --nocapture
-          cargo test -p orca-runtime windows_standalone_update_uses_downloaded_powershell_installer --locked -- --nocapture
-          cargo test -p orca-runtime windows_npm_update_waits_for_running_orca_before_replacing_package --locked -- --nocapture
-          cargo test -p orca-runtime --lib goal_runtime_lease_is_shared_in_process_and_exclusive_across_processes --locked -- --nocapture
-          cargo test -p orca-runtime --test runtime_surface_commit thread_and_policy_owner_leases_fail_closed_and_wall_rollback_has_no_authority --locked -- --nocapture
+          cargo nextest run -p orca-tui --lib --locked --no-tests=fail --retries 0 -E 'test(=composer_input_actions::windows_input_tests::altgr_char_is_normalized_to_text_input_on_windows_only)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=update_check::tests::windows_standalone_update_uses_downloaded_powershell_installer)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=update_check::tests::windows_npm_update_waits_for_running_orca_before_replacing_package)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=goal_actor::tests::goal_runtime_lease_is_shared_in_process_and_exclusive_across_processes)'
+          cargo nextest run -p orca-runtime --test runtime_surface_commit --locked --no-tests=fail --retries 0 -E 'test(=thread_and_policy_owner_leases_fail_closed_and_wall_rollback_has_no_authority)'
       - name: Build the Windows async subagent runner
         run: cargo build -p orca-windows-runner --locked
       - name: Run resource-sensitive Windows contracts
@@ -136,6 +143,9 @@ jobs:
           cargo nextest run -p orca-tui --lib --locked --profile ci-serial --retries 0
           cargo nextest run --test tui_pty_contract --locked --profile ci-serial --no-tests=pass --retries 0
           cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0 -E 'not (binary(=task_output_store) | binary(=subagent_recovery_contract) | binary(=subagent_contract) | binary(=session_server_contract) | test(/^acp::supervisor::tests::/))'
+      - name: Check that tests left both default homes alone
+        if: ${{ always() }}
+        run: node scripts/check-ci-test-homes.mjs check
 
   native-arm64:
     runs-on: windows-11-arm
@@ -157,6 +167,8 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 22
+      - name: Mark the start of the test steps
+        run: node scripts/check-ci-test-homes.mjs mark
       - name: Validate reviewed platform boundaries
         run: |
           $ErrorActionPreference = "Stop"
@@ -181,17 +193,17 @@ jobs:
           cargo test -p orca-windows-runner --locked -- --nocapture
           cargo test -p orca-windows-sandbox-setup --locked -- --nocapture
           cargo test -p orca-windows-sandbox --locked -- --nocapture
-          cargo test -p orca-tools sandbox --locked -- --nocapture
-          cargo test -p orca-runtime restricted_windows_pty_session_keeps_terminal_and_resizes --locked -- --nocapture
-          cargo test --test session_server_contract server_mode_command_exec_returns_buffered_output --locked -- --nocapture
-          cargo test --test session_server_contract server_mode_command_exec_preserves_native_windows_argv --locked -- --nocapture
-          cargo test --test session_server_contract server_mode_command_exec_preserves_legacy_script_command --locked -- --nocapture
+          cargo nextest run -p orca-tools --locked --no-tests=fail --retries 0 -E 'test(/sandbox/)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=shell_session::tests::restricted_windows_pty_session_keeps_terminal_and_resizes)'
+          cargo nextest run --test session_server_contract --locked --no-tests=fail --retries 0 -E 'test(=server_mode_command_exec_returns_buffered_output)'
+          cargo nextest run --test session_server_contract --locked --no-tests=fail --retries 0 -E 'test(=server_mode_command_exec_preserves_native_windows_argv)'
+          cargo nextest run --test session_server_contract --locked --no-tests=fail --retries 0 -E 'test(=server_mode_command_exec_preserves_legacy_script_command)'
           cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=system_prompt::tests::prompt_names_powershell_7_as_the_active_shell_dialect)'
-          cargo test -p orca-tui altgr_char_is_normalized_to_text_input_on_windows_only --locked -- --nocapture
-          cargo test -p orca-runtime windows_standalone_update_uses_downloaded_powershell_installer --locked -- --nocapture
-          cargo test -p orca-runtime windows_npm_update_waits_for_running_orca_before_replacing_package --locked -- --nocapture
-          cargo test -p orca-runtime --lib goal_runtime_lease_is_shared_in_process_and_exclusive_across_processes --locked -- --nocapture
-          cargo test -p orca-runtime --test runtime_surface_commit thread_and_policy_owner_leases_fail_closed_and_wall_rollback_has_no_authority --locked -- --nocapture
+          cargo nextest run -p orca-tui --lib --locked --no-tests=fail --retries 0 -E 'test(=composer_input_actions::windows_input_tests::altgr_char_is_normalized_to_text_input_on_windows_only)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=update_check::tests::windows_standalone_update_uses_downloaded_powershell_installer)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=update_check::tests::windows_npm_update_waits_for_running_orca_before_replacing_package)'
+          cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 -E 'test(=goal_actor::tests::goal_runtime_lease_is_shared_in_process_and_exclusive_across_processes)'
+          cargo nextest run -p orca-runtime --test runtime_surface_commit --locked --no-tests=fail --retries 0 -E 'test(=thread_and_policy_owner_leases_fail_closed_and_wall_rollback_has_no_authority)'
       - name: Build the native ARM64 async subagent runner
         run: cargo build -p orca-windows-runner --locked
       - name: Run resource-sensitive native ARM64 contracts
@@ -211,3 +223,6 @@ jobs:
           cargo nextest run -p orca-tui --lib --locked --profile ci-serial --retries 0
           cargo nextest run --test tui_pty_contract --locked --profile ci-serial --no-tests=pass --retries 0
           cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0 -E 'not (binary(=task_output_store) | binary(=subagent_recovery_contract) | binary(=subagent_contract) | binary(=session_server_contract) | test(/^acp::supervisor::tests::/))'
+      - name: Check that tests left both default homes alone
+        if: ${{ always() }}
+        run: node scripts/check-ci-test-homes.mjs check

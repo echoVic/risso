@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -648,6 +648,17 @@ if (args[0] === "--mode" && args[1] === "server") {
 }
 `,
   );
+
+  const missingKey = spawnSync(process.execPath, [script, "--orca-bin", orcaBin], {
+    cwd: repoRoot,
+    env: { ...env, RISSO_HOME: account },
+    encoding: "utf8",
+    timeout: 5_000,
+  });
+  assert.match(missingKey.stderr, /Set RISSO_API_KEY, ORCA_API_KEY, or DEEPSEEK_API_KEY/,
+    "missing credentials must be reported before starting the build or API calls");
+  assert.equal(missingKey.status, 1, "missing credentials must stop the release harness");
+  assert.equal(existsSync(logPath), false, "missing credentials must leave the fake Cargo and Risso untouched");
 
   const output = execFileSync(
     "node",

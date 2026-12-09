@@ -1762,6 +1762,7 @@ async function runServer(args) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   args.key = sourceApiKey();
+  if (!args.key) throw new Error("Set RISSO_API_KEY, ORCA_API_KEY, or DEEPSEEK_API_KEY, or configure DeepSeek in the Risso home auth.json");
   args.home = mkdtempSync(path.join(os.tmpdir(), "risso-release-e2e-"));
   try {
     writeRealApiConfig(args.home);

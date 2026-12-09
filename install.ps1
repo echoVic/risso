@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
-    [string]$Repo = $(if ($null -ne $env:RISSO_REPO) { $env:RISSO_REPO } elseif ($null -ne $env:ORCA_REPO) { $env:ORCA_REPO } else { "echoVic/risso" }),
-    [string]$Version = $(if ($null -ne $env:RISSO_VERSION) { $env:RISSO_VERSION } elseif ($null -ne $env:ORCA_VERSION) { $env:ORCA_VERSION } else { "latest" }),
+    [string]$Repo = $(if (-not [string]::IsNullOrEmpty($env:RISSO_REPO)) { $env:RISSO_REPO } elseif (-not [string]::IsNullOrEmpty($env:ORCA_REPO)) { $env:ORCA_REPO } else { "echoVic/risso" }),
+    [string]$Version = $(if (-not [string]::IsNullOrEmpty($env:RISSO_VERSION)) { $env:RISSO_VERSION } elseif (-not [string]::IsNullOrEmpty($env:ORCA_VERSION)) { $env:ORCA_VERSION } else { "latest" }),
     [string]$InstallDir = $env:INSTALL_DIR,
     [int]$WaitForPid = 0,
     [switch]$SetupSandbox,
@@ -18,8 +18,8 @@ function Get-OrcaVersion([string]$Executable) {
         # Windows PowerShell 5.1 converts redirected native stderr to errors.
         $ErrorActionPreference = 'Continue'
         $PSNativeCommandUseErrorActionPreference = $false
-        & $Executable --version 2>$null
-    }
+        $null | & $Executable --version 2>$null
+    } | Select-Object -First 1
 }
 
 function Get-OrcaTarget {
@@ -119,6 +119,23 @@ function Install-OrcaBinary([string]$Source, [string]$Destination, [switch]$Alia
     }
 }
 
+function Install-OrcaAlias([string]$Source, [string]$AliasPath) {
+    if ($env:RISSO_NO_ORCA_ALIAS -eq "1") { return }
+    $entry = Get-Item -LiteralPath $AliasPath -Force -ErrorAction SilentlyContinue
+    if ($null -ne $entry) {
+        if ($entry.PSIsContainer -or (Get-OrcaVersion $entry.FullName) -cnotmatch '^(orca 0\.|risso )') {
+            Write-Host "Left existing command at $AliasPath in place."
+            return
+        }
+    } else {
+        $oldOrca = Get-Command orca -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if (-not $oldOrca -or (Get-OrcaVersion $oldOrca.Source) -cnotmatch '^orca 0\.') { return }
+    }
+
+    Install-OrcaBinary $Source $AliasPath -Alias
+    Write-Host "Installed Orca alias at $AliasPath. Set RISSO_NO_ORCA_ALIAS=1 to skip it."
+}
+
 if ($WaitForPid -gt 0) {
     Wait-Process -Id $WaitForPid -ErrorAction SilentlyContinue
 }
@@ -182,11 +199,20 @@ try {
     }
     catch {
         if ($_.Exception.Response.StatusCode -ne 404) { throw }
+        $rissoArchiveName = $archiveName
         $prefix = "orca"
         $archiveName = "$prefix-$target.zip"
         $archivePath = Join-Path $tempDir $archiveName
         Write-Host "Downloading legacy archive $archiveName"
-        Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/$archiveName" -OutFile $archivePath
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/$archiveName" -OutFile $archivePath
+        }
+        catch {
+            if ($_.Exception.Response.StatusCode -eq 404) {
+                throw "No release archives for version ${Version}: $rissoArchiveName and $archiveName returned HTTP 404."
+            }
+            throw
+        }
     }
     $checksumName = "$archiveName.sha256"
     $checksumPath = Join-Path $tempDir $checksumName
@@ -223,12 +249,13 @@ try {
     }
     $installPath = Join-Path $InstallDir "$prefix.exe"
     if ($prefix -eq "risso") {
-        if ($env:RISSO_NO_ORCA_ALIAS -ne "1") {
-            Install-OrcaBinary $installPath (Join-Path $InstallDir "orca.exe") -Alias
-        } else {
-            $oldOrca = Get-Command orca -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($oldOrca -and ((Get-OrcaVersion $oldOrca.Source) -match '^orca 0\.5\.')) {
-                Write-Host "Alias disabled: $($oldOrca.Source) still runs Orca 0.5.x."
+        $aliasPath = Join-Path $InstallDir "orca.exe"
+        Install-OrcaAlias $installPath $aliasPath
+        $oldOrca = Get-Command orca -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($oldOrca) {
+            $oldVersion = Get-OrcaVersion $oldOrca.Source
+            if ($oldVersion -cmatch '^orca 0\.') {
+                Write-Host "$($oldOrca.Source) still runs older Orca ($oldVersion)."
             }
         }
     }

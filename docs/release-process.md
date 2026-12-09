@@ -82,11 +82,15 @@ days off to `WEEKDAY_HOLIDAYS`.
 
 - In `site/src/shared.ts`, set `releaseVersion` to `"vX.Y.Z"`. Add the entry
   at the top of `releases`, or update it if it already exists, and set its
-  `date` to the actual release date during release prep.
+  `date` to the actual release date during release prep (the v0.6.0 entry for
+  this release).
 - In `site/src/changelog/Changelog.tsx`, add or update the `"vX.Y.Z": "..."`
   entry in both the English and Chinese `summaries` objects.
 - Update the release metadata in these files.
-  - In `site/public/sitemap.xml`, set the `<lastmod>` values to the release date.
+  - In `site/public/sitemap.xml`, set all seven `<lastmod>` values to the
+    release date. The entries cover `/`, `/docs/`, `/changelog/`, and the four
+    intent pages `/terminal-coding-agent/`, `/deepseek-coding-agent/`,
+    `/github/`, and `/mcp/`.
   - In `site/index.html`, set `SoftwareApplication.softwareVersion` to `X.Y.Z`.
 
 Verify the site builds:

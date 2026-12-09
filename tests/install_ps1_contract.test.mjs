@@ -32,3 +32,17 @@ test("the alias probe explicitly succeeds after its expected native failure", ()
   assert.match(probe, success);
   assert.match(probe.replace(/\r?\n/g, "\r\n"), success);
 });
+
+test("the older Orca notice follows the version resolved from any orca path", () => {
+  const installer = read("install.ps1");
+  const probe = "$oldOrca = Get-Command orca -CommandType Application";
+  const probeIndex = installer.lastIndexOf(probe);
+  assert.notEqual(probeIndex, -1, "could not find the installer’s post-install orca version check");
+  const close = installer.indexOf('Write-Host "Installed $installPath and native Windows helpers"', probeIndex);
+  assert.notEqual(close, -1, "could not find the end of the post-install version check");
+  const resolvedCommand = installer.slice(probeIndex, close);
+  assert.match(resolvedCommand, /if \(\$oldOrca\)\s*\{/, "the notice check must run whenever Get-Command resolves orca");
+  assert.match(resolvedCommand, /if \(\$oldVersion -cmatch '\^orca 0\\\.'\)\s*\{/, "the notice must be gated by the resolved older version");
+  assert.doesNotMatch(resolvedCommand, /\$oldOrca\.Source\s+(?:-ne|-cne|-notmatch)/,
+    "the alias-directory path must not suppress an older-Orca notice when the opt-out preserves it");
+});

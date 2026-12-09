@@ -93,11 +93,13 @@ The work moves to another computer here. Everything below is on `origin/feat/ren
 1. the per-thread override (tests)
 2. `RISSO_HOME`
 3. `ORCA_HOME`
-4. `~/.risso` if it exists
-5. `~/.orca` if it is a directory (not migrated yet)
-6. `~/.risso`
+4. `~/.risso` if it is a directory with a Risso home marker (`.risso-home` from a fresh home claim or `migrated-from-orca.json` from migration)
+5. `~/.orca` if it resolves to a directory other than the Risso compatibility link
+6. `~/.risso` as the default path for a fresh home
 
 If either variable names the home, migration is not needed and the prompt never shows, because the path does not change.
+
+Changed during execution (2026-12-09): The December 7 decision keeps `~/.orca` active when `~/.risso` lacks a marker. Migration merges a stray `~/.risso` into the active home, moves files with no clash, and lists clashing paths while saving their incoming versions in `<home>/merge-backups/<YYYYMMDD-HHMMSS>[-N]`.
 
 **R4. When and how the prompt appears.**
 - Only on the interactive TUI launch (the `None` command branch in `src/cli.rs`), before `prepare_interactive` opens the home, and only when stdin and stdout are terminals.
@@ -108,14 +110,18 @@ If either variable names the home, migration is not needed and the prompt never 
 - `risso migrate [--yes] [--dry-run] [--rollback]` and a `risso doctor` check cover every other case.
 
 **R5. npm.**
-- New packages: `@blade-ai/risso` (bin `risso` only) and `@blade-ai/risso-{darwin-arm64,darwin-x64,linux-arm64,linux-x64,win32-arm64,win32-x64}`.
+- New package: `@blade-ai/risso` (bin `risso` only). The six platform builds publish as versions `@blade-ai/risso@<ver>-<plat>` and install under npm alias keys `@blade-ai/risso-<plat>` via `npm:@blade-ai/risso@<ver>-<plat>`, as in 0.5.x. The platforms are `darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, `win32-arm64`, and `win32-x64`.
 - `@blade-ai/orca@0.6.x` becomes a bridge. It is published in lockstep and pins `"@blade-ai/risso": "<same version>"` exactly. Its only bin is `orca`, which runs Risso's launcher with `RISSO_INVOKED_AS=orca` and `RISSO_NPM_BRIDGE=1`.
-- A 0.5.x client runs `npm install -g @blade-ai/orca@latest` for its update and lands on the bridge. From there the binary offers to switch packages: `npm install -g @blade-ai/risso@latest && npm uninstall -g @blade-ai/orca`, install first, so a failed install leaves the bridge working.
+- A 0.5.x client runs `npm install -g @blade-ai/orca@latest` for its update and lands on the bridge. To switch from the bridge, the product tells users to run `npm install -g @blade-ai/risso@0.6`, then `npm uninstall -g @blade-ai/orca`. A failed install leaves the bridge working. The `@0.6` pin is for the migration-time switch and its docs. Plain installs use `npm i -g @blade-ai/risso`.
 - The two packages never both claim the same bin name, so npm never fails with EEXIST. P1 confirms all of this.
 - npm cannot rename or transfer a package, so download counts stay with `@blade-ai/orca`, and `@blade-ai/risso` starts from zero. Installs that arrive through the bridge's dependency do count toward `@blade-ai/risso`.
 - Do not `npm deprecate` `@blade-ai/orca` during 0.6.x, because every bridge update would print the warning.
 
-**R6. The `orca` command** stays through 0.6.x: the bridge bin for npm installs, a symlink for `install.sh`, a hardlink (or copy) for `install.ps1`. When the interactive TUI is launched as `orca` and stderr is a terminal, one line goes to stderr: ``note: Orca is now Risso. `orca` keeps working through 0.6.x; use `risso` from now on.``
+Changed during execution (2026-12-09): Platform payloads use alias versions of the same package. The migration switch uses the `@0.6` pin and gives two commands that work in every supported shell.
+
+**R6. The `orca` command** stays through 0.6.x via the npm bridge or a native upgrade. A native upgrade creates or refreshes a symlink in `install.sh` and a hardlink or copy in `install.ps1`, unless `RISSO_NO_ORCA_ALIAS=1`. Fresh native installs expose `risso` only. The installer only replaces an Orca-owned `orca` file. When the interactive TUI is launched as `orca` and stderr is a terminal, one line goes to stderr: ``note: Orca is now Risso. `orca` keeps working through 0.6.x; use `risso` from now on.``
+
+Changed during execution (2026-12-09): Native aliases are for upgrades, with ownership checked before replacing an existing command.
 
 **R7. Environment variables.** Read `RISSO_<X>` first, then `ORCA_<X>`, then any existing `DEEPSEEK_<X>` fallback. A set but empty `RISSO_<X>` still wins. Child processes (hooks, external tools, sandboxed shells) get both `RISSO_<X>` and `ORCA_<X>`. The secret scrub covers both `RISSO_API_KEY` and `ORCA_API_KEY`.
 
@@ -186,8 +192,10 @@ Migrating ~/.orca -> ~/.risso
 ```
 
 5. Two endings:
-   - Bridge installs finish the npm switch and print ``Done. Start Risso with `risso`.`` Exit code 0.
+   - On macOS and Linux, bridge installs finish the npm switch and print ``Done. Start Risso with `risso`.`` On Windows, Risso prints “Upgrade started.” and exits while the installer finishes in the same console. Keep the window open until npm prints its result, then run `risso`.
    - Other installs print "Done. Press Enter to start Risso." and the TUI opens.
+
+Changed during execution (2026-12-09): The Windows npm switch stays attached to the console after Risso exits.
 
 **Blocked:**
 
@@ -199,9 +207,12 @@ Quit them, then press r to retry or l to do it later.
 ```
 
 **Standalone installs (install.sh / install.ps1):**
-- The 0.5.x update fetches the installer from `orcaagent.dev/install.sh`, which now redirects to the new script.
-- That script installs `risso` plus an `orca` alias in the same directory.
-- The next `orca` launch shows the same migration screen, without the npm step.
+- On macOS and Linux, the 0.5.x update fetches `orcaagent.dev/install.sh`, which redirects to the new script.
+- On Windows, Orca 0.5.x may fail to start the new installer. Run `irm https://rissoagent.dev/install.ps1 | iex` in PowerShell to upgrade.
+- These scripts install `risso` and keep the `orca` alias on upgrades as described in R6.
+- Launch `risso` or the retained `orca` alias to see the migration screen without the npm step.
+
+Changed during execution (2026-12-09): The Windows standalone upgrade uses a manual PowerShell command because starting the new installer from 0.5.x is unverified.
 
 **Failure:**
 - Show the error and where the data is now.
@@ -256,9 +267,12 @@ npm install -g --prefix "$PREFIX" @blade-ai/orca@0.5.32 --registry https://regis
 # publish the three fake packages to http://localhost:4873
 npm install -g --prefix "$PREFIX" @blade-ai/orca@latest --registry http://localhost:4873
 "$PREFIX/bin/orca"
-npm install -g --prefix "$PREFIX" @blade-ai/risso@latest --registry http://localhost:4873 && npm uninstall -g --prefix "$PREFIX" @blade-ai/orca
+npm install -g --prefix "$PREFIX" @blade-ai/risso@latest --registry http://localhost:4873
+npm uninstall -g --prefix "$PREFIX" @blade-ai/orca
 ls -la "$PREFIX/bin"; "$PREFIX/bin/risso"
 ```
+
+Changed during execution (2026-12-09): Show the probe's install and uninstall as separate commands, keeping its original fixture versions.
 
 Answer each with the command output:
 - (a) Does updating 0.5.32 to the bridge succeed without EEXIST, and does `orca` reach the risso binary with `RISSO_INVOKED_AS=orca` and `RISSO_NPM_BRIDGE=1`?
@@ -761,9 +775,9 @@ fn npm_channel_is_the_risso_package() {
 fn bridge_installs_switch_packages() {
     // update_action_from_env_and_exe with RISSO_MANAGED_BY_NPM=1 and
     // RISSO_NPM_BRIDGE=1 → SwitchNpmPackage. Its command_display installs
-    // @blade-ai/risso@latest before it uninstalls @blade-ai/orca.
+    // @blade-ai/risso@0.6 before it uninstalls @blade-ai/orca.
     let display = UpdateAction::SwitchNpmPackage.command_display();
-    let install = display.find("install -g @blade-ai/risso@latest").unwrap();
+    let install = display.find("install -g @blade-ai/risso@0.6").unwrap();
     let uninstall = display.find("uninstall -g @blade-ai/orca").unwrap();
     assert!(install < uninstall);
 }
@@ -780,6 +794,8 @@ fn standalone_installer_comes_from_rissoagent_dev() {
     // -InstallDir, -WaitForPid and -NonInteractive (update the test near line 509).
 }
 ```
+
+Changed during execution (2026-12-09): Check for the migration switch's `@0.6` pin in the bridge display.
 
 - [x] **Step 2: Run the tests and confirm they fail**
 
@@ -808,11 +824,13 @@ const NPM_REGISTRY_URL: &str = "https://registry.npmjs.org/@blade-ai/risso/lates
   Change the remaining strings as follows:
   - User-Agent: `"risso-update-check"`.
   - `NpmGlobalLatest`: `npm install -g @blade-ai/risso@latest --registry https://registry.npmjs.org`.
-  - New `SwitchNpmPackage`: `npm install -g @blade-ai/risso@latest --registry https://registry.npmjs.org && npm uninstall -g @blade-ai/orca`, run the way `NpmGlobalLatest` runs on each platform. On Windows, use the same deferred `Wait-Process -Id` wrapper and run the uninstall only when the install exits 0.
+  - `SwitchNpmPackage` prints the two-command guidance in R5. The updater runs the install first on each platform and removes the bridge only when the install exits 0. On Windows, it runs in the same console after waiting for Risso to exit.
   - Standalone on Unix: `https://rissoagent.dev/install.sh` with `RISSO_NON_INTERACTIVE=1`.
   - Standalone on Windows: `https://rissoagent.dev/install.ps1`, keeping the `-InstallDir`, `-WaitForPid` and `-NonInteractive` parameters.
   - `update_action_from_env_and_exe` reads `brand::env_var("MANAGED_BY_NPM")`; when `brand::env_var("NPM_BRIDGE").as_deref() == Some("1")` it returns `SwitchNpmPackage`.
   - User-facing strings in `crates/orca-tui/src/cli.rs` change from "Updating Orca via" and "Please restart orca" to "Updating Risso via" and "Please restart risso".
+
+Changed during execution (2026-12-09): The switch display uses two commands. The updater retains its install-success check.
 
 - [x] **Step 4: Run the tests and confirm they pass**
 
@@ -1584,23 +1602,30 @@ If P1(d) showed that `require.resolve` fails for a subpath, add `"exports": { ".
 `release.yml`:
 - Archive `dist/risso-${target}.tar.gz` / `.zip` containing `risso` (or `risso.exe` and both `risso-windows-*.exe` helpers).
 - Also archive `dist/orca-${target}.tar.gz` / `.zip` with the same binaries under the old member names (`orca`, `orca.exe`, `orca-windows-runner.exe`, `orca-windows-sandbox-setup.exe`). Each gets a `.sha256`.
-- npm publishes in order: the six platform packages, then `@blade-ai/risso`, then the bridge `@blade-ai/orca`.
-- A version with a `-` (rc) publishes with `--tag next`, so `latest` never moves to an rc.
+- npm publishes in order: the six `@blade-ai/risso@<ver>-<plat>` versions tagged `native`, then `@blade-ai/risso`, then the bridge `@blade-ai/orca`.
+- For an rc, the launcher and bridge publish with `--tag next`, so `latest` only tracks stable releases.
+
+Changed during execution (2026-12-09): Publish platform payloads as alias versions of `@blade-ai/risso` under `native`.
 
 `install.sh`:
-- Inputs, first set wins: `RISSO_REPO`, then `ORCA_REPO` (default `echoVic/risso`); `RISSO_VERSION`, then `ORCA_VERSION`; `RISSO_NON_INTERACTIVE`, then `ORCA_NON_INTERACTIVE`; `INSTALL_DIR` unchanged.
+- Release inputs, first non-empty wins: `RISSO_REPO`, then `ORCA_REPO` (default `echoVic/risso`), and `RISSO_VERSION`, then `ORCA_VERSION` (default `latest`). The script also accepts `RISSO_NON_INTERACTIVE`, then `ORCA_NON_INTERACTIVE`, and `INSTALL_DIR`.
 - Download `risso-${target}.tar.gz`.
   - On a 404, fall back to `orca-${target}.tar.gz` (a pre-0.6 release) and install it as `orca`, exactly as before.
-  - On success, install `${INSTALL_DIR}/risso` and make `${INSTALL_DIR}/orca` a symlink to `risso`. Replace an existing regular `orca` file there, because that is the old binary being upgraded. Skip the alias when `RISSO_NO_ORCA_ALIAS=1`.
+  - On success, install `${INSTALL_DIR}/risso`. An upgrade has either an Orca-owned file at `${INSTALL_DIR}/orca` or an `orca` elsewhere on `PATH` that reports `orca 0.`. An Orca-owned file is a symlink resolving to the installed `risso` or a file whose first `--version` line starts with `orca 0.` or `risso `.
+  - On an upgrade, create or refresh the relative `orca` symlink, replacing only an Orca-owned file. Leave an unrelated `orca` in place and report its path. Skip creating the alias when `RISSO_NO_ORCA_ALIAS=1`. Report the path and version if `orca` elsewhere on `PATH` still runs an older Orca.
 - The closing message names `risso`.
+
+Changed during execution (2026-12-09): Alias creation is upgrade-only. Match an existing command by its link target or version before replacing it.
 
 `install.ps1`:
 - Keep the parameters `-InstallDir`, `-WaitForPid`, `-NonInteractive`.
 - Env inputs mirror `install.sh`.
 - Default install dir: `%LOCALAPPDATA%\Programs\Risso\bin`, unless `%LOCALAPPDATA%\Programs\Orca\bin\orca.exe` exists. Then use that directory, so a machine keeps one install on PATH.
-- Install `risso.exe` and both `risso-windows-*.exe` helpers. Make `orca.exe` a hardlink to `risso.exe`, or a copy when the hardlink fails (P5), recreated on every install. Use the same backup-move replacement it already uses.
+- Install `risso.exe` and both `risso-windows-*.exe` helpers. On an upgrade, keep `orca.exe` as a hardlink to `risso.exe`, or a copy when the hardlink fails (P5), using the same backup-move replacement. Apply the same version checks, `PATH` notice, and opt-out as `install.sh`.
 - The 404 fallback to the `orca-` zip works as in `install.sh`.
-- `windows-capabilities` state: resolve the home with R3 (RISSO_HOME, ORCA_HOME, `~\.risso` if it exists, `~\.orca` if it is a directory, `~\.risso`).
+- Resolve the `windows-capabilities` state home using R3, including its marker check.
+
+Changed during execution (2026-12-09): The Windows installer follows the same upgrade-only rule and reads release overrides as non-empty values.
 
 `pages.yml`: write `rissoagent.dev` to `site/dist/CNAME`. Make the release gate open only for a published, non-prerelease GitHub Release of the version on `main`.
 
@@ -1611,9 +1636,11 @@ In `scripts/release/test-verify-version-sync.mjs`:
 
 In `test-stage-npm.mjs`, or the existing stage test, assert the staged tarballs are:
 - `blade-ai-risso-0.6.0.tgz`
-- six `blade-ai-risso-<platform>-0.6.0.tgz`
+- six `blade-ai-risso-0.6.0-<platform>.tgz` for the alias versions
 - `blade-ai-orca-0.6.0.tgz`
 - and that the bridge's `package.json` pins `@blade-ai/risso` exactly
+
+Changed during execution (2026-12-09): Staging names the platform tarballs by version first, then platform.
 
 - [ ] **Step 2: Run them and confirm they fail**
 
@@ -1695,20 +1722,32 @@ Expect `location: https://github.com/echoVic/risso`.
 
 - [ ] **Step 3 (user):** npm trusted publishing.
   - For the existing `@blade-ai/orca`, edit its trusted publisher to repository `echoVic/risso` and the release workflow. The OIDC claim carries the new repo name, so the bridge publish fails without this edit. Done 2026-12-06: the user added `echoVic/risso` beside `echoVic/orca-agent` (R1).
-  - The seven new packages (`@blade-ai/risso` and six platform packages) don't exist yet, so they can't have a trusted publisher. For each one, publish a placeholder from a local checkout: `npm publish --access public --tag bootstrap` with version `0.0.0-bootstrap.0`. Then add the trusted publisher (repo `echoVic/risso`, workflow `release.yml`) and `npm deprecate <pkg>@0.0.0-bootstrap.0 "placeholder"`.
-- [ ] **Step 4:** Merge `feat/rename-risso` to `main` through a PR. Wait for Linux and Windows CI to go green on that SHA (`project_release_process`).
+  - Add the trusted publisher for `@blade-ai/risso` (repo `echoVic/risso`, workflow `release.yml`). The `0.0.1` placeholder reserves the package name for the launcher and all six platform versions. Deprecate it with `npm deprecate @blade-ai/risso@0.0.1 "placeholder"` after the rc publishes.
+
+  Changed during execution (2026-12-09): One package needs a new trusted publisher. The platform versions share it, and the `0.0.1` placeholder is deprecated after the rc publishes.
+
+- [ ] **Step 4:** Prepare version `0.6.0-rc.1` in the release branch and merge `feat/rename-risso` to `main` through a PR. Wait for Linux and Windows CI to go green on that SHA (`project_release_process`).
+
+  Changed during execution (2026-12-09): Put the rc version on the merge SHA that will be tagged.
+
 - [ ] **Step 5:** Release candidate.
-  1. Set the version to `0.6.0-rc.1`.
-  2. Tag `v0.6.0-rc.1`. CI publishes to npm under `next` and creates a GitHub prerelease; Pages does not deploy.
+  1. Tag `v0.6.0-rc.1` on the Step 4 merge SHA as soon as its main checks pass. CI publishes the launcher and bridge under `next` and creates a GitHub prerelease. Pages waits for the final release.
+  2. Run `verify-release.yml` with `version=0.6.0-rc.1` once the rc is published.
   3. Verify on macOS:
      - npm upgrade path: install 0.5.32, then `npm i -g @blade-ai/orca@next`, launch `orca`, migrate, switch, run `risso`
      - standalone: `INSTALL_DIR=… RISSO_VERSION=v0.6.0-rc.1 sh install.sh` over a 0.5.32 install
   4. Verify on the Windows VM:
      - npm path
-     - `install.ps1 -InstallDir … ` over 0.5.32, then the migration prompt in `cmd` (code page 936)
+     - `install.ps1 -InstallDir …` over 0.5.32, then the migration prompt in `cmd` (code page 936)
      - an AppContainer-sandboxed command after the migration
   5. Fix anything found and cut `rc.2` if needed.
-- [ ] **Step 6:** Set the version to `0.6.0`, merge, wait for green CI, and tag `v0.6.0`. CI publishes `latest` for all eight packages and the GitHub Release. Pages then deploys with CNAME `rissoagent.dev`.
+
+  Changed during execution (2026-12-09): Tag the rc from the merge and run the verifier against that published version.
+
+- [ ] **Step 6:** Set the version to `0.6.0`, merge, wait for green CI, and tag `v0.6.0`. CI publishes the launcher and bridge under `latest` and creates the GitHub Release. Pages then deploys with CNAME `rissoagent.dev`. Run `verify-release.yml` with `version=0.6.0` once it is published.
+
+  Changed during execution (2026-12-09): Verify the final published version as well as the rc. Platform payloads publish under `native`.
+
 - [ ] **Step 7 (user and me together, minutes apart):**
   1. In repo Settings → Pages, set the custom domain to `rissoagent.dev`.
   2. Point the rissoagent.dev DNS at GitHub Pages and wait for HTTPS: `curl -sI https://rissoagent.dev/install.sh` returns 200.
@@ -1724,10 +1763,13 @@ curl -fsSL https://orcaagent.dev/install.sh | head -3                         # 
 - [ ] **Step 8:** Run the verification matrix on the published release and record the results here:
   - fresh `npm i -g @blade-ai/risso` (macOS, Linux container if available, Windows VM)
   - 0.5.32 npm user via the in-app update
-  - 0.5.32 standalone user via the in-app update, macOS and Windows
+  - 0.5.32 standalone user via the in-app update on macOS and via `irm https://rissoagent.dev/install.ps1 | iex` in PowerShell on Windows
   - `curl -fsSL https://rissoagent.dev/install.sh | sh` fresh
   - `risso doctor` after migrating
   - `risso migrate --rollback`, then `risso migrate` again
+
+  Changed during execution (2026-12-09): Verify the documented manual Windows standalone upgrade.
+
 - [ ] **Step 9:** Publish the release note, update the website, and post the rename notice where Orca was announced (V2EX thread `reference_v2ex_launch_post`).
 
 ---
@@ -1757,7 +1799,7 @@ Do Task 10, the mass string change, last and close to the release, to keep the c
 
 **P1 (npm bridge), 2026-12-04, Codex, Darwin arm64, node 22.23.1 / npm 10.9.2.** Fake packages laid out like the real launcher, served from a local Verdaccio. Full transcript: `target/risso-probes/report-p1-p2.md` in the worktree (not committed).
 - (a) Global `@blade-ai/orca@0.5.32` from npmjs, then `npm install -g @blade-ai/orca@latest` from the local registry, which is the 0.5.x update. Exit 0, no EEXIST. `orca` reached the risso platform binary with `RISSO_INVOKED_AS=orca` and `RISSO_NPM_BRIDGE=1`.
-- (b) `npm install -g @blade-ai/risso@latest && npm uninstall -g @blade-ai/orca`. Both exit 0, no EEXIST. Only the `risso` bin is left, and it runs.
+- (b) `npm install -g @blade-ai/risso@latest`, then `npm uninstall -g @blade-ai/orca`. Both exit 0, no EEXIST. Only the `risso` bin is left, and it runs.
 - (c) The platform package installs under the bridge: `@blade-ai/orca/node_modules/@blade-ai/risso-darwin-arm64`.
 - (d) `require.resolve("@blade-ai/risso/bin/risso.js")` from the bridge works without an `exports` field. npm 10 global installs use the shallow strategy (Arborist forces it), which nests risso under the bridge; `--install-strategy=nested` gives the same layout.
 - (e) Under the bridge, `RISSO_MANAGED_PACKAGE_ROOT` is the nested `@blade-ai/orca/node_modules/@blade-ai/risso`. This is harmless: `UpdateAction` decides on `RISSO_NPM_BRIDGE`, not on the root.
@@ -1765,6 +1807,8 @@ Do Task 10, the mass string change, last and close to the release, to keep the c
 - (g) Installing the bridge where `@blade-ai/risso` is already global: no EEXIST, and both bins work.
 - R5 holds as written. Task 9 needs no `exports` field. Windows was not run; it is covered by the rc check (Task 11 Step 5).
 - Note for local smoke tests: `npm publish` to Verdaccio needs auth, so the probe published `npm pack` tarballs with an anonymous PUT helper.
+
+Changed during execution (2026-12-09): Describe the historical switch as two commands and preserve its tested `@latest` input.
 
 **P2 (`storage_identity` consumers), 2026-12-04, Codex, source trace.** Decision: **recompute** (R11 amended above).
 - It is recomputed from the current path by the filesystem fallback lookup (`thread_store/local.rs:1004`), pending-delete recovery (`thread_store/retention.rs:40`), and index repair (`thread_store/session_index.rs:286`, which compares the cached `summary_json` identity with a rescan). It is read from the column by the SQLite selector (`session_index.rs:505`).

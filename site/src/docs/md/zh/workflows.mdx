@@ -27,7 +27,7 @@ run 支持 --cwd、--model、--api-key、--base-url、--args 和 --resume-from-r
 
 名称形式从配置的工作流目录解析；路径形式直接指定脚本。工作流脚本是带元数据导出的 JavaScript 模块，不是 YAML 文件。应把脚本、验证逻辑和输入模式放进版本控制。
 
-模型调用 `Workflow` 时，`name` 必须是单个已保存的工作流名称，不能包含路径分隔符，也不能是 `.` 或 `..`。模型传入的 `scriptPath` 必须解析到工作区内、受信任的上级目录的 `.risso/workflows`（或 `.orca/workflows`）内，或用户工作流目录内。你在命令行中仍可用 `risso workflow run` 直接指定脚本路径。草稿 ID 必须是单个名称。Risso 从会话目录读取草稿元数据和脚本。Workflow 宿主核对摘要后，直接运行准备好的脚本内容。用户工作流目录在首次使用后被替换时，后续读取也会被拒绝。
+模型调用 `Workflow` 时，`name` 必须是单个已保存的工作流名称，不能包含路径分隔符，也不能是 `.` 或 `..`。模型传入的 `scriptPath` 必须解析到工作区内、受信任的上级目录下的 `.risso/workflows` 或旧版 `.orca/workflows` 内，或用户工作流目录内。按名称查找工作流时，Risso 在每个检查的项目目录中优先查找 `.risso/workflows`，再查找 `.orca/workflows`。你在命令行中仍可用 `risso workflow run` 直接指定脚本路径。草稿 ID 必须是单个名称。Risso 从会话目录读取草稿元数据和脚本。Workflow 宿主核对摘要后，直接运行准备好的脚本内容。用户工作流目录在首次使用后被替换时，后续读取也会被拒绝。
 
 ## 共享执行容量
 
