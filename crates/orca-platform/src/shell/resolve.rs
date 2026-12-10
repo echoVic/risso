@@ -196,6 +196,7 @@ fn find_executable_in(candidate: &str, workspace: Option<&Path>) -> Option<PathB
         &[candidate_path],
         path.as_deref().into_iter().flat_map(env::split_paths),
         &guard_roots,
+        absolute_existing_path,
     )
     .or_else(|| {
         find_standard_windows_executable(candidate, guard_roots.first().map(PathBuf::as_path))
@@ -217,6 +218,7 @@ fn find_on_path(
     candidates: &[impl AsRef<Path>],
     mut directories: impl Iterator<Item = PathBuf>,
     guard_roots: &[PathBuf],
+    resolve_candidate: impl Fn(&Path) -> Option<PathBuf>,
 ) -> Option<PathBuf> {
     directories.find_map(|directory| {
         candidates.iter().find_map(|candidate| {
@@ -227,7 +229,7 @@ fn find_on_path(
             {
                 return None;
             }
-            absolute_existing_path(&candidate_path)
+            resolve_candidate(&candidate_path)
         })
     })
 }
@@ -236,12 +238,13 @@ fn find_on_path(
 /// Resolve a Windows command name in PATH directory order. An explicit `.com`,
 /// `.exe`, `.bat`, or `.cmd` suffix is tried as-is. For a bare name or a name
 /// ending in another suffix (such as `pip3.12`), try those four launchable
-/// suffixes in PATHEXT order within each directory. If all launchable
-/// candidates miss, try the original name in each directory. This keeps
-/// extensionless files such as npm's POSIX shims behind launchable candidates.
-/// This lookup searches native executable and batch suffixes, and callers
-/// supply the guard roots for both passes. Native launchers first run their
-/// original std-style lookup.
+/// suffixes in PATHEXT order within each directory. Other PATHEXT entries,
+/// such as `.JS`, are skipped because they need a file association, which
+/// these launchers don't use. If no directory has a launchable candidate,
+/// try the name as written, again in PATH order. Skip files shorter than two
+/// bytes or with a readable prefix other than `MZ`. If opening or reading the
+/// file fails, leave the decision to Windows. Both passes apply the caller's
+/// guard roots. Native launchers first run their original std-style lookup.
 pub(crate) fn find_windows_program_on_path(
     program: &OsStr,
     pathext: Option<&OsStr>,
@@ -253,7 +256,7 @@ pub(crate) fn find_windows_program_on_path(
         .last_chunk::<4>()
         .is_some_and(|suffix| is_launchable_windows_extension(suffix))
     {
-        return find_on_path(&[program], directories, guard_roots);
+        return find_on_path(&[program], directories, guard_roots, absolute_existing_path);
     }
     let directories = directories.collect::<Vec<_>>();
     let candidates = pathext
@@ -268,8 +271,31 @@ pub(crate) fn find_windows_program_on_path(
             name
         })
         .collect::<Vec<_>>();
-    find_on_path(&candidates, directories.iter().cloned(), guard_roots)
-        .or_else(|| find_on_path(&[program], directories.into_iter(), guard_roots))
+    find_on_path(
+        &candidates,
+        directories.iter().cloned(),
+        guard_roots,
+        absolute_existing_path,
+    )
+    .or_else(|| {
+        find_on_path(&[program], directories.into_iter(), guard_roots, |path| {
+            absolute_existing_path(path).filter(|path| could_be_windows_image(path))
+        })
+    })
+}
+
+#[cfg(any(windows, test))]
+fn could_be_windows_image(path: &Path) -> bool {
+    use std::io::{ErrorKind, Read};
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return true;
+    };
+    let mut prefix = [0; 2];
+    match file.read_exact(&mut prefix) {
+        Ok(()) => prefix == *b"MZ",
+        Err(error) => error.kind() != ErrorKind::UnexpectedEof,
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -624,7 +650,7 @@ mod path_lookup_tests {
     }
 
     #[test]
-    fn windows_bare_name_skips_extensionless_shims_and_keeps_path_guards() {
+    fn windows_bare_name_prefers_launchable_suffixes_and_keeps_path_guards() {
         let temp = tempfile::tempdir().unwrap();
         let workspace = temp.path().join("workspace");
         let first = temp.path().join("first");
@@ -646,7 +672,7 @@ mod path_lookup_tests {
         assert_eq!(
             located,
             Some(first.join("npx.cmd")),
-            "Windows lookup must skip the POSIX shim and resolve the first eligible PATH directory"
+            "Windows lookup must prefer a launchable .cmd over a POSIX script and keep the guards"
         );
     }
 
@@ -654,7 +680,7 @@ mod path_lookup_tests {
     fn windows_path_falls_back_to_an_extensionless_file() {
         let directory = tempfile::tempdir().unwrap();
         let expected = directory.path().join("tool");
-        std::fs::write(&expected, b"fixture").unwrap();
+        std::fs::write(&expected, b"MZfixture").unwrap();
         assert_eq!(
             find_windows_program_on_path(
                 OsStr::new("tool"),
@@ -663,7 +689,7 @@ mod path_lookup_tests {
                 &[]
             ),
             Some(expected),
-            "an extensionless file must resolve when every suffixed candidate misses"
+            "an extensionless PE must resolve when every suffixed candidate misses"
         );
     }
 
@@ -671,7 +697,7 @@ mod path_lookup_tests {
     fn windows_path_falls_back_to_a_name_with_another_suffix() {
         let directory = tempfile::tempdir().unwrap();
         let expected = directory.path().join("tool.v2");
-        std::fs::write(&expected, b"fixture").unwrap();
+        std::fs::write(&expected, b"MZfixture").unwrap();
         assert_eq!(
             find_windows_program_on_path(
                 OsStr::new("tool.v2"),
@@ -680,7 +706,7 @@ mod path_lookup_tests {
                 &[]
             ),
             Some(expected),
-            "the resolver must preserve an as-written filename with an uncommon suffix"
+            "the resolver must preserve an as-written PE filename with an uncommon suffix"
         );
     }
 
@@ -688,7 +714,7 @@ mod path_lookup_tests {
     fn windows_path_prefers_a_later_executable_to_an_early_extensionless_file() {
         let early = tempfile::tempdir().unwrap();
         let late = tempfile::tempdir().unwrap();
-        std::fs::write(early.path().join("tool"), b"fixture").unwrap();
+        std::fs::write(early.path().join("tool"), b"MZfixture").unwrap();
         let expected = late.path().join("tool.exe");
         std::fs::write(&expected, b"fixture").unwrap();
         assert_eq!(
@@ -699,14 +725,129 @@ mod path_lookup_tests {
                 &[],
             ),
             Some(expected),
-            "an extensionless file must wait until the suffix search has exhausted PATH"
+            "an extensionless PE must wait until the suffix search has exhausted PATH"
+        );
+    }
+
+    #[test]
+    fn windows_path_misses_when_only_as_written_match_is_a_script() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("tool"), b"#!/bin/sh\nexit 0\n").unwrap();
+        assert_eq!(
+            find_windows_program_on_path(
+                OsStr::new("tool"),
+                Some(OsStr::new(".exe")),
+                [directory.path().to_owned()].into_iter(),
+                &[],
+            ),
+            None,
+            "the as-written fallback must skip a script that CreateProcessW cannot start"
+        );
+    }
+
+    #[test]
+    fn windows_path_skips_an_early_as_written_script_for_a_later_pe() {
+        let early = tempfile::tempdir().unwrap();
+        let late = tempfile::tempdir().unwrap();
+        let programs = ["tool", "tool.v2"];
+        let resolved = programs.map(|program| {
+            std::fs::write(early.path().join(program), b"#!/bin/sh\nexit 0\n").unwrap();
+            std::fs::write(late.path().join(program), b"MZfixture").unwrap();
+            find_windows_program_on_path(
+                OsStr::new(program),
+                Some(OsStr::new(".exe")),
+                [early.path().to_owned(), late.path().to_owned()].into_iter(),
+                &[],
+            )
+        });
+        assert_eq!(
+            resolved,
+            programs.map(|program| Some(late.path().join(program))),
+            "an early script must not hide a later as-written PE for either name"
+        );
+    }
+
+    #[test]
+    fn windows_path_skips_as_written_files_shorter_than_a_header() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(directory.path().join("empty"), b"").unwrap();
+        std::fs::write(directory.path().join("short"), b"M").unwrap();
+        let resolved = ["empty", "short"].map(|program| {
+            find_windows_program_on_path(
+                OsStr::new(program),
+                None,
+                [directory.path().to_owned()].into_iter(),
+                &[],
+            )
+        });
+        assert_eq!(resolved, [None, None]);
+    }
+
+    #[test]
+    fn windows_path_guards_a_later_as_written_pe_after_a_script() {
+        let early = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let late = tempfile::tempdir().unwrap();
+        std::fs::write(early.path().join("tool"), b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(workspace.path().join("tool"), b"MZworkspace").unwrap();
+        let expected = late.path().join("tool");
+        std::fs::write(&expected, b"MZfixture").unwrap();
+        assert_eq!(
+            find_windows_program_on_path(
+                OsStr::new("tool"),
+                None,
+                [early.path(), workspace.path(), late.path()]
+                    .map(Path::to_owned)
+                    .into_iter(),
+                &[workspace.path().to_owned()],
+            ),
+            Some(expected),
+            "skipping a script must still exclude PEs under the guard roots"
+        );
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn windows_path_keeps_an_as_written_file_that_cannot_be_read() {
+        let directory = tempfile::tempdir().unwrap();
+        let unreadable = directory.path().join("tool");
+        std::fs::write(&unreadable, b"fixture").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::File::open(&unreadable).is_ok() {
+                eprintln!("mode 000 is readable with this test user's privileges");
+                return;
+            }
+        }
+        #[cfg(windows)]
+        let _lock = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Keep the file visible to metadata lookups while denying a data read.
+            std::fs::OpenOptions::new()
+                .write(true)
+                .share_mode(0)
+                .open(&unreadable)
+                .unwrap()
+        };
+        assert!(std::fs::File::open(&unreadable).is_err());
+        assert_eq!(
+            find_windows_program_on_path(
+                OsStr::new("tool"),
+                None,
+                [directory.path().to_owned()].into_iter(),
+                &[],
+            ),
+            Some(unreadable),
+            "a file with unreadable contents may still be launchable"
         );
     }
 
     #[test]
     fn windows_path_guards_the_as_written_fallback() {
         let workspace = tempfile::tempdir().unwrap();
-        std::fs::write(workspace.path().join("tool"), b"fixture").unwrap();
+        std::fs::write(workspace.path().join("tool"), b"MZfixture").unwrap();
         let workspace = workspace.path().to_owned();
         assert_eq!(
             find_windows_program_on_path(
