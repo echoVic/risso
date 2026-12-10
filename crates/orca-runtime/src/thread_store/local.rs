@@ -1166,56 +1166,74 @@ impl ThreadStore for JsonlThreadStore {
             )
         })?;
         let _lock = acquire_file_lock(&path)?;
-        let records = iter_records(&path, HydrateImages::All)?
-            .require_metadata()
-            .preserve_whitespace();
-        let mut patched = false;
-        let records = records.map(|record| {
-            let mut record = record?;
-            if !patched && let SessionRecord::Meta(meta) = &mut record {
-                if let Some(title) = &patch.title {
-                    meta.title = title.clone();
-                    patched = true;
-                }
-                if let Some(approval_mode) = patch.approval_mode {
-                    meta.approval_mode = Some(approval_mode);
-                    patched = true;
-                }
-                if patch.clear_active_permission_profile {
-                    meta.active_permission_profile = None;
-                    patched = true;
-                } else if let Some(active_permission_profile) = &patch.active_permission_profile {
-                    meta.active_permission_profile = Some(active_permission_profile.clone());
-                    patched = true;
-                }
-                if let Some(runtime_workspace_roots) = &patch.runtime_workspace_roots {
-                    meta.runtime_workspace_roots = runtime_workspace_roots.clone();
-                    patched = true;
-                }
-                if let Some(permission_rules) = &patch.permission_rules {
-                    meta.permission_rules = permission_rules.clone();
-                    patched = true;
-                }
-                if let Some(additional_working_directories) = &patch.additional_working_directories
-                {
-                    meta.additional_working_directories = additional_working_directories.clone();
-                    patched = true;
-                }
-                if let Some(metadata_writable_directories) = &patch.metadata_writable_directories {
-                    meta.metadata_writable_directories = metadata_writable_directories.clone();
-                    patched = true;
-                }
-                if let Some(network_domain_permissions) = &patch.network_domain_permissions {
-                    meta.network_domain_permissions = network_domain_permissions.clone();
-                    patched = true;
+        let mut records = iter_records(&path, HydrateImages::All)?.require_metadata();
+        let current = loop {
+            match records.next().transpose()? {
+                Some(SessionRecord::Meta(meta)) => break meta,
+                Some(_) => {}
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "missing_session_meta",
+                    ));
                 }
             }
-            Ok(record)
-        });
-        rewrite_records_unlocked(&path, records)?;
+        };
+        let mut updated = current.clone();
+        if let Some(title) = patch.title {
+            updated.title = title;
+        }
+        if let Some(approval_mode) = patch.approval_mode {
+            updated.approval_mode = Some(approval_mode);
+        }
+        if patch.clear_active_permission_profile {
+            updated.active_permission_profile = None;
+        } else if let Some(profile) = patch.active_permission_profile {
+            updated.active_permission_profile = Some(profile);
+        }
+        if let Some(roots) = patch.runtime_workspace_roots {
+            updated.runtime_workspace_roots = roots;
+        }
+        if let Some(rules) = patch.permission_rules {
+            updated.permission_rules = rules;
+        }
+        if let Some(directories) = patch.additional_working_directories {
+            updated.additional_working_directories = directories;
+        }
+        if let Some(directories) = patch.metadata_writable_directories {
+            updated.metadata_writable_directories = directories;
+        }
+        if let Some(permissions) = patch.network_domain_permissions {
+            updated.network_domain_permissions = permissions;
+        }
+        // Validate the remaining records on a no-op too. A recoverable tail
+        // still needs the same repair a metadata rewrite has always made.
+        let rewrite = updated != current || {
+            for record in records.by_ref() {
+                record?;
+            }
+            records.health == StoredSessionHealth::RecoverableTail
+        };
+        drop(records);
+        if rewrite {
+            let mut replacement = Some(SessionRecord::Meta(updated));
+            let records = iter_records(&path, HydrateImages::All)?
+                .require_metadata()
+                .preserve_whitespace()
+                .map(|record| {
+                    let record = record?;
+                    if matches!(record, SessionRecord::Meta(_)) {
+                        return Ok(replacement.take().unwrap_or(record));
+                    }
+                    Ok(record)
+                });
+            rewrite_records_unlocked(&path, records)?;
+        }
         let summary = summarize_session_with_archive_flag(&path, path.starts_with(archive_dir()))?;
         #[cfg(not(test))]
-        let _ = session_index::upsert_summary(&summary);
+        if rewrite {
+            let _ = session_index::upsert_summary(&summary);
+        }
         Ok(summary)
     }
 

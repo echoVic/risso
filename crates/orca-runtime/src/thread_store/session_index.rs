@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use orca_core::thread_title_search::ThreadTitleSearch;
+use rusqlite::config::DbConfig;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
 
@@ -605,7 +606,12 @@ fn is_corrupt_database(error: &rusqlite::Error) -> bool {
 }
 
 fn open_and_initialize(path: &Path) -> rusqlite::Result<Connection> {
-    initialize_index(Connection::open(path)?)
+    let connection = Connection::open(path)?;
+    // The catalog is a cache. Short foreground connections leave their WAL
+    // frames for SQLite's normal auto-checkpoint instead of syncing the
+    // database and deleting its WAL on every last close.
+    connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    initialize_index(connection)
 }
 
 pub(crate) fn initialize_index(mut connection: Connection) -> rusqlite::Result<Connection> {
@@ -1039,6 +1045,44 @@ mod tests {
 
     thread_local! {
         pub(super) static REFRESH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn session_index_touch_does_not_checkpoint_on_close() {
+        let home = tempfile::tempdir().unwrap();
+        let summary = write_legacy_session(home.path(), 0);
+        upsert_summary(&summary).unwrap();
+        let index_path = home.path().join(DATABASE_FILENAME);
+        let wal = index_path.with_extension("sqlite3-wal");
+        // Start from a checkpointed database with no old WAL frames.
+        let connection = open_index(home.path()).unwrap();
+        connection
+            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        drop(connection);
+
+        let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&summary.path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        touch_path_force(&summary.path).unwrap();
+
+        assert!(
+            fs::metadata(wal).is_ok_and(|metadata| metadata.len() > 0),
+            "closing the touch connection should leave its committed WAL frames"
+        );
+        let connection = open_index(home.path()).unwrap();
+        let indexed_millis: i64 = connection
+            .query_row(
+                "SELECT updated_at_ms FROM sessions WHERE path = ?1",
+                [summary.path.to_string_lossy()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed_millis, 1_700_000_000_000);
     }
 
     #[test]
