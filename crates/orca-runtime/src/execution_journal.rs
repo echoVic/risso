@@ -428,10 +428,7 @@ impl ExecutionJournal {
             file.write_all(&line)?;
         }
         file.flush()?;
-        {
-            let _sync = crate::stall2_probe::Span::begin("journal", "sync_data");
-            file.sync_data()?;
-        }
+        file.sync_data()?;
         let flushed = std::mem::take(&mut self.pending);
         self.committed.extend(flushed);
         self.terminal_appended = self

@@ -460,20 +460,14 @@ pub(crate) fn touch_path_force(path: &Path) -> io::Result<()> {
     let Some((home, _)) = managed_home(path) else {
         return Ok(());
     };
-    let _touch = crate::stall2_probe::Span::begin("index", "touch");
-    let connection = {
-        let _open = crate::stall2_probe::Span::begin("index", "open");
-        open_index(&home)?
-    };
+    let connection = open_index(&home)?;
     let updated_at_ms = modified_millis(path).unwrap_or_else(now_millis);
-    let update = crate::stall2_probe::Span::begin("index", "update");
     connection
         .execute(
             "UPDATE sessions SET updated_at_ms = ?1 WHERE path = ?2",
             params![updated_at_ms, path.to_string_lossy()],
         )
         .map_err(io::Error::other)?;
-    drop(update);
     Ok(())
 }
 

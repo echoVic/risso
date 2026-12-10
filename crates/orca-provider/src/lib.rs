@@ -331,7 +331,6 @@ fn start_streaming_with_output_budget(
     bounded_timeout: Option<Duration>,
     retry_budget: Option<http_client::RetryBudget>,
 ) -> ProviderStreamingCall {
-    let _launch = stall2_probe::Span::begin("provider", "worker.launch");
     let conversation = conversation.clone_for_provider_request();
     let config = config.clone();
     let worker_cancel = cancel.clone();
@@ -339,7 +338,6 @@ fn start_streaming_with_output_budget(
     let worker = match thread::Builder::new()
         .name("orca-provider-stream".to_string())
         .spawn(move || {
-            let _thread = stall2_probe::Span::begin("provider", "worker.thread");
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -441,9 +439,6 @@ async fn call_streaming_async_with_output_budget(
                         "mock",
                         format_args!("first.delta label={label}"),
                     );
-                    let _handoff = stall2_probe::Span::start(trace, "mock", "first.delta.handoff");
-                    on_step(step);
-                    return;
                 }
                 on_step(step);
             };
@@ -668,11 +663,7 @@ async fn call_streaming_async_with_output_budget(
             if let Some(delay_ms) = mock_stream_delay_ms(conversation) {
                 let started = ProviderStep::MessageDelta("Mock slow stream started.".to_string());
                 on_step(&started);
-                let hold = stall2_probe::Span::begin("mock", "hold.timer");
-                let completed_hold =
-                    sleep_with_cancel(Duration::from_millis(delay_ms), cancel).await;
-                drop(hold);
-                if !completed_hold {
+                if !sleep_with_cancel(Duration::from_millis(delay_ms), cancel).await {
                     return ProviderResponse {
                         steps: vec![started],
                         assistant_content: Some("Mock slow stream started.".to_string()),
@@ -683,7 +674,6 @@ async fn call_streaming_async_with_output_budget(
                 }
                 let completed =
                     ProviderStep::MessageDelta("Mock slow stream completed.".to_string());
-                let _handoff = stall2_probe::Span::begin("mock", "last.delta.handoff");
                 on_step(&completed);
                 return ProviderResponse {
                     steps: vec![started, completed],

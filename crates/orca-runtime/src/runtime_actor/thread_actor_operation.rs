@@ -4139,7 +4139,6 @@ impl ThreadActor {
                 expected_policy_epoch: settings.effective.policy_epoch,
             },
         };
-        let attach = crate::stall2_probe::Span::begin("surface", "queued_turn.attach");
         let followed = if let Some(sender) = &runtime_started.surface_observers {
             let surface = self.handle.surface();
             let surface::AttachResult::FreshAttached { attachment } =
@@ -4169,7 +4168,6 @@ impl ThreadActor {
         } else {
             None
         };
-        drop(attach);
         let origin = followed
             .as_ref()
             .map(|(_, attachment, _)| attachment.attachment_id.clone())
@@ -4177,7 +4175,6 @@ impl ThreadActor {
                 surface::SurfaceAttachmentId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
                     .expect("generated UUID is v7")
             });
-        let reservation = crate::stall2_probe::Span::begin("surface", "queued_turn.reserve");
         let reserved = match self.reserve_surface_operation(
             surface::SurfaceRequestId::new(),
             intent,
@@ -4190,7 +4187,6 @@ impl ThreadActor {
                 return Err(UNAVAILABLE);
             }
         };
-        drop(reservation);
         let operation_id = reserved.operation_id;
         if let Some((follows, attachment, subscription)) = followed {
             let (failure, terminal_failure) = mpsc::channel();
@@ -4221,7 +4217,6 @@ impl ThreadActor {
                 },
             );
         }
-        let preparation = crate::stall2_probe::Span::begin("surface", "queued_turn.prepare");
         let prepared = self
             .prepare_surface_admission_from(
                 &origin,
@@ -4235,7 +4230,6 @@ impl ThreadActor {
                 None => Ok(prepared),
                 Some(_) => Err(UNAVAILABLE),
             });
-        drop(preparation);
         let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
@@ -4252,7 +4246,6 @@ impl ThreadActor {
         };
         // A failed admission is repaired, or left to be retried, by the same
         // code that does so for a turn a client admits.
-        let _finish = crate::stall2_probe::Span::begin("surface", "queued_turn.commit_and_start");
         match self.finish_prepared_surface_admission(prepared, None)? {
             surface::MutationReply::Committed { .. } => self
                 .active
