@@ -1063,6 +1063,41 @@ fn export_keeps_tool_images() {
 }
 
 #[test]
+fn unchanged_thread_metadata_does_not_rewrite_the_transcript() {
+    use super::{ThreadMetadataPatch, ThreadStore};
+
+    crate::history::with_redirected_orca_home("metadata-no-op", |home| {
+        let mut writer = SessionWriter::start(home, "mock", None, "saved title").unwrap();
+        writer.enter_turn(orca_core::thread_identity::TurnId::new());
+        writer
+            .append_message(&Message::user("saved message".into()))
+            .unwrap();
+        let id = writer.session_id().unwrap();
+        let path = writer.path();
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        drop(file);
+        let title = read_session_meta(path).unwrap().title;
+
+        let summary = JsonlThreadStore::new()
+            .update_thread_metadata(
+                &id,
+                ThreadMetadataPatch {
+                    title: Some(title.clone()),
+                    clear_active_permission_profile: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(summary.title, title);
+        assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), modified);
+    });
+}
+
+#[test]
 fn rewriting_thread_meta_keeps_tool_images() {
     use super::{ThreadMetadataPatch, ThreadStore};
     crate::history::with_redirected_orca_home("tool-image-rewrite", |home| {

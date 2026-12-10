@@ -3071,12 +3071,18 @@ fn a_message_typed_before_a_resume_that_fails_follows_the_prompt_in_the_new_conv
 
 #[test]
 fn a_message_held_for_the_resumed_history_stays_in_view_and_in_order_while_the_prompt_runs() {
-    const SLOW_PROMPT: &str = "mock_stream_delay_ms 3000";
+    const HELD_PROMPT: &str = "mock_stream_release_marker release";
     let home = tempfile::tempdir().expect("temporary ORCA_HOME");
     let _recorded_in = record_a_conversation(home.path(), "pty resume seed");
     let cwd = tempfile::tempdir().expect("temporary workspace");
-    let mut process = PtyProcess::spawn_resumed(home.path(), cwd.path(), "latest", SLOW_PROMPT)
-        .expect("spawn resumed TUI in PTY");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    command
+        .current_dir(cwd.path())
+        .args(["--provider", "mock", "--cwd"])
+        .arg(cwd.path())
+        .args(["--resume", "latest", HELD_PROMPT]);
+    let mut process =
+        PtyProcess::spawn_command(command, home.path()).expect("spawn resumed TUI in PTY");
 
     let mut output = Vec::new();
     receive_until(
@@ -3091,37 +3097,24 @@ fn a_message_held_for_the_resumed_history_stays_in_view_and_in_order_while_the_p
         .write(b"\rA held\r")
         .expect("accept the workspace and send a message");
 
-    // The prompt's turn runs for three seconds, from its line on screen to the
-    // end of its text. `A` has to be listed in the runtime's queue all the
-    // while it runs, not once it has ended: it waits for that turn, in view.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let screen = reconstruct_screen(&output);
-        let ended = screen.contains("Mock slow stream completed.");
-        if screen.contains("mock_stream_delay_ms 3000")
-            && !ended
-            && screen.contains("Queued 1")
-            && screen.contains("A held")
-        {
-            assert_eq!(
-                screen.matches("A held").count(),
-                1,
-                "A is on screen once; reconstructed screen=\n{screen}"
-            );
-            break;
-        }
-        assert!(
-            !ended,
-            "A was not queued while the prompt's turn ran; reconstructed screen=\n{screen}"
-        );
-        assert!(
-            Instant::now() < deadline,
-            "the prompt's turn did not start; reconstructed screen=\n{screen}"
-        );
-        if let Some(chunk) = process.receive_output(Duration::from_millis(50)) {
-            output.extend_from_slice(&chunk);
-        }
-    }
+    // Keep the provider in flight until the terminal shows the held message
+    // behind the prompt.
+    let screen = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains(HELD_PROMPT)
+                && screen.contains("Esc interrupt")
+                && screen.contains("Queued 1")
+                && screen.contains("A held")
+        },
+        "the held message was not shown behind the running prompt",
+    );
+    assert_eq!(
+        screen.matches("A held").count(),
+        1,
+        "A is on screen once; reconstructed screen=\n{screen}"
+    );
 
     // `B` is typed during that turn, and a last message asks the mock for the
     // user messages it was given, which is how the order they ran in shows.
@@ -3131,11 +3124,20 @@ fn a_message_held_for_the_resumed_history_stays_in_view_and_in_order_while_the_p
     process
         .write(b"mock_history_echo\r")
         .expect("send the echo during the prompt's turn");
-
-    assert_screen_has_text(
+    let marker = cwd.path().join("release");
+    let mut released = false;
+    wait_for_screen(
         &process,
         &mut output,
-        "Mock history users: pty resume seed | mock_stream_delay_ms 3000 | A held | B typed | mock_history_echo",
+        |screen| {
+            if !released && screen.contains("Queued 3") {
+                std::fs::write(&marker, "").expect("release the prompt's mock stream");
+                released = true;
+            }
+            released && screen.contains(
+                "Mock history users: pty resume seed | mock_stream_release_marker release | A held | B typed | mock_history_echo",
+            )
+        },
         "the messages did not run in the order they were typed, after the prompt",
     );
     arm_idle_exit(&mut process, &mut output);
@@ -3812,7 +3814,7 @@ fn assert_screen_shows(process: &PtyProcess, output: &mut Vec<u8>, expected: &st
 fn wait_for_screen(
     process: &PtyProcess,
     output: &mut Vec<u8>,
-    matches: impl Fn(&str) -> bool,
+    mut matches: impl FnMut(&str) -> bool,
     failure: &str,
 ) -> String {
     let deadline = Instant::now() + Duration::from_secs(10);
