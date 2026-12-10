@@ -724,7 +724,7 @@ fn run_attempt(
     ) -> Result<(), Box<dyn Error>>,
 ) -> Result<ScenarioAudit, Box<dyn Error>> {
     let thread = host
-        .start_thread(config, &format!("Goal real API: {scenario}"))
+        .start_thread(config, format!("Goal real API: {scenario}"))
         .map_err(|error| fail(error.to_string()))?;
     let (session_id, goal_id) = create_goal(&thread, objective)?;
     let observer = Arc::new(RecordingObserver::default());

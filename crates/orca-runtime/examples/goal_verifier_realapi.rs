@@ -86,7 +86,7 @@ fn main() -> Result<(), Box<dyn Error>> {
                 return Err(error.into());
             }
         };
-        let verdict = output.failure.is_none().then(|| match output.result {
+        let verdict = output.failure.is_none().then_some(match output.result {
             GoalVerificationResult::Achieved { .. } => "achieved",
             GoalVerificationResult::NotAchieved { .. } => "not_achieved",
             GoalVerificationResult::Blocked { .. } => "blocked",
