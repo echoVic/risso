@@ -29,23 +29,31 @@ if ($TraceInstallerStartup) {
         [IO.File]::WriteAllText($Destination, $Source)
     }
 
-    function Invoke-StartupCase([string]$Name, [string]$Script, [string]$ProfilePath,
-        [switch]$Reduced, [switch]$DefaultInstallDir, [switch]$Legacy) {
+    function Invoke-StartupCase([string]$Name, [string]$Script,
+        [ValidateSet('Default', 'Unset', 'Isolated', 'IsolatedAndAllUsers', 'Runner')][string]$ModulePath = 'Default',
+        [switch]$Ordinary, [switch]$RunnerAnalysisCache, [switch]$ColdAnalysisCache,
+        [switch]$CheckArchiveCmdlets) {
         $cwd = Join-Path $traceRoot $Name
         $bin = Join-Path $cwd 'bin'
         $earlier = Join-Path $cwd 'earlier'
+        $profilePath = Join-Path $cwd 'profile'
         $null = [IO.Directory]::CreateDirectory($bin)
         $null = [IO.Directory]::CreateDirectory($earlier)
+        $null = [IO.Directory]::CreateDirectory($profilePath)
+
+        Write-Output "PS51 case $Name"
 
         $settings = [Diagnostics.ProcessStartInfo]::new()
         $settings.FileName = Join-Path $PSHOME 'powershell.exe'
         $settings.Arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $wrapper + '"'
+        $settings.Arguments += ' -AllUsersModules "' + $allUsersModules + '"'
+        if ($CheckArchiveCmdlets) { $settings.Arguments += ' -CheckArchiveCmdlets' }
         $settings.WorkingDirectory = $cwd
         $settings.UseShellExecute = $false
         $settings.RedirectStandardOutput = $true
         $settings.RedirectStandardError = $true
         $environment = $settings.EnvironmentVariables
-        if ($Reduced) {
+        if (-not $Ordinary) {
             $environment.Clear()
             # Node's Windows launcher fills these in from the parent when present.
             foreach ($key in 'HOMEDRIVE', 'HOMEPATH', 'LOGONSERVER', 'SYSTEMDRIVE', 'USERDOMAIN', 'USERNAME', 'WINDIR') {
@@ -57,31 +65,48 @@ if ($TraceInstallerStartup) {
             $environment['PATHEXT'] = '.COM;.EXE;.BAT;.CMD'
         }
         # Keep installer inputs controlled even when retaining the rest of the runner environment.
-        foreach ($key in 'RISSO_HOME', 'ORCA_HOME', 'RISSO_REPO', 'ORCA_REPO', 'ORCA_VERSION', 'INSTALL_DIR') {
+        foreach ($key in 'RISSO_HOME', 'ORCA_HOME', 'RISSO_REPO', 'ORCA_REPO', 'ORCA_VERSION') {
             $environment.Remove($key)
         }
-        $null = [IO.Directory]::CreateDirectory($ProfilePath)
-        $localAppData = $ProfilePath
-        $temp = $ProfilePath
-        if ($DefaultInstallDir) {
-            $localAppData = Join-Path $ProfilePath 'AppData\Local'
-            $temp = Join-Path $localAppData 'Temp'
-            $null = [IO.Directory]::CreateDirectory($temp)
-        }
-        $environment['USERPROFILE'] = $ProfilePath
-        $environment['LOCALAPPDATA'] = $localAppData
-        $environment['TEMP'] = $temp
-        $environment['TMP'] = $temp
-        if (-not $DefaultInstallDir) { $environment['INSTALL_DIR'] = $bin }
-        if ($Legacy) {
-            $environment['ORCA_VERSION'] = 'v0.5.34'
-        } else {
-            $environment['RISSO_VERSION'] = 'v0.6.0'
-        }
+        foreach ($key in 'USERPROFILE', 'LOCALAPPDATA', 'TEMP', 'TMP') { $environment[$key] = $profilePath }
+        $environment['INSTALL_DIR'] = $bin
+        $environment['RISSO_VERSION'] = 'v0.6.0'
         $environment['RISSO_TEST_INSTALLER'] = $Script
         $environment['RISSO_TEST_SERVER'] = 'http://127.0.0.1'
 
-        Write-Output "PS51 case $Name"
+        if ($ModulePath -eq 'Unset') {
+            $environment.Remove('PSModulePath')
+        } elseif ($ModulePath -in 'Isolated', 'IsolatedAndAllUsers') {
+            $environment['PSModulePath'] = Join-Path $profilePath 'Documents\WindowsPowerShell\Modules'
+            if ($ModulePath -eq 'IsolatedAndAllUsers') {
+                $environment['PSModulePath'] += ';' + $allUsersModules
+            }
+        } elseif ($ModulePath -eq 'Runner') {
+            if ([string]::IsNullOrWhiteSpace($env:PSModulePath)) {
+                Write-Output 'PS51 case skipped because PSModulePath is unavailable'
+                return
+            }
+            $environment['PSModulePath'] = $env:PSModulePath
+        }
+        if ($ColdAnalysisCache) {
+            $environment.Remove('PSModuleAnalysisCachePath')
+        } elseif ($Ordinary -or $RunnerAnalysisCache) {
+            # Use the cache for comparison without letting this child update the runner's copy.
+            $cachePath = $env:PSModuleAnalysisCachePath
+            if (-not [IO.File]::Exists($cachePath)) {
+                Write-Output 'PS51 case skipped because the runner module analysis cache is unavailable'
+                return
+            }
+            $cacheCopy = Join-Path $cwd 'ModuleAnalysisCache'
+            try {
+                [IO.File]::Copy($cachePath, $cacheCopy)
+            } catch {
+                Write-Output "PS51 cache copy error type=$($_.Exception.GetType().Name)"
+                return
+            }
+            $environment['PSModuleAnalysisCachePath'] = $cacheCopy
+        }
+
         $names = $environment.Keys | Where-Object { $_ -cmatch '^[a-zA-Z_][a-zA-Z0-9_()]*$' } | Sort-Object
         Write-Output ('PS51 environment names: ' + ($names -join ' '))
         $process = [Diagnostics.Process]::new()
@@ -92,7 +117,7 @@ if ($TraceInstallerStartup) {
             $started = $process.Start()
             $stdout = $process.StandardOutput.ReadToEndAsync()
             $null = $process.StandardError.ReadToEndAsync()
-            $finished = $process.WaitForExit(45000)
+            $finished = $process.WaitForExit(40000)
             if (-not $finished) {
                 $process.Kill()
                 $null = $process.WaitForExit(3000)
@@ -101,7 +126,8 @@ if ($TraceInstallerStartup) {
             if ($stdout.Wait(3000)) {
                 # Emit only probe records. Installer output and exception messages can contain paths.
                 $stdout.Result -split '\r?\n' | Where-Object {
-                    $_ -cmatch '^PS51 (wrapper|installer-start|statement|request-start|installer-error) ms=\d+( line=\d+ column=\d+)?( type=[a-zA-Z.]+)?$'
+                    $_ -cmatch '^PS51 (wrapper|installer-start|statement|request-start|cmdlets-ready|installer-error) ms=\d+( line=\d+ column=\d+)?( type=[a-zA-Z.]+)?$' -or
+                    $_ -cmatch '^PS51 module path includes AllUsers=(True|False)$'
                 }
             }
             if ($finished) {
@@ -120,8 +146,11 @@ if ($TraceInstallerStartup) {
     $traceRoot = Join-Path ([IO.Path]::GetTempPath()) ('risso-startup-probe-' + [guid]::NewGuid())
     try {
         $null = [IO.Directory]::CreateDirectory($traceRoot)
+        $allUsersModules = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'WindowsPowerShell\Modules'
         $wrapper = Join-Path $traceRoot 'startup-wrapper.ps1'
         $wrapperSource = @'
+param([string]$AllUsersModules, [switch]$CheckArchiveCmdlets)
+
 $traceClock = [Diagnostics.Stopwatch]::StartNew()
 [Console]::WriteLine('PS51 wrapper ms={0}', $traceClock.ElapsedMilliseconds)
 $ErrorActionPreference = 'Stop'
@@ -133,11 +162,30 @@ function Invoke-WebRequest {
     throw 'Startup probe reached the first request'
 }
 try {
-    [Console]::WriteLine('PS51 installer-start ms={0}', $traceClock.ElapsedMilliseconds)
-    & $env:RISSO_TEST_INSTALLER -NonInteractive
-    exit 2
+    [Console]::WriteLine('PS51 module path includes AllUsers={0}', $allUsersModules -in ($env:PSModulePath -split ';'))
+    try {
+        [Console]::WriteLine('PS51 installer-start ms={0}', $traceClock.ElapsedMilliseconds)
+        & $env:RISSO_TEST_INSTALLER -NonInteractive
+        exit 2
+    } catch {
+        if ($_.Exception.Message -ne 'Startup probe reached the first request') { throw }
+    }
+    if ($CheckArchiveCmdlets) {
+        $inputFile = [IO.Path]::Combine($env:TEMP, 'input.txt')
+        $archive = [IO.Path]::Combine($env:TEMP, 'test.zip')
+        $outputDir = [IO.Path]::Combine($env:TEMP, 'extracted')
+        $outputFile = [IO.Path]::Combine($outputDir, 'input.txt')
+        [IO.File]::WriteAllText($inputFile, 'archive fixture')
+        Compress-Archive -LiteralPath $inputFile -DestinationPath $archive
+        Expand-Archive -LiteralPath $archive -DestinationPath $outputDir
+        if ((Get-FileHash -LiteralPath $inputFile).Hash -ne (Get-FileHash -LiteralPath $outputFile).Hash) {
+            throw 'Archive verification failed'
+        }
+        $null = Get-Command -Name 'Microsoft.PowerShell.Utility\Invoke-WebRequest'
+        [Console]::WriteLine('PS51 cmdlets-ready ms={0}', $traceClock.ElapsedMilliseconds)
+    }
+    exit 0
 } catch {
-    if ($_.Exception.Message -eq 'Startup probe reached the first request') { exit 0 }
     [Console]::WriteLine(('PS51 installer-error ms={0} line={1} column={2} type={3}' -f $traceClock.ElapsedMilliseconds,
         $_.InvocationInfo.ScriptLineNumber, $_.InvocationInfo.OffsetInLine, $_.Exception.GetType().Name))
     exit 1
@@ -145,32 +193,18 @@ try {
 '@
         [IO.File]::WriteAllText($wrapper, $wrapperSource)
         $current = Join-Path $traceRoot 'current-install.ps1'
-        $legacy = Join-Path $traceRoot 'v0.5.34-install.ps1'
         Write-TracedInstaller ([IO.File]::ReadAllText($installer)) $current
-        $legacySource = (& git -C (Split-Path -Parent $installer) show 'v0.5.34:install.ps1' 2>$null) -join "`n"
-        if ($LASTEXITCODE -ne 0) { throw 'Cannot read v0.5.34 installer' }
-        Write-TracedInstaller $legacySource $legacy
 
-        Invoke-StartupCase 'current-reduced-control' $installer (Join-Path $traceRoot 'control-profile') -Reduced
-        foreach ($source in @(@{ Name = 'current'; Script = $current }, @{ Name = 'v0.5.34'; Script = $legacy })) {
-            $isLegacy = $source.Name -eq 'v0.5.34'
-            foreach ($mode in 'reduced', 'ordinary') {
-                $label = "$($source.Name)-$mode"
-                $profilePath = Join-Path $traceRoot "$label-profile"
-                $isReduced = $mode -eq 'reduced'
-                Invoke-StartupCase "$label-fresh" $source.Script $profilePath -Reduced:$isReduced -Legacy:$isLegacy
-                Invoke-StartupCase "$label-reused" $source.Script $profilePath -Reduced:$isReduced -Legacy:$isLegacy
-            }
-        }
-
-        # Also time the default locations that a first install and an Orca upgrade use.
-        $profilePath = Join-Path $traceRoot 'ordinary-default-profile'
-        Invoke-StartupCase 'current-ordinary-default-fresh' $current $profilePath -DefaultInstallDir
-        $null = [IO.Directory]::CreateDirectory((Join-Path $profilePath '.orca\windows-capabilities'))
-        $installDir = Join-Path $profilePath 'AppData\Local\Programs\Orca\bin'
-        $null = [IO.Directory]::CreateDirectory($installDir)
-        [IO.File]::WriteAllText((Join-Path $installDir 'orca.exe'), 'fixture')
-        Invoke-StartupCase 'current-ordinary-default-upgrade' $current $profilePath -DefaultInstallDir
+        Invoke-StartupCase 'reduced-default' $current
+        Invoke-StartupCase 'reduced-isolated-module-path' $current -ModulePath Isolated -CheckArchiveCmdlets
+        Invoke-StartupCase 'reduced-isolated-plus-all-users' $current -ModulePath IsolatedAndAllUsers
+        Invoke-StartupCase 'reduced-runner-module-path-only' $current -ModulePath Runner
+        Invoke-StartupCase 'reduced-runner-analysis-cache-only' $current -RunnerAnalysisCache
+        Invoke-StartupCase 'reduced-both-runner-variables' $current -ModulePath Runner -RunnerAnalysisCache
+        Invoke-StartupCase 'ordinary-runner-cache' $current -Ordinary
+        Invoke-StartupCase 'ordinary-cold-cache' $current -Ordinary -ColdAnalysisCache
+        Invoke-StartupCase 'ordinary-unset-module-path' $current -Ordinary -ModulePath Unset
+        Invoke-StartupCase 'reduced-default-repeat' $current
     } catch {
         Write-Output "PS51 probe setup error line=$($_.InvocationInfo.ScriptLineNumber) type=$($_.Exception.GetType().Name)"
     } finally {
