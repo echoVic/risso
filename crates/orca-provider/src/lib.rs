@@ -419,29 +419,6 @@ async fn call_streaming_async_with_output_budget(
 ) -> ProviderResponse {
     match kind {
         ProviderKind::Mock => {
-            let mut first_delta_trace = stall2_probe::enabled_trace().map(|trace| {
-                let label =
-                    stall2_probe::label(conversation.last_user_message().unwrap_or_default());
-                stall2_probe::write_mark(
-                    trace,
-                    "mock",
-                    format_args!("request.begin label={label}"),
-                );
-                (trace, label)
-            });
-            let mut on_step = |step: &ProviderStep| {
-                if let Some((trace, label)) = first_delta_trace
-                    && matches!(step, ProviderStep::MessageDelta(_))
-                {
-                    first_delta_trace = None;
-                    stall2_probe::write_mark(
-                        trace,
-                        "mock",
-                        format_args!("first.delta label={label}"),
-                    );
-                }
-                on_step(step);
-            };
             if let Some(budget) = retry_budget
                 && let Err(error) = budget.charge_send()
             {
@@ -3614,6 +3591,3 @@ mod tests {
         assert_eq!(budget.attempts(), 2);
     }
 }
-
-#[path = "../../../tests/support/stall2_probe.rs"]
-mod stall2_probe;

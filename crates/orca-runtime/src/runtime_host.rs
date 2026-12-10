@@ -18199,18 +18199,6 @@ impl ThreadActor {
         crate::prompt_queue::PromptQueueSnapshot,
         crate::prompt_queue::PromptQueueMutationError,
     > {
-        let add_trace = crate::stall2_probe::enabled_trace().and_then(|trace| {
-            let crate::prompt_queue::PromptQueueAction::Add { input } = &action else {
-                return None;
-            };
-            let label = crate::stall2_probe::label(&input.text);
-            crate::stall2_probe::write_mark(
-                trace,
-                "runtime",
-                format_args!("queue.add.begin label={label}"),
-            );
-            Some((trace, label))
-        });
         let before = self.prompt_queue.clone();
         let result = self
             .prompt_queue
@@ -18225,13 +18213,6 @@ impl ThreadActor {
             self.handle
                 .prompt_queue_updates
                 .send_replace(result.clone());
-        }
-        if let Some((trace, label)) = add_trace {
-            crate::stall2_probe::write_mark(
-                trace,
-                "runtime",
-                format_args!("queue.add.end label={label}"),
-            );
         }
         Ok(result)
     }
@@ -18716,15 +18697,6 @@ impl ThreadActor {
         let Some((prepared, item)) = self.prompt_queue.prepare_dispatch() else {
             return;
         };
-        let dispatch_trace = crate::stall2_probe::enabled_trace().map(|trace| {
-            let label = crate::stall2_probe::label(&item.input.text);
-            crate::stall2_probe::write_mark(
-                trace,
-                "runtime",
-                format_args!("queue.dispatch.begin label={label}"),
-            );
-            (trace, label)
-        });
         if let Err(error) = self.persist_prompt_queue(&prepared) {
             self.prompt_queue = before;
             if self.task_prompt_queue.is_some() {
@@ -18828,13 +18800,6 @@ impl ThreadActor {
                     .map(|started| started.map(|operation| operation.id()))
             }
         };
-        if let Some((trace, label)) = dispatch_trace {
-            crate::stall2_probe::write_mark(
-                trace,
-                "runtime",
-                format_args!("queue.dispatch.admission.return label={label}"),
-            );
-        }
         match start {
             Ok(Ok(operation_id)) => {
                 if let Some(accepted) = self

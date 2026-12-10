@@ -19,8 +19,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::stall2_probe;
-
 mod auto;
 mod index;
 mod jobs;
@@ -281,18 +279,13 @@ impl AutomaticMemoryWorker {
     }
 
     pub(crate) fn barrier(&self) {
-        stall2_probe::mark("memory", format_args!("barrier.enter"));
         let (sender, receiver) = mpsc::channel();
         if self
             .sender
             .send(AutomaticMemoryWorkerCommand::Barrier(sender))
             .is_ok()
         {
-            let received = receiver.recv_timeout(Duration::from_secs(5));
-            stall2_probe::mark(
-                "memory",
-                format_args!("barrier.return ack={}", received.is_ok()),
-            );
+            let _ = receiver.recv_timeout(Duration::from_secs(5));
         }
     }
 
@@ -335,15 +328,12 @@ fn automatic_memory_worker_loop(
         };
         match command {
             AutomaticMemoryWorkerCommand::Wake(work) => {
-                stall2_probe::mark("memory", format_args!("worker.wake.begin"));
                 scheduled_work = (!cancel.is_cancelled())
                     .then(|| drain_automatic_memory_jobs(&work, &cancel))
                     .flatten()
                     .map(|delay| (work, Instant::now() + delay));
-                stall2_probe::mark("memory", format_args!("worker.wake.end"));
             }
             AutomaticMemoryWorkerCommand::Barrier(sender) => {
-                stall2_probe::mark("memory", format_args!("worker.barrier.ack"));
                 let _ = sender.send(());
             }
             AutomaticMemoryWorkerCommand::Shutdown => break,
