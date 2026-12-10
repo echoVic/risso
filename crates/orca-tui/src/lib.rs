@@ -99,6 +99,8 @@ mod script_run;
 mod scrollback;
 mod selection;
 mod session_catalog;
+#[path = "../../../tests/support/stall3_probe.rs"]
+mod stall3_probe;
 
 mod session_picker_actions;
 mod setup_actions;

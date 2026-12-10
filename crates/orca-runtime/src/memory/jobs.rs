@@ -132,6 +132,7 @@ pub(crate) fn claim_next(
     extractor_model: &str,
     cancel: &CancelToken,
 ) -> Result<Option<ClaimedMemoryJob>, String> {
+    let _claim = crate::stall3_probe::Span::begin("memory", "job.claim");
     if cancel.is_cancelled() {
         return Ok(None);
     }
@@ -217,6 +218,7 @@ pub(crate) fn publish_and_commit(
     cancel: &CancelToken,
     publish: impl FnOnce() -> Result<usize, String>,
 ) -> Result<usize, String> {
+    let _commit = crate::stall3_probe::Span::begin("memory", "job.publish_and_commit");
     let lock_cancel = CancelToken::new();
     let Some(_lock) = super::acquire_memory_lock(&jobs_lock_path(project_root), &lock_cancel)?
     else {
@@ -288,6 +290,7 @@ fn update_claimed(
     claimed: &ClaimedMemoryJob,
     update: impl FnOnce(&mut MemoryExtractionJob, i64),
 ) -> Result<(), String> {
+    let _update = crate::stall3_probe::Span::begin("memory", "job.update_claimed");
     let cancel = CancelToken::new();
     let Some(_lock) = super::acquire_memory_lock(&jobs_lock_path(project_root), &cancel)? else {
         return Err("memory job lock acquisition was cancelled".to_string());
@@ -378,6 +381,7 @@ fn read_job(path: &Path) -> Result<MemoryExtractionJob, String> {
 }
 
 fn write_job(path: &Path, job: &MemoryExtractionJob) -> Result<(), String> {
+    let _write = crate::stall3_probe::Span::begin("memory", "job.write");
     let content = serde_json::to_vec_pretty(job)
         .map_err(|error| format!("failed to serialize memory job: {error}"))?;
     atomic_write(path, &content, AtomicWritePolicy::NoFollow)

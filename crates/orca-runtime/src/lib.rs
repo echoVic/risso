@@ -41,6 +41,8 @@ mod acp_stall_trace;
 pub mod controller;
 pub mod cost;
 pub mod pricing;
+#[path = "../../../tests/support/stall3_probe.rs"]
+mod stall3_probe;
 
 pub mod diagnostics;
 pub mod execution_broker;

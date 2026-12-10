@@ -142,6 +142,7 @@ pub(crate) fn run_tui_attached(
 }
 
 fn run_tui_backend(config: RunConfig, remote: Option<crate::acp_client::AttachOptions>) -> i32 {
+    let _run = crate::stall3_probe::Span::begin("tui", "run");
     // What is printed here may find the terminal gone, after a hangup: a
     // failed write is ignored rather than ending the exit in a panic.
     match run_tui_inner(config, remote) {
@@ -191,11 +192,13 @@ fn run_tui_inner(
         .map(|_| crate::termination_signals::hangup_takeover(event_tx.clone()));
     #[cfg(not(unix))]
     let termination_takeover = None;
+    let setup = crate::stall3_probe::Span::begin("tui", "terminal.setup");
     let pending_terminal_session = PendingTerminalSession::start(
         config.theme,
         config.terminal_notifications,
         termination_takeover,
     )?;
+    drop(setup);
     // The runtime reports some failures on stderr. While the screen is up,
     // such a line becomes a notice instead of being drawn over the frame.
     let mut stderr_capture = crate::stderr_capture::StderrCapture::start(event_tx.clone());
@@ -296,6 +299,7 @@ fn run_tui_inner(
     }
 
     let local_runtime = remote.is_none();
+    let startup = crate::stall3_probe::Span::begin("tui", "runtime.startup");
     let runtime = if let Some(remote) = remote {
         TuiAgentRuntime::spawn_acp(remote, workspace_root.clone(), action_rx, event_tx.clone())
     } else {
@@ -323,6 +327,7 @@ fn run_tui_inner(
             return pending_terminal_session.fail_after_agent_startup(error);
         }
     };
+    drop(startup);
     // A prompt given on the command line waits for first-run setup like
     // everything else the workspace runs. One given with a conversation
     // resumed at launch, which itself waits for setup, is submitted once that

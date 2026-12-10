@@ -1144,6 +1144,7 @@ impl ThreadStore for JsonlThreadStore {
         thread_id: &str,
         patch: ThreadMetadataPatch,
     ) -> io::Result<SessionSummary> {
+        let _metadata = crate::stall3_probe::Span::begin("transcript", "metadata.update");
         if patch.title.is_none()
             && patch.approval_mode.is_none()
             && patch.active_permission_profile.is_none()
@@ -1216,6 +1217,7 @@ impl ThreadStore for JsonlThreadStore {
         };
         drop(records);
         if rewrite {
+            let _rewrite = crate::stall3_probe::Span::begin("transcript", "metadata.rewrite");
             let mut replacement = Some(SessionRecord::Meta(updated));
             let records = iter_records(&path, HydrateImages::All)?
                 .require_metadata()

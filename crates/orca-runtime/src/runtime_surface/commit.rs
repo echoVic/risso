@@ -5140,7 +5140,42 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
             }
         };
 
-        let receipt = match self.ledger.append_complete_batch(batch) {
+        let append_result = {
+            let append = crate::stall3_probe::enabled_trace().map(|trace| {
+                let first = &batch.events.as_slice()[0].event;
+                let kind = match first {
+                    super::SurfaceEvent::Operation(patch) => match patch {
+                        super::OperationPatch::Requested { .. } => "requested",
+                        super::OperationPatch::Admitted { .. } => "admitted",
+                        super::OperationPatch::GenerationStarted { .. } => "generation_started",
+                        super::OperationPatch::InputBindingsResolved { .. } => "input_resolved",
+                        super::OperationPatch::AgentLoopTurnStarted { .. } => "loop_turn_started",
+                        super::OperationPatch::ModelRouteSelected { .. } => "model_route_selected",
+                        super::OperationPatch::GenerationStopped { .. } => "generation_stopped",
+                        _ => "operation_other",
+                    },
+                    super::SurfaceEvent::Assistant(_) => "assistant",
+                    super::SurfaceEvent::Item(_) => "item",
+                    super::SurfaceEvent::Task(_) => "task",
+                    super::SurfaceEvent::Session(_) => "session",
+                    _ => "other",
+                };
+                crate::stall3_probe::write_mark(
+                    trace,
+                    "surface",
+                    format_args!(
+                        "batch.kind first={kind} cursor={} events={}",
+                        batch.cursor_before.next_seq.get(),
+                        batch.event_count,
+                    ),
+                );
+                crate::stall3_probe::Span::start(trace, "surface", "batch.append")
+            });
+            let result = self.ledger.append_complete_batch(batch);
+            drop(append);
+            result
+        };
+        let receipt = match append_result {
             Ok(receipt) => {
                 self.next_sequence = batch.cursor_after.next_seq.get();
                 self.incomplete = Some(batch.clone());
@@ -5155,9 +5190,12 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
             }
             Err(error) => return Err(SurfaceCommitError::Ledger(error)),
         };
-        self.ledger
-            .checkpoint(&receipt)
-            .map_err(SurfaceCommitError::Ledger)?;
+        {
+            let _checkpoint = crate::stall3_probe::Span::begin("surface", "batch.checkpoint");
+            self.ledger
+                .checkpoint(&receipt)
+                .map_err(SurfaceCommitError::Ledger)?;
+        }
         let materialized = if projection_context.is_some() {
             self.materialize_projection(candidate)
         } else {

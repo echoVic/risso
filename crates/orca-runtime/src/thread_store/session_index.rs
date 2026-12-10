@@ -464,16 +464,27 @@ pub(crate) fn touch_path_force(path: &Path) -> io::Result<()> {
     let Some((home, _)) = managed_home(path) else {
         return Ok(());
     };
-    let connection = open_index(&home)?;
+    let _touch = crate::stall3_probe::Span::begin("index", "touch");
+    let connection = {
+        let _open = crate::stall3_probe::Span::begin("index", "open");
+        open_index(&home)?
+    };
     let updated_at_ms = modified_millis(path).unwrap_or_else(now_millis);
     let transaction = begin_index_write(&connection, &home)?;
+    let update = crate::stall3_probe::Span::begin("index", "update");
     transaction
         .execute(
             "UPDATE sessions SET updated_at_ms = ?1 WHERE path = ?2",
             params![updated_at_ms, path.to_string_lossy()],
         )
         .map_err(io::Error::other)?;
-    transaction.commit().map_err(io::Error::other)
+    drop(update);
+    commit_index_write(transaction, &home)?;
+    if let Some(trace) = crate::stall3_probe::enabled_trace() {
+        let _close = crate::stall3_probe::Span::start(trace, "index", "close");
+        drop(connection);
+    }
+    Ok(())
 }
 
 pub(crate) fn move_path(old_path: &Path, new_path: &Path, archived: bool) -> io::Result<()> {
@@ -628,8 +639,11 @@ fn begin_index_write<'a>(connection: &'a Connection, home: &Path) -> io::Result<
         // Check with the writer lock held. The WAL is bounded by the threshold
         // plus the bytes added by one transaction, even with concurrent touches.
         // A bulk rebuild may add more frames than a touch.
-        let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
-            .map_err(io::Error::other)?;
+        let transaction = {
+            let _lock = crate::stall3_probe::Span::begin("index", "writer_lock");
+            Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
+                .map_err(io::Error::other)?
+        };
         match fs::metadata(&wal) {
             Ok(metadata) if metadata.len() < WAL_CHECKPOINT_BYTES => return Ok(transaction),
             Ok(_) => {}
@@ -642,9 +656,28 @@ fn begin_index_write<'a>(connection: &'a Connection, home: &Path) -> io::Result<
         connection
             .busy_timeout(Duration::ZERO)
             .map_err(io::Error::other)?;
-        let checkpoint = connection.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
-            row.get::<_, bool>(0)
-        });
+        let checkpoint = {
+            let _checkpoint = crate::stall3_probe::Span::begin("index", "wal_checkpoint.truncate");
+            connection.query_row(
+                "PRAGMA main.wal_checkpoint(TRUNCATE)",
+                [],
+                |row| {
+                    let busy = row.get::<_, bool>(0)?;
+                    if let Some(trace) = crate::stall3_probe::enabled_trace() {
+                        let frames = row.get::<_, i64>(1)?;
+                        let backfilled = row.get::<_, i64>(2)?;
+                        crate::stall3_probe::write_mark(
+                            trace,
+                            "index",
+                            format_args!(
+                                "wal_checkpoint.result busy={busy} frames={frames} backfilled={backfilled}"
+                            ),
+                        );
+                    }
+                    Ok(busy)
+                },
+            )
+        };
         connection
             .busy_timeout(INDEX_BUSY_TIMEOUT)
             .map_err(io::Error::other)?;
@@ -862,9 +895,37 @@ fn write_index_summary(
     home: &Path,
     summary: &SessionSummary,
 ) -> io::Result<()> {
+    let _upsert = crate::stall3_probe::Span::begin("index", "upsert");
     let transaction = begin_index_write(connection, home)?;
     upsert_summary_with_connection(&transaction, summary)?;
-    transaction.commit().map_err(io::Error::other)
+    commit_index_write(transaction, home)
+}
+
+fn commit_index_write(transaction: Transaction<'_>, home: &Path) -> io::Result<()> {
+    let Some(trace) = crate::stall3_probe::enabled_trace() else {
+        return transaction.commit().map_err(io::Error::other);
+    };
+    let db = home.join(DATABASE_FILENAME);
+    let wal = db.with_extension("sqlite3-wal");
+    let state = || {
+        let main = fs::metadata(&db).ok().and_then(|meta| meta.modified().ok());
+        let wal = fs::metadata(&wal).map_or(0, |meta| meta.len());
+        (main, wal)
+    };
+    let (main_before, wal_before) = state();
+    let commit = crate::stall3_probe::Span::start(trace, "index", "wal_commit");
+    let result = transaction.commit().map_err(io::Error::other);
+    drop(commit);
+    let (main_after, wal_after) = state();
+    let main_mtime_changed = main_before != main_after;
+    crate::stall3_probe::write_mark(
+        trace,
+        "index",
+        format_args!(
+            "wal_commit.files wal_bytes={wal_before}->{wal_after} main_mtime_changed={main_mtime_changed}"
+        ),
+    );
+    result
 }
 
 fn upsert_summary_with_connection(

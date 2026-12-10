@@ -56,6 +56,9 @@ impl ExclusiveFileLock {
     }
 
     fn lock_open_file(path: &Path, file: File, mode: LockMode) -> Result<Self, PlatformError> {
+        let _lock = matches!(mode, LockMode::Blocking)
+            .then(|| crate::stall3_probe::Span::begin("file_lock", "blocking"))
+            .flatten();
         platform::lock(&file, path, mode)?;
         Ok(Self {
             file,
