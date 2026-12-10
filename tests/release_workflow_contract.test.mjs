@@ -36,22 +36,26 @@ test("release workflows check each built release binary for the migration fixtur
   assert.match(windowsWorkflow, /cargo build --release --locked\s+node scripts\/release\/check-migration-hook-absent\.mjs "target\/release\/risso\.exe"\s+& "\.\/target\/release\/risso\.exe" --version/,
     "the native Windows release build must check its binary before the smoke test");
   const directory = path.join(root, ".github", "workflows");
-  const releaseBuild = /^(?:run:\s+)?cargo(?:\.exe)?\s+(?:\+\S+\s+)?build\b.*\s--release(?:\s|$)/;
+  const inlineRun = /^(-\s+)?run:\s+(.*)$/;
+  const releaseBuild = /(?:^|[\s"'&])cargo(?:\.exe)?\s+(?:\+\S+\s+)?build\b.*\s--release(?=[\s"';&|]|$)/;
   const checkBinary = /^node\s+scripts\/release\/check-migration-hook-absent\.mjs\s+\S/;
   for (const file of readdirSync(directory).filter((file) => /\.ya?ml$/.test(file))) {
     const lines = readFileSync(path.join(directory, file), "utf8").split(/\r?\n/)
       .map((line, index) => ({ command: line.trim(), indent: line.length - line.trimStart().length, number: index + 1 }))
       .filter(({ command }) => command && !command.startsWith("#"));
     for (const [index, { command, indent, number }] of lines.entries()) {
-      if (!releaseBuild.test(command)) continue;
+      const inline = inlineRun.exec(command);
+      if (!releaseBuild.test(inline?.[2] ?? command)) continue;
       const next = lines[index + 1];
-      const run = lines[index + 2];
+      const nextRun = lines[index + 2];
       // A script checks the binary on its next command line. An inline
-      // build can instead use the next named step in the same job.
-      const checked = command.startsWith("run:")
-        ? next?.indent === indent - 2 && next.command.startsWith("- name:")
-          && run?.indent === indent && run.command.startsWith("run:")
-          && checkBinary.test(run.command.slice("run:".length).trimStart())
+      // build uses the next step in the same job.
+      const stepIndent = inline?.[1] ? indent : indent - 2;
+      const checked = inline
+        ? next?.indent === stepIndent
+          && (checkBinary.test(inlineRun.exec(next.command)?.[2] ?? "")
+            || (next.command.startsWith("- name:") && nextRun?.indent === stepIndent + 2
+              && checkBinary.test(inlineRun.exec(nextRun.command)?.[2] ?? "")))
         : next?.indent === indent && checkBinary.test(next.command);
       assert.ok(checked, `${file}:${number} must check the release binary immediately after building it`);
     }
