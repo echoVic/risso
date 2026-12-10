@@ -24,10 +24,56 @@ test("release uses npm trusted publishing instead of a long-lived token", () => 
 });
 
 test("GitHub Releases include the versioned release notes", () => {
+  const version = workflow.slice(workflow.indexOf("\n  version:"), workflow.indexOf("\n  build:"));
+  const build = workflow.slice(workflow.indexOf("\n  build:"), workflow.indexOf("\n  npm-trust:"));
   const release = workflow.slice(workflow.indexOf("\n  release:"), workflow.indexOf("\n  npm:"));
+  assert.match(version, /notes_path: \$\{\{ steps\.version\.outputs\.notes_path \}\}/);
+  assert.match(build, /needs: \[test, version\]/);
   assert.match(release, /uses: actions\/checkout@v5/);
-  assert.match(release, /body_path: docs\/releases\/\$\{\{ github\.ref_name \}\}\.md/);
+  assert.match(release, /body_path: \$\{\{ needs\.version\.outputs\.notes_path \}\}/);
   assert.match(release, /generate_release_notes: true/);
+});
+
+function runVersionStep(t, tag, files) {
+  const version = workflow.slice(workflow.indexOf("\n  version:"), workflow.indexOf("\n  build:"));
+  const script = version.match(/- id: version\n[\s\S]*?\n        run: \|\n([\s\S]+)$/)?.[1];
+  assert.ok(script, "the version job must contain its Bash step");
+  const cwd = mkdtempSync(path.join(os.tmpdir(), "release-version-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  writeFileSync(path.join(cwd, "Cargo.toml"), `version = "${tag.slice(1)}"\n`);
+  mkdirSync(path.join(cwd, "docs", "releases"), { recursive: true });
+  for (const file of files) {
+    writeFileSync(path.join(cwd, "docs", "releases", file), "# Release notes\n");
+  }
+  const output = path.join(cwd, "outputs");
+  writeFileSync(output, "");
+  const result = spawnSync("bash", ["--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script], {
+    cwd,
+    encoding: "utf8",
+    env: { ...process.env, GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: tag, GITHUB_OUTPUT: output },
+  });
+  assert.ifError(result.error);
+  return { ...result, outputs: readFileSync(output, "utf8") };
+}
+
+for (const [tag, files, expected] of [
+  ["v0.6.0", ["v0.6.0.md"], "v0.6.0.md"],
+  ["v0.6.0-rc.1", ["v0.6.0.md", "v0.6.0-rc.1.md"], "v0.6.0-rc.1.md"],
+  ["v0.6.0-rc.1", ["v0.6.0.md"], "v0.6.0.md"],
+]) {
+  test(`version resolves ${tag} release notes to ${expected}`, (t) => {
+    const result = runVersionStep(t, tag, files);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(result.outputs.split("\n").includes(`notes_path=docs/releases/${expected}`), result.outputs);
+  });
+}
+
+test("version rejects a release candidate without either notes file", (t) => {
+  const result = runVersionStep(t, "v0.6.0-rc.1", []);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /docs\/releases\/v0\.6\.0-rc\.1\.md/);
+  assert.match(result.stderr, /docs\/releases\/v0\.6\.0\.md/);
+  assert.equal(result.outputs, "");
 });
 
 test("npm trust is proven before any public asset exists", () => {

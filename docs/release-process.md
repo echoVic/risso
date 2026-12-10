@@ -155,6 +155,13 @@ git tag -a vX.Y.Z --cleanup=verbatim -F docs/releases/vX.Y.Z.md
 git push origin vX.Y.Z
 ```
 
+For a release candidate, use the base version's notes for the tag message.
+
+```sh
+git tag -a vX.Y.Z-rc.N --cleanup=verbatim -F docs/releases/vX.Y.Z.md
+git push origin vX.Y.Z-rc.N
+```
+
 **Never force-push `main`, delete a published tag, or recreate an existing
 tag.** Resolve the tag and remote target before creating it. If the intended
 version already exists or points elsewhere, stop and choose a new version.
@@ -163,10 +170,10 @@ version already exists or points elsewhere, stop and choose a new version.
 
 The `release.yml` workflow is the sole publisher. It triggers on the tag push
 and:
-1. Verifies the tagged SHA already passed the required `main` checks
+1. Verifies the tagged SHA already passed the required `main` checks. The `version` job also checks for `docs/releases/<tag>.md`, then `docs/releases/vX.Y.Z.md` for a prerelease. If both paths are missing, the workflow fails before building or publishing.
 2. Proves npm trusted publishing works for this workflow (`npm-trust`)
 3. Builds binaries for all six targets, including native Windows x64 and ARM64
-4. Creates a GitHub Release with `risso-<target>` and legacy `orca-<target>` archives and SHA-256 checksums. Unix targets use `.tar.gz` and Windows targets use `.zip`.
+4. Creates a GitHub Release and sets its body from the notes file selected by `version`, with GitHub-generated notes appended. This replaces the manual release-day body update. It attaches `risso-<target>` and legacy `orca-<target>` archives and SHA-256 checksums. Unix targets use `.tar.gz` and Windows targets use `.zip`.
 5. Stages, smoke-tests, and publishes the `@blade-ai/risso` platform builds, the main package, and the `@blade-ai/orca` bridge
 
 npm publishing uses trusted publishing (OIDC); there is no `NPM_TOKEN`

@@ -104,6 +104,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.version.outputs.version }}
+      notes_path: ${{ steps.version.outputs.notes_path }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -139,6 +140,20 @@ jobs:
           if [[ "$version" != "$cargo_version" ]]; then
             echo "Release version $version does not match Cargo.toml version $cargo_version" >&2
             exit 1
+          fi
+
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            tag_notes="docs/releases/${GITHUB_REF_NAME}.md"
+            base_notes="docs/releases/${GITHUB_REF_NAME%%-*}.md"
+            if [[ -f "$tag_notes" ]]; then
+              notes_path="$tag_notes"
+            elif [[ -f "$base_notes" ]]; then
+              notes_path="$base_notes"
+            else
+              echo "Release notes for $GITHUB_REF_NAME are missing. Expected $tag_notes or $base_notes." >&2
+              exit 1
+            fi
+            echo "notes_path=$notes_path" >> "$GITHUB_OUTPUT"
           fi
 
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -341,7 +356,7 @@ jobs:
           name: Risso ${{ github.ref_name }}
           prerelease: ${{ contains(github.ref_name, '-') }}
           make_latest: ${{ !contains(github.ref_name, '-') }}
-          body_path: docs/releases/${{ github.ref_name }}.md
+          body_path: ${{ needs.version.outputs.notes_path }}
           generate_release_notes: true
           files: dist/release/*
 
