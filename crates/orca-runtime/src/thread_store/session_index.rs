@@ -10,7 +10,9 @@ use chrono::{DateTime, Utc};
 use orca_core::thread_title_search::ThreadTitleSearch;
 use rusqlite::config::DbConfig;
 use rusqlite::functions::FunctionFlags;
-use rusqlite::{Connection, ErrorCode, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 
 use super::local::{
     collect_session_files, is_regular_history_file, orca_home, storage_identity_for_path,
@@ -22,6 +24,8 @@ pub(crate) const DATABASE_FILENAME: &str = "sessions-index.sqlite3";
 const SCHEMA_VERSION: i64 = 6;
 const RECENT_SEED_LIMIT: usize = 20;
 const SUMMARY_REFRESH_LIMIT: usize = 8;
+const INDEX_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
+const WAL_CHECKPOINT_BYTES: u64 = 1024 * 1024;
 
 static BACKFILLS: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 static RECENT_TOUCHES: OnceLock<Mutex<HashMap<PathBuf, Instant>>> = OnceLock::new();
@@ -197,10 +201,10 @@ fn list_page_filtered_with(
     cwd: Option<&str>,
     #[cfg(test)] after_backfill_flag: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<SessionSummaryPage> {
-    let mut connection = open_index(home)?;
-    seed_recent_if_empty(&mut connection, home, include_archived)?;
+    let connection = open_index(home)?;
+    seed_recent_if_empty(&connection, home, include_archived)?;
     let (mut refreshed, refresh_pending) =
-        refresh_cached_summaries(&mut connection, include_archived)?;
+        refresh_cached_summaries(&connection, home, include_archived)?;
     // The worker commits its rows and completion flag in the same transaction.
     // Read the flag first so an earlier view of the rows can never be reported
     // as complete if that transaction commits during the page read.
@@ -327,7 +331,7 @@ fn list_page_filtered_with(
 
         let removed: usize = stale_paths
             .iter()
-            .map(|path| remove_path_with_connection(&connection, path).unwrap_or(0))
+            .map(|path| remove_index_entry(&connection, home, path).unwrap_or(0))
             .sum();
         // Read on only when this window was full and had rows that are gone:
         // what is left of it now comes before the next window.
@@ -337,7 +341,7 @@ fn list_page_filtered_with(
         window += read - removed;
     }
     for summary in repaired_summaries {
-        let _ = upsert_summary_with_connection(&connection, &summary);
+        let _ = write_index_summary(&connection, home, &summary);
     }
 
     let has_more = sessions.len() > page_size;
@@ -352,7 +356,8 @@ fn list_page_filtered_with(
 }
 
 fn refresh_cached_summaries(
-    connection: &mut Connection,
+    connection: &Connection,
+    home: &Path,
     include_archived: bool,
 ) -> io::Result<(HashMap<PathBuf, SessionSummary>, bool)> {
     let has_outdated_rows = connection
@@ -369,9 +374,7 @@ fn refresh_cached_summaries(
 
     // Older summaries can lack a title or cwd the reader now understands.
     // Select and update a batch together so other pages pick up where it left off.
-    let transaction = connection
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(io::Error::other)?;
+    let transaction = begin_index_write(connection, home)?;
     let mut statement = transaction
         .prepare(
             "SELECT path, archived FROM sessions
@@ -429,7 +432,7 @@ pub(crate) fn upsert_meta(path: &Path, meta: &SessionMeta, archived: bool) -> io
     let summary = summarize_session_with_archive_flag(path, archived)
         .or_else(|_| summary_from_meta(path, meta.clone(), archived))?;
     let connection = open_index(&home)?;
-    upsert_summary_with_connection(&connection, &summary)
+    write_index_summary(&connection, &home, &summary)
 }
 
 pub(crate) fn upsert_summary(summary: &SessionSummary) -> io::Result<()> {
@@ -437,7 +440,7 @@ pub(crate) fn upsert_summary(summary: &SessionSummary) -> io::Result<()> {
         return Ok(());
     };
     let connection = open_index(&home)?;
-    upsert_summary_with_connection(&connection, summary)
+    write_index_summary(&connection, &home, summary)
 }
 
 pub(crate) fn touch_path(path: &Path) -> io::Result<()> {
@@ -463,13 +466,14 @@ pub(crate) fn touch_path_force(path: &Path) -> io::Result<()> {
     };
     let connection = open_index(&home)?;
     let updated_at_ms = modified_millis(path).unwrap_or_else(now_millis);
-    connection
+    let transaction = begin_index_write(&connection, &home)?;
+    transaction
         .execute(
             "UPDATE sessions SET updated_at_ms = ?1 WHERE path = ?2",
             params![updated_at_ms, path.to_string_lossy()],
         )
         .map_err(io::Error::other)?;
-    Ok(())
+    transaction.commit().map_err(io::Error::other)
 }
 
 pub(crate) fn move_path(old_path: &Path, new_path: &Path, archived: bool) -> io::Result<()> {
@@ -478,7 +482,8 @@ pub(crate) fn move_path(old_path: &Path, new_path: &Path, archived: bool) -> io:
         return Ok(());
     };
     let connection = open_index(&home)?;
-    connection
+    let transaction = begin_index_write(&connection, &home)?;
+    transaction
         .execute(
             "UPDATE sessions
              SET path = ?1, archived = ?2, updated_at_ms = ?3
@@ -491,7 +496,7 @@ pub(crate) fn move_path(old_path: &Path, new_path: &Path, archived: bool) -> io:
             ],
         )
         .map_err(io::Error::other)?;
-    Ok(())
+    transaction.commit().map_err(io::Error::other)
 }
 
 pub(crate) fn remove_path(path: &Path) -> io::Result<()> {
@@ -500,7 +505,7 @@ pub(crate) fn remove_path(path: &Path) -> io::Result<()> {
         return Ok(());
     };
     let connection = open_index(&home)?;
-    remove_path_with_connection(&connection, path).map(drop)
+    remove_index_entry(&connection, &home, path).map(drop)
 }
 
 fn clear_recent_touch(path: &Path) {
@@ -524,7 +529,8 @@ fn managed_home(path: &Path) -> Option<(PathBuf, bool)> {
 }
 
 pub(crate) fn find_path(session_id: &str, include_archived: bool) -> io::Result<Option<PathBuf>> {
-    let connection = open_index(&orca_home())?;
+    let home = orca_home();
+    let connection = open_index(&home)?;
     let path = connection
         .query_row(
             "SELECT path FROM sessions
@@ -544,7 +550,7 @@ pub(crate) fn find_path(session_id: &str, include_archived: bool) -> io::Result<
     if is_regular_history_file(&path) {
         return Ok(Some(path));
     }
-    remove_path_with_connection(&connection, &path)?;
+    remove_index_entry(&connection, &home, &path)?;
     Ok(None)
 }
 
@@ -607,15 +613,53 @@ fn is_corrupt_database(error: &rusqlite::Error) -> bool {
 
 fn open_and_initialize(path: &Path) -> rusqlite::Result<Connection> {
     let connection = Connection::open(path)?;
-    // The catalog is a cache. Short foreground connections leave their WAL
-    // frames for SQLite's normal auto-checkpoint instead of syncing the
-    // database and deleting its WAL on every last close.
+    // The first short connection after the last close rebuilds the WAL index
+    // with no backfilled frames. SQLite's default passive auto-checkpoint can
+    // then copy the same pages on each commit without restarting the log.
+    // Defer both kinds of checkpoint to the size check in begin_index_write.
     connection.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    connection.pragma_update(None, "wal_autocheckpoint", 0)?;
     initialize_index(connection)
 }
 
+fn begin_index_write<'a>(connection: &'a Connection, home: &Path) -> io::Result<Transaction<'a>> {
+    let wal = home.join(DATABASE_FILENAME).with_extension("sqlite3-wal");
+    loop {
+        // Check with the writer lock held. The WAL is bounded by the threshold
+        // plus the bytes added by one transaction, even with concurrent touches.
+        // A bulk rebuild may add more frames than a touch.
+        let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Immediate)
+            .map_err(io::Error::other)?;
+        match fs::metadata(&wal) {
+            Ok(metadata) if metadata.len() < WAL_CHECKPOINT_BYTES => return Ok(transaction),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(transaction),
+            Err(error) => return Err(error),
+        }
+        // TRUNCATE needs its own writer lock. If a reader pins the WAL or another
+        // writer is active, let a later cache update retry.
+        transaction.rollback().map_err(io::Error::other)?;
+        connection
+            .busy_timeout(Duration::ZERO)
+            .map_err(io::Error::other)?;
+        let checkpoint = connection.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| {
+            row.get::<_, bool>(0)
+        });
+        connection
+            .busy_timeout(INDEX_BUSY_TIMEOUT)
+            .map_err(io::Error::other)?;
+        let busy = checkpoint.map_err(io::Error::other)?;
+        if busy {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "session index WAL checkpoint is busy",
+            ));
+        }
+    }
+}
+
 pub(crate) fn initialize_index(mut connection: Connection) -> rusqlite::Result<Connection> {
-    connection.busy_timeout(Duration::from_secs(2))?;
+    connection.busy_timeout(INDEX_BUSY_TIMEOUT)?;
     connection.execute_batch(
         "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -699,7 +743,7 @@ fn initialize_sessions_table(connection: &Connection) -> rusqlite::Result<()> {
 }
 
 fn seed_recent_if_empty(
-    connection: &mut Connection,
+    connection: &Connection,
     home: &Path,
     include_archived: bool,
 ) -> io::Result<()> {
@@ -731,7 +775,7 @@ fn seed_recent_if_empty(
         .into_iter()
         .filter_map(|(path, archived)| summarize_session_with_archive_flag(&path, archived).ok())
         .collect::<Vec<_>>();
-    let transaction = connection.transaction().map_err(io::Error::other)?;
+    let transaction = begin_index_write(connection, home)?;
     for summary in summaries {
         upsert_summary_with_connection(&transaction, &summary)?;
     }
@@ -768,7 +812,7 @@ fn spawn_backfill_if_needed(home: PathBuf) {
 }
 
 pub(crate) fn backfill(home: &Path, follow_session_root_links: bool) -> io::Result<()> {
-    let mut connection = open_index(home)?;
+    let connection = open_index(home)?;
     let mut candidates = Vec::new();
     for (directory, archived) in [("sessions", false), ("archive", true)] {
         let root = home.join(directory);
@@ -788,7 +832,7 @@ pub(crate) fn backfill(home: &Path, follow_session_root_links: bool) -> io::Resu
         .into_iter()
         .filter_map(|(path, archived)| summarize_session_with_archive_flag(&path, archived).ok())
         .collect::<Vec<_>>();
-    let transaction = connection.transaction().map_err(io::Error::other)?;
+    let transaction = begin_index_write(&connection, home)?;
     for summary in summaries {
         upsert_summary_with_connection(&transaction, &summary)?;
     }
@@ -811,6 +855,16 @@ fn backfill_complete(connection: &Connection) -> io::Result<bool> {
         .optional()
         .map(|value| value.as_deref() == Some("1"))
         .map_err(io::Error::other)
+}
+
+fn write_index_summary(
+    connection: &Connection,
+    home: &Path,
+    summary: &SessionSummary,
+) -> io::Result<()> {
+    let transaction = begin_index_write(connection, home)?;
+    upsert_summary_with_connection(&transaction, summary)?;
+    transaction.commit().map_err(io::Error::other)
 }
 
 fn upsert_summary_with_connection(
@@ -861,6 +915,13 @@ fn upsert_summary_with_connection(
 }
 
 /// Drops the row of `path`, and says how many rows went.
+fn remove_index_entry(connection: &Connection, home: &Path, path: &Path) -> io::Result<usize> {
+    let transaction = begin_index_write(connection, home)?;
+    let removed = remove_path_with_connection(&transaction, path)?;
+    transaction.commit().map_err(io::Error::other)?;
+    Ok(removed)
+}
+
 fn remove_path_with_connection(connection: &Connection, path: &Path) -> io::Result<usize> {
     connection
         .execute(
@@ -1083,6 +1144,97 @@ mod tests {
             )
             .unwrap();
         assert_eq!(indexed_millis, 1_700_000_000_000);
+    }
+
+    #[test]
+    fn short_touches_bound_wal_without_checkpointing_each_commit() {
+        const TOUCHES: u64 = 2_000;
+        let home = tempfile::tempdir().unwrap();
+        let summary = write_legacy_session(home.path(), 0);
+        upsert_summary(&summary).unwrap();
+        let index = home.path().join(DATABASE_FILENAME);
+        let wal = index.with_extension("sqlite3-wal");
+        let mut previous = fs::read(&index).unwrap();
+        let mut database_writes = 0;
+        let mut largest_wal = 0;
+
+        for touch in 0..TOUCHES {
+            let modified = UNIX_EPOCH + Duration::from_secs(1_700_000_000 + touch);
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&summary.path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            touch_path_force(&summary.path).unwrap();
+            let current = fs::read(&index).unwrap();
+            database_writes += u64::from(current != previous);
+            previous = current;
+            largest_wal = largest_wal.max(fs::metadata(&wal).unwrap().len());
+        }
+
+        eprintln!(
+            "{TOUCHES} touches, peak WAL {largest_wal} bytes, {database_writes} main database writes"
+        );
+        // The WAL can overshoot the 1 MiB checkpoint threshold by one touch.
+        assert!(largest_wal <= 1_200_000, "WAL grew to {largest_wal} bytes");
+        assert!(
+            (1..=TOUCHES / 10).contains(&database_writes),
+            "{database_writes} of {TOUCHES} touches wrote the main database"
+        );
+        let connection = open_index(home.path()).unwrap();
+        let indexed_millis: u64 = connection
+            .query_row("SELECT updated_at_ms FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(indexed_millis, (1_700_000_000 + TOUCHES - 1) * 1_000);
+    }
+
+    #[test]
+    fn a_reader_pinning_the_index_wal_defers_touches_at_the_bound() {
+        let home = tempfile::tempdir().unwrap();
+        let summary = write_legacy_session(home.path(), 0);
+        upsert_summary(&summary).unwrap();
+        let wal = home
+            .path()
+            .join(DATABASE_FILENAME)
+            .with_extension("sqlite3-wal");
+        let mut reader = open_index(home.path()).unwrap();
+        let snapshot = reader.transaction().unwrap();
+        snapshot
+            .query_row("SELECT count(*) FROM sessions", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        let source = fs::OpenOptions::new()
+            .write(true)
+            .open(&summary.path)
+            .unwrap();
+        for touch in 0..250 {
+            if fs::metadata(&wal).unwrap().len() >= WAL_CHECKPOINT_BYTES {
+                break;
+            }
+            source
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + touch))
+                .unwrap();
+            touch_path_force(&summary.path).unwrap();
+        }
+        let pinned = fs::metadata(&wal).unwrap().len();
+        assert!(pinned >= WAL_CHECKPOINT_BYTES);
+        let modified = UNIX_EPOCH + Duration::from_secs(1_700_001_000);
+        source.set_modified(modified).unwrap();
+        assert_eq!(
+            touch_path_force(&summary.path).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(fs::metadata(&wal).unwrap().len(), pinned);
+
+        drop(snapshot);
+        touch_path_force(&summary.path).unwrap();
+        assert!(fs::metadata(&wal).unwrap().len() < WAL_CHECKPOINT_BYTES);
+        let indexed_millis: u64 = reader
+            .query_row("SELECT updated_at_ms FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(indexed_millis, 1_700_001_000_000);
     }
 
     #[test]

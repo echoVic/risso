@@ -3124,19 +3124,27 @@ fn a_message_held_for_the_resumed_history_stays_in_view_and_in_order_while_the_p
     process
         .write(b"mock_history_echo\r")
         .expect("send the echo during the prompt's turn");
-    let marker = cwd.path().join("release");
-    let mut released = false;
-    wait_for_screen(
+    let deadline = Instant::now() + Duration::from_secs(10);
+    wait_for_screen_until(
         &process,
         &mut output,
+        deadline,
         |screen| {
-            if !released && screen.contains("Queued 3") {
-                std::fs::write(&marker, "").expect("release the prompt's mock stream");
-                released = true;
-            }
-            released && screen.contains(
-                "Mock history users: pty resume seed | mock_stream_release_marker release | A held | B typed | mock_history_echo",
-            )
+            screen.contains(HELD_PROMPT)
+                && screen.contains("Esc interrupt")
+                && screen.contains("Queued 3")
+        },
+        "the three messages were not queued behind the running prompt",
+    );
+    std::fs::write(cwd.path().join("release"), "").expect("release the prompt's mock stream");
+    wait_for_screen_until(
+        &process,
+        &mut output,
+        deadline,
+        |screen| {
+            screen.contains(
+            "Mock history users: pty resume seed | mock_stream_release_marker release | A held | B typed | mock_history_echo",
+        )
         },
         "the messages did not run in the order they were typed, after the prompt",
     );
@@ -3814,10 +3822,25 @@ fn assert_screen_shows(process: &PtyProcess, output: &mut Vec<u8>, expected: &st
 fn wait_for_screen(
     process: &PtyProcess,
     output: &mut Vec<u8>,
-    mut matches: impl FnMut(&str) -> bool,
+    matches: impl Fn(&str) -> bool,
     failure: &str,
 ) -> String {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    wait_for_screen_until(
+        process,
+        output,
+        Instant::now() + Duration::from_secs(10),
+        matches,
+        failure,
+    )
+}
+
+fn wait_for_screen_until(
+    process: &PtyProcess,
+    output: &mut Vec<u8>,
+    deadline: Instant,
+    matches: impl Fn(&str) -> bool,
+    failure: &str,
+) -> String {
     loop {
         let screen = reconstruct_screen(output);
         if matches(&screen) {

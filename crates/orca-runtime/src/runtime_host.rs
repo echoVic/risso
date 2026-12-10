@@ -42449,6 +42449,96 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_surface_settings_do_not_rewrite_the_transcript() {
+        use orca_core::config::{ActivePermissionProfile, AdditionalWorkingDirectory};
+
+        let home = tempfile::tempdir().unwrap();
+        crate::history::with_test_orca_home(home.path(), |home| {
+            let mut writer =
+                crate::history::SessionWriter::start(home, "mock", None, "saved title").unwrap();
+            writer.enter_turn(TurnId::new());
+            writer
+                .append_message(&Message::user("saved message".into()))
+                .unwrap();
+            let id = writer.session_id().unwrap();
+            let path = writer.path().to_path_buf();
+            drop(writer);
+
+            let mut config = surface_test_config(home.to_path_buf(), HistoryMode::Record);
+            config.approval_mode = ApprovalMode::AutoEdit;
+            config.active_permission_profile = Some(ActivePermissionProfile {
+                id: "local-settings".into(),
+                extends: Some("workspace".into()),
+            });
+            config.runtime_workspace_roots = Some(vec![home.to_path_buf(), home.join("src")]);
+            config
+                .permission_rules
+                .rules
+                .push(orca_core::approval_rules::PermissionRule::new(
+                    "bash",
+                    "git status*",
+                    orca_core::approval_types::Decision::Allow,
+                ));
+            config.additional_working_directories = vec![AdditionalWorkingDirectory::new(
+                home.join("docs"),
+                "session",
+            )];
+            let mut settings = initial_surface_snapshot(
+                surface::SurfaceThreadId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap(),
+                surface::SurfaceIncarnation::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                    .unwrap(),
+                surface::ThreadOwnerEpoch::new(1),
+                surface::ThreadPersistence::RecordedCatalogued,
+                &config,
+                "saved title",
+                None,
+            )
+            .unwrap()
+            .settings
+            .effective;
+            settings.network_permissions.domains = vec![surface::SurfaceNetworkDomainPermission {
+                domain: surface::CanonicalDomainName::try_new("example.test").unwrap(),
+                access: surface::SurfaceNetworkDomainAccess::Deny,
+            }];
+
+            persist_surface_settings_metadata(&id, &settings).unwrap();
+            let meta = SessionStore::new().load_session(&id).unwrap().meta;
+            assert_eq!(meta.approval_mode, Some(config.approval_mode));
+            assert_eq!(
+                meta.active_permission_profile,
+                config.active_permission_profile
+            );
+            assert_eq!(
+                meta.runtime_workspace_roots,
+                config.runtime_workspace_roots.unwrap()
+            );
+            assert_eq!(meta.permission_rules, config.permission_rules);
+            assert_eq!(
+                meta.additional_working_directories,
+                config.additional_working_directories
+            );
+            assert_eq!(
+                meta.network_domain_permissions,
+                HashMap::from([(
+                    "example.test".into(),
+                    orca_core::config::PermissionProfileNetworkAccess::Deny
+                ),])
+            );
+
+            let before = fs::read(&path).unwrap();
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+                .unwrap();
+            let modified = file.metadata().unwrap().modified().unwrap();
+            drop(file);
+
+            persist_surface_settings_metadata(&id, &settings).unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+            assert_eq!(fs::read(&path).unwrap(), before);
+        });
+    }
+
+    #[test]
     fn startup_mode_preserves_legacy_metadata_without_typed_settings() {
         let cwd = tempfile::tempdir().unwrap();
         crate::history::with_redirected_orca_home("legacy-startup-mode", |_| {

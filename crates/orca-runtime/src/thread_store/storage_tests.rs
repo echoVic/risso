@@ -1098,6 +1098,45 @@ fn unchanged_thread_metadata_does_not_rewrite_the_transcript() {
 }
 
 #[test]
+fn unchanged_thread_metadata_does_not_load_image_blobs() {
+    use super::ThreadMetadataPatch;
+
+    crate::history::with_redirected_orca_home("metadata-no-op-assets", |home| {
+        let mut writer = SessionWriter::start(home, "mock", None, "image transcript").unwrap();
+        writer.enter_turn(TurnId::new());
+        writer.append_message(&image_message(1024)).unwrap();
+        let path = writer.path();
+        let id = writer.session_id().unwrap();
+        let title = read_session_meta(path).unwrap().title;
+        let before = fs::read(path).unwrap();
+        assets::remove_directory(path).unwrap();
+
+        let store = JsonlThreadStore::new();
+        store
+            .update_thread_metadata(
+                &id,
+                ThreadMetadataPatch {
+                    title: Some(title),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            store
+                .update_thread_metadata(
+                    &id,
+                    ThreadMetadataPatch {
+                        title: Some("renamed".into()),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(path).unwrap(), before);
+    });
+}
+
+#[test]
 fn rewriting_thread_meta_keeps_tool_images() {
     use super::{ThreadMetadataPatch, ThreadStore};
     crate::history::with_redirected_orca_home("tool-image-rewrite", |home| {

@@ -1166,7 +1166,7 @@ impl ThreadStore for JsonlThreadStore {
             )
         })?;
         let _lock = acquire_file_lock(&path)?;
-        let mut records = iter_records(&path, HydrateImages::All)?.require_metadata();
+        let mut records = iter_records(&path, HydrateImages::None)?.require_metadata();
         let current = loop {
             match records.next().transpose()? {
                 Some(SessionRecord::Meta(meta)) => break meta,
@@ -1206,8 +1206,8 @@ impl ThreadStore for JsonlThreadStore {
         if let Some(permissions) = patch.network_domain_permissions {
             updated.network_domain_permissions = permissions;
         }
-        // Validate the remaining records on a no-op too. A recoverable tail
-        // still needs the same repair a metadata rewrite has always made.
+        // Validate the remaining records and image manifests on a no-op.
+        // A recoverable tail still needs repair, which loads image blobs.
         let rewrite = updated != current || {
             for record in records.by_ref() {
                 record?;
