@@ -68,8 +68,9 @@ mod windows {
                 .output()
                 .unwrap();
             assert!(
-                output.status.success(),
-                "isolated PATH test failed: {}{}",
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "isolated PATH test failed or matched no tests: {}{}",
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr),
             );
@@ -194,7 +195,10 @@ mod windows {
             status.success() && printed,
             "npx with ConPTY: {status:?}, {output:?}"
         );
-        println!("npx --version with pipes and ConPTY: {version} ({npx:?})");
+        println!(
+            "npx --version with pipes and ConPTY: {version} ({npx:?}), extensionless shim present: {}",
+            npx.with_extension("").is_file()
+        );
     }
 
     #[test]

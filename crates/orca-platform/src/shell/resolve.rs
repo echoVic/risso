@@ -236,10 +236,12 @@ fn find_on_path(
 /// Resolve a Windows command name in PATH directory order. An explicit `.com`,
 /// `.exe`, `.bat`, or `.cmd` suffix is tried as-is. For a bare name or a name
 /// ending in another suffix (such as `pip3.12`), try those four launchable
-/// suffixes in PATHEXT order within each directory. Unlike cmd.exe, we do not
-/// launch through file associations. Extensionless POSIX shims are skipped.
-/// Callers supply the roots to exclude. Native launchers try their original
-/// CreateProcess-style lookup before using this fallback.
+/// suffixes in PATHEXT order within each directory. If all launchable
+/// candidates miss, try the original name in each directory. This keeps
+/// extensionless files such as npm's POSIX shims behind launchable candidates.
+/// This lookup searches native executable and batch suffixes, and callers
+/// supply the guard roots for both passes. Native launchers first run their
+/// original std-style lookup.
 pub(crate) fn find_windows_program_on_path(
     program: &OsStr,
     pathext: Option<&OsStr>,
@@ -253,6 +255,7 @@ pub(crate) fn find_windows_program_on_path(
     {
         return find_on_path(&[program], directories, guard_roots);
     }
+    let directories = directories.collect::<Vec<_>>();
     let candidates = pathext
         .and_then(OsStr::to_str)
         .unwrap_or(".COM;.EXE;.BAT;.CMD")
@@ -265,7 +268,8 @@ pub(crate) fn find_windows_program_on_path(
             name
         })
         .collect::<Vec<_>>();
-    find_on_path(&candidates, directories, guard_roots)
+    find_on_path(&candidates, directories.iter().cloned(), guard_roots)
+        .or_else(|| find_on_path(&[program], directories.into_iter(), guard_roots))
 }
 
 #[cfg(any(windows, test))]
@@ -628,21 +632,91 @@ mod path_lookup_tests {
         for directory in [&workspace, &first, &second] {
             std::fs::create_dir(directory).unwrap();
         }
-        std::fs::write(workspace.join("tool.exe"), b"workspace executable").unwrap();
-        std::fs::write(first.join("tool"), b"#!/bin/sh\nexit 0\n").unwrap();
-        std::fs::write(first.join("tool.cmd"), b"@exit /b 0\r\n").unwrap();
-        std::fs::write(second.join("tool.exe"), b"other executable").unwrap();
+        std::fs::write(workspace.join("npx.exe"), b"workspace executable").unwrap();
+        std::fs::write(first.join("npx"), b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(first.join("npx.cmd"), b"@exit /b 0\r\n").unwrap();
+        std::fs::write(second.join("npx.exe"), b"other executable").unwrap();
 
         let located = find_windows_program_on_path(
-            OsStr::new("tool"),
+            OsStr::new("npx"),
             Some(OsStr::new(".exe;.cmd")),
             [workspace.clone(), first.clone(), second].into_iter(),
             &[workspace],
         );
         assert_eq!(
             located,
-            Some(first.join("tool.cmd")),
+            Some(first.join("npx.cmd")),
             "Windows lookup must skip the POSIX shim and resolve the first eligible PATH directory"
+        );
+    }
+
+    #[test]
+    fn windows_path_falls_back_to_an_extensionless_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let expected = directory.path().join("tool");
+        std::fs::write(&expected, b"fixture").unwrap();
+        assert_eq!(
+            find_windows_program_on_path(
+                OsStr::new("tool"),
+                None,
+                [directory.path().to_owned()].into_iter(),
+                &[]
+            ),
+            Some(expected),
+            "an extensionless file must resolve when every suffixed candidate misses"
+        );
+    }
+
+    #[test]
+    fn windows_path_falls_back_to_a_name_with_another_suffix() {
+        let directory = tempfile::tempdir().unwrap();
+        let expected = directory.path().join("tool.v2");
+        std::fs::write(&expected, b"fixture").unwrap();
+        assert_eq!(
+            find_windows_program_on_path(
+                OsStr::new("tool.v2"),
+                None,
+                [directory.path().to_owned()].into_iter(),
+                &[]
+            ),
+            Some(expected),
+            "the resolver must preserve an as-written filename with an uncommon suffix"
+        );
+    }
+
+    #[test]
+    fn windows_path_prefers_a_later_executable_to_an_early_extensionless_file() {
+        let early = tempfile::tempdir().unwrap();
+        let late = tempfile::tempdir().unwrap();
+        std::fs::write(early.path().join("tool"), b"fixture").unwrap();
+        let expected = late.path().join("tool.exe");
+        std::fs::write(&expected, b"fixture").unwrap();
+        assert_eq!(
+            find_windows_program_on_path(
+                OsStr::new("tool"),
+                Some(OsStr::new(".exe")),
+                [early.path().to_owned(), late.path().to_owned()].into_iter(),
+                &[],
+            ),
+            Some(expected),
+            "an extensionless file must wait until the suffix search has exhausted PATH"
+        );
+    }
+
+    #[test]
+    fn windows_path_guards_the_as_written_fallback() {
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("tool"), b"fixture").unwrap();
+        let workspace = workspace.path().to_owned();
+        assert_eq!(
+            find_windows_program_on_path(
+                OsStr::new("tool"),
+                None,
+                [workspace.clone()].into_iter(),
+                &[workspace],
+            ),
+            None,
+            "the fallback must also exclude files under the guard roots"
         );
     }
 

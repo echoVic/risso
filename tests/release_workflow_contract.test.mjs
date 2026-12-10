@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -35,6 +35,27 @@ test("release workflows check each built release binary for the migration fixtur
     "every release matrix member must check its binary before packaging");
   assert.match(windowsWorkflow, /cargo build --release --locked\s+node scripts\/release\/check-migration-hook-absent\.mjs "target\/release\/risso\.exe"\s+& "\.\/target\/release\/risso\.exe" --version/,
     "the native Windows release build must check its binary before the smoke test");
+  const directory = path.join(root, ".github", "workflows");
+  const releaseBuild = /^(?:run:\s+)?cargo(?:\.exe)?\s+(?:\+\S+\s+)?build\b.*\s--release(?:\s|$)/;
+  const checkBinary = /^node\s+scripts\/release\/check-migration-hook-absent\.mjs\s+\S/;
+  for (const file of readdirSync(directory).filter((file) => /\.ya?ml$/.test(file))) {
+    const lines = readFileSync(path.join(directory, file), "utf8").split(/\r?\n/)
+      .map((line, index) => ({ command: line.trim(), indent: line.length - line.trimStart().length, number: index + 1 }))
+      .filter(({ command }) => command && !command.startsWith("#"));
+    for (const [index, { command, indent, number }] of lines.entries()) {
+      if (!releaseBuild.test(command)) continue;
+      const next = lines[index + 1];
+      const run = lines[index + 2];
+      // A script checks the binary on its next command line. An inline
+      // build can instead use the next named step in the same job.
+      const checked = command.startsWith("run:")
+        ? next?.indent === indent - 2 && next.command.startsWith("- name:")
+          && run?.indent === indent && run.command.startsWith("run:")
+          && checkBinary.test(run.command.slice("run:".length).trimStart())
+        : next?.indent === indent && checkBinary.test(next.command);
+      assert.ok(checked, `${file}:${number} must check the release binary immediately after building it`);
+    }
+  }
 });
 
 test("release uses npm trusted publishing instead of a long-lived token", () => {
@@ -200,8 +221,8 @@ test("Windows x64 CI runs the HTTP installer contract under Windows PowerShell 5
   assert.ok(x64, "Windows CI must define the native x64 job");
   assert.match(x64, /Verify installer downloads under Windows PowerShell 5\.1\s+shell: powershell\s+timeout-minutes: 30\s+run: node --test --test-skip-pattern "PowerShell download progress measurements" tests\/install_ps1_http_contract\.test\.mjs/,
     "Windows x64 must exercise the HTTP installer fixture in CI");
-  assert.match(x64, /Run the full Windows test suite[\s\S]+?Measure Windows PowerShell download progress\s+shell: powershell\s+continue-on-error: true\s+timeout-minutes: 7\s+run: node --test --test-name-pattern "PowerShell download progress measurements" tests\/install_ps1_http_contract\.test\.mjs/,
-    "download timing must run after the Windows contracts and remain diagnostic");
+  assert.match(x64, /Run the full Windows test suite[\s\S]+?Measure Windows PowerShell download progress\s+if: \$\{\{ !cancelled\(\) \}\}\s+shell: powershell\s+continue-on-error: true\s+timeout-minutes: 7\s+run: node --test --test-name-pattern "PowerShell download progress measurements" tests\/install_ps1_http_contract\.test\.mjs/,
+    "download timing must run after the Windows contracts even if an earlier step failed");
 });
 
 test("Windows CI and release dry-runs fail when a named Rust filter matches no tests", () => {

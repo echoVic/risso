@@ -146,6 +146,7 @@ jobs:
           cargo nextest run --test tui_pty_contract --locked --profile ci-serial --no-tests=pass --retries 0
           cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0 -E 'not (binary(=task_output_store) | binary(=subagent_recovery_contract) | binary(=subagent_contract) | binary(=session_server_contract) | test(/^acp::supervisor::tests::/))'
       - name: Measure Windows PowerShell download progress
+        if: ${{ !cancelled() }}
         shell: powershell
         continue-on-error: true
         timeout-minutes: 7
