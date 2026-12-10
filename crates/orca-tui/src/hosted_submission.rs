@@ -180,6 +180,10 @@ pub(crate) fn handle_hosted_submitted_turn(
     _pending_workflow_notifications: &bridge::PendingWorkflowNotifications,
     host: &RuntimeHostHandle,
 ) {
+    if let Some(trace) = stall2_probe::enabled_trace() {
+        let label = stall2_probe::label(submitted_turn.prompt());
+        stall2_probe::write_mark(trace, "tui", format_args!("submit label={label}"));
+    }
     let rejection_prompt = submitted_turn.rejection_prompt().map(str::to_string);
     let rejection_bindings = submitted_turn.rejection_bindings();
     let rejection_images = submitted_turn.rejection_images();
@@ -642,3 +646,6 @@ mod tests {
         host.shutdown().expect("runtime host shutdown");
     }
 }
+
+#[path = "../../../tests/support/stall2_probe.rs"]
+mod stall2_probe;

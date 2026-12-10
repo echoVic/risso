@@ -19,6 +19,7 @@ use brand_env::remove_brand_env;
 const PROMPT: &str = "typed TUI PTY submit";
 const ASSISTANT_SENTINEL: &str = "Mock runtime completed the headless harness contract.";
 const MIGRATION_BLOCKER_ROLE: &str = "RISSO_TEST_MIGRATION_BLOCKER";
+const STALL2_THRESHOLD_ENV: &str = "ORCA_TEST_STALL2_FAIL_AFTER_MS";
 
 #[cfg(debug_assertions)]
 #[test]
@@ -3069,14 +3070,90 @@ fn a_message_typed_before_a_resume_that_fails_follows_the_prompt_in_the_new_conv
     assert_eq!(status.code(), Some(130), "TUI exited with {status}");
 }
 
+struct Stall2Trace {
+    path: std::path::PathBuf,
+    file: File,
+}
+
+impl Stall2Trace {
+    fn new(home: &std::path::Path) -> Self {
+        let path = home.join("phase-trace-stall2.log");
+        let file = File::options()
+            .create_new(true)
+            .append(true)
+            .open(&path)
+            .expect("create stall2 trace");
+        Self { path, file }
+    }
+
+    fn mark(&self, event: std::fmt::Arguments<'_>) {
+        stall2_probe::write_mark(&self.file, "harness", event);
+    }
+}
+
+impl Drop for Stall2Trace {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            return;
+        }
+        let mut stderr = io::stderr().lock();
+        let contents = match std::fs::read_to_string(&self.path) {
+            Ok(contents) => contents,
+            Err(error) => {
+                let _ = writeln!(stderr, "risso-stall2-trace unavailable: {error}");
+                return;
+            }
+        };
+        let mut lines: Vec<_> = contents.lines().collect();
+        lines.sort_by_key(|line| {
+            line.split_once(' ')
+                .and_then(|(timestamp, _)| timestamp.parse::<u128>().ok())
+                .unwrap_or(u128::MAX)
+        });
+        let _ = writeln!(
+            stderr,
+            "risso-stall2-trace begin ({} marks, Unix microseconds)",
+            lines.len()
+        );
+        for line in lines {
+            let _ = writeln!(stderr, "risso-stall2-trace {line}");
+        }
+        let _ = writeln!(stderr, "risso-stall2-trace end");
+    }
+}
+
+fn mark_stall2(trace: Option<&Stall2Trace>, event: std::fmt::Arguments<'_>) {
+    if let Some(trace) = trace {
+        trace.mark(event);
+    }
+}
+
+fn stall2_slow_threshold() -> Duration {
+    std::env::var(STALL2_THRESHOLD_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(Duration::from_secs(8))
+}
+
 #[test]
 fn a_message_held_for_the_resumed_history_stays_in_view_and_in_order_while_the_prompt_runs() {
     const SLOW_PROMPT: &str = "mock_stream_delay_ms 3000";
     let home = tempfile::tempdir().expect("temporary ORCA_HOME");
-    let _recorded_in = record_a_conversation(home.path(), "pty resume seed");
+    let trace = Stall2Trace::new(home.path());
+    trace.mark(format_args!("test.begin"));
+    let _recorded_in =
+        record_a_conversation_with_trace(home.path(), "pty resume seed", Some(&trace));
     let cwd = tempfile::tempdir().expect("temporary workspace");
-    let mut process = PtyProcess::spawn_resumed(home.path(), cwd.path(), "latest", SLOW_PROMPT)
-        .expect("spawn resumed TUI in PTY");
+    let mut process = PtyProcess::spawn_with_history_and_model(
+        home.path(),
+        cwd.path(),
+        Some("latest"),
+        None,
+        SLOW_PROMPT,
+        Some(&trace),
+    )
+    .expect("spawn resumed TUI in PTY");
 
     let mut output = Vec::new();
     receive_until(
@@ -3090,6 +3167,7 @@ fn a_message_held_for_the_resumed_history_stays_in_view_and_in_order_while_the_p
     process
         .write(b"\rA held\r")
         .expect("accept the workspace and send a message");
+    trace.mark(format_args!("workspace.accept and held-A.write"));
 
     // The prompt's turn runs for three seconds, from its line on screen to the
     // end of its text. `A` has to be listed in the runtime's queue all the
@@ -3125,23 +3203,32 @@ fn a_message_held_for_the_resumed_history_stays_in_view_and_in_order_while_the_p
 
     // `B` is typed during that turn, and a last message asks the mock for the
     // user messages it was given, which is how the order they ran in shows.
+    trace.mark(format_args!("slow-prompt.visible and held-A.queued"));
     process
         .write(b"B typed\r")
         .expect("send a message during the prompt's turn");
     process
         .write(b"mock_history_echo\r")
         .expect("send the echo during the prompt's turn");
+    trace.mark(format_args!("typed-B and history-echo written"));
 
-    assert_screen_has_text(
+    let window = assert_screen_has_text_with_trace(
         &process,
         &mut output,
         "Mock history users: pty resume seed | mock_stream_delay_ms 3000 | A held | B typed | mock_history_echo",
         "the messages did not run in the order they were typed, after the prompt",
+        Some(&trace),
     );
     arm_idle_exit(&mut process, &mut output);
     let status = process.wait_for_exit(Duration::from_secs(5));
     process.close_io_and_join();
     assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+    trace.mark(format_args!("resume.exit"));
+    let threshold = stall2_slow_threshold();
+    assert!(
+        window < threshold,
+        "temporary stall2 probe intentionally failed: assertion window {window:?} reached the {threshold:?} capture threshold; nextest prints the timeline for failed tests"
+    );
 }
 
 #[test]
@@ -3230,11 +3317,22 @@ fn a_message_typed_before_a_conversation_that_cannot_be_resumed_is_not_held_for_
 /// Records a conversation of one message, `prompt`, from a workspace of its
 /// own that the run accepts first, and returns that workspace.
 fn record_a_conversation(home: &std::path::Path, prompt: &str) -> tempfile::TempDir {
+    record_a_conversation_with_trace(home, prompt, None)
+}
+
+fn record_a_conversation_with_trace(
+    home: &std::path::Path,
+    prompt: &str,
+    trace: Option<&Stall2Trace>,
+) -> tempfile::TempDir {
+    mark_stall2(trace, format_args!("seed.begin"));
     let cwd = tempfile::tempdir().expect("temporary workspace");
     let mut process =
-        PtyProcess::spawn_with_prompt(home, cwd.path(), prompt).expect("spawn TUI in PTY");
+        PtyProcess::spawn_with_history_and_model(home, cwd.path(), None, None, prompt, trace)
+            .expect("spawn TUI in PTY");
     let mut output = Vec::new();
     accept_new_workspace(&mut process, &mut output);
+    mark_stall2(trace, format_args!("seed.workspace.accepted"));
     receive_until(
         &process,
         &mut output,
@@ -3242,10 +3340,12 @@ fn record_a_conversation(home: &std::path::Path, prompt: &str) -> tempfile::Temp
         Duration::from_secs(10),
         "the conversation to resume did not complete",
     );
+    mark_stall2(trace, format_args!("seed.answer.visible"));
     arm_idle_exit(&mut process, &mut output);
     let status = process.wait_for_exit(Duration::from_secs(5));
     process.close_io_and_join();
     assert_eq!(status.code(), Some(130), "TUI exited with {status}");
+    mark_stall2(trace, format_args!("seed.exit"));
     cwd
 }
 
@@ -3841,13 +3941,37 @@ fn assert_screen_has_text(
     expected: &str,
     failure: &str,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    assert_screen_has_text_with_trace(process, output, expected, failure, None);
+}
+
+fn assert_screen_has_text_with_trace(
+    process: &PtyProcess,
+    output: &mut Vec<u8>,
+    expected: &str,
+    failure: &str,
+    trace: Option<&Stall2Trace>,
+) -> Duration {
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(10);
+    mark_stall2(trace, format_args!("assert_screen_has_text.begin"));
     loop {
         if reconstruct_screen(output).contains(expected) {
-            return;
+            let elapsed = start.elapsed();
+            mark_stall2(
+                trace,
+                format_args!("history-echo.visible window_us={}", elapsed.as_micros()),
+            );
+            return elapsed;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            mark_stall2(
+                trace,
+                format_args!(
+                    "assert_screen_has_text.expire window_us={}",
+                    start.elapsed().as_micros()
+                ),
+            );
             panic!(
                 "{failure}; reconstructed screen=\n{}",
                 reconstruct_screen(output)
@@ -5525,7 +5649,7 @@ impl PtyProcess {
         cwd: &std::path::Path,
         prompt: &str,
     ) -> io::Result<Self> {
-        Self::spawn_with_history_and_model(home, cwd, None, None, prompt)
+        Self::spawn_with_history_and_model(home, cwd, None, None, prompt, None)
     }
 
     fn spawn_with_model_and_prompt(
@@ -5534,7 +5658,7 @@ impl PtyProcess {
         model: &str,
         prompt: &str,
     ) -> io::Result<Self> {
-        Self::spawn_with_history_and_model(home, cwd, None, Some(model), prompt)
+        Self::spawn_with_history_and_model(home, cwd, None, Some(model), prompt, None)
     }
 
     fn spawn_resumed(
@@ -5543,7 +5667,7 @@ impl PtyProcess {
         selector: &str,
         prompt: &str,
     ) -> io::Result<Self> {
-        Self::spawn_with_history(home, cwd, Some(selector), prompt)
+        Self::spawn_with_history_and_model(home, cwd, Some(selector), None, prompt, None)
     }
 
     /// `orca --resume selector` in `cwd` with no prompt.
@@ -5558,21 +5682,13 @@ impl PtyProcess {
         Self::spawn_command(command, home)
     }
 
-    fn spawn_with_history(
-        home: &std::path::Path,
-        cwd: &std::path::Path,
-        resume: Option<&str>,
-        prompt: &str,
-    ) -> io::Result<Self> {
-        Self::spawn_with_history_and_model(home, cwd, resume, None, prompt)
-    }
-
     fn spawn_with_history_and_model(
         home: &std::path::Path,
         cwd: &std::path::Path,
         resume: Option<&str>,
         model: Option<&str>,
         prompt: &str,
+        trace: Option<&Stall2Trace>,
     ) -> io::Result<Self> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
         command.args(["--provider", "mock", "--cwd"]).arg(cwd);
@@ -5583,7 +5699,7 @@ impl PtyProcess {
             command.args(["--resume", selector]);
         }
         command.arg(prompt);
-        Self::spawn_command(command, home)
+        Self::spawn_with_home(command, Some(home), None, trace)
     }
 
     /// `orca` in `cwd` with no prompt, as a user opens it.
@@ -5595,20 +5711,21 @@ impl PtyProcess {
 
     /// Runs `command` on a terminal of its own, with `home` as its ORCA_HOME.
     fn spawn_command(command: Command, home: &std::path::Path) -> io::Result<Self> {
-        Self::spawn_with_home(command, Some(home), None)
+        Self::spawn_with_home(command, Some(home), None, None)
     }
 
     fn spawn_account_home_command(
         command: Command,
         account_home: &std::path::Path,
     ) -> io::Result<Self> {
-        Self::spawn_with_home(command, None, Some(account_home))
+        Self::spawn_with_home(command, None, Some(account_home), None)
     }
 
     fn spawn_with_home(
         mut command: Command,
         home_override: Option<&std::path::Path>,
         account_home: Option<&std::path::Path>,
+        trace: Option<&Stall2Trace>,
     ) -> io::Result<Self> {
         remove_brand_env(&mut command);
         let (master, slave) = open_pty(120, 40)?;
@@ -5629,6 +5746,11 @@ impl PtyProcess {
                 .env_remove("ORCA_HOME")
                 .env_remove("CARGO_MANIFEST_DIR");
         }
+        if let Some(trace) = trace {
+            command.env(stall2_probe::TRACE_ENV, &trace.path);
+            command.env_remove(STALL2_THRESHOLD_ENV);
+            trace.mark(format_args!("child.spawn.begin"));
+        }
         let child = command
             .env_remove("RISSO_HOME")
             .env_remove("RISSO_INVOKED_AS")
@@ -5640,6 +5762,10 @@ impl PtyProcess {
             .stdout(Stdio::from(File::from(stdout)))
             .stderr(Stdio::from(File::from(stderr)))
             .spawn()?;
+        mark_stall2(
+            trace,
+            format_args!("child.spawn.return child={}", child.id()),
+        );
 
         let (output_tx, output_rx) = mpsc::channel();
         let stop_reading = Arc::new(AtomicBool::new(false));
@@ -6479,3 +6605,6 @@ fn tui_quitting_from_an_agent_says_mains_alarm_pauses() {
     );
     assert_exit_alarm_pause_notice(&mut process, &mut output, &id);
 }
+
+#[path = "support/stall2_probe.rs"]
+mod stall2_probe;
