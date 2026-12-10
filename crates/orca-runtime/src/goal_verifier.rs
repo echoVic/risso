@@ -4,17 +4,19 @@ use orca_core::cancel::CancelToken;
 use orca_core::config::ProviderKind;
 use orca_core::conversation::Conversation;
 use orca_core::goal_runtime::{
-    EvidenceItem, GoalGap, GoalRequestedState, GoalState, GoalUpdateIntent, GoalUsage,
-    GoalVerificationResult,
+    BlockerKind, BlockerSummary, EvidenceItem, EvidenceKind, GoalGap, GoalRequestedState,
+    GoalState, GoalUpdateIntent, GoalUsage, GoalVerificationResult,
 };
-use orca_core::provider_types::ProviderStep;
+use orca_core::provider_types::{ProviderResponse, ProviderStep};
+use orca_platform::fs::{AtomicWritePolicy, atomic_write_private};
 use orca_provider::ProviderConfig;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 const MAX_EVIDENCE_ITEMS: usize = 32;
 const MAX_EVIDENCE_SUMMARY_CHARS: usize = 2_000;
 const MAX_VERIFIER_INPUT_CHARS: usize = 24_000;
+const INVALID_VERDICT_MESSAGE: &str = "The goal verifier did not return a usable verdict. Review the goal and resume it to try again.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum GoalVerifierError {
@@ -108,6 +110,18 @@ impl GoalVerificationRequest {
 pub struct GoalVerifierOutput {
     pub result: GoalVerificationResult,
     pub usage: GoalUsage,
+    pub failure: Option<GoalVerifierFailure>,
+    pub provider_retried: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalVerifierFailure {
+    Cancelled,
+    Provider,
+    MissingReply,
+    UnexpectedToolCall,
+    InvalidReply,
 }
 
 pub trait GoalVerifier: Send + Sync {
@@ -188,6 +202,8 @@ impl GoalVerifier for DeterministicGoalVerifier {
         Ok(GoalVerifierOutput {
             result,
             usage: GoalUsage::default(),
+            failure: None,
+            provider_retried: false,
         })
     }
 }
@@ -223,7 +239,7 @@ impl GoalVerifier for DeepSeekGoalVerifier {
         conversation.add_system(
             "You are a Goal terminal verifier. Return only one JSON object matching this closed schema: "
                 .to_string()
-                + "{\"outcome\":\"achieved\",\"evidence\":[{\"kind\":\"test|file|command|observation|external\",\"summary\":\"...\",\"target\":\"optional\"}]} or {\"outcome\":\"not_achieved\",\"gaps\":[{\"summary\":\"...\",\"fingerprint\":\"...\",\"model_fixable\":true}]} or {\"outcome\":\"blocked\",\"blocker\":{\"kind\":\"user_decision|missing_authority|external_state|environment_contradiction|unverifiable_requirement\",\"summary\":\"...\",\"fingerprint\":\"...\",\"evidence\":[]}} or {\"outcome\":\"indeterminate\",\"message\":\"...\"}."
+                + "{\"outcome\":\"achieved\",\"evidence\":[{\"kind\":\"test|file|command|observation|external\",\"summary\":\"...\",\"target\":\"optional\"}]} or {\"outcome\":\"not_achieved\",\"gaps\":[{\"summary\":\"...\",\"fingerprint\":\"...\",\"model_fixable\":true}]} or {\"outcome\":\"blocked\",\"blocker\":{\"kind\":\"user_decision|missing_authority|external_state|environment_contradiction|unverifiable_requirement\",\"summary\":\"...\",\"fingerprint\":\"...\",\"evidence\":[]}} or {\"outcome\":\"indeterminate\",\"message\":\"...\"}. You have no tools and cannot run commands or read files. Judge only from the JSON you are given, and reply with the JSON object and nothing else."
         );
         conversation.add_user(
             serde_json::to_string(&json!({
@@ -240,57 +256,190 @@ impl GoalVerifier for DeepSeekGoalVerifier {
 
         let mut provider_config = self.provider_config.clone();
         provider_config.tools_override = Some(Vec::new());
+        let mut provider_retried = false;
         let response = orca_provider::call_streaming(
             ProviderKind::DeepSeek,
             &conversation,
             &provider_config,
             &self.cancel,
-            &mut |_| {},
+            &mut |step| provider_retried |= matches!(step, ProviderStep::Retry(None)),
         );
-        let usage = response
-            .usage
-            .map_or_else(GoalUsage::default, |usage| GoalUsage {
-                cache_tokens: usage.cache_tokens as i64,
-                verifier_tokens: usage.input_tokens.saturating_add(usage.output_tokens) as i64,
-                ..GoalUsage::default()
-            });
-        if self.cancel.is_cancelled() {
-            return Err(GoalVerifierError::Indeterminate(
-                "verifier cancelled during provider request".to_string(),
-            ));
+        Ok(classify_reply(
+            response,
+            self.cancel.is_cancelled(),
+            provider_retried,
+        ))
+    }
+}
+
+fn classify_reply(
+    response: ProviderResponse,
+    cancelled: bool,
+    provider_retried: bool,
+) -> GoalVerifierOutput {
+    let usage = response
+        .usage
+        .map_or_else(GoalUsage::default, |usage| GoalUsage {
+            cache_tokens: i64::try_from(usage.cache_tokens).unwrap_or(i64::MAX),
+            verifier_tokens: i64::try_from(usage.input_tokens.saturating_add(usage.output_tokens))
+                .unwrap_or(i64::MAX),
+            ..GoalUsage::default()
+        });
+    let content = response.assistant_content.as_deref().unwrap_or_default();
+    let result = if cancelled {
+        Err((
+            GoalVerifierFailure::Cancelled,
+            "The goal verification was cancelled. Resume the goal to try again.",
+            None,
+        ))
+    } else if response
+        .steps
+        .iter()
+        .any(|step| matches!(step, ProviderStep::Error(_)))
+    {
+        Err((
+            GoalVerifierFailure::Provider,
+            "The goal verifier's provider request failed. Check your connection and provider settings, then resume the goal.",
+            None,
+        ))
+    } else if !response.tool_calls.is_empty()
+        || response
+            .steps
+            .iter()
+            .any(|step| matches!(step, ProviderStep::ToolCall(_)))
+    {
+        Err((
+            GoalVerifierFailure::UnexpectedToolCall,
+            INVALID_VERDICT_MESSAGE,
+            None,
+        ))
+    } else if content.trim().is_empty() {
+        Err((
+            GoalVerifierFailure::MissingReply,
+            INVALID_VERDICT_MESSAGE,
+            None,
+        ))
+    } else {
+        parse_deepseek_verifier_response(content).map_err(|error| {
+            (
+                GoalVerifierFailure::InvalidReply,
+                INVALID_VERDICT_MESSAGE,
+                Some(error),
+            )
+        })
+    };
+    let (result, failure) = match result {
+        Ok(result) => (result, None),
+        Err((failure, message, error)) => {
+            if matches!(
+                failure,
+                GoalVerifierFailure::InvalidReply
+                    | GoalVerifierFailure::MissingReply
+                    | GoalVerifierFailure::UnexpectedToolCall
+            ) {
+                save_rejected_reply(failure, error.as_ref(), content, &usage);
+            }
+            (
+                GoalVerificationResult::Indeterminate {
+                    message: message.into(),
+                },
+                Some(failure),
+            )
         }
-        if let Some(error) = response.steps.iter().find_map(|step| match step {
-            ProviderStep::Error(error) => Some(error.clone()),
-            _ => None,
-        }) {
-            return Err(GoalVerifierError::Indeterminate(error.message));
-        }
-        let content = response
-            .assistant_content
-            .filter(|content| !content.trim().is_empty())
-            .ok_or_else(|| {
-                GoalVerifierError::Indeterminate("verifier returned no JSON".to_string())
-            })?;
-        let result = parse_deepseek_verifier_response(&content)?;
-        Ok(GoalVerifierOutput { result, usage })
+    };
+    GoalVerifierOutput {
+        result,
+        usage,
+        failure,
+        provider_retried,
+    }
+}
+
+// A reply can repeat private goal evidence, commands or paths. Keep one bounded
+// diagnostic under the product home with the same owner-only policy as auth.json.
+fn save_rejected_reply(
+    failure: GoalVerifierFailure,
+    error: Option<&GoalVerifierError>,
+    reply: &str,
+    usage: &GoalUsage,
+) {
+    let Some(home) = orca_core::home::orca_home() else {
+        return;
+    };
+    let excerpt = |text: &str| {
+        orca_core::redaction::redact_sensitive_text(text)
+            .chars()
+            .take(512)
+            .collect::<String>()
+    };
+    let diagnostic = json!({
+        "timestamp": chrono::Utc::now().to_rfc3339(),
+        "failure": failure,
+        "error": error.map(|error| excerpt(&error.to_string())),
+        "reply": excerpt(reply),
+        "usage": usage,
+    });
+    if let Err(error) = atomic_write_private(
+        &home.join("goal-verifier-rejected-reply.json"),
+        diagnostic.to_string().as_bytes(),
+        AtomicWritePolicy::NoFollow,
+    ) {
+        tracing::warn!(%error, "could not save the rejected Goal verifier reply");
     }
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 enum DeepSeekVerifierResponse {
-    Achieved {
-        evidence: Vec<EvidenceItem>,
-    },
-    NotAchieved {
-        gaps: Vec<GoalGap>,
-    },
-    Blocked {
-        blocker: orca_core::goal_runtime::BlockerSummary,
-    },
-    Indeterminate {
-        message: String,
-    },
+    Achieved { evidence: Vec<VerifierEvidence> },
+    NotAchieved { gaps: Vec<VerifierGap> },
+    Blocked { blocker: VerifierBlocker },
+    Indeterminate { message: String },
+}
+
+// Keep the model's wire schema closed without changing what older runtime
+// records and tool inputs can deserialize.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifierEvidence {
+    kind: EvidenceKind,
+    summary: String,
+    target: Option<String>,
+}
+
+impl From<VerifierEvidence> for EvidenceItem {
+    fn from(
+        VerifierEvidence {
+            kind,
+            summary,
+            target,
+        }: VerifierEvidence,
+    ) -> Self {
+        Self {
+            kind,
+            summary,
+            target,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifierGap {
+    summary: String,
+    fingerprint: String,
+    model_fixable: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifierBlocker {
+    question: Option<String>,
+    kind: BlockerKind,
+    summary: String,
+    fingerprint: String,
+    #[serde(default)]
+    evidence: Vec<VerifierEvidence>,
 }
 
 fn parse_deepseek_verifier_response(
@@ -299,15 +448,28 @@ fn parse_deepseek_verifier_response(
     let response: DeepSeekVerifierResponse = serde_json::from_str(content)
         .map_err(|error| GoalVerifierError::InvalidResponse(error.to_string()))?;
     Ok(match response {
-        DeepSeekVerifierResponse::Achieved { evidence } => {
-            GoalVerificationResult::Achieved { evidence }
-        }
-        DeepSeekVerifierResponse::NotAchieved { gaps } => {
-            GoalVerificationResult::NotAchieved { gaps }
-        }
-        DeepSeekVerifierResponse::Blocked { blocker } => {
-            GoalVerificationResult::Blocked { blocker }
-        }
+        DeepSeekVerifierResponse::Achieved { evidence } => GoalVerificationResult::Achieved {
+            evidence: evidence.into_iter().map(Into::into).collect(),
+        },
+        DeepSeekVerifierResponse::NotAchieved { gaps } => GoalVerificationResult::NotAchieved {
+            gaps: gaps
+                .into_iter()
+                .map(|gap| GoalGap {
+                    summary: gap.summary,
+                    fingerprint: gap.fingerprint,
+                    model_fixable: gap.model_fixable,
+                })
+                .collect(),
+        },
+        DeepSeekVerifierResponse::Blocked { blocker } => GoalVerificationResult::Blocked {
+            blocker: BlockerSummary {
+                question: blocker.question,
+                kind: blocker.kind,
+                summary: blocker.summary,
+                fingerprint: blocker.fingerprint,
+                evidence: blocker.evidence.into_iter().map(Into::into).collect(),
+            },
+        },
         DeepSeekVerifierResponse::Indeterminate { message } => {
             GoalVerificationResult::Indeterminate { message }
         }
@@ -334,7 +496,7 @@ mod tests {
         )
     }
 
-    fn blocked_request() -> GoalVerificationRequest {
+    pub(super) fn blocked_request() -> GoalVerificationRequest {
         GoalVerificationRequest::new(
             "ship it",
             GoalUpdateIntent {
@@ -424,4 +586,22 @@ mod tests {
         )
         .is_err());
     }
+
+    #[test]
+    fn deepseek_response_parser_rejects_extra_nested_fields() {
+        for content in [
+            r#"{"outcome":"achieved","evidence":[{"kind":"observation","summary":"done","extra":true}]}"#,
+            r#"{"outcome":"not_achieved","gaps":[{"summary":"missing","fingerprint":"missing","model_fixable":true,"extra":true}]}"#,
+            r#"{"outcome":"blocked","blocker":{"kind":"external_state","summary":"x","fingerprint":"x","extra":true}}"#,
+            r#"{"outcome":"blocked","blocker":{"kind":"external_state","summary":"x","fingerprint":"x","evidence":[{"kind":"observation","summary":"x","extra":true}]}}"#,
+        ] {
+            assert!(
+                parse_deepseek_verifier_response(content).is_err(),
+                "verifier accepted extra nested fields: {content}"
+            );
+        }
+    }
 }
+
+#[cfg(test)]
+pub(crate) mod http_tests;

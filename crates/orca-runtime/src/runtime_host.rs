@@ -51,6 +51,7 @@ use crate::goal_store::{
 };
 use crate::goal_verifier::{
     DeepSeekGoalVerifier, DeterministicGoalVerifier, GoalVerificationRequest, GoalVerifier,
+    GoalVerifierOutput,
 };
 use crate::hooks::HookContext;
 use crate::lifecycle::{
@@ -13506,6 +13507,7 @@ struct GoalSurfaceFinalizationWork {
     terminal: surface::OperationTerminal,
     surface_usage: surface::UsageTotals,
     completed_turn: Option<CompletedTurnOutcome>,
+    goal_verification: Option<GoalVerifierOutput>,
     active_workflow: bool,
     last_model_response: Option<String>,
     config: RunConfig,
@@ -13571,7 +13573,7 @@ enum GoalSurfaceContinuationWorkerResult {
         work: GoalSurfaceContinuationWork,
         worker: GoalSurfaceWorkerResult,
     },
-    NoContinuation,
+    NoContinuation(Option<GoalVerifierOutput>),
     Prepared(PreparedGoalSurfaceContinuation),
 }
 
@@ -16654,6 +16656,79 @@ fn prepare_goal_admission_worker(
     Ok((work.runtime, mutation))
 }
 
+fn verify_goal_surface_intent(
+    control: &ActiveGoalControl,
+    intent: orca_core::goal_runtime::GoalUpdateIntent,
+    config: RunConfig,
+    cancel: CancelToken,
+    active_workflow: bool,
+    last_model_response: Option<String>,
+) -> Result<GoalVerifierOutput, RuntimeHostError> {
+    let record = control
+        .runtime
+        .read(&control.session_id)
+        .map_err(|error| RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        })?
+        .ok_or_else(|| RuntimeHostError::GoalControlFailed {
+            message: "Goal disappeared before terminal verification".to_string(),
+        })?;
+    let mut request = GoalVerificationRequest::new(record.objective, intent);
+    request.goal_state = record.state;
+    request.budget_remaining = record
+        .token_budget
+        .map(|budget| budget.saturating_sub(record.usage.charged_tokens()));
+    request.active_workflow = active_workflow;
+    request.last_model_response = last_model_response;
+    let verdict = if config.provider == orca_core::config::ProviderKind::DeepSeek {
+        DeepSeekGoalVerifier::new(
+            orca_provider::ProviderConfig {
+                api_key: config.api_key,
+                base_url: config.base_url,
+                model: config.model.as_option(),
+                reasoning_effort: config.reasoning_effort,
+                tools_override: Some(Vec::new()),
+                mcp_registry: None,
+                external_tools: Vec::new(),
+                max_output_tokens: None,
+            },
+            cancel,
+        )
+        .verify(&request)
+    } else {
+        DeterministicGoalVerifier.verify(&request)
+    };
+    Ok(verdict.unwrap_or_else(|error| GoalVerifierOutput {
+        result: orca_core::goal_runtime::GoalVerificationResult::Indeterminate {
+            message: error.to_string(),
+        },
+        usage: Default::default(),
+        failure: None,
+        provider_retried: false,
+    }))
+}
+
+fn core_goal_turn_usage(usage: &surface::UsageTotals) -> orca_core::goal_runtime::GoalUsage {
+    orca_core::goal_runtime::GoalUsage {
+        charged_input_tokens: i64::try_from(usage.input_tokens).unwrap_or(i64::MAX),
+        output_tokens: i64::try_from(usage.output_tokens).unwrap_or(i64::MAX),
+        cache_tokens: i64::try_from(usage.cache_tokens).unwrap_or(i64::MAX),
+        cost_micros: i64::try_from(usage.estimated_cost_usd_micros).unwrap_or(i64::MAX),
+        ..Default::default()
+    }
+}
+
+fn surface_goal_usage(usage: orca_core::goal_runtime::GoalUsage) -> surface::GoalUsage {
+    surface::GoalUsage {
+        charged_input_tokens: usage.charged_input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_tokens: usage.cache_tokens,
+        verifier_tokens: usage.verifier_tokens,
+        cost_micros: usage.cost_micros,
+        elapsed_seconds: usage.elapsed_seconds,
+    }
+}
+
 fn prepare_goal_surface_finalization_worker(
     work: GoalSurfaceFinalizationWork,
 ) -> Result<GoalSurfaceFinalizationWorkerResult, RuntimeHostError> {
@@ -16684,6 +16759,7 @@ fn prepare_goal_surface_finalization_worker(
         terminal,
         surface_usage,
         completed_turn,
+        goal_verification,
         active_workflow,
         last_model_response,
         config,
@@ -16727,14 +16803,7 @@ fn prepare_goal_surface_finalization_worker(
         } => surface::GoalOuterTurnStatus::ApprovalRequired,
         _ => surface::GoalOuterTurnStatus::Failed,
     };
-    let mut goal_usage = surface::GoalUsage {
-        charged_input_tokens: i64::try_from(surface_usage.input_tokens).unwrap_or(i64::MAX),
-        output_tokens: i64::try_from(surface_usage.output_tokens).unwrap_or(i64::MAX),
-        cache_tokens: i64::try_from(surface_usage.cache_tokens).unwrap_or(i64::MAX),
-        verifier_tokens: 0,
-        cost_micros: i64::try_from(surface_usage.estimated_cost_usd_micros).unwrap_or(i64::MAX),
-        elapsed_seconds: 0,
-    };
+    let core_usage = core_goal_turn_usage(&surface_usage);
     let mut verification_patch = None;
     let fallback_progress = GoalSurfaceTurnProgress {
         tool_count: 0,
@@ -16743,7 +16812,7 @@ fn prepare_goal_surface_finalization_worker(
             crate::goal_tracker::NO_SUBSTANTIVE_PROGRESS_GAP_FINGERPRINT.to_string(),
         ),
     };
-    let (next_action, selected_goal_state, decision_message, turn_progress) = if matches!(
+    let (next_action, selected_goal_state, decision_message, turn_progress, goal_usage) = if matches!(
         terminal,
         surface::OperationTerminal::Succeeded { .. }
             | surface::OperationTerminal::BudgetExhausted { .. }
@@ -16753,93 +16822,39 @@ fn prepare_goal_surface_finalization_worker(
                 message: "typed Goal finalization lost its completed turn outcome".to_string(),
             })?
             .goal_status();
-        let core_usage = orca_core::goal_runtime::GoalUsage {
-            charged_input_tokens: goal_usage.charged_input_tokens,
-            output_tokens: goal_usage.output_tokens,
-            cache_tokens: goal_usage.cache_tokens,
-            verifier_tokens: goal_usage.verifier_tokens,
-            cost_micros: goal_usage.cost_micros,
-            elapsed_seconds: goal_usage.elapsed_seconds,
+        let preview = |usage, verification| {
+            control
+                .runtime
+                .preview_outer_turn_for_surface(
+                    &control.session_id,
+                    core_status,
+                    usage,
+                    verification,
+                )
+                .map_err(|error| RuntimeHostError::GoalControlFailed {
+                    message: error.to_string(),
+                })
         };
-        let preview = control
-            .runtime
-            .preview_outer_turn_for_surface(
-                &control.session_id,
-                core_status,
-                core_usage.clone(),
-                None,
-            )
-            .map_err(|error| RuntimeHostError::GoalControlFailed {
-                message: error.to_string(),
-            })?;
-        let decided =
-            if let orca_core::goal_runtime::GoalNextAction::Verify { intent } = &preview.action {
-                let record = control
-                    .runtime
-                    .read(&control.session_id)
-                    .map_err(|error| RuntimeHostError::GoalControlFailed {
-                        message: error.to_string(),
-                    })?
-                    .ok_or_else(|| RuntimeHostError::GoalControlFailed {
-                        message: "Goal disappeared before terminal verification".to_string(),
-                    })?;
-                let mut request = GoalVerificationRequest::new(record.objective, intent.clone());
-                request.goal_state = record.state;
-                request.budget_remaining = record
-                    .token_budget
-                    .map(|budget| budget.saturating_sub(record.usage.charged_tokens()));
-                request.active_workflow = active_workflow;
-                request.last_model_response = last_model_response;
-                let verifier: Box<dyn GoalVerifier> =
-                    if config.provider == orca_core::config::ProviderKind::DeepSeek {
-                        Box::new(DeepSeekGoalVerifier::new(
-                            orca_provider::ProviderConfig {
-                                api_key: config.api_key,
-                                base_url: config.base_url,
-                                model: config.model.as_option(),
-                                reasoning_effort: config.reasoning_effort,
-                                tools_override: Some(Vec::new()),
-                                mcp_registry: None,
-                                external_tools: Vec::new(),
-                                max_output_tokens: None,
-                            },
-                            cancel,
-                        ))
-                    } else {
-                        Box::new(DeterministicGoalVerifier)
-                    };
-                let verification = match verifier.verify(&request) {
-                    Ok(output) => {
-                        goal_usage.verifier_tokens = goal_usage
-                            .verifier_tokens
-                            .saturating_add(output.usage.verifier_tokens);
-                        goal_usage.cost_micros = goal_usage
-                            .cost_micros
-                            .saturating_add(output.usage.cost_micros);
-                        goal_usage.elapsed_seconds = goal_usage
-                            .elapsed_seconds
-                            .saturating_add(output.usage.elapsed_seconds);
-                        output.result
-                    }
-                    Err(error) => orca_core::goal_runtime::GoalVerificationResult::Indeterminate {
-                        message: error.to_string(),
-                    },
-                };
-                verification_patch = Some(surface_goal_verification(&verification)?);
-                control
-                    .runtime
-                    .preview_outer_turn_for_surface(
-                        &control.session_id,
-                        core_status,
-                        core_usage,
-                        Some(verification),
-                    )
-                    .map_err(|error| RuntimeHostError::GoalControlFailed {
-                        message: error.to_string(),
-                    })?
+        let decided = if let Some(verification) = goal_verification {
+            verification_patch = Some(surface_goal_verification(&verification.result)?);
+            preview(core_usage, Some(verification))?
+        } else {
+            let pending = preview(core_usage.clone(), None)?;
+            if let orca_core::goal_runtime::GoalNextAction::Verify { intent } = pending.action {
+                let verification = verify_goal_surface_intent(
+                    &control,
+                    intent,
+                    config,
+                    cancel,
+                    active_workflow,
+                    last_model_response,
+                )?;
+                verification_patch = Some(surface_goal_verification(&verification.result)?);
+                preview(core_usage, Some(verification))?
             } else {
-                preview
-            };
+                pending
+            }
+        };
         let action = match decided.action {
             orca_core::goal_runtime::GoalNextAction::Complete { evidence } => (
                 surface::GoalOuterTurnNextAction::Complete,
@@ -16871,13 +16886,20 @@ fn prepare_goal_surface_finalization_worker(
                 default_pause_message.to_string(),
             ),
         };
-        (action.0, action.1, action.2, decided.progress)
+        (
+            action.0,
+            action.1,
+            action.2,
+            decided.progress,
+            surface_goal_usage(decided.usage),
+        )
     } else {
         (
             surface::GoalOuterTurnNextAction::Pause,
             default_paused_state.clone(),
             default_pause_message.to_string(),
             fallback_progress,
+            surface_goal_usage(core_usage),
         )
     };
     let stop_binding = match &terminal {
@@ -17060,22 +17082,7 @@ fn prepare_goal_surface_continuation_worker(
         .ok_or_else(|| RuntimeHostError::GoalControlFailed {
             message: "typed Goal continuation lacks its predecessor identity".to_string(),
         })?;
-    let mut goal_usage = surface::GoalUsage {
-        charged_input_tokens: i64::try_from(surface_usage.input_tokens).unwrap_or(i64::MAX),
-        output_tokens: i64::try_from(surface_usage.output_tokens).unwrap_or(i64::MAX),
-        cache_tokens: i64::try_from(surface_usage.cache_tokens).unwrap_or(i64::MAX),
-        verifier_tokens: 0,
-        cost_micros: i64::try_from(surface_usage.estimated_cost_usd_micros).unwrap_or(i64::MAX),
-        elapsed_seconds: 0,
-    };
-    let core_usage = orca_core::goal_runtime::GoalUsage {
-        charged_input_tokens: goal_usage.charged_input_tokens,
-        output_tokens: goal_usage.output_tokens,
-        cache_tokens: goal_usage.cache_tokens,
-        verifier_tokens: 0,
-        cost_micros: goal_usage.cost_micros,
-        elapsed_seconds: 0,
-    };
+    let core_usage = core_goal_turn_usage(&surface_usage);
     let preview = control
         .runtime
         .preview_outer_turn_for_surface(
@@ -17087,75 +17094,31 @@ fn prepare_goal_surface_continuation_worker(
         .map_err(|error| RuntimeHostError::GoalControlFailed {
             message: error.to_string(),
         })?;
-    let mut verification_patch = None;
-    let decided =
-        if let orca_core::goal_runtime::GoalNextAction::Verify { intent } = &preview.action {
-            let record = control
-                .runtime
-                .read(&control.session_id)
-                .map_err(|error| RuntimeHostError::GoalControlFailed {
-                    message: error.to_string(),
-                })?
-                .ok_or_else(|| RuntimeHostError::GoalControlFailed {
-                    message: "Goal disappeared before continuation verification".to_string(),
-                })?;
-            let mut request = GoalVerificationRequest::new(record.objective, intent.clone());
-            request.goal_state = record.state;
-            request.budget_remaining = record
-                .token_budget
-                .map(|budget| budget.saturating_sub(record.usage.charged_tokens()));
-            request.active_workflow = active_workflow;
-            request.last_model_response = last_model_response;
-            let verifier: Box<dyn GoalVerifier> =
-                if config.provider == orca_core::config::ProviderKind::DeepSeek {
-                    Box::new(DeepSeekGoalVerifier::new(
-                        orca_provider::ProviderConfig {
-                            api_key: config.api_key,
-                            base_url: config.base_url,
-                            model: config.model.as_option(),
-                            reasoning_effort: config.reasoning_effort,
-                            tools_override: Some(Vec::new()),
-                            mcp_registry: None,
-                            external_tools: Vec::new(),
-                            max_output_tokens: None,
-                        },
-                        cancel,
-                    ))
-                } else {
-                    Box::new(DeterministicGoalVerifier)
-                };
-            let verification = match verifier.verify(&request) {
-                Ok(output) => {
-                    goal_usage.verifier_tokens = goal_usage
-                        .verifier_tokens
-                        .saturating_add(output.usage.verifier_tokens);
-                    goal_usage.cost_micros = goal_usage
-                        .cost_micros
-                        .saturating_add(output.usage.cost_micros);
-                    goal_usage.elapsed_seconds = goal_usage
-                        .elapsed_seconds
-                        .saturating_add(output.usage.elapsed_seconds);
-                    output.result
-                }
-                Err(error) => orca_core::goal_runtime::GoalVerificationResult::Indeterminate {
-                    message: error.to_string(),
-                },
-            };
-            verification_patch = Some(surface_goal_verification(&verification)?);
-            control
+    let (decided, verification) = match preview.action {
+        orca_core::goal_runtime::GoalNextAction::Verify { intent } => {
+            let verification = verify_goal_surface_intent(
+                &control,
+                intent,
+                config,
+                cancel,
+                active_workflow,
+                last_model_response,
+            )?;
+            let decided = control
                 .runtime
                 .preview_outer_turn_for_surface(
                     &control.session_id,
                     completed_turn.goal_status(),
                     core_usage,
-                    Some(verification),
+                    Some(verification.clone()),
                 )
                 .map_err(|error| RuntimeHostError::GoalControlFailed {
                     message: error.to_string(),
-                })?
-        } else {
-            preview
-        };
+                })?;
+            (decided, Some(verification))
+        }
+        _ => (preview, None),
+    };
     let reason = match &decided.action {
         orca_core::goal_runtime::GoalNextAction::Continue {
             reason: orca_core::goal_runtime::GoalContinuationReason::Progress,
@@ -17163,8 +17126,17 @@ fn prepare_goal_surface_continuation_worker(
         orca_core::goal_runtime::GoalNextAction::Continue {
             reason: orca_core::goal_runtime::GoalContinuationReason::GapFeedback,
         } => surface::GoalContinuationAdmitReason::GapFeedback,
-        _ => return Ok(GoalSurfaceContinuationWorkerResult::NoContinuation),
+        _ => {
+            return Ok(GoalSurfaceContinuationWorkerResult::NoContinuation(
+                verification,
+            ));
+        }
     };
+    let verification_patch = verification
+        .as_ref()
+        .map(|output| surface_goal_verification(&output.result))
+        .transpose()?;
+    let goal_usage = surface_goal_usage(decided.usage);
     let record = control
         .runtime
         .read(&control.session_id)
@@ -24525,6 +24497,7 @@ impl ThreadActor {
                 &outcome,
                 surface_usage,
                 completed_turn,
+                None,
                 None,
             ) {
                 Ok(Some(terminal)) => {
@@ -48593,6 +48566,105 @@ mod tests {
         resumed_host
             .shutdown()
             .expect("shutdown resumed Goal runtime");
+    }
+
+    #[test]
+    fn surface_goal_records_invalid_verifier_usage_once_before_pausing() {
+        use crate::goal_verifier::http_tests::{VerifierServer, reported_usage};
+
+        let _env = crate::history::lock_test_env();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let server = VerifierServer::new(
+            "The verdict is unavailable.".into(),
+            reported_usage(13, 17, 5),
+        );
+        let host = RuntimeHost::start_with_executor(Arc::new(SurfaceGoalUpdateExecutor)).unwrap();
+        let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        config.provider = ProviderKind::DeepSeek;
+        config.api_key = Some("test-only".into());
+        config.base_url = Some(server.base_url.clone());
+        let thread = host
+            .start_thread(config, "surface Goal verifier rejection")
+            .unwrap();
+        let handle = thread.surface();
+        let attachment = fresh_surface_attachment_with_capabilities(
+            &handle,
+            BTreeSet::from([
+                surface::SurfaceCapability::ReadSnapshot,
+                surface::SurfaceCapability::SubmitOperation,
+                surface::SurfaceCapability::ControlBoundOperation,
+                surface::SurfaceCapability::ManageGoal,
+            ]),
+        );
+        let client = attachment.client.clone();
+        let output = committed_surface_value(
+            client
+                .goal_mutation(
+                    surface_request_id(),
+                    surface::GoalMutationAction::SetAndRun {
+                        expected_goal: surface::ExpectedGoal::None,
+                        objective: surface::NonEmptyText::try_new("verify usage and pause")
+                            .unwrap(),
+                        token_budget: Some(1_000),
+                        input: surface::GoalRunInput::Supplied {
+                            request: surface::SurfaceInputRequest {
+                                blocks: surface::NonEmptyVec::try_new(vec![
+                                    surface::SurfaceInputRequestBlock::Text {
+                                        text: surface::DisplayText::new(
+                                            "complete through update_goal",
+                                        ),
+                                    },
+                                ])
+                                .unwrap(),
+                            },
+                        },
+                    },
+                )
+                .unwrap(),
+        );
+        let operation_id = output.operation_id.expect("Goal operation id");
+        let (tx, rx) = mpsc::sync_channel(1);
+        let waiter = std::thread::spawn(move || {
+            let _ = tx.send(client.wait_operation_terminal(surface_request_id(), operation_id));
+        });
+        let terminal = rx
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .expect("Goal terminal timed out")
+            .unwrap();
+        waiter.join().unwrap();
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "settlement called the verifier more than once"
+        );
+        assert!(matches!(
+            terminal,
+            surface::WaitOperationTerminalResult::Terminal {
+                value: surface::OperationTerminalAtCursor {
+                    terminal: surface::OperationTerminal::Succeeded { .. },
+                    ..
+                }
+            }
+        ));
+        let store = GoalStore::load_default().unwrap();
+        let record = store.get_by_session(thread.thread_id()).unwrap().unwrap();
+        let audit = store.audit_snapshot(&record.goal_id).unwrap();
+        assert_eq!(
+            record.usage.verifier_tokens, 30,
+            "the rejected verdict's tokens must be charged once"
+        );
+        assert_eq!(audit.verifier_tokens, 30);
+        assert_eq!(audit.in_flight_runs, 0);
+        assert!(
+            matches!(record.state, orca_core::goal_runtime::GoalState::Paused {
+            reason: orca_core::goal_runtime::GoalPauseReason::Infrastructure, ref message,
+        } if message.contains("Review the goal and resume it")),
+            "unexpected state: {:?}",
+            record.state
+        );
+        host.shutdown().unwrap();
     }
 
     #[test]

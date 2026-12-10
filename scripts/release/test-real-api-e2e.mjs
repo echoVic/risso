@@ -63,7 +63,9 @@ case "$*" in
     printf 'Goal Mode real API scenario verified: scenario=completion state=complete reason=verified_complete outer_turns=1 update_goal_requests=1 update_goal_acks=1 accepted_acks=1 rejected_acks=0 persisted_intents=1 verifier_outcomes=1 verifier_tokens=42 usage_events=2 charged_tokens=320 cost_micros=4 journal_goal_events=10 continuations=0 stale_continuations=0 in_flight_runs=0\\n'
     rejected_persisted_intents="\${ORCA_FAKE_GOAL_REJECTED_PERSISTED_INTENTS:-0}"
     printf 'Goal Mode real API scenario verified: scenario=rejected_completion state=paused reason=paused rejection_code=plan_mode outer_turns=1 update_goal_requests=1 update_goal_acks=1 accepted_acks=0 rejected_acks=1 persisted_intents=%s verifier_outcomes=0 verifier_tokens=0 usage_events=1 charged_tokens=180 cost_micros=2 journal_goal_events=8 continuations=0 stale_continuations=0 in_flight_runs=0\\n' "$rejected_persisted_intents"
-    printf 'Goal Mode real API scenario verified: scenario=blocked state=blocked reason=verified_blocked outer_turns=1 update_goal_requests=1 update_goal_acks=1 accepted_acks=1 rejected_acks=0 persisted_intents=1 verifier_outcomes=1 verifier_tokens=38 usage_events=2 charged_tokens=280 cost_micros=3 journal_goal_events=10 continuations=0 stale_continuations=0 in_flight_runs=0\\n'
+    blocked_outer_turns="\${ORCA_FAKE_GOAL_BLOCKED_OUTER_TURNS:-3}"
+    blocked_continuations="\${ORCA_FAKE_GOAL_BLOCKED_CONTINUATIONS:-2}"
+    printf 'Goal Mode real API scenario verified: scenario=blocked state=blocked reason=verified_blocked outer_turns=%s update_goal_requests=1 update_goal_acks=1 accepted_acks=1 rejected_acks=0 persisted_intents=1 verifier_outcomes=1 verifier_tokens=38 usage_events=4 charged_tokens=280 cost_micros=3 journal_goal_events=14 continuations=%s stale_continuations=0 in_flight_runs=0\\n' "$blocked_outer_turns" "$blocked_continuations"
     pause_reason="\${ORCA_FAKE_GOAL_PAUSE_REASON:-user}"
     printf 'Goal Mode real API scenario verified: scenario=cancellation state=paused reason=paused pause_reason=%s outer_turns=1 update_goal_requests=0 update_goal_acks=0 accepted_acks=0 rejected_acks=0 persisted_intents=0 verifier_outcomes=0 verifier_tokens=0 usage_events=1 charged_tokens=120 cost_micros=1 journal_goal_events=6 continuations=0 stale_continuations=0 in_flight_runs=0\\n' "$pause_reason"
     printf 'Goal Mode real API scenario verified: scenario=resume state=complete reason=verified_complete resume_turns=1 outer_turns=2 update_goal_requests=1 update_goal_acks=1 accepted_acks=1 rejected_acks=0 persisted_intents=1 verifier_outcomes=1 verifier_tokens=40 usage_events=3 charged_tokens=360 cost_micros=5 journal_goal_events=17 continuations=0 stale_continuations=0 in_flight_runs=0\\n'
@@ -882,6 +884,18 @@ if (args[0] === "--mode" && args[1] === "server") {
     if (!failure.includes("Goal Mode real API rejected_completion persistence mismatch")) {
       throw error;
     }
+  }
+
+  for (const [outerTurns, continuations] of [["1", "0"], ["4", "3"], ["3", "1"]]) {
+    assert.throws(() => execFileSync(process.execPath, [
+      script, "--orca-bin", orcaBin, "--max-budget", "0.01", "--skip-build",
+      "--skip-provider-summary", "--skip-provider-vision", "--skip-cli", "--skip-server",
+    ], {
+      cwd: repoRoot,
+      env: { ...env, ORCA_FAKE_GOAL_BLOCKED_OUTER_TURNS: outerTurns, ORCA_FAKE_GOAL_BLOCKED_CONTINUATIONS: continuations },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }), (error) => error.stderr.includes("Goal Mode real API blocked audit mismatch"));
   }
 
   assert.equal(readFileSync(path.join(source, "auth.json"), "utf8"), JSON.stringify({ DEEPSEEK_API_KEY: fixtureKey }));

@@ -6136,6 +6136,7 @@ impl ThreadActor {
             runtime_usage,
             completed_turn,
             Some(prepared),
+            None,
         ) {
             Ok(Some(_)) => {
                 if let Some(fence) = active.surface_operation.as_ref() {
@@ -6179,6 +6180,7 @@ impl ThreadActor {
         runtime_usage: UsageTotals,
         completed_turn: Option<CompletedTurnOutcome>,
         goal_finalization: Option<PreparedGoalSurfaceFinalization>,
+        goal_verification: Option<GoalVerifierOutput>,
     ) -> Result<Option<surface::OperationTerminalAtCursor>, RuntimeHostError> {
         let surface_usage = surface_usage_totals(runtime_usage);
         let fence = active.surface_operation.clone().ok_or_else(|| {
@@ -6587,6 +6589,7 @@ impl ThreadActor {
                     terminal: terminal.clone(),
                     surface_usage,
                     completed_turn: completed_turn.clone(),
+                    goal_verification,
                     active_workflow,
                     last_model_response,
                     config: active.config.clone(),
@@ -7176,6 +7179,7 @@ impl ThreadActor {
         active: ActiveOperation,
         mut result: OperationTaskResult,
         runtime_usage: UsageTotals,
+        goal_verification: Option<GoalVerifierOutput>,
     ) -> Result<(), RuntimeHostError> {
         let writer_error = result.writer.finish_generation(true).err();
         let (outcome, completed_turn) = if let Some(error) = writer_error {
@@ -7236,8 +7240,14 @@ impl ThreadActor {
                 }
             }
         };
-        match self.finish_surface_operation(&active, &outcome, runtime_usage, completed_turn, None)
-        {
+        match self.finish_surface_operation(
+            &active,
+            &outcome,
+            runtime_usage,
+            completed_turn,
+            None,
+            goal_verification,
+        ) {
             Ok(Some(_)) => {}
             Ok(None) => {
                 self.active = Some(active);
@@ -7287,7 +7297,12 @@ impl ThreadActor {
             completed_turn,
         )?
         else {
-            return self.finish_surface_goal_without_continuation(active, result, runtime_usage);
+            return self.finish_surface_goal_without_continuation(
+                active,
+                result,
+                runtime_usage,
+                None,
+            );
         };
         if self.goal_controller.is_blocking() {
             self.fail_surface_goal_continuation(
@@ -7390,10 +7405,13 @@ impl ThreadActor {
                     }
                 }
             }
-            Ok(GoalSurfaceContinuationWorkerResult::NoContinuation) => {
-                if let Err(error) =
-                    self.finish_surface_goal_without_continuation(active, result, runtime_usage)
-                {
+            Ok(GoalSurfaceContinuationWorkerResult::NoContinuation(verification)) => {
+                if let Err(error) = self.finish_surface_goal_without_continuation(
+                    active,
+                    result,
+                    runtime_usage,
+                    verification,
+                ) {
                     self.operation_recovery.terminal_blocked = Some(error.to_string());
                 }
             }

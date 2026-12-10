@@ -399,6 +399,10 @@ impl GoalTracker {
         Ok(self.apply_gaps(result.gaps))
     }
 
+    pub(crate) fn set_recorded_usage(&mut self, usage: GoalUsage) {
+        self.usage = usage;
+    }
+
     pub fn apply_verification(&mut self, result: GoalVerificationResult) -> GoalNextAction {
         match result {
             GoalVerificationResult::Achieved { evidence } => {
@@ -415,7 +419,18 @@ impl GoalTracker {
                 };
                 GoalNextAction::Blocked { blocker }
             }
-            GoalVerificationResult::NotAchieved { gaps } => self.apply_gaps(gaps),
+            GoalVerificationResult::NotAchieved { gaps } => {
+                let action = self.apply_gaps(gaps);
+                if matches!(action, GoalNextAction::Continue { .. })
+                    && self
+                        .remaining_budget()
+                        .is_some_and(|remaining| remaining <= 0)
+                {
+                    self.state = GoalState::BudgetLimited;
+                    return GoalNextAction::BudgetLimited;
+                }
+                action
+            }
             GoalVerificationResult::Indeterminate { message } => {
                 self.pause(GoalPauseReason::Infrastructure, message)
             }

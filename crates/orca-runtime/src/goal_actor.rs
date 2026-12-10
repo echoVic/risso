@@ -241,6 +241,7 @@ struct PendingSurfaceDecision {
 pub(crate) struct GoalSurfaceDecisionPreview {
     pub(crate) action: GoalNextAction,
     pub(crate) progress: GoalSurfaceTurnProgress,
+    pub(crate) usage: GoalUsage,
 }
 
 fn surface_evidence_matches(
@@ -633,7 +634,7 @@ enum GoalActorCommand {
         session_id: String,
         status: GoalTurnStatus,
         usage: GoalUsage,
-        verification: Option<GoalVerificationResult>,
+        verification: Option<crate::goal_verifier::GoalVerifierOutput>,
         reply: Reply,
     },
     RecoverRunForSurface {
@@ -1228,7 +1229,7 @@ impl GoalRuntimeHandle {
         session_id: &str,
         status: GoalTurnStatus,
         usage: GoalUsage,
-        verification: Option<GoalVerificationResult>,
+        verification: Option<crate::goal_verifier::GoalVerifierOutput>,
     ) -> Result<GoalSurfaceDecisionPreview, GoalActorError> {
         self.request(|reply| GoalActorCommand::DecideOuterTurnForSurface {
             session_id: session_id.to_string(),
@@ -2543,10 +2544,10 @@ impl GoalActor {
         session_id: &str,
         status: GoalTurnStatus,
         usage: GoalUsage,
-        verification: Option<GoalVerificationResult>,
+        verification: Option<crate::goal_verifier::GoalVerifierOutput>,
     ) -> Result<GoalSurfaceDecisionPreview, GoalActorError> {
-        let preview_usage = usage.clone();
-        let preview_verification = verification.clone();
+        let mut preview_usage = usage.clone();
+        let preview_verification = verification.as_ref().map(|output| output.result.clone());
         let (identity, pending_pause, mut tracker, recorded_result) = {
             let active = self
                 .active
@@ -2615,8 +2616,12 @@ impl GoalActor {
             tracker_action
         };
         let action = match (action, verification) {
-            (GoalNextAction::Verify { .. }, Some(result)) => {
-                tracker.apply_verification(result).clone()
+            (GoalNextAction::Verify { .. }, Some(output)) => {
+                preview_usage.saturating_add_assign(&output.usage);
+                let mut total = tracker.usage().clone();
+                total.saturating_add_assign(&output.usage);
+                tracker.set_recorded_usage(total);
+                tracker.apply_verification(output.result)
             }
             (action, None) => action,
             (_, Some(_)) => {
@@ -2630,14 +2635,18 @@ impl GoalActor {
             PendingSurfaceDecision {
                 identity,
                 status,
-                usage: preview_usage,
+                usage: preview_usage.clone(),
                 verification: preview_verification,
                 action: action.clone(),
                 tracker,
                 progress: progress.clone(),
             },
         );
-        Ok(GoalSurfaceDecisionPreview { action, progress })
+        Ok(GoalSurfaceDecisionPreview {
+            action,
+            progress,
+            usage: preview_usage,
+        })
     }
 
     fn begin_outer_turn(
@@ -2912,7 +2921,11 @@ impl GoalActor {
             context,
             mut tracker,
         } = pending;
-        let action = tracker.apply_verification(result).clone();
+        let record = self.store.get_by_session(session_id)?.ok_or_else(|| {
+            GoalActorError::Invalid("goal disappeared before verifier settlement".to_string())
+        })?;
+        tracker.set_recorded_usage(record.usage);
+        let action = tracker.apply_verification(result);
         match action.clone() {
             GoalNextAction::Complete { ref evidence } => self.store.transition_state(
                 &context.goal_id,

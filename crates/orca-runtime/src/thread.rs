@@ -301,6 +301,7 @@ impl RuntimeThread {
                 )));
             }
         };
+        let mut usage = usage;
         let mut final_action = action.clone().ok();
         if let Ok(orca_core::goal_runtime::GoalNextAction::Verify { intent }) = action {
             let record = binding.handle.read(&turn.session_id).ok().flatten();
@@ -347,26 +348,33 @@ impl RuntimeThread {
                 };
             match verifier.verify(&verification_request) {
                 Ok(output) => {
-                    if output.usage.charged_tokens() > 0
-                        || output.usage.cost_micros > 0
-                        || output.usage.elapsed_seconds > 0
-                    {
-                        let _ = binding.handle.record_verifier_usage_once(
-                            &turn.outer_turn_id,
-                            GoalUsageEvent {
-                                usage_event_id: format!("verifier:{}:1", turn.outer_turn_id),
-                                goal_id: turn.goal_id.clone(),
-                                source: "goal_verifier".to_string(),
-                                usage: output.usage.clone(),
-                                created_at: now_timestamp(),
-                            },
-                        );
+                    if output.usage != orca_core::goal_runtime::GoalUsage::default() {
+                        binding
+                            .handle
+                            .record_verifier_usage_once(
+                                &turn.outer_turn_id,
+                                GoalUsageEvent {
+                                    usage_event_id: format!("verifier:{}:1", turn.outer_turn_id),
+                                    goal_id: turn.goal_id.clone(),
+                                    source: "goal_verifier".to_string(),
+                                    usage: output.usage.clone(),
+                                    created_at: now_timestamp(),
+                                },
+                            )
+                            .map_err(|error| {
+                                io::Error::other(format!(
+                                    "goal verifier usage settlement failed: {error}"
+                                ))
+                            })?;
                     }
+                    usage.saturating_add_assign(&output.usage);
                     if let Some(events) = events.as_deref_mut() {
-                        let _ = orca_core::event_sink::observe_event(
-                            observer,
-                            events.goal_verification_completed(&turn.outer_turn_id, &output.result),
-                        );
+                        let mut event =
+                            events.goal_verification_completed(&turn.outer_turn_id, &output.result);
+                        if let Some(failure) = output.failure {
+                            event.payload["failure"] = serde_json::json!(failure);
+                        }
+                        let _ = orca_core::event_sink::observe_event(observer, event);
                     }
                     let _ = binding
                         .handle
@@ -379,10 +387,10 @@ impl RuntimeThread {
                             orca_core::goal_runtime::GoalVerificationResult::Indeterminate {
                                 message: error.to_string(),
                             };
-                        let _ = orca_core::event_sink::observe_event(
-                            observer,
-                            events.goal_verification_completed(&turn.outer_turn_id, &result),
-                        );
+                        let mut event =
+                            events.goal_verification_completed(&turn.outer_turn_id, &result);
+                        event.payload["failure"] = serde_json::json!("preflight");
+                        let _ = orca_core::event_sink::observe_event(observer, event);
                     }
                     let _ = binding.handle.pause(
                         &turn.session_id,

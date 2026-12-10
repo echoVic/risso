@@ -187,6 +187,7 @@ function runGoalMode(args) {
   }
 
   const home = mkdtempSync(path.join(os.tmpdir(), "orca-goal-mode-e2e-"));
+  let verified = false;
   try {
     writeRealApiConfig(home);
     const output = run(
@@ -217,25 +218,28 @@ function runGoalMode(args) {
     }
 
     const expected = {
-      completion: { state: "complete", reason: "verified_complete", verifier: true },
+      completion: { state: "complete", reason: "verified_complete", verifier: true, outerTurns: 1 },
       rejected_completion: {
         state: "paused",
         reason: "paused",
         rejectionCode: "plan_mode",
         rejected: true,
+        outerTurns: 1,
       },
-      blocked: { state: "blocked", reason: "verified_blocked", verifier: true },
+      blocked: { state: "blocked", reason: "verified_blocked", verifier: true, outerTurns: 3, continuations: 2 },
       cancellation: {
         state: "paused",
         reason: "paused",
         pauseReason: "user",
         cancelled: true,
+        outerTurns: 1,
       },
       resume: {
         state: "complete",
         reason: "verified_complete",
         verifier: true,
         resumed: true,
+        outerTurns: 2,
       },
     };
     if (
@@ -277,7 +281,8 @@ function runGoalMode(args) {
         metrics.update_goal_requests !== metrics.update_goal_acks ||
         Number(metrics.accepted_acks) + Number(metrics.rejected_acks) !==
           Number(metrics.update_goal_acks) ||
-        metrics.continuations !== "0" ||
+        Number(metrics.outer_turns) !== contract.outerTurns ||
+        Number(metrics.continuations) !== (contract.continuations ?? 0) ||
         metrics.stale_continuations !== "0" ||
         metrics.in_flight_runs !== "0"
       ) {
@@ -329,8 +334,13 @@ function runGoalMode(args) {
       throw new Error(`Goal Mode real API aggregate mismatch: ${summary}`);
     }
     console.log(output.trim());
+    verified = true;
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    if (verified) {
+      rmSync(home, { recursive: true, force: true });
+    } else {
+      console.error(`Goal Mode failure artifacts kept in ${home}`);
+    }
   }
 }
 
