@@ -223,13 +223,7 @@ pub(super) fn spawn(
         .map(windows_launch_current_dir)
         .transpose()?;
     let (program, mut line) = launch_command(command)?;
-    for (key, value) in command.get_envs() {
-        wide(key)?;
-        if let Some(value) = value {
-            wide(value)?;
-        }
-    }
-    let environment = crate::terminal::environment_block(command);
+    let environment = crate::terminal::environment_block(command)?;
     let [stdin, stdout, stderr] = options.streams;
     let (stdin, parent_stdin) = prepare_stream(stdin, STD_INPUT_HANDLE)?;
     let (stdout, parent_stdout) = prepare_stream(stdout, STD_OUTPUT_HANDLE)?;
@@ -426,6 +420,7 @@ pub(crate) fn launch_command(command: &Command) -> io::Result<(Vec<u16>, Vec<u16
 }
 
 fn resolve_program(command: &Command) -> io::Result<PathBuf> {
+    use crate::shell::{executable_guard_roots, find_windows_program_on_path};
     use windows_sys::Win32::System::SystemInformation::{
         GetSystemDirectoryW, GetWindowsDirectoryW,
     };
@@ -454,22 +449,24 @@ fn resolve_program(command: &Command) -> io::Result<PathBuf> {
             },
         );
     }
-    let mut filename = filename.to_os_string();
-    if !filename.as_encoded_bytes().contains(&b'.') {
-        filename.push(".exe");
-    }
-    let child_path = command
-        .get_envs()
-        .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
-        .and_then(|(_, value)| value);
+    let child_env = |name| {
+        command
+            .get_envs()
+            .find_map(|(key, value)| key.eq_ignore_ascii_case(name).then_some(value))
+    };
+    let child_path = child_env("PATH").flatten();
+    let parent_pathext = std::env::var_os("PATHEXT");
+    let pathext = child_env("PATHEXT").unwrap_or(parent_pathext.as_deref());
+    let child_dirs = child_path
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|dir| !dir.as_os_str().is_empty());
     let application_dir = std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(Path::to_owned));
     let parent_path = std::env::var_os("PATH");
-    child_path
+    let inherited_search = application_dir
         .into_iter()
-        .flat_map(std::env::split_paths)
-        .chain(application_dir)
         .chain(system_directory(GetSystemDirectoryW).ok())
         .chain(system_directory(GetWindowsDirectoryW).ok())
         .chain(
@@ -478,9 +475,12 @@ fn resolve_program(command: &Command) -> io::Result<PathBuf> {
                 .into_iter()
                 .flat_map(std::env::split_paths),
         )
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .map(|dir| dir.join(&filename))
-        .find(|candidate| candidate.is_file())
+        .filter(|dir| !dir.as_os_str().is_empty());
+    find_windows_program_on_path(filename, pathext, child_dirs, &[])
+        .or_else(|| {
+            let guard_roots = executable_guard_roots(command.get_current_dir());
+            find_windows_program_on_path(filename, pathext, inherited_search, &guard_roots)
+        })
         .map(std::path::absolute)
         .transpose()?
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Windows process program not found"))

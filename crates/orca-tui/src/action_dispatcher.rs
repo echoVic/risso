@@ -2431,19 +2431,39 @@ pub(crate) mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[allow(deprecated)]
     fn terminal_dispatcher_fixture_runs_in_cmd_exe() {
+        use std::process::Stdio;
+        use std::time::Instant;
+
+        use orca_platform::process::{ProcessJob, read_child_pipe_line};
+
         let cwd = tempfile::tempdir().unwrap();
         let shell = orca_platform::shell::ShellResolver::for_current_host_in(cwd.path())
             .resolve(Some("cmd.exe"))
             .expect("resolve native cmd.exe");
-        let output = shell
-            .command(CMD_TERMINAL_FIXTURE)
-            .to_command()
+        let mut command = shell.command(CMD_TERMINAL_FIXTURE).to_command();
+        command
             .current_dir(cwd.path())
-            .output()
-            .expect("run cmd.exe");
-        assert!(output.status.success(), "{output:?}");
-        assert_eq!(std::str::from_utf8(&output.stdout).unwrap().trim(), "ready");
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (mut child, job) =
+            ProcessJob::spawn_without_terminal(&mut command).expect("start cmd.exe");
+        let mut stdout = child.stdout.take().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let first_line = read_child_pipe_line(&mut stdout, || {
+            Ok(Instant::now() >= deadline || child.try_wait()?.is_some())
+        });
+        let running = child.try_wait().unwrap().is_none();
+        job.terminate(1)
+            .expect("stop the cmd fixture and its ping process");
+        let output = child.wait_with_output().expect("reap cmd.exe");
+        assert_eq!(first_line.unwrap().trim(), "ready", "{output:?}");
+        assert!(
+            running,
+            "the cmd fixture must still be running at readiness"
+        );
         assert!(output.stderr.is_empty(), "{output:?}");
     }
 

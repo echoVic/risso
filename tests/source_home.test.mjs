@@ -1,21 +1,58 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { sourceHome, sourceApiKey, withoutProviderSettings, withoutRissoSettings } from "../scripts/release/source-home.mjs";
 
 test("the migration process-table fixture reader stays exclusive to debug builds", () => {
-  const root = new URL("../crates/orca-tui/src/", import.meta.url);
+  const repositoryRoot = path.resolve(import.meta.dirname, "..");
   const hook = "RISSO_TEST_MIGRATION_PROCESS_TABLE";
-  const readers = readdirSync(root, { recursive: true })
-    .filter((file) => file.endsWith(".rs"))
-    .flatMap((file) => {
-      const source = readFileSync(new URL(file, root), "utf8");
-      return source.includes(hook) ? [{ file, source }] : [];
+
+  function filesUnder(directory) {
+    const absolute = path.join(repositoryRoot, directory);
+    if (!existsSync(absolute)) return [];
+    return readdirSync(absolute, { withFileTypes: true }).flatMap((entry) => {
+      const child = path.posix.join(directory, entry.name);
+      if (entry.isDirectory()) return filesUnder(child);
+      return entry.isFile() ? [child] : [];
     });
-  assert.deepEqual(readers.map(({ file }) => file), ["migration_prompt.rs"]);
+  }
+
+  const sourceFiles = [
+    ...filesUnder("src"),
+    ...readdirSync(path.join(repositoryRoot, "crates"), { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .flatMap((entry) => filesUnder(path.posix.join("crates", entry.name, "src"))),
+  ];
+  const readers = sourceFiles.sort().flatMap((file) => {
+    const source = readFileSync(path.join(repositoryRoot, file), "utf8");
+    return source.includes(hook) ? [{ file, source }] : [];
+  });
+  assert.deepEqual(readers.map(({ file }) => file), ["crates/orca-tui/src/migration_prompt.rs"],
+    "only the guarded migration prompt may read the fixture process table");
+
+  const manifests = existsSync(path.join(repositoryRoot, ".git"))
+    ? execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
+      "Cargo.toml", ":(glob)**/Cargo.toml"], { cwd: repositoryRoot, encoding: "utf8" })
+        .split("\0").filter((file) => file && existsSync(path.join(repositoryRoot, file)))
+    : ["Cargo.toml", ...filesUnder("crates").filter((file) => path.posix.basename(file) === "Cargo.toml")];
+  const configurationFiles = new Set([
+    ...manifests,
+    ...[".cargo", ".github", "scripts"].flatMap(filesUnder),
+  ]);
+  const debugAssertionSettings = [
+    /\bdebug-assertions["']?\s*=\s*(?:true|1|yes|on)\b/i,
+    /\bCARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS\b/,
+    /(?:-C|--codegen)(?:[\s='",\x1f]|\\u001f|\\x1f)*debug-assertions\b/i,
+  ];
+  const enabledSettings = [...configurationFiles].filter((file) => {
+    const source = readFileSync(path.join(repositoryRoot, file), "utf8");
+    return debugAssertionSettings.some((setting) => setting.test(source));
+  });
+  assert.deepEqual(enabledSettings, [], "release debug assertions must not be enabled by repository configuration");
+
   const source = readers[0].source;
   assert.equal(source.split(hook).length - 1, 1, "every fixture reader must be guarded");
   const implementation = source.match(/^fn list_migration_processes\(\)[\s\S]*?^\}/m)?.[0];

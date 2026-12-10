@@ -5,9 +5,9 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - "Cargo.toml"
+      - "**/Cargo.toml"
       - "Cargo.lock"
-      - ".cargo/config.toml"
+      - ".cargo/**"
       - "src/**"
       - "crates/**"
       - "examples/**"
@@ -32,19 +32,13 @@ on:
       - "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract*"
       - ".config/nextest.toml"
       - ".gitattributes"
-      - ".github/workflows/runtime-contract.yml"
-      - ".github/workflows/release.yml"
-      - ".github/workflows/windows-ci.yml"
-      - ".github/workflows/tui-e2e.yml"
-      - ".github/workflows/pages.yml"
-      - ".github/workflows/site-check.yml"
-      - ".github/workflows/verify-release.yml"
+      - ".github/**"
   push:
     branches: [main]
     paths:
-      - "Cargo.toml"
+      - "**/Cargo.toml"
       - "Cargo.lock"
-      - ".cargo/config.toml"
+      - ".cargo/**"
       - "src/**"
       - "crates/**"
       - "examples/**"
@@ -69,13 +63,7 @@ on:
       - "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract*"
       - ".config/nextest.toml"
       - ".gitattributes"
-      - ".github/workflows/runtime-contract.yml"
-      - ".github/workflows/release.yml"
-      - ".github/workflows/windows-ci.yml"
-      - ".github/workflows/tui-e2e.yml"
-      - ".github/workflows/pages.yml"
-      - ".github/workflows/site-check.yml"
-      - ".github/workflows/verify-release.yml"
+      - ".github/**"
 
 permissions:
   contents: read

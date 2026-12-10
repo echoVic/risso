@@ -718,8 +718,9 @@ assert.ok(linuxPush, "Linux CI must validate relevant main-branch pushes");
 for (const trigger of [linuxPullRequest[1], linuxPush[1]]) {
   for (const marker of [
     "branches: [main]",
-    '"Cargo.toml"',
+    '"**/Cargo.toml"',
     '"Cargo.lock"',
+    '".cargo/**"',
     '"src/**"',
     '"crates/**"',
     '"tests/**"',
@@ -728,9 +729,7 @@ for (const trigger of [linuxPullRequest[1], linuxPush[1]]) {
     '"npm/risso/**"',
     '"scripts/**"',
     '".config/nextest.toml"',
-    '".github/workflows/release.yml"',
-    '".github/workflows/runtime-contract.yml"',
-    '".github/workflows/windows-ci.yml"',
+    '".github/**"',
   ]) {
     assert.ok(
       trigger.includes(marker),

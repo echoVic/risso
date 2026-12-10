@@ -2413,24 +2413,12 @@ mod tests {
     }
 
     fn start_output_command(service: &TerminalService, cwd: &Path) -> TerminalServiceOutput {
-        use orca_platform::shell::{ShellKind, ShellResolver};
-
         let overlay = TurnPermissionOverlay::default();
-        let command = match ShellResolver::for_current_host()
-            .resolve_from_environment()
-            .unwrap()
-            .kind()
-        {
-            ShellKind::Posix | ShellKind::GitBash => {
-                "while [ ! -f notice-output ]; do sleep 0.01; done; cat notice-output"
-            }
-            ShellKind::PowerShell(_) => {
-                "while (!(Test-Path notice-output)) { Start-Sleep -Milliseconds 10 }; $stdout = [Console]::OpenStandardOutput(); $bytes = [IO.File]::ReadAllBytes((Resolve-Path notice-output).Path); $stdout.Write($bytes, 0, $bytes.Length)"
-            }
-            ShellKind::Cmd => {
-                "for /l %i in (1,1,10000000) do @if exist notice-output (type notice-output & exit /b 0)"
-            }
-        };
+        let command = host_shell_command(
+            "while [ ! -f notice-output ]; do sleep 0.01; done; cat notice-output",
+            "while (!(Test-Path notice-output)) { Start-Sleep -Milliseconds 10 }; $stdout = [Console]::OpenStandardOutput(); $bytes = [IO.File]::ReadAllBytes((Resolve-Path notice-output).Path); $stdout.Write($bytes, 0, $bytes.Length)",
+            "for /l %i in (1,1,10000000) do @if exist notice-output (type notice-output & exit /b 0)",
+        );
         let started = start(
             service,
             request(command, cwd, &overlay, ShellTerminalMode::pipe()),
@@ -3048,23 +3036,15 @@ mod tests {
 
     #[test]
     fn an_end_sink_leaves_the_model_notification_as_it_was() {
-        use orca_platform::shell::{ShellKind, ShellResolver};
-
         let temp = tempfile::tempdir().expect("tempdir");
         let overlay = TurnPermissionOverlay::default();
         let (without_sink, _) = service(temp.path());
         let (with_sink, _, inbox) = service_with_end_sink(temp.path());
-        let command = match ShellResolver::for_current_host()
-            .resolve_from_environment()
-            .unwrap()
-            .kind()
-        {
-            ShellKind::Posix | ShellKind::GitBash => "read -r line; printf done; exit 3",
-            ShellKind::PowerShell(_) => {
-                "$null = [Console]::ReadLine(); [Console]::Write('done'); exit 3"
-            }
-            ShellKind::Cmd => "set /p line= & echo done & exit /b 3",
-        };
+        let command = host_shell_command(
+            "read -r line; printf done; exit 3",
+            "$null = [Console]::ReadLine(); [Console]::Write('done'); exit 3",
+            "set /p line= & echo done & exit /b 3",
+        );
         let mut notifications = Vec::new();
         for service in [&without_sink, &with_sink] {
             let started = start(
@@ -4217,29 +4197,49 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    #[allow(deprecated)]
     fn terminal_drawer_fixtures_run_in_cmd_exe() {
         use std::io::Write;
         use std::process::Stdio;
+
+        use orca_platform::process::{ProcessJob, read_child_pipe_line};
 
         let cwd = tempfile::tempdir().unwrap();
         let shell = orca_platform::shell::ShellResolver::for_current_host_in(cwd.path())
             .resolve(Some("cmd.exe"))
             .expect("resolve native cmd.exe");
         for (script, input, stdout, code) in [
-            (CMD_LONG_RUNNING_COMMAND, None, "ready", 0),
-            (CMD_GATED_COMMAND, Some(b"finish\r\n"), "", 0),
-            (CMD_FOREGROUND_EXIT, None, "ready", 3),
-            (CMD_BACKGROUND_EXIT, Some(b"finish\r\n"), "ready", 3),
+            (CMD_LONG_RUNNING_COMMAND, None, "ready", None),
+            (CMD_GATED_COMMAND, Some(b"finish\r\n"), "", Some(0)),
+            (CMD_FOREGROUND_EXIT, None, "ready", Some(3)),
+            (CMD_BACKGROUND_EXIT, Some(b"finish\r\n"), "ready", Some(3)),
         ] {
-            let mut child = shell
-                .command(script)
-                .to_command()
+            let mut command = shell.command(script).to_command();
+            command
                 .current_dir(cwd.path())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .expect("start cmd.exe");
+                .stderr(Stdio::piped());
+            let (mut child, job) =
+                ProcessJob::spawn_without_terminal(&mut command).expect("start cmd.exe");
+            let Some(code) = code else {
+                let mut output = child.stdout.take().unwrap();
+                let deadline = Instant::now() + SHELL_START_TIMEOUT;
+                let first_line = read_child_pipe_line(&mut output, || {
+                    Ok(Instant::now() >= deadline || child.try_wait()?.is_some())
+                });
+                let running = child.try_wait().unwrap().is_none();
+                job.terminate(1)
+                    .expect("stop the cmd fixture and its ping process");
+                let output = child.wait_with_output().expect("reap cmd.exe");
+                assert_eq!(first_line.unwrap().trim(), stdout, "{script}: {output:?}");
+                assert!(
+                    running,
+                    "the cmd fixture must still be running at readiness"
+                );
+                assert!(output.stderr.is_empty(), "{script}: {output:?}");
+                continue;
+            };
             if let Some(input) = input {
                 child.stdin.take().unwrap().write_all(input).unwrap();
             }

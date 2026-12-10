@@ -191,6 +191,7 @@ mod windows {
             .get_current_dir()
             .map(windows_launch_current_dir)
             .transpose()?;
+        let environment = environment_block(command)?;
         let pty = PtyPipeSet::new(cols, rows)?;
         let process_job = if detached {
             ProcessJob::create_unassigned_detached(job_name)?
@@ -212,7 +213,6 @@ mod windows {
             },
             lpAttributeList: attributes.as_mut_ptr(),
         };
-        let mut environment = environment_block(command);
         let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let flags = CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
         if unsafe {
@@ -223,7 +223,7 @@ mod windows {
                 std::ptr::null(),
                 0,
                 flags,
-                environment.as_mut_ptr().cast(),
+                environment.as_ptr().cast(),
                 cwd.as_ref().map_or(std::ptr::null(), |path| path.as_ptr()),
                 &startup.StartupInfo,
                 &mut info,
@@ -437,9 +437,17 @@ mod windows {
         line.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub(crate) fn environment_block(command: &Command) -> Vec<u16> {
+    pub(crate) fn environment_block(command: &Command) -> io::Result<Vec<u16>> {
         let mut values = std::env::vars_os().collect::<Vec<_>>();
         for (key, value) in command.get_envs() {
+            if key.as_encoded_bytes().contains(&0)
+                || value.is_some_and(|value| value.as_encoded_bytes().contains(&0))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Windows process environment contains NUL",
+                ));
+            }
             values.retain(|(existing, _)| !env_keys_equal(existing, key));
             if let Some(value) = value {
                 values.push((OsString::from(key), OsString::from(value)));
@@ -459,7 +467,7 @@ mod windows {
             block.push(0);
         }
         block.push(0);
-        block
+        Ok(block)
     }
 
     fn env_keys_equal(left: &std::ffi::OsStr, right: &std::ffi::OsStr) -> bool {

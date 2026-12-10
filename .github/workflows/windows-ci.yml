@@ -90,8 +90,10 @@ jobs:
       - name: Verify installer alias probe under Windows PowerShell 5.1
         shell: powershell
         run: ./tests/install-ps1-alias-probe.ps1
+      # Covers setup, all case limits in sequence, and both download measurements.
       - name: Verify installer downloads under Windows PowerShell 5.1
         shell: powershell
+        timeout-minutes: 30
         run: node --test tests/install_ps1_http_contract.test.mjs
       - name: Check the full workspace
         run: cargo check --workspace --all-targets --locked

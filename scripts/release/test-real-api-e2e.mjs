@@ -9,6 +9,8 @@ import path from "node:path";
 const repoRoot = path.resolve(import.meta.dirname, "..", "..");
 const script = path.join(repoRoot, "scripts", "release", "real-api-e2e.mjs");
 const tempDir = mkdtempSync(path.join(os.tmpdir(), "orca-real-api-e2e-test-"));
+const historyFixture = path.join(repoRoot, "tests", "fixtures", "session-history-replay.jsonl");
+const { session_id: historyReplaySessionId } = JSON.parse(readFileSync(historyFixture, "utf8").split("\n")[0]);
 
 function writeExecutable(filePath, contents) {
   writeFileSync(filePath, contents);
@@ -91,6 +93,7 @@ for (const name of ["RISSO_BASE_URL", "ORCA_BASE_URL", "RISSO_MODEL", "ORCA_MODE
   assert.ok(!(name in process.env), name + " reached the release child");
 }
 const logPath = ${JSON.stringify(logPath)};
+const historyReplaySessionId = ${JSON.stringify(historyReplaySessionId)};
 const args = process.argv.slice(2);
 appendFileSync(logPath, \`orca \${args.join(" ")}\\n\`);
 
@@ -103,7 +106,7 @@ if (process.env.ORCA_FAKE_BAD_CLI === "1" && args[0] === "exec") {
 if (args[0] === "exec") {
   const isHistoryReplay = args.join(" ").includes("ORCA_HISTORY_REPLAY_OK");
   if (isHistoryReplay) {
-    const historyPath = process.env.ORCA_HOME + "/sessions/2026/07/11/session-2026-07-11T00-00-00-history-replay-e2e.jsonl";
+    const historyPath = process.env.ORCA_HOME + "/sessions/2026/07/11/session-2026-07-11T00-00-00-" + historyReplaySessionId + ".jsonl";
     const records = readFileSync(historyPath, "utf8")
       .trim()
       .split(/\\r?\\n/)
@@ -528,13 +531,13 @@ if (args[0] === "--mode" && args[1] === "server") {
       return;
     }
     if (request.method === "thread/items/list") {
-      if (request.params.threadId === "history-replay-e2e") {
+      if (request.params.threadId === historyReplaySessionId) {
         process.stdout.write(JSON.stringify({
           id: request.id,
           event: "thread_items_list",
           data: [
             {
-              threadId: "history-replay-e2e",
+              threadId: historyReplaySessionId,
               turnId: "turn-1",
               itemId: "legacy-missing-tool-call",
               index: 1,
@@ -733,7 +736,7 @@ if (args[0] === "--mode" && args[1] === "server") {
     "orca exec --output-format jsonl --no-history --mode suggest --max-budget 0.01 Reply with exactly: ORCA_REAL_E2E_OK",
     "orca exec --output-format jsonl --mode full-auto --max-budget 0.01 --resume latest Do not call tools or retry prior work. Reply with exactly: ORCA_HISTORY_REPLAY_OK",
     "history-replay-fixture legacy-missing-tool-call missing-result",
-    "server-stdin {\"id\":\"history-replay-items\",\"method\":\"thread/items/list\",\"params\":{\"threadId\":\"history-replay-e2e\",\"limit\":20}}",
+    `server-stdin {"id":"history-replay-items","method":"thread/items/list","params":{"threadId":"${historyReplaySessionId}","limit":20}}`,
     `orca exec --output-format jsonl --save-history --mode suggest --max-budget 0.01 Remember this exact token for the next process: ${stableIdentitySentinel}. Reply with exactly: ORCA_STABLE_THREAD_IDENTITY_READY`,
     "server-stdin {\"id\":\"stable-identity-turns\",\"method\":\"thread/turns/list\",\"params\":{\"threadId\":\"run-stable-thread-test\",\"limit\":100}}",
     "server-stdin {\"id\":\"stable-identity-items\",\"method\":\"thread/items/list\",\"params\":{\"threadId\":\"run-stable-thread-test\",\"limit\":100}}",

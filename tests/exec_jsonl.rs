@@ -1102,6 +1102,144 @@ fn find_event<'a>(events: &'a [Value], event_type: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {event_type}"))
 }
 
+fn history_replay_command(
+    home: &TempDir,
+    cwd: &TempDir,
+    id_override: Option<&str>,
+) -> (Command, String) {
+    let mut records = parse_jsonl(include_bytes!("fixtures/session-history-replay.jsonl"));
+    if let Some(id) = id_override {
+        records[0]["session_id"] = id.into();
+    }
+    records[0]["cwd"] = serde_json::json!(cwd.path());
+    records[0]["provider"] = "mock".into();
+    records[0]["model"] = Value::Null;
+    let id = records[0]["session_id"].as_str().unwrap().to_owned();
+    let dir = home.path().join("sessions/2026/07/11");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join(format!("session-2026-07-11T00-00-00-{id}.jsonl")),
+        records
+            .iter()
+            .map(|record| format!("{record}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    command
+        .env("RISSO_HOME", home.path())
+        .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
+        .current_dir(cwd.path());
+    (command, id)
+}
+
+#[test]
+fn exec_history_replay_repairs_unanswered_call_and_continues() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let (mut command, id) = history_replay_command(&home, &cwd, None);
+    let resumed = command
+        .args([
+            "exec",
+            "--output-format",
+            "jsonl",
+            "--provider",
+            "mock",
+            "--mode",
+            "full-auto",
+            "--resume",
+            "latest",
+            "mock_history_echo",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        resumed.status.success(),
+        "legacy history fixture must resume: {}",
+        String::from_utf8_lossy(&resumed.stderr)
+    );
+    let events = parse_jsonl(&resumed.stdout);
+    let response = events
+        .iter()
+        .filter(|event| event["type"] == "assistant.message.delta")
+        .filter_map(|event| event["payload"]["text"].as_str())
+        .collect::<String>();
+    assert_eq!(
+        response,
+        "Mock history users: Legacy valid user context. | mock_history_echo"
+    );
+    let completed = &find_event(&events, "session.completed")["payload"];
+    assert_eq!(completed["session_id"], id);
+    assert_eq!(completed["status"], "success");
+
+    let request = serde_json::json!({
+        "id": "history-replay-items", "method": "thread/items/list",
+        "params": {"threadId": id, "limit": 20},
+    });
+    let mut server = Command::new(env!("CARGO_BIN_EXE_risso"))
+        .env("RISSO_HOME", home.path())
+        .env("ORCA_HOME", home.path())
+        .current_dir(cwd.path())
+        .args(["--mode", "server"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(server.stdin.take().unwrap(), "{request}").unwrap();
+    let projection = server.wait_with_output().unwrap();
+    assert!(projection.status.success(), "{projection:?}");
+    let items = parse_jsonl(&projection.stdout);
+    let repaired = items
+        .iter()
+        .find(|event| event["event"] == "thread_items_list")
+        .and_then(|event| event["data"].as_array())
+        .and_then(|items| {
+            items
+                .iter()
+                .find(|item| item["item"]["id"] == "legacy-missing-tool-call")
+        })
+        .map(|item| &item["item"])
+        .expect("the missing tool result must have a projected terminal");
+    assert_eq!(repaired["kind"], "indeterminate");
+    assert_eq!(repaired["status"], "indeterminate");
+    assert_eq!(repaired["terminalSource"], "compatibility_repair");
+    assert!(
+        !cwd.path()
+            .join("legacy-missing-tool-call-reexecuted")
+            .exists(),
+        "resume must never run the missing legacy invocation again"
+    );
+}
+
+#[test]
+fn exec_resume_with_non_uuid_names_the_session_and_recovery() {
+    let home = TempDir::new().unwrap();
+    let cwd = TempDir::new().unwrap();
+    let (mut command, id) = history_replay_command(&home, &cwd, Some("history-replay-e2e"));
+    let output = command
+        .args([
+            "exec",
+            "--provider",
+            "mock",
+            "--resume",
+            "latest",
+            "continue",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let diagnostic = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        diagnostic.contains(&id)
+            && diagnostic.contains("UUID")
+            && diagnostic.contains("without --resume"),
+        "resume must identify the invalid session and give a recovery step: {diagnostic}"
+    );
+}
+
 fn run_exec_with_stdin(args: &[&str], stdin: &str) -> std::process::Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args(args)

@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -402,60 +403,24 @@ function runHistoryReplay(args) {
   }
 
   const home = mkdtempSync(path.join(os.tmpdir(), "orca-history-replay-e2e-"));
-  const sessionDir = path.join(home, "sessions", "2026", "07", "11");
-  const sessionPath = path.join(
-    sessionDir,
-    "session-2026-07-11T00-00-00-history-replay-e2e.jsonl",
-  );
-  const sideEffectPath = path.join(home, "legacy-missing-tool-call-reexecuted");
-  mkdirSync(sessionDir, { recursive: true });
-  const records = [
-    {
-      type: "session.meta",
-      schema_version: 1,
-      session_id: "history-replay-e2e",
-      cwd: repoRoot,
-      provider: "deepseek",
-      model: "deepseek-flash",
-      title: "History replay validity e2e",
-      created_at: "2026-07-11T00:00:00Z",
-    },
-    {
-      type: "conversation.message",
-      message: {
-        role: "user",
-        content: "Legacy valid user context.",
-        pinned: false,
-      },
-    },
-    {
-      type: "conversation.message",
-      message: {
-        role: "assistant",
-        content: null,
-        reasoning_content: "synthetic incomplete tool invocation",
-        tool_calls: [
-          {
-            id: historyReplayCallId,
-            function_name: "bash",
-            arguments: JSON.stringify({
-              command: `touch ${JSON.stringify(sideEffectPath)}`,
-            }),
-          },
-        ],
-        pinned: false,
-      },
-    },
-  ];
-  writeFileSync(
-    sessionPath,
-    `${records.map((record) => JSON.stringify(record)).join("\n")}\n`,
-  );
-
   try {
+    const cwd = path.join(home, "workspace");
+    mkdirSync(cwd);
+    const fixture = path.join(repoRoot, "tests", "fixtures", "session-history-replay.jsonl");
+    const records = parseJsonLines(readFileSync(fixture, "utf8"), "legacy history fixture");
+    const meta = records[0];
+    meta.cwd = cwd;
+    const sessionDir = path.join(home, "sessions", "2026", "07", "11");
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(
+      path.join(sessionDir, `session-2026-07-11T00-00-00-${meta.session_id}.jsonl`),
+      `${records.map((record) => JSON.stringify(record)).join("\n")}\n`,
+    );
+    const sideEffectPath = path.join(cwd, "legacy-missing-tool-call-reexecuted");
     writeRealApiConfig(home);
+    const binary = /[/\\]/.test(args.orcaBin) ? path.resolve(repoRoot, args.orcaBin) : args.orcaBin;
     const output = run(
-      args.orcaBin,
+      binary,
       [
         "exec",
         "--output-format",
@@ -469,6 +434,7 @@ function runHistoryReplay(args) {
         `Do not call tools or retry prior work. Reply with exactly: ${historyReplaySentinel}`,
       ],
       {
+        cwd,
         env: realApiEnv(home, args.key),
         timeoutMs: args.timeoutMs,
       },
@@ -500,7 +466,7 @@ function runHistoryReplay(args) {
       id: "history-replay-items",
       method: "thread/items/list",
       params: {
-        threadId: "history-replay-e2e",
+        threadId: meta.session_id,
         limit: 20,
       },
     });

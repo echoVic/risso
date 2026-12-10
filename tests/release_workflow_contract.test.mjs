@@ -173,7 +173,7 @@ test("the published installer smokes exercise both fresh installs and upgrades",
 test("Windows x64 CI runs the HTTP installer contract under Windows PowerShell 5.1", () => {
   const x64 = windowsWorkflow.split("  native-x64:")[1]?.split("  native-arm64:")[0];
   assert.ok(x64, "Windows CI must define the native x64 job");
-  assert.match(x64, /Verify installer downloads under Windows PowerShell 5\.1\s+shell: powershell\s+run: node --test tests\/install_ps1_http_contract\.test\.mjs/,
+  assert.match(x64, /Verify installer downloads under Windows PowerShell 5\.1\s+shell: powershell\s+timeout-minutes: 30\s+run: node --test tests\/install_ps1_http_contract\.test\.mjs/,
     "Windows x64 must exercise the HTTP installer fixture in CI");
 });
 
@@ -334,11 +334,11 @@ test("runtime contract watches the workflows and other inputs its gates read", (
   assert.ok(triggers, "runtime contract needs both PR and main-push path filters");
   for (const [trigger, block] of [["PR", triggers[1]], ["push", triggers[2]]]) {
     for (const file of [
-      ".github/workflows/tui-e2e.yml", ".github/workflows/pages.yml", ".github/workflows/site-check.yml", ".github/workflows/verify-release.yml",
+      ".github/", "**/Cargo.toml",
       "docs/release-process.md", "npm/platform-package.json", "README.md", "LICENSE", ".gitignore",
       "docs/superpowers/specs/2026-07-28-native-windows-platform-foundation.manifest.json",
       "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-contract-design.md",
-      "site/", "docs/releases/", "docs/public-cli-manifest.json", ".cargo/config.toml", "examples/",
+      "site/", "docs/releases/", "docs/public-cli-manifest.json", ".cargo/", "examples/",
     ]) {
       const pattern = file.endsWith("/") ? `"${file}**"` : `"${file}"`;
       assert.ok(block.includes(pattern), `${trigger} must run the contract when ${file} changes`);

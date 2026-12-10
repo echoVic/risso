@@ -1,5 +1,7 @@
 use std::env;
 use std::ffi::OsStr;
+#[cfg(any(windows, test))]
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use crate::PlatformError;
@@ -188,6 +190,19 @@ fn find_executable_in(candidate: &str, workspace: Option<&Path>) -> Option<PathB
     if candidate_path.components().count() > 1 {
         return absolute_existing_path(candidate_path);
     }
+    let guard_roots = executable_guard_roots(workspace);
+    let path = env::var_os("PATH");
+    find_on_path(
+        &[candidate_path],
+        path.as_deref().into_iter().flat_map(env::split_paths),
+        &guard_roots,
+    )
+    .or_else(|| {
+        find_standard_windows_executable(candidate, guard_roots.first().map(PathBuf::as_path))
+    })
+}
+
+pub(crate) fn executable_guard_roots(workspace: Option<&Path>) -> Vec<PathBuf> {
     let mut guard_roots: Vec<PathBuf> = Vec::new();
     if let Some(current_directory) = env::current_dir().ok() {
         guard_roots.push(current_directory);
@@ -195,11 +210,17 @@ fn find_executable_in(candidate: &str, workspace: Option<&Path>) -> Option<PathB
     if let Some(workspace) = workspace {
         guard_roots.push(workspace.to_path_buf());
     }
-    let from_path = env::var_os("PATH")
-        .into_iter()
-        .flat_map(|value| env::split_paths(&value).collect::<Vec<_>>())
-        .find_map(|directory| {
-            let candidate_path = directory.join(candidate);
+    guard_roots
+}
+
+fn find_on_path(
+    candidates: &[impl AsRef<Path>],
+    mut directories: impl Iterator<Item = PathBuf>,
+    guard_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    directories.find_map(|directory| {
+        candidates.iter().find_map(|candidate| {
+            let candidate_path = directory.join(candidate.as_ref());
             if guard_roots
                 .iter()
                 .any(|root| is_current_directory_executable(&candidate_path, root))
@@ -207,10 +228,35 @@ fn find_executable_in(candidate: &str, workspace: Option<&Path>) -> Option<PathB
                 return None;
             }
             absolute_existing_path(&candidate_path)
-        });
-    from_path.or_else(|| {
-        find_standard_windows_executable(candidate, guard_roots.first().map(PathBuf::as_path))
+        })
     })
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn find_windows_program_on_path(
+    program: &OsStr,
+    pathext: Option<&OsStr>,
+    directories: impl Iterator<Item = PathBuf>,
+    guard_roots: &[PathBuf],
+) -> Option<PathBuf> {
+    if program.as_encoded_bytes().contains(&b'.') {
+        return find_on_path(&[program], directories, guard_roots);
+    }
+    // Use the Windows command search order for bare names. In particular, npm puts
+    // an extensionless POSIX script beside its .cmd shim in the same directory.
+    let candidates = pathext
+        .and_then(OsStr::to_str)
+        .unwrap_or(".COM;.EXE;.BAT;.CMD")
+        .split(';')
+        .map(str::trim)
+        .filter(|extension| extension.starts_with('.'))
+        .map(|extension| {
+            let mut name = OsString::from(program);
+            name.push(extension);
+            name
+        })
+        .collect::<Vec<_>>();
+    find_on_path(&candidates, directories, guard_roots)
 }
 
 #[cfg(windows)]
@@ -294,26 +340,23 @@ pub fn resolve_program_in(program: &str, workspace: Option<&Path>) -> Option<Pat
     if program.contains('/') || program.contains('\\') {
         return None;
     }
-    let resolved = find_executable_in(program, workspace);
     #[cfg(windows)]
     {
-        resolved.or_else(|| {
-            env::var_os("PATHEXT")
-                .into_iter()
-                .flat_map(|value| {
-                    value
-                        .to_string_lossy()
-                        .split(';')
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                })
-                .map(|extension| format!("{program}{extension}"))
-                .find_map(|candidate| find_executable_in(&candidate, workspace))
+        let guard_roots = executable_guard_roots(workspace);
+        let path = env::var_os("PATH");
+        find_windows_program_on_path(
+            OsStr::new(program),
+            env::var_os("PATHEXT").as_deref(),
+            path.as_deref().into_iter().flat_map(env::split_paths),
+            &guard_roots,
+        )
+        .or_else(|| {
+            find_standard_windows_executable(program, guard_roots.first().map(PathBuf::as_path))
         })
     }
     #[cfg(not(windows))]
     {
-        resolved
+        find_executable_in(program, workspace)
     }
 }
 
@@ -518,6 +561,33 @@ mod unix_tests {
 #[cfg(test)]
 mod path_lookup_tests {
     use super::*;
+
+    #[test]
+    fn windows_bare_name_skips_extensionless_shims_and_keeps_path_guards() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        for directory in [&workspace, &first, &second] {
+            std::fs::create_dir(directory).unwrap();
+        }
+        std::fs::write(workspace.join("tool.exe"), b"workspace executable").unwrap();
+        std::fs::write(first.join("tool"), b"#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(first.join("tool.cmd"), b"@exit /b 0\r\n").unwrap();
+        std::fs::write(second.join("tool.exe"), b"other executable").unwrap();
+
+        let located = find_windows_program_on_path(
+            OsStr::new("tool"),
+            Some(OsStr::new(".exe;.cmd")),
+            [workspace.clone(), first.clone(), second].into_iter(),
+            &[workspace],
+        );
+        assert_eq!(
+            located,
+            Some(first.join("tool.cmd")),
+            "Windows lookup must skip the POSIX shim and resolve the first eligible PATH directory"
+        );
+    }
 
     #[test]
     fn path_lookup_requires_an_executable_risso() {

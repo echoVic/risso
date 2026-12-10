@@ -37,10 +37,82 @@ mod windows {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    use orca_platform::process::ProcessJob;
+    use orca_platform::process::{ProcessJob, ProcessStdio};
     use orca_platform::terminal::{
         PtyExitStatus, WindowsPtyChild, spawn_windows_pty, spawn_windows_pty_named,
     };
+
+    #[test]
+    fn native_and_conpty_launch_bare_batch_names_past_posix_shims() {
+        let temp = tempfile::tempdir().unwrap();
+        let result = temp.path().join("arguments.txt");
+        std::fs::write(temp.path().join("batch-probe"), "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(
+            temp.path().join("batch-probe.cmd"),
+            "@echo off\r\n>\"%~dp0arguments.txt\" echo \"%~1\" \"%~2\" \"%~3\"\r\n",
+        )
+        .unwrap();
+        let mut command = Command::new("batch-probe");
+        command
+            .env("PATH", temp.path())
+            .env("PATHEXT", ".EXE;.CMD")
+            .args(["100%", "%PATH%", "a%20b"]);
+
+        let (mut child, _job) = ProcessJob::spawn_scoped_worker(
+            &command,
+            [ProcessStdio::Null, ProcessStdio::Null, ProcessStdio::Null],
+            None,
+        )
+        .expect("native launcher must find the .cmd shim by bare name");
+        assert!(
+            child.wait().unwrap().success(),
+            "native batch launch failed"
+        );
+        let expected = "\"100%\" \"%PATH%\" \"a%20b\"\r\n";
+        assert_eq!(std::fs::read_to_string(&result).unwrap(), expected);
+        std::fs::remove_file(&result).unwrap();
+
+        let mut process = spawn_windows_pty(&command, Some(100), Some(30))
+            .expect("ConPTY must find the .cmd shim by bare name");
+        let (_, _, reader) = output_reader(process.reader, None);
+        let status = wait_for_exit(&mut process.child, "ConPTY bare batch child");
+        process.input.close_terminal();
+        let output = reader.join().unwrap();
+        assert!(
+            status.success(),
+            "ConPTY batch launch failed: {status:?}\n{output}"
+        );
+        assert_eq!(std::fs::read_to_string(&result).unwrap(), expected);
+    }
+
+    #[test]
+    fn native_and_conpty_launch_reject_nul_in_environment() {
+        let executable = std::env::current_exe().unwrap();
+        for (key, value) in [
+            ("RISSO_TEST_KEY\0TAIL", "value"),
+            ("RISSO_TEST_KEY", "part\0tail"),
+        ] {
+            let mut command = Command::new(&executable);
+            command.args(["--list"]).env(key, value);
+            let ordinary = ProcessJob::spawn_scoped_worker(
+                &command,
+                [ProcessStdio::Null, ProcessStdio::Null, ProcessStdio::Null],
+                None,
+            )
+            .err()
+            .expect("native launch must reject a NUL in the environment");
+            let conpty = spawn_windows_pty(&command, Some(100), Some(30))
+                .err()
+                .expect("ConPTY must reject a NUL in the environment");
+            for error in [ordinary, conpty] {
+                assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+                assert!(
+                    error.to_string().contains("environment contains NUL"),
+                    "{error}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn conpty_batch_arguments_round_trip_after_path_normalization() {
