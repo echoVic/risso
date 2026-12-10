@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
@@ -8,7 +8,7 @@ use std::process::ExitStatus;
 
 use orca_platform::process::{
     ProcessAttributeList, ProcessJob, batch_command_line, is_windows_batch_file,
-    lock_windows_spawn, windows_launch_current_dir,
+    lock_windows_spawn, validate_windows_environment_entry, windows_launch_current_dir,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE,
@@ -409,7 +409,7 @@ fn spawn_with_security(
 ) -> Result<SandboxedProcess, WindowsSandboxError> {
     let (application, mut command_line) = launch_command(request.program, request.args)?;
     let application_name = wide_path(&application);
-    let mut environment = environment_block(request.env);
+    let mut environment = environment_block(request.env)?;
     let cwd = windows_launch_current_dir(request.cwd)?;
     let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let mut flags = CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
@@ -765,7 +765,7 @@ impl PipeSet {
     }
 }
 
-fn environment_block(overrides: &BTreeMap<String, Option<String>>) -> Vec<u16> {
+fn environment_block(overrides: &BTreeMap<String, Option<String>>) -> io::Result<Vec<u16>> {
     environment_block_from(std::env::vars_os(), overrides)
 }
 
@@ -775,7 +775,7 @@ fn environment_block(overrides: &BTreeMap<String, Option<String>>) -> Vec<u16> {
 fn environment_block_from(
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
     overrides: &BTreeMap<String, Option<String>>,
-) -> Vec<u16> {
+) -> io::Result<Vec<u16>> {
     let mut values = inherited
         .into_iter()
         .filter(|(key, _)| {
@@ -784,6 +784,7 @@ fn environment_block_from(
         })
         .collect::<Vec<_>>();
     for (key, value) in overrides {
+        validate_windows_environment_entry(OsStr::new(key), value.as_deref().map(OsStr::new))?;
         values.retain(|(existing, _)| !existing.to_string_lossy().eq_ignore_ascii_case(key));
         if let Some(value) = value {
             values.push((OsString::from(key), OsString::from(value)));
@@ -802,7 +803,7 @@ fn environment_block_from(
         block.push(0);
     }
     block.push(0);
-    block
+    Ok(block)
 }
 
 fn launch_command(program: &Path, args: &[OsString]) -> io::Result<(PathBuf, Vec<u16>)> {
@@ -932,7 +933,7 @@ mod tests {
         .map(|(key, value)| (OsString::from(key), OsString::from(value)));
         let overrides = BTreeMap::from([("EXPLICIT".to_string(), Some("1".to_string()))]);
 
-        let block = String::from_utf16(&environment_block_from(inherited, &overrides))
+        let block = String::from_utf16(&environment_block_from(inherited, &overrides).unwrap())
             .expect("environment block is UTF-16");
 
         assert!(!block.contains("sk-test-credential-178"), "{block:?}");
@@ -947,13 +948,33 @@ mod tests {
             ("risso_npm_bridge", "inherited"),
         ]
         .map(|(key, value)| (OsString::from(key), OsString::from(value)));
-        let block =
-            String::from_utf16(&environment_block_from(inherited.clone(), &BTreeMap::new()))
-                .unwrap();
+        let block = String::from_utf16(
+            &environment_block_from(inherited.clone(), &BTreeMap::new()).unwrap(),
+        )
+        .unwrap();
         assert_eq!(block, "\0");
         let overrides = BTreeMap::from([("RISSO_INVOKED_AS".into(), Some("orca".into()))]);
-        let block = String::from_utf16(&environment_block_from(inherited, &overrides)).unwrap();
+        let block =
+            String::from_utf16(&environment_block_from(inherited, &overrides).unwrap()).unwrap();
         assert_eq!(block, "RISSO_INVOKED_AS=orca\0\0");
+    }
+
+    #[test]
+    fn environment_block_rejects_nul_overrides() {
+        for (key, value) in [
+            ("RISSO_TEST\0TAIL", Some("value")),
+            ("RISSO_TEST\0TAIL", None),
+            ("RISSO_TEST", Some("value\0tail")),
+        ] {
+            let overrides = BTreeMap::from([(key.to_owned(), value.map(str::to_owned))]);
+            let error = environment_block_from([], &overrides)
+                .expect_err("sandbox environment must reject NUL");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                "Windows process environment contains NUL"
+            );
+        }
     }
 
     #[test]

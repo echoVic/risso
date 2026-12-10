@@ -1125,6 +1125,10 @@ fn history_replay_command(
             .collect::<String>(),
     )
     .unwrap();
+    (isolated_history_command(home, cwd), id)
+}
+
+fn isolated_history_command(home: &TempDir, cwd: &TempDir) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     command
         .env("RISSO_HOME", home.path())
@@ -1132,7 +1136,7 @@ fn history_replay_command(
         .env_remove("RISSO_INVOKED_AS")
         .env_remove("RISSO_NPM_BRIDGE")
         .current_dir(cwd.path());
-    (command, id)
+    command
 }
 
 #[test]
@@ -1231,11 +1235,44 @@ fn exec_resume_with_non_uuid_names_the_session_and_recovery() {
         .output()
         .unwrap();
     assert!(!output.status.success());
+    let fork = isolated_history_command(&home, &cwd)
+        .args([
+            "exec",
+            "--json",
+            "--provider",
+            "mock",
+            "--fork",
+            &id,
+            "mock_history_echo",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fork.status.success(),
+        "fork must preserve the legacy conversation: {fork:?}"
+    );
+    let events = parse_jsonl(&fork.stdout);
+    let completed = &find_event(&events, "session.completed")["payload"];
+    assert_eq!(completed["status"], "success");
+    let fork_id = completed["session_id"].as_str().unwrap();
+    assert!(
+        uuid::Uuid::parse_str(fork_id).is_ok(),
+        "the fork must have a resumable UUID"
+    );
+    assert!(
+        String::from_utf8_lossy(&fork.stdout)
+            .contains("Mock history users: Legacy valid user context. | mock_history_echo")
+    );
+    let histories = session_documents(home.path());
+    assert!(
+        histories
+            .iter()
+            .any(|(_, records)| records[0]["session_id"] == id && records.len() == 3),
+        "fork must leave the source conversation intact"
+    );
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     assert!(
-        diagnostic.contains(&id)
-            && diagnostic.contains("UUID")
-            && diagnostic.contains("without --resume"),
+        diagnostic.contains(&id) && diagnostic.contains("UUID") && diagnostic.contains("--fork"),
         "resume must identify the invalid session and give a recovery step: {diagnostic}"
     );
 }

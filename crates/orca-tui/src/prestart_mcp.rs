@@ -850,9 +850,8 @@ mod tests {
             elsewhere.shutdown().expect("shut the runtime host down");
         }
 
-        /// The session id of a conversation an old `orca` saved in `home`
-        /// under an id that is no uuid. A thread resumes it, but it has no
-        /// typed surface for the TUI to read.
+        /// A fixture with a non-UUID session ID. The resumed thread lacks
+        /// the typed surface the TUI needs to read it.
         fn a_legacy_conversation(home: &std::path::Path) -> String {
             let mut meta =
                 orca_runtime::history::create_meta(home, "mock", None, "an old conversation");

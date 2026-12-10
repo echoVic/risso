@@ -3958,10 +3958,13 @@ impl RuntimeThreadHandle {
         let surface = self.headless_surface().ok_or_else(|| match self.session_id() {
             Some(id) if uuid::Uuid::parse_str(id).is_err() => io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("cannot resume session {id:?} because its ID is not a UUID. Start a new session without --resume."),
+                format!(
+                    "cannot resume session {id:?} because its ID is not a UUID. Use `{} exec --fork <session-id>` with that ID to continue a copy of the conversation.",
+                    orca_core::brand::launched_command_name(),
+                ),
             ),
             Some(id) => io::Error::other(format!(
-                "could not attach the headless runtime surface for session {id:?}. Start a new session without --resume."
+                "could not attach the headless runtime surface for session {id:?}"
             )),
             None => io::Error::other("could not attach the headless runtime surface for this run"),
         })?;

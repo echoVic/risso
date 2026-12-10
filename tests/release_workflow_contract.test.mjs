@@ -12,6 +12,31 @@ const windowsWorkflow = readFileSync(path.join(root, ".github", "workflows", "wi
 const tuiWorkflow = readFileSync(path.join(root, ".github", "workflows", "tui-e2e.yml"), "utf8");
 const runtimeWorkflow = readFileSync(path.join(root, ".github", "workflows", "runtime-contract.yml"), "utf8");
 
+test("release artifact hook check rejects and accepts binary fixtures", (t) => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "release-hook-artifact-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const contaminated = path.join(directory, "contaminated");
+  const clean = path.join(directory, "clean");
+  writeFileSync(contaminated, Buffer.concat([Buffer.from([0, 1, 2]), Buffer.from("TEST_MIGRATION_PROCESS_TABLE")]));
+  writeFileSync(clean, Buffer.from("release executable fixture"));
+  const check = (file) => spawnSync(process.execPath,
+    [path.join(root, "scripts/release/check-migration-hook-absent.mjs"), file], { encoding: "utf8" });
+  const rejected = check(contaminated);
+  assert.ifError(rejected.error);
+  assert.equal(rejected.status, 1, "a binary containing the hook suffix must fail verification");
+  assert.match(rejected.stderr, /release binary contains the migration test hook string/);
+  const accepted = check(clean);
+  assert.ifError(accepted.error);
+  assert.equal(accepted.status, 0, accepted.stderr);
+});
+
+test("release workflows check each built release binary for the migration fixture hook", () => {
+  assert.match(workflow, /cargo build --release --target \$\{\{ matrix\.target \}\} --locked\s+- name: Check release binary omits the migration test hook\s+run: node scripts\/release\/check-migration-hook-absent\.mjs "target\/\$\{\{ matrix\.target \}\}\/release\/\$\{\{ matrix\.binary \}\}"/,
+    "every release matrix member must check its binary before packaging");
+  assert.match(windowsWorkflow, /cargo build --release --locked\s+node scripts\/release\/check-migration-hook-absent\.mjs "target\/release\/risso\.exe"\s+& "\.\/target\/release\/risso\.exe" --version/,
+    "the native Windows release build must check its binary before the smoke test");
+});
+
 test("release uses npm trusted publishing instead of a long-lived token", () => {
   assert.match(workflow, /Verify repository version sync\n\s+run: node scripts\/release\/verify-version-sync\.mjs/);
   assert.match(workflow, /npm:\n[\s\S]*permissions:\n\s+contents: read\n\s+id-token: write/);
@@ -173,8 +198,10 @@ test("the published installer smokes exercise both fresh installs and upgrades",
 test("Windows x64 CI runs the HTTP installer contract under Windows PowerShell 5.1", () => {
   const x64 = windowsWorkflow.split("  native-x64:")[1]?.split("  native-arm64:")[0];
   assert.ok(x64, "Windows CI must define the native x64 job");
-  assert.match(x64, /Verify installer downloads under Windows PowerShell 5\.1\s+shell: powershell\s+timeout-minutes: 30\s+run: node --test tests\/install_ps1_http_contract\.test\.mjs/,
+  assert.match(x64, /Verify installer downloads under Windows PowerShell 5\.1\s+shell: powershell\s+timeout-minutes: 30\s+run: node --test --test-skip-pattern "PowerShell download progress measurements" tests\/install_ps1_http_contract\.test\.mjs/,
     "Windows x64 must exercise the HTTP installer fixture in CI");
+  assert.match(x64, /Run the full Windows test suite[\s\S]+?Measure Windows PowerShell download progress\s+shell: powershell\s+continue-on-error: true\s+timeout-minutes: 7\s+run: node --test --test-name-pattern "PowerShell download progress measurements" tests\/install_ps1_http_contract\.test\.mjs/,
+    "download timing must run after the Windows contracts and remain diagnostic");
 });
 
 test("Windows CI and release dry-runs fail when a named Rust filter matches no tests", () => {

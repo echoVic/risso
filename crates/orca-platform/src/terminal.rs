@@ -19,8 +19,8 @@ mod windows {
     };
 
     use crate::process::{
-        ProcessAttributeList, ProcessJob, lock_windows_spawn, windows_launch_command,
-        windows_launch_current_dir,
+        ProcessAttributeList, ProcessJob, lock_windows_spawn, validate_windows_environment_entry,
+        windows_launch_command, windows_launch_current_dir,
     };
 
     const INFINITE: u32 = 0xffff_ffff;
@@ -440,14 +440,7 @@ mod windows {
     pub(crate) fn environment_block(command: &Command) -> io::Result<Vec<u16>> {
         let mut values = std::env::vars_os().collect::<Vec<_>>();
         for (key, value) in command.get_envs() {
-            if key.as_encoded_bytes().contains(&0)
-                || value.is_some_and(|value| value.as_encoded_bytes().contains(&0))
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Windows process environment contains NUL",
-                ));
-            }
+            validate_windows_environment_entry(key, value)?;
             values.retain(|(existing, _)| !env_keys_equal(existing, key));
             if let Some(value) = value {
                 values.push((OsString::from(key), OsString::from(value)));

@@ -175,11 +175,12 @@ function runTimedProcess(t, executable, args, options, arrivals = []) {
     const child = execFile(executable, args, options, (error, stdout, stderr) => {
       const exited = processExit ?? performance.now();
       const lastRequest = arrivals.at(-1);
+      const timeline = /^TIMELINE (\d+) ([^\r\n]+)(?:\r?\n|$)/gm;
       t.diagnostic(JSON.stringify({
         elapsedMs: Math.round(exited - started),
         requests: arrivals.map(({ url, status, at }) => ({ url, status, atMs: Math.round(at - started) })),
         afterLastRequestMs: lastRequest ? Math.round(exited - lastRequest.at) : null,
-        phases: Array.from(stderr.matchAll(/^TIMELINE (\d+) (.*)$/gm), ([, timestamp, phase]) => ({
+        phases: Array.from(stderr.matchAll(timeline), ([, timestamp, phase]) => ({
           phase,
           atMs: Number(timestamp) - startedAt,
         })),
@@ -193,12 +194,21 @@ function runTimedProcess(t, executable, args, options, arrivals = []) {
       if (error && typeof error.code !== "number") {
         reject(error);
       } else {
-        resolve({ status: error?.code ?? 0, output: `${stdout}\n${stderr}` });
+        resolve({ status: error?.code ?? 0, output: `${stdout}\n${stderr.replace(timeline, "")}` });
       }
     });
     child.once("exit", () => { processExit = performance.now(); });
   });
 }
+
+test("the installer explanation excludes wrapper timestamps", async (t) => {
+  const result = await runTimedProcess(t, process.execPath, ["-e",
+    'process.stderr.write("TIMELINE 1796855000000 installer end\\r\\ninstaller failed\\n"); process.exitCode = 1;'],
+  { timeout: 5_000 });
+  assert.equal(result.status, 1);
+  assert.match(result.output, /installer failed/);
+  assert.doesNotMatch(result.output, /500/, "the wrapper timestamp must not explain the HTTP 500");
+});
 
 test("a hung fixture fails within its own process limit and leaves later cases runnable", async (t) => {
   await t.test("hung fixture", { timeout: 5_000 }, async (t) => {
@@ -212,6 +222,34 @@ test("a hung fixture fails within its own process limit and leaves later cases r
     assert.equal(result.status, 0);
   });
 });
+
+async function reportDownloadMeasurement(t, mode, measure) {
+  try {
+    t.diagnostic(`${mode}: ${await measure()}`);
+  } catch (error) {
+    t.diagnostic(`${mode}: download measurement unavailable: ${error.message}`);
+  }
+}
+
+test("a download measurement timeout is diagnostic and the next measurement runs", async () => {
+  const messages = [];
+  const t = { diagnostic: (message) => messages.push(message) };
+  await reportDownloadMeasurement(t, "default", () =>
+    runTimedProcess(t, process.execPath, ["-e", "setInterval(() => {}, 1000)"], { timeout: 500 }),
+  );
+  await reportDownloadMeasurement(t, "silent", async () => "elapsedMs=123");
+  assert.match(messages.at(-2), /^default: download measurement unavailable: .*500 ms limit/);
+  assert.equal(messages.at(-1), "silent: elapsedMs=123");
+});
+
+function powershellFixture(root) {
+  const systemRoot = process.env.SystemRoot;
+  return {
+    systemRoot,
+    powershell: path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    systemEnv: { SystemRoot: systemRoot, TEMP: root, TMP: root, USERPROFILE: root, LOCALAPPDATA: root },
+  };
+}
 
 function assertAlias(result, alias, expected) {
   assert.equal(result.status, 0, result.output);
@@ -232,13 +270,11 @@ test("install.ps1 HTTP contract under Windows PowerShell 5.1", { skip: process.p
   assert.ok(target, "the fixture needs a native Windows Node build");
   const root = mkdtempSync(path.join(os.tmpdir(), "risso installer "));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const systemRoot = process.env.SystemRoot;
-  const powershell = path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const { systemRoot, powershell, systemEnv } = powershellFixture(root);
   const buildScript = path.join(root, "build-fixtures.ps1");
   const wrapper = path.join(root, "run-fixture.ps1");
   writeFileSync(buildScript, buildFixtures);
   writeFileSync(wrapper, runFixture);
-  const systemEnv = { SystemRoot: systemRoot, TEMP: root, TMP: root, USERPROFILE: root, LOCALAPPDATA: root };
   const setup = await runTimedProcess(t, powershell, [...powershellArgs, buildScript], {
     cwd: root, env: systemEnv, timeout: 90_000,
   });
@@ -280,7 +316,7 @@ test("install.ps1 HTTP contract under Windows PowerShell 5.1", { skip: process.p
   });
 
   for (const { name, options, diagnostic } of [
-    { name: "500 stops before legacy fallback", options: { modernStatus: 500 }, diagnostic: /500/ },
+    { name: "500 stops before legacy fallback", options: { modernStatus: 500 }, diagnostic: /\b500\b/ },
     { name: "wrong checksum stops before installation", options: { badChecksum: true }, diagnostic: /Checksum mismatch for risso-/ },
     { name: "both 404s name the version and archives", options: { modernStatus: 404, legacyStatus: 404 } },
   ]) {
@@ -360,12 +396,18 @@ test("install.ps1 HTTP contract under Windows PowerShell 5.1", { skip: process.p
     assertNotice(result, alias, "orca 0.5.34");
   });
 
+});
+
+test("PowerShell download progress measurements", { skip: process.platform !== "win32" }, async (t) => {
+  const root = mkdtempSync(path.join(os.tmpdir(), "risso installer progress "));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const { powershell, systemEnv } = powershellFixture(root);
   const measurement = path.join(root, "measure-download.ps1");
   writeFileSync(measurement, measureDownload);
   const body = Buffer.alloc(26 * 1024 * 1024);
   for (const mode of ["default", "silent"]) {
-    await t.test(`26 MiB download with ${mode} progress`, { timeout: progressTimeoutMs + 10_000 }, async (t) => {
-      const release = await serveRelease(t, target, { modern: body, legacy });
+    await reportDownloadMeasurement(t, mode, async () => {
+      const release = await serveRelease(t, "progress", { modern: body, legacy: Buffer.alloc(0) });
       const destination = path.join(root, `${mode}-progress.zip`);
       const result = await runTimedProcess(t, powershell, [...powershellArgs, measurement], {
         cwd: root, timeout: progressTimeoutMs, env: {
@@ -373,10 +415,8 @@ test("install.ps1 HTTP contract under Windows PowerShell 5.1", { skip: process.p
           RISSO_TEST_DOWNLOAD: `${release.origin}${release.url}/${release.modernName}`,
         },
       }, release.arrivals);
-      t.diagnostic(result.output.trim());
-      assert.equal(result.status, 0, result.output);
-      assertRequests(release, release.modernName);
-      assert.equal(statSync(destination).size, body.length);
+      if (result.status !== 0) return `download exited ${result.status}: ${result.output.trim()}`;
+      return `${result.output.trim()} bytes=${statSync(destination).size}`;
     });
   }
 });

@@ -465,8 +465,8 @@ fn resolve_program(command: &Command) -> io::Result<PathBuf> {
         .ok()
         .and_then(|path| path.parent().map(Path::to_owned));
     let parent_path = std::env::var_os("PATH");
-    let inherited_search = application_dir
-        .into_iter()
+    let directories = child_dirs
+        .chain(application_dir)
         .chain(system_directory(GetSystemDirectoryW).ok())
         .chain(system_directory(GetWindowsDirectoryW).ok())
         .chain(
@@ -475,11 +475,21 @@ fn resolve_program(command: &Command) -> io::Result<PathBuf> {
                 .into_iter()
                 .flat_map(std::env::split_paths),
         )
-        .filter(|dir| !dir.as_os_str().is_empty());
-    find_windows_program_on_path(filename, pathext, child_dirs, &[])
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .collect::<Vec<_>>();
+    // Keep the pre-PATHEXT lookup used by std and the pipe launcher. Only
+    // programs that need the new suffix search have to clear the cwd guards.
+    let mut original_name = filename.to_os_string();
+    if !filename.as_encoded_bytes().contains(&b'.') {
+        original_name.push(".exe");
+    }
+    directories
+        .iter()
+        .map(|dir| dir.join(&original_name))
+        .find(|candidate| candidate.is_file())
         .or_else(|| {
             let guard_roots = executable_guard_roots(command.get_current_dir());
-            find_windows_program_on_path(filename, pathext, inherited_search, &guard_roots)
+            find_windows_program_on_path(filename, pathext, directories.into_iter(), &guard_roots)
         })
         .map(std::path::absolute)
         .transpose()?

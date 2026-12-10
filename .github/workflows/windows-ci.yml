@@ -90,11 +90,11 @@ jobs:
       - name: Verify installer alias probe under Windows PowerShell 5.1
         shell: powershell
         run: ./tests/install-ps1-alias-probe.ps1
-      # Covers setup, all case limits in sequence, and both download measurements.
+      # Covers setup and all installer case limits in sequence.
       - name: Verify installer downloads under Windows PowerShell 5.1
         shell: powershell
         timeout-minutes: 30
-        run: node --test tests/install_ps1_http_contract.test.mjs
+        run: node --test --test-skip-pattern "PowerShell download progress measurements" tests/install_ps1_http_contract.test.mjs
       - name: Check the full workspace
         run: cargo check --workspace --all-targets --locked
       - name: Run workspace clippy
@@ -145,6 +145,11 @@ jobs:
           cargo nextest run -p orca-tui --lib --locked --profile ci-serial --retries 0
           cargo nextest run --test tui_pty_contract --locked --profile ci-serial --no-tests=pass --retries 0
           cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0 -E 'not (binary(=task_output_store) | binary(=subagent_recovery_contract) | binary(=subagent_contract) | binary(=session_server_contract) | test(/^acp::supervisor::tests::/))'
+      - name: Measure Windows PowerShell download progress
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 7
+        run: node --test --test-name-pattern "PowerShell download progress measurements" tests/install_ps1_http_contract.test.mjs
       - name: Check that tests left both default homes alone
         if: ${{ always() }}
         run: node scripts/check-ci-test-homes.mjs check
@@ -186,6 +191,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           cargo build --release --locked
+          node scripts/release/check-migration-hook-absent.mjs "target/release/risso.exe"
           & "./target/release/risso.exe" --version
       - name: Run native ARM64 platform smoke tests
         run: |

@@ -32,6 +32,7 @@ fn wait_for_output_quiet(
 #[cfg(windows)]
 mod windows {
     use std::io::Read;
+    use std::path::PathBuf;
     use std::process::Command;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -41,6 +42,160 @@ mod windows {
     use orca_platform::terminal::{
         PtyExitStatus, WindowsPtyChild, spawn_windows_pty, spawn_windows_pty_named,
     };
+
+    #[test]
+    #[allow(deprecated)]
+    fn parent_path_keeps_native_launches_under_child_cwd_and_guards_batch() {
+        const FIXTURE_CWD: &str = "RISSO_TEST_TERMINAL_PATH_CWD";
+        let Some(cwd) = std::env::var_os(FIXTURE_CWD) else {
+            let temp = tempfile::tempdir().unwrap();
+            let bin = temp.path().join("bin");
+            std::fs::create_dir(&bin).unwrap();
+            std::fs::copy(
+                windows_system_program("cmd.exe"),
+                bin.join("risso-native-path-fixture.exe"),
+            )
+            .unwrap();
+            std::fs::write(bin.join("risso-batch-path-fixture.cmd"), b"@exit /b 0\r\n").unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "windows::parent_path_keeps_native_launches_under_child_cwd_and_guards_batch",
+                ])
+                .env(FIXTURE_CWD, temp.path())
+                .env("PATH", &bin)
+                .env("PATHEXT", ".EXE;.CMD")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "isolated PATH test failed: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        };
+
+        let mut command = Command::new("risso-native-path-fixture");
+        command.current_dir(&cwd).args(["/D", "/C", "exit 0"]);
+        let (mut child, _job) = ProcessJob::spawn(
+            command
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+        .expect("std must find the executable through parent PATH");
+        assert!(child.wait().unwrap().success());
+        let (mut child, _job) = ProcessJob::spawn_scoped_worker(&command, null_streams(), None)
+            .expect("the native launcher must still find executables under the child cwd");
+        assert!(child.wait().unwrap().success());
+
+        let mut pty = spawn_windows_pty(&command, Some(100), Some(30))
+            .expect("ConPTY must still find executables under the child cwd");
+        let (_, _, reader) = output_reader(pty.reader, None);
+        let status = wait_for_exit(&mut pty.child, "ConPTY parent-PATH fixture");
+        pty.input.close_terminal();
+        let output = reader.join().unwrap();
+        assert!(status.success(), "{status:?}: {output}");
+
+        assert_guarded_batch_launch(&cwd);
+    }
+
+    fn windows_system_program(name: &str) -> PathBuf {
+        PathBuf::from(std::env::var_os("SystemRoot").expect("Windows system root"))
+            .join("System32")
+            .join(name)
+    }
+
+    fn null_streams() -> [ProcessStdio; 3] {
+        [ProcessStdio::Null, ProcessStdio::Null, ProcessStdio::Null]
+    }
+
+    #[allow(deprecated)]
+    fn assert_guarded_batch_launch(cwd: &std::ffi::OsStr) {
+        let mut command = Command::new("risso-batch-path-fixture");
+        command.current_dir(cwd);
+        let std = ProcessJob::spawn(&mut command)
+            .expect_err("std does not discover the batch file by bare name");
+        let native = ProcessJob::spawn_scoped_worker(&command, null_streams(), None)
+            .expect_err("native PATH fallback must guard the child cwd");
+        let conpty = spawn_windows_pty(&command, Some(100), Some(30))
+            .err()
+            .expect("ConPTY PATH fallback must guard the child cwd");
+        for error in [std, native, conpty] {
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
+        }
+    }
+
+    #[test]
+    fn cmd_dotted_name_pathext_diagnostic() {
+        let temp = tempfile::tempdir().unwrap();
+        let bin = temp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::fs::copy(
+            windows_system_program("hostname.exe"),
+            bin.join("tool3.12.exe"),
+        )
+        .unwrap();
+        let output = Command::new(windows_system_program("cmd.exe"))
+            .args(["/D", "/C", "tool3.12"])
+            .current_dir(temp.path())
+            .env("PATH", &bin)
+            .env("PATHEXT", ".COM;.EXE;.BAT;.CMD")
+            .output()
+            .expect("run cmd.exe for the dotted-name comparison");
+        println!(
+            "cmd /D /C tool3.12: status={}, stdout present={}, stderr={:?}",
+            output.status,
+            !output.stdout.is_empty(),
+            String::from_utf8_lossy(&output.stderr),
+        );
+    }
+
+    #[test]
+    fn real_path_npx_runs_with_pipes_and_conpty() {
+        let Some(npx) = orca_platform::shell::resolve_program("npx") else {
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "npx was not found on CI PATH"
+            );
+            println!("skipping npx contract: npm's npx launcher was not found on PATH");
+            return;
+        };
+        assert!(
+            orca_platform::process::is_windows_batch_file(&npx)
+                && npx.file_name().unwrap().eq_ignore_ascii_case("npx.cmd"),
+            "expected npm's npx.cmd on PATH, found {npx:?}"
+        );
+        let temp = tempfile::tempdir().unwrap();
+        let output = Command::new(&npx)
+            .arg("--version")
+            .current_dir(temp.path())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "npx with pipes: {output:?}");
+        let version = String::from_utf8(output.stdout).unwrap();
+        let version = version.trim();
+        assert!(
+            version.starts_with(|c: char| c.is_ascii_digit()),
+            "{version:?}"
+        );
+
+        let mut command = Command::new("npx");
+        command.arg("--version").current_dir(temp.path());
+        let mut pty = spawn_windows_pty(&command, Some(100), Some(30))
+            .expect("ConPTY must find the npm shim on the parent PATH");
+        let (bytes, seen, reader) = output_reader(pty.reader, Some(version));
+        let status = wait_for_exit(&mut pty.child, "ConPTY npx --version");
+        let printed = super::wait_for_output_quiet(&bytes, &seen, Duration::from_secs(30));
+        pty.input.close_terminal();
+        let output = reader.join().unwrap();
+        assert!(
+            status.success() && printed,
+            "npx with ConPTY: {status:?}, {output:?}"
+        );
+        println!("npx --version with pipes and ConPTY: {version} ({npx:?})");
+    }
 
     #[test]
     fn native_and_conpty_launch_bare_batch_names_past_posix_shims() {

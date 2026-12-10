@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -8,9 +8,28 @@ import { sourceHome, sourceApiKey, withoutProviderSettings, withoutRissoSettings
 
 test("the migration process-table fixture reader stays exclusive to debug builds", () => {
   const repositoryRoot = path.resolve(import.meta.dirname, "..");
-  const hook = "RISSO_TEST_MIGRATION_PROCESS_TABLE";
+  const hook = "TEST_MIGRATION_PROCESS_TABLE";
 
+  function gitFiles() {
+    if (!existsSync(path.join(repositoryRoot, ".git"))) return null;
+    try {
+      return execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+        cwd: repositoryRoot,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).split("\0").filter((file) =>
+        file && lstatSync(path.join(repositoryRoot, file), { throwIfNoEntry: false })?.isFile());
+    } catch {
+      // Source archives and separately mounted worktrees can lack git metadata.
+      return null;
+    }
+  }
+
+  const repositoryFiles = gitFiles();
   function filesUnder(directory) {
+    if (repositoryFiles) {
+      return repositoryFiles.filter((file) => file.startsWith(`${directory}/`));
+    }
     const absolute = path.join(repositoryRoot, directory);
     if (!existsSync(absolute)) return [];
     return readdirSync(absolute, { withFileTypes: true }).flatMap((entry) => {
@@ -33,10 +52,8 @@ test("the migration process-table fixture reader stays exclusive to debug builds
   assert.deepEqual(readers.map(({ file }) => file), ["crates/orca-tui/src/migration_prompt.rs"],
     "only the guarded migration prompt may read the fixture process table");
 
-  const manifests = existsSync(path.join(repositoryRoot, ".git"))
-    ? execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
-      "Cargo.toml", ":(glob)**/Cargo.toml"], { cwd: repositoryRoot, encoding: "utf8" })
-        .split("\0").filter((file) => file && existsSync(path.join(repositoryRoot, file)))
+  const manifests = repositoryFiles
+    ? repositoryFiles.filter((file) => path.posix.basename(file) === "Cargo.toml")
     : ["Cargo.toml", ...filesUnder("crates").filter((file) => path.posix.basename(file) === "Cargo.toml")];
   const configurationFiles = new Set([
     ...manifests,
@@ -45,7 +62,7 @@ test("the migration process-table fixture reader stays exclusive to debug builds
   const debugAssertionSettings = [
     /\bdebug-assertions["']?\s*=\s*(?:true|1|yes|on)\b/i,
     /\bCARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS\b/,
-    /(?:-C|--codegen)(?:[\s='",\x1f]|\\u001f|\\x1f)*debug-assertions\b/i,
+    /(?:-C|--codegen)(?:[\s='",\x1f]|\\u001f|\\x1f)*debug[-_]assertions\b/i,
   ];
   const enabledSettings = [...configurationFiles].filter((file) => {
     const source = readFileSync(path.join(repositoryRoot, file), "utf8");
@@ -62,7 +79,7 @@ test("the migration process-table fixture reader stays exclusive to debug builds
     .replace(/\s+/g, "");
   assert.equal(code,
     'fnlist_migration_processes()->io::Result<Vec<(u32,String)>>{'
-      + '#[cfg(all(debug_assertions,unix))]ifletSome(table)=std::env::var_os("' + hook + '"){'
+      + '#[cfg(all(debug_assertions,unix))]ifletSome(table)=std::env::var_os("RISSO_' + hook + '"){'
       + 'returnserde_json::from_slice(&std::fs::read(table)?).map_err(io::Error::other);}'
       + 'home_migration::list_system_processes()}',
     "the process-table fixture reader must stay directly gated by cfg(all(debug_assertions, unix))");

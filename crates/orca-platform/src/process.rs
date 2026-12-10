@@ -16,6 +16,24 @@ use std::io::{self, Read};
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Check an environment override before it is written into a Windows block.
+/// A NUL would end the entry early and could introduce another variable.
+#[cfg(any(windows, test))]
+pub fn validate_windows_environment_entry(
+    key: &std::ffi::OsStr,
+    value: Option<&std::ffi::OsStr>,
+) -> io::Result<()> {
+    if key.as_encoded_bytes().contains(&0)
+        || value.is_some_and(|value| value.as_encoded_bytes().contains(&0))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Windows process environment contains NUL",
+        ));
+    }
+    Ok(())
+}
+
 /// Tests the batch suffix of a program already normalized with
 /// [`std::path::absolute`]. This follows std's case-insensitive suffix rule,
 /// including `.cmd` and `.bat` names with no stem.
@@ -988,6 +1006,28 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn windows_environment_entry_rejects_nul_in_keys_removals_and_values() {
+        for (key, value) in [
+            ("RISSO_TEST\0TAIL", Some("value")),
+            ("RISSO_TEST\0TAIL", None),
+            ("RISSO_TEST", Some("value\0tail")),
+        ] {
+            let error = validate_windows_environment_entry(OsStr::new(key), value.map(OsStr::new))
+                .expect_err("NUL would split an environment entry");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                "Windows process environment contains NUL"
+            );
+        }
+        assert!(
+            validate_windows_environment_entry(OsStr::new("RISSO_TEST"), Some(OsStr::new("")))
+                .is_ok()
+        );
+    }
 
     #[test]
     fn windows_batch_suffix_includes_names_without_stems() {

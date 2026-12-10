@@ -233,23 +233,32 @@ fn find_on_path(
 }
 
 #[cfg(any(windows, test))]
+/// Resolve a Windows command name in PATH directory order. An explicit `.com`,
+/// `.exe`, `.bat`, or `.cmd` suffix is tried as-is. For a bare name or a name
+/// ending in another suffix (such as `pip3.12`), try those four launchable
+/// suffixes in PATHEXT order within each directory. Unlike cmd.exe, we do not
+/// launch through file associations. Extensionless POSIX shims are skipped.
+/// Callers supply the roots to exclude. Native launchers try their original
+/// CreateProcess-style lookup before using this fallback.
 pub(crate) fn find_windows_program_on_path(
     program: &OsStr,
     pathext: Option<&OsStr>,
     directories: impl Iterator<Item = PathBuf>,
     guard_roots: &[PathBuf],
 ) -> Option<PathBuf> {
-    if program.as_encoded_bytes().contains(&b'.') {
+    if program
+        .as_encoded_bytes()
+        .last_chunk::<4>()
+        .is_some_and(|suffix| is_launchable_windows_extension(suffix))
+    {
         return find_on_path(&[program], directories, guard_roots);
     }
-    // Use the Windows command search order for bare names. In particular, npm puts
-    // an extensionless POSIX script beside its .cmd shim in the same directory.
     let candidates = pathext
         .and_then(OsStr::to_str)
         .unwrap_or(".COM;.EXE;.BAT;.CMD")
         .split(';')
         .map(str::trim)
-        .filter(|extension| extension.starts_with('.'))
+        .filter(|extension| is_launchable_windows_extension(extension.as_bytes()))
         .map(|extension| {
             let mut name = OsString::from(program);
             name.push(extension);
@@ -257,6 +266,13 @@ pub(crate) fn find_windows_program_on_path(
         })
         .collect::<Vec<_>>();
     find_on_path(&candidates, directories, guard_roots)
+}
+
+#[cfg(any(windows, test))]
+fn is_launchable_windows_extension(extension: &[u8]) -> bool {
+    [b".com", b".exe", b".bat", b".cmd"]
+        .iter()
+        .any(|allowed| extension.eq_ignore_ascii_case(*allowed))
 }
 
 #[cfg(windows)]
@@ -561,6 +577,47 @@ mod unix_tests {
 #[cfg(test)]
 mod path_lookup_tests {
     use super::*;
+
+    #[test]
+    fn windows_dotted_name_tries_pathext() {
+        let directory = tempfile::tempdir().unwrap();
+        let expected = directory.path().join("tool3.12.exe");
+        std::fs::write(&expected, b"").unwrap();
+        let resolved = find_windows_program_on_path(
+            OsStr::new("tool3.12"),
+            Some(OsStr::new(".exe;.cmd")),
+            [directory.path().to_path_buf()].into_iter(),
+            &[],
+        );
+        assert_eq!(
+            resolved,
+            Some(expected),
+            "a dotted tool name can omit its .exe suffix"
+        );
+    }
+
+    #[test]
+    fn windows_path_skips_shell_associations() {
+        let root = tempfile::tempdir().unwrap();
+        let early = root.path().join("early");
+        let late = root.path().join("late");
+        std::fs::create_dir(&early).unwrap();
+        std::fs::create_dir(&late).unwrap();
+        std::fs::write(early.join("tool.Js"), b"\n").unwrap();
+        let expected = late.join("tool.exe");
+        std::fs::write(&expected, b"").unwrap();
+        let resolved = find_windows_program_on_path(
+            OsStr::new("tool"),
+            Some(OsStr::new(".exe;.Js;.VBS")),
+            [early, late].into_iter(),
+            &[],
+        );
+        assert_eq!(
+            resolved,
+            Some(expected),
+            "file associations cannot shadow a native program"
+        );
+    }
 
     #[test]
     fn windows_bare_name_skips_extensionless_shims_and_keeps_path_guards() {
