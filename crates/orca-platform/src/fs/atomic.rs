@@ -193,11 +193,15 @@ where
     }
     write_contents(&mut temporary)
         .map_err(|error| PlatformError::io("write atomic temporary file", error))?;
-    flush_file(&temporary)?;
+    {
+        let _sync = crate::stall2_probe::Span::begin("atomic_write", "sync_file");
+        flush_file(&temporary)?;
+    }
     drop(temporary);
 
     platform::replace(&temporary_path, destination, existing.existed, private)?;
     cleanup.disarm();
+    let _sync = crate::stall2_probe::Span::begin("atomic_write", "sync_parent");
     platform::sync_parent(parent)?;
     Ok(())
 }

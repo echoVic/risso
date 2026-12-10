@@ -220,6 +220,7 @@ pub(crate) fn write_record(path: &Path, record: &SessionRecord) -> io::Result<()
 }
 
 fn append_record(path: &Path, record: &SessionRecord) -> io::Result<bool> {
+    let _append = crate::stall2_probe::Span::begin("transcript", "append");
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -263,6 +264,15 @@ fn append_record(path: &Path, record: &SessionRecord) -> io::Result<bool> {
 }
 
 pub(crate) fn write_durable_record(path: &Path, record: &SessionRecord) -> io::Result<()> {
+    let _append = crate::stall2_probe::enabled_trace().map(|trace| {
+        let phase = match record {
+            SessionRecord::SurfaceCommitPrepared { .. } => "surface_prepared",
+            SessionRecord::SurfaceCommitCommitted { .. } => "surface_committed",
+            SessionRecord::PromptQueueSnapshot(_) => "prompt_queue",
+            _ => "append_durable",
+        };
+        crate::stall2_probe::Span::start(trace, "transcript", phase)
+    });
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -276,7 +286,10 @@ pub(crate) fn write_durable_record(path: &Path, record: &SessionRecord) -> io::R
     repair_incomplete_final_record(&mut file)?;
     file.write_all(&line)?;
     file.flush()?;
-    file.sync_data()?;
+    {
+        let _sync = crate::stall2_probe::Span::begin("transcript", "sync_data");
+        file.sync_data()?;
+    }
     #[cfg(not(test))]
     let _ = session_index::touch_path(path);
     Ok(())
@@ -2091,6 +2104,7 @@ fn redact_string_in_place(value: &mut String) -> bool {
 }
 
 pub(crate) fn acquire_file_lock(path: &Path) -> io::Result<ExclusiveFileLock> {
+    let _lock = crate::stall2_probe::Span::begin("transcript", "acquire_lock");
     let logical_path = SessionWriter::append_path(path);
     let mut lock_path = logical_path.as_os_str().to_os_string();
     lock_path.push(".lock");
@@ -2741,10 +2755,12 @@ impl SessionWriter {
 
     pub fn complete_with_error(&mut self, status: &str, error: Option<&str>) -> io::Result<()> {
         // Keep lock order identical to conversation appends (ledger, then file).
+        let ledger_lock = crate::stall2_probe::Span::begin("transcript", "complete.ledger_lock");
         let records = self
             .conversation_records
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        drop(ledger_lock);
         let expected_boundary = records
             .iter()
             .rev()
@@ -2752,6 +2768,7 @@ impl SessionWriter {
         // Completion may attest resumability only after checking the transcript
         // under its append lock. Recreating a deleted/truncated log is insufficient.
         let _lock = acquire_file_lock(&self.path)?;
+        let verify = crate::stall2_probe::Span::begin("transcript", "complete.verify");
         let mut file = open_completion_history_file(&self.path)?;
         if let Some(expected_session) = &self.session_id {
             let mut meta_matches = false;
@@ -2801,6 +2818,7 @@ impl SessionWriter {
                 }
             }
         }
+        drop(verify);
         // Repair is a mutation: reject invalid recovery evidence first.
         repair_incomplete_final_record(&mut file)?;
         let line = encode_record_line(
@@ -2814,7 +2832,10 @@ impl SessionWriter {
         file.seek(SeekFrom::End(0))?;
         file.write_all(&line)?;
         file.flush()?;
-        file.sync_data()?;
+        {
+            let _sync = crate::stall2_probe::Span::begin("transcript", "complete.sync_data");
+            file.sync_data()?;
+        }
         #[cfg(not(test))]
         let _ = session_index::touch_path_force(&self.path);
         Ok(())

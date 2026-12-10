@@ -5140,7 +5140,11 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
             }
         };
 
-        let receipt = match self.ledger.append_complete_batch(batch) {
+        let append_result = {
+            let _append = crate::stall2_probe::Span::begin("surface", "batch.append");
+            self.ledger.append_complete_batch(batch)
+        };
+        let receipt = match append_result {
             Ok(receipt) => {
                 self.next_sequence = batch.cursor_after.next_seq.get();
                 self.incomplete = Some(batch.clone());
@@ -5155,9 +5159,12 @@ impl<'owner, L: SurfaceCommitLedger> RuntimeCommitCoordinator<'owner, L> {
             }
             Err(error) => return Err(SurfaceCommitError::Ledger(error)),
         };
-        self.ledger
-            .checkpoint(&receipt)
-            .map_err(SurfaceCommitError::Ledger)?;
+        {
+            let _checkpoint = crate::stall2_probe::Span::begin("surface", "batch.checkpoint");
+            self.ledger
+                .checkpoint(&receipt)
+                .map_err(SurfaceCommitError::Ledger)?;
+        }
         let materialized = if projection_context.is_some() {
             self.materialize_projection(candidate)
         } else {

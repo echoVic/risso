@@ -1153,12 +1153,17 @@ impl ThreadTurnCompletion {
             }
             return Ok(self.status);
         }
-        let transcript_committed = if let Some(terminal) = self.terminal.as_ref() {
-            session.complete_with_terminal_durable(terminal)
-        } else {
-            session.complete_with_error_durable(self.status.as_str(), self.error.as_deref())
+        let transcript_committed = {
+            let _completion = stall2_probe::Span::begin("runtime", "turn.commit.transcript");
+            if let Some(terminal) = self.terminal.as_ref() {
+                session.complete_with_terminal_durable(terminal)
+            } else {
+                session.complete_with_error_durable(self.status.as_str(), self.error.as_deref())
+            }
         };
+        let completion_event = stall2_probe::Span::begin("runtime", "turn.commit.completion_event");
         if let Some(task) = self.main_session_task.as_ref() {
+            let _task_finish = stall2_probe::Span::begin("runtime", "turn.commit.task_finish");
             task.finish_and_emit(
                 self.status.clone(),
                 self.error.as_deref(),
@@ -1166,7 +1171,10 @@ impl ThreadTurnCompletion {
                 events,
                 sink,
             )?;
+            drop(_task_finish);
+            let _task_events = stall2_probe::Span::begin("runtime", "turn.commit.task_events");
             task.emit_all(events, sink)?;
+            drop(_task_events);
         }
         let mut draft = if let Some(terminal) = self.terminal.as_ref() {
             events.session_completed_terminal_with_verification(
@@ -1182,11 +1190,16 @@ impl ThreadTurnCompletion {
                 self.writes_applied,
             )
         };
-        self.add_completion_context(&mut draft, session, request, transcript_committed)?;
+        {
+            let _context = stall2_probe::Span::begin("runtime", "turn.commit.context");
+            self.add_completion_context(&mut draft, session, request, transcript_committed)?;
+        }
         session.record_completion_context(&draft.payload);
         if request.emit_session_completed() {
+            let _emit = stall2_probe::Span::begin("runtime", "turn.commit.event_emit");
             sink.emit(draft)?;
         }
+        drop(completion_event);
         if crate::memory::automatic_memory_capture_is_eligible(
             config,
             self.status.clone(),
@@ -1197,6 +1210,7 @@ impl ThreadTurnCompletion {
                 "runtime",
                 format_args!("job.enqueue.begin turn={}", request.turn_id().as_str()),
             );
+            let enqueue = stall2_probe::Span::begin("runtime", "job.enqueue.work");
             if let Err(error) = session.enqueue_automatic_memory_turn(
                 config,
                 &self.cwd,
@@ -1206,6 +1220,7 @@ impl ThreadTurnCompletion {
             ) {
                 eprintln!("risso: warning: automatic memory extraction failed: {error}");
             }
+            drop(enqueue);
             stall2_probe::mark(
                 "runtime",
                 format_args!("job.enqueue.end turn={}", request.turn_id().as_str()),

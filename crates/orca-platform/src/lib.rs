@@ -8,4 +8,7 @@ pub mod process;
 pub mod shell;
 pub mod terminal;
 
+#[path = "../../../tests/support/stall2_probe.rs"]
+mod stall2_probe;
+
 pub use error::PlatformError;

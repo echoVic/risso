@@ -161,6 +161,7 @@ impl<'a> ProviderStepBatcher<'a> {
             self.pending.clear();
             return Ok(());
         };
+        let _flush = crate::stall2_probe::Span::begin("runtime", "provider.flush");
         // Only acknowledge text that the surface accepted before cancellation.
         match ingress.publish_provider_steps(&self.identity, &self.pending) {
             Ok(()) => {
@@ -456,6 +457,7 @@ impl RuntimeProviderTurnStep {
         &mut self,
         input: RuntimeProviderTurnInput<'_, '_, W>,
     ) -> io::Result<RuntimeProviderTurnOutput> {
+        let preparation = crate::stall2_probe::Span::begin("runtime", "provider.prepare");
         let RuntimeProviderTurnIo {
             conversation,
             cost_tracker,
@@ -672,6 +674,7 @@ impl RuntimeProviderTurnStep {
         let mut failed_attempt_usage = None;
         let mut retry_report_error = None;
         let mut attempt_usage;
+        drop(preparation);
         let (mut response, response_identity, delivered) = loop {
             completed_attempts = completed_attempts.saturating_add(1);
             let sends_before = retry_budget.attempts();
@@ -749,15 +752,19 @@ impl RuntimeProviderTurnStep {
                             }
                             continue;
                         }
-                        step_batcher.push(delivery.step().clone())?;
-                        emit_provider_delta(
-                            delivery.step(),
-                            &response_identity,
-                            None,
-                            emit_deltas,
-                            events,
-                            sink,
-                        )?;
+                        {
+                            let _delta =
+                                crate::stall2_probe::Span::begin("runtime", "provider.step");
+                            step_batcher.push(delivery.step().clone())?;
+                            emit_provider_delta(
+                                delivery.step(),
+                                &response_identity,
+                                None,
+                                emit_deltas,
+                                events,
+                                sink,
+                            )?;
+                        }
                     }
                     Ok(ProviderStreamEvent::Completed(response)) => break response,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -845,6 +852,7 @@ impl RuntimeProviderTurnStep {
             first_delta_ms: first_delta.map(|(ms, _)| ms),
             first_delta_kind: first_delta.map(|(_, kind)| kind),
         };
+        let _settle = crate::stall2_probe::Span::begin("runtime", "provider.settle");
         merge_provider_usage(&mut response.usage, failed_attempt_usage);
         if retry_report_error.is_none() && response.error().is_none() {
             record_request_usage_anchor(
@@ -1385,6 +1393,7 @@ impl RuntimeTurnProviderCycleStep {
         input: RuntimeProviderResponseInput<'_, W>,
         executors: RuntimeProviderResponseExecutors,
     ) -> io::Result<RuntimeTurnProviderCycleResult> {
+        let _response = crate::stall2_probe::Span::begin("runtime", "provider.response");
         let provider_response_outcome =
             RuntimeProviderResponseStep::new().handle(response, input, executors)?;
 

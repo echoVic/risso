@@ -3089,6 +3089,40 @@ impl Stall2Trace {
     fn mark(&self, event: std::fmt::Arguments<'_>) {
         stall2_probe::write_mark(&self.file, "harness", event);
     }
+
+    fn runner_snapshot(&self, phase: &str) {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        for (name, path) in [
+            ("schedstats", "/proc/sys/kernel/sched_schedstats"),
+            ("cpu_pressure", "/proc/pressure/cpu"),
+            ("io_pressure", "/proc/pressure/io"),
+            ("cpu_cgroup", "/sys/fs/cgroup/cpu.stat"),
+            ("cpu_quota", "/sys/fs/cgroup/cpu.max"),
+            ("cpu_stat", "/proc/stat"),
+        ] {
+            match std::fs::read_to_string(path) {
+                Ok(value) => {
+                    let value = if name == "cpu_stat" {
+                        value.lines().next().unwrap_or_default().to_owned()
+                    } else {
+                        value.trim().replace('\n', " | ")
+                    };
+                    stall2_probe::write_mark(
+                        &self.file,
+                        "runner",
+                        format_args!("{phase} {name} {value}"),
+                    );
+                }
+                Err(error) => stall2_probe::write_mark(
+                    &self.file,
+                    "runner",
+                    format_args!("{phase} {name} unavailable ({error})"),
+                ),
+            }
+        }
+    }
 }
 
 impl Drop for Stall2Trace {
@@ -3951,6 +3985,9 @@ fn assert_screen_has_text_with_trace(
     failure: &str,
     trace: Option<&Stall2Trace>,
 ) -> Duration {
+    if let Some(trace) = trace {
+        trace.runner_snapshot("assertion.begin");
+    }
     let start = Instant::now();
     let deadline = start + Duration::from_secs(10);
     mark_stall2(trace, format_args!("assert_screen_has_text.begin"));
@@ -3961,6 +3998,9 @@ fn assert_screen_has_text_with_trace(
                 trace,
                 format_args!("history-echo.visible window_us={}", elapsed.as_micros()),
             );
+            if let Some(trace) = trace {
+                trace.runner_snapshot("assertion.end");
+            }
             return elapsed;
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -3972,6 +4012,9 @@ fn assert_screen_has_text_with_trace(
                     start.elapsed().as_micros()
                 ),
             );
+            if let Some(trace) = trace {
+                trace.runner_snapshot("assertion.expire");
+            }
             panic!(
                 "{failure}; reconstructed screen=\n{}",
                 reconstruct_screen(output)

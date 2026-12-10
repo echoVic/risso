@@ -18725,6 +18725,7 @@ impl ThreadActor {
             );
             (trace, label)
         });
+        let preparation = crate::stall2_probe::Span::begin("runtime", "queue.dispatch.prepare");
         if let Err(error) = self.persist_prompt_queue(&prepared) {
             self.prompt_queue = before;
             if self.task_prompt_queue.is_some() {
@@ -18798,6 +18799,8 @@ impl ThreadActor {
             return;
         }
         self.reset_alarm_wakes();
+        drop(preparation);
+        let admission = crate::stall2_probe::Span::begin("runtime", "queue.dispatch.admit");
         let start = match self.start_runtime_turn_on_surface(
             &prompt,
             &item.input.images,
@@ -18828,6 +18831,7 @@ impl ThreadActor {
                     .map(|started| started.map(|operation| operation.id()))
             }
         };
+        drop(admission);
         if let Some((trace, label)) = dispatch_trace {
             crate::stall2_probe::write_mark(
                 trace,
@@ -23316,6 +23320,7 @@ impl ThreadActor {
         mut writer: Box<dyn HostedOperationWriter>,
         mut context: GenerationContext,
     ) -> ActiveGeneration {
+        let _spawn = crate::stall2_probe::Span::begin("runtime", "generation.spawn");
         #[cfg(test)]
         writer.set_test_thread_id(self.handle.thread_id());
         let tool_images = state
@@ -23362,6 +23367,7 @@ impl ThreadActor {
             UsageTotals::default()
         };
         let join = tokio::task::spawn_blocking(move || {
+            let _worker = crate::stall2_probe::Span::begin("runtime", "generation.worker");
             let mut state = state;
             let usage_before = state.thread.session().aggregate_usage_totals();
             if reply.is_some() {
@@ -23899,6 +23905,7 @@ impl ThreadActor {
         result: Result<OperationTaskResult, tokio::task::JoinError>,
         allow_resume: bool,
     ) -> Result<(), RuntimeHostError> {
+        let _finish = crate::stall2_probe::Span::begin("runtime", "generation.finish");
         let operation_id = active.operation_id;
         let allow_resume = allow_resume && !self.task_queue_stop_requested();
         let result = self.finish_generation_inner(active, result, allow_resume, true);
