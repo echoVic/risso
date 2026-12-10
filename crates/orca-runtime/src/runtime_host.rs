@@ -51234,7 +51234,8 @@ mod tests {
     #[test]
     fn terminal_tasks_are_empty_before_any_command() {
         let cwd = tempfile::tempdir().unwrap();
-        let _home = crate::history::redirect_test_orca_home(cwd.path());
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
         let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
         let host = RuntimeHost::start().expect("start runtime host");
         let thread = host
@@ -51255,7 +51256,8 @@ mod tests {
     #[test]
     fn a_thread_handle_does_not_keep_its_background_commands_alive() {
         let cwd = tempfile::tempdir().unwrap();
-        let _home = crate::history::redirect_test_orca_home(cwd.path());
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
         let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
         config.approval_mode = ApprovalMode::FullAuto;
         let host = RuntimeHost::start().expect("start runtime host");
@@ -51291,7 +51293,8 @@ mod tests {
     #[test]
     fn stop_terminal_task_stops_a_running_command() {
         let cwd = tempfile::tempdir().unwrap();
-        let _home = crate::history::redirect_test_orca_home(cwd.path());
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
         let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
         config.approval_mode = ApprovalMode::FullAuto;
         let host = RuntimeHost::start().expect("start runtime host");

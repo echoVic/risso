@@ -2408,6 +2408,45 @@ pub(crate) mod tests {
         );
     }
 
+    const CMD_TERMINAL_FIXTURE: &str = "echo ready& ping 127.0.0.1 -n 31 > nul";
+
+    fn host_shell_command(
+        cwd: &std::path::Path,
+        posix: &'static str,
+        powershell: &'static str,
+        cmd: &'static str,
+    ) -> &'static str {
+        use orca_platform::shell::{ShellKind, ShellResolver};
+
+        match ShellResolver::for_current_host_in(cwd)
+            .resolve_from_environment()
+            .expect("resolve fixture shell")
+            .kind()
+        {
+            ShellKind::Posix | ShellKind::GitBash => posix,
+            ShellKind::PowerShell(_) => powershell,
+            ShellKind::Cmd => cmd,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn terminal_dispatcher_fixture_runs_in_cmd_exe() {
+        let cwd = tempfile::tempdir().unwrap();
+        let shell = orca_platform::shell::ShellResolver::for_current_host_in(cwd.path())
+            .resolve(Some("cmd.exe"))
+            .expect("resolve native cmd.exe");
+        let output = shell
+            .command(CMD_TERMINAL_FIXTURE)
+            .to_command()
+            .current_dir(cwd.path())
+            .output()
+            .expect("run cmd.exe");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(std::str::from_utf8(&output.stdout).unwrap().trim(), "ready");
+        assert!(output.stderr.is_empty(), "{output:?}");
+    }
+
     /// Main's thread with one command still running after its `bash` call,
     /// bound to a control the dispatcher reads from.
     fn terminal_fixture() -> (
@@ -2417,8 +2456,6 @@ pub(crate) mod tests {
         TuiSurfaceTaskControl,
         String,
     ) {
-        use orca_platform::shell::{ShellKind, ShellResolver};
-
         let home = crate::test_support::isolate_orca_home();
         let host = RuntimeHost::start().expect("runtime host");
         let mut config = crate::test_support::test_run_config();
@@ -2427,15 +2464,12 @@ pub(crate) mod tests {
         let thread = host
             .start_thread(config, "background commands")
             .expect("runtime thread");
-        let command = match ShellResolver::for_current_host_in(home.path())
-            .resolve_from_environment()
-            .expect("resolve fixture shell")
-            .kind()
-        {
-            ShellKind::Posix | ShellKind::GitBash => "sleep 30",
-            ShellKind::PowerShell(_) => "Start-Sleep -Seconds 30",
-            ShellKind::Cmd => "ping 127.0.0.1 -n 31 > nul",
-        };
+        let command = host_shell_command(
+            home.path(),
+            "sleep 30",
+            "Start-Sleep -Seconds 30",
+            CMD_TERMINAL_FIXTURE,
+        );
         thread
             .start_turn(
                 orca_runtime::runtime_host::HostedTurnRequest::new(format!(

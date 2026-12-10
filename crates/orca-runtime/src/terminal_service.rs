@@ -1802,22 +1802,44 @@ fn termination_label(termination: ShellSessionTermination) -> &'static str {
 }
 
 #[cfg(test)]
-pub(crate) fn host_long_running_command() -> &'static str {
+fn host_shell_command(
+    posix: &'static str,
+    powershell: &'static str,
+    cmd: &'static str,
+) -> &'static str {
     use orca_platform::shell::{ShellKind, ShellResolver};
     match ShellResolver::for_current_host()
         .resolve_from_environment()
         .expect("resolve host shell")
         .kind()
     {
-        ShellKind::Posix | ShellKind::GitBash => "printf ready; sleep 30",
-        ShellKind::PowerShell(_) => "Write-Host -NoNewline 'ready'; Start-Sleep -Seconds 30",
-        ShellKind::Cmd => "echo ready & ping 127.0.0.1 -n 31 > nul",
+        ShellKind::Posix | ShellKind::GitBash => posix,
+        ShellKind::PowerShell(_) => powershell,
+        ShellKind::Cmd => cmd,
     }
+}
+
+#[cfg(test)]
+const CMD_LONG_RUNNING_COMMAND: &str = "echo ready& ping 127.0.0.1 -n 31 > nul";
+
+#[cfg(test)]
+pub(crate) fn host_long_running_command() -> &'static str {
+    host_shell_command(
+        "printf ready; sleep 30",
+        "Write-Host -NoNewline 'ready'; Start-Sleep -Seconds 30",
+        CMD_LONG_RUNNING_COMMAND,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const CMD_GATED_COMMAND: &str = "set /p line=";
+    const CMD_FOREGROUND_EXIT: &str = "echo ready& exit /b 3";
+    const CMD_BACKGROUND_EXIT: &str = "echo ready& set /p line=& exit /b 3";
+    const SHELL_START_TIMEOUT: Duration = Duration::from_secs(30);
+    const COMMAND_FINISH_TIMEOUT: Duration = Duration::from_secs(5);
 
     fn service(cwd: &Path) -> (TerminalService, TaskRegistry) {
         let registry = TaskRegistry::new_persistent(
@@ -2722,16 +2744,11 @@ mod tests {
     }
 
     fn start_gated_command(state: &mut TerminalServiceState, cwd: &Path) -> ShellSessionHandle {
-        use orca_platform::shell::{ShellKind, ShellResolver};
-        let command = match ShellResolver::for_current_host()
-            .resolve_from_environment()
-            .unwrap()
-            .kind()
-        {
-            ShellKind::Posix | ShellKind::GitBash => "read -r line",
-            ShellKind::PowerShell(_) => "$null = [Console]::ReadLine()",
-            ShellKind::Cmd => "set /p line=",
-        };
+        let command = host_shell_command(
+            "read -r line",
+            "$null = [Console]::ReadLine()",
+            CMD_GATED_COMMAND,
+        );
         let overlay = TurnPermissionOverlay::default();
         let (command, _, _, _) =
             prepare_shell_command(request(command, cwd, &overlay, ShellTerminalMode::pipe()))
@@ -3882,7 +3899,6 @@ mod tests {
 
     /// A running gated command with the given output, wrapped in a service.
     fn service_with_output(cwd: &Path, output: &str) -> (TerminalService, ShellSessionHandle) {
-        let _home = crate::history::redirect_test_orca_home(cwd);
         let registry = TaskRegistry::new_persistent(
             format!("paged-{}", uuid::Uuid::new_v4()),
             cwd.join("tasks"),
@@ -3902,20 +3918,47 @@ mod tests {
     #[test]
     fn background_tasks_lists_commands_that_outlive_their_call() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let _home = crate::history::redirect_test_orca_home(temp.path());
+        let home = tempfile::tempdir().expect("temp home");
+        let _home = crate::history::redirect_test_orca_home(home.path());
         let (service, _) = service(temp.path());
         let overlay = TurnPermissionOverlay::default();
         assert!(service.background_tasks().expect("list").is_empty());
 
-        let ended = start(
-            &service,
-            request("exit 3", temp.path(), &overlay, ShellTerminalMode::pipe()),
-            Duration::from_secs(5),
-            8 * 1024,
-            || false,
-        )
-        .expect("exec");
+        let command = host_shell_command(
+            "printf 'ready\\n'; exit 3",
+            "Write-Output 'ready'; exit 3",
+            CMD_FOREGROUND_EXIT,
+        );
+        let startup_deadline = Instant::now() + SHELL_START_TIMEOUT;
+        let ready = std::cell::OnceCell::new();
+        let mut startup_output = String::new();
+        // Keep this exec call open across startup so a foreground exit must
+        // still stay out of the background list.
+        let ended = service
+            .exec(
+                request(command, temp.path(), &overlay, ShellTerminalMode::pipe()),
+                SHELL_START_TIMEOUT + COMMAND_FINISH_TIMEOUT,
+                8 * 1024,
+                || match ready.get() {
+                    Some(started) => Instant::now() >= *started + COMMAND_FINISH_TIMEOUT,
+                    None => Instant::now() >= startup_deadline,
+                },
+                &mut |chunk| {
+                    if ready.get().is_none() {
+                        startup_output.push_str(chunk);
+                        if startup_output.contains("ready") {
+                            let _ = ready.set(Instant::now());
+                        }
+                    }
+                },
+            )
+            .expect("exec");
+        assert!(
+            ready.get().is_some(),
+            "foreground command never started: {ended:?}"
+        );
         assert_eq!(ended.status, "failed", "{ended:?}");
+        assert_eq!(ended.exit_code, Some(3), "{ended:?}");
         let running = start(
             &service,
             request(
@@ -3961,6 +4004,8 @@ mod tests {
     #[test]
     fn read_terminal_output_pages_by_offset() {
         let temp = tempfile::tempdir().expect("tempdir");
+        let home = tempfile::tempdir().expect("temp home");
+        let _home = crate::history::redirect_test_orca_home(home.path());
         let (service, handle) = service_with_output(temp.path(), "first line\nsecond line\n");
         assert!(service.read_page("unknown-task", 0, 64).unwrap().is_none());
 
@@ -4012,6 +4057,8 @@ mod tests {
     #[test]
     fn a_dropped_prefix_is_reported_as_omitted() {
         let temp = tempfile::tempdir().expect("tempdir");
+        let home = tempfile::tempdir().expect("temp home");
+        let _home = crate::history::redirect_test_orca_home(home.path());
         let retained_bytes = 32 * 1024 * 1024;
         let output = format!("{}{}", "x".repeat(4096), "y".repeat(retained_bytes));
         let (service, handle) = service_with_output(temp.path(), &output);
@@ -4024,6 +4071,8 @@ mod tests {
     #[test]
     fn a_page_never_splits_a_character() {
         let temp = tempfile::tempdir().expect("tempdir");
+        let home = tempfile::tempdir().expect("temp home");
+        let _home = crate::history::redirect_test_orca_home(home.path());
         // The 4-byte character spans offsets 3..7; a 5-byte page ends inside it.
         let (service, handle) = service_with_output(temp.path(), "abc\u{1F600}d");
         let page = service.read_page(&handle.task_id, 0, 5).unwrap().unwrap();
@@ -4060,7 +4109,8 @@ mod tests {
     #[test]
     fn a_user_stop_queues_a_notice_for_the_model() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let _home = crate::history::redirect_test_orca_home(temp.path());
+        let home = tempfile::tempdir().expect("temp home");
+        let _home = crate::history::redirect_test_orca_home(home.path());
         let (service, _) = service(temp.path());
         let overlay = TurnPermissionOverlay::default();
         let started = start(
@@ -4086,37 +4136,71 @@ mod tests {
 
     #[test]
     fn a_user_stop_of_an_ended_command_keeps_its_notice() {
-        use orca_platform::shell::{ShellKind, ShellResolver};
-
         let temp = tempfile::tempdir().expect("tempdir");
-        let _home = crate::history::redirect_test_orca_home(temp.path());
+        let home = tempfile::tempdir().expect("temp home");
+        let _home = crate::history::redirect_test_orca_home(home.path());
         let (service, _) = service(temp.path());
         let overlay = TurnPermissionOverlay::default();
-        let command = match ShellResolver::for_current_host()
-            .resolve_from_environment()
-            .expect("resolve host shell")
-            .kind()
-        {
-            ShellKind::Posix | ShellKind::GitBash => "sleep 0.2; exit 3",
-            ShellKind::PowerShell(_) => "Start-Sleep -Milliseconds 200; exit 3",
-            ShellKind::Cmd => "ping 127.0.0.1 -n 2 > nul & exit /b 3",
-        };
+        let command = host_shell_command(
+            "printf 'ready\\n'; read -r line; exit 3",
+            "Write-Output 'ready'; $null = [Console]::ReadLine(); exit 3",
+            CMD_BACKGROUND_EXIT,
+        );
         let started = start(
             &service,
             request(command, temp.path(), &overlay, ShellTerminalMode::pipe()),
-            Duration::from_millis(10),
+            Duration::ZERO,
             8 * 1024,
             || false,
         )
         .expect("start background command");
         assert_eq!(started.status, "running", "{started:?}");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while service
-            .background_tasks()
-            .expect("list")
-            .iter()
-            .any(|task| task.status == TaskStatus::Running)
-        {
+
+        let startup_deadline = Instant::now() + SHELL_START_TIMEOUT;
+        loop {
+            let page = service.read_page(&started.task_id, 0, 64).unwrap().unwrap();
+            assert_eq!(page.status, TaskStatus::Running, "{page:?}");
+            if page.text.contains("ready") {
+                break;
+            }
+            assert!(
+                Instant::now() < startup_deadline,
+                "the command never started"
+            );
+            thread::sleep(POLL_INTERVAL);
+        }
+
+        // Release stdin without polling for the result. A polling write can
+        // acknowledge the notice that stop_for_user must leave pending.
+        let deadline = Instant::now() + COMMAND_FINISH_TIMEOUT;
+        let (response, written) = mpsc::sync_channel(1);
+        service
+            .send(TerminalCommand::Write {
+                session_id: started.session_id,
+                chars: if cfg!(windows) {
+                    "finish\r\n"
+                } else {
+                    "finish\n"
+                }
+                .into(),
+                response,
+            })
+            .expect("release background command");
+        written
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .expect("receive background write response")
+            .expect("write to background command");
+        loop {
+            let tasks = service.background_tasks().expect("list");
+            let [task] = tasks.as_slice() else {
+                panic!("expected the background command: {tasks:?}");
+            };
+            assert_eq!(task.task_id, started.task_id);
+            if task.status != TaskStatus::Running {
+                assert_eq!(task.status, TaskStatus::Failed, "{task:?}");
+                assert_eq!(task.exit_code, Some(3), "{task:?}");
+                break;
+            }
             assert!(Instant::now() < deadline, "the command never ended");
             thread::sleep(POLL_INTERVAL);
         }
@@ -4127,13 +4211,54 @@ mod tests {
             1,
             "the end's notice stays: {completions:?}"
         );
+        assert_eq!(completions[0].task_id, started.task_id);
         assert_eq!(completions[0].exit_code, Some(3));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn terminal_drawer_fixtures_run_in_cmd_exe() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let shell = orca_platform::shell::ShellResolver::for_current_host_in(cwd.path())
+            .resolve(Some("cmd.exe"))
+            .expect("resolve native cmd.exe");
+        for (script, input, stdout, code) in [
+            (CMD_LONG_RUNNING_COMMAND, None, "ready", 0),
+            (CMD_GATED_COMMAND, Some(b"finish\r\n"), "", 0),
+            (CMD_FOREGROUND_EXIT, None, "ready", 3),
+            (CMD_BACKGROUND_EXIT, Some(b"finish\r\n"), "ready", 3),
+        ] {
+            let mut child = shell
+                .command(script)
+                .to_command()
+                .current_dir(cwd.path())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("start cmd.exe");
+            if let Some(input) = input {
+                child.stdin.take().unwrap().write_all(input).unwrap();
+            }
+            let output = child.wait_with_output().expect("wait for cmd.exe");
+            assert_eq!(output.status.code(), Some(code), "{script}: {output:?}");
+            assert_eq!(
+                std::str::from_utf8(&output.stdout).unwrap().trim(),
+                stdout,
+                "{script}"
+            );
+            assert!(output.stderr.is_empty(), "{script}: {output:?}");
+        }
     }
 
     #[test]
     fn a_listed_command_survives_an_output_read_error() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let _home = crate::history::redirect_test_orca_home(temp.path());
+        let home = tempfile::tempdir().expect("temp home");
+        let _home = crate::history::redirect_test_orca_home(home.path());
         let registry = TaskRegistry::new_persistent(
             format!("failing-{}", uuid::Uuid::new_v4()),
             temp.path().join("tasks"),
