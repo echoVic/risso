@@ -724,14 +724,22 @@ fn dismiss_marks_and_status_reports_dismissed() {
 }
 
 #[test]
-fn plan_counts_without_touching_anything() {
+fn plan_counts_without_changing_migration_data() {
     let account = account_home();
     let paths = fixture(account.path());
+    let index_wal = paths.from.join("sessions-index.sqlite3-wal");
+    let index_shm = paths.from.join("sessions-index.sqlite3-shm");
+    assert!(index_wal.is_file());
+    assert!(index_shm.is_file());
     let snapshot = || {
         let mut files = walkdir::WalkDir::new(&paths.from)
             .into_iter()
             .map(Result::unwrap)
             .filter(|entry| entry.file_type().is_file())
+            // SQLite updates its transient read-lock metadata when it reads a
+            // committed WAL snapshot. The database and WAL remain byte-for-byte
+            // unchanged, and the shared-memory file is not migration data.
+            .filter(|entry| entry.path() != index_shm)
             .map(|entry| (entry.path().to_path_buf(), fs::read(entry.path()).unwrap()))
             .collect::<Vec<_>>();
         files.sort_by(|left, right| left.0.cmp(&right.0));
@@ -745,6 +753,7 @@ fn plan_counts_without_touching_anything() {
         (1, 1)
     );
     assert_eq!(snapshot(), before);
+    assert!(index_shm.is_file());
     assert!(!paths.to.exists());
 }
 
