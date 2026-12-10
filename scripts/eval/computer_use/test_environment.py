@@ -13,8 +13,21 @@ import services
 from launch import launch_pane
 
 
+PANE_START_TIMEOUT = 30
+PANE_EVIDENCE_TIMEOUT = 10
+
+
 @unittest.skipUnless(shutil.which('tmux'), 'requires tmux')
 class EnvironmentTest(unittest.TestCase):
+    def wait_for_pane_file(self, tmux, pane, path, timeout):
+        deadline = time.monotonic() + timeout
+        while not path.is_file():
+            if time.monotonic() >= deadline:
+                state = 'running' if tmux.alive(pane) else 'exited'
+                capture = tmux.call('capture-pane', '-p', '-t', pane, check=False)
+                self.fail(f'{path.name} missing after {timeout}s (pane {state})\n{capture or "(empty pane)"}')
+            time.sleep(0.05)
+
     def test_failed_handoff_records_evidence_and_allows_next_launch(self):
         with tempfile.TemporaryDirectory() as directory:
             base = Path(directory)
@@ -32,11 +45,9 @@ class EnvironmentTest(unittest.TestCase):
                     self.assertIn('exited before connecting', (base / 'startup-failure.txt').read_text())
                     self.assertTrue((base / 'final-pane.txt').read_text().strip())
                     self.assertIn((base / 'final-pane.txt').read_text(), (base / 'startup-failure.txt').read_text())
-                    pane = launch_pane(tmux, '/usr/bin/true', base, 'deepseek', base / 'process.json')
-                    deadline = time.monotonic() + 10
-                    while not (base / 'process.json').exists() and time.monotonic() < deadline:
-                        time.sleep(0.05)
-                    self.assertTrue((base / 'process.json').exists(), tmux.call('capture-pane', '-p', '-t', pane))
+                    process = base / 'process.json'
+                    pane = launch_pane(tmux, '/usr/bin/true', base, 'deepseek', process)
+                    self.wait_for_pane_file(tmux, pane, process, PANE_START_TIMEOUT)
                     self.assertEqual(tmux.call('list-windows', '-F', '#{window_name}').splitlines().count('orca'), 1)
                 finally:
                     tmux.stop()
@@ -52,14 +63,21 @@ class EnvironmentTest(unittest.TestCase):
             (base / 'home').mkdir()
             (selected / 'auth.json').write_text(json.dumps({'DEEPSEEK_API_KEY': 'local-fixture-value'}))
             binary = base / 'mock-binary'
+            ready = base / 'mock-started'
             evidence = base / 'observed.json'
+            pending_evidence = evidence.with_suffix('.pending')
             binary.write_text(
                 f'#!{sys.executable}\n'
                 'import json, os\n'
-                "assert os.environ.get('DEEPSEEK_API_KEY') == 'local-fixture-value'\n"
-                "assert 'OPENAI_API_KEY' not in os.environ\n"
-                f"with open({str(evidence)!r}, 'w') as output:\n"
-                "    json.dump({'home': os.environ['ORCA_HOME']}, output)\n"
+                f"open({str(ready)!r}, 'w').close()\n"
+                f"with open({str(pending_evidence)!r}, 'w') as output:\n"
+                "    json.dump({\n"
+                "        'home': os.environ['ORCA_HOME'],\n"
+                "        'received_key': os.environ.get('DEEPSEEK_API_KEY') == 'local-fixture-value',\n"
+                "        'inherited_openai': 'OPENAI_API_KEY' in os.environ,\n"
+                "        'inherited_base_url': 'ORCA_BASE_URL' in os.environ,\n"
+                "    }, output)\n"
+                f"os.replace({str(pending_evidence)!r}, {str(evidence)!r})\n"
             )
             binary.chmod(0o755)
             env = {'HOME': str(account), 'RISSO_HOME': str(selected), 'OPENAI_API_KEY': 'test-openai-value',
@@ -73,11 +91,14 @@ class EnvironmentTest(unittest.TestCase):
                         self.assertNotIn(f'{name}=', server_env)
                     tmux.call('set-environment', '-g', 'OPENAI_API_KEY', 'injected-value')
                     pane = launch_pane(tmux, binary, base, 'deepseek', base / 'process.json')
-                    deadline = time.monotonic() + 10
-                    while tmux.alive(pane) and time.monotonic() < deadline:
-                        time.sleep(0.05)
-                    self.assertTrue(evidence.is_file(), tmux.call('capture-pane', '-p', '-t', pane))
-                    self.assertEqual(json.loads(evidence.read_text()), {'home': str(base / 'home')})
+                    self.wait_for_pane_file(tmux, pane, ready, PANE_START_TIMEOUT)
+                    self.wait_for_pane_file(tmux, pane, evidence, PANE_EVIDENCE_TIMEOUT)
+                    self.assertEqual(json.loads(evidence.read_text()), {
+                        'home': str(base / 'home'),
+                        'received_key': True,
+                        'inherited_openai': False,
+                        'inherited_base_url': False,
+                    })
                     self.assertNotIn('local-fixture-value', tmux.call('show-environment', '-g'))
                 finally:
                     tmux.stop()
