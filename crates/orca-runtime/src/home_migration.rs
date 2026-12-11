@@ -815,7 +815,7 @@ fn rewrite_home(
 ) -> Result<(), MigrationError> {
     report.sessions_rewritten =
         run_step(MigrationStep::RewriteSessionIndex, on_event, |progress| {
-            let rewritten = rewrite_session_index(to, from, to, progress)?;
+            let rewritten = rewrite_session_index(to, from, to, rebuild, progress)?;
             if rebuild && index_paths_are_regular(to)? {
                 let index = to.join(crate::thread_store::session_index::DATABASE_FILENAME);
                 crate::thread_store::session_index::backfill(to, false)

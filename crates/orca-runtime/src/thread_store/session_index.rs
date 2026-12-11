@@ -202,13 +202,13 @@ fn list_page_filtered_with(
     #[cfg(test)] after_backfill_flag: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<SessionSummaryPage> {
     let connection = open_index(home)?;
-    seed_recent_if_empty(&connection, home, include_archived)?;
+    let seed_pending = seed_recent_if_empty(&connection, home, include_archived)?;
     let (mut refreshed, refresh_pending) =
         refresh_cached_summaries(&connection, home, include_archived)?;
     // The worker commits its rows and completion flag in the same transaction.
     // Read the flag first so an earlier view of the rows can never be reported
     // as complete if that transaction commits during the page read.
-    let backfill_complete = !refresh_pending && backfill_complete(&connection)?;
+    let backfill_complete = !seed_pending && !refresh_pending && backfill_complete(&connection)?;
     #[cfg(test)]
     after_backfill_flag()?;
     spawn_backfill_if_needed(home.to_path_buf());
@@ -374,7 +374,9 @@ fn refresh_cached_summaries(
 
     // Older summaries can lack a title or cwd the reader now understands.
     // Select and update a batch together so other pages pick up where it left off.
-    let transaction = begin_index_write(connection, home)?;
+    let Some(transaction) = begin_index_refresh(connection, home)? else {
+        return Ok((HashMap::new(), true));
+    };
     let mut statement = transaction
         .prepare(
             "SELECT path, archived FROM sessions
@@ -573,6 +575,8 @@ fn ensure_backfill_complete_at(home: &Path) -> io::Result<()> {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if active.insert(home.to_path_buf()) {
             drop(active);
+            // A pinned WAL can defer this attempt. Listing callers still read
+            // cached rows, and the persisted completion flag remains pending.
             let result = backfill(home, true);
             backfills
                 .lock()
@@ -655,6 +659,19 @@ fn begin_index_write<'a>(connection: &'a Connection, home: &Path) -> io::Result<
                 "session index WAL checkpoint is busy",
             ));
         }
+    }
+}
+
+// Catalog maintenance can wait for a pinned reader without failing a listing.
+// Callers leave the seed, summary version or backfill flag pending for a retry.
+fn begin_index_refresh<'a>(
+    connection: &'a Connection,
+    home: &Path,
+) -> io::Result<Option<Transaction<'a>>> {
+    match begin_index_write(connection, home) {
+        Ok(transaction) => Ok(Some(transaction)),
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
@@ -742,18 +759,19 @@ fn initialize_sessions_table(connection: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+// Returns whether a checkpoint deferred seeding, so the page stays provisional.
 fn seed_recent_if_empty(
     connection: &Connection,
     home: &Path,
     include_archived: bool,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let count = connection
         .query_row("SELECT COUNT(*) FROM sessions", [], |row| {
             row.get::<_, i64>(0)
         })
         .map_err(io::Error::other)?;
     if count > 0 {
-        return Ok(());
+        return Ok(false);
     }
 
     let mut candidates = Vec::new();
@@ -775,11 +793,14 @@ fn seed_recent_if_empty(
         .into_iter()
         .filter_map(|(path, archived)| summarize_session_with_archive_flag(&path, archived).ok())
         .collect::<Vec<_>>();
-    let transaction = begin_index_write(connection, home)?;
+    let Some(transaction) = begin_index_refresh(connection, home)? else {
+        return Ok(true);
+    };
     for summary in summaries {
         upsert_summary_with_connection(&transaction, &summary)?;
     }
-    transaction.commit().map_err(io::Error::other)
+    transaction.commit().map_err(io::Error::other)?;
+    Ok(false)
 }
 
 fn spawn_backfill_if_needed(home: PathBuf) {
@@ -832,7 +853,9 @@ pub(crate) fn backfill(home: &Path, follow_session_root_links: bool) -> io::Resu
         .into_iter()
         .filter_map(|(path, archived)| summarize_session_with_archive_flag(&path, archived).ok())
         .collect::<Vec<_>>();
-    let transaction = begin_index_write(&connection, home)?;
+    let Some(transaction) = begin_index_refresh(&connection, home)? else {
+        return Ok(());
+    };
     for summary in summaries {
         upsert_summary_with_connection(&transaction, &summary)?;
     }
@@ -1108,6 +1131,32 @@ mod tests {
         pub(super) static REFRESH_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
+    fn pin_index_wal<'a>(
+        reader: &'a mut Connection,
+        path: &Path,
+        wal: &Path,
+    ) -> (Transaction<'a>, u64) {
+        let snapshot = reader.transaction().unwrap();
+        snapshot
+            .query_row("SELECT count(*) FROM sessions", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        let source = fs::OpenOptions::new().write(true).open(path).unwrap();
+        for touch in 0..250 {
+            if fs::metadata(wal).unwrap().len() >= WAL_CHECKPOINT_BYTES {
+                break;
+            }
+            source
+                .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + touch))
+                .unwrap();
+            touch_path_force(path).unwrap();
+        }
+        let len = fs::metadata(wal).unwrap().len();
+        assert!(len >= WAL_CHECKPOINT_BYTES);
+        (snapshot, len)
+    }
+
     #[test]
     fn session_index_touch_does_not_checkpoint_on_close() {
         let home = tempfile::tempdir().unwrap();
@@ -1199,27 +1248,11 @@ mod tests {
             .join(DATABASE_FILENAME)
             .with_extension("sqlite3-wal");
         let mut reader = open_index(home.path()).unwrap();
-        let snapshot = reader.transaction().unwrap();
-        snapshot
-            .query_row("SELECT count(*) FROM sessions", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap();
+        let (snapshot, pinned) = pin_index_wal(&mut reader, &summary.path, &wal);
         let source = fs::OpenOptions::new()
             .write(true)
             .open(&summary.path)
             .unwrap();
-        for touch in 0..250 {
-            if fs::metadata(&wal).unwrap().len() >= WAL_CHECKPOINT_BYTES {
-                break;
-            }
-            source
-                .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000 + touch))
-                .unwrap();
-            touch_path_force(&summary.path).unwrap();
-        }
-        let pinned = fs::metadata(&wal).unwrap().len();
-        assert!(pinned >= WAL_CHECKPOINT_BYTES);
         let modified = UNIX_EPOCH + Duration::from_secs(1_700_001_000);
         source.set_modified(modified).unwrap();
         assert_eq!(
@@ -1235,6 +1268,132 @@ mod tests {
             .query_row("SELECT updated_at_ms FROM sessions", [], |row| row.get(0))
             .unwrap();
         assert_eq!(indexed_millis, 1_700_001_000_000);
+    }
+
+    #[test]
+    fn listing_uses_cached_rows_when_index_checkpoint_is_busy() {
+        let home = tempfile::tempdir().unwrap();
+        let summary = write_legacy_session(home.path(), 0);
+        upsert_summary(&summary).unwrap();
+        let connection = open_index(home.path()).unwrap();
+        connection
+            .execute(
+                "UPDATE sessions SET summary_version = 0 WHERE path = ?1",
+                [summary.path.to_string_lossy()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO index_meta(key, value)
+                 VALUES('backfill_complete', '1')",
+                [],
+            )
+            .unwrap();
+        drop(connection);
+
+        let wal = home
+            .path()
+            .join(DATABASE_FILENAME)
+            .with_extension("sqlite3-wal");
+        let mut reader = open_index(home.path()).unwrap();
+        let (snapshot, pinned) = pin_index_wal(&mut reader, &summary.path, &wal);
+
+        let page = list_page_at(home.path(), 0, 20, false, None).unwrap();
+        assert_eq!(page.sessions.len(), 1);
+        assert_eq!(page.sessions[0].session_id, summary.session_id);
+        assert!(!page.backfill_complete);
+        assert_eq!(page.next_offset, Some(1));
+        let connection = open_index(home.path()).unwrap();
+        let version: i64 = connection
+            .query_row("SELECT summary_version FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 0);
+        assert_eq!(fs::metadata(&wal).unwrap().len(), pinned);
+
+        drop(snapshot);
+        let refreshed = list_page_at(home.path(), 0, 20, false, None).unwrap();
+        assert_eq!(refreshed.sessions[0].session_id, summary.session_id);
+        assert!(refreshed.backfill_complete);
+        let version: i64 = connection
+            .query_row("SELECT summary_version FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert!(fs::metadata(&wal).unwrap().len() < WAL_CHECKPOINT_BYTES);
+    }
+
+    #[test]
+    fn listing_defers_seeding_when_index_checkpoint_is_busy() {
+        let home = tempfile::tempdir().unwrap();
+        let summary = write_legacy_session(home.path(), 0);
+        upsert_summary(&summary).unwrap();
+        let connection = open_index(home.path()).unwrap();
+        connection
+            .execute(
+                "INSERT OR REPLACE INTO index_meta(key, value)
+                 VALUES('backfill_complete', '1')",
+                [],
+            )
+            .unwrap();
+        let wal = home
+            .path()
+            .join(DATABASE_FILENAME)
+            .with_extension("sqlite3-wal");
+        let mut reader = open_index(home.path()).unwrap();
+        let (snapshot, _) = pin_index_wal(&mut reader, &summary.path, &wal);
+        // Model an empty cache with a transcript that seeding can rediscover.
+        connection.execute("DELETE FROM sessions", []).unwrap();
+        let pinned = fs::metadata(&wal).unwrap().len();
+
+        let page = list_page_at(home.path(), 0, 20, false, None).unwrap();
+        assert!(page.sessions.is_empty());
+        assert!(!page.backfill_complete);
+        assert_eq!(page.next_offset, Some(0));
+        assert_eq!(fs::metadata(&wal).unwrap().len(), pinned);
+
+        drop(snapshot);
+        let seeded = list_page_at(home.path(), 0, 20, false, None).unwrap();
+        assert_eq!(seeded.sessions.len(), 1);
+        assert_eq!(seeded.sessions[0].session_id, summary.session_id);
+        assert!(seeded.backfill_complete);
+        assert!(fs::metadata(&wal).unwrap().len() < WAL_CHECKPOINT_BYTES);
+    }
+
+    #[test]
+    fn backfill_stays_pending_when_index_checkpoint_is_busy() {
+        let home = tempfile::tempdir().unwrap();
+        let cached = write_legacy_session(home.path(), 0);
+        upsert_summary(&cached).unwrap();
+        write_legacy_session(home.path(), 1);
+        let wal = home
+            .path()
+            .join(DATABASE_FILENAME)
+            .with_extension("sqlite3-wal");
+        let mut reader = open_index(home.path()).unwrap();
+        let (snapshot, pinned) = pin_index_wal(&mut reader, &cached.path, &wal);
+
+        ensure_backfill_complete_at(home.path()).unwrap();
+        let sessions = history::with_test_orca_home(home.path(), |_| {
+            history::list_sessions_with_archived(usize::MAX, false)
+        })
+        .unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, cached.session_id);
+        let connection = open_index(home.path()).unwrap();
+        assert!(!backfill_complete(&connection).unwrap());
+        let count: i64 = connection
+            .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(fs::metadata(&wal).unwrap().len(), pinned);
+
+        drop(snapshot);
+        ensure_backfill_complete_at(home.path()).unwrap();
+        assert!(backfill_complete(&connection).unwrap());
+        let count: i64 = connection
+            .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        assert!(fs::metadata(&wal).unwrap().len() < WAL_CHECKPOINT_BYTES);
     }
 
     #[test]
