@@ -246,14 +246,37 @@ test("a download measurement timeout is diagnostic and the next measurement runs
   assert.equal(messages.at(-1), "silent: elapsedMs=123");
 });
 
-function powershellFixture(root) {
-  const systemRoot = process.env.SystemRoot;
+function powershellFixture(root, parentEnv = process.env) {
+  const systemRoot = parentEnv.SystemRoot;
+  const systemEnv = { SystemRoot: systemRoot, TEMP: root, TMP: root, USERPROFILE: root, LOCALAPPDATA: root };
+  // Keep the runner's module search path and analysis cache despite the isolated profile.
+  for (const name of ["PSModulePath", "PSModuleAnalysisCachePath"]) {
+    if (parentEnv[name] !== undefined) systemEnv[name] = parentEnv[name];
+  }
   return {
     systemRoot,
     powershell: path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-    systemEnv: { SystemRoot: systemRoot, TEMP: root, TMP: root, USERPROFILE: root, LOCALAPPDATA: root },
+    systemEnv,
   };
 }
+
+test("the reduced PowerShell fixture forwards optional module settings", () => {
+  const SystemRoot = "C:\\Windows";
+  const root = "C:\\fixture";
+  const parentEnv = { SystemRoot, PATH: "C:\\parent\\bin", USERPROFILE: "C:\\parent" };
+  const isolatedEnv = { SystemRoot, TEMP: root, TMP: root, USERPROFILE: root, LOCALAPPDATA: root };
+  const modulePath = "C:\\runner\\modules";
+  const cachePath = "C:\\runner\\ModuleAnalysisCache";
+  for (const settings of [
+    {},
+    { PSModulePath: modulePath },
+    { PSModuleAnalysisCachePath: cachePath },
+    { PSModulePath: modulePath, PSModuleAnalysisCachePath: cachePath },
+  ]) {
+    const { systemEnv } = powershellFixture(root, { ...parentEnv, ...settings });
+    assert.deepEqual(systemEnv, { ...isolatedEnv, ...settings });
+  }
+});
 
 function assertDownloadProgress(result, release) {
   const phases = result.phases.map(({ phase }) => phase);
