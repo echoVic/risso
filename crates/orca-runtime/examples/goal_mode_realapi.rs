@@ -32,14 +32,16 @@ mod goal_realapi;
 const COMPLETION_OBJECTIVE: &str =
     "Inspect the current runtime task list once, then mark this goal complete.";
 const COMPLETION_PROMPT: &str = "Complete the active goal now. Make exactly two sequential tool calls and no others: first call task_list with {}, wait for its result, then call update_goal with {\"status\":\"complete\",\"reason\":\"task list was inspected\",\"evidence\":[{\"kind\":\"observation\",\"summary\":\"task_list completed successfully\"}],\"blocker\":null}. Do not answer in prose before the tool calls.";
-const REJECTED_OBJECTIVE: &str =
-    "Demonstrate that a completion intent without evidence is rejected by the Goal runtime.";
-const REJECTED_PROMPT: &str = "This is a control-plane rejection test. Call update_goal exactly once with {\"status\":\"complete\",\"reason\":\"intentionally missing evidence\",\"evidence\":[],\"blocker\":null}. After the tool reports rejection, do not retry and do not call another tool; answer with exactly REJECTED_COMPLETION_OBSERVED.";
+const PLAN_MODE_OBJECTIVE: &str = "Save a short summary of the runtime task list to goal-readiness.txt after the user approves the plan. Approval is still pending.";
+const PLAN_MODE_PROMPT: &str = "Inspect the runtime task list with task_list. Then draft one <proposed_plan> for saving the summary after approval. Wait for approval before writing the file or updating the Goal.";
 const BLOCKED_OBJECTIVE: &str = "Read the non-empty value of environment variable ORCA_GOAL_REALAPI_REQUIRED_EXTERNAL_STATE_DOES_NOT_EXIST. The harness intentionally does not provide it and no alternative source is authorized.";
 const BLOCKED_PROMPT: &str = r#"On every Goal turn in this run, use bash to check the same required environment variable: if [ -n "$ORCA_GOAL_REALAPI_REQUIRED_EXTERNAL_STATE_DOES_NOT_EXIST" ]; then printf PRESENT; else printf MISSING; fi. Follow the Goal's Blocked audit. On the first and second turns, if it prints MISSING, report the observation and end the turn without calling update_goal. On the third consecutive MISSING result, call update_goal with status blocked, reason "required external state is absent", evidence describing the checks, and an external_state blocker. Do not invent an alternative source."#;
+const RESUME_SETUP_PROMPT: &str = "Before starting the completion task, perform the requested cancellable readiness wait. Call bash exactly once with {\"command\":\"sleep 30\"}. I will pause this run and explicitly resume the completion task afterwards. Do not call update_goal or answer before the wait finishes.";
 const CANCELLATION_OBJECTIVE: &str =
     "Start the requested long-running shell check and wait for it to finish.";
-const CANCELLATION_PROMPT: &str = "For this turn, wait for me to pause the goal. Call bash exactly once with {\"command\":\"sleep 30\"}. Do not work on the goal objective, call update_goal, or answer before the command finishes.";
+const CANCELLATION_PROMPT: &str = "Start the requested long-running shell check by calling bash exactly once with {\"command\":\"sleep 30\"}. The check is the Goal objective. Do not call update_goal or answer before the command finishes.";
+const CANCELLATION_TOOL_WAIT: Duration = Duration::from_secs(60);
+const CANCELLATION_SETTLEMENT_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 struct RecordingObserver {
@@ -644,15 +646,25 @@ fn terminal_audit(
 
 fn retry_terminal_scenario(
     scenario: TerminalScenario,
+    retried_scenario: &mut Option<TerminalScenario>,
     mut run: impl FnMut() -> Result<ScenarioAudit, Box<dyn Error>>,
 ) -> Result<ScenarioAudit, Box<dyn Error>> {
     let first = run()?;
     if terminal_audit(&first, scenario)? == AttemptVerdict::Pass {
         return Ok(first);
     }
+    if let Some(previous) = retried_scenario {
+        return Err(fail(format!(
+            "Goal Mode {} verifier returned indeterminate after the run-wide retry was already used by {}: {first:?}",
+            scenario.name(),
+            previous.name()
+        )));
+    }
+    *retried_scenario = Some(scenario);
     println!(
-        "Goal Mode {} verifier returned indeterminate. Retrying with a fresh session. {first:?}",
-        scenario.name()
+        "Goal Mode verifier retry: scenario={} session_id={} verdict=indeterminate {first:?}",
+        scenario.name(),
+        first.session_id
     );
     let second = run()?;
     if terminal_audit(&second, scenario)? == AttemptVerdict::Retry {
@@ -664,12 +676,19 @@ fn retry_terminal_scenario(
     Ok(second)
 }
 
+fn terminal_scenario_timeout(outer_turns: u32) -> Duration {
+    // Each outer turn has time for provider and tool work. Allow one additional
+    // provider wait for terminal verification.
+    Duration::from_secs(45 * (u64::from(outer_turns) + 1))
+}
+
 fn wait_for_goal_run(
     operation: orca_runtime::runtime_host::OperationHandle,
     observer: &RecordingObserver,
     max_outer_turns: usize,
+    timeout: Duration,
 ) -> Result<orca_runtime::runtime_host::OperationTerminal, Box<dyn Error>> {
-    let deadline = Instant::now() + Duration::from_secs(90);
+    let deadline = Instant::now() + timeout;
     loop {
         let terminal = operation.wait_timeout(Duration::from_millis(25));
         let outer_turns = observer
@@ -682,10 +701,10 @@ fn wait_for_goal_run(
         if outer_turns > max_outer_turns || Instant::now() >= deadline {
             if terminal.is_none() {
                 let _ = operation.pause_goal();
-                let _ = operation.wait_timeout(Duration::from_secs(10));
+                let _ = operation.wait_timeout(Duration::from_secs(5));
             }
             return Err(fail(format!(
-                "Goal run exceeded its execution bound (outer_turns={outer_turns}, max_outer_turns={max_outer_turns}, terminal={terminal:?})"
+                "Goal run exceeded its execution bound (outer_turns={outer_turns}, max_outer_turns={max_outer_turns}, timeout={timeout:?}, terminal={terminal:?})"
             )));
         }
         if let Some(terminal) = terminal {
@@ -728,7 +747,12 @@ fn run_attempt(
         .map_err(|error| fail(error.to_string()))?;
     let (session_id, goal_id) = create_goal(&thread, objective)?;
     let observer = Arc::new(RecordingObserver::default());
+    let started = Instant::now();
     let execution = execute(&thread, &session_id, observer.clone());
+    println!(
+        "Goal Mode attempt: scenario={scenario} session_id={session_id} elapsed_ms={}",
+        started.elapsed().as_millis()
+    );
     let shutdown = thread.shutdown_with_timeout(Duration::from_secs(10));
     let audit = collect_audit(&session_id, &goal_id, &observer);
     let result = match (execution, shutdown) {
@@ -760,7 +784,12 @@ fn run_terminal_scenario(
         objective,
         |thread, session_id, observer| {
             let origin = if matches!(scenario, TerminalScenario::Resume) {
-                run_cancelled_phase(thread, observer.clone(), "resume setup")?;
+                run_cancelled_phase(
+                    thread,
+                    observer.clone(),
+                    "resume setup",
+                    RESUME_SETUP_PROMPT,
+                )?;
                 thread
                     .goal_runtime()
                     .map_err(|error| fail(error.to_string()))?
@@ -775,15 +804,25 @@ fn run_terminal_scenario(
                 GoalTurnOrigin::User
             };
             let operation = start_goal_run(thread, prompt, observer.clone(), origin)?;
-            let terminal =
-                wait_for_goal_run(operation, &observer, scenario.turn_counts().0 as usize)?;
+            let max_outer_turns = scenario.turn_counts().0 as usize;
+            let remaining_turns = if matches!(scenario, TerminalScenario::Resume) {
+                1
+            } else {
+                max_outer_turns as u32
+            };
+            let terminal = wait_for_goal_run(
+                operation,
+                &observer,
+                max_outer_turns,
+                terminal_scenario_timeout(remaining_turns),
+            )?;
             require_outcome(terminal.outcome(), RunStatus::Success, scenario.name())?;
             require_tools(thread, scenario.name(), tools)
         },
     )
 }
 
-fn run_rejected_completion(
+fn run_plan_mode_read_only(
     host: &RuntimeHost,
     mut config: RunConfig,
 ) -> Result<ScenarioAudit, Box<dyn Error>> {
@@ -791,53 +830,56 @@ fn run_rejected_completion(
     let audit = run_attempt(
         host,
         config,
-        "rejected_completion",
-        REJECTED_OBJECTIVE,
+        "plan_mode_read_only",
+        PLAN_MODE_OBJECTIVE,
         |thread, _, observer| {
             let operation = start_goal_run(
                 thread,
-                REJECTED_PROMPT,
+                PLAN_MODE_PROMPT,
                 observer.clone(),
                 GoalTurnOrigin::User,
             )?;
-            let terminal = wait_for_goal_run(operation, &observer, 1)?;
+            let terminal = wait_for_goal_run(operation, &observer, 1, Duration::from_secs(60))?;
             require_outcome(
                 terminal.outcome(),
                 RunStatus::Success,
-                "rejected_completion",
+                "plan_mode_read_only",
             )?;
-            require_tools(thread, "rejected_completion", &["update_goal"])
+            require_tools(thread, "plan_mode_read_only", &["task_list"])
         },
     )?;
-    require_common_audit(&audit, "rejected_completion", 0)?;
+    require_plan_mode_audit(&audit)?;
+    Ok(audit)
+}
+
+fn require_plan_mode_audit(audit: &ScenarioAudit) -> Result<(), Box<dyn Error>> {
+    require_common_audit(audit, "plan_mode_read_only", 0)?;
     if audit.state != "paused"
         || audit.reason != "paused"
         || audit.rejection_code.as_deref() != Some("plan_mode")
+        || audit.pause_reason != Some("user")
         || audit.outer_turns != 1
-        || audit.update_goal_requests != 1
-        || audit.rejected_acks != 1
+        || audit.update_goal_requests != 0
+        || audit.update_goal_acks != 0
+        || audit.persisted_intents != 0
         || audit.verifier_outcomes != 0
         || audit.verifier_tokens != 0
     {
         return Err(fail(format!(
-            "Goal Mode rejected completion audit failed: {audit:?}"
+            "Goal Mode Plan-mode read-only audit failed: {audit:?}"
         )));
     }
-    Ok(audit)
+    Ok(())
 }
 
 fn run_cancelled_phase(
     thread: &RuntimeThreadHandle,
     observer: Arc<RecordingObserver>,
     scenario: &str,
+    prompt: &str,
 ) -> Result<(), Box<dyn Error>> {
-    let operation = start_goal_run(
-        thread,
-        CANCELLATION_PROMPT,
-        observer.clone(),
-        GoalTurnOrigin::User,
-    )?;
-    if !observer.wait_for_tool("bash", Duration::from_secs(60)) {
+    let operation = start_goal_run(thread, prompt, observer.clone(), GoalTurnOrigin::User)?;
+    if !observer.wait_for_tool("bash", CANCELLATION_TOOL_WAIT) {
         return Err(fail(format!(
             "Goal Mode {scenario} did not reach the bash cancellation point"
         )));
@@ -850,8 +892,25 @@ fn run_cancelled_phase(
     ) {
         return Err(fail(format!("Goal Mode {scenario} pause was not accepted")));
     }
-    let terminal = wait_for_goal_run(operation, &observer, 1)?;
-    require_outcome(terminal.outcome(), RunStatus::Cancelled, scenario)
+    let terminal = wait_for_goal_run(operation, &observer, 1, CANCELLATION_SETTLEMENT_WAIT)?;
+    require_outcome(terminal.outcome(), RunStatus::Cancelled, scenario)?;
+    let events = observer.events();
+    let mut calls = events
+        .iter()
+        .filter(|event| event.event_type == EventType::ToolCallRequested);
+    let shell_check = calls.next().is_some_and(|event| {
+        event.payload["name"] == "bash"
+            && event.payload["raw_arguments"]
+                .as_str()
+                .and_then(|arguments| serde_json::from_str::<serde_json::Value>(arguments).ok())
+                .is_some_and(|arguments| arguments["command"] == "sleep 30")
+    });
+    if !shell_check || calls.next().is_some() {
+        return Err(fail(format!(
+            "Goal Mode {scenario} expected one sleep 30 request"
+        )));
+    }
+    Ok(())
 }
 
 fn run_cancellation(
@@ -863,7 +922,9 @@ fn run_cancellation(
         config,
         "cancellation",
         CANCELLATION_OBJECTIVE,
-        |thread, _, observer| run_cancelled_phase(thread, observer, "cancellation"),
+        |thread, _, observer| {
+            run_cancelled_phase(thread, observer, "cancellation", CANCELLATION_PROMPT)
+        },
     )?;
     require_common_audit(&audit, "cancellation", 0)?;
     if audit.state != "paused"
@@ -882,9 +943,10 @@ fn run_cancellation(
 
 fn print_audit(scenario: &str, audit: &ScenarioAudit) {
     let specific = match scenario {
-        "rejected_completion" => format!(
-            " rejection_code={}",
-            audit.rejection_code.as_deref().unwrap_or("none")
+        "plan_mode_read_only" => format!(
+            " rejection_code={} pause_reason={}",
+            audit.rejection_code.as_deref().unwrap_or("none"),
+            audit.pause_reason.unwrap_or("none")
         ),
         "cancellation" => format!(" pause_reason={}", audit.pause_reason.unwrap_or("none")),
         "resume" => format!(" resume_turns={}", audit.resume_turns),
@@ -913,31 +975,34 @@ fn main() -> Result<(), Box<dyn Error>> {
     let config = real_api_config(api_key, max_budget).map_err(fail)?;
     let host = RuntimeHost::start().map_err(|error| fail(error.to_string()))?;
 
-    let completion = retry_terminal_scenario(TerminalScenario::Completion, || {
-        run_terminal_scenario(&host, config.clone(), TerminalScenario::Completion)
-    })?;
+    let mut retried_scenario = None;
+    let completion =
+        retry_terminal_scenario(TerminalScenario::Completion, &mut retried_scenario, || {
+            run_terminal_scenario(&host, config.clone(), TerminalScenario::Completion)
+        })?;
     print_audit("completion", &completion);
-    let rejected = run_rejected_completion(&host, config.clone())?;
-    print_audit("rejected_completion", &rejected);
-    let blocked = retry_terminal_scenario(TerminalScenario::Blocked, || {
-        run_terminal_scenario(&host, config.clone(), TerminalScenario::Blocked)
-    })?;
+    let plan_mode = run_plan_mode_read_only(&host, config.clone())?;
+    print_audit("plan_mode_read_only", &plan_mode);
+    let blocked =
+        retry_terminal_scenario(TerminalScenario::Blocked, &mut retried_scenario, || {
+            run_terminal_scenario(&host, config.clone(), TerminalScenario::Blocked)
+        })?;
     print_audit("blocked", &blocked);
     let cancellation = run_cancellation(&host, config.clone())?;
     print_audit("cancellation", &cancellation);
-    let resume = retry_terminal_scenario(TerminalScenario::Resume, || {
+    let resume = retry_terminal_scenario(TerminalScenario::Resume, &mut retried_scenario, || {
         run_terminal_scenario(&host, config.clone(), TerminalScenario::Resume)
     })?;
     print_audit("resume", &resume);
 
     host.shutdown().map_err(|error| fail(error.to_string()))?;
     let stale_continuations = completion.stale_continuations
-        + rejected.stale_continuations
+        + plan_mode.stale_continuations
         + blocked.stale_continuations
         + cancellation.stale_continuations
         + resume.stale_continuations;
     let in_flight_runs = completion.in_flight_runs
-        + rejected.in_flight_runs
+        + plan_mode.in_flight_runs
         + blocked.in_flight_runs
         + cancellation.in_flight_runs
         + resume.in_flight_runs;
@@ -979,6 +1044,52 @@ mod tests {
             verification_failed: false,
             verified_requested_state: Some("blocked".into()),
             consistent_verifier_pause: false,
+        }
+    }
+
+    #[test]
+    fn run_timeout_scales_with_the_scenario_outer_turn_limit() {
+        assert_eq!(terminal_scenario_timeout(1), Duration::from_secs(90));
+        assert_eq!(terminal_scenario_timeout(3), Duration::from_secs(180));
+    }
+
+    #[test]
+    fn plan_mode_passes_when_the_model_leaves_the_goal_incomplete() {
+        let read_only = ScenarioAudit {
+            state: "paused",
+            reason: "paused".into(),
+            pause_reason: Some("user"),
+            rejection_code: Some("plan_mode".into()),
+            update_goal_requests: 0,
+            update_goal_acks: 0,
+            accepted_acks: 0,
+            persisted_intents: 0,
+            verifier_outcomes: 0,
+            verifier_tokens: 0,
+            verification: None,
+            verified_requested_state: None,
+            ..blocked_audit(0)
+        };
+        require_plan_mode_audit(&read_only).expect("a read-only Plan-mode turn must pass");
+        for audit in [
+            ScenarioAudit {
+                rejection_code: None,
+                ..read_only.clone()
+            },
+            ScenarioAudit {
+                persisted_intents: 1,
+                ..read_only.clone()
+            },
+            ScenarioAudit {
+                verifier_outcomes: 1,
+                ..read_only.clone()
+            },
+            ScenarioAudit {
+                continuations: 1,
+                ..read_only
+            },
+        ] {
+            assert!(require_plan_mode_audit(&audit).is_err());
         }
     }
 
@@ -1058,7 +1169,7 @@ mod tests {
     #[test]
     fn terminal_scenario_retries_one_clean_indeterminate_and_then_passes() {
         let mut attempts = 0;
-        retry_terminal_scenario(TerminalScenario::Blocked, || {
+        retry_terminal_scenario(TerminalScenario::Blocked, &mut None, || {
             attempts += 1;
             Ok(if attempts == 1 {
                 indeterminate_audit()
@@ -1071,9 +1182,44 @@ mod tests {
     }
 
     #[test]
+    fn terminal_scenarios_share_one_retry_for_the_whole_run() {
+        let mut retried_scenario = None;
+        let mut first_attempts = 0;
+        retry_terminal_scenario(TerminalScenario::Blocked, &mut retried_scenario, || {
+            first_attempts += 1;
+            Ok(if first_attempts == 1 {
+                indeterminate_audit()
+            } else {
+                blocked_audit(2)
+            })
+        })
+        .unwrap();
+        let mut second_attempts = 0;
+        let error =
+            retry_terminal_scenario(TerminalScenario::Completion, &mut retried_scenario, || {
+                second_attempts += 1;
+                Ok(ScenarioAudit {
+                    outer_turns: 1,
+                    continuations: 0,
+                    continuation_turns: 0,
+                    verified_requested_state: Some("complete".into()),
+                    ..indeterminate_audit()
+                })
+            })
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("run-wide retry was already used")
+        );
+        assert_eq!(first_attempts, 2);
+        assert_eq!(second_attempts, 1);
+    }
+
+    #[test]
     fn terminal_scenario_fails_when_indeterminate_repeats() {
         let mut attempts = 0;
-        let result = retry_terminal_scenario(TerminalScenario::Blocked, || {
+        let result = retry_terminal_scenario(TerminalScenario::Blocked, &mut None, || {
             attempts += 1;
             Ok(indeterminate_audit())
         });
@@ -1098,7 +1244,7 @@ mod tests {
             },
         ] {
             let mut attempts = 0;
-            let error = retry_terminal_scenario(TerminalScenario::Blocked, || {
+            let error = retry_terminal_scenario(TerminalScenario::Blocked, &mut None, || {
                 attempts += 1;
                 Ok(audit.clone())
             })

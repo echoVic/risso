@@ -42,10 +42,10 @@ export function withoutRissoSettings(env = process.env) {
 const fixtureSwitches = new Set([
   "ORCA_FAKE_BAD_CLI", // Makes the e2e CLI stub return the wrong sentinel.
   "ORCA_FAKE_GOAL_PAUSE_REASON", // Overrides the Cargo stub's cancellation reason.
-  "ORCA_FAKE_GOAL_REJECTED_PERSISTED_INTENTS", // Overrides its rejected-intent count.
+  "ORCA_FAKE_GOAL_PLAN_PERSISTED_INTENTS", // Overrides its read-only Plan-mode intent count.
   "ORCA_FAKE_GOAL_BLOCKED_OUTER_TURNS", // Overrides the blocked audit fixture.
-  "ORCA_FAKE_GOAL_BLOCKED_CONTINUATIONS",
-
+  "ORCA_FAKE_GOAL_BLOCKED_CONTINUATIONS", // Overrides the blocked audit continuation count.
+  "ORCA_FAKE_GOAL_RETRY_COUNT", // Overrides the Cargo stub's run-wide verifier retry count.
   "ORCA_RELEASE_FAKE_SCENARIO", // Selects a fake ACP, server, or TUI trace.
   "ORCA_RELEASE_FAKE_LOG", // Sets the fake TUI child's invocation log.
   "ORCA_FIXTURE_VERSION_BRAND", // Selects the name the fake binary's --version line prints.

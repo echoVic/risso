@@ -61,8 +61,12 @@ case "$*" in
     ;;
   "run -p orca-runtime --example goal_mode_realapi -- --max-budget 0.01")
     printf 'Goal Mode real API scenario verified: scenario=completion state=complete reason=verified_complete outer_turns=1 update_goal_requests=1 update_goal_acks=1 accepted_acks=1 rejected_acks=0 persisted_intents=1 verifier_outcomes=1 verifier_tokens=42 usage_events=2 charged_tokens=320 cost_micros=4 journal_goal_events=10 continuations=0 stale_continuations=0 in_flight_runs=0\\n'
-    rejected_persisted_intents="\${ORCA_FAKE_GOAL_REJECTED_PERSISTED_INTENTS:-0}"
-    printf 'Goal Mode real API scenario verified: scenario=rejected_completion state=paused reason=paused rejection_code=plan_mode outer_turns=1 update_goal_requests=1 update_goal_acks=1 accepted_acks=0 rejected_acks=1 persisted_intents=%s verifier_outcomes=0 verifier_tokens=0 usage_events=1 charged_tokens=180 cost_micros=2 journal_goal_events=8 continuations=0 stale_continuations=0 in_flight_runs=0\\n' "$rejected_persisted_intents"
+    plan_persisted_intents="\${ORCA_FAKE_GOAL_PLAN_PERSISTED_INTENTS:-0}"
+    printf 'Goal Mode real API scenario verified: scenario=plan_mode_read_only state=paused reason=paused rejection_code=plan_mode pause_reason=user outer_turns=1 update_goal_requests=0 update_goal_acks=0 accepted_acks=0 rejected_acks=0 persisted_intents=%s verifier_outcomes=0 verifier_tokens=0 usage_events=1 charged_tokens=180 cost_micros=2 journal_goal_events=8 continuations=0 stale_continuations=0 in_flight_runs=0\\n' "$plan_persisted_intents"
+    retry_count="\${ORCA_FAKE_GOAL_RETRY_COUNT:-0}"
+    if [ "$retry_count" -gt 0 ]; then printf 'Goal Mode verifier retry: scenario=completion\\n'; fi
+    if [ "$retry_count" -gt 1 ]; then printf 'Goal Mode verifier retry: scenario=blocked\\n'; fi
+    printf 'Goal Mode verifier retries used: %s\\n' "$retry_count"
     blocked_outer_turns="\${ORCA_FAKE_GOAL_BLOCKED_OUTER_TURNS:-3}"
     blocked_continuations="\${ORCA_FAKE_GOAL_BLOCKED_CONTINUATIONS:-2}"
     printf 'Goal Mode real API scenario verified: scenario=blocked state=blocked reason=verified_blocked outer_turns=%s update_goal_requests=1 update_goal_acks=1 accepted_acks=1 rejected_acks=0 persisted_intents=1 verifier_outcomes=1 verifier_tokens=38 usage_events=4 charged_tokens=280 cost_micros=3 journal_goal_events=14 continuations=%s stale_continuations=0 in_flight_runs=0\\n' "$blocked_outer_turns" "$blocked_continuations"
@@ -686,7 +690,7 @@ if (args[0] === "--mode" && args[1] === "server") {
     "Provider summary real API e2e verified",
     "Provider vision real API e2e verified",
     "Goal Mode real API scenario verified: scenario=completion state=complete reason=verified_complete",
-    "Goal Mode real API scenario verified: scenario=rejected_completion state=paused reason=paused rejection_code=plan_mode",
+    "Goal Mode real API scenario verified: scenario=plan_mode_read_only state=paused reason=paused rejection_code=plan_mode",
     "Goal Mode real API scenario verified: scenario=blocked state=blocked reason=verified_blocked",
     "Goal Mode real API scenario verified: scenario=cancellation state=paused reason=paused pause_reason=user",
     "Goal Mode real API scenario verified: scenario=resume state=complete reason=verified_complete resume_turns=1",
@@ -869,22 +873,32 @@ if (args[0] === "--mode" && args[1] === "server") {
         cwd: repoRoot,
         env: {
           ...env,
-          ORCA_FAKE_GOAL_REJECTED_PERSISTED_INTENTS: "1",
+          ORCA_FAKE_GOAL_PLAN_PERSISTED_INTENTS: "1",
         },
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
-    throw new Error("real-api-e2e should fail when a rejected Goal intent is persisted");
+    throw new Error("real-api-e2e should fail when a read-only Plan-mode turn persists a Goal intent");
   } catch (error) {
     if (error.message.includes("real-api-e2e should fail")) {
       throw error;
     }
     const failure = `${error.stdout ?? ""}\n${error.stderr ?? ""}`;
-    if (!failure.includes("Goal Mode real API rejected_completion persistence mismatch")) {
+    if (!failure.includes("Goal Mode real API plan_mode_read_only persistence mismatch")) {
       throw error;
     }
   }
+
+  assert.throws(() => execFileSync(process.execPath, [
+    script, "--orca-bin", orcaBin, "--max-budget", "0.01", "--skip-build",
+    "--skip-provider-summary", "--skip-provider-vision", "--skip-cli", "--skip-server",
+  ], {
+    cwd: repoRoot,
+    env: { ...env, ORCA_FAKE_GOAL_RETRY_COUNT: "2" },
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }), (error) => error.stderr.includes("more than one verifier retry"));
 
   for (const [outerTurns, continuations] of [["1", "0"], ["4", "3"], ["3", "1"]]) {
     assert.throws(() => execFileSync(process.execPath, [

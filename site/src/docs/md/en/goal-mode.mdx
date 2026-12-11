@@ -42,3 +42,7 @@ risso exec --output-format jsonl --save-history \
 
 When a recorded run stops before completion, resume it with a new positional
 instruction. Do not assume an interrupted tool call was rolled back.
+
+## Terminal verification
+
+When a verifier reply cannot be used, Goal Mode pauses and asks the user to review and resume. Rejected replies count toward the Goal token budget. Risso retains a bounded, owner-only diagnostic at `<home>/goal-verifier-rejected-reply.json` with session, goal, and outer-turn IDs. The reply excerpt may contain private task details.

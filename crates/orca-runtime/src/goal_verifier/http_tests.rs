@@ -19,6 +19,14 @@ pub(crate) struct VerifierServer {
 
 impl VerifierServer {
     pub fn new(reply: String, usage: Value) -> Self {
+        Self::before_verdict(reply, usage, || {})
+    }
+
+    pub fn before_verdict(
+        reply: String,
+        usage: Value,
+        mut before_reply: impl FnMut() + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
@@ -31,12 +39,14 @@ impl VerifierServer {
                 while !stop.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            stream.set_nonblocking(false).unwrap();
                             let request = read_request(&mut stream);
                             let is_verifier = request["messages"][0]["content"]
                                 .as_str()
                                 .is_some_and(|prompt| prompt.contains("Goal terminal verifier"));
                             let content = if is_verifier {
                                 requests.lock().unwrap().push(request);
+                                before_reply();
                                 &reply
                             } else {
                                 "The requested update was submitted."
@@ -68,6 +78,12 @@ impl VerifierServer {
     }
 
     fn verify(&self) -> Result<GoalVerifierOutput, GoalVerifierError> {
+        self.verifier(CancelToken::new())
+            .with_context("fixture-session", "fixture-goal", "fixture-outer-turn")
+            .verify(&super::tests::blocked_request())
+    }
+
+    fn verifier(&self, cancel: CancelToken) -> DeepSeekGoalVerifier {
         DeepSeekGoalVerifier::new(
             ProviderConfig {
                 api_key: Some("test-only".into()),
@@ -79,9 +95,8 @@ impl VerifierServer {
                 external_tools: Vec::new(),
                 max_output_tokens: None,
             },
-            CancelToken::new(),
+            cancel,
         )
-        .verify(&super::tests::blocked_request())
     }
 }
 
@@ -196,6 +211,25 @@ fn assert_rejected_reply(index: usize, tag: &str) {
     let excerpt = diagnostic["reply"].as_str().unwrap();
     assert!(excerpt.trim_start().starts_with(tag));
     assert!(excerpt.chars().count() <= 512);
+    assert_eq!(diagnostic["session_id"], "fixture-session");
+    assert_eq!(diagnostic["goal_id"], "fixture-goal");
+    assert_eq!(diagnostic["outer_turn_id"], "fixture-outer-turn");
+    let parse_error = verdict.parse_error.expect("sampler needs the parse error");
+    if index == 3 {
+        assert!(
+            parse_error.starts_with("unknown field at line "),
+            "sampler error: {parse_error}"
+        );
+        assert!(
+            diagnostic["error"]
+                .as_str()
+                .unwrap()
+                .contains("unknown field `evidence`")
+        );
+    } else {
+        assert!(parse_error.contains("expected value"));
+        assert_eq!(diagnostic["error"], parse_error);
+    }
 }
 
 #[test]
@@ -211,4 +245,28 @@ fn verifier_pauses_and_charges_bash_reply() {
 #[test]
 fn verifier_pauses_and_charges_tool_call_reply() {
     assert_rejected_reply(2, "<tool_call>");
+}
+
+#[test]
+fn verifier_rejects_extra_top_level_fields() {
+    assert_rejected_reply(3, "{");
+}
+
+#[test]
+fn cancellation_before_request_has_a_distinct_failure_class() {
+    let server = VerifierServer::new(String::new(), reported_usage(0, 0, 0));
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let verifier = server.verifier(cancel);
+    let mut request = super::tests::blocked_request();
+    assert_eq!(
+        verifier.verify(&request).unwrap_err().failure(),
+        GoalVerifierFailure::CancelledBeforeRequest
+    );
+    request.intent.evidence.clear();
+    assert_eq!(
+        verifier.verify(&request).unwrap_err().failure(),
+        GoalVerifierFailure::Preflight
+    );
+    assert!(server.requests().is_empty());
 }

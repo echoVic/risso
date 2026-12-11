@@ -26,12 +26,16 @@ const serverThreadSentinel = `ORCA_SERVER_THREAD_MEMORY_OK_${Date.now()}_${proce
 const serverThreadReadySentinel = "READY";
 const serverThreadTitle = `ORCA server thread metadata e2e ${serverThreadSentinel}`;
 const serverResumeSentinel = `ORCA_SERVER_RESUME_OK_${Date.now()}_${process.pid}`;
+// The Goal Mode matrix includes three blocked turns, two cancellable setups,
+// one possible full-scenario retry, and time for build and shutdown.
+const defaultGoalModeTimeoutMs = 960_000;
 
 function parseArgs(argv) {
   const args = {
     orcaBin: path.join(repoRoot, "target", "debug", "risso"),
     maxBudget: "0.02",
     timeoutMs: 180000,
+    goalModeTimeoutMs: defaultGoalModeTimeoutMs,
     skipBuild: false,
     skipProviderSummary: false,
     skipProviderVision: false,
@@ -48,6 +52,7 @@ function parseArgs(argv) {
       args.maxBudget = argv[++index];
     } else if (arg === "--timeout-ms") {
       args.timeoutMs = Number.parseInt(argv[++index], 10);
+      args.goalModeTimeoutMs = args.timeoutMs;
     } else if (arg === "--skip-build") {
       args.skipBuild = true;
     } else if (arg === "--skip-provider-summary") {
@@ -202,7 +207,7 @@ function runGoalMode(args) {
         "--max-budget",
         args.maxBudget,
       ],
-      { env: realApiEnv(home, args.key), timeoutMs: args.timeoutMs },
+      { env: realApiEnv(home, args.key), timeoutMs: args.goalModeTimeoutMs },
     );
     const lines = output.split(/\r?\n/);
     const scenarioLines = lines.filter((line) =>
@@ -219,11 +224,12 @@ function runGoalMode(args) {
 
     const expected = {
       completion: { state: "complete", reason: "verified_complete", verifier: true, outerTurns: 1 },
-      rejected_completion: {
+      plan_mode_read_only: {
         state: "paused",
         reason: "paused",
         rejectionCode: "plan_mode",
-        rejected: true,
+        pauseReason: "user",
+        readOnly: true,
         outerTurns: 1,
       },
       blocked: { state: "blocked", reason: "verified_blocked", verifier: true, outerTurns: 3, continuations: 2 },
@@ -301,12 +307,14 @@ function runGoalMode(args) {
         throw new Error(`Goal Mode real API ${scenario} missed verifier audit`);
       }
       if (
-        contract.rejected &&
-        (requireGoalInteger(metrics, "rejected_acks", { positive: true }) < 1 ||
+        contract.readOnly &&
+        (metrics.update_goal_requests !== "0" ||
+          metrics.update_goal_acks !== "0" ||
+          metrics.persisted_intents !== "0" ||
           metrics.verifier_outcomes !== "0" ||
           metrics.verifier_tokens !== "0")
       ) {
-        throw new Error(`Goal Mode real API ${scenario} was not rejected before verification`);
+        throw new Error(`Goal Mode real API ${scenario} invoked a mutation in Plan Mode`);
       }
       if (
         contract.cancelled &&
@@ -318,6 +326,15 @@ function runGoalMode(args) {
       }
       if (contract.resumed && requireGoalInteger(metrics, "resume_turns", { positive: true }) < 1) {
         throw new Error(`Goal Mode real API ${scenario} did not record a resume-origin turn`);
+      }
+    }
+    const retryLines = lines.filter((line) => line.startsWith("Goal Mode verifier retry:"));
+    if (retryLines.length > 1) {
+      throw new Error(`Goal Mode used more than one verifier retry for the whole run: ${retryLines.join(" | ")}`);
+    }
+    for (const retry of retryLines) {
+      if (!/^Goal Mode verifier retry: scenario=(completion|blocked|resume)\b/.test(retry)) {
+        throw new Error(`Goal Mode has an invalid verifier retry: ${retry}`);
       }
     }
 

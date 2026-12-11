@@ -373,6 +373,26 @@ fn surface_finish_matches_pending(
         && pending.usage.verifier_tokens == input.usage.verifier_tokens
         && pending.usage.cost_micros == input.usage.cost_micros
         && pending.usage.elapsed_seconds == input.usage.elapsed_seconds;
+    // Finalization can fail after a successful continuation preview. Its
+    // terminal cause supersedes the previewed action, but the charge survives.
+    if !status_matches
+        && pending.verification.is_some()
+        && !matches!(
+            input.status,
+            crate::runtime_surface::GoalOuterTurnStatus::Success
+                | crate::runtime_surface::GoalOuterTurnStatus::BudgetExhausted
+        )
+        && !matches!(
+            input.terminal,
+            crate::runtime_surface::OperationTerminal::Succeeded { .. }
+                | crate::runtime_surface::OperationTerminal::BudgetExhausted { .. }
+        )
+    {
+        return usage_matches
+            && input.next_action == crate::runtime_surface::GoalOuterTurnNextAction::Pause
+            && input.continuation.is_none()
+            && input.verification.is_none();
+    }
     let action_matches = match (&pending.action, input.next_action) {
         (
             GoalNextAction::Continue { reason },

@@ -149,6 +149,10 @@ output, and cancellation propagation. Its usage is charged exactly once with a
 ledger. Provider or parse errors produce `Paused(Infrastructure)` rather than an
 unbounded retry.
 
+The owner-only file `<home>/goal-verifier-rejected-reply.json` keeps the latest
+rejected reply with its session, goal and outer-turn IDs, parse error and usage.
+Its short excerpt may contain private goal evidence.
+
 ## Continuation Admission
 
 Every outer turn is classified before continuation:

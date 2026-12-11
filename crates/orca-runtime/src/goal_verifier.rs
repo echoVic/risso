@@ -30,6 +30,7 @@ pub enum GoalVerifierError {
     InvalidBlocker(String),
     InvalidResponse(String),
     Indeterminate(String),
+    CancelledBeforeRequest,
 }
 
 impl fmt::Display for GoalVerifierError {
@@ -52,6 +53,9 @@ impl fmt::Display for GoalVerifierError {
             Self::InvalidResponse(message) => {
                 write!(formatter, "invalid verifier response: {message}")
             }
+            Self::CancelledBeforeRequest => {
+                formatter.write_str("verifier cancelled before provider request")
+            }
             Self::Indeterminate(message) => {
                 write!(formatter, "terminal verification indeterminate: {message}")
             }
@@ -60,6 +64,22 @@ impl fmt::Display for GoalVerifierError {
 }
 
 impl std::error::Error for GoalVerifierError {}
+
+impl GoalVerifierError {
+    pub fn failure(&self) -> GoalVerifierFailure {
+        match self {
+            Self::CancelledBeforeRequest => GoalVerifierFailure::CancelledBeforeRequest,
+            _ => GoalVerifierFailure::Preflight,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct GoalVerificationContext {
+    session_id: String,
+    goal_id: String,
+    outer_turn_id: String,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct GoalVerificationRequest {
@@ -112,11 +132,14 @@ pub struct GoalVerifierOutput {
     pub usage: GoalUsage,
     pub failure: Option<GoalVerifierFailure>,
     pub provider_retried: bool,
+    pub parse_error: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalVerifierFailure {
+    Preflight,
+    CancelledBeforeRequest,
     Cancelled,
     Provider,
     MissingReply,
@@ -204,12 +227,14 @@ impl GoalVerifier for DeterministicGoalVerifier {
             usage: GoalUsage::default(),
             failure: None,
             provider_retried: false,
+            parse_error: None,
         })
     }
 }
 
 #[derive(Clone)]
 pub struct DeepSeekGoalVerifier {
+    context: Option<GoalVerificationContext>,
     provider_config: ProviderConfig,
     cancel: CancelToken,
 }
@@ -217,9 +242,23 @@ pub struct DeepSeekGoalVerifier {
 impl DeepSeekGoalVerifier {
     pub fn new(provider_config: ProviderConfig, cancel: CancelToken) -> Self {
         Self {
+            context: None,
             provider_config,
             cancel,
         }
+    }
+    pub(crate) fn with_context(
+        mut self,
+        session_id: &str,
+        goal_id: &str,
+        outer_turn_id: &str,
+    ) -> Self {
+        self.context = Some(GoalVerificationContext {
+            session_id: session_id.to_owned(),
+            goal_id: goal_id.to_owned(),
+            outer_turn_id: outer_turn_id.to_owned(),
+        });
+        self
     }
 }
 
@@ -230,9 +269,7 @@ impl GoalVerifier for DeepSeekGoalVerifier {
     ) -> Result<GoalVerifierOutput, GoalVerifierError> {
         deterministic_preflight(request)?;
         if self.cancel.is_cancelled() {
-            return Err(GoalVerifierError::Indeterminate(
-                "verifier cancelled before provider request".to_string(),
-            ));
+            return Err(GoalVerifierError::CancelledBeforeRequest);
         }
 
         let mut conversation = Conversation::new();
@@ -268,6 +305,7 @@ impl GoalVerifier for DeepSeekGoalVerifier {
             response,
             self.cancel.is_cancelled(),
             provider_retried,
+            self.context.as_ref(),
         ))
     }
 }
@@ -276,6 +314,7 @@ fn classify_reply(
     response: ProviderResponse,
     cancelled: bool,
     provider_retried: bool,
+    context: Option<&GoalVerificationContext>,
 ) -> GoalVerifierOutput {
     let usage = response
         .usage
@@ -289,17 +328,17 @@ fn classify_reply(
     let result = if cancelled {
         Err((
             GoalVerifierFailure::Cancelled,
-            "The goal verification was cancelled. Resume the goal to try again.",
+            "The goal verification was cancelled. Resume the goal to try again.".to_string(),
             None,
         ))
-    } else if response
-        .steps
-        .iter()
-        .any(|step| matches!(step, ProviderStep::Error(_)))
-    {
+    } else if let Some(error) = response.error() {
+        let detail = bounded_diagnostic(&error.message);
         Err((
             GoalVerifierFailure::Provider,
-            "The goal verifier's provider request failed. Check your connection and provider settings, then resume the goal.",
+            format!(
+                "The goal verifier's provider request failed. {}. Check your connection and provider settings, then resume the goal.",
+                detail.trim_end_matches('.')
+            ),
             None,
         ))
     } else if !response.tool_calls.is_empty()
@@ -310,26 +349,26 @@ fn classify_reply(
     {
         Err((
             GoalVerifierFailure::UnexpectedToolCall,
-            INVALID_VERDICT_MESSAGE,
+            INVALID_VERDICT_MESSAGE.to_string(),
             None,
         ))
     } else if content.trim().is_empty() {
         Err((
             GoalVerifierFailure::MissingReply,
-            INVALID_VERDICT_MESSAGE,
+            INVALID_VERDICT_MESSAGE.to_string(),
             None,
         ))
     } else {
         parse_deepseek_verifier_response(content).map_err(|error| {
             (
                 GoalVerifierFailure::InvalidReply,
-                INVALID_VERDICT_MESSAGE,
+                INVALID_VERDICT_MESSAGE.to_string(),
                 Some(error),
             )
         })
     };
-    let (result, failure) = match result {
-        Ok(result) => (result, None),
+    let (result, failure, parse_error) = match result {
+        Ok(result) => (result, None, None),
         Err((failure, message, error)) => {
             if matches!(
                 failure,
@@ -337,13 +376,12 @@ fn classify_reply(
                     | GoalVerifierFailure::MissingReply
                     | GoalVerifierFailure::UnexpectedToolCall
             ) {
-                save_rejected_reply(failure, error.as_ref(), content, &usage);
+                save_rejected_reply(context, failure, error.as_ref(), content, &usage);
             }
             (
-                GoalVerificationResult::Indeterminate {
-                    message: message.into(),
-                },
+                GoalVerificationResult::Indeterminate { message },
                 Some(failure),
+                error.as_ref().map(sampler_parse_error),
             )
         }
     };
@@ -352,31 +390,30 @@ fn classify_reply(
         usage,
         failure,
         provider_retried,
+        parse_error,
     }
 }
 
 // A reply can repeat private goal evidence, commands or paths. Keep one bounded
 // diagnostic under the product home with the same owner-only policy as auth.json.
 fn save_rejected_reply(
+    context: Option<&GoalVerificationContext>,
     failure: GoalVerifierFailure,
-    error: Option<&GoalVerifierError>,
+    error: Option<&serde_json::Error>,
     reply: &str,
     usage: &GoalUsage,
 ) {
     let Some(home) = orca_core::home::orca_home() else {
         return;
     };
-    let excerpt = |text: &str| {
-        orca_core::redaction::redact_sensitive_text(text)
-            .chars()
-            .take(512)
-            .collect::<String>()
-    };
     let diagnostic = json!({
         "timestamp": chrono::Utc::now().to_rfc3339(),
         "failure": failure,
-        "error": error.map(|error| excerpt(&error.to_string())),
-        "reply": excerpt(reply),
+        "session_id": context.map(|context| &context.session_id),
+        "goal_id": context.map(|context| &context.goal_id),
+        "outer_turn_id": context.map(|context| &context.outer_turn_id),
+        "error": error.map(|error| bounded_diagnostic(&error.to_string())),
+        "reply": bounded_diagnostic(reply),
         "usage": usage,
     });
     if let Err(error) = atomic_write_private(
@@ -386,6 +423,32 @@ fn save_rejected_reply(
     ) {
         tracing::warn!(%error, "could not save the rejected Goal verifier reply");
     }
+}
+
+fn sampler_parse_error(error: &serde_json::Error) -> String {
+    let detail = error.to_string();
+    if !error.is_data() {
+        return detail;
+    }
+    // Serde's data errors can quote model-supplied values or keys. The sampler
+    // needs the class and location only. The private file has the full detail.
+    let reason = if detail.starts_with("unknown field ") {
+        "unknown field"
+    } else {
+        "verdict schema mismatch"
+    };
+    format!(
+        "{reason} at line {} column {}",
+        error.line(),
+        error.column()
+    )
+}
+
+fn bounded_diagnostic(text: &str) -> String {
+    orca_core::redaction::redact_sensitive_text(text)
+        .chars()
+        .take(512)
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -444,9 +507,8 @@ struct VerifierBlocker {
 
 fn parse_deepseek_verifier_response(
     content: &str,
-) -> Result<GoalVerificationResult, GoalVerifierError> {
-    let response: DeepSeekVerifierResponse = serde_json::from_str(content)
-        .map_err(|error| GoalVerifierError::InvalidResponse(error.to_string()))?;
+) -> Result<GoalVerificationResult, serde_json::Error> {
+    let response: DeepSeekVerifierResponse = serde_json::from_str(content)?;
     Ok(match response {
         DeepSeekVerifierResponse::Achieved { evidence } => GoalVerificationResult::Achieved {
             evidence: evidence.into_iter().map(Into::into).collect(),
@@ -600,6 +662,62 @@ mod tests {
                 "verifier accepted extra nested fields: {content}"
             );
         }
+    }
+
+    #[test]
+    fn provider_failure_message_keeps_the_provider_reason() {
+        let output = classify_reply(
+            ProviderResponse {
+                steps: vec![ProviderStep::Error(
+                    orca_core::provider_types::ProviderError::other(
+                        "DeepSeek reports an insufficient account balance",
+                    ),
+                )],
+                assistant_content: None,
+                assistant_reasoning: None,
+                tool_calls: Vec::new(),
+                usage: None,
+            },
+            false,
+            false,
+            None,
+        );
+
+        let GoalVerificationResult::Indeterminate { message } = output.result else {
+            panic!("a provider failure must remain indeterminate");
+        };
+        assert!(message.starts_with("The goal verifier's provider request failed"));
+        assert!(message.contains("insufficient account balance"));
+        assert!(message.contains("Check your connection and provider settings"));
+    }
+
+    #[test]
+    fn provider_failure_detail_is_bounded_without_losing_the_recovery_hint() {
+        let output = classify_reply(
+            ProviderResponse {
+                steps: vec![ProviderStep::Error(
+                    orca_core::provider_types::ProviderError::other(format!(
+                        "DeepSeek rejected the API key (HTTP 401). {} END",
+                        "界".repeat(600)
+                    )),
+                )],
+                assistant_content: None,
+                assistant_reasoning: None,
+                tool_calls: Vec::new(),
+                usage: None,
+            },
+            false,
+            false,
+            None,
+        );
+        let GoalVerificationResult::Indeterminate { message } = output.result else {
+            panic!("provider failure must pause verification");
+        };
+        assert!(message.contains("HTTP 401"));
+        assert!(!message.contains("END"));
+        assert!(message.ends_with("then resume the goal."));
+        assert!(message.chars().count() < 700);
+        assert_eq!(output.failure, Some(GoalVerifierFailure::Provider));
     }
 }
 

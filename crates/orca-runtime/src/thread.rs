@@ -303,6 +303,7 @@ impl RuntimeThread {
         };
         let mut usage = usage;
         let mut final_action = action.clone().ok();
+        let mut verifier_settlement_error = None;
         if let Ok(orca_core::goal_runtime::GoalNextAction::Verify { intent }) = action {
             let record = binding.handle.read(&turn.session_id).ok().flatten();
             let mut verification_request = GoalVerificationRequest::new(
@@ -330,56 +331,69 @@ impl RuntimeThread {
                 );
             let verifier: Box<dyn GoalVerifier> =
                 if config.provider == orca_core::config::ProviderKind::DeepSeek {
-                    Box::new(DeepSeekGoalVerifier::new(
-                        orca_provider::ProviderConfig {
-                            api_key: config.api_key.clone(),
-                            base_url: config.base_url.clone(),
-                            model: config.model.as_option(),
-                            reasoning_effort: config.reasoning_effort,
-                            tools_override: Some(Vec::new()),
-                            mcp_registry: None,
-                            external_tools: Vec::new(),
-                            max_output_tokens: None,
-                        },
-                        cancel,
-                    ))
+                    Box::new(
+                        DeepSeekGoalVerifier::new(
+                            orca_provider::ProviderConfig {
+                                api_key: config.api_key.clone(),
+                                base_url: config.base_url.clone(),
+                                model: config.model.as_option(),
+                                reasoning_effort: config.reasoning_effort,
+                                tools_override: Some(Vec::new()),
+                                mcp_registry: None,
+                                external_tools: Vec::new(),
+                                max_output_tokens: None,
+                            },
+                            cancel,
+                        )
+                        .with_context(
+                            &turn.session_id,
+                            turn.goal_id.as_str(),
+                            turn.outer_turn_id.as_str(),
+                        ),
+                    )
                 } else {
                     Box::new(DeterministicGoalVerifier)
                 };
             match verifier.verify(&verification_request) {
                 Ok(output) => {
-                    if output.usage != orca_core::goal_runtime::GoalUsage::default() {
-                        binding
-                            .handle
-                            .record_verifier_usage_once(
-                                &turn.outer_turn_id,
-                                GoalUsageEvent {
-                                    usage_event_id: format!("verifier:{}:1", turn.outer_turn_id),
-                                    goal_id: turn.goal_id.clone(),
-                                    source: "goal_verifier".to_string(),
-                                    usage: output.usage.clone(),
-                                    created_at: now_timestamp(),
-                                },
-                            )
-                            .map_err(|error| {
-                                io::Error::other(format!(
-                                    "goal verifier usage settlement failed: {error}"
-                                ))
-                            })?;
-                    }
-                    usage.saturating_add_assign(&output.usage);
-                    if let Some(events) = events.as_deref_mut() {
-                        let mut event =
-                            events.goal_verification_completed(&turn.outer_turn_id, &output.result);
-                        if let Some(failure) = output.failure {
-                            event.payload["failure"] = serde_json::json!(failure);
+                    if output.usage != orca_core::goal_runtime::GoalUsage::default()
+                        && let Err(error) = binding.handle.record_verifier_usage_once(
+                            &turn.outer_turn_id,
+                            GoalUsageEvent {
+                                usage_event_id: format!("verifier:{}:1", turn.outer_turn_id),
+                                goal_id: turn.goal_id.clone(),
+                                source: "goal_verifier".to_string(),
+                                usage: output.usage.clone(),
+                                created_at: now_timestamp(),
+                            },
+                        )
+                    {
+                        let error = format!("goal verifier usage settlement failed: {error}");
+                        let action = binding.handle.pause(
+                            &turn.session_id,
+                            orca_core::goal_runtime::GoalPauseReason::Infrastructure,
+                            "The goal verifier's usage could not be saved. Resume the goal to try again.",
+                            now_timestamp(),
+                        ).map_err(|pause_error| {
+                            io::Error::other(format!("{error}; pausing the goal also failed: {pause_error}"))
+                        })?;
+                        final_action = Some(action);
+                        verifier_settlement_error = Some(error);
+                    } else {
+                        usage.saturating_add_assign(&output.usage);
+                        if let Some(events) = events.as_deref_mut() {
+                            let mut event = events
+                                .goal_verification_completed(&turn.outer_turn_id, &output.result);
+                            if let Some(failure) = output.failure {
+                                event.payload["failure"] = serde_json::json!(failure);
+                            }
+                            let _ = orca_core::event_sink::observe_event(observer, event);
                         }
-                        let _ = orca_core::event_sink::observe_event(observer, event);
+                        let _ = binding
+                            .handle
+                            .verify(&turn.session_id, output.result, now_timestamp())
+                            .map(|action| final_action = Some(action));
                     }
-                    let _ = binding
-                        .handle
-                        .verify(&turn.session_id, output.result, now_timestamp())
-                        .map(|action| final_action = Some(action));
                 }
                 Err(error) => {
                     if let Some(events) = events.as_deref_mut() {
@@ -389,7 +403,7 @@ impl RuntimeThread {
                             };
                         let mut event =
                             events.goal_verification_completed(&turn.outer_turn_id, &result);
-                        event.payload["failure"] = serde_json::json!("preflight");
+                        event.payload["failure"] = serde_json::json!(error.failure());
                         let _ = orca_core::event_sink::observe_event(observer, event);
                     }
                     let _ = binding.handle.pause(
@@ -442,6 +456,9 @@ impl RuntimeThread {
             }
         }
         self.thread_extensions.remove::<GoalRuntimeBinding>();
+        if let Some(error) = verifier_settlement_error {
+            return Err(io::Error::other(error));
+        }
         Ok(())
     }
 
@@ -1220,5 +1237,96 @@ mod tests {
                 "unexpected settlement error: {error}"
             );
         });
+    }
+    #[test]
+    fn verifier_usage_write_failure_pauses_the_goal_before_returning_error() {
+        use crate::goal_verifier::http_tests::{VerifierServer, reported_usage};
+        use orca_core::goal_runtime::{
+            EvidenceItem, GoalRequestedState, GoalState, GoalUpdateIntent, IntentId,
+        };
+
+        let _env = crate::history::lock_test_env();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let server = VerifierServer::new(
+            r#"{"outcome":"achieved","evidence":[{"kind":"observation","summary":"done"}]}"#.into(),
+            reported_usage(13, 17, 5),
+        );
+        let mut config = test_config(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        config.provider = ProviderKind::DeepSeek;
+        config.api_key = Some("test-only".into());
+        config.base_url = Some(server.base_url.clone());
+        let mut thread = RuntimeThread::start(&config, "verifier usage failure").unwrap();
+        let session_id = thread.session().session_id().unwrap().to_string();
+        let handle = thread.goal_runtime_handle().unwrap();
+        handle
+            .create(crate::goal_store::CreateGoalInput {
+                session_id: session_id.clone(),
+                objective: "complete with evidence".into(),
+                token_budget: None,
+                now: 1,
+            })
+            .unwrap();
+        let turn = handle
+            .begin_outer_turn(
+                &session_id,
+                orca_core::goal_runtime::GoalTurnOrigin::User,
+                "fixture",
+                2,
+            )
+            .unwrap();
+        handle
+            .submit_intent(
+                &session_id,
+                GoalUpdateIntent {
+                    intent_id: IntentId::new(),
+                    requested_state: GoalRequestedState::Complete,
+                    reason: "done".into(),
+                    evidence: vec![EvidenceItem::observation("done")],
+                    blocker: None,
+                },
+                3,
+            )
+            .unwrap();
+        let connection = rusqlite::Connection::open(home.path().join("goals.sqlite3")).unwrap();
+        connection.execute_batch("CREATE TRIGGER reject_verifier_usage BEFORE INSERT ON goal_usage_events
+            WHEN NEW.source = 'goal_verifier' BEGIN SELECT RAISE(FAIL, 'fixture verifier write failure'); END;").unwrap();
+        let binding = GoalRuntimeBinding {
+            handle: handle.clone(),
+            turn: Some(turn),
+        };
+        let error = thread
+            .finish_goal_turn(
+                Some(&binding),
+                RunStatus::Success,
+                crate::lifecycle::TurnEndReason::Unclassified,
+                None,
+                Default::default(),
+                None,
+                None,
+                TurnProgressEvidence::default(),
+                &config,
+                CancelToken::new(),
+            )
+            .expect_err("the accounting failure must reach the caller");
+        let record = handle.read(&session_id).unwrap().unwrap();
+        assert!(
+            matches!(record.state, GoalState::Paused {
+            reason: orca_core::goal_runtime::GoalPauseReason::Infrastructure, ref message,
+        } if message.contains("usage could not be saved")),
+            "a failed verifier usage write stranded the closed goal: {:?}",
+            record.state
+        );
+        assert!(error.to_string().contains("fixture verifier write failure"));
+        assert_eq!(
+            crate::goal_store::GoalStore::load_default()
+                .unwrap()
+                .audit_snapshot(&record.goal_id)
+                .unwrap()
+                .in_flight_runs,
+            0
+        );
     }
 }

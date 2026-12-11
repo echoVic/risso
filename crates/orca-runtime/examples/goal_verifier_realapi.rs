@@ -81,7 +81,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             Err(error) => {
                 println!(
                     "{}",
-                    json!({"sample": sample, "failure": "preflight", "retried": false, "usage": null})
+                    json!({"sample": sample, "failure": error.failure(), "error": error.to_string(), "retried": false, "usage": null})
                 );
                 return Err(error.into());
             }
@@ -96,7 +96,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             "{}",
             json!({
                 "sample": sample, "verdict": verdict, "failure": output.failure,
-                "retried": output.provider_retried, "usage": output.usage,
+                "error": output.parse_error, "retried": output.provider_retried, "usage": output.usage,
             })
         );
     }

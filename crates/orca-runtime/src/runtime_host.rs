@@ -16658,6 +16658,7 @@ fn prepare_goal_admission_worker(
 
 fn verify_goal_surface_intent(
     control: &ActiveGoalControl,
+    outer_turn_id: &str,
     intent: orca_core::goal_runtime::GoalUpdateIntent,
     config: RunConfig,
     cancel: CancelToken,
@@ -16694,6 +16695,7 @@ fn verify_goal_surface_intent(
             },
             cancel,
         )
+        .with_context(&control.session_id, record.goal_id.as_str(), outer_turn_id)
         .verify(&request)
     } else {
         DeterministicGoalVerifier.verify(&request)
@@ -16703,8 +16705,9 @@ fn verify_goal_surface_intent(
             message: error.to_string(),
         },
         usage: Default::default(),
-        failure: None,
+        failure: Some(error.failure()),
         provider_retried: false,
+        parse_error: None,
     }))
 }
 
@@ -16843,6 +16846,7 @@ fn prepare_goal_surface_finalization_worker(
             if let orca_core::goal_runtime::GoalNextAction::Verify { intent } = pending.action {
                 let verification = verify_goal_surface_intent(
                     &control,
+                    identity.goal_outer_turn_id.as_str(),
                     intent,
                     config,
                     cancel,
@@ -16894,12 +16898,16 @@ fn prepare_goal_surface_finalization_worker(
             surface_goal_usage(decided.usage),
         )
     } else {
+        let mut fallback_usage = core_usage;
+        if let Some(verification) = goal_verification.as_ref() {
+            fallback_usage.saturating_add_assign(&verification.usage);
+        }
         (
             surface::GoalOuterTurnNextAction::Pause,
             default_paused_state.clone(),
             default_pause_message.to_string(),
             fallback_progress,
-            surface_goal_usage(core_usage),
+            surface_goal_usage(fallback_usage),
         )
     };
     let stop_binding = match &terminal {
@@ -17098,6 +17106,7 @@ fn prepare_goal_surface_continuation_worker(
         orca_core::goal_runtime::GoalNextAction::Verify { intent } => {
             let verification = verify_goal_surface_intent(
                 &control,
+                predecessor.goal_outer_turn_id.as_str(),
                 intent,
                 config,
                 cancel,
@@ -48568,6 +48577,118 @@ mod tests {
             .expect("shutdown resumed Goal runtime");
     }
 
+    #[derive(Default)]
+    struct GoalVerifierObserver(Mutex<Vec<orca_core::event_schema::EventEnvelope>>);
+
+    impl EventObserver for GoalVerifierObserver {
+        fn observe(&self, event: &orca_core::event_schema::EventEnvelope) -> io::Result<()> {
+            self.0.lock().unwrap().push(event.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn hosted_goal_rejected_verdict_is_charged_once_and_classified() {
+        use crate::goal_verifier::http_tests::{VerifierServer, reported_usage};
+
+        let _env = crate::history::lock_test_env();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let fixture: Value = serde_json::from_str(
+            include_str!("goal_verifier/rejected_replies.jsonl")
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        let server = VerifierServer::new(
+            fixture["content"].as_str().unwrap().into(),
+            reported_usage(13, 17, 5),
+        );
+        let host = RuntimeHost::start_with_executor(Arc::new(SurfaceGoalUpdateExecutor)).unwrap();
+        let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        config.provider = ProviderKind::DeepSeek;
+        config.api_key = Some("test-only".into());
+        config.base_url = Some(server.base_url.clone());
+        let thread = host
+            .start_thread(config, "hosted Goal verifier rejection")
+            .unwrap();
+        let session_id = thread.session_id().unwrap().to_string();
+        let runtime = thread.goal_runtime().unwrap();
+        runtime
+            .create(CreateGoalInput {
+                session_id: session_id.clone(),
+                objective: "verify usage and pause".into(),
+                token_budget: Some(1_000),
+                now: 1,
+            })
+            .unwrap();
+        let observer = Arc::new(GoalVerifierObserver::default());
+        let operation = thread
+            .start_turn(
+                HostedTurnRequest::new("complete through update_goal")
+                    .with_operation_kind(HostedOperationKind::GoalRun)
+                    .with_goal_tools(true)
+                    .with_goal_usage_tracking(true)
+                    .with_event_observer(observer.clone()),
+                io::sink(),
+            )
+            .unwrap();
+        let terminal = operation.wait_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+        assert_eq!(
+            terminal.outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        assert_eq!(server.requests().len(), 1);
+        let store = GoalStore::load_default().unwrap();
+        let record = store.get_by_session(&session_id).unwrap().unwrap();
+        let audit = store.audit_snapshot(&record.goal_id).unwrap();
+        assert_eq!(
+            record.usage.verifier_tokens, 30,
+            "the hosted path lost or duplicated rejected verifier usage"
+        );
+        assert_eq!(audit.verifier_tokens, 30);
+        assert_eq!(audit.usage_events, 2);
+        assert_eq!(audit.in_flight_runs, 0);
+        assert!(
+            matches!(&record.state, orca_core::goal_runtime::GoalState::Paused {
+            reason: orca_core::goal_runtime::GoalPauseReason::Infrastructure, message,
+        } if message == "The goal verifier did not return a usable verdict. Review the goal and resume it to try again.")
+        );
+        let events = observer.0.lock().unwrap();
+        let verification = events
+            .iter()
+            .filter(|event| {
+                event.event_type == orca_core::event_schema::EventType::GoalVerificationCompleted
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(verification.len(), 1);
+        assert_eq!(
+            verification[0].payload["failure"], "invalid_reply",
+            "the live audit must distinguish an invalid reply from a valid indeterminate verdict"
+        );
+        assert_eq!(
+            verification[0].payload["result"]["outcome"],
+            "indeterminate"
+        );
+        let diagnostic: Value = serde_json::from_slice(
+            &fs::read(home.path().join("goal-verifier-rejected-reply.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(diagnostic["session_id"], session_id);
+        assert_eq!(diagnostic["goal_id"], record.goal_id.as_str());
+        assert_eq!(
+            diagnostic["outer_turn_id"],
+            verification[0].payload["outer_turn_id"]
+        );
+        assert!(events.iter().any(|event| event.event_type
+            == orca_core::event_schema::EventType::GoalTransitioned
+            && event.payload["reason_code"] == "verification_paused"));
+        drop(events);
+        host.shutdown().unwrap();
+    }
+
     #[test]
     fn surface_goal_records_invalid_verifier_usage_once_before_pausing() {
         use crate::goal_verifier::http_tests::{VerifierServer, reported_usage};
@@ -48663,6 +48784,118 @@ mod tests {
         } if message.contains("Review the goal and resume it")),
             "unexpected state: {:?}",
             record.state
+        );
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn surface_goal_keeps_carried_verifier_usage_after_writer_failure() {
+        use crate::goal_verifier::http_tests::{VerifierServer, reported_usage};
+
+        let _env = crate::history::lock_test_env();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let (verifying_tx, verifying_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let server = VerifierServer::before_verdict(
+            r#"{"outcome":"achieved","evidence":[{"kind":"observation","summary":"done"}]}"#.into(),
+            reported_usage(13, 17, 5),
+            move || {
+                verifying_tx.send(()).unwrap();
+                release_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+            },
+        );
+        let host = RuntimeHost::start_with_executor(Arc::new(SurfaceGoalUpdateExecutor)).unwrap();
+        let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        config.provider = ProviderKind::DeepSeek;
+        config.api_key = Some("test-only".into());
+        config.base_url = Some(server.base_url.clone());
+        let thread = host
+            .start_thread(config, "surface Goal verifier rejection")
+            .unwrap();
+        let handle = thread.surface();
+        let attachment = fresh_surface_attachment_with_capabilities(
+            &handle,
+            BTreeSet::from([
+                surface::SurfaceCapability::ReadSnapshot,
+                surface::SurfaceCapability::SubmitOperation,
+                surface::SurfaceCapability::ControlBoundOperation,
+                surface::SurfaceCapability::ManageGoal,
+            ]),
+        );
+        let client = attachment.client.clone();
+        let output = committed_surface_value(
+            client
+                .goal_mutation(
+                    surface_request_id(),
+                    surface::GoalMutationAction::SetAndRun {
+                        expected_goal: surface::ExpectedGoal::None,
+                        objective: surface::NonEmptyText::try_new("verify usage and pause")
+                            .unwrap(),
+                        token_budget: Some(1_000),
+                        input: surface::GoalRunInput::Supplied {
+                            request: surface::SurfaceInputRequest {
+                                blocks: surface::NonEmptyVec::try_new(vec![
+                                    surface::SurfaceInputRequestBlock::Text {
+                                        text: surface::DisplayText::new(
+                                            "complete through update_goal",
+                                        ),
+                                    },
+                                ])
+                                .unwrap(),
+                            },
+                        },
+                    },
+                )
+                .unwrap(),
+        );
+        // The preview must receive the provider's charge before the writer fails.
+        verifying_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+        inject_passthrough_finish_failure_once(thread.thread_id());
+        release_tx.send(()).unwrap();
+        let operation_id = output.operation_id.expect("Goal operation id");
+        let (tx, rx) = mpsc::sync_channel(1);
+        let waiter = std::thread::spawn(move || {
+            let _ = tx.send(client.wait_operation_terminal(surface_request_id(), operation_id));
+        });
+        let terminal = rx
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .expect("Goal terminal timed out")
+            .unwrap();
+        waiter.join().unwrap();
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "settlement called the verifier more than once"
+        );
+        assert!(
+            matches!(
+                terminal,
+                surface::WaitOperationTerminalResult::Terminal {
+                    value: surface::OperationTerminalAtCursor {
+                        terminal: surface::OperationTerminal::Failed { ref message, .. },
+                        ..
+                    }
+                } if message.as_str().contains("injected passthrough generation finish failure")
+            ),
+            "typed terminal must expose the injected writer failure"
+        );
+        let store = GoalStore::load_default().unwrap();
+        let record = store.get_by_session(thread.thread_id()).unwrap().unwrap();
+        let audit = store.audit_snapshot(&record.goal_id).unwrap();
+        assert_eq!(
+            record.usage.verifier_tokens, 30,
+            "the failed terminal must retain the verifier's reported tokens"
+        );
+        assert_eq!(audit.verifier_tokens, 30);
+        assert_eq!(audit.in_flight_runs, 0);
+        assert!(
+            matches!(
+                record.state,
+                orca_core::goal_runtime::GoalState::Paused { .. }
+            ),
+            "a carried successful verdict must not override the failed terminal"
         );
         host.shutdown().unwrap();
     }
