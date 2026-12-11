@@ -198,5 +198,151 @@ HOME-only isolation remains a separate pattern. Three test sites set `HOME` alon
 
 ## Commits
 
-- `test: keep an exported RISSO_HOME away from isolated test homes`
-- `test: keep inherited launch markers away from spawned binaries`
+- `e53f88af` — `test: keep an exported RISSO_HOME away from isolated test homes`. This commit contains the 55-file, +177/-6 `RISSO_HOME` isolation sweep. The committed diff has 172 added `RISSO_HOME` removal lines and no added launch-marker lines.
+- `c6357968` — `test: keep inherited launch markers away from spawned binaries`. This commit contains the 59-file, +555/-7 launch-marker sweep, the 179 `RISSO_INVOKED_AS` removals, the 179 `RISSO_NPM_BRIDGE` removals, the `exec_resume_command()` assertion, and the tracked report file.
+- The first suite in `isolation/full-suite.log` started with `HEAD=32d4f6de` and therefore ran on the uncommitted pre-fix working tree. Its source changes matched the content later committed by `e53f88af` and `c6357968`, but the suite was not run from either commit checkout.
+
+## Fix round 1
+
+### F1 Python child-spawn fixtures
+
+The five missed Python fixtures were all capability scenario verifiers that passed a copied environment to the Risso binary. Each now removes `RISSO_HOME`, `RISSO_INVOKED_AS`, and `RISSO_NPM_BRIDGE` from the child map.
+
+- `scripts/eval/capability/scenarios/I-1-rewind-code-restore/fixture/verify.py` in `run_rewind()`.
+- `scripts/eval/capability/scenarios/I-2-rewind-conversation/fixture/verify.py` in `run_rewind()`.
+- `scripts/eval/capability/scenarios/I-3-rewind-dry-run/fixture/verify.py` in `run_rewind()`.
+- `scripts/eval/capability/scenarios/I-4-rewind-cli-contract/fixture/verify.py` in `run_rewind()` and the `empty_home` subprocess map.
+- `scripts/eval/capability/scenarios/K-4-doctor-online/fixture/verify.py` in the `doctor --online` subprocess map.
+
+### F2 in-process home guards
+
+The new `orca_core::home::TestRissoHomeGuard` saves and clears `RISSO_HOME`, then restores it on drop. It is wired into these environment-based guards and helpers.
+
+- `crates/orca-core/src/config/file.rs` through `EffectiveConfigEnvGuard` and all ten tests that mutate `ORCA_HOME` under the shared config lock.
+- `crates/orca-provider/src/summary_cache.rs` through `HomeGuard`.
+- `crates/orca-provider/examples/compaction_realapi.rs` through `IsolatedCache`.
+- `crates/orca-runtime/tests/acp_agent.rs` through `OrcaHomeGuard`.
+- `crates/orca-runtime/tests/runtime_surface_host.rs` through `OrcaHomeGuard` and the typed workflow crash fixture.
+- `crates/orca-runtime/tests/runtime_surface_domain.rs` through the new `OrcaHomeGuard` used by all six goal tests.
+- `tests/history_contract.rs`, `tests/thread_store_contract.rs`, `tests/server_runtime_contract.rs`, and `tests/session_server_contract.rs` through their closure helpers.
+- `tests/exec_tool_requested_contract.rs` and `tests/shell_session_contract.rs` through their direct process-home guards.
+- `crates/orca-tui/src/lib.rs` through `test_support::ProcessEnvGuard`, which covers `lock_process_env()` and `OrcaHomeGuard` used by the TUI tests and their manual `ORCA_HOME` scopes.
+- `crates/orca-runtime/src/history.rs::isolated_test_orca_home()` and `crates/orca-runtime/tests/runtime_host.rs::isolated_orca_home()` retain a process-lifetime RISSO guard for the process-wide test fallback.
+
+Thread-local overrides in `orca_core::home`, `orca-runtime::history::with_test_orca_home`, `redirect_test_orca_home`, and `with_redirected_orca_home` already take precedence over environment resolution and were left unchanged. The existing `orca_core::home::HomeScope` already handled `RISSO_HOME` and was left unchanged.
+
+#### F2 proof commands
+
+All commands used the copied trap wrapper at `isolation/with-trap-home.sh`, with `RISSO_HOME` set to `isolation/trap-home` containing `MARKER`.
+
+- Before, `cargo test -p orca-agent --test history_contract session_archive_and_delete_update_the_durable_catalog -j 8 -- --exact --nocapture` exited 101. The helper looked in the temporary home while the trap gained `sessions-index.sqlite3`. After the fix, the same command exited 0 and the trap listing remained `MARKER`. Logs are `isolation/f2-before-history.log` and `isolation/f2-after-history.log`.
+- Before, `cargo test -p orca-runtime --test acp_agent acp_initialize_returns_exact_session_and_mcp_capabilities -j 8 -- --exact --nocapture` exited 0 but wrote `agent-events.jsonl` into the trap. After the fix it exited 0 with `MARKER` only. Logs are `isolation/f2-before-acp.log` and `isolation/f2-after-acp.log`.
+- Before, `cargo test -p orca-tui --lib action_dispatcher::tests::full_event_mailbox_retains_dispatcher_outcome_until_drain -j 8 -- --exact --nocapture` exited 0 and populated the trap with runtime state. After the fix it exited 0 with `MARKER` only. Logs are `isolation/f2-before-tui.log` and `isolation/f2-after-tui.log`.
+- Before, `cargo test -p orca-runtime --test runtime_surface_domain goal_create_is_durable_before_the_facade_replies_and_restores_into_snapshot -j 8 -- --exact --nocapture` exited 0 and populated the trap with goals, sessions, and task state. After the fix it exited 0 with `MARKER` only. Logs are `isolation/f2-before-domain.log` and `isolation/f2-after-domain.log`.
+- `cargo test -p orca-core --lib config::file::tests::effective_config_applies_file_environment_and_cli_in_order -j 8 -- --exact --nocapture` exited 0 before the fix and left the trap unchanged because the test passes an explicit config path. It is covered by the same guard and is listed as a no-leak guard case in `isolation/f2-before-config.log`.
+
+### Fix-round commits and tested tree
+
+- `1b66cef7` — `test: close missed Python child-home isolation`. This commit contains only the five Python fixture environment-map changes.
+- `5da9c7b8` — `test: keep RISSO_HOME out of in-process test guards`. This commit contains the shared RISSO guard and all in-process guard wiring.
+- The final suite ran after both commits. `isolation/full-suite-fix1.log` starts with `HEAD=5da9c7b8`, so the tested tree is the committed fix tree. The report append in this section remains intentionally uncommitted.
+
+### Fix-round verification
+
+- `python3 -m py_compile` on the five changed Python files exited 0. Output is `isolation/py-fix1.log`.
+- `/bin/bash /Users/qingyun/Library/Caches/risso-verify/full-suite.sh` ran on `HEAD=5da9c7b8` and exited 100 after 537.481 seconds. Summary was 8,902 tests, 8,901 passed, 131 skipped, 1 failed, 2 slow, and 2 leaky.
+- The only failure was the known load-sensitive `orca-agent::tui_pty_contract::tui_review_o_opens_the_editor_and_returns`. Its first isolated retry passed. Log is `isolation/fix1-tui-retry-1.log`.
+- Slow tests were `orca-agent::subagent_recovery_contract::custom_agent_exec_continue_recovers_original_owner_and_rejects_other_sessions` and `orca-agent::subagent_recovery_contract::detached_custom_agent_recovers_across_modes_and_rejects_other_sessions`.
+- Leaky tests were `orca-tui ui::tests::scrolling_back_to_bottom_mid_stream_re_arms_follow` and `orca-windows-runner::bin/risso-windows-runner tests::bounded_frame_rejects_oversized_input_before_buffering_more`.
+- `cargo clippy --workspace --all-targets --locked -j 8` exited 0. The new `TestRissoHomeGuard::new` has a `new_without_default` suggestion at `crates/orca-core/src/home.rs:140`; other warnings in touched files were existing warnings in `config/file.rs`, `summary_cache.rs`, `history.rs`, `runtime_host.rs`, and `runtime_surface_host.rs`. Full output is `isolation/clippy-fix1.log`.
+- `cargo fmt --all -- --check` exited 0.
+
+## Fix round 2
+
+### N1 guard-order fix
+
+`EffectiveConfigEnvGuard` and `ProcessEnvGuard` now declare `_risso_home` before `_lock`, with comments explaining that fields drop in declaration order and RISSO must be restored before releasing the mutex.
+
+The complete order audit for round-1 guards is below.
+
+- `crates/orca-core/src/config/file.rs::EffectiveConfigEnvGuard` — `_risso_home`, then `_lock`.
+- `crates/orca-tui/src/lib.rs::ProcessEnvGuard` — `_risso_home`, then `_lock`. `OrcaHomeGuard` owns this composite guard.
+- `tests/history_contract.rs::ProcessOrcaHomeGuard` — `_risso_home`, then `_lock`.
+- `tests/thread_store_contract.rs::ProcessOrcaHomeGuard` — `_risso_home`, then `_lock`.
+- `tests/server_runtime_contract.rs::ProcessOrcaHomeGuard` — `_risso_home`, then `_lock`.
+- `tests/session_server_contract.rs::ProcessOrcaHomeGuard` — `_risso_home`, then `_lock`.
+- `tests/shell_session_contract.rs::WindowsSandboxTestHome` — `_risso_home` is declared before `_lock`.
+- `crates/orca-runtime/tests/acp_agent.rs::OrcaHomeGuard` — `_risso_home` is declared before `_lock`.
+- `crates/orca-runtime/tests/runtime_surface_domain.rs::OrcaHomeGuard` — `_risso_home` is declared before `_lock`.
+- `crates/orca-runtime/tests/runtime_surface_host.rs::OrcaHomeGuard` — `_risso_home` is declared before `_lock`.
+- `crates/orca-provider/src/summary_cache.rs::HomeGuard` and `crates/orca-provider/examples/compaction_realapi.rs::IsolatedCache` have no mutex field, so no lock-order hazard applies.
+- `crates/orca-runtime/src/history.rs::isolated_test_orca_home()` and `crates/orca-runtime/tests/runtime_host.rs::isolated_orca_home()` use process-lifetime guards with no mutex field.
+- `orca_core::home::HomeScope` predates round 1 and restores both environment variables explicitly inside `Drop::drop` while its lock is held.
+
+### N2 clippy fix
+
+`TestRissoHomeGuard::new()` was renamed to `TestRissoHomeGuard::clear()` at every caller. This removes the `clippy::new_without_default` warning without introducing a side-effecting `Default` implementation.
+
+### Fix-round commands and trimmed output
+
+- `cargo test -p orca-core --lib config::file -j 8` exited 0 with 89 passed and 424 filtered out. Log `isolation/fix2-orca-core-config.log`.
+- `cargo test -p orca-tui --lib action_dispatcher -j 8 -- --test-threads=1` exited 0 with 27 passed. Log `isolation/fix2-tui-action.log`.
+- The TUI trap proof command `cargo test -p orca-tui --lib action_dispatcher::tests::full_event_mailbox_retains_dispatcher_outcome_until_drain -j 8 -- --exact --nocapture` exited 0. The trap listing after the run was only `isolation/trap-home/MARKER`. Log `isolation/fix2-tui-trap.log`.
+- `cargo test -p orca-provider --lib -j 8` exited 0 with 336 passed. Log `isolation/fix2-orca-provider.log`.
+- `cargo test -p orca-runtime --lib history:: -j 8` exited 0 with 22 passed. Log `isolation/fix2-runtime-history.log`.
+- Focused root-package caller tests all exited 0: `history_contract::session_archive_and_delete_update_the_durable_catalog`, `thread_store_contract::session_store_thread_store_appends_live_thread_items`, `server_runtime_contract::server_thread_owns_live_session_projection_and_turns`, `session_server_contract::server_mode_clean_eof_waits_for_slow_stateless_submit_terminal`, and `exec_tool_requested_contract::server_deepseek_requested_events_report_canonical_action_and_target`. Logs are `isolation/fix2-agent-history.log`, `fix2-agent-thread-store.log`, `fix2-agent-server-runtime.log`, `fix2-agent-session-server.log`, and `fix2-agent-exec-tool.log`.
+- `cargo test -p orca-runtime --tests -j 8` exited 101 with seven unrelated existing runtime/workflow failures: `goal_actor::tests::goal_actor_request_times_out_with_typed_error`, `workflow::command::tests::workflow_restart_worker_reuses_legacy_cache_and_task_lists_in_a_mixed_workspace`, `workflow::host::tests::workflow_task_list_call_completes_with_an_agent_backlog`, `workflow::host::tests::workflow_task_list_call_waits_for_the_reply_file`, `workflow::host::tests::workflow_task_list_reports_oversized_requests_to_the_script`, `workflow::runner::tests::workflow_checkpointed_retry_keeps_its_claim`, and `workflow::runner::tests::workflow_resume_releases_dead_claims_and_reruns_mutating_calls`. Log `isolation/fix2-orca-runtime-tests.log`.
+- `cargo clippy --workspace --all-targets --locked -j 8` exited 0. A warning-pair comparison against `isolation/clippy.log` at `c6357968` found 357 warning pairs before and after, with zero added or removed pairs by kind, message, and file. In particular, no warning was added in a touched file. Log `isolation/clippy-fix2.log`.
+- `cargo fmt --all -- --check` exited 0.
+- `036f4a04` — `test: restore RISSO_HOME before releasing the env lock` contains the N1 guard-order and composite-guard changes.
+- `c0135828` — `test: avoid clippy warnings from the RISSO guard` contains the N2 constructor rename and caller updates.
+- This report append remains intentionally uncommitted.
+
+## Fix round 3
+
+`lock_effective_config_env()` acquires `EFFECTIVE_CONFIG_ENV_LOCK` in a local binding, clears `RISSO_HOME` in a second binding, then constructs `EffectiveConfigEnvGuard`. Its fields still drop in declaration order, so `RISSO_HOME` is restored before the lock is released. The constructor comment records both requirements.
+
+### Guard acquisition and restoration order
+
+| Guard or caller | Acquisition and clear order | Restoration and release order |
+| --- | --- | --- |
+| `orca-core/config/file.rs` `EffectiveConfigEnvGuard` | Acquire the shared home environment lock, then call `clear()` | `_risso_home` drops before `_lock` |
+| `orca-tui/lib.rs` `ProcessEnvGuard` | Acquire `PROCESS_ENV_LOCK`, then call `clear()` | `_risso_home` drops before `_lock` |
+| `orca-tui/lib.rs` `OrcaHomeGuard` | Call `lock_process_env()` before setting `ORCA_HOME` | Restore `ORCA_HOME` in `Drop`, then the nested `ProcessEnvGuard` restores `RISSO_HOME` and unlocks |
+| `tests/history_contract.rs` `ProcessOrcaHomeGuard` | Acquire `ORCA_HOME_LOCK`, then call `clear()` | `_risso_home` drops before `_lock` |
+| `tests/thread_store_contract.rs` `ProcessOrcaHomeGuard` | Acquire `ENV_LOCK`, then call `clear()` | `_risso_home` drops before `_lock` |
+| `tests/server_runtime_contract.rs` `ProcessOrcaHomeGuard` | Acquire `ENV_LOCK`, then call `clear()` | `_risso_home` drops before `_lock` |
+| `tests/session_server_contract.rs` `ProcessOrcaHomeGuard` | Acquire the mutex through `lock_env()`, then call `clear()` | `_risso_home` drops before `_lock` |
+| `tests/shell_session_contract.rs` `WindowsSandboxTestHome` | Acquire `ORCA_HOME_TEST_LOCK`, create the temp directory, then call `clear()` | Restore `ORCA_HOME` in `Drop`, then restore `RISSO_HOME` before dropping `_lock` |
+| `orca-runtime/tests/acp_agent.rs` `OrcaHomeGuard` | Acquire `ORCA_HOME_TEST_LOCK`, create the temp directory, then call `clear()` | Restore `ORCA_HOME` in `Drop`, then restore `RISSO_HOME` before dropping `_lock` |
+| `orca-runtime/tests/runtime_surface_domain.rs` `OrcaHomeGuard` | Acquire `ORCA_HOME_TEST_LOCK`, then call `clear()` | Restore `ORCA_HOME` in `Drop`, then restore `RISSO_HOME` before dropping `_lock` |
+| `orca-runtime/tests/runtime_surface_host.rs` `OrcaHomeGuard` | Acquire `ORCA_HOME_TEST_LOCK` in `at()`, then call `clear()` | Restore `ORCA_HOME` in `Drop`, then restore `RISSO_HOME` before dropping `_lock` |
+| `orca-provider/summary_cache.rs` `HomeGuard` | Both callers acquire `ENV_LOCK` before `HomeGuard::set()` calls `clear()` | The local home guard restores both variables before the earlier lock binding drops |
+| `orca-provider/examples/compaction_realapi.rs` `IsolatedCache` | Calls `clear()` before starting provider workers, with no environment mutex | Restores `ORCA_HOME` in `Drop`, then `RISSO_HOME` through the field |
+| `tests/exec_tool_requested_contract.rs` in-process server fixture | Local `clear()` before setting `ORCA_HOME`, with no environment mutex | Explicitly restores `ORCA_HOME` after runtime shutdown. The local guard restores `RISSO_HOME` on scope exit |
+| `orca-runtime/tests/runtime_surface_host.rs` `typed_workflow_crash_fixture` | Local `clear()` in a dedicated fixture process, with no environment mutex | When the scope exits normally the local guard restores `RISSO_HOME`. The crash path ends the process |
+| `orca-runtime/src/history.rs` `isolated_test_orca_home()` | `OnceLock::get_or_init` serializes the one-time call to `clear()` | Static guard lasts for the process |
+| `orca-runtime/tests/runtime_host.rs` `isolated_orca_home()` | `OnceLock::get_or_init` serializes the one-time call to `clear()` | Static guard lasts for the process |
+| `orca-core/home.rs` `HomeScope` | Acquires `ENV_LOCK` before saving and clearing `RISSO_HOME` | Restores both variables in `Drop::drop` while the lock is held |
+
+`TestRissoHomeGuard::clear()` itself has no mutex. The table covers all 16 calls or function references to it, the wrapping TUI guard, and the existing `HomeScope` for comparison.
+
+### Verification
+
+Logs are under `/Users/qingyun/Library/Caches/risso-verify/isolation/fix3.FkFQ70/`. The 1-minute load was below 12 at each Cargo invocation. The build checks showed at least 111 GiB free.
+
+- `cargo fmt --all` exited 0 through `with-test-home.sh`.
+- The copied reviewer `with-trap.sh` ran `cargo test -p orca-core --lib config::file -j 8` 20 times. Every run reported `89 passed; 0 failed`, and the loop reported `runs=20 failed=0`. The listing before and after was `.` and `./MARKER` only. See `repeat.log` and `config-1.log` through `config-20.log`.
+- `cargo test -p orca-runtime -j 8 --test acp_agent --test runtime_host --test runtime_surface_domain --test runtime_surface_host` exited 0 through `with-test-home.sh`. See `runtime-integration.log`.
+
+  | Test binary | Passed | Failed | Time |
+  | --- | ---: | ---: | ---: |
+  | `acp_agent` | 24 | 0 | 6.19 s |
+  | `runtime_host` | 143 | 0 | 242.82 s |
+  | `runtime_surface_domain` | 6 | 0 | 2.87 s |
+  | `runtime_surface_host` | 25 | 0 | 6.61 s |
+
+- `cargo clippy -p orca-core --all-targets --locked -j 8` exited 0 through `with-test-home.sh`. Compared with `isolation/clippy.log` by lint kind, diagnostic message, and file, `config/file.rs` had the same six diagnostics in both logs. There were four `collapsible_if`, one `err_expect`, and one `needless_borrows_for_generic_args`. The comparison reported `baseline=6 current=6 added=0 removed=0`. See `clippy.log` and `clippy-comparison.log` within the round-3 log directory.
+- `cargo fmt --all -- --check` exited 0 through `with-test-home.sh` with empty output. See `fmt-check.log`.
+
+Commit `a66d2167` (`test: take the config env lock before clearing RISSO_HOME`) changes only `crates/orca-core/src/config/file.rs`. This report append is uncommitted.

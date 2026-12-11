@@ -4,9 +4,16 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://rissoagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/orca-social.png`;
 
-export const releaseVersion = "v0.6.0";
+export const releaseVersion = "v0.6.0-rc.1";
 
 export const releases = [
+  {
+    version: "v0.6.0-rc.1",
+    date: "2026-12-11",
+    title: "Risso 0.6.0 release candidate",
+    body: "Release candidate for Orca → Risso 0.6.0: one-click migration from ~/.orca, the orca alias kept through 0.6.x, and native installs for macOS, Linux and Windows. Publish under the npm next channel and the GitHub prerelease v0.6.0-rc.1.",
+    url: "https://github.com/echoVic/risso/releases/tag/v0.6.0-rc.1",
+  },
   {
     version: "v0.6.0",
     date: "2026-12-06",

@@ -1,6 +1,6 @@
 {
   "name": "@blade-ai/orca",
-  "version": "0.6.0",
+  "version": "0.6.0-rc.1",
   "description": "Orca is now Risso. This package keeps the `orca` command working and installs @blade-ai/risso.",
   "license": "MIT",
   "homepage": "https://rissoagent.dev/",
@@ -8,6 +8,6 @@
   "type": "module",
   "bin": { "orca": "bin/orca.js" },
   "files": ["bin", "README.md"],
-  "dependencies": { "@blade-ai/risso": "0.6.0" },
+  "dependencies": { "@blade-ai/risso": "0.6.0-rc.1" },
   "engines": { "node": ">=16" }
 }
