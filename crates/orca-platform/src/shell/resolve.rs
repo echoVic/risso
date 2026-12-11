@@ -242,9 +242,10 @@ fn find_on_path(
 /// such as `.JS`, are skipped because they need a file association, which
 /// these launchers don't use. If no directory has a launchable candidate,
 /// try the name as written, again in PATH order. Skip files shorter than two
-/// bytes or with a readable prefix other than `MZ`. If opening or reading the
-/// file fails, leave the decision to Windows. Both passes apply the caller's
-/// guard roots. Native launchers first run their original std-style lookup.
+/// bytes or with a readable prefix other than `MZ`. If opening the file fails
+/// or a read error other than an early EOF occurs, leave the decision to Windows.
+/// Both passes apply the caller's guard roots. Native launchers first run their
+/// original std-style lookup.
 pub(crate) fn find_windows_program_on_path(
     program: &OsStr,
     pathext: Option<&OsStr>,
