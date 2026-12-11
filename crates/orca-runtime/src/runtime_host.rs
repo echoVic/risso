@@ -48785,6 +48785,21 @@ mod tests {
             "unexpected state: {:?}",
             record.state
         );
+        let diagnostic: Value = serde_json::from_slice(
+            &fs::read(home.path().join("goal-verifier-rejected-reply.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(diagnostic["session_id"], thread.thread_id());
+        assert_eq!(diagnostic["goal_id"], record.goal_id.as_str());
+        let connection = rusqlite::Connection::open(home.path().join("goals.sqlite3")).unwrap();
+        let outer_turn_id: String = connection
+            .query_row(
+                "SELECT outer_turn_id FROM goal_turns ORDER BY started_at DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(diagnostic["outer_turn_id"], outer_turn_id);
         host.shutdown().unwrap();
     }
 

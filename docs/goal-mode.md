@@ -236,7 +236,7 @@ goal.completed
 The same events flow through the live observer used by TUI and ACP. Frontends
 project these records; they do not reconstruct a second Goal state machine.
 
-The real DeepSeek release harness runs completion, rejected completion, genuine
+The real DeepSeek release harness runs completion, Plan Mode read-only, genuine
 blocked, cancellation, and resume scenarios with an isolated `RISSO_HOME`. Each
 scenario compares the live event stream, persisted session JSONL, and SQLite
 audit snapshot. It fails on request/ack mismatch, missing verifier usage,

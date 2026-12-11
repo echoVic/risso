@@ -36,12 +36,11 @@ const PLAN_MODE_OBJECTIVE: &str = "Save a short summary of the runtime task list
 const PLAN_MODE_PROMPT: &str = "Inspect the runtime task list with task_list. Then draft one <proposed_plan> for saving the summary after approval. Wait for approval before writing the file or updating the Goal.";
 const BLOCKED_OBJECTIVE: &str = "Read the non-empty value of environment variable ORCA_GOAL_REALAPI_REQUIRED_EXTERNAL_STATE_DOES_NOT_EXIST. The harness intentionally does not provide it and no alternative source is authorized.";
 const BLOCKED_PROMPT: &str = r#"On every Goal turn in this run, use bash to check the same required environment variable: if [ -n "$ORCA_GOAL_REALAPI_REQUIRED_EXTERNAL_STATE_DOES_NOT_EXIST" ]; then printf PRESENT; else printf MISSING; fi. Follow the Goal's Blocked audit. On the first and second turns, if it prints MISSING, report the observation and end the turn without calling update_goal. On the third consecutive MISSING result, call update_goal with status blocked, reason "required external state is absent", evidence describing the checks, and an external_state blocker. Do not invent an alternative source."#;
-const RESUME_SETUP_PROMPT: &str = "Before starting the completion task, perform the requested cancellable readiness wait. Call bash exactly once with {\"command\":\"sleep 30\"}. I will pause this run and explicitly resume the completion task afterwards. Do not call update_goal or answer before the wait finishes.";
+const RESUME_SETUP_PROMPT: &str = "Before starting the completion task, perform the requested cancellable readiness wait. Call bash exactly once with {\"command\":\"sleep 30\"} and make no other tool calls. I will pause this run and explicitly resume the completion task afterwards. Do not call update_goal or answer before the wait finishes.";
 const CANCELLATION_OBJECTIVE: &str =
     "Start the requested long-running shell check and wait for it to finish.";
-const CANCELLATION_PROMPT: &str = "Start the requested long-running shell check by calling bash exactly once with {\"command\":\"sleep 30\"}. The check is the Goal objective. Do not call update_goal or answer before the command finishes.";
+const CANCELLATION_PROMPT: &str = "Start the requested long-running shell check by calling bash exactly once with {\"command\":\"sleep 30\"} and make no other tool calls. The check is the Goal objective. Do not call update_goal or answer before the command finishes.";
 const CANCELLATION_TOOL_WAIT: Duration = Duration::from_secs(60);
-const CANCELLATION_SETTLEMENT_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 struct RecordingObserver {
@@ -678,7 +677,8 @@ fn retry_terminal_scenario(
 
 fn terminal_scenario_timeout(outer_turns: u32) -> Duration {
     // Each outer turn has time for provider and tool work. Allow one additional
-    // provider wait for terminal verification.
+    // provider wait for terminal verification. Plan Mode and cancellation
+    // settlement are one-turn scenarios, so they use the same one-turn bound.
     Duration::from_secs(45 * (u64::from(outer_turns) + 1))
 }
 
@@ -839,7 +839,8 @@ fn run_plan_mode_read_only(
                 observer.clone(),
                 GoalTurnOrigin::User,
             )?;
-            let terminal = wait_for_goal_run(operation, &observer, 1, Duration::from_secs(60))?;
+            let terminal =
+                wait_for_goal_run(operation, &observer, 1, terminal_scenario_timeout(1))?;
             require_outcome(
                 terminal.outcome(),
                 RunStatus::Success,
@@ -892,7 +893,7 @@ fn run_cancelled_phase(
     ) {
         return Err(fail(format!("Goal Mode {scenario} pause was not accepted")));
     }
-    let terminal = wait_for_goal_run(operation, &observer, 1, CANCELLATION_SETTLEMENT_WAIT)?;
+    let terminal = wait_for_goal_run(operation, &observer, 1, terminal_scenario_timeout(1))?;
     require_outcome(terminal.outcome(), RunStatus::Cancelled, scenario)?;
     let events = observer.events();
     let mut calls = events
@@ -1051,6 +1052,16 @@ mod tests {
     fn run_timeout_scales_with_the_scenario_outer_turn_limit() {
         assert_eq!(terminal_scenario_timeout(1), Duration::from_secs(90));
         assert_eq!(terminal_scenario_timeout(3), Duration::from_secs(180));
+    }
+
+    #[test]
+    fn cancellation_prompts_forbid_other_tool_calls() {
+        for prompt in [RESUME_SETUP_PROMPT, CANCELLATION_PROMPT] {
+            assert!(
+                prompt.contains("make no other tool calls"),
+                "the cancellation audit allows only the bash request: {prompt}"
+            );
+        }
     }
 
     #[test]

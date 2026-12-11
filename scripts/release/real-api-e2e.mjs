@@ -52,7 +52,8 @@ function parseArgs(argv) {
       args.maxBudget = argv[++index];
     } else if (arg === "--timeout-ms") {
       args.timeoutMs = Number.parseInt(argv[++index], 10);
-      args.goalModeTimeoutMs = args.timeoutMs;
+    } else if (arg === "--goal-mode-timeout-ms") {
+      args.goalModeTimeoutMs = Number.parseInt(argv[++index], 10);
     } else if (arg === "--skip-build") {
       args.skipBuild = true;
     } else if (arg === "--skip-provider-summary") {
@@ -78,6 +79,9 @@ function parseArgs(argv) {
   }
   if (!Number.isInteger(args.timeoutMs) || args.timeoutMs <= 0) {
     throw new Error("--timeout-ms must be a positive integer");
+  }
+  if (!Number.isInteger(args.goalModeTimeoutMs) || args.goalModeTimeoutMs <= 0) {
+    throw new Error("--goal-mode-timeout-ms must be a positive integer");
   }
 
   return args;

@@ -145,6 +145,10 @@ node scripts/release/real-api-server-approval-recovery.mjs --bin "$risso_bin"
 node scripts/release/real-api-tui-approval-recovery.mjs --bin "$risso_bin"
 ```
 
+`real-api-e2e.mjs` bounds each non-Goal command with `--timeout-ms` (default
+180000) and the Goal Mode matrix with `--goal-mode-timeout-ms` (default
+960000); `--timeout-ms` does not shorten the Goal matrix.
+
 Record the results for the release SHA and resolve any failures before creating
 the tag. Run the published-artifact checks in step 8 after CI publishes.
 

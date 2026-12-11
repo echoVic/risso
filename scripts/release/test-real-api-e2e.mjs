@@ -60,6 +60,7 @@ case "$*" in
     printf 'vision smoke ok: response_chars=24 input_tokens=32 output_tokens=8\\n'
     ;;
   "run -p orca-runtime --example goal_mode_realapi -- --max-budget 0.01")
+    sleep 0.05
     printf 'Goal Mode real API scenario verified: scenario=completion state=complete reason=verified_complete outer_turns=1 update_goal_requests=1 update_goal_acks=1 accepted_acks=1 rejected_acks=0 persisted_intents=1 verifier_outcomes=1 verifier_tokens=42 usage_events=2 charged_tokens=320 cost_micros=4 journal_goal_events=10 continuations=0 stale_continuations=0 in_flight_runs=0\\n'
     plan_persisted_intents="\${ORCA_FAKE_GOAL_PLAN_PERSISTED_INTENTS:-0}"
     printf 'Goal Mode real API scenario verified: scenario=plan_mode_read_only state=paused reason=paused rejection_code=plan_mode pause_reason=user outer_turns=1 update_goal_requests=0 update_goal_acks=0 accepted_acks=0 rejected_acks=0 persisted_intents=%s verifier_outcomes=0 verifier_tokens=0 usage_events=1 charged_tokens=180 cost_micros=2 journal_goal_events=8 continuations=0 stale_continuations=0 in_flight_runs=0\\n' "$plan_persisted_intents"
@@ -899,6 +900,39 @@ if (args[0] === "--mode" && args[1] === "server") {
     encoding: "utf8",
     stdio: ["ignore", "pipe", "pipe"],
   }), (error) => error.stderr.includes("more than one verifier retry"));
+
+  execFileSync(process.execPath, [
+    script, "--orca-bin", orcaBin, "--max-budget", "0.01", "--skip-build",
+    "--skip-provider-summary", "--skip-provider-vision", "--skip-cli", "--skip-server",
+    "--timeout-ms", "1",
+  ], {
+    cwd: repoRoot,
+    env,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  assert.throws(() => execFileSync(process.execPath, [
+    script, "--orca-bin", orcaBin, "--max-budget", "0.01", "--skip-build",
+    "--skip-provider-summary", "--skip-provider-vision", "--skip-cli", "--skip-server",
+    "--goal-mode-timeout-ms", "10",
+  ], {
+    cwd: repoRoot,
+    env,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }), (error) => error.stderr.includes("Command failed: cargo run"));
+
+  assert.throws(() => execFileSync(process.execPath, [
+    script, "--orca-bin", orcaBin, "--max-budget", "0.01", "--skip-build",
+    "--skip-provider-summary", "--skip-provider-vision", "--skip-cli", "--skip-server",
+    "--goal-mode-timeout-ms", "0",
+  ], {
+    cwd: repoRoot,
+    env,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }), (error) => error.stderr.includes("--goal-mode-timeout-ms must be a positive integer"));
 
   for (const [outerTurns, continuations] of [["1", "0"], ["4", "3"], ["3", "1"]]) {
     assert.throws(() => execFileSync(process.execPath, [
