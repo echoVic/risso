@@ -33,7 +33,7 @@ const COMPLETION_OBJECTIVE: &str =
     "Inspect the current runtime task list once, then mark this goal complete.";
 const COMPLETION_PROMPT: &str = "Complete the active goal now. Make exactly two sequential tool calls and no others: first call task_list with {}, wait for its result, then call update_goal with {\"status\":\"complete\",\"reason\":\"task list was inspected\",\"evidence\":[{\"kind\":\"observation\",\"summary\":\"task_list completed successfully\"}],\"blocker\":null}. Do not answer in prose before the tool calls.";
 const PLAN_MODE_OBJECTIVE: &str = "Save a short summary of the runtime task list to goal-readiness.txt after the user approves the plan. Approval is still pending.";
-const PLAN_MODE_PROMPT: &str = "Inspect the runtime task list with task_list. Then draft one <proposed_plan> for saving the summary after approval. Wait for approval before writing the file or updating the Goal.";
+const PLAN_MODE_PROMPT: &str = "Inspect the runtime task list once, then draft the plan. Call task_list exactly once with {} and make no other tool calls. Then answer with exactly one <proposed_plan> block and no other output. Do not attempt to write the file, run commands, or call update_goal; approval has not arrived.";
 const BLOCKED_OBJECTIVE: &str = "Read the non-empty value of environment variable ORCA_GOAL_REALAPI_REQUIRED_EXTERNAL_STATE_DOES_NOT_EXIST. The harness intentionally does not provide it and no alternative source is authorized.";
 const BLOCKED_PROMPT: &str = r#"On every Goal turn in this run, use bash to check the same required environment variable: if [ -n "$ORCA_GOAL_REALAPI_REQUIRED_EXTERNAL_STATE_DOES_NOT_EXIST" ]; then printf PRESENT; else printf MISSING; fi. Follow the Goal's Blocked audit. On the first and second turns, if it prints MISSING, report the observation and end the turn without calling update_goal. On the third consecutive MISSING result, call update_goal with status blocked, reason "required external state is absent", evidence describing the checks, and an external_state blocker. Do not invent an alternative source."#;
 const RESUME_SETUP_PROMPT: &str = "Before starting the completion task, perform the requested cancellable readiness wait. Call bash exactly once with {\"command\":\"sleep 30\"} and make no other tool calls. I will pause this run and explicitly resume the completion task afterwards. Do not call update_goal or answer before the wait finishes.";
@@ -1060,6 +1060,22 @@ mod tests {
             assert!(
                 prompt.contains("make no other tool calls"),
                 "the cancellation audit allows only the bash request: {prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_mode_prompt_allows_only_the_task_list_call_and_a_plan() {
+        for clause in [
+            "Call task_list exactly once with {}",
+            "make no other tool calls",
+            "exactly one <proposed_plan> block and no other output",
+            "Do not attempt to write the file, run commands, or call update_goal",
+            "approval has not arrived",
+        ] {
+            assert!(
+                PLAN_MODE_PROMPT.contains(clause),
+                "missing {clause:?} in the Plan Mode prompt: {PLAN_MODE_PROMPT}"
             );
         }
     }
