@@ -56,7 +56,6 @@ use crate::runtime_surface::{
 };
 use crate::runtime_surface::{RuntimeProviderResponseIngress, RuntimeWorkflowLifecycleIngress};
 use crate::session::{InteractiveSession, InteractiveSessionRuntimeParts};
-use crate::stall3_probe;
 use crate::tasks::{MainSessionTerminalUpdate, TaskRegistry};
 use crate::terminal_service::TerminalService;
 use crate::termination_signals::{
@@ -497,20 +496,8 @@ impl<'a> ThreadTurnContext<'a> {
         let cwd = config.cwd.clone().unwrap_or(std::env::current_dir()?);
         let prompt = request.prompt().to_string();
         let images = request.images().to_vec();
-        stall3_probe::mark(
-            "runtime",
-            format_args!("prepare.begin turn={}", request.turn_id().as_str()),
-        );
         if request.prompt_placement() != ThreadTurnPromptPlacement::ExistingTurn {
-            stall3_probe::mark(
-                "runtime",
-                format_args!("snapshot.begin turn={}", request.turn_id().as_str()),
-            );
             session.wait_for_automatic_memory_snapshot();
-            stall3_probe::mark(
-                "runtime",
-                format_args!("snapshot.end turn={}", request.turn_id().as_str()),
-            );
         }
         let turn_start = session.begin_runtime_turn(
             request.turn_id().as_str(),
@@ -525,20 +512,12 @@ impl<'a> ThreadTurnContext<'a> {
         parts
             .conversation
             .replace_mode_context(agent_common::mode_context(config.approval_mode));
-        stall3_probe::mark(
-            "runtime",
-            format_args!("recall.begin turn={}", request.turn_id().as_str()),
-        );
         crate::memory::refresh_project_memory_context(
             parts.conversation,
             &cwd,
             &prompt,
             config.auto_memory && !matches!(config.history_mode, HistoryMode::Disabled),
             request.prompt_placement() == ThreadTurnPromptPlacement::ExistingTurn,
-        );
-        stall3_probe::mark(
-            "runtime",
-            format_args!("recall.end turn={}", request.turn_id().as_str()),
         );
         crate::skill_context::refresh_catalog(parts.conversation, &cwd);
         if request.prompt_placement() != ThreadTurnPromptPlacement::ExistingTurn {
@@ -1110,10 +1089,6 @@ impl ThreadTurnCompletion {
         events: &mut EventFactory,
         sink: &mut EventSink<W>,
     ) -> io::Result<RunStatus> {
-        stall3_probe::mark(
-            "runtime",
-            format_args!("turn.commit.begin turn={}", request.turn_id().as_str()),
-        );
         // Legacy statuses that predate typed terminals keep their transcript
         // status: ApprovalRequired and VerificationFailed are distinct
         // outcomes with their own exit codes, not generic runtime failures.
@@ -1153,17 +1128,12 @@ impl ThreadTurnCompletion {
             }
             return Ok(self.status);
         }
-        let transcript_committed = {
-            let _completion = stall3_probe::Span::begin("runtime", "turn.commit.transcript");
-            if let Some(terminal) = self.terminal.as_ref() {
-                session.complete_with_terminal_durable(terminal)
-            } else {
-                session.complete_with_error_durable(self.status.as_str(), self.error.as_deref())
-            }
+        let transcript_committed = if let Some(terminal) = self.terminal.as_ref() {
+            session.complete_with_terminal_durable(terminal)
+        } else {
+            session.complete_with_error_durable(self.status.as_str(), self.error.as_deref())
         };
-        let completion_event = stall3_probe::Span::begin("runtime", "turn.commit.completion_event");
         if let Some(task) = self.main_session_task.as_ref() {
-            let _task_finish = stall3_probe::Span::begin("runtime", "turn.commit.task_finish");
             task.finish_and_emit(
                 self.status.clone(),
                 self.error.as_deref(),
@@ -1171,10 +1141,7 @@ impl ThreadTurnCompletion {
                 events,
                 sink,
             )?;
-            drop(_task_finish);
-            let _task_events = stall3_probe::Span::begin("runtime", "turn.commit.task_events");
             task.emit_all(events, sink)?;
-            drop(_task_events);
         }
         let mut draft = if let Some(terminal) = self.terminal.as_ref() {
             events.session_completed_terminal_with_verification(
@@ -1190,27 +1157,17 @@ impl ThreadTurnCompletion {
                 self.writes_applied,
             )
         };
-        {
-            let _context = stall3_probe::Span::begin("runtime", "turn.commit.context");
-            self.add_completion_context(&mut draft, session, request, transcript_committed)?;
-        }
+        self.add_completion_context(&mut draft, session, request, transcript_committed)?;
         session.record_completion_context(&draft.payload);
         if request.emit_session_completed() {
-            let _emit = stall3_probe::Span::begin("runtime", "turn.commit.event_emit");
             sink.emit(draft)?;
         }
-        drop(completion_event);
         if crate::memory::automatic_memory_capture_is_eligible(
             config,
             self.status.clone(),
             transcript_committed,
             request.emit_session_completed(),
         ) {
-            stall3_probe::mark(
-                "runtime",
-                format_args!("job.enqueue.begin turn={}", request.turn_id().as_str()),
-            );
-            let enqueue = stall3_probe::Span::begin("runtime", "job.enqueue.work");
             if let Err(error) = session.enqueue_automatic_memory_turn(
                 config,
                 &self.cwd,
@@ -1220,16 +1177,7 @@ impl ThreadTurnCompletion {
             ) {
                 eprintln!("risso: warning: automatic memory extraction failed: {error}");
             }
-            drop(enqueue);
-            stall3_probe::mark(
-                "runtime",
-                format_args!("job.enqueue.end turn={}", request.turn_id().as_str()),
-            );
         }
-        stall3_probe::mark(
-            "runtime",
-            format_args!("turn.commit.end turn={}", request.turn_id().as_str()),
-        );
         Ok(self.status)
     }
 }
@@ -2325,23 +2273,8 @@ fn run_thread_turn_inner_with_events_outcome<W: io::Write>(
         Some(thread_extensions.unwrap_or_else(|| session.runtime_extensions(lifecycle.run_id())));
     let turn_extension_id =
         Some(turn_extension_id.unwrap_or_else(|| request.turn_id().as_str().to_string()));
-    if let Some(trace) = stall3_probe::enabled_trace() {
-        let label = stall3_probe::label(request.prompt());
-        stall3_probe::write_mark(
-            trace,
-            "runtime",
-            format_args!(
-                "turn.begin turn={} label={label}",
-                request.turn_id().as_str()
-            ),
-        );
-    }
     drain_turn_start_notices(session, thread_extensions.as_deref())?;
     let mut context = ThreadTurnContext::prepare(config, session, request)?;
-    stall3_probe::mark(
-        "runtime",
-        format_args!("prepare.end turn={}", request.turn_id().as_str()),
-    );
     // File checkpoints are captured per backtrackable user turn. The capture is
     // registered on the thread extension store because the tool dispatch path
     // does not see the session but must record pre-images before writes run.

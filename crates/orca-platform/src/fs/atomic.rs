@@ -181,20 +181,6 @@ where
     let file_name = destination
         .file_name()
         .ok_or_else(|| invalid_destination(destination, "destination has no file name"))?;
-    let _write = crate::stall3_probe::enabled_trace().map(|trace| {
-        let kind = match file_name.to_str() {
-            Some("tasks.json") => "write.tasks",
-            Some("task-index.json") => "write.task_index",
-            Some("submission-sequence.json") => "write.submission_sequence",
-            Some("continuation-index.json") => "write.continuation_index",
-            Some("config.toml") => "write.config",
-            _ if destination.extension().is_some_and(|ext| ext == "epoch") => "write.owner_epoch",
-            _ if destination.extension().is_some_and(|ext| ext == "jsonl") => "write.jsonl",
-            _ if parent.file_name().is_some_and(|name| name == "jobs") => "write.memory_job",
-            _ => "write.other",
-        };
-        crate::stall3_probe::Span::start(trace, "atomic_write", kind)
-    });
 
     let existing = inspect_destination(destination, policy)?;
     let (mut temporary, temporary_path) = create_temporary(parent, file_name, private)?;
@@ -207,15 +193,11 @@ where
     }
     write_contents(&mut temporary)
         .map_err(|error| PlatformError::io("write atomic temporary file", error))?;
-    {
-        let _sync = crate::stall3_probe::Span::begin("atomic_write", "sync_file");
-        flush_file(&temporary)?;
-    }
+    flush_file(&temporary)?;
     drop(temporary);
 
     platform::replace(&temporary_path, destination, existing.existed, private)?;
     cleanup.disarm();
-    let _sync = crate::stall3_probe::Span::begin("atomic_write", "sync_parent");
     platform::sync_parent(parent)?;
     Ok(())
 }

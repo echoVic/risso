@@ -139,7 +139,6 @@ impl TuiAgentRuntime {
     }
 
     pub(crate) fn shutdown(&mut self) -> io::Result<()> {
-        let _shutdown = crate::stall3_probe::Span::begin("tui", "agent.shutdown");
         if let Some(stop) = &self.remote_stop {
             stop.store(true, std::sync::atomic::Ordering::Release);
         }

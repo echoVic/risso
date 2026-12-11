@@ -1199,7 +1199,6 @@ impl From<SubagentWorkerArgs> for orca_runtime::command::launch::SubagentWorkerL
 
 pub fn run() -> i32 {
     let mut cli = Cli::parse();
-    crate::stall3_probe::mark("cli", format_args!("args.parsed"));
     if let Err(message) = cli.normalize_options() {
         eprintln!("risso: {message}");
         return 2;

@@ -2,8 +2,6 @@
 
 #[path = "support/brand_env.rs"]
 mod brand_env;
-#[path = "support/stall3_probe.rs"]
-mod stall3_probe;
 
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -3071,148 +3069,11 @@ fn a_message_typed_before_a_resume_that_fails_follows_the_prompt_in_the_new_conv
     assert_eq!(status.code(), Some(130), "TUI exited with {status}");
 }
 
-struct Stall3Trace {
-    path: std::path::PathBuf,
-    file: File,
-    _directory: tempfile::TempDir,
-}
-
-impl Stall3Trace {
-    fn new() -> Self {
-        let started = stall3_probe::unix_micros();
-        let directory = tempfile::tempdir().expect("temporary trace directory");
-        let path = directory.path().join("phase-trace.log");
-        let file = File::options()
-            .create_new(true)
-            .append(true)
-            .open(&path)
-            .expect("create queued-turn trace");
-        stall3_probe::write_mark_at(&file, started, "harness", format_args!("test.begin"));
-        let trace = Self {
-            path,
-            file,
-            _directory: directory,
-        };
-        trace.runner_snapshot("test.begin");
-        trace
-    }
-
-    fn mark(&self, event: std::fmt::Arguments<'_>) {
-        stall3_probe::write_mark(&self.file, "harness", event);
-    }
-
-    fn runner_snapshot(&self, phase: &str) {
-        if !cfg!(target_os = "linux") {
-            stall3_probe::write_mark(
-                &self.file,
-                "runner",
-                format_args!("{phase} Linux counters unavailable"),
-            );
-            return;
-        }
-        for (name, path) in [
-            ("io_pressure", "/proc/pressure/io"),
-            ("meminfo", "/proc/meminfo"),
-            ("vmstat", "/proc/vmstat"),
-            ("cpu_pressure", "/proc/pressure/cpu"),
-            ("cpu_quota", "/sys/fs/cgroup/cpu.max"),
-        ] {
-            match std::fs::read_to_string(path) {
-                Ok(value) => {
-                    let value = value
-                        .lines()
-                        .filter(|line| match name {
-                            "meminfo" => {
-                                line.starts_with("Dirty:") || line.starts_with("Writeback:")
-                            }
-                            "vmstat" => {
-                                line.starts_with("nr_dirtied ") || line.starts_with("nr_written ")
-                            }
-                            _ => true,
-                        })
-                        .map(str::trim)
-                        .collect::<Vec<_>>()
-                        .join(" | ");
-                    stall3_probe::write_mark(
-                        &self.file,
-                        "runner",
-                        format_args!("{phase} {name} {value}"),
-                    );
-                }
-                Err(error) => stall3_probe::write_mark(
-                    &self.file,
-                    "runner",
-                    format_args!("{phase} {name} unavailable ({error})"),
-                ),
-            }
-        }
-    }
-
-    fn measure<T>(&self, phase: &'static str, action: impl FnOnce() -> T) -> T {
-        measure_stall3(Some(self), phase, action)
-    }
-}
-
-impl Drop for Stall3Trace {
-    fn drop(&mut self) {
-        self.runner_snapshot("test.end");
-        let outcome = if std::thread::panicking() {
-            "failed"
-        } else {
-            "passed"
-        };
-        self.mark(format_args!("test.end outcome={outcome}"));
-        let mut stderr = io::stderr().lock();
-        let contents = match std::fs::read_to_string(&self.path) {
-            Ok(contents) => contents,
-            Err(error) => {
-                let _ = writeln!(stderr, "risso-stall3-trace unavailable: {error}");
-                return;
-            }
-        };
-        let mut lines: Vec<_> = contents.lines().collect();
-        lines.sort_by_key(|line| {
-            line.split_once(' ')
-                .and_then(|(timestamp, _)| timestamp.parse::<u128>().ok())
-                .unwrap_or(u128::MAX)
-        });
-        let _ = writeln!(
-            stderr,
-            "risso-stall3-trace begin ({} marks, Unix microseconds)",
-            lines.len()
-        );
-        for line in lines {
-            let _ = writeln!(stderr, "risso-stall3-trace {line}");
-        }
-        let _ = writeln!(stderr, "risso-stall3-trace end");
-    }
-}
-
-struct EchoWaitSnapshot<'a>(&'a Stall3Trace);
-
-impl Drop for EchoWaitSnapshot<'_> {
-    fn drop(&mut self) {
-        self.0.runner_snapshot("echo.wait.end");
-    }
-}
-
-fn measure_stall3<T>(
-    trace: Option<&Stall3Trace>,
-    phase: &'static str,
-    action: impl FnOnce() -> T,
-) -> T {
-    let _span = trace.map(|trace| stall3_probe::Span::start(&trace.file, "harness", phase));
-    action()
-}
-
 #[test]
 fn a_message_held_for_the_resumed_history_stays_in_view_and_in_order_while_the_prompt_runs() {
-    let trace = Stall3Trace::new();
     const HELD_PROMPT: &str = "mock_stream_release_marker release";
     let home = tempfile::tempdir().expect("temporary ORCA_HOME");
-    let _recorded_in = trace.measure("seed", || {
-        record_a_conversation_with_trace(home.path(), "pty resume seed", Some(&trace))
-    });
+    let _recorded_in = record_a_conversation(home.path(), "pty resume seed");
     let cwd = tempfile::tempdir().expect("temporary workspace");
     let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     command
@@ -3220,44 +3081,35 @@ fn a_message_held_for_the_resumed_history_stays_in_view_and_in_order_while_the_p
         .args(["--provider", "mock", "--cwd"])
         .arg(cwd.path())
         .args(["--resume", "latest", HELD_PROMPT]);
-    let mut process = trace.measure("resume.spawn", || {
-        PtyProcess::spawn_with_home(command, Some(home.path()), None, Some(&trace))
-            .expect("spawn resumed TUI in PTY")
-    });
+    let mut process =
+        PtyProcess::spawn_command(command, home.path()).expect("spawn resumed TUI in PTY");
 
     let mut output = Vec::new();
-    trace.measure("resume.workspace.wait", || {
-        receive_until(
-            &process,
-            &mut output,
-            "review this workspace security boundary",
-            Duration::from_secs(20),
-            "resuming a conversation skipped the review of a new workspace",
-        );
-    });
+    receive_until(
+        &process,
+        &mut output,
+        "review this workspace security boundary",
+        Duration::from_secs(20),
+        "resuming a conversation skipped the review of a new workspace",
+    );
     // `A` is typed before the history can have loaded.
-    trace.measure("resume.workspace_accept_and_A.write", || {
-        process
-            .write(b"\rA held\r")
-            .expect("accept the workspace and send a message");
-    });
+    process
+        .write(b"\rA held\r")
+        .expect("accept the workspace and send a message");
 
     // Keep the provider in flight until the terminal shows the held message
     // behind the prompt.
-    let screen = trace.measure("queue.one.wait", || {
-        wait_for_screen(
-            &process,
-            &mut output,
-            |screen| {
-                screen.contains(HELD_PROMPT)
-                    && screen.contains("Esc interrupt")
-                    && screen.contains("Queued 1")
-                    && screen.contains("A held")
-            },
-            "the held message was not shown behind the running prompt",
-        )
-    });
-    trace.mark(format_args!("queue.one.visible"));
+    let screen = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains(HELD_PROMPT)
+                && screen.contains("Esc interrupt")
+                && screen.contains("Queued 1")
+                && screen.contains("A held")
+        },
+        "the held message was not shown behind the running prompt",
+    );
     assert_eq!(
         screen.matches("A held").count(),
         1,
@@ -3266,57 +3118,39 @@ fn a_message_held_for_the_resumed_history_stays_in_view_and_in_order_while_the_p
 
     // `B` is typed during that turn, and a last message asks the mock for the
     // user messages it was given, which is how the order they ran in shows.
-    trace.measure("typed_B.write", || {
-        process
-            .write(b"B typed\r")
-            .expect("send a message during the prompt's turn");
-    });
-    trace.measure("history_echo.write", || {
-        process
-            .write(b"mock_history_echo\r")
-            .expect("send the echo during the prompt's turn");
-    });
+    process
+        .write(b"B typed\r")
+        .expect("send a message during the prompt's turn");
+    process
+        .write(b"mock_history_echo\r")
+        .expect("send the echo during the prompt's turn");
     let deadline = Instant::now() + Duration::from_secs(10);
-    let assertion_started = Instant::now();
-    trace.mark(format_args!("assertion.begin"));
-    trace.measure("queue.three.wait", || {
-        wait_for_screen_until(
-            &process,
-            &mut output,
-            deadline,
-            |screen| {
-                screen.contains(HELD_PROMPT)
-                    && screen.contains("Esc interrupt")
-                    && screen.contains("Queued 3")
-            },
-            "the three messages were not queued behind the running prompt",
-        )
-    });
-    trace.mark(format_args!("queue.three.visible"));
-    trace.measure("release.marker.write", || {
-        std::fs::write(cwd.path().join("release"), "").expect("release the prompt's mock stream");
-    });
-    trace.runner_snapshot("echo.wait.begin");
-    let echo_snapshot = EchoWaitSnapshot(&trace);
-    trace.measure("echo.wait", || wait_for_screen_until(
-        &process, &mut output, deadline,
-        |screen| screen.contains(
+    wait_for_screen_until(
+        &process,
+        &mut output,
+        deadline,
+        |screen| {
+            screen.contains(HELD_PROMPT)
+                && screen.contains("Esc interrupt")
+                && screen.contains("Queued 3")
+        },
+        "the three messages were not queued behind the running prompt",
+    );
+    std::fs::write(cwd.path().join("release"), "").expect("release the prompt's mock stream");
+    wait_for_screen_until(
+        &process,
+        &mut output,
+        deadline,
+        |screen| {
+            screen.contains(
             "Mock history users: pty resume seed | mock_stream_release_marker release | A held | B typed | mock_history_echo",
-        ), "the messages did not run in the order they were typed, after the prompt",
-    ));
-    trace.mark(format_args!(
-        "history-echo.visible window_us={}",
-        assertion_started.elapsed().as_micros()
-    ));
-    trace.mark(format_args!("assertion.end"));
-    drop(echo_snapshot);
-    trace.measure("resume.idle_exit", || {
-        cancel_running_turn_and_exit_with_trace(&mut process, &mut output, Some(&trace));
-    });
-    let status = trace.measure("resume.exit.wait", || {
-        process.wait_for_exit(Duration::from_secs(5))
-    });
-    trace.measure("resume.pty.join", || process.close_io_and_join());
+        )
+        },
+        "the messages did not run in the order they were typed, after the prompt",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
     assert_eq!(status.code(), Some(130), "TUI exited with {status}");
 }
 
@@ -3406,39 +3240,21 @@ fn a_message_typed_before_a_conversation_that_cannot_be_resumed_is_not_held_for_
 /// Records a conversation of one message, `prompt`, from a workspace of its
 /// own that the run accepts first, and returns that workspace.
 fn record_a_conversation(home: &std::path::Path, prompt: &str) -> tempfile::TempDir {
-    record_a_conversation_with_trace(home, prompt, None)
-}
-
-fn record_a_conversation_with_trace(
-    home: &std::path::Path,
-    prompt: &str,
-    trace: Option<&Stall3Trace>,
-) -> tempfile::TempDir {
     let cwd = tempfile::tempdir().expect("temporary workspace");
-    let mut process = measure_stall3(trace, "seed.spawn", || {
-        PtyProcess::spawn_with_history_and_model(home, cwd.path(), None, None, prompt, trace)
-            .expect("spawn TUI in PTY")
-    });
+    let mut process =
+        PtyProcess::spawn_with_prompt(home, cwd.path(), prompt).expect("spawn TUI in PTY");
     let mut output = Vec::new();
-    measure_stall3(trace, "seed.workspace.wait_and_accept", || {
-        accept_new_workspace(&mut process, &mut output);
-    });
-    measure_stall3(trace, "seed.answer.wait", || {
-        receive_until(
-            &process,
-            &mut output,
-            ASSISTANT_SENTINEL,
-            Duration::from_secs(10),
-            "the conversation to resume did not complete",
-        );
-    });
-    measure_stall3(trace, "seed.idle_exit", || {
-        cancel_running_turn_and_exit_with_trace(&mut process, &mut output, trace);
-    });
-    let status = measure_stall3(trace, "seed.exit.wait", || {
-        process.wait_for_exit(Duration::from_secs(5))
-    });
-    measure_stall3(trace, "seed.pty.join", || process.close_io_and_join());
+    accept_new_workspace(&mut process, &mut output);
+    receive_until(
+        &process,
+        &mut output,
+        ASSISTANT_SENTINEL,
+        Duration::from_secs(10),
+        "the conversation to resume did not complete",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    let status = process.wait_for_exit(Duration::from_secs(5));
+    process.close_io_and_join();
     assert_eq!(status.code(), Some(130), "TUI exited with {status}");
     cwd
 }
@@ -5734,7 +5550,7 @@ impl PtyProcess {
         cwd: &std::path::Path,
         prompt: &str,
     ) -> io::Result<Self> {
-        Self::spawn_with_history_and_model(home, cwd, None, None, prompt, None)
+        Self::spawn_with_history_and_model(home, cwd, None, None, prompt)
     }
 
     fn spawn_with_model_and_prompt(
@@ -5743,7 +5559,7 @@ impl PtyProcess {
         model: &str,
         prompt: &str,
     ) -> io::Result<Self> {
-        Self::spawn_with_history_and_model(home, cwd, None, Some(model), prompt, None)
+        Self::spawn_with_history_and_model(home, cwd, None, Some(model), prompt)
     }
 
     fn spawn_resumed(
@@ -5773,7 +5589,7 @@ impl PtyProcess {
         resume: Option<&str>,
         prompt: &str,
     ) -> io::Result<Self> {
-        Self::spawn_with_history_and_model(home, cwd, resume, None, prompt, None)
+        Self::spawn_with_history_and_model(home, cwd, resume, None, prompt)
     }
 
     fn spawn_with_history_and_model(
@@ -5782,7 +5598,6 @@ impl PtyProcess {
         resume: Option<&str>,
         model: Option<&str>,
         prompt: &str,
-        trace: Option<&Stall3Trace>,
     ) -> io::Result<Self> {
         let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
         command.args(["--provider", "mock", "--cwd"]).arg(cwd);
@@ -5793,7 +5608,7 @@ impl PtyProcess {
             command.args(["--resume", selector]);
         }
         command.arg(prompt);
-        Self::spawn_with_home(command, Some(home), None, trace)
+        Self::spawn_command(command, home)
     }
 
     /// `orca` in `cwd` with no prompt, as a user opens it.
@@ -5805,21 +5620,20 @@ impl PtyProcess {
 
     /// Runs `command` on a terminal of its own, with `home` as its ORCA_HOME.
     fn spawn_command(command: Command, home: &std::path::Path) -> io::Result<Self> {
-        Self::spawn_with_home(command, Some(home), None, None)
+        Self::spawn_with_home(command, Some(home), None)
     }
 
     fn spawn_account_home_command(
         command: Command,
         account_home: &std::path::Path,
     ) -> io::Result<Self> {
-        Self::spawn_with_home(command, None, Some(account_home), None)
+        Self::spawn_with_home(command, None, Some(account_home))
     }
 
     fn spawn_with_home(
         mut command: Command,
         home_override: Option<&std::path::Path>,
         account_home: Option<&std::path::Path>,
-        trace: Option<&Stall3Trace>,
     ) -> io::Result<Self> {
         remove_brand_env(&mut command);
         let (master, slave) = open_pty(120, 40)?;
@@ -5840,10 +5654,6 @@ impl PtyProcess {
                 .env_remove("ORCA_HOME")
                 .env_remove("CARGO_MANIFEST_DIR");
         }
-        if let Some(trace) = trace {
-            command.env(stall3_probe::TRACE_ENV, &trace.path);
-            trace.mark(format_args!("child.spawn.begin"));
-        }
         let child = command
             .env_remove("RISSO_HOME")
             .env_remove("RISSO_INVOKED_AS")
@@ -5855,9 +5665,6 @@ impl PtyProcess {
             .stdout(Stdio::from(File::from(stdout)))
             .stderr(Stdio::from(File::from(stderr)))
             .spawn()?;
-        if let Some(trace) = trace {
-            trace.mark(format_args!("child.spawn.return child={}", child.id()));
-        }
 
         let (output_tx, output_rx) = mpsc::channel();
         let stop_reading = Arc::new(AtomicBool::new(false));
@@ -6020,18 +5827,8 @@ fn arm_idle_exit(process: &mut PtyProcess, output: &mut Vec<u8>) {
 }
 
 fn cancel_running_turn_and_exit(process: &mut PtyProcess, output: &mut Vec<u8>) {
-    cancel_running_turn_and_exit_with_trace(process, output, None);
-}
-
-fn cancel_running_turn_and_exit_with_trace(
-    process: &mut PtyProcess,
-    output: &mut Vec<u8>,
-    trace: Option<&Stall3Trace>,
-) {
     const IDLE_EXIT_NOTICE: &str = "Press Ctrl+C again to quit.";
 
-    let idle =
-        trace.map(|trace| stall3_probe::Span::start(&trace.file, "harness", "idle_notice.wait"));
     process.drain_output(output);
     let notice_start = output.len();
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -6062,10 +5859,7 @@ fn cancel_running_turn_and_exit_with_trace(
             break;
         }
     }
-    drop(idle);
-    measure_stall3(trace, "ctrl_c_exit.wait", || {
-        await_idle_ctrl_c_exit(process)
-    });
+    await_idle_ctrl_c_exit(process);
 }
 
 fn send_ctrl_c_or_observe_idle_exit(process: &mut PtyProcess, action: &str) -> bool {

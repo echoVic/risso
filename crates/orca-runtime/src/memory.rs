@@ -19,8 +19,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
-use crate::stall3_probe;
-
 mod auto;
 mod index;
 mod jobs;
@@ -281,18 +279,13 @@ impl AutomaticMemoryWorker {
     }
 
     pub(crate) fn barrier(&self) {
-        stall3_probe::mark("memory", format_args!("barrier.enter"));
         let (sender, receiver) = mpsc::channel();
         if self
             .sender
             .send(AutomaticMemoryWorkerCommand::Barrier(sender))
             .is_ok()
         {
-            let received = receiver.recv_timeout(Duration::from_secs(5));
-            stall3_probe::mark(
-                "memory",
-                format_args!("barrier.return ack={}", received.is_ok()),
-            );
+            let _ = receiver.recv_timeout(Duration::from_secs(5));
         }
     }
 
@@ -300,7 +293,6 @@ impl AutomaticMemoryWorker {
         self.cancel.cancel();
         let _ = self.sender.send(AutomaticMemoryWorkerCommand::Shutdown);
         if let Some(join) = self.join.take() {
-            let _shutdown = stall3_probe::Span::begin("memory", "worker.shutdown_join");
             let _ = join.join();
         }
     }
@@ -336,15 +328,12 @@ fn automatic_memory_worker_loop(
         };
         match command {
             AutomaticMemoryWorkerCommand::Wake(work) => {
-                stall3_probe::mark("memory", format_args!("worker.wake.begin"));
                 scheduled_work = (!cancel.is_cancelled())
                     .then(|| drain_automatic_memory_jobs(&work, &cancel))
                     .flatten()
                     .map(|delay| (work, Instant::now() + delay));
-                stall3_probe::mark("memory", format_args!("worker.wake.end"));
             }
             AutomaticMemoryWorkerCommand::Barrier(sender) => {
-                stall3_probe::mark("memory", format_args!("worker.barrier.ack"));
                 let _ = sender.send(());
             }
             AutomaticMemoryWorkerCommand::Shutdown => break,
@@ -356,7 +345,6 @@ fn drain_automatic_memory_jobs(
     work: &AutomaticMemoryWork,
     cancel: &CancelToken,
 ) -> Option<Duration> {
-    let _drain = stall3_probe::Span::begin("memory", "worker.drain");
     let extractor_model = work
         .provider_config
         .model
@@ -408,7 +396,6 @@ fn process_automatic_memory_job(
     conversation.add_user(claimed.job.source.clone());
     let mut provider_config = work.provider_config.clone();
     provider_config.model = Some(claimed.job.extractor_model.clone());
-    let provider = stall3_probe::Span::begin("memory", "job.provider");
     let response = call_automatic_memory_provider(
         work.provider_kind,
         &conversation,
@@ -418,7 +405,6 @@ fn process_automatic_memory_job(
         claimed,
         AUTO_MEMORY_HEARTBEAT_INTERVAL,
     );
-    drop(provider);
     if cancel.is_cancelled() {
         let _ = jobs::release_cancelled(&work.project_root, claimed);
         return;
@@ -449,7 +435,6 @@ fn process_automatic_memory_job(
     }
     let extracted = response.assistant_content.as_deref().unwrap_or_default();
     let committed = jobs::publish_and_commit(&work.project_root, claimed, cancel, || {
-        let _publish = stall3_probe::Span::begin("memory", "job.publish_candidates");
         persist_extracted_candidates_with_session(
             &work.project_root,
             extracted,
@@ -903,15 +888,6 @@ fn acquire_memory_lock(
     path: &Path,
     cancel: &CancelToken,
 ) -> Result<Option<ExclusiveFileLock>, String> {
-    let wait = stall3_probe::enabled_trace().map(|file| {
-        let phase = match path.file_name().and_then(|name| name.to_str()) {
-            Some("jobs.lock") => "lock.jobs",
-            Some("candidates.jsonl") => "lock.candidates",
-            _ => "lock.other",
-        };
-        stall3_probe::Span::start(file, "memory", phase)
-    });
-    let mut first_contention = wait.as_ref();
     let lock_path = memory_lock_path(path);
     let deadline = Instant::now() + MEMORY_LOCK_WAIT_TIMEOUT;
     loop {
@@ -926,12 +902,7 @@ fn acquire_memory_lock(
         }
         match ExclusiveFileLock::try_acquire(&lock_path) {
             Ok(lock) => return Ok(Some(lock)),
-            Err(PlatformError::LockContended { .. }) => {
-                if let Some(wait) = first_contention.take() {
-                    wait.note("contended");
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
+            Err(PlatformError::LockContended { .. }) => thread::sleep(Duration::from_millis(10)),
             Err(error) => return Err(format!("failed to acquire memory lock: {error}")),
         }
     }

@@ -129,12 +129,6 @@ retries = 2
 slow-timeout = { period = "60s", terminate-after = 2 }
 leak-timeout = "200ms"
 
-# Temporary queued-turn probe. Keep the real test result and print both outcomes.
-[[profile.ci-serial.overrides]]
-filter = 'binary(=tui_pty_contract) & test(=a_message_held_for_the_resumed_history_stays_in_view_and_in_order_while_the_prompt_runs)'
-success-output = "immediate"
-failure-output = "immediate"
-
 # Both contracts include cold process startup and durable child receipt I/O.
 [[profile.ci.overrides]]
 filter = "package(=orca-runtime) & (test(=terminal_service::tests::execution_deadline_terminates_the_process_tree_and_reports_timed_out) | (binary(=runtime_host) & test(=untracked_hosted_turn_does_not_recount_an_earlier_child_write)))"

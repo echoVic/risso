@@ -331,7 +331,6 @@ fn start_streaming_with_output_budget(
     bounded_timeout: Option<Duration>,
     retry_budget: Option<http_client::RetryBudget>,
 ) -> ProviderStreamingCall {
-    let _launch = stall3_probe::Span::begin("provider", "worker.launch");
     let conversation = conversation.clone_for_provider_request();
     let config = config.clone();
     let worker_cancel = cancel.clone();
@@ -339,7 +338,6 @@ fn start_streaming_with_output_budget(
     let worker = match thread::Builder::new()
         .name("orca-provider-stream".to_string())
         .spawn(move || {
-            let _thread = stall3_probe::Span::begin("provider", "worker.thread");
             let runtime = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -421,32 +419,6 @@ async fn call_streaming_async_with_output_budget(
 ) -> ProviderResponse {
     match kind {
         ProviderKind::Mock => {
-            let mut first_delta_trace = stall3_probe::enabled_trace().map(|trace| {
-                let label =
-                    stall3_probe::label(conversation.last_user_message().unwrap_or_default());
-                stall3_probe::write_mark(
-                    trace,
-                    "mock",
-                    format_args!("request.begin label={label}"),
-                );
-                (trace, label)
-            });
-            let mut on_step = |step: &ProviderStep| {
-                if let Some((trace, label)) = first_delta_trace
-                    && matches!(step, ProviderStep::MessageDelta(_))
-                {
-                    first_delta_trace = None;
-                    stall3_probe::write_mark(
-                        trace,
-                        "mock",
-                        format_args!("first.delta label={label}"),
-                    );
-                    let _handoff = stall3_probe::Span::start(trace, "mock", "first.delta.handoff");
-                    on_step(step);
-                    return;
-                }
-                on_step(step);
-            };
             if let Some(budget) = retry_budget
                 && let Err(error) = budget.charge_send()
             {
@@ -668,11 +640,7 @@ async fn call_streaming_async_with_output_budget(
             if let Some(delay_ms) = mock_stream_delay_ms(conversation) {
                 let started = ProviderStep::MessageDelta("Mock slow stream started.".to_string());
                 on_step(&started);
-                let hold = stall3_probe::Span::begin("mock", "hold.timer");
-                let completed_hold =
-                    sleep_with_cancel(Duration::from_millis(delay_ms), cancel).await;
-                drop(hold);
-                if !completed_hold {
+                if !sleep_with_cancel(Duration::from_millis(delay_ms), cancel).await {
                     return ProviderResponse {
                         steps: vec![started],
                         assistant_content: Some("Mock slow stream started.".to_string()),
@@ -683,7 +651,6 @@ async fn call_streaming_async_with_output_budget(
                 }
                 let completed =
                     ProviderStep::MessageDelta("Mock slow stream completed.".to_string());
-                let _handoff = stall3_probe::Span::begin("mock", "last.delta.handoff");
                 on_step(&completed);
                 return ProviderResponse {
                     steps: vec![started, completed],
@@ -858,7 +825,6 @@ async fn mock_release_marker_response(
     const COMPLETED: &str = "Mock release-marker stream completed.";
     let started = ProviderStep::MessageDelta(STARTED.to_string());
     on_step(&started);
-    let hold = stall3_probe::Span::begin("mock", "release.wait");
     let released = tokio::time::timeout(timeout, async {
         while !path.exists() {
             if !sleep_with_cancel(Duration::from_millis(10), cancel).await {
@@ -868,18 +834,6 @@ async fn mock_release_marker_response(
         true
     })
     .await;
-    drop(hold);
-    stall3_probe::mark(
-        "mock",
-        format_args!(
-            "release.result outcome={}",
-            match released {
-                Ok(true) => "marker_seen",
-                Ok(false) => "cancelled",
-                Err(_) => "timed_out",
-            }
-        ),
-    );
     let (last_step, assistant_content) = match released {
         Ok(true) => (
             Some(ProviderStep::MessageDelta(COMPLETED.to_string())),
@@ -898,7 +852,6 @@ async fn mock_release_marker_response(
     };
     let mut steps = vec![started];
     if let Some(step) = last_step {
-        let _handoff = stall3_probe::Span::begin("mock", "release.last_delta.handoff");
         on_step(&step);
         steps.push(step);
     }
@@ -3638,6 +3591,3 @@ mod tests {
         assert_eq!(budget.attempts(), 2);
     }
 }
-
-#[path = "../../../tests/support/stall3_probe.rs"]
-mod stall3_probe;
