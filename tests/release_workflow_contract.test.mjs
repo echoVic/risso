@@ -36,30 +36,258 @@ test("release workflows check each built release binary for the migration fixtur
   assert.match(windowsWorkflow, /cargo build --release --locked\s+node scripts\/release\/check-migration-hook-absent\.mjs "target\/release\/risso\.exe"\s+& "\.\/target\/release\/risso\.exe" --version/,
     "the native Windows release build must check its binary before the smoke test");
   const directory = path.join(root, ".github", "workflows");
-  const inlineRun = /^(-\s+)?run:\s+(.*)$/;
-  const releaseBuild = /(?:^|[\s"'&])cargo(?:\.exe)?\s+(?:\+\S+\s+)?build\b.*\s--release(?=[\s"';&|]|$)/;
-  const checkBinary = /^node\s+scripts\/release\/check-migration-hook-absent\.mjs\s+\S/;
-  for (const file of readdirSync(directory).filter((file) => /\.ya?ml$/.test(file))) {
-    const lines = readFileSync(path.join(directory, file), "utf8").split(/\r?\n/)
-      .map((line, index) => ({ command: line.trim(), indent: line.length - line.trimStart().length, number: index + 1 }))
-      .filter(({ command }) => command && !command.startsWith("#"));
-    for (const [index, { command, indent, number }] of lines.entries()) {
-      const inline = inlineRun.exec(command);
-      if (!releaseBuild.test(inline?.[2] ?? command)) continue;
-      const next = lines[index + 1];
-      const nextRun = lines[index + 2];
-      // A script checks the binary on its next command line. An inline
-      // build uses the next step in the same job.
-      const stepIndent = inline?.[1] ? indent : indent - 2;
-      const checked = inline
-        ? next?.indent === stepIndent
-          && (checkBinary.test(inlineRun.exec(next.command)?.[2] ?? "")
-            || (next.command.startsWith("- name:") && nextRun?.indent === stepIndent + 2
-              && checkBinary.test(inlineRun.exec(nextRun.command)?.[2] ?? "")))
-        : next?.indent === indent && checkBinary.test(next.command);
-      assert.ok(checked, `${file}:${number} must check the release binary immediately after building it`);
+  for (const file of readdirSync(directory).filter((name) => /\.ya?ml$/.test(name))) {
+    const errors = scanReleaseBuilds(readFileSync(path.join(directory, file), "utf8"), file);
+    assert.deepEqual(errors, [], `${file}: ${errors.join("; ")}`);
+  }
+});
+
+const checker = "node scripts/release/check-migration-hook-absent.mjs";
+const checkBinary = /^node\s+scripts\/release\/check-migration-hook-absent\.mjs\s+("[^"]+"|'[^']+'|[^\s"';&|#<>]+)$/;
+const cargoBuild = /(?:^|[\s"'&])cargo(?:\.exe)?\s+(?:(?:\+\S+|-(?:[CZ]|-(?:color|config|manifest-path))\s+(?:"[^"]*"|'[^']*'|\S+)|-\S+)\s+)*(?:build|b)(?=\s|$)/i;
+const shellWords = /(?:\$\{\{[^}]*\}\}|"[^"]*"|'[^']*'|[^\s"';&|#<>])+|[;&|#<>]/g;
+
+function unquote(value) {
+  const quoted = /^(?:"([^"]*)"|'([^']*)')$/.exec(value);
+  return quoted?.[1] ?? quoted?.[2] ?? value;
+}
+
+function readWorkflowStep(lines) {
+  const [first, ...rest] = lines;
+  const dash = /^-\s+/.exec(first.text)[0];
+  const indent = first.indent + dash.length;
+  const fields = [{ ...first, indent, text: first.text.slice(dash.length) }, ...rest];
+  const property = /^(?:"([\w-]+)"|'([\w-]+)'|([\w-]+))\s*:\s*(.*)$/;
+  const properties = new Map();
+  let runLines = [];
+  let folded = false;
+  for (const [index, line] of fields.entries()) {
+    if (line.indent !== indent) continue;
+    const match = property.exec(line.text);
+    if (!match) continue;
+    const key = match[1] ?? match[2] ?? match[3];
+    const value = match[4];
+    properties.set(key, value);
+    if (key !== "run") continue;
+    if (/^[|>][1-9]?[+-]?(?:\s+#.*)?$/.test(value)) {
+      const end = fields.findIndex((next, i) => i > index && next.indent <= indent);
+      runLines = fields.slice(index + 1, end === -1 ? fields.length : end);
+      folded = value.startsWith(">") && runLines.length > 1;
+    } else {
+      runLines = [{ ...line, text: unquote(value) }];
     }
   }
+  if (folded) {
+    // Detect a folded release command even when its arguments are on different lines.
+    return { properties, commands: [{ ...runLines[0], text: runLines.map(({ text }) => text).join(" ") }], folded };
+  }
+  const commands = [];
+  for (const line of runLines) {
+    const previous = commands.at(-1);
+    if (previous && /[\\`]$/.test(previous.text)) {
+      previous.text = `${previous.text.slice(0, -1)} ${line.text}`;
+    } else {
+      commands.push({ ...line });
+    }
+  }
+  return { properties, commands, folded };
+}
+
+function releaseBuildArguments(command) {
+  const cargo = cargoBuild.exec(command);
+  if (!cargo) return null;
+  const rest = command.slice(cargo.index + cargo[0].length);
+  const args = [];
+  for (const [word] of rest.matchAll(shellWords)) {
+    if (/^[;&|#<>]$/.test(word)) break;
+    args.push(unquote(word));
+  }
+  if (args.includes("--release") || args.includes("-r") || cargoOption(args, "--profile") === "release") {
+    return args;
+  }
+  return null;
+}
+
+function cargoOption(args, name) {
+  const index = args.findIndex((arg) => arg === name || arg.startsWith(`${name}=`));
+  if (index === -1) return undefined;
+  return unquote(args[index] === name ? args[index + 1] ?? "" : args[index].slice(name.length + 1));
+}
+
+function releaseBinary(args, runner) {
+  const target = cargoOption(args, "--target");
+  const directory = cargoOption(args, "--target-dir") ?? "target";
+  const packageName = cargoOption(args, "--package") ?? cargoOption(args, "-p");
+  const binaryName = cargoOption(args, "--bin");
+  if (!binaryName && packageName && packageName !== "orca-agent") return null;
+  if (args.some((arg) => /^--(?:lib|examples?|benches|bench|tests?)(?:=|$)/.test(arg))) return null;
+  const binary = binaryName ?? (target === "${{ matrix.target }}" ? "${{ matrix.binary }}" : "risso");
+  const windows = target ? /-windows-/.test(target) : /^windows-/.test(runner);
+  return [directory, target, "release", binary + (windows ? ".exe" : "")].filter(Boolean).join("/");
+}
+
+// Read direct Cargo builds in workflow run steps. This scan cannot see cross,
+// cargo install, builds inside called scripts, or a later PowerShell command
+// masking a failed check in the same script.
+function scanReleaseBuilds(source, file = "workflow.yml") {
+  const lines = source.split(/\r?\n/)
+    .map((line, index) => ({ text: line.trim(), indent: line.length - line.trimStart().length, number: index + 1 }))
+    .filter(({ text }) => text && !text.startsWith("#"));
+  const errors = [];
+  for (const [index, header] of lines.entries()) {
+    if (/^(?:steps:\s*\[|-\s*\{)/.test(header.text)
+        && /\brun:/.test(header.text) && releaseBuildArguments(header.text)) {
+      errors.push(`${file}:${header.number} must check its release artifact using block-style workflow steps with run: fields`);
+    }
+    if (!/^steps:\s*(?:#.*)?$/.test(header.text)) continue;
+    const job = lines.slice(0, index).findLastIndex((line) => line.indent < header.indent);
+    const nextJob = lines.findIndex((line, i) => i > index && line.indent < header.indent);
+    const runnerField = lines.slice(job + 1, nextJob === -1 ? lines.length : nextJob)
+      .find((line) => line.indent === header.indent && line.text.startsWith("runs-on:"));
+    const runner = unquote(runnerField?.text.slice("runs-on:".length).trim() ?? "");
+    const stepIndent = lines[index + 1]?.indent;
+    if (stepIndent === undefined || stepIndent < header.indent) continue;
+    const steps = [];
+    let cursor = index + 1;
+    while (lines[cursor]?.indent === stepIndent && /^-\s+/.test(lines[cursor].text)) {
+      let end = cursor + 1;
+      while (lines[end]?.indent > stepIndent) end += 1;
+      steps.push(readWorkflowStep(lines.slice(cursor, end)));
+      cursor = end;
+    }
+    for (const [stepIndex, step] of steps.entries()) {
+      for (const [commandIndex, command] of step.commands.entries()) {
+        const args = releaseBuildArguments(command.text);
+        if (!args) continue;
+        const binary = releaseBinary(args, runner);
+        if (!binary) {
+          errors.push(`${file}:${command.number} must check its release artifact. Build the root binary or name the binary with --bin.`);
+          continue;
+        }
+        const nextInScript = step.commands[commandIndex + 1];
+        const checkStep = nextInScript ? step : steps[stepIndex + 1];
+        const check = nextInScript ?? checkStep?.commands[0];
+        const argument = checkBinary.exec(check?.text ?? "")?.[1];
+        const checked = !step.folded && argument && unquote(argument).replace(/^\.\//, "") === binary
+          && checkStep.properties.get("working-directory") === step.properties.get("working-directory")
+          && !checkStep.properties.has("if") && !checkStep.properties.has("continue-on-error");
+        if (!checked) {
+          errors.push(`${file}:${command.number} must check its release artifact with ${checker} "${binary}" `
+            + "as the next command or step, with inline run or a literal run block in the same working directory, "
+            + "on its own line in a step without if or continue-on-error");
+        }
+      }
+    }
+  }
+  return errors;
+}
+
+function workflowSnippet(build, check = "") {
+  return `jobs:\n  verify:\n    runs-on: windows-latest\n    steps:\n${build}${check}`;
+}
+
+function buildStep(command, extra = "") {
+  return `      - name: Build\n        run: ${command}${extra}\n`;
+}
+
+const fixtureCheck = `${checker} "target/release/risso.exe"`;
+function artifactStep({ command = fixtureCheck, before = "", after = "" } = {}) {
+  return `      - name: Check release artifact\n${before}        run: ${command}\n${after}`;
+}
+
+function expectUncoveredBuild(source) {
+  const errors = scanReleaseBuilds(source, "fixture.yml");
+  assert.equal(errors.length, 1, source);
+  assert.match(errors[0], /fixture\.yml:\d+ must check its release artifact/);
+  return errors[0];
+}
+
+for (const command of [
+  "cargo --locked build --release",
+  "cargo b --release",
+  "cargo build -r",
+  "cargo build --profile release",
+  "cargo build --profile=release",
+  '"cargo +stable build --release"',
+  "& cargo.exe build --release",
+]) {
+  test(`workflow scan requires a check after ${command}`, () => {
+    expectUncoveredBuild(workflowSnippet(buildStep(command)));
+  });
+}
+
+for (const [shell, continuation] of [["bash", "\\"], ["pwsh", "`"]]) {
+  const build = `      - shell: ${shell}\n        run: |\n          cargo build ${continuation}\n            --release\n`;
+  test(`workflow scan joins ${shell} continuations before finding release builds`, () => {
+    expectUncoveredBuild(workflowSnippet(build));
+    assert.deepEqual(scanReleaseBuilds(workflowSnippet(build, artifactStep())), []);
+  });
+}
+
+const releaseCommand = "cargo build --release";
+for (const suffix of [" || true", " && echo hidden", "; echo hidden"]) {
+  test(`workflow scan rejects a check followed by ${suffix.trim()}`, () => {
+    const check = fixtureCheck + suffix;
+    expectUncoveredBuild(workflowSnippet(buildStep(releaseCommand), artifactStep({ command: check })));
+    expectUncoveredBuild(workflowSnippet(buildStep(`|\n          ${releaseCommand}\n          ${check}`)));
+  });
+}
+
+for (const field of ["if: false", "continue-on-error: true"]) {
+  for (const position of ["before", "after"]) {
+    test(`workflow scan rejects ${field} ${position} the check's run field`, () => {
+      const gate = { [position]: `        ${field}\n` };
+      expectUncoveredBuild(workflowSnippet(buildStep(releaseCommand), artifactStep(gate)));
+    });
+  }
+}
+
+test("workflow scan rejects a check of the wrong file", () => {
+  const error = expectUncoveredBuild(workflowSnippet(
+    buildStep(releaseCommand), artifactStep({ command: `${checker} README.md` }),
+  ));
+  assert.match(error, /target\/release\/risso\.exe/);
+});
+
+test("workflow scan requires the target-specific binary of a cross-build", () => {
+  const build = buildStep(`${releaseCommand} --target=aarch64-unknown-linux-gnu`);
+  expectUncoveredBuild(workflowSnippet(build, artifactStep()));
+  const correct = `${checker} target/aarch64-unknown-linux-gnu/release/risso`;
+  assert.deepEqual(scanReleaseBuilds(workflowSnippet(build, artifactStep({ command: correct }))), []);
+});
+
+test("workflow scan requires the binary named by the build", () => {
+  const build = buildStep(`${releaseCommand} -p orca-windows-runner --bin risso-windows-runner`);
+  expectUncoveredBuild(workflowSnippet(build, artifactStep()));
+  const correct = `${checker} target/release/risso-windows-runner.exe`;
+  assert.deepEqual(scanReleaseBuilds(workflowSnippet(build, artifactStep({ command: correct }))), []);
+});
+
+test("workflow scan will not credit a Risso binary check for a library-only build", () => {
+  const build = buildStep(`${releaseCommand} --lib -p orca-platform`);
+  assert.match(expectUncoveredBuild(workflowSnippet(build, artifactStep())), /name the binary with --bin/);
+});
+
+for (const [layout, build, check] of [
+  ["shell before the check's run", buildStep(releaseCommand), artifactStep({ before: "        shell: pwsh\n" })],
+  ["env after the build's run", buildStep(releaseCommand, "\n        env:\n          CARGO_TERM_COLOR: always"), artifactStep()],
+  ["a block ending in the build", buildStep(`|\n          ${releaseCommand}`), artifactStep()],
+  ["two compact run steps", `      - run: ${releaseCommand}\n`, `      - run: ${fixtureCheck}\n`],
+  ["a check on the next script line", buildStep(`|\n          ${releaseCommand}\n          ${fixtureCheck}`), ""],
+]) {
+  test(`workflow scan accepts ${layout}`, () => {
+    assert.deepEqual(scanReleaseBuilds(workflowSnippet(build, check)), []);
+  });
+}
+
+test("workflow scan gives the supported layout for a release build in a flow step", () => {
+  const build = `      - {name: Build, run: ${releaseCommand} }\n`;
+  assert.match(expectUncoveredBuild(workflowSnippet(build)), /block-style workflow steps/);
+});
+
+test("workflow scan gives the supported layout for release builds in folded scripts", () => {
+  const build = buildStep(`>\n          ${releaseCommand}\n          ${fixtureCheck}`);
+  assert.match(expectUncoveredBuild(workflowSnippet(build)), /inline run or a literal run block/);
 });
 
 test("release uses npm trusted publishing instead of a long-lived token", () => {
