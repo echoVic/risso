@@ -90,11 +90,6 @@ jobs:
       - name: Verify installer alias probe under Windows PowerShell 5.1
         shell: powershell
         run: ./tests/install-ps1-alias-probe.ps1
-      - name: Trace installer startup under Windows PowerShell 5.1
-        shell: powershell
-        continue-on-error: true
-        timeout-minutes: 10
-        run: ./tests/install-ps1-alias-probe.ps1 -TraceInstallerStartup
       # Covers setup and all installer case limits in sequence.
       - name: Verify installer downloads under Windows PowerShell 5.1
         shell: powershell
