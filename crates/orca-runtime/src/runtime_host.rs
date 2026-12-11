@@ -33014,27 +33014,32 @@ mod tests {
             TaskStatus::ApprovalRequired
         };
         release.release();
-        let outcome = wait_for_durable_provider_task_outcome(&thread, &task_id, expected_status);
-        if mode == "cancelled-ready" {
-            assert_eq!(
-                outcome
-                    .response
-                    .unwrap()
-                    .response
-                    .assistant_content
-                    .as_deref(),
-                Some(RELEASE_MARKER_REPLY_COMPLETE),
-            );
-            let cancelled = committed_surface_value(
-                attachment
-                    .client
-                    .cancel_operation(surface_request_id(), reserved.operation_id.clone())
-                    .expect("cancel ready durable provider outcome"),
-            );
-            assert!(matches!(
-                cancelled,
-                surface::CancelOperationOutput::Accepted { .. }
-            ));
+        // Resolved and denied approvals wait for the committed interaction below.
+        // Its publication consumes the raw outcome, which can disappear between polls.
+        if !matches!(mode, "approval-resolved" | "approval-denied") {
+            let outcome =
+                wait_for_durable_provider_task_outcome(&thread, &task_id, expected_status);
+            if mode == "cancelled-ready" {
+                assert_eq!(
+                    outcome
+                        .response
+                        .unwrap()
+                        .response
+                        .assistant_content
+                        .as_deref(),
+                    Some(RELEASE_MARKER_REPLY_COMPLETE),
+                );
+                let cancelled = committed_surface_value(
+                    attachment
+                        .client
+                        .cancel_operation(surface_request_id(), reserved.operation_id.clone())
+                        .expect("cancel ready durable provider outcome"),
+                );
+                assert!(matches!(
+                    cancelled,
+                    surface::CancelOperationOutput::Accepted { .. }
+                ));
+            }
         }
         #[cfg(unix)]
         if mode == "approval-mcp" {
