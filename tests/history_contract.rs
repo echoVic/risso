@@ -6,11 +6,27 @@ use tempfile::TempDir;
 
 static ORCA_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+struct ProcessOrcaHomeGuard {
+    _risso_home: orca_core::home::TestRissoHomeGuard,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl ProcessOrcaHomeGuard {
+    fn new() -> Self {
+        let lock = ORCA_HOME_LOCK.lock().expect("ORCA_HOME lock");
+        let risso_home = orca_core::home::TestRissoHomeGuard::clear();
+        Self {
+            _risso_home: risso_home,
+            _lock: lock,
+        }
+    }
+}
+
 /// Serializes direct runtime-host access to the process-wide ORCA_HOME value.
 /// Tests in this binary must use Command::env or acquire this helper before
 /// reading or mutating ORCA_HOME.
 fn with_process_orca_home<T>(home: &Path, run: impl FnOnce() -> T) -> T {
-    let _guard = ORCA_HOME_LOCK.lock().expect("ORCA_HOME lock");
+    let _guard = ProcessOrcaHomeGuard::new();
     let previous = std::env::var_os("ORCA_HOME");
     unsafe {
         std::env::set_var("ORCA_HOME", home);
@@ -90,21 +106,27 @@ fn session_id_from_home(home: &Path) -> String {
 
 #[test]
 fn history_subcommand_is_not_exposed() {
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
+        .env("RISSO_INVOKED_AS", "orca")
         .args(["history", "list"])
         .output()
         .expect("run orca");
 
     assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand 'history'"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unrecognized subcommand 'history'"));
+    assert!(stderr.contains("Use `orca --resume`"));
 }
 
 #[test]
 fn exec_saves_conversation_transcript() {
     let home = TempDir::new().expect("temp home");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["exec", "--provider", "mock", "remember this"])
         .output()
         .expect("run orca");
@@ -124,8 +146,11 @@ fn exec_preserves_unbound_at_tokens_as_literal_history() {
     std::fs::write(project.path().join("notes.txt"), "alpha\nbeta\ngamma\n")
         .expect("write mentioned file");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .arg("exec")
         .arg("--provider")
         .arg("mock")
@@ -149,8 +174,11 @@ fn exec_preserves_unbound_at_tokens_as_literal_history() {
 fn exec_persists_usage_in_history() {
     let home = TempDir::new().expect("temp home");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["exec", "--provider", "mock", "mock_usage"])
         .output()
         .expect("run orca");
@@ -172,15 +200,21 @@ fn exec_persists_usage_in_history() {
 fn exec_resume_injects_prior_conversation() {
     let home = TempDir::new().expect("temp home");
 
-    let first = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let first = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["exec", "--provider", "mock", "first prompt"])
         .output()
         .expect("run first orca");
     assert_eq!(first.status.code(), Some(0));
 
-    let resumed = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let resumed = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -208,8 +242,11 @@ fn exec_resume_injects_prior_conversation() {
 fn exec_resume_subcommand_continues_session_by_id() {
     let home = TempDir::new().expect("temp home");
 
-    let first = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let first = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["exec", "--provider", "mock", "first prompt"])
         .output()
         .expect("run first orca");
@@ -217,8 +254,11 @@ fn exec_resume_subcommand_continues_session_by_id() {
 
     let session_id = session_id_from_home(home.path());
 
-    let resumed = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let resumed = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -246,15 +286,21 @@ fn exec_resume_subcommand_continues_session_by_id() {
 fn exec_resume_subcommand_last_continues_latest() {
     let home = TempDir::new().expect("temp home");
 
-    let first = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let first = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["exec", "--provider", "mock", "first prompt"])
         .output()
         .expect("run first orca");
     assert_eq!(first.status.code(), Some(0));
 
-    let resumed = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let resumed = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -282,8 +328,11 @@ fn exec_resume_subcommand_last_continues_latest() {
 fn exec_resume_after_budget_exhaustion_recounts_budget_scope() {
     let home = TempDir::new().expect("temp home");
 
-    let first = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let first = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--provider",
@@ -305,8 +354,11 @@ fn exec_resume_after_budget_exhaustion_recounts_budget_scope() {
     // The resumed invocation owns a fresh budget scope: the previous run's
     // ceiling does not leak into the continuation, while the session and its
     // prior consumption records stay durable.
-    let resumed = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let resumed = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--provider",
@@ -353,8 +405,11 @@ fn exec_resume_after_budget_exhaustion_recounts_budget_scope() {
 fn session_fork_copies_history_and_keeps_source_durable() {
     let home = TempDir::new().expect("temp home");
 
-    let first = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let first = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["exec", "--provider", "mock", "fork source prompt"])
         .output()
         .expect("run source conversation");
@@ -380,8 +435,11 @@ fn session_fork_copies_history_and_keeps_source_durable() {
         .expect("source session document");
     let source_before = std::fs::read_to_string(source_path).expect("read source document");
 
-    let forked = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let forked = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--provider",
@@ -440,8 +498,11 @@ fn session_fork_copies_history_and_keeps_source_durable() {
 fn session_archive_and_delete_update_the_durable_catalog() {
     let home = TempDir::new().expect("temp home");
     for prompt in ["archive this conversation", "delete this conversation"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+        let output = Command::new(env!("CARGO_BIN_EXE_risso"))
             .env("ORCA_HOME", home.path())
+            .env_remove("RISSO_HOME")
+            .env_remove("RISSO_INVOKED_AS")
+            .env_remove("RISSO_NPM_BRIDGE")
             .args(["exec", "--provider", "mock", prompt])
             .output()
             .expect("run saved conversation");
@@ -513,9 +574,12 @@ fn exec_injects_project_instructions_into_system_prompt() {
     .expect("write rule");
     trust_project(home.path(), project.path());
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(project.path())
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["exec", "--provider", "mock", "instruction probe"])
         .output()
         .expect("run orca");
@@ -545,9 +609,12 @@ fn exec_persists_the_mentioned_skill_as_its_own_message() {
     )
     .expect("write skill");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(project.path())
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["exec", "--provider", "mock", "please use $debugging"])
         .output()
         .expect("run orca");
@@ -589,9 +656,12 @@ fn exec_injects_user_instructions_before_project_instructions() {
         .expect("write project AGENTS.md");
     trust_project(home.path(), project.path());
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(project.path())
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["exec", "--provider", "mock", "global instruction probe"])
         .output()
         .expect("run orca");
@@ -608,15 +678,21 @@ fn exec_injects_user_instructions_before_project_instructions() {
 fn exec_continue_alias_resumes_latest_conversation() {
     let home = TempDir::new().expect("temp home");
 
-    let first = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let first = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["exec", "--provider", "mock", "alias prompt"])
         .output()
         .expect("run first orca");
     assert_eq!(first.status.code(), Some(0));
 
-    let resumed = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let resumed = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -643,8 +719,11 @@ fn exec_continue_alias_resumes_latest_conversation() {
 fn exec_fork_creates_child_with_parent_metadata() {
     let home = TempDir::new().expect("temp home");
 
-    let first = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let first = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["exec", "--provider", "mock", "fork parent prompt"])
         .output()
         .expect("run parent orca");
@@ -657,8 +736,11 @@ fn exec_fork_creates_child_with_parent_metadata() {
         .expect("parent id")
         .to_string();
 
-    let fork = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let fork = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--provider",
@@ -687,16 +769,22 @@ fn exec_fork_creates_child_with_parent_metadata() {
 fn exec_resume_at_restores_conversation_to_message_boundary() {
     let home = TempDir::new().expect("temp home");
 
-    let first = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let first = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["exec", "--provider", "mock", "first prompt"])
         .output()
         .expect("run first orca");
     assert_eq!(first.status.code(), Some(0));
     let session_id = session_id_from_home(home.path());
 
-    let appended = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let appended = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--provider",
@@ -721,8 +809,11 @@ fn exec_resume_at_restores_conversation_to_message_boundary() {
         .expect("first user message item id")
         .to_string();
 
-    let resumed = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let resumed = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -759,16 +850,22 @@ fn exec_resume_at_restores_conversation_to_message_boundary() {
 fn exec_resume_at_rejects_unknown_boundary() {
     let home = TempDir::new().expect("temp home");
 
-    let first = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let first = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["exec", "--provider", "mock", "first prompt"])
         .output()
         .expect("run first orca");
     assert_eq!(first.status.code(), Some(0));
     let session_id = session_id_from_home(home.path());
 
-    let resumed = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let resumed = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -796,8 +893,11 @@ fn exec_resume_at_rejects_unknown_boundary() {
 fn budget_exhausted_session_persists_typed_checkpoint() {
     let home = TempDir::new().expect("temp home");
 
-    let first = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let first = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--provider",
@@ -847,8 +947,11 @@ fn parse_jsonl(stdout: &[u8]) -> Vec<Value> {
 fn turn_budget_exhausted_session_writes_distinct_checkpoint_reason() {
     let home = TempDir::new().expect("temp home");
 
-    let first = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let first = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--provider",

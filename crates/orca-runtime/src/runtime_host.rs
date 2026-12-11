@@ -51,6 +51,7 @@ use crate::goal_store::{
 };
 use crate::goal_verifier::{
     DeepSeekGoalVerifier, DeterministicGoalVerifier, GoalVerificationRequest, GoalVerifier,
+    GoalVerifierOutput,
 };
 use crate::hooks::HookContext;
 use crate::lifecycle::{
@@ -2418,6 +2419,8 @@ pub enum RuntimeHostError {
     WorkflowLaunchFailed { message: String },
     RuntimeStartFailed { message: String },
     ToolResultImagesReadFailed { message: String },
+    TerminalReadFailed { message: String },
+    TerminalStopFailed { message: String },
     ThreadActorPanicked { thread_id: String, message: String },
     ThreadShutdownTimedOut { thread_id: String },
     SupervisorPanicked,
@@ -2453,6 +2456,12 @@ impl fmt::Display for RuntimeHostError {
             Self::ToolResultImagesReadFailed { message } => {
                 write!(formatter, "failed to read tool result images: {message}")
             }
+            Self::TerminalReadFailed { message } => {
+                write!(formatter, "could not read background commands: {message}")
+            }
+            Self::TerminalStopFailed { message } => {
+                write!(formatter, "could not stop the command: {message}")
+            }
             Self::ThreadActorPanicked { thread_id, message } => {
                 write!(
                     formatter,
@@ -2468,6 +2477,12 @@ impl fmt::Display for RuntimeHostError {
 }
 
 impl std::error::Error for RuntimeHostError {}
+
+fn terminal_read_failed(error: io::Error) -> RuntimeHostError {
+    RuntimeHostError::TerminalReadFailed {
+        message: error.to_string(),
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InterruptOperationResult {
@@ -3439,6 +3454,10 @@ impl fmt::Debug for OperationHandle {
 #[derive(Clone)]
 pub struct RuntimeThreadHandle {
     alarms: Option<Arc<AlarmStore>>,
+    /// The thread's extensions, so background commands can be read without
+    /// going through the actor. Set when the actor starts. Weak, so a handle
+    /// never keeps the thread's commands running after the thread ends.
+    thread_extensions: Option<std::sync::Weak<crate::extension::ExtensionData>>,
     schedules: Option<Arc<ScheduleStore>>,
     delivery_feed: Option<Arc<DeliveryFeed>>,
     thread_id: String,
@@ -3937,9 +3956,19 @@ impl RuntimeThreadHandle {
     /// only when a typed handler is configured; otherwise interactions remain
     /// unavailable and the existing fail-closed/ApprovalRequired behavior wins.
     pub fn attach_headless_surface(&self, interactive: bool) -> io::Result<HeadlessSurfaceSession> {
-        let surface = self
-            .headless_surface()
-            .ok_or_else(|| io::Error::other("headless runtime surface is unavailable"))?;
+        let surface = self.headless_surface().ok_or_else(|| match self.session_id() {
+            Some(id) if uuid::Uuid::parse_str(id).is_err() => io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "cannot resume session {id:?} because its ID is not a UUID. Use `{} exec --fork <session-id>` with that ID to continue a copy of the conversation.",
+                    orca_core::brand::launched_command_name(),
+                ),
+            ),
+            Some(id) => io::Error::other(format!(
+                "could not attach the headless runtime surface for session {id:?}"
+            )),
+            None => io::Error::other("could not attach the headless runtime surface for this run"),
+        })?;
         let mut requested_capabilities = BTreeSet::from([
             surface::SurfaceCapability::ReadSnapshot,
             surface::SurfaceCapability::SubmitOperation,
@@ -4334,6 +4363,61 @@ impl RuntimeThreadHandle {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.try_send(ThreadCommand::ReadSnapshot { reply: reply_tx })?;
         receive_reply(reply_rx, "runtime thread")?
+    }
+
+    /// The thread's terminal service, if a command has started one and the
+    /// thread is still running. Reading never starts one.
+    fn terminal_service(&self) -> Option<Arc<crate::terminal_service::TerminalService>> {
+        self.thread_extensions
+            .as_ref()?
+            .upgrade()?
+            .get::<crate::terminal_service::TerminalService>()
+    }
+
+    /// The commands that outlived their `bash` call, running or ended, while
+    /// the thread keeps them.
+    pub fn terminal_tasks(
+        &self,
+    ) -> Result<Vec<crate::terminal_view::TerminalTaskView>, RuntimeHostError> {
+        let Some(service) = self.terminal_service() else {
+            return Ok(Vec::new());
+        };
+        service
+            .background_tasks()
+            .map(|tasks| tasks.into_iter().map(Into::into).collect())
+            .map_err(terminal_read_failed)
+    }
+
+    /// One page of a background command's output at `offset`. `None` when the
+    /// command is unknown or its output is no longer kept.
+    pub fn read_terminal_output(
+        &self,
+        task_id: &str,
+        offset: usize,
+        max_bytes: usize,
+    ) -> Result<Option<crate::terminal_view::TerminalOutputPage>, RuntimeHostError> {
+        let Some(service) = self.terminal_service() else {
+            return Ok(None);
+        };
+        service
+            .read_page(task_id, offset, max_bytes)
+            .map(|page| page.map(Into::into))
+            .map_err(terminal_read_failed)
+    }
+
+    /// Stops a running background command. `false` when it had already ended
+    /// or is unknown.
+    pub fn stop_terminal_task(&self, task_id: &str) -> Result<bool, RuntimeHostError> {
+        let Some(service) = self.terminal_service() else {
+            return Ok(false);
+        };
+        match service.stop_for_user(task_id) {
+            Ok(stopped) => Ok(stopped),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(RuntimeHostError::TerminalStopFailed {
+                message: error.to_string(),
+            }),
+        }
     }
 
     /// The images of tool call `tool_call_id`: from the live conversation when it still
@@ -6356,7 +6440,7 @@ async fn run_host_supervisor(
                     && let Some(actor) = actors.remove(&thread_id)
                     && let Err(error) = actor.join.await
                 {
-                    eprintln!("orca: runtime actor {thread_id} panicked during reap: {error}");
+                    eprintln!("risso: runtime actor {thread_id} panicked during reap: {error}");
                 }
                 continue;
             }
@@ -6542,6 +6626,7 @@ async fn run_host_supervisor(
                 );
                 thread.thread_extensions().insert(Arc::clone(&mcp_startup));
                 let handle = RuntimeThreadHandle {
+                    thread_extensions: None,
                     alarms: None,
                     schedules: None,
                     delivery_feed: None,
@@ -9295,7 +9380,7 @@ fn mirror_recovered_typed_provider_outcome(
         }
     };
     if let Err(error) = result {
-        eprintln!("orca: recovered typed provider outcome could not refresh task mirror: {error}");
+        eprintln!("risso: recovered typed provider outcome could not refresh task mirror: {error}");
     }
 }
 
@@ -9680,7 +9765,7 @@ fn reconcile_main_session_task_mirror(task_registry: &TaskRegistry, task: &surfa
             .reconcile_main_session_backgrounded(task.task_id.as_str(), task.backgrounded)
         {
             eprintln!(
-                "orca: durable task ownership could not refresh legacy mirror during startup: {error}"
+                "risso: durable task ownership could not refresh legacy mirror during startup: {error}"
             );
         }
     }
@@ -9754,7 +9839,7 @@ fn reconcile_main_session_task_mirror(task_registry: &TaskRegistry, task: &surfa
     };
     if let Err(error) = result {
         eprintln!(
-            "orca: durable task state could not refresh legacy mirror during startup: {error}"
+            "risso: durable task state could not refresh legacy mirror during startup: {error}"
         );
     }
 }
@@ -9782,7 +9867,7 @@ fn reconcile_main_session_task_mirrors_on_start(
         ) && let Err(error) = task_registry.clear_typed_provider_outcome(task.task_id.as_str())
         {
             eprintln!(
-                "orca: stale typed provider outcome cleanup failed for {}: {error}",
+                "risso: stale typed provider outcome cleanup failed for {}: {error}",
                 task.task_id.as_str()
             );
         }
@@ -12204,7 +12289,7 @@ fn refresh_recovered_context_limit<L: surface::SurfaceCommitLedger>(
                 });
             }
             Err(error) => {
-                eprintln!("orca: failed to refresh the context limit: {error:?}");
+                eprintln!("risso: failed to refresh the context limit: {error:?}");
                 return Ok(());
             }
         }
@@ -13422,6 +13507,7 @@ struct GoalSurfaceFinalizationWork {
     terminal: surface::OperationTerminal,
     surface_usage: surface::UsageTotals,
     completed_turn: Option<CompletedTurnOutcome>,
+    goal_verification: Option<GoalVerifierOutput>,
     active_workflow: bool,
     last_model_response: Option<String>,
     config: RunConfig,
@@ -13487,7 +13573,7 @@ enum GoalSurfaceContinuationWorkerResult {
         work: GoalSurfaceContinuationWork,
         worker: GoalSurfaceWorkerResult,
     },
-    NoContinuation,
+    NoContinuation(Option<GoalVerifierOutput>),
     Prepared(PreparedGoalSurfaceContinuation),
 }
 
@@ -16570,6 +16656,82 @@ fn prepare_goal_admission_worker(
     Ok((work.runtime, mutation))
 }
 
+fn verify_goal_surface_intent(
+    control: &ActiveGoalControl,
+    outer_turn_id: &str,
+    intent: orca_core::goal_runtime::GoalUpdateIntent,
+    config: RunConfig,
+    cancel: CancelToken,
+    active_workflow: bool,
+    last_model_response: Option<String>,
+) -> Result<GoalVerifierOutput, RuntimeHostError> {
+    let record = control
+        .runtime
+        .read(&control.session_id)
+        .map_err(|error| RuntimeHostError::GoalControlFailed {
+            message: error.to_string(),
+        })?
+        .ok_or_else(|| RuntimeHostError::GoalControlFailed {
+            message: "Goal disappeared before terminal verification".to_string(),
+        })?;
+    let mut request = GoalVerificationRequest::new(record.objective, intent);
+    request.goal_state = record.state;
+    request.budget_remaining = record
+        .token_budget
+        .map(|budget| budget.saturating_sub(record.usage.charged_tokens()));
+    request.active_workflow = active_workflow;
+    request.last_model_response = last_model_response;
+    let verdict = if config.provider == orca_core::config::ProviderKind::DeepSeek {
+        DeepSeekGoalVerifier::new(
+            orca_provider::ProviderConfig {
+                api_key: config.api_key,
+                base_url: config.base_url,
+                model: config.model.as_option(),
+                reasoning_effort: config.reasoning_effort,
+                tools_override: Some(Vec::new()),
+                mcp_registry: None,
+                external_tools: Vec::new(),
+                max_output_tokens: None,
+            },
+            cancel,
+        )
+        .with_context(&control.session_id, record.goal_id.as_str(), outer_turn_id)
+        .verify(&request)
+    } else {
+        DeterministicGoalVerifier.verify(&request)
+    };
+    Ok(verdict.unwrap_or_else(|error| GoalVerifierOutput {
+        result: orca_core::goal_runtime::GoalVerificationResult::Indeterminate {
+            message: error.to_string(),
+        },
+        usage: Default::default(),
+        failure: Some(error.failure()),
+        provider_retried: false,
+        parse_error: None,
+    }))
+}
+
+fn core_goal_turn_usage(usage: &surface::UsageTotals) -> orca_core::goal_runtime::GoalUsage {
+    orca_core::goal_runtime::GoalUsage {
+        charged_input_tokens: i64::try_from(usage.input_tokens).unwrap_or(i64::MAX),
+        output_tokens: i64::try_from(usage.output_tokens).unwrap_or(i64::MAX),
+        cache_tokens: i64::try_from(usage.cache_tokens).unwrap_or(i64::MAX),
+        cost_micros: i64::try_from(usage.estimated_cost_usd_micros).unwrap_or(i64::MAX),
+        ..Default::default()
+    }
+}
+
+fn surface_goal_usage(usage: orca_core::goal_runtime::GoalUsage) -> surface::GoalUsage {
+    surface::GoalUsage {
+        charged_input_tokens: usage.charged_input_tokens,
+        output_tokens: usage.output_tokens,
+        cache_tokens: usage.cache_tokens,
+        verifier_tokens: usage.verifier_tokens,
+        cost_micros: usage.cost_micros,
+        elapsed_seconds: usage.elapsed_seconds,
+    }
+}
+
 fn prepare_goal_surface_finalization_worker(
     work: GoalSurfaceFinalizationWork,
 ) -> Result<GoalSurfaceFinalizationWorkerResult, RuntimeHostError> {
@@ -16600,6 +16762,7 @@ fn prepare_goal_surface_finalization_worker(
         terminal,
         surface_usage,
         completed_turn,
+        goal_verification,
         active_workflow,
         last_model_response,
         config,
@@ -16643,14 +16806,7 @@ fn prepare_goal_surface_finalization_worker(
         } => surface::GoalOuterTurnStatus::ApprovalRequired,
         _ => surface::GoalOuterTurnStatus::Failed,
     };
-    let mut goal_usage = surface::GoalUsage {
-        charged_input_tokens: i64::try_from(surface_usage.input_tokens).unwrap_or(i64::MAX),
-        output_tokens: i64::try_from(surface_usage.output_tokens).unwrap_or(i64::MAX),
-        cache_tokens: i64::try_from(surface_usage.cache_tokens).unwrap_or(i64::MAX),
-        verifier_tokens: 0,
-        cost_micros: i64::try_from(surface_usage.estimated_cost_usd_micros).unwrap_or(i64::MAX),
-        elapsed_seconds: 0,
-    };
+    let core_usage = core_goal_turn_usage(&surface_usage);
     let mut verification_patch = None;
     let fallback_progress = GoalSurfaceTurnProgress {
         tool_count: 0,
@@ -16659,7 +16815,7 @@ fn prepare_goal_surface_finalization_worker(
             crate::goal_tracker::NO_SUBSTANTIVE_PROGRESS_GAP_FINGERPRINT.to_string(),
         ),
     };
-    let (next_action, selected_goal_state, decision_message, turn_progress) = if matches!(
+    let (next_action, selected_goal_state, decision_message, turn_progress, goal_usage) = if matches!(
         terminal,
         surface::OperationTerminal::Succeeded { .. }
             | surface::OperationTerminal::BudgetExhausted { .. }
@@ -16669,93 +16825,40 @@ fn prepare_goal_surface_finalization_worker(
                 message: "typed Goal finalization lost its completed turn outcome".to_string(),
             })?
             .goal_status();
-        let core_usage = orca_core::goal_runtime::GoalUsage {
-            charged_input_tokens: goal_usage.charged_input_tokens,
-            output_tokens: goal_usage.output_tokens,
-            cache_tokens: goal_usage.cache_tokens,
-            verifier_tokens: goal_usage.verifier_tokens,
-            cost_micros: goal_usage.cost_micros,
-            elapsed_seconds: goal_usage.elapsed_seconds,
+        let preview = |usage, verification| {
+            control
+                .runtime
+                .preview_outer_turn_for_surface(
+                    &control.session_id,
+                    core_status,
+                    usage,
+                    verification,
+                )
+                .map_err(|error| RuntimeHostError::GoalControlFailed {
+                    message: error.to_string(),
+                })
         };
-        let preview = control
-            .runtime
-            .preview_outer_turn_for_surface(
-                &control.session_id,
-                core_status,
-                core_usage.clone(),
-                None,
-            )
-            .map_err(|error| RuntimeHostError::GoalControlFailed {
-                message: error.to_string(),
-            })?;
-        let decided =
-            if let orca_core::goal_runtime::GoalNextAction::Verify { intent } = &preview.action {
-                let record = control
-                    .runtime
-                    .read(&control.session_id)
-                    .map_err(|error| RuntimeHostError::GoalControlFailed {
-                        message: error.to_string(),
-                    })?
-                    .ok_or_else(|| RuntimeHostError::GoalControlFailed {
-                        message: "Goal disappeared before terminal verification".to_string(),
-                    })?;
-                let mut request = GoalVerificationRequest::new(record.objective, intent.clone());
-                request.goal_state = record.state;
-                request.budget_remaining = record
-                    .token_budget
-                    .map(|budget| budget.saturating_sub(record.usage.charged_tokens()));
-                request.active_workflow = active_workflow;
-                request.last_model_response = last_model_response;
-                let verifier: Box<dyn GoalVerifier> =
-                    if config.provider == orca_core::config::ProviderKind::DeepSeek {
-                        Box::new(DeepSeekGoalVerifier::new(
-                            orca_provider::ProviderConfig {
-                                api_key: config.api_key,
-                                base_url: config.base_url,
-                                model: config.model.as_option(),
-                                reasoning_effort: config.reasoning_effort,
-                                tools_override: Some(Vec::new()),
-                                mcp_registry: None,
-                                external_tools: Vec::new(),
-                                max_output_tokens: None,
-                            },
-                            cancel,
-                        ))
-                    } else {
-                        Box::new(DeterministicGoalVerifier)
-                    };
-                let verification = match verifier.verify(&request) {
-                    Ok(output) => {
-                        goal_usage.verifier_tokens = goal_usage
-                            .verifier_tokens
-                            .saturating_add(output.usage.verifier_tokens);
-                        goal_usage.cost_micros = goal_usage
-                            .cost_micros
-                            .saturating_add(output.usage.cost_micros);
-                        goal_usage.elapsed_seconds = goal_usage
-                            .elapsed_seconds
-                            .saturating_add(output.usage.elapsed_seconds);
-                        output.result
-                    }
-                    Err(error) => orca_core::goal_runtime::GoalVerificationResult::Indeterminate {
-                        message: error.to_string(),
-                    },
-                };
-                verification_patch = Some(surface_goal_verification(&verification)?);
-                control
-                    .runtime
-                    .preview_outer_turn_for_surface(
-                        &control.session_id,
-                        core_status,
-                        core_usage,
-                        Some(verification),
-                    )
-                    .map_err(|error| RuntimeHostError::GoalControlFailed {
-                        message: error.to_string(),
-                    })?
+        let decided = if let Some(verification) = goal_verification {
+            verification_patch = Some(surface_goal_verification(&verification.result)?);
+            preview(core_usage, Some(verification))?
+        } else {
+            let pending = preview(core_usage.clone(), None)?;
+            if let orca_core::goal_runtime::GoalNextAction::Verify { intent } = pending.action {
+                let verification = verify_goal_surface_intent(
+                    &control,
+                    identity.goal_outer_turn_id.as_str(),
+                    intent,
+                    config,
+                    cancel,
+                    active_workflow,
+                    last_model_response,
+                )?;
+                verification_patch = Some(surface_goal_verification(&verification.result)?);
+                preview(core_usage, Some(verification))?
             } else {
-                preview
-            };
+                pending
+            }
+        };
         let action = match decided.action {
             orca_core::goal_runtime::GoalNextAction::Complete { evidence } => (
                 surface::GoalOuterTurnNextAction::Complete,
@@ -16787,13 +16890,24 @@ fn prepare_goal_surface_finalization_worker(
                 default_pause_message.to_string(),
             ),
         };
-        (action.0, action.1, action.2, decided.progress)
+        (
+            action.0,
+            action.1,
+            action.2,
+            decided.progress,
+            surface_goal_usage(decided.usage),
+        )
     } else {
+        let mut fallback_usage = core_usage;
+        if let Some(verification) = goal_verification.as_ref() {
+            fallback_usage.saturating_add_assign(&verification.usage);
+        }
         (
             surface::GoalOuterTurnNextAction::Pause,
             default_paused_state.clone(),
             default_pause_message.to_string(),
             fallback_progress,
+            surface_goal_usage(fallback_usage),
         )
     };
     let stop_binding = match &terminal {
@@ -16976,22 +17090,7 @@ fn prepare_goal_surface_continuation_worker(
         .ok_or_else(|| RuntimeHostError::GoalControlFailed {
             message: "typed Goal continuation lacks its predecessor identity".to_string(),
         })?;
-    let mut goal_usage = surface::GoalUsage {
-        charged_input_tokens: i64::try_from(surface_usage.input_tokens).unwrap_or(i64::MAX),
-        output_tokens: i64::try_from(surface_usage.output_tokens).unwrap_or(i64::MAX),
-        cache_tokens: i64::try_from(surface_usage.cache_tokens).unwrap_or(i64::MAX),
-        verifier_tokens: 0,
-        cost_micros: i64::try_from(surface_usage.estimated_cost_usd_micros).unwrap_or(i64::MAX),
-        elapsed_seconds: 0,
-    };
-    let core_usage = orca_core::goal_runtime::GoalUsage {
-        charged_input_tokens: goal_usage.charged_input_tokens,
-        output_tokens: goal_usage.output_tokens,
-        cache_tokens: goal_usage.cache_tokens,
-        verifier_tokens: 0,
-        cost_micros: goal_usage.cost_micros,
-        elapsed_seconds: 0,
-    };
+    let core_usage = core_goal_turn_usage(&surface_usage);
     let preview = control
         .runtime
         .preview_outer_turn_for_surface(
@@ -17003,75 +17102,32 @@ fn prepare_goal_surface_continuation_worker(
         .map_err(|error| RuntimeHostError::GoalControlFailed {
             message: error.to_string(),
         })?;
-    let mut verification_patch = None;
-    let decided =
-        if let orca_core::goal_runtime::GoalNextAction::Verify { intent } = &preview.action {
-            let record = control
-                .runtime
-                .read(&control.session_id)
-                .map_err(|error| RuntimeHostError::GoalControlFailed {
-                    message: error.to_string(),
-                })?
-                .ok_or_else(|| RuntimeHostError::GoalControlFailed {
-                    message: "Goal disappeared before continuation verification".to_string(),
-                })?;
-            let mut request = GoalVerificationRequest::new(record.objective, intent.clone());
-            request.goal_state = record.state;
-            request.budget_remaining = record
-                .token_budget
-                .map(|budget| budget.saturating_sub(record.usage.charged_tokens()));
-            request.active_workflow = active_workflow;
-            request.last_model_response = last_model_response;
-            let verifier: Box<dyn GoalVerifier> =
-                if config.provider == orca_core::config::ProviderKind::DeepSeek {
-                    Box::new(DeepSeekGoalVerifier::new(
-                        orca_provider::ProviderConfig {
-                            api_key: config.api_key,
-                            base_url: config.base_url,
-                            model: config.model.as_option(),
-                            reasoning_effort: config.reasoning_effort,
-                            tools_override: Some(Vec::new()),
-                            mcp_registry: None,
-                            external_tools: Vec::new(),
-                            max_output_tokens: None,
-                        },
-                        cancel,
-                    ))
-                } else {
-                    Box::new(DeterministicGoalVerifier)
-                };
-            let verification = match verifier.verify(&request) {
-                Ok(output) => {
-                    goal_usage.verifier_tokens = goal_usage
-                        .verifier_tokens
-                        .saturating_add(output.usage.verifier_tokens);
-                    goal_usage.cost_micros = goal_usage
-                        .cost_micros
-                        .saturating_add(output.usage.cost_micros);
-                    goal_usage.elapsed_seconds = goal_usage
-                        .elapsed_seconds
-                        .saturating_add(output.usage.elapsed_seconds);
-                    output.result
-                }
-                Err(error) => orca_core::goal_runtime::GoalVerificationResult::Indeterminate {
-                    message: error.to_string(),
-                },
-            };
-            verification_patch = Some(surface_goal_verification(&verification)?);
-            control
+    let (decided, verification) = match preview.action {
+        orca_core::goal_runtime::GoalNextAction::Verify { intent } => {
+            let verification = verify_goal_surface_intent(
+                &control,
+                predecessor.goal_outer_turn_id.as_str(),
+                intent,
+                config,
+                cancel,
+                active_workflow,
+                last_model_response,
+            )?;
+            let decided = control
                 .runtime
                 .preview_outer_turn_for_surface(
                     &control.session_id,
                     completed_turn.goal_status(),
                     core_usage,
-                    Some(verification),
+                    Some(verification.clone()),
                 )
                 .map_err(|error| RuntimeHostError::GoalControlFailed {
                     message: error.to_string(),
-                })?
-        } else {
-            preview
-        };
+                })?;
+            (decided, Some(verification))
+        }
+        _ => (preview, None),
+    };
     let reason = match &decided.action {
         orca_core::goal_runtime::GoalNextAction::Continue {
             reason: orca_core::goal_runtime::GoalContinuationReason::Progress,
@@ -17079,8 +17135,17 @@ fn prepare_goal_surface_continuation_worker(
         orca_core::goal_runtime::GoalNextAction::Continue {
             reason: orca_core::goal_runtime::GoalContinuationReason::GapFeedback,
         } => surface::GoalContinuationAdmitReason::GapFeedback,
-        _ => return Ok(GoalSurfaceContinuationWorkerResult::NoContinuation),
+        _ => {
+            return Ok(GoalSurfaceContinuationWorkerResult::NoContinuation(
+                verification,
+            ));
+        }
     };
+    let verification_patch = verification
+        .as_ref()
+        .map(|output| surface_goal_verification(&output.result))
+        .transpose()?;
+    let goal_usage = surface_goal_usage(decided.usage);
     let record = control
         .runtime
         .read(&control.session_id)
@@ -17992,6 +18057,7 @@ impl ThreadActor {
         #[cfg(test)] ephemeral_close_commit_failures: usize,
     ) -> Self {
         let prompt_queue_path = thread.session().surface_commit_path();
+        handle.thread_extensions = Some(Arc::downgrade(&thread.thread_extensions_handle()));
         if config.alarms.interactive && handle.parent_thread_id.is_none() {
             let store = AlarmStore::restore(prompt_queue_path.as_deref());
             thread.thread_extensions().insert(Arc::clone(&store));
@@ -18005,7 +18071,7 @@ impl ThreadActor {
             if let Err(error) = store.recompute_at_rules(&chrono::Local)
                 && error != ScheduleError::ReadOnly
             {
-                eprintln!("orca: failed to recompute restored schedules: {error}");
+                eprintln!("risso: failed to recompute restored schedules: {error}");
             }
             thread.thread_extensions().insert(Arc::clone(&store));
             handle.schedules = Some(store);
@@ -18024,7 +18090,7 @@ impl ThreadActor {
             .map(crate::thread_store::read_prompt_queue_snapshot)
             .transpose()
             .unwrap_or_else(|error| {
-                eprintln!("orca: failed to restore prompt queue: {error}");
+                eprintln!("risso: failed to restore prompt queue: {error}");
                 None
             })
             .unwrap_or_default();
@@ -18050,7 +18116,7 @@ impl ThreadActor {
             && let Some(path) = prompt_queue_path.as_deref()
             && let Err(error) = crate::thread_store::write_prompt_queue_snapshot(path, &recovered)
         {
-            eprintln!("orca: failed to persist recovered prompt queue: {error}");
+            eprintln!("risso: failed to persist recovered prompt queue: {error}");
         }
         // The thread's terminal services leave how commands that outlived
         // their calls ended here, for the actor to show on the typed surface.
@@ -18423,7 +18489,7 @@ impl ThreadActor {
         match self.start_runtime_turn_on_surface(prompt, &[], started.clone()) {
             Ok(_) => return,
             Err(error) if follows_surface => {
-                eprintln!("orca: {failure}: {error:?}");
+                eprintln!("risso: {failure}: {error:?}");
                 return;
             }
             Err(_) => {}
@@ -18441,7 +18507,7 @@ impl ThreadActor {
         match receive_reply(reply_rx, "background results turn start") {
             Ok(Ok(_)) => {}
             Ok(Err(error)) | Err(error) => {
-                eprintln!("orca: {failure}: {error}");
+                eprintln!("risso: {failure}: {error}");
             }
         }
     }
@@ -18523,7 +18589,7 @@ impl ThreadActor {
                 chrono::Utc::now().timestamp_millis(),
             );
             if let Err(error) = self.persist_prompt_queue(&snapshot) {
-                eprintln!("orca: could not persist the agent's closed prompt queue: {error}");
+                eprintln!("risso: could not persist the agent's closed prompt queue: {error}");
             }
             self.handle.prompt_queue_updates.send_replace(snapshot);
             let _ = gate.close.send(TaskQueueClosed {
@@ -18673,7 +18739,7 @@ impl ThreadActor {
                     self.fail_task_prompt_queue(error.to_string());
                 } else {
                     self.pause_prompt_queue_for_boundary();
-                    eprintln!("orca: queued prompt mention expansion failed: {error}");
+                    eprintln!("risso: queued prompt mention expansion failed: {error}");
                 }
                 return;
             }
@@ -18752,7 +18818,7 @@ impl ThreadActor {
             self.fail_task_prompt_queue(message);
         } else {
             self.pause_prompt_queue_for_boundary();
-            eprintln!("orca: queued prompt {boundary} failed: {message}");
+            eprintln!("risso: queued prompt {boundary} failed: {message}");
         }
     }
 
@@ -19083,12 +19149,12 @@ impl ThreadActor {
                             active.generation.cancel.cancel();
                         } else {
                             eprintln!(
-                                "orca: goal pause settled after its active operation disappeared"
+                                "risso: goal pause settled after its active operation disappeared"
                             );
                         }
                     } else {
                         eprintln!(
-                            "orca: ignored stale or duplicate goal pause settlement for {operation_id:?}"
+                            "risso: ignored stale or duplicate goal pause settlement for {operation_id:?}"
                         );
                     }
                 }
@@ -19101,7 +19167,7 @@ impl ThreadActor {
                         Self::settle_goal_pause_replies(active, Some(&error));
                     } else {
                         eprintln!(
-                            "orca: goal pause failed after its active operation disappeared: {error}"
+                            "risso: goal pause failed after its active operation disappeared: {error}"
                         );
                     }
                 }
@@ -19169,7 +19235,7 @@ impl ThreadActor {
                 .map(|binding| (binding.task_id.clone(), binding))
                 .collect::<std::collections::HashMap<_, _>>(),
             Err(error) => {
-                eprintln!("orca: detached subagent binding scan failed: {error}");
+                eprintln!("risso: detached subagent binding scan failed: {error}");
                 std::collections::HashMap::new()
             }
         };
@@ -19257,7 +19323,7 @@ impl ThreadActor {
         let bindings = match task_registry.detached_subagent_bindings() {
             Ok(bindings) => bindings,
             Err(error) => {
-                eprintln!("orca: detached subagent binding scan failed: {error}");
+                eprintln!("risso: detached subagent binding scan failed: {error}");
                 return;
             }
         };
@@ -19692,7 +19758,7 @@ impl ThreadActor {
                         && !active.generation.user_interrupted
                         && let Err(error) = self.interrupt_current_generation(&mut active, None, false)
                     {
-                        eprintln!("orca: could not cancel the agent's active operation: {error}");
+                        eprintln!("risso: could not cancel the agent's active operation: {error}");
                     }
                     self.drain_subagent_relays_for_active(&mut active);
                     self.drain_detached_permission_requests(Some(&active));
@@ -20051,7 +20117,7 @@ impl ThreadActor {
                                 )
                                 .await;
                             if let Err(error) = finish_result {
-                                eprintln!("orca: operation finalization failed: {error}");
+                                eprintln!("risso: operation finalization failed: {error}");
                                 std::future::pending::<()>().await;
                             }
                             break;
@@ -20060,7 +20126,7 @@ impl ThreadActor {
                 }
                 result = &mut active.generation.join, if !goal_blocking_in_flight => {
                     if let Err(error) = self.finish_generation(active, result, true) {
-                        eprintln!("orca: operation finalization failed: {error}");
+                        eprintln!("risso: operation finalization failed: {error}");
                         self.operation_recovery.terminal_blocked = Some(error.to_string());
                     }
                 }
@@ -20999,7 +21065,7 @@ impl ThreadActor {
                 if let Some(reply) = reply {
                     let _ = reply.send(result);
                 } else if let Err(error) = result {
-                    eprintln!("orca: provider stream semantic commit failed while idle: {error}");
+                    eprintln!("risso: provider stream semantic commit failed while idle: {error}");
                 }
             }
             ThreadCommand::SurfaceCommitToolResults { reply, .. } => {
@@ -22756,7 +22822,7 @@ impl ThreadActor {
                         .coordinator
                         .commit_actor_generation_interrupt_batch(fence.clone(), &interrupt_batch)
                         .map_err(|error| {
-                            eprintln!("orca: test interrupt commit failed: {error:?}");
+                            eprintln!("risso: test interrupt commit failed: {error:?}");
                             surface::SurfaceClientCommandError::RuntimeUnavailable
                         })?;
                     let batch = self.surface_operation_batch(
@@ -22779,7 +22845,7 @@ impl ThreadActor {
                         .coordinator
                         .commit_live_generation_suspend_batch(fence, &batch)
                         .map_err(|error| {
-                            eprintln!("orca: test suspension commit failed: {error:?}");
+                            eprintln!("risso: test suspension commit failed: {error:?}");
                             surface::SurfaceClientCommandError::RuntimeUnavailable
                         })?;
                     active.surface_operation = None;
@@ -23328,7 +23394,7 @@ impl ThreadActor {
         };
         let operation = follow.operation.clone();
         if let Err(error) = self.interrupt_current_generation(active, Some(&operation), true) {
-            eprintln!("orca: cannot interrupt gapped follow: {error}");
+            eprintln!("risso: cannot interrupt gapped follow: {error}");
         }
         true
     }
@@ -23390,13 +23456,13 @@ impl ThreadActor {
         active.generation.cancel.cancel();
         let root_task_id = active.root_task_id.clone();
         if let Err(error) = active.task_registry.signal_stop_tree(&root_task_id) {
-            eprintln!("orca: failed to signal foreground task tree cancellation: {error}");
+            eprintln!("risso: failed to signal foreground task tree cancellation: {error}");
             return;
         }
         let task_registry = active.task_registry.clone();
         tokio::task::spawn_blocking(move || {
             if let Err(error) = task_registry.request_stop_tree(&root_task_id) {
-                eprintln!("orca: failed to stop foreground task tree: {error}");
+                eprintln!("risso: failed to stop foreground task tree: {error}");
             }
         });
     }
@@ -23586,7 +23652,7 @@ impl ThreadActor {
     ) -> Result<(), RuntimeHostError> {
         if let Err(error) = pending.writer.finish_generation(true) {
             eprintln!(
-                "orca: typed background transfer writer failed after durable handoff: {error}"
+                "risso: typed background transfer writer failed after durable handoff: {error}"
             );
         }
         self.usage_ledger.add(pending.usage_delta);
@@ -23970,7 +24036,7 @@ impl ThreadActor {
                             move |actor, settlement| {
                                 if let Err(error) = settlement {
                                     eprintln!(
-                                        "orca: failed to settle a lost Goal outer turn: {error}"
+                                        "risso: failed to settle a lost Goal outer turn: {error}"
                                     );
                                 }
                                 if let Err(error) = actor.finish_generation_inner(
@@ -24441,6 +24507,7 @@ impl ThreadActor {
                 surface_usage,
                 completed_turn,
                 None,
+                None,
             ) {
                 Ok(Some(terminal)) => {
                     if matches!(outcome, OperationOutcome::Completed(RunStatus::Success))
@@ -24736,7 +24803,7 @@ impl ThreadActor {
                         pause_reason,
                         message,
                     ) {
-                        eprintln!("orca: failed to dispatch rejected Goal pause: {error}");
+                        eprintln!("risso: failed to dispatch rejected Goal pause: {error}");
                         self.operation_recovery.terminal_blocked = Some(error.to_string());
                     }
                     return;
@@ -24780,7 +24847,7 @@ impl ThreadActor {
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        eprintln!("orca: rejected Goal pause settlement failed: {error}");
+                        eprintln!("risso: rejected Goal pause settlement failed: {error}");
                         result.outcome = GenerationTaskOutcome::ExecutionFailed {
                             kind: io::ErrorKind::Other,
                             message: error.to_string(),
@@ -32423,6 +32490,10 @@ mod tests {
                     .arg("--test-threads=1")
                     .env(SUSPENDED_OPERATION_RECOVERY_CHILD_ENV, phase)
                     .env("ORCA_HOME", home.path())
+                    .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+                    .env_remove("RISSO_HOME")
+                    .env_remove("RISSO_INVOKED_AS")
+                    .env_remove("RISSO_NPM_BRIDGE")
                     .status()
                     .expect("start suspended-operation recovery child");
                 assert!(
@@ -32810,6 +32881,10 @@ mod tests {
                 .arg("--test-threads=1")
                 .env(BACKGROUND_PROVIDER_RECOVERY_CHILD_ENV, phase)
                 .env("ORCA_HOME", home.path())
+                .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+                .env_remove("RISSO_HOME")
+                .env_remove("RISSO_INVOKED_AS")
+                .env_remove("RISSO_NPM_BRIDGE")
                 .status()
                 .expect("start provider recovery child");
             assert!(
@@ -32948,27 +33023,32 @@ mod tests {
             TaskStatus::ApprovalRequired
         };
         release.release();
-        let outcome = wait_for_durable_provider_task_outcome(&thread, &task_id, expected_status);
-        if mode == "cancelled-ready" {
-            assert_eq!(
-                outcome
-                    .response
-                    .unwrap()
-                    .response
-                    .assistant_content
-                    .as_deref(),
-                Some(RELEASE_MARKER_REPLY_COMPLETE),
-            );
-            let cancelled = committed_surface_value(
-                attachment
-                    .client
-                    .cancel_operation(surface_request_id(), reserved.operation_id.clone())
-                    .expect("cancel ready durable provider outcome"),
-            );
-            assert!(matches!(
-                cancelled,
-                surface::CancelOperationOutput::Accepted { .. }
-            ));
+        // Resolved and denied approvals wait for the committed interaction below.
+        // Its publication consumes the raw outcome, which can disappear between polls.
+        if !matches!(mode, "approval-resolved" | "approval-denied") {
+            let outcome =
+                wait_for_durable_provider_task_outcome(&thread, &task_id, expected_status);
+            if mode == "cancelled-ready" {
+                assert_eq!(
+                    outcome
+                        .response
+                        .unwrap()
+                        .response
+                        .assistant_content
+                        .as_deref(),
+                    Some(RELEASE_MARKER_REPLY_COMPLETE),
+                );
+                let cancelled = committed_surface_value(
+                    attachment
+                        .client
+                        .cancel_operation(surface_request_id(), reserved.operation_id.clone())
+                        .expect("cancel ready durable provider outcome"),
+                );
+                assert!(matches!(
+                    cancelled,
+                    surface::CancelOperationOutput::Accepted { .. }
+                ));
+            }
         }
         #[cfg(unix)]
         if mode == "approval-mcp" {
@@ -33523,6 +33603,10 @@ mod tests {
                     .arg("--test-threads=1")
                     .env(DURABLE_PROVIDER_OUTCOME_RECOVERY_CHILD_ENV, &phase)
                     .env("ORCA_HOME", home.path())
+                    .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+                    .env_remove("RISSO_HOME")
+                    .env_remove("RISSO_INVOKED_AS")
+                    .env_remove("RISSO_NPM_BRIDGE")
                     .status()
                     .expect("start durable provider outcome recovery child");
                 assert!(
@@ -35382,6 +35466,7 @@ mod tests {
                 "foreground typed provider task",
             )
             .expect("start typed task foreground thread");
+        let release = ReleaseMarker(cwd.path().join("release-provider"));
         let surface = thread.surface();
         let attachment = fresh_surface_attachment_with_capabilities(
             &surface,
@@ -35402,11 +35487,12 @@ mod tests {
                     surface_request_id(),
                     surface_user_turn_intent(
                         &attachment.baseline.snapshot,
-                        "mock_stream_delay_ms 500 test_provider_completion_notify_delay_ms=1500",
+                        &format!("mock_stream_release_marker {}", release.0.display()),
                     ),
                 )
                 .expect("reserve typed task foreground operation"),
         );
+        let hold_notification = hold_provider_completion_notification(&reserved.operation_id);
         let admitted = committed_surface_value(
             attachment
                 .client
@@ -35423,6 +35509,7 @@ mod tests {
         else {
             panic!("typed task foreground operation was queued");
         };
+        wait_for_background_cancel_race_prefix(&surface, &first_generation);
         let _ = committed_surface_value(
             attachment
                 .client
@@ -35472,7 +35559,8 @@ mod tests {
                 .is_backgrounded,
             "registry visibility must follow the durable surface ownership commit"
         );
-        let delta_deadline = Instant::now() + Duration::from_secs(1);
+        release.release();
+        let delta_deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
         loop {
             let saw_foreground_delta = subscription.try_recv().is_some_and(|item| {
                 matches!(
@@ -35483,7 +35571,7 @@ mod tests {
                                 &event.event,
                                 surface::SurfaceEvent::Assistant(
                                     surface::AssistantPatch::Delta { text, .. }
-                                ) if text.as_str() == "Mock slow stream completed."
+                                ) if text.as_str() == "Mock release-marker stream completed."
                             )
                         })
                 )
@@ -35561,6 +35649,7 @@ mod tests {
             rebackgrounded_task.background_fence.as_ref() == Some(&background_fence),
             "task must recover the retained runtime background owner"
         );
+        drop(hold_notification);
         let wait_client = attachment.client.clone();
         let wait_operation_id = reserved.operation_id;
         let (wait_tx, wait_rx) = mpsc::sync_channel(1);
@@ -35587,7 +35676,7 @@ mod tests {
             matches!(
                 item,
                 surface::SurfaceItem::AssistantMessage { text, .. }
-                    if text.as_str().contains("Mock slow stream completed.")
+                    if text.as_str().contains("Mock release-marker stream completed.")
             )
         }));
         host.shutdown()
@@ -37364,7 +37453,7 @@ mod tests {
             .collect();
         assert!(
             told.iter().any(|content| content.contains(
-                "the person using Orca stopped this subagent from the Agents panel; it was not stopped by you and it did not fail. Do not start it again unless they ask."
+                "the person using Risso stopped this subagent from the Agents panel; it was not stopped by you and it did not fail. Do not start it again unless they ask."
             )),
             "{told:?}"
         );
@@ -38297,6 +38386,10 @@ mod tests {
                     ])
                     .env(PHASE, phase)
                     .env("ORCA_HOME", home.path())
+                    .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+                    .env_remove("RISSO_HOME")
+                    .env_remove("RISSO_INVOKED_AS")
+                    .env_remove("RISSO_NPM_BRIDGE")
                     .status()
                     .unwrap();
                 assert!(status.success(), "{phase} child: {status}");
@@ -38468,7 +38561,7 @@ mod tests {
         assert_eq!(
             record.result.as_deref(),
             Some(
-                "the person using Orca stopped this subagent from the Agents panel; it was not stopped by you and it did not fail. Do not start it again unless they ask."
+                "the person using Risso stopped this subagent from the Agents panel; it was not stopped by you and it did not fail. Do not start it again unless they ask."
             )
         );
 
@@ -42308,6 +42401,7 @@ mod tests {
             std::fs::create_dir(&cwd).unwrap();
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .current_dir(cwd)
+                .env_remove("ORCA_HOME")
                 .env(CHILD, "1")
                 .args([
                     "--exact",
@@ -42366,6 +42460,96 @@ mod tests {
                 .is_some_and(|error| error.contains("workspace path changed")),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn unchanged_surface_settings_do_not_rewrite_the_transcript() {
+        use orca_core::config::{ActivePermissionProfile, AdditionalWorkingDirectory};
+
+        let home = tempfile::tempdir().unwrap();
+        crate::history::with_test_orca_home(home.path(), |home| {
+            let mut writer =
+                crate::history::SessionWriter::start(home, "mock", None, "saved title").unwrap();
+            writer.enter_turn(TurnId::new());
+            writer
+                .append_message(&Message::user("saved message".into()))
+                .unwrap();
+            let id = writer.session_id().unwrap();
+            let path = writer.path().to_path_buf();
+            drop(writer);
+
+            let mut config = surface_test_config(home.to_path_buf(), HistoryMode::Record);
+            config.approval_mode = ApprovalMode::AutoEdit;
+            config.active_permission_profile = Some(ActivePermissionProfile {
+                id: "local-settings".into(),
+                extends: Some("workspace".into()),
+            });
+            config.runtime_workspace_roots = Some(vec![home.to_path_buf(), home.join("src")]);
+            config
+                .permission_rules
+                .rules
+                .push(orca_core::approval_rules::PermissionRule::new(
+                    "bash",
+                    "git status*",
+                    orca_core::approval_types::Decision::Allow,
+                ));
+            config.additional_working_directories = vec![AdditionalWorkingDirectory::new(
+                home.join("docs"),
+                "session",
+            )];
+            let mut settings = initial_surface_snapshot(
+                surface::SurfaceThreadId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap(),
+                surface::SurfaceIncarnation::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                    .unwrap(),
+                surface::ThreadOwnerEpoch::new(1),
+                surface::ThreadPersistence::RecordedCatalogued,
+                &config,
+                "saved title",
+                None,
+            )
+            .unwrap()
+            .settings
+            .effective;
+            settings.network_permissions.domains = vec![surface::SurfaceNetworkDomainPermission {
+                domain: surface::CanonicalDomainName::try_new("example.test").unwrap(),
+                access: surface::SurfaceNetworkDomainAccess::Deny,
+            }];
+
+            persist_surface_settings_metadata(&id, &settings).unwrap();
+            let meta = SessionStore::new().load_session(&id).unwrap().meta;
+            assert_eq!(meta.approval_mode, Some(config.approval_mode));
+            assert_eq!(
+                meta.active_permission_profile,
+                config.active_permission_profile
+            );
+            assert_eq!(
+                meta.runtime_workspace_roots,
+                config.runtime_workspace_roots.unwrap()
+            );
+            assert_eq!(meta.permission_rules, config.permission_rules);
+            assert_eq!(
+                meta.additional_working_directories,
+                config.additional_working_directories
+            );
+            assert_eq!(
+                meta.network_domain_permissions,
+                HashMap::from([(
+                    "example.test".into(),
+                    orca_core::config::PermissionProfileNetworkAccess::Deny
+                ),])
+            );
+
+            let before = fs::read(&path).unwrap();
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+                .unwrap();
+            let modified = file.metadata().unwrap().modified().unwrap();
+            drop(file);
+
+            persist_surface_settings_metadata(&id, &settings).unwrap();
+            assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+            assert_eq!(fs::read(&path).unwrap(), before);
+        });
     }
 
     #[test]
@@ -43225,6 +43409,10 @@ mod tests {
                 .arg("--test-threads=1")
                 .env(TERMINAL_FAILURE_CHILD_ENV, phase)
                 .env("ORCA_HOME", home.path())
+                .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+                .env_remove("RISSO_HOME")
+                .env_remove("RISSO_INVOKED_AS")
+                .env_remove("RISSO_NPM_BRIDGE")
                 .status()
                 .expect("start terminal append failure child");
             assert!(
@@ -43255,6 +43443,10 @@ mod tests {
                 .arg("--test-threads=1")
                 .env(PREPARED_TERMINAL_CHILD_ENV, phase)
                 .env("ORCA_HOME", home.path())
+                .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+                .env_remove("RISSO_HOME")
+                .env_remove("RISSO_INVOKED_AS")
+                .env_remove("RISSO_NPM_BRIDGE")
                 .status()
                 .expect("start prepared Terminal recovery child");
             assert!(
@@ -43280,6 +43472,10 @@ mod tests {
             .arg("--test-threads=1")
             .env(EMPTY_THREAD_OWNER_RECOVERY_CHILD_ENV, "1")
             .env("ORCA_HOME", home.path())
+            .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+            .env_remove("RISSO_HOME")
+            .env_remove("RISSO_INVOKED_AS")
+            .env_remove("RISSO_NPM_BRIDGE")
             .status()
             .expect("start empty thread owner recovery child");
         assert!(status.success(), "empty thread owner recovery child failed");
@@ -43382,6 +43578,10 @@ mod tests {
                 .arg("--test-threads=1")
                 .env(RESERVATION_TERMINAL_FAILURE_CHILD_ENV, phase)
                 .env("ORCA_HOME", home.path())
+                .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+                .env_remove("RISSO_HOME")
+                .env_remove("RISSO_INVOKED_AS")
+                .env_remove("RISSO_NPM_BRIDGE")
                 .status()
                 .expect("start reservation terminal failure child");
             assert!(
@@ -44837,6 +45037,10 @@ mod tests {
                 .arg("--test-threads=1")
                 .env(PREPARED_TERMINALIZATION_RESTART_CHILD_ENV, phase)
                 .env("ORCA_HOME", home.path())
+                .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+                .env_remove("RISSO_HOME")
+                .env_remove("RISSO_INVOKED_AS")
+                .env_remove("RISSO_NPM_BRIDGE")
                 .status()
                 .expect("start prepared terminalization restart child");
             assert!(
@@ -48468,6 +48672,344 @@ mod tests {
             .expect("shutdown resumed Goal runtime");
     }
 
+    #[derive(Default)]
+    struct GoalVerifierObserver(Mutex<Vec<orca_core::event_schema::EventEnvelope>>);
+
+    impl EventObserver for GoalVerifierObserver {
+        fn observe(&self, event: &orca_core::event_schema::EventEnvelope) -> io::Result<()> {
+            self.0.lock().unwrap().push(event.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn hosted_goal_rejected_verdict_is_charged_once_and_classified() {
+        use crate::goal_verifier::http_tests::{VerifierServer, reported_usage};
+
+        let _env = crate::history::lock_test_env();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let fixture: Value = serde_json::from_str(
+            include_str!("goal_verifier/rejected_replies.jsonl")
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        let server = VerifierServer::new(
+            fixture["content"].as_str().unwrap().into(),
+            reported_usage(13, 17, 5),
+        );
+        let host = RuntimeHost::start_with_executor(Arc::new(SurfaceGoalUpdateExecutor)).unwrap();
+        let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        config.provider = ProviderKind::DeepSeek;
+        config.api_key = Some("test-only".into());
+        config.base_url = Some(server.base_url.clone());
+        let thread = host
+            .start_thread(config, "hosted Goal verifier rejection")
+            .unwrap();
+        let session_id = thread.session_id().unwrap().to_string();
+        let runtime = thread.goal_runtime().unwrap();
+        runtime
+            .create(CreateGoalInput {
+                session_id: session_id.clone(),
+                objective: "verify usage and pause".into(),
+                token_budget: Some(1_000),
+                now: 1,
+            })
+            .unwrap();
+        let observer = Arc::new(GoalVerifierObserver::default());
+        let operation = thread
+            .start_turn(
+                HostedTurnRequest::new("complete through update_goal")
+                    .with_operation_kind(HostedOperationKind::GoalRun)
+                    .with_goal_tools(true)
+                    .with_goal_usage_tracking(true)
+                    .with_event_observer(observer.clone()),
+                io::sink(),
+            )
+            .unwrap();
+        let terminal = operation.wait_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+        assert_eq!(
+            terminal.outcome(),
+            &OperationOutcome::Completed(RunStatus::Success)
+        );
+        assert_eq!(server.requests().len(), 1);
+        let store = GoalStore::load_default().unwrap();
+        let record = store.get_by_session(&session_id).unwrap().unwrap();
+        let audit = store.audit_snapshot(&record.goal_id).unwrap();
+        assert_eq!(
+            record.usage.verifier_tokens, 30,
+            "the hosted path lost or duplicated rejected verifier usage"
+        );
+        assert_eq!(audit.verifier_tokens, 30);
+        assert_eq!(audit.usage_events, 2);
+        assert_eq!(audit.in_flight_runs, 0);
+        assert!(
+            matches!(&record.state, orca_core::goal_runtime::GoalState::Paused {
+            reason: orca_core::goal_runtime::GoalPauseReason::Infrastructure, message,
+        } if message == "The goal verifier did not return a usable verdict. Review the goal and resume it to try again.")
+        );
+        let events = observer.0.lock().unwrap();
+        let verification = events
+            .iter()
+            .filter(|event| {
+                event.event_type == orca_core::event_schema::EventType::GoalVerificationCompleted
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(verification.len(), 1);
+        assert_eq!(
+            verification[0].payload["failure"], "invalid_reply",
+            "the live audit must distinguish an invalid reply from a valid indeterminate verdict"
+        );
+        assert_eq!(
+            verification[0].payload["result"]["outcome"],
+            "indeterminate"
+        );
+        let diagnostic: Value = serde_json::from_slice(
+            &fs::read(home.path().join("goal-verifier-rejected-reply.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(diagnostic["session_id"], session_id);
+        assert_eq!(diagnostic["goal_id"], record.goal_id.as_str());
+        assert_eq!(
+            diagnostic["outer_turn_id"],
+            verification[0].payload["outer_turn_id"]
+        );
+        assert!(events.iter().any(|event| event.event_type
+            == orca_core::event_schema::EventType::GoalTransitioned
+            && event.payload["reason_code"] == "verification_paused"));
+        drop(events);
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn surface_goal_records_invalid_verifier_usage_once_before_pausing() {
+        use crate::goal_verifier::http_tests::{VerifierServer, reported_usage};
+
+        let _env = crate::history::lock_test_env();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let server = VerifierServer::new(
+            "The verdict is unavailable.".into(),
+            reported_usage(13, 17, 5),
+        );
+        let host = RuntimeHost::start_with_executor(Arc::new(SurfaceGoalUpdateExecutor)).unwrap();
+        let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        config.provider = ProviderKind::DeepSeek;
+        config.api_key = Some("test-only".into());
+        config.base_url = Some(server.base_url.clone());
+        let thread = host
+            .start_thread(config, "surface Goal verifier rejection")
+            .unwrap();
+        let handle = thread.surface();
+        let attachment = fresh_surface_attachment_with_capabilities(
+            &handle,
+            BTreeSet::from([
+                surface::SurfaceCapability::ReadSnapshot,
+                surface::SurfaceCapability::SubmitOperation,
+                surface::SurfaceCapability::ControlBoundOperation,
+                surface::SurfaceCapability::ManageGoal,
+            ]),
+        );
+        let client = attachment.client.clone();
+        let output = committed_surface_value(
+            client
+                .goal_mutation(
+                    surface_request_id(),
+                    surface::GoalMutationAction::SetAndRun {
+                        expected_goal: surface::ExpectedGoal::None,
+                        objective: surface::NonEmptyText::try_new("verify usage and pause")
+                            .unwrap(),
+                        token_budget: Some(1_000),
+                        input: surface::GoalRunInput::Supplied {
+                            request: surface::SurfaceInputRequest {
+                                blocks: surface::NonEmptyVec::try_new(vec![
+                                    surface::SurfaceInputRequestBlock::Text {
+                                        text: surface::DisplayText::new(
+                                            "complete through update_goal",
+                                        ),
+                                    },
+                                ])
+                                .unwrap(),
+                            },
+                        },
+                    },
+                )
+                .unwrap(),
+        );
+        let operation_id = output.operation_id.expect("Goal operation id");
+        let (tx, rx) = mpsc::sync_channel(1);
+        let waiter = std::thread::spawn(move || {
+            let _ = tx.send(client.wait_operation_terminal(surface_request_id(), operation_id));
+        });
+        let terminal = rx
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .expect("Goal terminal timed out")
+            .unwrap();
+        waiter.join().unwrap();
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "settlement called the verifier more than once"
+        );
+        assert!(matches!(
+            terminal,
+            surface::WaitOperationTerminalResult::Terminal {
+                value: surface::OperationTerminalAtCursor {
+                    terminal: surface::OperationTerminal::Succeeded { .. },
+                    ..
+                }
+            }
+        ));
+        let store = GoalStore::load_default().unwrap();
+        let record = store.get_by_session(thread.thread_id()).unwrap().unwrap();
+        let audit = store.audit_snapshot(&record.goal_id).unwrap();
+        assert_eq!(
+            record.usage.verifier_tokens, 30,
+            "the rejected verdict's tokens must be charged once"
+        );
+        assert_eq!(audit.verifier_tokens, 30);
+        assert_eq!(audit.in_flight_runs, 0);
+        assert!(
+            matches!(record.state, orca_core::goal_runtime::GoalState::Paused {
+            reason: orca_core::goal_runtime::GoalPauseReason::Infrastructure, ref message,
+        } if message.contains("Review the goal and resume it")),
+            "unexpected state: {:?}",
+            record.state
+        );
+        let diagnostic: Value = serde_json::from_slice(
+            &fs::read(home.path().join("goal-verifier-rejected-reply.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(diagnostic["session_id"], thread.thread_id());
+        assert_eq!(diagnostic["goal_id"], record.goal_id.as_str());
+        let connection = rusqlite::Connection::open(home.path().join("goals.sqlite3")).unwrap();
+        let outer_turn_id: String = connection
+            .query_row(
+                "SELECT outer_turn_id FROM goal_turns ORDER BY started_at DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(diagnostic["outer_turn_id"], outer_turn_id);
+        host.shutdown().unwrap();
+    }
+
+    #[test]
+    fn surface_goal_keeps_carried_verifier_usage_after_writer_failure() {
+        use crate::goal_verifier::http_tests::{VerifierServer, reported_usage};
+
+        let _env = crate::history::lock_test_env();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let (verifying_tx, verifying_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::sync_channel(1);
+        let server = VerifierServer::before_verdict(
+            r#"{"outcome":"achieved","evidence":[{"kind":"observation","summary":"done"}]}"#.into(),
+            reported_usage(13, 17, 5),
+            move || {
+                verifying_tx.send(()).unwrap();
+                release_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+            },
+        );
+        let host = RuntimeHost::start_with_executor(Arc::new(SurfaceGoalUpdateExecutor)).unwrap();
+        let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        config.provider = ProviderKind::DeepSeek;
+        config.api_key = Some("test-only".into());
+        config.base_url = Some(server.base_url.clone());
+        let thread = host
+            .start_thread(config, "surface Goal verifier rejection")
+            .unwrap();
+        let handle = thread.surface();
+        let attachment = fresh_surface_attachment_with_capabilities(
+            &handle,
+            BTreeSet::from([
+                surface::SurfaceCapability::ReadSnapshot,
+                surface::SurfaceCapability::SubmitOperation,
+                surface::SurfaceCapability::ControlBoundOperation,
+                surface::SurfaceCapability::ManageGoal,
+            ]),
+        );
+        let client = attachment.client.clone();
+        let output = committed_surface_value(
+            client
+                .goal_mutation(
+                    surface_request_id(),
+                    surface::GoalMutationAction::SetAndRun {
+                        expected_goal: surface::ExpectedGoal::None,
+                        objective: surface::NonEmptyText::try_new("verify usage and pause")
+                            .unwrap(),
+                        token_budget: Some(1_000),
+                        input: surface::GoalRunInput::Supplied {
+                            request: surface::SurfaceInputRequest {
+                                blocks: surface::NonEmptyVec::try_new(vec![
+                                    surface::SurfaceInputRequestBlock::Text {
+                                        text: surface::DisplayText::new(
+                                            "complete through update_goal",
+                                        ),
+                                    },
+                                ])
+                                .unwrap(),
+                            },
+                        },
+                    },
+                )
+                .unwrap(),
+        );
+        // The preview must receive the provider's charge before the writer fails.
+        verifying_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+        inject_passthrough_finish_failure_once(thread.thread_id());
+        release_tx.send(()).unwrap();
+        let operation_id = output.operation_id.expect("Goal operation id");
+        let (tx, rx) = mpsc::sync_channel(1);
+        let waiter = std::thread::spawn(move || {
+            let _ = tx.send(client.wait_operation_terminal(surface_request_id(), operation_id));
+        });
+        let terminal = rx
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .expect("Goal terminal timed out")
+            .unwrap();
+        waiter.join().unwrap();
+        assert_eq!(
+            server.requests().len(),
+            1,
+            "settlement called the verifier more than once"
+        );
+        assert!(
+            matches!(
+                terminal,
+                surface::WaitOperationTerminalResult::Terminal {
+                    value: surface::OperationTerminalAtCursor {
+                        terminal: surface::OperationTerminal::Failed { ref message, .. },
+                        ..
+                    }
+                } if message.as_str().contains("injected passthrough generation finish failure")
+            ),
+            "typed terminal must expose the injected writer failure"
+        );
+        let store = GoalStore::load_default().unwrap();
+        let record = store.get_by_session(thread.thread_id()).unwrap().unwrap();
+        let audit = store.audit_snapshot(&record.goal_id).unwrap();
+        assert_eq!(
+            record.usage.verifier_tokens, 30,
+            "the failed terminal must retain the verifier's reported tokens"
+        );
+        assert_eq!(audit.verifier_tokens, 30);
+        assert_eq!(audit.in_flight_runs, 0);
+        assert!(
+            matches!(
+                record.state,
+                orca_core::goal_runtime::GoalState::Paused { .. }
+            ),
+            "a carried successful verdict must not override the failed terminal"
+        );
+        host.shutdown().unwrap();
+    }
+
     #[test]
     fn surface_goal_max_inner_continuation_is_durable_before_successor_execution() {
         let _env = crate::history::lock_test_env();
@@ -48948,6 +49490,10 @@ mod tests {
                 .arg("--test-threads=2")
                 .env(SEED, cwd.path())
                 .env("ORCA_HOME", home)
+                .env(crate::test_home_guard::FIXTURE_HOME, home)
+                .env_remove("RISSO_HOME")
+                .env_remove("RISSO_INVOKED_AS")
+                .env_remove("RISSO_NPM_BRIDGE")
                 .status()
                 .unwrap();
             assert!(status.success(), "seed pending tool approval");
@@ -50821,6 +51367,7 @@ mod tests {
         let raw_thread_id = uuid::Uuid::now_v7();
         let thread_id = raw_thread_id.to_string();
         let handle = RuntimeThreadHandle {
+            thread_extensions: None,
             alarms: None,
             schedules: None,
             delivery_feed: None,
@@ -51107,6 +51654,125 @@ mod tests {
         .filter(|task| task.task_type == surface::SurfaceTaskType::Shell)
         .cloned()
         .collect()
+    }
+
+    #[test]
+    fn terminal_tasks_are_empty_before_any_command() {
+        let cwd = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        let host = RuntimeHost::start().expect("start runtime host");
+        let thread = host
+            .start_thread(config, "no command has run")
+            .expect("start recorded runtime thread");
+        assert!(thread.terminal_tasks().expect("list").is_empty());
+        assert!(
+            thread
+                .read_terminal_output("unknown-task", 0, 1024)
+                .expect("read")
+                .is_none()
+        );
+        assert!(!thread.stop_terminal_task("unknown-task").expect("stop"));
+        thread.shutdown().expect("shutdown thread");
+        host.shutdown().expect("shutdown host");
+    }
+
+    #[test]
+    fn a_thread_handle_does_not_keep_its_background_commands_alive() {
+        let cwd = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        config.approval_mode = ApprovalMode::FullAuto;
+        let host = RuntimeHost::start().expect("start runtime host");
+        let thread = host
+            .start_thread(config, "a handle outlives its thread")
+            .expect("start recorded runtime thread");
+        thread
+            .start_turn(
+                HostedTurnRequest::new(format!(
+                    "bash_wait 100 :: {}",
+                    crate::terminal_service::host_long_running_command()
+                )),
+                io::sink(),
+            )
+            .expect("start the turn")
+            .wait();
+        assert_eq!(thread.terminal_tasks().expect("list").len(), 1);
+        let kept = thread.clone();
+        thread.shutdown().expect("shutdown thread");
+        // The thread lets go of its commands as its actor ends, a moment after
+        // shutdown returns; a handle still held must not keep them running.
+        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+        while !kept.terminal_tasks().expect("list").is_empty() {
+            assert!(
+                Instant::now() < deadline,
+                "a kept handle kept the ended thread's commands"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        host.shutdown().expect("shutdown host");
+    }
+
+    #[test]
+    fn stop_terminal_task_stops_a_running_command() {
+        let cwd = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        config.approval_mode = ApprovalMode::FullAuto;
+        let host = RuntimeHost::start().expect("start runtime host");
+        let thread = host
+            .start_thread(config, "stop a background command")
+            .expect("start recorded runtime thread");
+        let command = crate::terminal_service::host_long_running_command();
+        thread
+            .start_turn(
+                HostedTurnRequest::new(format!("bash_wait 100 :: {command}")),
+                io::sink(),
+            )
+            .expect("start the turn")
+            .wait();
+
+        let tasks = thread.terminal_tasks().expect("list");
+        let [task] = tasks.as_slice() else {
+            panic!("one background command: {tasks:?}");
+        };
+        assert_eq!(task.state, crate::terminal_view::TerminalTaskState::Running);
+        assert_eq!(task.description, command);
+        let page = thread
+            .read_terminal_output(&task.task_id, 0, 1024)
+            .expect("read")
+            .expect("known task");
+        assert_eq!(page.task_id, task.task_id);
+        assert!(!page.eof);
+
+        assert!(thread.stop_terminal_task(&task.task_id).expect("stop"));
+        // The end reaches the surface as stopped, through the usual path.
+        let surface = thread.surface();
+        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+        loop {
+            if let [shell] = surface_shell_tasks(&surface).as_slice()
+                && shell.status != surface::SurfaceTaskStatus::Running
+            {
+                assert_eq!(shell.status, surface::SurfaceTaskStatus::Stopped);
+                assert_eq!(shell.task_id.as_str(), task.task_id);
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the stop never reached the surface"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let tasks = thread.terminal_tasks().expect("list");
+        assert_eq!(
+            tasks[0].state,
+            crate::terminal_view::TerminalTaskState::Stopped
+        );
+        thread.shutdown().expect("shutdown thread");
+        host.shutdown().expect("shutdown host");
     }
 
     #[test]
@@ -53220,7 +53886,10 @@ done
                     if broken == "MCP server 'broken': MCP server closed stdout"
                         && gone.starts_with("failed to start MCP server 'gone': ")
                         && remote
-                            == "MCP server requires login: run 'orca mcp login remote', or log in from /mcp"
+                            == &format!(
+                                "MCP server requires login: run '{} mcp login remote', or log in from /mcp",
+                                orca_core::brand::launched_command_name()
+                            )
             ),
             "{warnings:?}"
         );

@@ -191,7 +191,7 @@ fn build_system_prompt_with_shell_and_tools(
         .then(|| render_shell_guidance(shell))
         .unwrap_or("");
     let mut prompt = SystemPrompt::default();
-    prompt.push("identity", "You are Orca, an expert software engineering agent running in a terminal-based coding assistant. You are precise, safe, and helpful.\n\n## Environment\n");
+    prompt.push("identity", "You are Risso, an expert software engineering agent running in a terminal-based coding assistant. You are precise, safe, and helpful.\n\n## Environment\n");
     prompt.push("cwd", format!("- Working directory: {}\n", cwd.display()));
     prompt.push(
         "environment",

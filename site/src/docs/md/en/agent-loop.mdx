@@ -3,11 +3,11 @@ import { Callout, Steps, Step, Tabs, Tab } from "../../mdx-components";
 # Agent Loop
 
 
-Orca processes every user request through a structured seven-phase turn lifecycle. Understanding this loop helps you diagnose issues, tune performance, and get the most out of each interaction.
+Risso processes every user request through a structured seven-phase turn lifecycle. Understanding this loop helps you diagnose issues, tune performance, and get the most out of each interaction.
 
 ## Turn Lifecycle
 
-Each "turn" in Orca is a complete cycle from user input to tool execution to result presentation. The phases execute sequentially within a single turn, with the loop repeating until the task is complete or a budget gate is hit.
+Each "turn" in Risso is a complete cycle from user input to tool execution to result presentation. The phases execute sequentially within a single turn, with the loop repeating until the task is complete or a budget gate is hit.
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
@@ -34,13 +34,13 @@ Each "turn" in Orca is a complete cycle from user input to tool execution to res
 
 <div class="docs-diagram">
 
-![Orca Agent Turn Lifecycle — flowchart showing 7 phases with approval gate, cache check, and context compaction.](/docs-assets/diagram-agent-loop.svg)
+![Risso Agent Turn Lifecycle — flowchart showing 7 phases with approval gate, cache check, and context compaction.](/docs-assets/diagram-agent-loop.svg)
 
 </div>
 
 ### Phase 1: Context Assembly
 
-Before every model call, Orca assembles the full context window:
+Before every model call, Risso assembles the full context window:
 
 
 <Steps>
@@ -76,7 +76,7 @@ The runtime also checks context pressure at this phase and compacts when it reac
 
 ### Phase 2: Provider Call
 
-Orca sends the assembled context to the DeepSeek API with:
+Risso sends the assembled context to the DeepSeek API with:
 
 - **Model ID** — from config or CLI flag
 - **Temperature** — controls output randomness
@@ -106,7 +106,7 @@ If the sandbox blocks a command, report the block or ask for approval. Respect
 the decision on subsequent calls. In POSIX shells, use `${VAR:?}` to guard a
 variable used to build a path the command deletes or overwrites.
 
-When the model emits tool calls, Orca's runtime:
+When the model emits tool calls, Risso's runtime:
 
 
 <Steps>
@@ -137,7 +137,7 @@ Orla supports **parallel tool execution** — if the model issues multiple indep
 
 ### Phase 4: Approval Check
 
-Before executing any tool call, Orca checks the approval policy:
+Before executing any tool call, Risso checks the approval policy:
 
 | Approval Mode | What gets checked |
 |---------------|-------------------|
@@ -148,7 +148,7 @@ Before executing any tool call, Orca checks the approval policy:
 
 Permission rules, workspace trust and the sandbox remain separate checks.
 Outside `full-auto`, app allow rules do not authorize your existing windows. See
-[Approval modes](approval-modes.md) for the full policy and exceptions.
+[Approval modes](#approval-modes) for the full policy and exceptions.
 
 If approval is required:
 
@@ -156,8 +156,8 @@ If approval is required:
 - That call waits for a decision.
 - Deny stops the turn, except on an ordinary existing-window panel: the model
   is told you kept the window and can continue by opening its own. Press `4`
-  (Deny) to keep the window and let Orca continue. Esc can stop the whole turn
-  instead: once a computer call has run in the turn, Orca's Esc listener stops
+  (Deny) to keep the window and let Risso continue. Esc can stop the whole turn
+  instead: once a computer call has run in the turn, Risso's Esc listener stops
   the turn even while this panel is open. Password-entry denials still stop
   the turn.
 
@@ -198,14 +198,14 @@ Each execution produces a **result object** containing:
 
 #### Multi-file patches
 
-`apply_patch` can add, update, delete, and move workspace files in one tool call. Enable it in your Orca configuration.
+`apply_patch` can add, update, delete, and move workspace files in one tool call. Enable it in your Risso configuration.
 
 ```toml
 [tools]
 apply_patch = true
 ```
 
-The tool takes a single `input` string containing the patch, from `*** Begin Patch` to `*** End Patch`. Orca checks every path and hunk before writing. If any check fails, the workspace stays untouched. If a write fails, Orca stops and reports which operations finished, which failed, and which it skipped. Expand the tool row to see the per-file diffs.
+The tool takes a single `input` string containing the patch, from `*** Begin Patch` to `*** End Patch`. Risso checks every path and hunk before writing. If any check fails, the workspace stays untouched. If a write fails, Risso stops and reports which operations finished, which failed, and which it skipped. Expand the tool row to see the per-file diffs.
 
 `apply_patch` follows the same approval policy as `edit`. With file history enabled, `/rewind` can restore the files the patch changed.
 
@@ -253,7 +253,7 @@ At turn close:
 1. The full turn is **persisted** to the session database
 2. Token usage is **accounted** against budget gates
 3. The TUI updates to show the final state
-4. If in `orca exec` mode, the exit code is determined
+4. If in `risso exec` mode, the exit code is determined
 
 ---
 
@@ -309,7 +309,7 @@ This separation is critical for safety and enables features like:
 
 ### Automatic Retries
 
-Orca automatically retries certain failures:
+Risso automatically retries certain failures:
 
 | Error Type | Retry Behavior | Max Retries |
 |------------|---------------|-------------|
@@ -364,7 +364,7 @@ Runtime: [success] → 0 bytes written
 
 ## Context Compaction
 
-Orca checks context pressure before requesting a model response. It keeps the
+Risso checks context pressure before requesting a model response. It keeps the
 system prompt, pinned messages and a recent tail. When older history needs a
 summary, deep compaction asks the session's model for a structured checkpoint.
 The checkpoint brings forward prior decisions and pending work while freeing

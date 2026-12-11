@@ -42,7 +42,7 @@ const CANCEL_POLL: Duration = Duration::from_millis(10);
 
 /// Sent with every direct request. GitHub's API, crates.io and Wikipedia
 /// answer requests without a User-Agent with 403.
-const USER_AGENT: &str = "Orca (+https://github.com/echoVic/orca-agent)";
+const USER_AGENT: &str = "Risso (+https://github.com/echoVic/risso)";
 
 // ── public entry points ────────────────────────────────────────────────────────
 

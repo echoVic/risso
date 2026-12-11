@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::auth::is_auth_required;
+use crate::auth::{is_auth_required, model_auth_error};
 use crate::client::{
     McpClient, McpRequestError, McpServerCapabilities, instructions_from_initialize_result,
 };
@@ -47,6 +47,8 @@ impl Default for McpRegistry {
 
 /// What every clone of a registry shares.
 struct McpRegistryShared {
+    /// The command name the registry keeps for the lifetime of its connections.
+    launch_command: &'static str,
     inner: RwLock<McpRegistryInner>,
     /// Who hears of each change. It has a lock of its own, so that a
     /// subscriber may read the registry while it is told.
@@ -439,6 +441,27 @@ pub fn initialize_registry(
     configs: &[McpServerConfig],
     credentials_path: Option<PathBuf>,
 ) -> McpRegistry {
+    initialize_registry_with_command(
+        configs,
+        credentials_path,
+        orca_core::brand::launched_command_name(),
+    )
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub fn initialize_registry_for_test(
+    configs: &[McpServerConfig],
+    credentials_path: Option<PathBuf>,
+    command: &'static str,
+) -> McpRegistry {
+    initialize_registry_with_command(configs, credentials_path, command)
+}
+
+fn initialize_registry_with_command(
+    configs: &[McpServerConfig],
+    credentials_path: Option<PathBuf>,
+    command: &'static str,
+) -> McpRegistry {
     let mut inner = McpRegistryInner {
         credentials_path,
         ..Default::default()
@@ -498,7 +521,7 @@ pub fn initialize_registry(
             startup: None,
         });
     }
-    let registry = McpRegistry::from_inner(inner);
+    let registry = McpRegistry::from_inner_with_command(inner, command);
     for (server_name, config, stop) in starting {
         registry.connect_in_background(server_name, config, stop);
     }
@@ -574,14 +597,22 @@ fn connect_server(
     server_name: &str,
     credentials_path: Option<PathBuf>,
     stop: Arc<McpConnectionStop>,
+    command: &'static str,
 ) -> Result<ConnectedServer, String> {
     // An attempt must end, even in a panic: a server left starting would
     // keep `wait_for_startup` waiting for good.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let transport = stop.start(server_name, || {
-            transport::connect_with_credentials(config, credentials_path.clone())
+            transport::connect_with_command(config, credentials_path.clone(), command)
         })?;
-        connect_server_with_transport(config, server_name, credentials_path, transport, stop)
+        connect_server_with_transport(
+            config,
+            server_name,
+            credentials_path,
+            transport,
+            stop,
+            command,
+        )
     }))
     .unwrap_or_else(|_| Err(format!("connecting to MCP server '{server_name}' panicked")))
 }
@@ -592,6 +623,7 @@ fn connect_server_with_transport(
     credentials_path: Option<PathBuf>,
     transport: Arc<dyn McpTransport>,
     stop: Arc<McpConnectionStop>,
+    launch_command: &'static str,
 ) -> Result<ConnectedServer, String> {
     let initialize_result = transport.initialize()?;
     let capabilities = McpServerCapabilities::from_initialize_result(&initialize_result);
@@ -602,6 +634,7 @@ fn connect_server_with_transport(
         config: config.clone(),
         server_name: server_name.to_string(),
         credentials_path,
+        launch_command,
         capabilities,
         instructions: Mutex::new(instructions_from_initialize_result(&initialize_result)),
         reconnected_tools: Mutex::default(),
@@ -715,7 +748,7 @@ fn list_server_tools(
                 && canonical_mcp_name(&tool.name) == "load_tools"
             {
                 warnings.push(format!(
-                    "MCP server '{server_name}': skipping '{}' because Orca reserves load_tools for on-demand loading",
+                    "MCP server '{server_name}': skipping '{}' because Risso reserves load_tools for on-demand loading",
                     tool.name
                 ));
                 return false;
@@ -866,7 +899,11 @@ fn expand_prompt(result: GetPromptResult) -> McpPromptExpansion {
 }
 
 impl McpRegistry {
-    fn from_inner(mut inner: McpRegistryInner) -> Self {
+    fn from_inner(inner: McpRegistryInner) -> Self {
+        Self::from_inner_with_command(inner, orca_core::brand::COMMAND_NAME)
+    }
+
+    fn from_inner_with_command(mut inner: McpRegistryInner, launch_command: &'static str) -> Self {
         // A server with nothing to start, disabled, has started.
         inner.note_startup_ends();
         let tool_scope = Arc::new(Mutex::new(McpToolScope::default()));
@@ -874,6 +911,7 @@ impl McpRegistry {
         Self {
             tool_scope,
             shared: Arc::new(McpRegistryShared {
+                launch_command,
                 inner: RwLock::new(inner),
                 subscribers: Mutex::default(),
             }),
@@ -927,6 +965,7 @@ impl McpRegistry {
         config: McpServerConfig,
         stop: Arc<McpConnectionStop>,
     ) {
+        let launch_command = self.shared.launch_command;
         let credentials_path = self.read().credentials_path.clone();
         let registry = Arc::downgrade(&self.shared);
         let scope = Arc::downgrade(&self.tool_scope);
@@ -935,7 +974,13 @@ impl McpRegistry {
             .spawn({
                 let server_name = server_name.clone();
                 move || {
-                    let connected = connect_server(&config, &server_name, credentials_path, stop);
+                    let connected = connect_server(
+                        &config,
+                        &server_name,
+                        credentials_path,
+                        stop,
+                        launch_command,
+                    );
                     let Some(shared) = registry.upgrade() else {
                         // Dropping the connection stops the server.
                         return;
@@ -1216,6 +1261,7 @@ impl McpRegistry {
                     },
                     server_name: server.clone(),
                     credentials_path: None,
+                    launch_command: orca_core::brand::COMMAND_NAME,
                     capabilities: McpServerCapabilities::resource_capable_for_test(),
                     instructions: Mutex::default(),
                     reconnected_tools: Mutex::default(),
@@ -1252,6 +1298,7 @@ impl McpRegistry {
                         },
                         server_name: server,
                         credentials_path: None,
+                        launch_command: orca_core::brand::COMMAND_NAME,
                         capabilities: McpServerCapabilities::resource_capable_for_test(),
                         instructions: Mutex::default(),
                         reconnected_tools: Mutex::default(),
@@ -1270,6 +1317,7 @@ impl McpRegistry {
 
     #[cfg(any(test, feature = "test-utils"))]
     pub fn with_registry_errors_for_test(&self, errors: Vec<String>) -> Self {
+        let launch_command = self.shared.launch_command;
         let mut inner = self.read().clone();
         for server in &mut inner.servers {
             server.errors.clear();
@@ -1277,7 +1325,7 @@ impl McpRegistry {
             server.startup = None;
         }
         inner.errors = errors;
-        Self::from_inner(inner)
+        Self::from_inner_with_command(inner, launch_command)
     }
 
     /// The tools of every connected server, in config order.
@@ -1701,7 +1749,13 @@ impl McpRegistry {
             overtaken.stop();
             drop(client);
         }
-        let connected = connect_server(&config, &server_name, credentials_path, stop);
+        let connected = connect_server(
+            &config,
+            &server_name,
+            credentials_path,
+            stop,
+            self.shared.launch_command,
+        );
         self.finish_connecting(&server_name, generation, connected)
     }
 
@@ -1977,6 +2031,7 @@ impl McpRegistry {
                     },
                     server_name: server,
                     credentials_path: None,
+                    launch_command: orca_core::brand::COMMAND_NAME,
                     capabilities: McpServerCapabilities::resource_capable_for_test(),
                     instructions: Mutex::default(),
                     reconnected_tools: Mutex::default(),
@@ -2005,6 +2060,7 @@ impl McpRegistry {
                     },
                     server_name: server,
                     credentials_path: None,
+                    launch_command: orca_core::brand::COMMAND_NAME,
                     capabilities: McpServerCapabilities::resource_capable_for_test(),
                     instructions: Mutex::default(),
                     reconnected_tools: Mutex::default(),
@@ -2101,6 +2157,7 @@ impl McpRegistry {
                     },
                     server_name: server,
                     credentials_path: None,
+                    launch_command: orca_core::brand::COMMAND_NAME,
                     capabilities: McpServerCapabilities::resource_capable_for_test(),
                     instructions: Mutex::default(),
                     reconnected_tools: Mutex::default(),
@@ -2129,6 +2186,7 @@ impl McpRegistry {
                     },
                     server_name: server,
                     credentials_path: None,
+                    launch_command: orca_core::brand::COMMAND_NAME,
                     capabilities: McpServerCapabilities::resource_capable_for_test(),
                     instructions: Mutex::default(),
                     reconnected_tools: Mutex::default(),
@@ -2165,6 +2223,7 @@ impl McpRegistry {
             .ok_or_else(|| format!("MCP server '{}' is not connected", tool_ref.server))?;
         let result = client.call_tool(tool_ref, arguments, elicitation_handler, should_cancel);
         self.note_answer(&tool_ref.server, &client, &result);
+        let result = result.map_err(model_auth_error);
         let result: CallToolResult = serde_json::from_value(result?)
             .map_err(|error| format!("invalid MCP tool result: {error}"))?;
 

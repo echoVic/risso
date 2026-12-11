@@ -27,7 +27,10 @@ from . import scenario as scenario_lib
 from . import triage, evidence as evidence_lib
 
 REPO = Path(__file__).resolve().parents[4]
-DEFAULT_BINARY = REPO / "target" / "release" / "orca"
+sys.path.insert(0, str(REPO / "scripts" / "eval"))
+from source_home import api_key, isolated_env, source_home
+
+DEFAULT_BINARY = REPO / "target" / "release" / "risso"
 MOCK_PROVIDER = REPO / "scripts" / "eval" / "mock_provider.py"
 PROTECTED_DIRS = ("tests",)
 
@@ -94,14 +97,11 @@ class MockProvider:
     def stop(self) -> None:
         if self.process.poll() is None:
             self.process.kill()
+            self.process.wait(timeout=5)
 
 
 def agent_env(home: Path, provider: str, mock: MockProvider | None, extra_path: Path | None = None) -> dict[str, str]:
-    env = {
-        key: value
-        for key, value in os.environ.items()
-        if not key.startswith(("ORCA_", "DEEPSEEK_", "OPENAI_", "ANTHROPIC_")) and key != "NODE_OPTIONS"
-    }
+    env = isolated_env()
     env.update(ORCA_HOME=str(home), TERM="xterm-256color", PYTHONDONTWRITEBYTECODE="1")
     if extra_path is not None and extra_path.is_dir():
         env["PATH"] = f"{extra_path}:{env.get('PATH', '')}"
@@ -110,11 +110,9 @@ def agent_env(home: Path, provider: str, mock: MockProvider | None, extra_path: 
         if mock:
             env["ORCA_BASE_URL"] = f"http://127.0.0.1:{mock.port}"
     else:
-        auth = Path.home() / ".orca" / "auth.json"
-        try:
-            key = json.loads(auth.read_text(encoding="utf-8"))["DEEPSEEK_API_KEY"]
-        except (OSError, ValueError, KeyError) as error:
-            raise BackendError(f"cannot read DEEPSEEK_API_KEY from {auth}: {error}") from None
+        key = api_key()
+        if not key:
+            raise BackendError(f"set a DeepSeek API key or add it to {source_home() / 'auth.json'}")
         env["DEEPSEEK_API_KEY"] = key
     return env
 
@@ -359,8 +357,9 @@ def run_local(
         # CAPABILITY_HOME lets a scenario seed the attempt's ORCA_HOME, e.g. a
         # prior session the agent resumes (local backend only: a docker
         # attempt sees the workspace at another path).
-        prepare_process_env = {**os.environ, "CAPABILITY_EXTERNAL_DB": str(attempt_dir / "external-state.sqlite"),
-                               "CAPABILITY_HOME": str(home), **scenario.prepare_env}
+        prepare_process_env = {**isolated_env(), "CAPABILITY_EXTERNAL_DB": str(attempt_dir / "external-state.sqlite"),
+                               "CAPABILITY_HOME": str(home),
+                             "CAPABILITY_EVAL_DIR": str(REPO / "scripts" / "eval"), **scenario.prepare_env}
         prepared = subprocess.run(
             [sys.executable, str(scenario.prepare)], cwd=workspace, capture_output=True, text=True,
             timeout=120, env=prepare_process_env,
@@ -400,7 +399,7 @@ def run_local(
         episode = goal_episode.run(scenario, attempt_dir, binary)
         goal_wall = time.monotonic() - goal_started
         verify_env = {
-            **os.environ,
+            **isolated_env(),
             "CAPABILITY_ORCA_BIN": str(binary),
             "CAPABILITY_GOAL_OUTCOME": str(attempt_dir / "goal-outcome.json"),
             "CAPABILITY_ATTEMPT_DIR": str(attempt_dir),
@@ -544,14 +543,18 @@ def run_local(
     verify_started = time.monotonic()
     verifier_results: list[dict] = []
     verifier_outputs: list[str] = []
+    verifier_key = api_key() if provider != "mock" and scenario.verify_env.get("CAPABILITY_VERIFY_PROVIDER") == "1" else None
     for index, command in enumerate(verifier_commands):
-        verify_process_env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "CAPABILITY_ORCA_BIN": str(binary), "CAPABILITY_EXTERNAL_DB": str(attempt_dir / "external-state.sqlite"),
+        verify_process_env = {**isolated_env(), "PYTHONDONTWRITEBYTECODE": "1", "CAPABILITY_ORCA_BIN": str(binary), "CAPABILITY_EXTERNAL_DB": str(attempt_dir / "external-state.sqlite"),
                              "CAPABILITY_ATTEMPT_DIR": str(attempt_dir),
                              "CAPABILITY_HOME": str(home),
+                             "CAPABILITY_EVAL_DIR": str(REPO / "scripts" / "eval"),
                              "CAPABILITY_PROVIDER_LOG": str(attempt_dir / "provider-requests.jsonl"),
                              "CAPABILITY_AGENT_STDOUT": str(stdout_path),
                              "CAPABILITY_AGENT_STDERR": str(stderr_path),
                              **scenario.verify_env}
+        if verifier_key:
+            verify_process_env["DEEPSEEK_API_KEY"] = verifier_key
         try:
             result = subprocess.run(
                 ["bash", "-lc", command], cwd=workspace, capture_output=True, text=True,
@@ -651,15 +654,14 @@ def run_docker(scenario, attempt_dir: Path, binary: Path = DEFAULT_BINARY, provi
         raise BackendError("docker scenarios need an `image`")
     if provider != "deepseek":
         raise BackendError(f"unsupported docker provider: {provider}")
-    musl = REPO / "target" / "x86_64-unknown-linux-musl" / "release" / "orca"
+    musl = REPO / "target" / "x86_64-unknown-linux-musl" / "release" / "risso"
     if not musl.exists():
         return Attempt(outcome="error", failure_class="environment", wall_seconds=0.0, verify_seconds=0.0,
                        environment_error=f"musl binary missing: {musl}")
-    try:
-        key = json.loads((Path.home() / ".orca" / "auth.json").read_text(encoding="utf-8"))["DEEPSEEK_API_KEY"]
-    except (OSError, ValueError, KeyError) as error:
+    key = api_key()
+    if not key:
         return Attempt(outcome="error", failure_class="environment", wall_seconds=0.0, verify_seconds=0.0,
-                       environment_error=f"cannot read API key: {error}")
+                       environment_error=f"set a DeepSeek API key or add it to {source_home() / 'auth.json'}")
     started = time.monotonic()
     workspace = attempt_dir / "workspace"
     home = attempt_dir / "home"
@@ -669,7 +671,7 @@ def run_docker(scenario, attempt_dir: Path, binary: Path = DEFAULT_BINARY, provi
     shutil.copytree(scenario.fixture, workspace)
     if scenario.prepare is not None:
         prepared = subprocess.run([sys.executable, str(scenario.prepare)], cwd=workspace, capture_output=True,
-                                  text=True, timeout=120, env={**os.environ, **scenario.prepare_env})
+                                  text=True, timeout=120, env={**isolated_env(), **scenario.prepare_env})
         if prepared.returncode != 0:
             return Attempt(outcome="error", failure_class="environment", wall_seconds=0.0, verify_seconds=0.0,
                            environment_error=f"prepare failed: {prepared.stderr.strip()[:200]}")
@@ -687,8 +689,8 @@ def run_docker(scenario, attempt_dir: Path, binary: Path = DEFAULT_BINARY, provi
     for extra in scenario.docker_args:
         mounts.append(str(extra).replace("{workspace}", str(workspace)))
     agent_command = (
-        "/mnt/orca-bin/orca trust add --cwd /workspace >/dev/null 2>&1 || true; "
-        "exec /mnt/orca-bin/orca exec --mode full-auto --output-format jsonl --cwd /workspace "
+        "/mnt/orca-bin/risso trust add --cwd /workspace >/dev/null 2>&1 || true; "
+        "exec /mnt/orca-bin/risso exec --mode full-auto --output-format jsonl --cwd /workspace "
         "--api-key \"$DEEPSEEK_API_KEY\" -- \"$(cat /prompt.txt)\""
     )
     if config:

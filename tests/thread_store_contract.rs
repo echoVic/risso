@@ -15,6 +15,22 @@ use tempfile::tempdir;
 
 static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+struct ProcessOrcaHomeGuard {
+    _risso_home: orca_core::home::TestRissoHomeGuard,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl ProcessOrcaHomeGuard {
+    fn new() -> Self {
+        let lock = ENV_LOCK.lock().expect("env lock");
+        let risso_home = orca_core::home::TestRissoHomeGuard::clear();
+        Self {
+            _risso_home: risso_home,
+            _lock: lock,
+        }
+    }
+}
+
 #[test]
 fn session_store_thread_store_appends_live_thread_items() {
     with_orca_home(|home| {
@@ -1786,7 +1802,7 @@ fn session_store_paginates_thread_turns_and_items_with_cursors() {
 }
 
 fn with_orca_home<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
-    let _guard = ENV_LOCK.lock().expect("env lock");
+    let _guard = ProcessOrcaHomeGuard::new();
     let home = tempdir().expect("temp home");
     let previous = std::env::var_os("ORCA_HOME");
     unsafe {

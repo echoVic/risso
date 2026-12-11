@@ -1,7 +1,9 @@
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command as ProcessCommand, Stdio};
+use std::process::Command as ProcessCommand;
+#[cfg(not(windows))]
+use std::process::Stdio;
 use std::time::SystemTime;
 
 use orca_core::capability::CapabilitySet;
@@ -52,6 +54,7 @@ pub struct WorkflowWorkerRequest {
     pub api_key_stdin: bool,
     pub base_url: Option<String>,
     pub session_id: String,
+    pub session_dir: Option<PathBuf>,
     pub input_json: String,
 }
 
@@ -127,6 +130,12 @@ struct PersistedWorkflowRun {
     legacy_api_key: Option<String>,
 }
 
+impl PersistedWorkflowRun {
+    fn session_dir(&self) -> &Path {
+        self.run_dir.parent().unwrap().parent().unwrap()
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WorkflowCliLaunchRecord {
@@ -178,8 +187,14 @@ pub fn run(request: WorkflowCommandRequest) -> i32 {
 fn run_workflow_command(args: WorkflowRunRequest) -> i32 {
     let cwd = args
         .cwd
-        .clone()
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let cwd = match std::path::absolute(cwd) {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            eprintln!("risso: failed to resolve workflow workspace: {error}");
+            return 1;
+        }
+    };
     let run_config = match build_workflow_run_config(
         &args.app_version,
         &cwd,
@@ -190,14 +205,14 @@ fn run_workflow_command(args: WorkflowRunRequest) -> i32 {
     ) {
         Ok(config) => config,
         Err(error) => {
-            eprintln!("orca: {error}");
+            eprintln!("risso: {error}");
             return 1;
         }
     };
     let workflow_args = match parse_optional_json_arg(args.args.as_deref()) {
         Ok(value) => value,
         Err(error) => {
-            eprintln!("orca: {error}");
+            eprintln!("risso: {error}");
             return 1;
         }
     };
@@ -210,28 +225,27 @@ fn run_workflow_command(args: WorkflowRunRequest) -> i32 {
     );
     if let Some(run_id) = input.resume_from_run_id.as_deref() {
         eprintln!(
-            "orca: workflow resume from run '{run_id}' is only available inside the active Orca session that owns the workflow run"
+            "risso: workflow resume from run '{run_id}' is only available inside the active Risso session that owns the workflow run"
         );
         return 1;
     }
-    let session_id = match resolve_workflow_session_id(&cwd, input.resume_from_run_id.as_deref()) {
-        Ok(session_id) => session_id,
-        Err(error) => {
-            eprintln!("orca: {error}");
-            return 1;
-        }
-    };
+    let session_id = format!("workflow-cli-{}", uuid::Uuid::new_v4());
+    let session_dir = workflow_session_root(&cwd).join(&session_id);
 
     spawn_workflow_worker(
         &cwd,
-        session_id,
-        args.app_version,
-        args.provider,
-        args.model,
+        &session_dir,
+        &session_id,
+        &args.app_version,
         run_config.api_key,
-        args.base_url,
-        run_config.workflows.capabilities.clone(),
-        &input,
+        &WorkflowCliLaunchRecord {
+            cwd: cwd.display().to_string(),
+            provider: args.provider,
+            model: args.model,
+            base_url: args.base_url,
+            capabilities: run_config.workflows.capabilities,
+            input,
+        },
     )
 }
 
@@ -240,7 +254,7 @@ fn workflow_list_command(args: WorkflowListRequest) -> i32 {
     let mut runs = match load_persisted_workflow_runs(&cwd) {
         Ok(runs) => runs,
         Err(error) => {
-            eprintln!("orca: failed to list workflows: {error}");
+            eprintln!("risso: failed to list workflows: {error}");
             return 1;
         }
     };
@@ -282,7 +296,7 @@ fn workflow_list_command(args: WorkflowListRequest) -> i32 {
     match print_json_stdout(&entries) {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("orca: failed to print workflow list: {error}");
+            eprintln!("risso: failed to print workflow list: {error}");
             1
         }
     }
@@ -293,11 +307,11 @@ fn workflow_show_command(task_id: &str) -> i32 {
     let run = match find_workflow_by_task_id(&cwd, task_id) {
         Ok(Some(run)) => run,
         Ok(None) => {
-            eprintln!("orca: workflow task '{task_id}' not found");
+            eprintln!("risso: workflow task '{task_id}' not found");
             return 1;
         }
         Err(error) => {
-            eprintln!("orca: failed to show workflow: {error}");
+            eprintln!("risso: failed to show workflow: {error}");
             return 1;
         }
     };
@@ -312,7 +326,7 @@ fn workflow_show_command(task_id: &str) -> i32 {
     match print_json_stdout(&response) {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("orca: failed to print workflow details: {error}");
+            eprintln!("risso: failed to print workflow details: {error}");
             1
         }
     }
@@ -320,18 +334,18 @@ fn workflow_show_command(task_id: &str) -> i32 {
 
 fn workflow_source_command(name: &str, cwd: Option<PathBuf>) -> i32 {
     // `--cwd` is the workspace; the process directory is only a fallback. The user workflow
-    // directory comes from the *active* Orca home (`ORCA_HOME` → `~/.orca`), the same place
+    // directory comes from the active account home, the same place
     // the workflow worker resolves it from — otherwise `source` cannot show what `run` executes.
     let cwd = cwd
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_default();
-    let config_dir =
-        orca_core::config::folder_trust::config_dir().unwrap_or_else(|| PathBuf::from(".orca"));
+    let config_dir = orca_core::config::folder_trust::config_dir()
+        .unwrap_or_else(|| orca_core::project_dirs::project_state_dir(Path::new("")));
     let user_workflow_dir = config_dir.join("workflows");
     let path = match find_saved_workflow(&cwd, name, &user_workflow_dir) {
         Ok(path) => path,
         Err(error) => {
-            eprintln!("orca: workflow source '{name}': {error}");
+            eprintln!("risso: workflow source '{name}': {error}");
             return 1;
         }
     };
@@ -339,7 +353,7 @@ fn workflow_source_command(name: &str, cwd: Option<PathBuf>) -> i32 {
         Ok(script) => script,
         Err(error) => {
             eprintln!(
-                "orca: failed to read workflow source '{}': {error}",
+                "risso: failed to read workflow source '{}': {error}",
                 path.display()
             );
             return 1;
@@ -349,7 +363,7 @@ fn workflow_source_command(name: &str, cwd: Option<PathBuf>) -> i32 {
         Ok(meta) => meta,
         Err(error) => {
             eprintln!(
-                "orca: failed to parse workflow source '{}': {error}",
+                "risso: failed to parse workflow source '{}': {error}",
                 path.display()
             );
             return 1;
@@ -364,7 +378,7 @@ fn workflow_source_command(name: &str, cwd: Option<PathBuf>) -> i32 {
     }) {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("orca: failed to print workflow source: {error}");
+            eprintln!("risso: failed to print workflow source: {error}");
             1
         }
     }
@@ -381,14 +395,14 @@ fn workflow_stop_command(task_id: &str) -> i32 {
                     | orca_core::workflow_types::WorkflowRunStatus::Stopping
             ) {
                 eprintln!(
-                    "orca: workflow task '{}' is not active (current status: {:?})",
+                    "risso: workflow task '{}' is not active (current status: {:?})",
                     task_id, run.state.status
                 );
                 return 1;
             }
             let store = WorkflowStateStore::new(run.run_dir.parent().unwrap().to_path_buf());
             if let Err(error) = store.request_stop(&run.state.run_id) {
-                eprintln!("orca: failed to request workflow stop: {error}");
+                eprintln!("risso: failed to request workflow stop: {error}");
                 return 1;
             }
             match print_json_stdout(&WorkflowControlResponse {
@@ -398,17 +412,17 @@ fn workflow_stop_command(task_id: &str) -> i32 {
             }) {
                 Ok(()) => 0,
                 Err(error) => {
-                    eprintln!("orca: failed to print workflow stop response: {error}");
+                    eprintln!("risso: failed to print workflow stop response: {error}");
                     1
                 }
             }
         }
         Ok(None) => {
-            eprintln!("orca: workflow task '{task_id}' not found");
+            eprintln!("risso: workflow task '{task_id}' not found");
             1
         }
         Err(error) => {
-            eprintln!("orca: failed to inspect workflow state: {error}");
+            eprintln!("risso: failed to inspect workflow state: {error}");
             1
         }
     }
@@ -425,14 +439,14 @@ fn workflow_pause_command(task_id: &str) -> i32 {
                     | orca_core::workflow_types::WorkflowRunStatus::Paused
             ) {
                 eprintln!(
-                    "orca: workflow task '{}' is not pausable (current status: {:?})",
+                    "risso: workflow task '{}' is not pausable (current status: {:?})",
                     task_id, run.state.status
                 );
                 return 1;
             }
             let store = WorkflowStateStore::new(run.run_dir.parent().unwrap().to_path_buf());
             if let Err(error) = store.request_pause(&run.state.run_id) {
-                eprintln!("orca: failed to request workflow pause: {error}");
+                eprintln!("risso: failed to request workflow pause: {error}");
                 return 1;
             }
             match print_json_stdout(&WorkflowControlResponse {
@@ -442,17 +456,17 @@ fn workflow_pause_command(task_id: &str) -> i32 {
             }) {
                 Ok(()) => 0,
                 Err(error) => {
-                    eprintln!("orca: failed to print workflow pause response: {error}");
+                    eprintln!("risso: failed to print workflow pause response: {error}");
                     1
                 }
             }
         }
         Ok(None) => {
-            eprintln!("orca: workflow task '{task_id}' not found");
+            eprintln!("risso: workflow task '{task_id}' not found");
             1
         }
         Err(error) => {
-            eprintln!("orca: failed to inspect workflow state: {error}");
+            eprintln!("risso: failed to inspect workflow state: {error}");
             1
         }
     }
@@ -464,7 +478,7 @@ fn workflow_resume_command(run_id: &str) -> i32 {
         Ok(Some(run)) => {
             let store = WorkflowStateStore::new(run.run_dir.parent().unwrap().to_path_buf());
             if let Err(error) = store.request_resume(&run.state.run_id) {
-                eprintln!("orca: failed to request workflow resume: {error}");
+                eprintln!("risso: failed to request workflow resume: {error}");
                 return 1;
             }
             match print_json_stdout(&WorkflowControlResponse {
@@ -474,17 +488,17 @@ fn workflow_resume_command(run_id: &str) -> i32 {
             }) {
                 Ok(()) => 0,
                 Err(error) => {
-                    eprintln!("orca: failed to print workflow resume response: {error}");
+                    eprintln!("risso: failed to print workflow resume response: {error}");
                     1
                 }
             }
         }
         Ok(None) => {
-            eprintln!("orca: workflow run '{run_id}' not found");
+            eprintln!("risso: workflow run '{run_id}' not found");
             1
         }
         Err(error) => {
-            eprintln!("orca: failed to inspect workflow state: {error}");
+            eprintln!("risso: failed to inspect workflow state: {error}");
             1
         }
     }
@@ -508,22 +522,22 @@ fn workflow_clone_command(run_id: &str) -> i32 {
                 }) {
                     Ok(()) => 0,
                     Err(error) => {
-                        eprintln!("orca: failed to print workflow clone response: {error}");
+                        eprintln!("risso: failed to print workflow clone response: {error}");
                         1
                     }
                 },
                 Err(error) => {
-                    eprintln!("orca: failed to clone workflow run: {error}");
+                    eprintln!("risso: failed to clone workflow run: {error}");
                     1
                 }
             }
         }
         Ok(None) => {
-            eprintln!("orca: workflow run '{run_id}' not found");
+            eprintln!("risso: workflow run '{run_id}' not found");
             1
         }
         Err(error) => {
-            eprintln!("orca: failed to inspect workflow state: {error}");
+            eprintln!("risso: failed to inspect workflow state: {error}");
             1
         }
     }
@@ -537,10 +551,10 @@ fn workflow_restart_command(
     let cwd = std::env::current_dir().unwrap_or_default();
     match find_workflow_by_run_id_for_restart(&cwd, run_id) {
         Ok(Some(run)) => {
-            let record = match read_workflow_cli_launch_record(&run.run_dir) {
+            let mut record = match read_workflow_cli_launch_record(&run.run_dir) {
                 Ok(record) => record,
                 Err(error) => {
-                    eprintln!("orca: failed to read workflow launch record: {error}");
+                    eprintln!("risso: failed to read workflow launch record: {error}");
                     return 1;
                 }
             };
@@ -559,48 +573,51 @@ fn workflow_restart_command(
             ) {
                 Ok(config) => config.api_key.or(run.legacy_api_key.clone()),
                 Err(error) => {
-                    eprintln!("orca: {error}");
+                    eprintln!("risso: {error}");
                     return 1;
                 }
             };
-            let mut input = record.input;
-            input.resume_from_run_id = Some(run.state.run_id.clone());
-            input.restart_phase = restart_phase;
+            record.input.resume_from_run_id = Some(run.state.run_id.clone());
+            record.input.restart_phase = restart_phase;
             spawn_workflow_worker(
                 &launch_cwd,
-                run.session_id,
-                app_version,
-                record.provider,
-                record.model,
+                run.session_dir(),
+                &run.session_id,
+                &app_version,
                 api_key,
-                record.base_url,
-                record.capabilities,
-                &input,
+                &record,
             )
         }
         Ok(None) => {
-            eprintln!("orca: workflow run '{run_id}' not found");
+            eprintln!("risso: workflow run '{run_id}' not found");
             1
         }
         Err(error) => {
-            eprintln!("orca: failed to inspect workflow state: {error}");
+            eprintln!("risso: failed to inspect workflow state: {error}");
             1
         }
     }
 }
 
-fn run_workflow_worker(args: WorkflowWorkerRequest) -> i32 {
-    let worker_api_key = match resolve_worker_api_key(args.api_key, args.api_key_stdin) {
+fn run_workflow_worker(mut args: WorkflowWorkerRequest) -> i32 {
+    let worker_api_key = match resolve_worker_api_key(args.api_key.take(), args.api_key_stdin) {
         Ok(api_key) => api_key,
         Err(error) => {
-            eprintln!("orca: {error}");
+            eprintln!("risso: {error}");
             return 1;
         }
     };
     let input: WorkflowInput = match serde_json::from_str(&args.input_json) {
         Ok(input) => input,
         Err(error) => {
-            eprintln!("orca: invalid workflow worker input JSON: {error}");
+            eprintln!("risso: invalid workflow worker input JSON: {error}");
+            return 1;
+        }
+    };
+    let session_dir = match workflow_worker_session_dir(&args, &input) {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("risso: {error}");
             return 1;
         }
     };
@@ -614,19 +631,18 @@ fn run_workflow_worker(args: WorkflowWorkerRequest) -> i32 {
     ) {
         Ok(config) => config,
         Err(error) => {
-            eprintln!("orca: {error}");
+            eprintln!("risso: {error}");
             return 1;
         }
     };
 
     let workflow_capabilities = config.workflows.capabilities.clone();
-    let session_dir = workflow_session_root(&args.cwd).join(&args.session_id);
     let tasks = TaskRegistry::new(args.session_id.clone());
     let runner = WorkflowRunner::new(config, tasks, session_dir.clone());
     let launch = match runner.launch_background(WorkflowLaunchRequest::from(input.clone())) {
         Ok(launch) => launch,
         Err(error) => {
-            eprintln!("orca: failed to launch workflow: {error}");
+            eprintln!("risso: failed to launch workflow: {error}");
             return 1;
         }
     };
@@ -643,12 +659,12 @@ fn run_workflow_worker(args: WorkflowWorkerRequest) -> i32 {
             input,
         },
     ) {
-        eprintln!("orca: failed to persist workflow launch record: {error}");
+        eprintln!("risso: failed to persist workflow launch record: {error}");
         return 1;
     }
 
     if let Err(error) = print_json_stdout(&launch.output) {
-        eprintln!("orca: failed to write workflow output: {error}");
+        eprintln!("risso: failed to write workflow output: {error}");
         return 1;
     }
 
@@ -656,7 +672,7 @@ fn run_workflow_worker(args: WorkflowWorkerRequest) -> i32 {
     // handshake pipe before entering the long-running workflow so callers do
     // not wait for the worker's eventual terminal state.
     if let Err(error) = orca_platform::process::detach_current_process_stdout() {
-        eprintln!("orca: failed to detach workflow worker stdout: {error}");
+        eprintln!("risso: failed to detach workflow worker stdout: {error}");
         return 1;
     }
 
@@ -706,56 +722,64 @@ fn parse_optional_json_arg(raw: Option<&str>) -> Result<Option<Value>, String> {
 
 fn spawn_workflow_worker(
     cwd: &Path,
-    session_id: String,
-    app_version: String,
-    provider: ProviderKind,
-    model: Option<String>,
+    session_dir: &Path,
+    session_id: &str,
+    app_version: &str,
     api_key: Option<String>,
-    base_url: Option<String>,
-    capabilities: CapabilitySet,
-    input: &WorkflowInput,
+    record: &WorkflowCliLaunchRecord,
 ) -> i32 {
     let current_exe = match std::env::current_exe() {
         Ok(path) => path,
         Err(error) => {
-            eprintln!("orca: failed to resolve current executable: {error}");
+            eprintln!("risso: failed to resolve current executable: {error}");
             return 1;
         }
     };
-    let input_json = match serde_json::to_string(input) {
+    let input_json = match serde_json::to_string(&record.input) {
         Ok(json) => json,
         Err(error) => {
-            eprintln!("orca: failed to encode workflow input: {error}");
+            eprintln!("risso: failed to encode workflow input: {error}");
             return 1;
         }
     };
 
     // The worker is long-lived and detached, so its stderr cannot be a pipe the launcher
     // closes: send it to a per-session log the launcher can quote when startup fails.
-    let worker_log = workflow_session_root(cwd)
-        .join(&session_id)
-        .join("worker.log");
+    let worker_log = session_dir.join("worker.log");
     let worker_stderr = worker_log
         .parent()
         .map(|parent| std::fs::create_dir_all(parent))
         .transpose()
         .ok()
         .flatten()
-        .and_then(|()| std::fs::File::create(&worker_log).ok())
-        .map(Stdio::from)
-        .unwrap_or_else(Stdio::null);
+        .and_then(|()| std::fs::File::create(&worker_log).ok());
 
     let mut command = ProcessCommand::new(current_exe);
     let has_api_key = api_key.is_some();
+    #[cfg(not(windows))]
     command
-        .current_dir(cwd)
         .stdin(if has_api_key {
             Stdio::piped()
         } else {
             Stdio::null()
         })
         .stdout(Stdio::piped())
-        .stderr(worker_stderr)
+        .stderr(worker_stderr.map(Stdio::from).unwrap_or_else(Stdio::null));
+    #[cfg(windows)]
+    let streams = {
+        use orca_platform::process::ProcessStdio;
+        [
+            if has_api_key {
+                ProcessStdio::Pipe
+            } else {
+                ProcessStdio::Null
+            },
+            ProcessStdio::Pipe,
+            worker_stderr.map_or(ProcessStdio::Null, ProcessStdio::File),
+        ]
+    };
+    command
+        .current_dir(cwd)
         .arg("workflow")
         .arg("worker")
         .arg("--cwd")
@@ -763,27 +787,25 @@ fn spawn_workflow_worker(
         .arg("--app-version")
         .arg(app_version)
         .arg("--provider")
-        .arg(provider.as_str())
+        .arg(record.provider.as_str())
         .arg("--session-id")
-        .arg(&session_id)
+        .arg(session_id)
+        .arg("--session-dir")
+        .arg(session_dir)
         .arg("--input-json")
         .arg(input_json)
+        .env_remove("RISSO_API_KEY")
         .env_remove("ORCA_API_KEY")
         .env_remove("DEEPSEEK_API_KEY");
-    if let Some(model) = model {
+    if let Some(model) = &record.model {
         command.arg("--model").arg(model);
     }
     if has_api_key {
         command.arg("--api-key-stdin");
     }
-    if let Some(base_url) = base_url {
+    if let Some(base_url) = &record.base_url {
         command.arg("--base-url").arg(base_url);
     }
-    if let Err(error) = orca_platform::process::clear_current_process_std_handle_inheritance() {
-        eprintln!("orca: failed to isolate workflow worker standard handles: {error}");
-        return 1;
-    }
-
     let cwd_for_broker = cwd.to_path_buf();
     let broker = ExecutionBroker::with_backend(
         orca_core::capability::EnforcementState::Advisory,
@@ -793,35 +815,37 @@ fn spawn_workflow_worker(
         command,
         format!("workflow-worker:{session_id}"),
         cwd_for_broker,
-        capabilities,
+        record.capabilities.clone(),
+        #[cfg(windows)]
+        streams,
     ) {
         Ok(launched) => launched,
         Err(LaunchError::Spawn(error)) => {
-            eprintln!("orca: failed to start workflow worker: {error}");
+            eprintln!("risso: failed to start workflow worker: {error}");
             return 1;
         }
         Err(error) => {
-            eprintln!("orca: workflow worker broker rejected launch: {error:?}");
+            eprintln!("risso: workflow worker broker rejected launch: {error:?}");
             return 1;
         }
     };
     let mut child = launched.child;
     if let Err(error) = handoff_workflow_worker_api_key(&mut child, api_key.as_deref()) {
-        eprintln!("orca: {error}");
+        eprintln!("risso: {error}");
         return 1;
     }
 
-    let stdout = match child.stdout.take() {
+    let mut stdout = match child.stdout.take() {
         Some(stdout) => stdout,
         None => {
-            eprintln!("orca: workflow worker did not expose stdout");
+            eprintln!("risso: workflow worker did not expose stdout");
             return 1;
         }
     };
-    let mut reader = BufReader::new(stdout);
-    let mut first_line = String::new();
-    match reader.read_line(&mut first_line) {
-        Ok(0) => {
+    match orca_platform::process::read_child_pipe_line(&mut stdout, || {
+        Ok(child.try_wait()?.is_some())
+    }) {
+        Ok(line) if line.is_empty() => {
             let status = child.wait().ok();
             // The worker's own stderr is the only place the real cause appears (missing
             // script, unreadable config, no node, …); quote it instead of a bare message.
@@ -840,26 +864,27 @@ fn spawn_workflow_worker(
                 .map(|status| status.to_string())
                 .unwrap_or_else(|| "unknown status".to_string());
             eprintln!(
-                "orca: workflow worker exited before reporting launch output ({status}): {cause} \
+                "risso: workflow worker exited before reporting launch output ({status}): {cause} \
                  (log: {})",
                 worker_log.display()
             );
             1
         }
-        Ok(_) => {
+        Ok(first_line) => {
             print!("{}", first_line);
             0
         }
         Err(error) => {
             let _ = child.wait();
-            eprintln!("orca: failed to read workflow worker launch output: {error}");
+            eprintln!("risso: failed to read workflow worker launch output: {error}");
             1
         }
     }
 }
 
 fn handoff_workflow_worker_api_key(
-    child: &mut std::process::Child,
+    #[cfg(not(windows))] child: &mut std::process::Child,
+    #[cfg(windows)] child: &mut orca_platform::process::ScopedChild,
     api_key: Option<&str>,
 ) -> Result<(), String> {
     let Some(api_key) = api_key else {
@@ -875,7 +900,10 @@ fn handoff_workflow_worker_api_key(
                 .map_err(|error| format!("failed to hand off workflow credential: {error}"))
         });
     if result.is_err() {
+        #[cfg(not(windows))]
         orca_tools::process::kill_child_tree(child);
+        #[cfg(windows)]
+        let _ = child.kill();
         let _ = child.wait();
     }
     result
@@ -947,7 +975,7 @@ fn workflow_input_for_launch(
 }
 
 fn workflow_session_root(cwd: &Path) -> PathBuf {
-    cwd.join(".orca").join("workflow-sessions")
+    orca_core::project_dirs::project_state_dir(cwd).join("workflow-sessions")
 }
 
 fn workflow_status_matches(
@@ -968,16 +996,35 @@ fn workflow_status_matches(
     label == expected.trim()
 }
 
-fn resolve_workflow_session_id(
-    cwd: &Path,
-    resume_from_run_id: Option<&str>,
-) -> Result<String, String> {
-    match resume_from_run_id {
-        Some(run_id) => find_workflow_by_run_id(cwd, run_id)?
-            .map(|run| run.session_id)
-            .ok_or_else(|| format!("workflow run '{run_id}' not found")),
-        None => Ok(format!("workflow-cli-{}", uuid::Uuid::new_v4())),
+fn workflow_worker_session_dir(
+    args: &WorkflowWorkerRequest,
+    input: &WorkflowInput,
+) -> Result<PathBuf, String> {
+    if !super::script::single_workflow_component(&args.session_id) {
+        return Err("invalid workflow session id".to_string());
     }
+    if let Some(path) = &args.session_dir {
+        let valid = orca_core::project_dirs::PROJECT_DIR_NAMES
+            .iter()
+            .any(|name| {
+                path.ends_with(
+                    Path::new(name)
+                        .join("workflow-sessions")
+                        .join(&args.session_id),
+                )
+            });
+        if path.is_absolute() && valid {
+            return Ok(path.clone());
+        }
+        return Err("invalid workflow worker session directory".to_string());
+    }
+    if let Some(run_id) = &input.resume_from_run_id {
+        return find_workflow_by_run_id(&args.cwd, run_id)?
+            .filter(|run| run.session_id == args.session_id)
+            .map(|run| run.session_dir().to_path_buf())
+            .ok_or_else(|| format!("workflow run '{run_id}' not found"));
+    }
+    Ok(super::session_dir(&args.cwd, &args.session_id))
 }
 
 fn load_persisted_workflow_runs(cwd: &Path) -> Result<Vec<PersistedWorkflowRun>, String> {
@@ -988,13 +1035,29 @@ fn load_persisted_workflow_runs_inner(
     cwd: &Path,
     capture_legacy_key_for_run_id: Option<&str>,
 ) -> Result<Vec<PersistedWorkflowRun>, String> {
-    let root = workflow_session_root(cwd);
-    if !root.exists() {
-        return Ok(Vec::new());
-    }
-
     let mut runs = Vec::new();
-    for session_entry in fs::read_dir(&root).map_err(|error| error.to_string())? {
+    let mut seen = std::collections::HashSet::new();
+    for directory in orca_core::project_dirs::project_state_dirs_for_read(cwd) {
+        collect_persisted_workflow_runs(
+            &directory.join("workflow-sessions"),
+            capture_legacy_key_for_run_id,
+            &mut seen,
+            &mut runs,
+        )?;
+    }
+    Ok(runs)
+}
+
+fn collect_persisted_workflow_runs(
+    root: &Path,
+    capture_legacy_key_for_run_id: Option<&str>,
+    seen: &mut std::collections::HashSet<(String, std::ffi::OsString)>,
+    runs: &mut Vec<PersistedWorkflowRun>,
+) -> Result<(), String> {
+    if !root.exists() {
+        return Ok(());
+    }
+    for session_entry in fs::read_dir(root).map_err(|error| error.to_string())? {
         let session_entry = session_entry.map_err(|error| error.to_string())?;
         if !session_entry
             .file_type()
@@ -1017,6 +1080,9 @@ fn load_persisted_workflow_runs_inner(
             {
                 continue;
             }
+            if seen.contains(&(session_id.clone(), run_entry.file_name())) {
+                continue;
+            }
             let migrated_api_key = migrate_legacy_workflow_cli_launch_record(&run_entry.path())?;
             let state_path = run_entry.path().join("state.json");
             let state = match read_workflow_run_state(&state_path) {
@@ -1037,6 +1103,7 @@ fn load_persisted_workflow_runs_inner(
             let state_mtime = fs::metadata(&state_path)
                 .ok()
                 .and_then(|metadata| metadata.modified().ok());
+            seen.insert((session_id.clone(), run_entry.file_name()));
             runs.push(PersistedWorkflowRun {
                 session_id: session_id.clone(),
                 state,
@@ -1047,7 +1114,7 @@ fn load_persisted_workflow_runs_inner(
         }
     }
 
-    Ok(runs)
+    Ok(())
 }
 
 fn find_workflow_by_task_id(
@@ -1229,6 +1296,142 @@ mod tests {
     use std::io;
 
     use super::*;
+
+    #[test]
+    fn workflow_restart_worker_reuses_legacy_cache_and_task_lists_in_a_mixed_workspace() {
+        const WORKSPACE: &str = "ORCA_TEST_WORKFLOW_RESTART_WORKSPACE";
+        const RUN_ID: &str = "ORCA_TEST_WORKFLOW_RESTART_RUN_ID";
+        const SESSION_DIR: &str = "ORCA_TEST_WORKFLOW_RESTART_SESSION_DIR";
+        let input = |cwd: &Path| {
+            workflow_input_for_launch(cwd, "restartable.js", None, std::env::var(RUN_ID).ok())
+        };
+        if let Some(cwd) = std::env::var_os(WORKSPACE).map(PathBuf::from) {
+            let status = run_workflow_worker(WorkflowWorkerRequest {
+                app_version: "0.0.0-test".into(),
+                provider: ProviderKind::Mock,
+                model: None,
+                api_key: None,
+                api_key_stdin: false,
+                base_url: None,
+                session_id: "restart-session".into(),
+                session_dir: std::env::var_os(SESSION_DIR).map(PathBuf::from),
+                input_json: serde_json::to_string(&input(&cwd)).unwrap(),
+                cwd,
+            });
+            assert_eq!(status, 0);
+            return;
+        }
+
+        let workspace = tempfile::tempdir().unwrap();
+        let cwd = workspace.path().canonicalize().unwrap();
+        fs::write(cwd.join("restartable.js"),
+            "export const meta = { name: 'restartable', description: 'Restart workflow', phases: [] };
+             createTaskList('audit', ['inspect project']);
+             claimTask('audit', { by: 'original' });
+             export default await agent('inspect project');",
+        ).unwrap();
+        let session_dir = cwd.join(".orca/workflow-sessions/restart-session");
+        let config =
+            build_workflow_run_config("0.0.0-test", &cwd, ProviderKind::Mock, None, None, None)
+                .unwrap();
+        let runner = WorkflowRunner::new(
+            config,
+            TaskRegistry::new("restart-session".into()),
+            session_dir.clone(),
+        );
+        let original = runner
+            .launch(WorkflowLaunchRequest::from(input(&cwd)))
+            .unwrap();
+        let run_id = original.output.run_id.unwrap();
+        let store = WorkflowStateStore::new(session_dir.join("workflow-runs"));
+        let read_task_status = || {
+            let path = store.task_lists_path(&run_id);
+            let state: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            state["lists"]["audit"][0]["status"].clone()
+        };
+        assert_eq!(read_task_status(), "running");
+        fs::create_dir(cwd.join(".risso")).unwrap();
+        let found = find_workflow_by_run_id_for_restart(&cwd, &run_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.session_dir(), session_dir);
+
+        let output = ProcessCommand::new(std::env::current_exe().unwrap())
+            .env_remove("ORCA_HOME")
+            .args(["--exact", "workflow::command::tests::workflow_restart_worker_reuses_legacy_cache_and_task_lists_in_a_mixed_workspace", "--nocapture"])
+            .env(WORKSPACE, &cwd)
+            .env(RUN_ID, &run_id)
+            .env(SESSION_DIR, found.session_dir())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let runs = load_persisted_workflow_runs(&cwd).unwrap();
+        assert_eq!(runs.len(), 2);
+        let restarted = runs.iter().find(|run| run.state.run_id != run_id).unwrap();
+        assert_eq!(restarted.session_dir(), session_dir);
+        assert!(workflow_cli_launch_record_path(&restarted.run_dir).is_file());
+        assert_eq!(
+            restarted.state.final_summary.as_deref(),
+            Some(format!("{} (cached 1 agent)", original.summary).as_str())
+        );
+        assert_eq!(read_task_status(), "pending");
+        assert!(!cwd.join(".risso/workflow-sessions").exists());
+    }
+
+    #[test]
+    fn persisted_workflow_runs_prefer_risso_with_orca_fallback() {
+        let workspace = tempfile::tempdir().unwrap();
+        let state = WorkflowRunState {
+            run_id: "shared".into(),
+            task_id: "task".into(),
+            session_id: "session".into(),
+            cwd: workspace.path().display().to_string(),
+            workflow_name: "review".into(),
+            meta: orca_core::workflow_types::WorkflowMeta {
+                name: "review".into(),
+                description: "check precedence".into(),
+                phases: Vec::new(),
+                tags: Vec::new(),
+                version: None,
+            },
+            script_digest: "script".into(),
+            args_digest: "args".into(),
+            status: orca_core::workflow_types::WorkflowRunStatus::Running,
+            phases: Vec::new(),
+            total_agent_count: 0,
+            final_summary: None,
+            error: None,
+        };
+        for (directory, run_id) in [
+            (".orca", "legacy"),
+            (".orca", "shared"),
+            (".risso", "shared"),
+        ] {
+            let run_dir = workspace
+                .path()
+                .join(directory)
+                .join("workflow-sessions/session/workflow-runs")
+                .join(run_id);
+            fs::create_dir_all(&run_dir).unwrap();
+            let mut state = state.clone();
+            state.run_id = run_id.into();
+            fs::write(
+                run_dir.join("state.json"),
+                serde_json::to_vec(&state).unwrap(),
+            )
+            .unwrap();
+        }
+        let runs = load_persisted_workflow_runs(workspace.path()).unwrap();
+        assert_eq!(runs.len(), 2);
+        assert!(runs.iter().any(|run| run.state.run_id == "legacy"
+            && run.run_dir.starts_with(workspace.path().join(".orca"))));
+        assert!(runs.iter().any(|run| run.state.run_id == "shared"
+            && run.run_dir.starts_with(workspace.path().join(".risso"))));
+    }
 
     #[cfg(windows)]
     #[test]

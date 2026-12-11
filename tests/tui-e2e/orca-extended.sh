@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Orca TUI extended test — tui-test (stable 0.1.x) driven.
+# Risso TUI extended test — tui-test (stable 0.1.x) driven.
 #
 # Covers interaction semantics, pickers, approval-mode cycling, workspace trust,
 # mentions, narrow layout, unicode, and (opt-in) live model round trips.
@@ -8,9 +8,9 @@
 #        LIVE=1 ./orca-extended.sh # also send prompts (uses DeepSeek API)
 set -uo pipefail
 
-ORCA=${ORCA_BIN:-orca}
+ORCA=${ORCA_BIN:-risso}
 command -v tui-test >/dev/null 2>&1 || { echo "tui-test not found; install from https://github.com/microsoft/tui-test" >&2; exit 2; }
-command -v "$ORCA" >/dev/null 2>&1 || { echo "orca not found (set ORCA_BIN or put it on PATH)" >&2; exit 2; }
+command -v "$ORCA" >/dev/null 2>&1 || { echo "risso not found (set ORCA_BIN or put it on PATH)" >&2; exit 2; }
 
 # tui-test changes to --cwd before spawning, so a relative ORCA_BIN would
 # resolve against the workspace. Normalize it to an absolute path.
@@ -18,18 +18,48 @@ case "$ORCA" in
   */*) ORCA=$(cd "$(dirname "$ORCA")" && pwd -P)/$(basename "$ORCA") ;;
 esac
 
-# Isolated Orca state: never touch the developer's (or CI runner's) ~/.orca.
-# LIVE runs use the real ~/.orca (or an explicit ORCA_HOME) so a logged-in
-# configuration can reach the provider.
-if [ "${LIVE:-0}" != "1" ] && [ -z "${ORCA_HOME:-}" ]; then
+# LIVE runs need the logged-in configuration. Pin its home to suppress the
+# startup migration offer before the test sends any keystrokes.
+# UI-only runs use a temporary home unless a home is supplied.
+resolve_live_home() {
+  local account_home=$1 override=${RISSO_HOME-${ORCA_HOME-}}
+  local current="$account_home/.risso" legacy="$account_home/.orca"
+  if [[ "$override" = *[![:space:]]* ]]; then
+    printf '%s\n' "$override"
+  elif [ -d "$current" ] && { [ -f "$current/.risso-home" ] || [ -f "$current/migrated-from-orca.json" ]; }; then
+    printf '%s\n' "$current"
+  elif [ -d "$legacy" ]; then
+    local legacy_target current_target
+    legacy_target=$(realpath "$legacy" 2>/dev/null || true)
+    current_target=$(realpath "$current" 2>/dev/null || true)
+    if [ ! -L "$legacy" ] || { [ -n "$legacy_target" ] && [ "$legacy_target" != "$current_target" ]; }; then
+      printf '%s\n' "$legacy"
+    else
+      printf '%s\n' "$current"
+    fi
+  else
+    printf '%s\n' "$current"
+  fi
+}
+
+if [ "${LIVE:-0}" = "1" ]; then
+  live_home=$(resolve_live_home "$HOME")
+  if [[ "${RISSO_HOME-${ORCA_HOME-}}" != *[![:space:]]* ]]; then
+    unset RISSO_HOME
+    export ORCA_HOME="$live_home"
+  fi
+elif [[ "${RISSO_HOME-${ORCA_HOME-}}" != *[![:space:]]* ]]; then
+  unset RISSO_HOME
   ORCA_HOME=$(mktemp -d "${TMPDIR:-/tmp}/orca-e2e-home.XXXXXX")
   export ORCA_HOME
   ORCA_E2E_HOME_CREATED=1
 fi
+unset RISSO_INVOKED_AS RISSO_NPM_BRIDGE
 # A placeholder key keeps the first-run Setup screen out of the way; the default
-# suites never call the model. LIVE=1 needs a real ORCA_API_KEY/DEEPSEEK_API_KEY.
-if [ "${LIVE:-0}" != "1" ] && [ -z "${ORCA_API_KEY:-}" ] && [ -z "${DEEPSEEK_API_KEY:-}" ]; then
-  export ORCA_API_KEY=sk-tui-e2e-placeholder
+# suites never call the model. LIVE=1 needs a configured key.
+if [ "${LIVE:-0}" != "1" ] && [ -z "${RISSO_API_KEY-${ORCA_API_KEY-}}" ] && [ -z "${DEEPSEEK_API_KEY:-}" ]; then
+  export RISSO_API_KEY=sk-tui-e2e-placeholder
+  export ORCA_API_KEY="$RISSO_API_KEY"
 fi
 cleanup_orca_home() {
   [ "${ORCA_E2E_HOME_CREATED:-0}" = 1 ] && rm -rf "$ORCA_HOME"
@@ -72,11 +102,11 @@ check "draft-clear hint shown"   tt a expect text "Draft cleared"
 tt a key press Ctrl+k >/dev/null 2>&1; sleep 0.6
 check "ctrl+k opens help"        tt a expect text "Help keys commands" --whitespace normalize
 tt a key press Escape >/dev/null 2>&1; sleep 0.3
-check "Esc after Ctrl+K restores composer" tt a expect text "Message Orca"
+check "Esc after Ctrl+K restores composer" tt a expect text "Message Risso"
 tt a key press F1 >/dev/null 2>&1; sleep 0.6
 check "F1 opens help"            tt a expect text "Help keys commands" --whitespace normalize
 tt a key press Escape >/dev/null 2>&1; sleep 0.3
-check "Esc after F1 restores composer" tt a expect text "Message Orca"
+check "Esc after F1 restores composer" tt a expect text "Message Risso"
 
 # approval mode cycle
 check "mode starts full-auto"    tt a expect text "⇧Tab full-auto"
@@ -118,7 +148,7 @@ check "side before conversation errors" expect_within 10 a expect text "start th
 
 # /rewind shows an empty state when there are no checkpoints.
 tt a type '/rewind' >/dev/null 2>&1; tt a key press Enter >/dev/null 2>&1
-check "/rewind reports no checkpoints" expect_within 10 a expect text "No checkpoints yet. They appear after Orca edits files." --whitespace normalize
+check "/rewind reports no checkpoints" expect_within 10 a expect text "No checkpoints yet. They appear after Risso edits files." --whitespace normalize
 check "/rewind has no runtime error" tt a expect text "Runtime error" --not
 tt a screenshot -o "$SHOT/17-rewind-empty.png" >/dev/null 2>&1
 tt a key press Escape >/dev/null 2>&1; sleep 0.3
@@ -131,7 +161,7 @@ tt a type '/side' >/dev/null 2>&1; tt a key press Enter >/dev/null 2>&1
 check "/side opens after /new"   expect_within 10 a expect text "Side · main idle"
 tt a screenshot -o "$SHOT/15-side.png" >/dev/null 2>&1
 tt a key press Ctrl+/ >/dev/null 2>&1
-check "ctrl+/ back to main"      expect_within 10 a expect text "Message Orca" --before-text "Side · Ctrl+/"
+check "ctrl+/ back to main"      expect_within 10 a expect text "Message Risso" --before-text "Side · Ctrl+/"
 
 tt a type '/trust' >/dev/null 2>&1; sleep 0.6
 check "/trust palette entry"     tt a expect text "Manage folder trust"
@@ -174,7 +204,7 @@ echo hello > "$T/README.md"; echo x > "$T/src/main.ts"
 tt t run --cols 100 --rows 30 --cwd "$T" "$ORCA" >/dev/null 2>&1
 check "trusted welcome label"    expect_within 10 t expect text "Folder trust: trusted"
 tt t key press t >/dev/null 2>&1
-expect_within 10 t expect text "Message Orca" >/dev/null 2>&1
+expect_within 10 t expect text "Message Risso" >/dev/null 2>&1
 tt t type '@' >/dev/null 2>&1
 check "trusted @ lists files"    expect_within 10 t expect text "README.md"
 check "trusted @ lists dirs"     expect_within 10 t expect text "src/"
@@ -184,7 +214,7 @@ tt t key press Escape >/dev/null 2>&1; tt t close >/dev/null 2>&1
 U=$(mktemp -d /tmp/orca-ext-u.XXXXXX); echo hello > "$U/README.md"
 tt u run --cols 100 --rows 30 --cwd "$U" "$ORCA" >/dev/null 2>&1
 expect_within 10 u expect text "Continue untrusted" >/dev/null 2>&1 && tt u key press u >/dev/null 2>&1
-expect_within 10 u expect text "Message Orca" >/dev/null 2>&1
+expect_within 10 u expect text "Message Risso" >/dev/null 2>&1
 tt u type '@' >/dev/null 2>&1
 check "untrusted @ opens mentions" expect_within 10 u expect text "Mentions"
 check "untrusted @ still reads files" expect_within 10 u expect text "README.md"
@@ -211,7 +241,7 @@ tt p close >/dev/null 2>&1; rm -rf "$P"
 C=$(mktemp -d /tmp/orca-ext-console.XXXXXX)
 tt console run --cols 160 --rows 40 --cwd "$C" "$ORCA" >/dev/null 2>&1
 expect_within 10 console expect text "Continue untrusted" >/dev/null 2>&1 && tt console key press u >/dev/null 2>&1
-check "wide console composer" expect_within 10 console expect text "Message Orca"
+check "wide console composer" expect_within 10 console expect text "Message Risso"
 tt console key press Ctrl+t >/dev/null 2>&1
 check "Ctrl+T opens Threads at 160 columns" tt console expect text "Threads"
 tt console key press Tab >/dev/null 2>&1
@@ -224,7 +254,7 @@ tt console key press Tab >/dev/null 2>&1
 tt console type 'console-filter' >/dev/null 2>&1
 check "Tab lets Threads search" tt console expect text "⌕ console-filter"
 tt console key press Ctrl+t >/dev/null 2>&1
-check "Ctrl+T returns to the composer" tt console expect text "Message Orca"
+check "Ctrl+T returns to the composer" tt console expect text "Message Risso"
 check "Ctrl+T closes Threads" tt console expect text "Threads" --not
 tt console key press Ctrl+t >/dev/null 2>&1
 check "Threads before 90-column resize" tt console expect text "Threads"
@@ -233,14 +263,14 @@ check "90-column resize hides Threads" tt console expect text "Threads" --not
 tt console key press Ctrl+t >/dev/null 2>&1
 tt console key press Ctrl+t >/dev/null 2>&1
 check "Ctrl+T reports the narrow layout" tt console expect text "The console needs at least 100 columns and 24 rows."
-check "90-column terminal keeps the composer" tt console expect text "Message Orca"
+check "90-column terminal keeps the composer" tt console expect text "Message Risso"
 tt console close >/dev/null 2>&1
 rm -rf "$C"
 
 # ------------------------------------------------------------- part F: live (opt-in)
-if [ "${LIVE:-0}" = "1" ] && [ -z "${ORCA_API_KEY:-}" ] && [ -z "${DEEPSEEK_API_KEY:-}" ] \
-   && [ ! -f "${ORCA_HOME:-$HOME/.orca}/auth.json" ]; then
-  echo "LIVE=1 needs a configured key: ORCA_API_KEY, DEEPSEEK_API_KEY or ~/.orca/auth.json" >&2
+if [ "${LIVE:-0}" = "1" ] && [ -z "${RISSO_API_KEY-${ORCA_API_KEY-}}" ] && [ -z "${DEEPSEEK_API_KEY:-}" ] \
+   && [ ! -f "$live_home/auth.json" ]; then
+  echo "LIVE=1 needs a configured key: RISSO_API_KEY, ORCA_API_KEY, DEEPSEEK_API_KEY or $live_home/auth.json" >&2
   exit 2
 fi
 

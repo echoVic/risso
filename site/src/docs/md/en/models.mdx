@@ -3,21 +3,21 @@
 Select a provider model with --model for an interactive or headless run:
 
 ~~~bash
-orca --model deepseek-v4-pro "Explain the current architecture"
-orca exec --model deepseek-flash "Fix the import ordering" \
+risso --model deepseek-v4-pro "Explain the current architecture"
+risso exec --model deepseek-flash "Fix the import ordering" \
   --verifier "cargo fmt --check"
 ~~~
 
 The supported model names and endpoint behavior come from the selected
 provider. Do not treat an example model name as a promise that every endpoint
-supports it. Run orca doctor to inspect the effective local model and endpoint
+supports it. Run risso doctor to inspect the effective local model and endpoint
 configuration before launching a task.
 
 For DeepSeek, `deepseek-flash` is the canonical Flash preset and currently
 targets DeepSeek-V4.1-Flash. It supports image understanding and uses the Flash
 price tier. The retired `deepseek-v4-flash` and
 `deepseek-v4-flash-vision-exp` names remain valid compatibility inputs, but
-Orca normalizes both to `deepseek-flash` before routing, persistence, cache
+Risso normalizes both to `deepseek-flash` before routing, persistence, cache
 identity, and cost estimation. They are not shown as separate models in the
 interactive selector.
 
@@ -32,10 +32,10 @@ time, except on Chinese public holidays. Weekends and public holidays are
 off-peak all day.
 
 DeepSeek's fees for web search, web fetch and OCR, which it bills apart from
-tokens (per search or fetch, and per OCR page), count too. Orca builds these
+tokens (per search or fetch, and per OCR page), count too. Risso builds these
 prices in: they are the same at every hour, and neither pricing refresh nor
-`[models."<name>".pricing]` changes them. See [Web search and fetch](configuration.md#web-search-and-fetch)
-and [Reading documents and images](configuration.md#reading-documents-and-images).
+`[models."<name>".pricing]` changes them. See [Web search and fetch](#configuration/web-search-and-fetch)
+and [Reading documents and images](#configuration/reading-documents-and-images).
 
 The estimate is one figure, and the fees are also listed apart from it. `/cost`
 and `/status` show the tool fees and the searches, fetches and OCR pages billed
@@ -44,14 +44,14 @@ for them once there are any, and each `usage.updated` event carries
 `service_usage` (the billed `deepseek_searches`, `deepseek_fetches` and
 `deepseek_ocr_pages`).
 
-Orca ships with built-in prices last verified on 2026-12-04. The first session
+Risso ships with built-in prices last verified on 2026-12-04. The first session
 in each process checks whether cached prices are missing or at least 24 hours old
 and, if needed, refreshes them from models.dev in the background. Refreshing
 does not block startup, and a failed refresh keeps the existing prices.
-Development builds skip refresh unless `ORCA_PRICING_URL` is set to a URL.
-`ORCA_PRICING_URL=off` disables refresh in any build (case-insensitive, with
+Development builds skip refresh unless `RISSO_PRICING_URL` is set to a URL.
+`RISSO_PRICING_URL=off` disables refresh in any build (case-insensitive, with
 surrounding whitespace ignored).
-Run `orca doctor` to see the price source, refresh setting, and current
+Run `risso doctor` to see the price source, refresh setting, and current
 DeepSeek peak or off-peak hours in its `pricing` line. To disable pricing
 refresh, or to price a model yourself, add this to your user configuration:
 
@@ -66,12 +66,12 @@ output = 1.5
 ~~~
 
 A model priced this way costs the same at every hour. Both settings are read
-only from the user configuration; a project's `.orca/config.toml` cannot
+only from the user configuration; a project's `.risso/config.toml` cannot
 change them.
 
 ## Default model
 
-When no model is configured, or the model is `auto`, Orca uses
+When no model is configured, or the model is `auto`, Risso uses
 `deepseek-flash`. Earlier versions routed `auto` to `deepseek-v4-pro`; set
 `model = "deepseek-v4-pro"` in configuration, or pass `--model deepseek-v4-pro`,
 to keep Pro as the default. The welcome screen and the status bar show the
@@ -87,7 +87,7 @@ reasoning_effort = "high"
 ~~~
 
 Declare capabilities for a specific provider model under its quoted model ID.
-Explicit declarations override Orca's built-in model metadata:
+Explicit declarations override Risso's built-in model metadata:
 
 ~~~toml
 model = "provider/multimodal-model"
@@ -97,8 +97,8 @@ supports_images = true
 ~~~
 
 ~~~bash
-export ORCA_MODEL="deepseek-v4-pro"
-export ORCA_REASONING_EFFORT="high"
+export RISSO_MODEL="deepseek-v4-pro"
+export RISSO_REASONING_EFFORT="high"
 ~~~
 
 The supported reasoning-effort values are low, high, and max. Set it through
@@ -112,7 +112,7 @@ needs a different capability, latency, or cost profile, then record the
 verifier result. Execution budgets are separate from model selection:
 
 ~~~bash
-orca exec \
+risso exec \
   --model deepseek-flash \
   --max-turns 15 \
   --max-cost-usd 2 \
@@ -121,4 +121,4 @@ orca exec \
 ~~~
 
 For model, credential, endpoint, and trust precedence, see
-[Configuration](configuration.md).
+[Configuration](#configuration).

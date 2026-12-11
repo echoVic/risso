@@ -17,7 +17,7 @@ counts towards the sweep; the revoke race is reported as INFO because it is timi
 dependent.
 
 Usage:
-    python3 scripts/eval/trust_race_probe.py [--binary target/release/orca] [--trials 10]
+    python3 scripts/eval/trust_race_probe.py [--binary target/release/risso] [--trials 10]
 """
 
 from __future__ import annotations
@@ -28,11 +28,12 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from source_home import isolated_env
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--writers", type=int, default=16)
     parser.add_argument("--trials", type=int, default=10)
     args = parser.parse_args()
@@ -59,7 +60,7 @@ def main() -> int:
 
     def new_env() -> dict:
         home = tempfile.mkdtemp(prefix="orca-trust-race-home-")
-        env = dict(os.environ)
+        env = isolated_env()
         env["ORCA_HOME"] = home
         return env
 

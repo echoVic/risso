@@ -88,15 +88,20 @@ mod tests {
 
     struct HomeGuard {
         previous: Option<std::ffi::OsString>,
+        _risso_home: orca_core::home::TestRissoHomeGuard,
     }
 
     impl HomeGuard {
         fn set(path: &std::path::Path) -> Self {
+            let risso_home = orca_core::home::TestRissoHomeGuard::clear();
             let previous = std::env::var_os(ORCA_HOME_ENV);
             unsafe {
                 std::env::set_var(ORCA_HOME_ENV, path);
             }
-            Self { previous }
+            Self {
+                previous,
+                _risso_home: risso_home,
+            }
         }
     }
 

@@ -1540,6 +1540,10 @@ fn tui_foreground_restart_reconciles_requested_and_started_states() {
                 .arg("--test-threads=1")
                 .env(RESTART_CHILD_ENV, phase)
                 .env("ORCA_HOME", home)
+                .env(test_home_guard::FIXTURE_HOME, home)
+                .env_remove("RISSO_HOME")
+                .env_remove("RISSO_INVOKED_AS")
+                .env_remove("RISSO_NPM_BRIDGE")
                 .status()
                 .expect("start abrupt-owner-loss fixture");
             assert!(status.success(), "restart child failed for {phase}");
@@ -1732,3 +1736,6 @@ fn foreground_shutdown_barrier_closes_only_after_terminal_witness() {
         }
     });
 }
+
+#[path = "../src/test_home_guard.rs"]
+mod test_home_guard;

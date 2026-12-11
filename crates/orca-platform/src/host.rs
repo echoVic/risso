@@ -92,3 +92,31 @@ impl fmt::Display for HostPlatform {
         write!(formatter, "{} {}", self.os, self.architecture)
     }
 }
+
+/// Windows account name in the `DOMAIN\user` form accepted by `tasklist`.
+#[cfg(windows)]
+pub fn windows_account_name() -> std::io::Result<std::ffi::OsString> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Security::Authentication::Identity::{
+        GetUserNameExW, NameSamCompatible,
+    };
+
+    // A SAM-compatible name combines a NetBIOS domain with a username.
+    let mut name = [0u16; 512];
+    let mut len = name.len() as u32;
+    if !unsafe { GetUserNameExW(NameSamCompatible, name.as_mut_ptr(), &mut len) } {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(std::ffi::OsString::from_wide(&name[..len as usize]))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_account_name_is_domain_qualified() {
+    let account = windows_account_name().unwrap();
+    let account = account.to_string_lossy();
+    let (domain, user) = account
+        .split_once('\\')
+        .expect("SAM-compatible account name");
+    assert!(!domain.is_empty() && !user.is_empty() && !user.contains('\0'));
+}

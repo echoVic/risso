@@ -217,11 +217,11 @@ mod tests {
     }
 
     fn edit_text(contents: &str, old: &str, new: &str) -> (ToolResult, String) {
-        let dir = temp_dir("line-endings");
-        let file = dir.join("test.txt");
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("test.txt");
         fs::write(&file, contents).unwrap();
         let raw = serde_json::json!({"path": "test.txt", "old_text": old, "new_text": new});
-        let result = execute(&make_request(None, Some(&raw.to_string())), &dir);
+        let result = execute(&make_request(None, Some(&raw.to_string())), dir.path());
         (result, fs::read_to_string(&file).unwrap())
     }
 

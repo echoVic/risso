@@ -800,6 +800,49 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn stdio_keeps_only_explicit_launch_markers() {
+        const CHILD: &str = "RISSO_TEST_STDIO_LAUNCH_MARKERS";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "transport::stdio::tests::stdio_keeps_only_explicit_launch_markers",
+                ])
+                .env(CHILD, "1")
+                .env("RISSO_INVOKED_AS", "inherited")
+                .env("RISSO_NPM_BRIDGE", "inherited")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+            return;
+        }
+        let fixture = tempfile::tempdir().unwrap();
+        let server = fixture.path().join("server.sh");
+        fs::write(&server, r#"
+read -r line
+printf '{"jsonrpc":"2.0","id":1,"result":{"invokedAs":"%s","bridge":"%s"}}\n' "${RISSO_INVOKED_AS-unset}" "${RISSO_NPM_BRIDGE-unset}"
+while read -r line; do :; done
+"#).unwrap();
+        let mut config =
+            stdio_test_config("markers", &server, vec![], STDIO_TEST_STARTUP_TIMEOUT_MS);
+        for explicit in [false, true] {
+            if explicit {
+                config.env.insert("RISSO_INVOKED_AS".into(), "orca".into());
+            }
+            let transport = StdioTransport::start(&config).unwrap();
+            let result = transport.initialize().unwrap();
+            assert_eq!(result["invokedAs"], if explicit { "orca" } else { "unset" });
+            assert_eq!(result["bridge"], "unset");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn stdio_reader_backpressures_unsolicited_response_floods() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let server = temp_dir.path().join("flooding_mcp_server.sh");
@@ -1901,7 +1944,7 @@ while IFS= read -r line; do :; done
 
         assert_eq!(
             error,
-            "MCP server 'future-stdio' requires protocol version 1999-01-01, which Orca does not support"
+            "MCP server 'future-stdio' requires protocol version 1999-01-01, which Risso does not support"
         );
     }
 }

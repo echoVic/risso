@@ -1,6 +1,6 @@
 # Terminal UI
 
-Run `orca` without a prompt to open the terminal UI. Press `?`, `F1`, or `Ctrl+K` when the composer is empty to open Help.
+Run `risso` without a prompt to open the terminal UI. Press `?`, `F1`, or `Ctrl+K` when the composer is empty to open Help.
 
 ## Command surfaces
 
@@ -20,7 +20,7 @@ Press `Ctrl+T` from the conversation to open the console. Press it again to retu
 | At least 100 columns and 24 rows | Threads and conversation. Overview opens over the conversation when focused. |
 | Below 100 columns or below 24 rows | Conversation and command panels. The console returns when the terminal grows again. |
 
-`Tab` cycles from Threads to the conversation to Overview and back. Open command pages and composer menus handle `Tab` themselves. `Shift+Tab` in the conversation cycles the approval mode. A command page handles mouse clicks and scrolling until you close it.
+`Tab` cycles from Threads to the conversation, to the terminal drawer when it is open, to Overview and back. Open command pages and composer menus handle `Tab` themselves. `Shift+Tab` in the conversation cycles the approval mode. A command page handles mouse clicks and scrolling until you close it.
 
 Threads groups conversations by project. Click a project header to expand or collapse it. Click a conversation to preview it, then click it again or press `Enter` to switch when the current workspace and conversation allow it. Other-project conversations open as read-only previews. To search conversations, press `Ctrl+S` while the console is visible, press `/` while Threads is focused, or click `⌕ Search threads`. An open composer menu keeps focus, and command pages that bind `Ctrl+S` use it for their own action. Type to filter, use `↑` / `↓`, `Ctrl+P` / `Ctrl+N`, or `PgUp` / `PgDn` to preview matches, then press `Enter` to open one. `Esc` closes search and restores the previous selection. `Ctrl+U` clears the query, and `Backspace` on an empty query closes search. `/resume parser` opens the same search with `parser` entered. When the console is hidden, `Ctrl+S` opens Sessions with its search active. Conversations over 32 MiB can still be opened when eligible.
 
@@ -29,6 +29,8 @@ Click `+ New thread` or select it and press `Enter`. While a turn is running, Th
 Overview summarizes the working tree, plan steps when available, and session spend and cache hits. Use `↑` and `↓` to select a row, then press `Enter` or click it. **Review** shows working-tree changes and Git actions. **Plan** shows the current or most recent plan. **Usage** shows session totals and recent completed foreground turns. `/cost` and the Threads Usage shortcut both open Usage.
 
 In Overview, expand **Subagents** to see the agents for the conversation. Opening a live agent takes you to its conversation, where you can send it a message. `Esc` returns to the main conversation. Saved agent conversations open read-only. **Background tasks** in Overview shows up to five tasks with their status by default. Choose **See all** to expand the list in place and **Show fewer** to return to five. Open a task to inspect it.
+
+Opening a shell command from **Background tasks** opens the terminal drawer under the conversation. It shows the command's output as it prints, while it runs and after it ends, with a tab for each of the main conversation's background commands and how the selected one stands: `running · 12s`, `exit 2`, `stopped` or `timed out`. The output follows new lines until you scroll up; `End` follows again. `←` and `→` switch commands, `x` stops the selected command after you confirm, and `Esc` closes the drawer. Click a tab to switch to it, or click `▾ Terminal` to close the drawer. Colours are not shown, and a progress line that redraws itself shows its last state. The drawer keeps the last 256 KiB of each command and opens a long one near its end. If Risso no longer has a command's output, for example after you resume the conversation, the drawer shows what the conversation recorded.
 
 `←` or `Esc` goes back one level in a detail view. `Esc` from Overview moves focus to the conversation. In Threads search, `Esc` closes search and restores the previous selection. Press it again to move focus to the conversation. In command pages, `Esc` closes the innermost form, search, or preview first. Use `Ctrl+T` to close the console.
 
@@ -40,7 +42,7 @@ In Overview, expand **Subagents** to see the agents for the conversation. Openin
 | --- | --- |
 | `s` | Stage the selected file in **Changes** or unstage it in **Staged**. In a diff, use `↑` and `↓` to select a hunk and `s` to stage or unstage that hunk. |
 | `c` | Open the commit form for staged changes. Type a summary, use `Ctrl+J` to add an optional body, and press `Enter` to commit. |
-| `p` | Review every push URL and confirm the push. Orca never force-pushes. Terminal credential prompts are disabled. A credential helper, or an ssh command you configured yourself, can still wait until you press `Esc` or the push times out. If Review says the push needs credentials, run `git push` once in a terminal, then try again in Review. |
+| `p` | Review every push URL and confirm the push. Risso never force-pushes. Terminal credential prompts are disabled. A credential helper, or an ssh command you configured yourself, can still wait until you press `Esc` or the push times out. If Review says the push needs credentials, run `git push` once in a terminal, then try again in Review. |
 | `o` | Open the selected file using `$VISUAL` or `$EDITOR`. |
 | `r` | Refresh the file list or the open diff. |
 | `Enter` | Open the selected file's diff. In a diff, insert the selected hunk and its line range into the main conversation's draft for you to edit and send. |
@@ -50,9 +52,9 @@ You can also use `←` to go back from the diff or file list.
 
 ## First run in a folder
 
-The first time Orca opens a folder it asks you to review the workspace
+The first time Risso opens a folder it asks you to review the workspace
 boundary: the workspace path, where the API key is read from, the folder-trust
-decision, and a summary of `orca doctor`.
+decision, and a summary of `risso doctor`.
 
 ~~~text
 ╭ Welcome ─────────────────────────────────────────────────────────╮
@@ -66,12 +68,12 @@ decision, and a summary of `orca doctor`.
 ╰──────────────────────────────────────────────────────────────────╯
 ~~~
 
-Trusting a folder lets Orca load that project's configuration, instructions,
+Trusting a folder lets Risso load that project's configuration, instructions,
 skills, agents, and workflows. It does not enable or bypass the OS sandbox.
-See [Approval modes](approval-modes.md) and [Configuration](configuration.md).
+See [Approval modes](#approval-modes) and [Configuration](#configuration).
 
 Nothing runs until you have answered (and, when no API key is set, entered
-one): a prompt given on the command line, as in `orca "fix the failing test"`,
+one): a prompt given on the command line, as in `risso "fix the failing test"`,
 is sent once you accept; a conversation named with `--continue` or `--resume`
 opens only then; and the MCP servers wait too. Choosing `E` exits without
 sending the prompt, opening the conversation, or starting any server.
@@ -91,7 +93,7 @@ bottom:
     │ edited src/auth/token.rs
  ●  token_valid now rejects the expiry second; the auth test passes.
 ────────────────────────────────────────────────────────────────────────────
- ›  Message Orca…  / commands · @ files · $ skills
+ ›  Message Risso…  / commands · @ files · $ skills
 ────────────────────────────────────────────────────────────────────────────
  ⇧Tab suggest      deepseek-flash · max · ctx 97% · 8.7k · $0.0031 · ? help
 ~~~
@@ -99,10 +101,10 @@ bottom:
 | Mark | Meaning |
 | --- | --- |
 | `›` | Your message. |
-| `●` | Orca's reply. |
+| `●` | Risso's reply. |
 | `⋯ thinking` | The model's reasoning, collapsed to one line. |
 | `✓` `✎` `✗` | A tool call that succeeded, edited a file, or failed, with its output under a `│` rail. |
-| `ℹ` | A notice from Orca. Long notices collapse like tool output. |
+| `ℹ` | A notice from Risso. Long notices collapse like tool output. |
 
 A collapsed row ends with `+N lines · ctrl+o to expand`. Press `Ctrl+O` to
 expand the latest one, `Ctrl+Shift+O` to expand all of them, or click a row.
@@ -129,7 +131,7 @@ and cost drop out first, then the context, then the model.
 With an empty input, `Esc` takes back your last message: the conversation
 rewinds to before it and the message returns to the input so you can edit it.
 
-## While Orca works
+## While Risso works
 
 A running turn shows an activity line above the input. The queue preview below it also appears in the console.
 
@@ -141,10 +143,10 @@ A running turn shows an activity line above the input. The queue preview below i
 
 - `Esc` first closes an open slash menu or `@` mention popup and keeps the
   draft. When neither is open, `Esc` interrupts the turn. `Ctrl+G` also interrupts
-  the turn. If the reply already shows text, Orca keeps what it received and
-  adds `(interrupted)`. If the reply reaches the model's output limit, Orca
+  the turn. If the reply already shows text, Risso keeps what it received and
+  adds `(interrupted)`. If the reply reaches the model's output limit, Risso
   keeps it with `(stopped at the output limit)`.
-  You can ask Orca to continue, including after you reopen the session.
+  You can ask Risso to continue, including after you reopen the session.
 - Before its first model request, a turn waits for any MCP server still
   connecting, so the model is offered its tools. The activity line says
   `connecting MCP servers` while it waits. `Esc` interrupts the wait and the turn.
@@ -173,16 +175,16 @@ panel:
 │ › 1  Allow once               run it now                                 │
 │   2  Allow this exact call    remember only this exact call              │
 │   3  Allow edit this session  skip approval for this tool until you quit │
-│   4  Deny                     ask Orca for another way                   │
+│   4  Deny                     ask Risso for another way                  │
 │                                                                          │
 │ ↑↓ move · 1/2/3/4 pick · Enter confirm · Esc deny                        │
 ╰──────────────────────────────────────────────────────────────────────────╯
 ~~~
 
 Press a number, or move with `↑`/`↓` and press `Enter`. `Esc` denies, except
-once a computer call has run in the turn: then Orca's Esc listener stops the
+once a computer call has run in the turn: then Risso's Esc listener stops the
 whole turn, even while a panel is open. On an ordinary existing-window panel,
-press `4` (Deny) to keep the window and let Orca continue. Other denials,
+press `4` (Deny) to keep the window and let Risso continue. Other denials,
 including password entry, stop the turn.
 When the call has no specific target (a search, for example), option 2 is not
 offered. If a preview is longer than the panel, `PgUp`/`PgDn` page through it.
@@ -192,14 +194,14 @@ apps this session, the saved app and all-app options, and Deny. Terminal and
 IDE panels omit the all-app options. Your existing windows instead offer only
 **Allow this window once**, **Allow this window this session**, and **Deny**;
 there is no saved window option. Password entry offers only **Allow typing
-this once** and **Deny**. See [Approval modes](approval-modes.md) for scopes and
-[Your windows](computer-use.md#your-windows) for known limits.
+this once** and **Deny**. See [Approval modes](#approval-modes) for scopes and
+[Your windows](#computer-use/your-windows) for known limits.
 
 `Shift+Tab` cycles the approval mode: suggest → auto-edit → full-auto → plan.
 Entering full-auto asks for confirmation first. While waiting for approval,
 the shortcut opens Full Access confirmation directly; after confirming, answer
 the original request once to continue. See
-[Approval modes](approval-modes.md) for what each mode allows.
+[Approval modes](#approval-modes) for what each mode allows.
 
 ## Background work and the tasks dock
 
@@ -218,7 +220,7 @@ With the console closed, background turns and agents appear in the tasks dock un
   answer. Press `Enter` in the dock (with an empty input), or click the row, to
   open that approval. When your current approval mode would run the tool
   without asking, the turn continues by itself and says so.
-- When background agents finish while you are idle, Orca continues the
+- When background agents finish while you are idle, Risso continues the
   conversation with their results.
 
 A shell command that is still running when its `bash` call returns keeps
@@ -226,7 +228,9 @@ running in the background, but not in the dock. Its row in the conversation
 says `still running` until the command ends, and then how it ended, also while
 you are idle: nothing after exit 0, otherwise `exit N`, `timed out`, `stopped`,
 `cancelled`, or `failed` when no exit code is known. After a resume, a row
-whose command was still running when Orca exited says `state unknown`.
+whose command was still running when Risso exited says `state unknown`. In the
+console, Overview lists these commands under **Background tasks**, and opening
+one shows its live output in the terminal drawer.
 
 `/agents` opens the Agent Workspace, which lists every task with its status.
 Select one and press `Enter`:
@@ -251,7 +255,7 @@ subagents cannot ask for approval, and they stop when the TUI quits.
 
 ## Alarms
 
-Send Orca a message like “Check this CI run in 10 minutes.” The main agent uses
+Send Risso a message like “Check this CI run in 10 minutes.” The main agent uses
 its `alarm` tool to set a one-time reminder for itself with a note and a time
 from 1 minute to 7 days ahead. A conversation can have up to 20 pending alarms.
 
@@ -259,14 +263,14 @@ When an alarm fires, you see an `Alarm due` row with its note. If the alarm
 wakes an idle conversation, the agent is asked to say first which alarm fired.
 During a running turn, the agent gets the alarm at its next step. Alarms run
 only in conversations open in the terminal UI. If you quit or switch
-conversations with alarms pending, Orca shows how many it paused. When you
+conversations with alarms pending, Risso shows how many it paused. When you
 resume, an overdue alarm wakes the conversation after its history appears. If
 you open it by title at startup, it waits for your first message.
 
 The main conversation shows the next alarm or recurring task above the input,
 for example `◷ 14:32 · note · 2 more`. Open `/schedule` to list both, type to
 search, or use `Ctrl+D` to cancel an alarm with confirmation. After 20 alarm
-wakes in a row without a message from you, Orca holds alarms until you send a
+wakes in a row without a message from you, Risso holds alarms until you send a
 message or press `Enter` in `/schedule`.
 Interrupting a turn with `Esc` also makes due alarms wait for your next message.
 Pressing `Enter` in `/schedule` can release that hold too. Notifications for the
@@ -274,19 +278,19 @@ Pressing `Enter` in `/schedule` can release that hold too. Notifications for the
 
 Subagents and side conversations cannot set alarms. While a side conversation
 is open, alarms cannot start a new main turn. A main turn already running can
-still receive them. Alarms are unavailable in `orca exec`, the app server, ACP,
+still receive them. Alarms are unavailable in `risso exec`, the app server, ACP,
 and the daemon. Orca 0.5.25 through 0.5.30 can open conversations saved with
 alarms and ignore the alarms. Older versions refuse to open them because they
 were saved by a newer version.
 
 ## Recurring tasks
 
-Ask Orca to do something on a timetable, such as “Summarize yesterday's local
+Ask Risso to do something on a timetable, such as “Summarize yesterday's local
 commits every weekday at 9.” The main agent proposes it with the `schedule`
 tool. Set an interval in minutes, hours, or days, or pick a time on chosen days
 of the week. Confirm a new task or a proposed change on a card that shows the
 name, timetable, next three runs, mode, and prompt. The card opens in every
-approval mode, and Orca saves the proposal only when you confirm it.
+approval mode, and Risso saves the proposal only when you confirm it.
 
 With `auto-edit`, the run can edit project files in a trusted workspace, and
 its shell commands have no network access. A `full-auto` run has full access,
@@ -302,16 +306,16 @@ In `/schedule`, select a task and press `Ctrl+S` to pause or resume it,
 A running task appears as `<task name> · scheduled` in `/agents`, the dock,
 and the console's Overview. You can open its conversation, send it a message,
 or stop it like any other agent. By default, a task pauses after three failed
-runs in a row, and Orca stops any run that reaches 30 minutes.
+runs in a row, and Risso stops any run that reaches 30 minutes.
 
 Tasks run only while their conversation is open in the terminal UI. Reopening
 the conversation makes up at most one missed run per active task. Switching
 conversations or quitting stops runs under way. Recurring tasks are unavailable
-in `orca exec`, the app server, ACP, and the daemon.
+in `risso exec`, the app server, ACP, and the daemon.
 
 ## Plan mode
 
-`/plan` (or `Shift+Tab` to plan) switches to read-only planning. Orca
+`/plan` (or `Shift+Tab` to plan) switches to read-only planning. Risso
 investigates without changing anything, may ask you questions, and then
 proposes a plan:
 
@@ -336,7 +340,7 @@ when the conversation started in plan mode) and starts the implementation.
 Choosing 2 keeps you in plan mode so you can send feedback. You can switch to
 plan mode in the middle of a conversation; `/plan off` leaves it.
 
-When Orca asks questions, answer with the number keys or `↑`/`↓` and `Enter`;
+When Risso asks questions, answer with the number keys or `↑`/`↓` and `Enter`;
 `←`/`→` move between questions, and `Ctrl+T` lets you answer in the chat
 instead.
 
@@ -350,14 +354,14 @@ instead.
 ~~~
 
 The full text appears as one collapsible notice in the conversation. Click the strip to show it again. When you come back to the terminal after about three quiet minutes,
-Orca writes a recap on its own. Recap is not available when the TUI is
+Risso writes a recap on its own. Recap is not available when the TUI is
 attached to a daemon session over ACP.
 
 ## Side conversations
 
 `/side` opens a side conversation for a quick question that should not change
 the main one. `Ctrl+/` switches between the two, and `Ctrl+C` closes the side
-conversation. See [Side conversations](side-conversations.md).
+conversation. See [Side conversations](#side-conversations).
 
 ## MCP servers
 
@@ -372,7 +376,7 @@ conversation. See [Side conversations](side-conversations.md).
 | `Ctrl+E` / `Ctrl+G` | Enable or disable a saved server, or switch between on-demand and eager tool loading. |
 | `Ctrl+D` | Confirm removal of a saved server. |
 
-Adding, enabling, disabling, changing tool loading, and removing a server update the user configuration. Saved changes take effect the next time Orca attaches a runtime to a new, resumed, forked, or side conversation. Configured servers connect in the background as soon as Orca is ready, including before the first message. An attached daemon session displays its catalog. Manage its connections from the machine running the daemon.
+Adding, enabling, disabling, changing tool loading, and removing a server update the user configuration. Saved changes take effect the next time Risso attaches a runtime to a new, resumed, forked, or side conversation. Configured servers connect in the background as soon as Risso is ready, including before the first message. An attached daemon session displays its catalog. Manage its connections from the machine running the daemon.
 
 ## MCP prompts
 
@@ -390,13 +394,13 @@ Arguments follow the command, separated by spaces, and fill the prompt's
 arguments in order; the last one takes the rest of the text, spaces
 included. `/mcp__github__review_pr 123 main` sets `pr` to `123` and `branch`
 to `main`. An optional argument you leave out is not sent. When a required
-argument is missing, or a prompt that takes no arguments gets some, Orca
+argument is missing, or a prompt that takes no arguments gets some, Risso
 shows the usage, such as `usage: /mcp__github__review_pr <pr> [branch]`, and
 runs nothing. Choosing a prompt that takes arguments in the menu fills in
 its command for you to add them. `↑` brings back a prompt command you ran,
 as it does a message.
 
-Orca asks the server to fill in the prompt and sends what comes back as your
+Risso asks the server to fill in the prompt and sends what comes back as your
 message: its text, with its images attached. Between turns it goes out at
 once; during a turn it is queued, like a message you send then. It goes only
 to the conversation you ran it in: if you start, resume, or switch to
@@ -408,7 +412,7 @@ its end. This `Esc` comes before the ones that clear a draft or take back a
 message, and the draft stays. During a turn, `Esc` first closes an open
 slash menu or `@` mention popup. When neither is open, `Esc` interrupts the
 turn and the prompt runs on. The text
-goes out as the server wrote it: an `@path` in it is not a mention, and Orca
+goes out as the server wrote it: an `@path` in it is not a mention, and Risso
 reads no file for it. When the server reports an error, or its answer is
 empty or more than one message can carry (over 1,048,576 characters of
 text, more than 600 images, or images over 5 MiB in all), the conversation
@@ -419,7 +423,7 @@ message too. Run one then, and what the server returns is your first
 message, which starts the conversation. While a server is still connecting
 and has listed no prompts yet, `/mcp__<server>__…` says
 `MCP server <name> is still connecting; try again in a moment.` A TUI
-attached to a daemon session with `orca attach` has no MCP prompt commands.
+attached to a daemon session with `risso attach` has no MCP prompt commands.
 
 ## Moving around the conversation
 
@@ -435,10 +439,10 @@ attached to a daemon session with `orca attach` has no MCP prompt commands.
 
 With the console hidden, `/resume` opens Sessions for the current project. `/resume parser` starts with `parser` in the search box. `Ctrl+S` opens Sessions with its search field active. Press `Ctrl+A` to see all projects, `Enter` to resume, `Ctrl+F` to fork, `Ctrl+R` to rename, `Ctrl+E` to archive after confirmation, or `Ctrl+D` to delete after confirmation. Press `Ctrl+G` to show archived conversations. In that view, `Ctrl+E` restores the selected conversation without confirmation, and `Ctrl+G` returns to active conversations. `/new` starts a fresh conversation. `/fork <title>` and `/rename <title>` act on the current one.
 
-Use `orca --resume <id>` to reopen an archived conversation, even if it is compressed.
+Use `risso --resume <id>` to reopen an archived conversation, even if it is compressed.
 You can reopen the same archive more than once. `/compact` compacts the model's
 context and leaves the conversation's visible history in place. See
-[Conversation continuity](session-commands.md) for command-line resume.
+[Conversation continuity](#session-commands) for command-line resume.
 
 ## Model, skills, usage, and goals
 
@@ -452,23 +456,23 @@ context and leaves the conversation's visible history in place. See
 
 `/rewind` (alias `/checkpoint`) lists checkpoints with their prompts, file counts, and dry-run diffs. Press `Enter` to choose whether to restore files, rewind the conversation, do both, or summarize one side of the conversation. File restores show a centered confirmation with the planned changes and skipped files. `Tab` toggles its diff and `PgUp` / `PgDn` scroll the confirmation body. During a turn, `/rewind` shows “Rewind is available when the turn finishes.” Leave it open to load the checkpoints as soon as the turn ends.
 
-An empty list says “No checkpoints yet. They appear after Orca edits files.” When file history is disabled, it says “Rewind is off in this session's settings.” A message without a file checkpoint can still offer conversation actions. Checkpoints cover edits made through `edit`, `write_file`, and `apply_patch`. The command-line equivalent is `orca rewind`.
+An empty list says “No checkpoints yet. They appear after Risso edits files.” When file history is disabled, it says “Rewind is off in this session's settings.” A message without a file checkpoint can still offer conversation actions. Checkpoints cover edits made through `edit`, `write_file`, and `apply_patch`. The command-line equivalent is `risso rewind`.
 
 ## Quitting
 
-`Ctrl+C` twice, while no turn runs, quits: Orca stops every stdio MCP server,
+`Ctrl+C` twice, while no turn runs, quits: Risso stops every stdio MCP server,
 saves the conversation, puts the terminal back, and prints the
-`orca --resume <SESSION_ID>` command for the conversation.
+`risso --resume <SESSION_ID>` command for the conversation (`orca --resume <SESSION_ID>` on a legacy launch).
 
 SIGTERM, SIGHUP, and SIGINT sent from outside (by `kill`, a terminal window
-closing, or a job runner) quit Orca the same way at any time: a signal first
-interrupts a turn that is still running. Orca then exits with 128 plus the
+closing, or a job runner) quit Risso the same way at any time: a signal first
+interrupts a turn that is still running. Risso then exits with 128 plus the
 signal's number: 143 for SIGTERM, 129 for SIGHUP, 130 for SIGINT. After SIGHUP
 the terminal is gone, so nothing more is drawn and no resume command is
 printed; a terminal that closes without sending SIGHUP counts as one. Any
 signal within half a second of the first counts as the same one, since a
 closing terminal or a wrapper script can deliver it twice. A signal after that
 exits at once, and so does a quit that takes longer than 10 seconds, once the
-terminal is put back. A TUI attached to a daemon session with `orca attach`
+terminal is put back. A TUI attached to a daemon session with `risso attach`
 only disconnects: the daemon's session goes on, a running turn too. This
 applies on macOS and Linux.

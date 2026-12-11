@@ -1,9 +1,9 @@
 # 目标导向任务
 
-Orca 的公开 CLI 不要求单独的目标文件格式。将目标、边界和验收条件写进任务请求，再用资源限制和验证器让这些边界可执行。
+Risso 的公开 CLI 不要求单独的目标文件格式。将目标、边界和验收条件写进任务请求，再用资源限制和验证器让这些边界可执行。
 
 ~~~bash
-orca exec \
+risso exec \
   --mode suggest \
   --max-turns 20 \
   --max-tool-calls 80 \
@@ -28,9 +28,13 @@ orca exec \
 长提示词应放在仓库中的脚本或 CI 任务里，不要依赖自定义命令空间。这样目标可以和验证器一起审查，也便于迁移：
 
 ~~~bash
-orca exec --output-format jsonl --save-history \
+risso exec --output-format jsonl --save-history \
   --verifier "./scripts/verify-auth.sh" \
-  "$(cat .orca/tasks/fix-token-refresh.txt)" > run.jsonl
+  "$(cat .risso/tasks/fix-token-refresh.txt)" > run.jsonl
 ~~~
 
 已记录运行未完成时，使用新的位置说明恢复。不要假设中断的工具调用已自动回滚。
+
+## 终态验证
+
+验证器回复无法使用时，Goal 模式会暂停，并提示用户检查后恢复。被拒绝的回复会计入 Goal 令牌预算。Risso 会在 `<home>/goal-verifier-rejected-reply.json` 中保留仅所有者可读的有限诊断，包含会话、Goal 和外层回合 ID。回复摘录可能含有任务隐私信息。

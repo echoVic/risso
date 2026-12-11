@@ -420,7 +420,7 @@ struct StoredSurfaceMutation {
 
 impl GoalStore {
     pub fn load_default() -> Result<Self, GoalStoreError> {
-        let home = orca_home();
+        let home = goal_store_home(orca_core::home::orca_home())?;
         Self::open_with_legacy(home.join(DATABASE_FILENAME), home.join(LEGACY_FILENAME))
     }
 
@@ -5498,8 +5498,15 @@ fn legacy_state(goal: &ThreadGoal) -> GoalState {
     }
 }
 
-fn orca_home() -> PathBuf {
-    orca_core::home::orca_home().unwrap_or_else(|| PathBuf::from(".orca"))
+fn goal_store_home(home: Option<PathBuf>) -> Result<PathBuf, GoalStoreError> {
+    let home = home.ok_or_else(|| {
+        GoalStoreError::Invalid("Could not locate the Risso home for the goal store".into())
+    })?;
+    if home.is_absolute() {
+        Ok(home)
+    } else {
+        Ok(std::path::absolute(home)?)
+    }
 }
 
 #[cfg(test)]
@@ -5517,6 +5524,25 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn default_goal_store_requires_a_home_and_resolves_relative_overrides() {
+        let error = goal_store_home(None).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Could not locate the Risso home")
+        );
+        assert_eq!(
+            goal_store_home(Some(PathBuf::from(".orca"))).unwrap(),
+            std::env::current_dir().unwrap().join(".orca")
+        );
+        let home = tempfile::tempdir().unwrap();
+        assert_eq!(
+            goal_store_home(Some(home.path().to_path_buf())).unwrap(),
+            home.path()
+        );
+    }
 
     fn create_goal(store: &GoalStore, session_id: &str) -> GoalRecord {
         store

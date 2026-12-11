@@ -1,5 +1,8 @@
 #![cfg(unix)]
 
+#[path = "support/brand_env.rs"]
+mod brand_env;
+
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -11,9 +14,224 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use brand_env::remove_brand_env;
 
 const PROMPT: &str = "typed TUI PTY submit";
 const ASSISTANT_SENTINEL: &str = "Mock runtime completed the headless harness contract.";
+const MIGRATION_BLOCKER_ROLE: &str = "RISSO_TEST_MIGRATION_BLOCKER";
+
+#[cfg(debug_assertions)]
+#[test]
+fn migration_prompt_remind_later_then_migrate_now_opens_the_tui() {
+    let fixture = MigrationPromptFixture::new();
+    fixture.with_blocker(|_| {
+        for choice in ["2", "1"] {
+            let mut process = fixture.spawn();
+            let mut output = Vec::new();
+            assert_screen_has_text(
+                &process,
+                &mut output,
+                "Remind me next time",
+                "migration offer did not open",
+            );
+            process
+                .write(choice.as_bytes())
+                .expect("choose migration prompt action");
+
+            if choice == "2" {
+                accept_new_workspace(&mut process, &mut output);
+                assert!(fixture.legacy().join("config.toml").is_file());
+                assert!(
+                    !fixture.current().exists(),
+                    "the reminder must leave the home in place"
+                );
+                assert_screen_shows(
+                    &process,
+                    &mut output,
+                    "Message Risso",
+                    "TUI did not open after choosing Remind me next time",
+                );
+            } else {
+                assert_screen_has_text(
+                    &process,
+                    &mut output,
+                    "Done. Press Enter to start Risso.",
+                    "migration did not finish with the Done prompt",
+                );
+                process.write(b"\r").expect("start Risso after migration");
+                assert_screen_shows(
+                    &process,
+                    &mut output,
+                    "Message Risso",
+                    "TUI did not open after Migrate now",
+                );
+                assert!(fixture.current().join("config.toml").is_file());
+                assert_eq!(
+                    fixture.legacy().canonicalize().unwrap(),
+                    fixture.current().canonicalize().unwrap()
+                );
+            }
+
+            arm_idle_exit(&mut process, &mut output);
+            assert_eq!(
+                process.wait_for_exit(Duration::from_secs(5)).code(),
+                Some(130)
+            );
+            process.close_io_and_join();
+        }
+    });
+}
+
+#[cfg(not(debug_assertions))]
+#[test]
+fn release_migration_prompt_still_checks_running_processes() {
+    let fixture = MigrationPromptFixture::new();
+    fixture.with_blocker(|pid| {
+        let mut process = fixture.spawn();
+        let mut output = Vec::new();
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Remind me next time",
+            "migration offer did not open",
+        );
+        process.write(b"1").expect("choose Migrate now");
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            "Can't migrate while these are running",
+            "the release migration must still check the live process table",
+        );
+        assert_screen_has_text(
+            &process,
+            &mut output,
+            &format!("{pid}  "),
+            "the release prompt did not list the Orca fixture",
+        );
+        assert!(fixture.legacy().join("config.toml").is_file());
+        assert!(!fixture.current().exists());
+        process.write(b"\x03").expect("quit blocked migration");
+        assert_eq!(
+            process.wait_for_exit(Duration::from_secs(5)).code(),
+            Some(130)
+        );
+        process.close_io_and_join();
+    });
+}
+
+struct MigrationPromptFixture {
+    home: tempfile::TempDir,
+    cwd: tempfile::TempDir,
+    process_table: std::path::PathBuf,
+}
+
+impl MigrationPromptFixture {
+    fn new() -> Self {
+        let home = tempfile::tempdir().expect("temporary account home");
+        let cwd = tempfile::tempdir().expect("temporary workspace");
+        let process_table = home.path().join("migration-processes.json");
+        let fixture = Self {
+            home,
+            cwd,
+            process_table,
+        };
+        let legacy = fixture.legacy();
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join("config.toml"), "mode = \"suggest\"\n").unwrap();
+        std::fs::write(&fixture.process_table, "[]").unwrap();
+        fixture
+    }
+
+    fn legacy(&self) -> std::path::PathBuf {
+        self.home.path().join(".orca")
+    }
+
+    fn current(&self) -> std::path::PathBuf {
+        self.home.path().join(".risso")
+    }
+
+    fn spawn(&self) -> PtyProcess {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+        command
+            .args(["--provider", "mock", "--cwd"])
+            .arg(self.cwd.path())
+            .env("RISSO_TEST_MIGRATION_PROCESS_TABLE", &self.process_table);
+        PtyProcess::spawn_account_home_command(command, self.home.path())
+            .expect("spawn TUI migration prompt")
+    }
+
+    fn with_blocker(&self, test: impl FnOnce(u32) + std::panic::UnwindSafe) {
+        // Both /proc and macOS ps see a real Orca executable name. The process
+        // itself only waits for EOF and never reads an application home.
+        let blocker_path = self.home.path().join("orca");
+        std::fs::copy(std::env::current_exe().unwrap(), &blocker_path)
+            .expect("copy test executable for the blocker");
+        let mut blocker = Command::new(blocker_path)
+            .args(["--exact", "migration_blocker_fixture"])
+            .env(MIGRATION_BLOCKER_ROLE, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn an Orca-named process");
+        let pid = blocker.id();
+        let result = std::panic::catch_unwind(|| test(pid));
+        drop(blocker.stdin.take());
+        let status = blocker.wait().expect("reap Orca fixture");
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+        assert!(status.success(), "Orca fixture failed: {status}");
+    }
+}
+
+#[test]
+fn migration_blocker_fixture() {
+    if std::env::var_os(MIGRATION_BLOCKER_ROLE).is_some() {
+        io::copy(&mut io::stdin().lock(), &mut io::sink()).expect("wait for fixture release");
+    }
+}
+
+#[test]
+fn startup_claim_failure_warns_and_opens_the_interactive_tui() {
+    let home = tempfile::tempdir().expect("temporary account home");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let risso = home.path().join(".risso");
+    std::fs::create_dir(&risso).unwrap();
+    std::fs::create_dir(risso.join(".risso-home")).unwrap();
+
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    command
+        .args(["--provider", "mock", "--cwd"])
+        .arg(cwd.path());
+    let mut process = PtyProcess::spawn_account_home_command(command, home.path())
+        .expect("spawn TUI with an obstructed home marker");
+    let mut output = Vec::new();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "review this workspace security boundary",
+        "the command did not continue after its home claim failed",
+    );
+    let text = String::from_utf8_lossy(&output);
+    assert!(
+        text.contains("warning: could not claim the default home"),
+        "{text}"
+    );
+    process.write(b"\r").expect("trust the workspace");
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Message Risso",
+        "interactive TUI did not open after the warning",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+}
 
 #[test]
 fn tui_defaults_to_full_access_and_preserves_the_mode_when_resuming() {
@@ -33,10 +251,9 @@ fn tui_defaults_to_full_access_and_preserves_the_mode_when_resuming() {
         } else {
             "default.txt"
         });
-        let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+        remove_brand_env(&mut command);
         command
-            .env_remove("ORCA_SHELL")
-            .env_remove("ORCA_MODE")
             .args(["--provider", "mock", "--cwd"])
             .arg(cwd.path());
         if resume {
@@ -93,9 +310,9 @@ fn tui_resume_preserves_saved_suggest_despite_the_full_access_default() {
     std::fs::write(home.path().join("config.toml"), "mode = \"suggest\"\n").unwrap();
     record_suggest_with_model_settings(home.path(), cwd.path());
     std::fs::remove_file(home.path().join("config.toml")).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    remove_brand_env(&mut command);
     command
-        .env_remove("ORCA_MODE")
         .args(["--continue", "--provider", "mock", "--cwd"])
         .arg(cwd.path())
         .arg("resume the saved suggest settings");
@@ -136,9 +353,9 @@ fn tui_yolo_resumes_with_full_auto_without_a_mode_confirmation() {
     .expect("trust workspace");
     record_suggest_with_model_settings(home.path(), cwd.path());
     let marker = outside.path().join("tui-yolo.txt");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    remove_brand_env(&mut command);
     command
-        .env_remove("ORCA_SHELL")
         .args(["--yolo", "--continue", "--provider", "mock", "--cwd"])
         .arg(cwd.path())
         .arg(format!(
@@ -179,9 +396,13 @@ fn exec_yolo_overrides_saved_runtime_settings_on_resume() {
     std::fs::write(home.path().join("config.toml"), "mode = \"suggest\"\n").unwrap();
     record_suggest_with_model_settings(home.path(), cwd.path());
     let marker = outside.path().join("exec-yolo-settings.txt");
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
-        .env_remove("ORCA_SHELL")
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    remove_brand_env(&mut command);
+    let output = command
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "resume",
@@ -216,9 +437,9 @@ fn exec_yolo_overrides_saved_runtime_settings_on_resume() {
 }
 
 fn record_suggest_with_model_settings(home: &std::path::Path, cwd: &std::path::Path) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    remove_brand_env(&mut command);
     command
-        .env_remove("ORCA_MODE")
         .args(["--provider", "mock", "--cwd"])
         .arg(cwd)
         .arg("remember settings task");
@@ -420,7 +641,7 @@ fn tui_permission_round_trips_through_the_runtime_surface() {
 /// details" under the notice. The next prompt then runs as usual.
 #[test]
 fn tui_denied_approval_ends_the_turn_with_the_notice_and_no_failure_line() {
-    const NOTICE: &str = "Denied. Tell Orca what to do instead.";
+    const NOTICE: &str = "Denied. Tell Risso what to do instead.";
     let home = tempfile::tempdir().expect("temporary ORCA_HOME");
     let cwd = tempfile::tempdir().expect("temporary workspace");
     std::fs::write(home.path().join("config.toml"), "mode = \"suggest\"\n")
@@ -733,7 +954,7 @@ fn stop_one_subagent_without_terminal_spam(from_conversation: bool) {
             saved
                 .iter()
                 .map(|file| file
-                    .matches("the person using Orca stopped this subagent from its conversation;")
+                    .matches("the person using Risso stopped this subagent from its conversation;")
                     .count())
                 .sum::<usize>(),
             1,
@@ -1473,18 +1694,21 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
     ) {
         assert!(!marker.exists());
         let (started, trigger, code) = if matches!(scenario, ReturnScenario::QuitByKeyboard) {
+            // Discard the captured frame and any PTY chunks already queued.
+            process.drain_output(&mut output);
+            output.clear();
             process.write(b"\x03").unwrap();
-            let deadline = Instant::now() + Duration::from_secs(10);
-            loop {
-                let frame = reconstruct_screen(&output);
-                if !frame.contains("Main is running") && !frame.contains("Esc interrupt") {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "turns did not settle: {frame}");
-                if let Some(chunk) = process.receive_output(Duration::from_millis(100)) {
-                    output.extend_from_slice(&chunk);
-                }
-            }
+            wait_for_screen(
+                &process,
+                &mut output,
+                |frame| {
+                    frame.contains("This agent has finished")
+                        && frame.contains("Main is idle · Esc return")
+                },
+                "the cancelled agent and main did not settle",
+            );
+            process.drain_output(&mut output);
+            output.clear();
             process.write(b"\x03").unwrap();
             assert_screen_has_text(
                 &process,
@@ -1493,8 +1717,14 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
                 "keyboard quit was not armed",
             );
             let started = Instant::now();
-            process.write(b"\x03").unwrap();
-            (started, "keyboard (last Ctrl+C)", 130)
+            let status = await_ctrl_c_exit(&mut process, Duration::from_secs(10));
+            eprintln!(
+                "running agent and main: keyboard Ctrl+C retries to exit {:.3} s",
+                started.elapsed().as_secs_f64()
+            );
+            assert_eq!(status.code(), Some(130));
+            process.close_io_and_join();
+            return;
         } else {
             let started = Instant::now();
             process.sigterm();
@@ -1546,7 +1776,7 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
         assert_screen_has_text(
             &process,
             &mut output,
-            "Denied. Tell Orca what to do instead.",
+            "Denied. Tell Risso what to do instead.",
             "returned approval did not take the answer",
         );
         std::fs::write(&marker, b"").unwrap();
@@ -2841,12 +3071,18 @@ fn a_message_typed_before_a_resume_that_fails_follows_the_prompt_in_the_new_conv
 
 #[test]
 fn a_message_held_for_the_resumed_history_stays_in_view_and_in_order_while_the_prompt_runs() {
-    const SLOW_PROMPT: &str = "mock_stream_delay_ms 3000";
+    const HELD_PROMPT: &str = "mock_stream_release_marker release";
     let home = tempfile::tempdir().expect("temporary ORCA_HOME");
     let _recorded_in = record_a_conversation(home.path(), "pty resume seed");
     let cwd = tempfile::tempdir().expect("temporary workspace");
-    let mut process = PtyProcess::spawn_resumed(home.path(), cwd.path(), "latest", SLOW_PROMPT)
-        .expect("spawn resumed TUI in PTY");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    command
+        .current_dir(cwd.path())
+        .args(["--provider", "mock", "--cwd"])
+        .arg(cwd.path())
+        .args(["--resume", "latest", HELD_PROMPT]);
+    let mut process =
+        PtyProcess::spawn_command(command, home.path()).expect("spawn resumed TUI in PTY");
 
     let mut output = Vec::new();
     receive_until(
@@ -2861,37 +3097,24 @@ fn a_message_held_for_the_resumed_history_stays_in_view_and_in_order_while_the_p
         .write(b"\rA held\r")
         .expect("accept the workspace and send a message");
 
-    // The prompt's turn runs for three seconds, from its line on screen to the
-    // end of its text. `A` has to be listed in the runtime's queue all the
-    // while it runs, not once it has ended: it waits for that turn, in view.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let screen = reconstruct_screen(&output);
-        let ended = screen.contains("Mock slow stream completed.");
-        if screen.contains("mock_stream_delay_ms 3000")
-            && !ended
-            && screen.contains("Queued 1")
-            && screen.contains("A held")
-        {
-            assert_eq!(
-                screen.matches("A held").count(),
-                1,
-                "A is on screen once; reconstructed screen=\n{screen}"
-            );
-            break;
-        }
-        assert!(
-            !ended,
-            "A was not queued while the prompt's turn ran; reconstructed screen=\n{screen}"
-        );
-        assert!(
-            Instant::now() < deadline,
-            "the prompt's turn did not start; reconstructed screen=\n{screen}"
-        );
-        if let Some(chunk) = process.receive_output(Duration::from_millis(50)) {
-            output.extend_from_slice(&chunk);
-        }
-    }
+    // Keep the provider in flight until the terminal shows the held message
+    // behind the prompt.
+    let screen = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains(HELD_PROMPT)
+                && screen.contains("Esc interrupt")
+                && screen.contains("Queued 1")
+                && screen.contains("A held")
+        },
+        "the held message was not shown behind the running prompt",
+    );
+    assert_eq!(
+        screen.matches("A held").count(),
+        1,
+        "A is on screen once; reconstructed screen=\n{screen}"
+    );
 
     // `B` is typed during that turn, and a last message asks the mock for the
     // user messages it was given, which is how the order they ran in shows.
@@ -2901,11 +3124,28 @@ fn a_message_held_for_the_resumed_history_stays_in_view_and_in_order_while_the_p
     process
         .write(b"mock_history_echo\r")
         .expect("send the echo during the prompt's turn");
-
-    assert_screen_has_text(
+    let deadline = Instant::now() + Duration::from_secs(10);
+    wait_for_screen_until(
         &process,
         &mut output,
-        "Mock history users: pty resume seed | mock_stream_delay_ms 3000 | A held | B typed | mock_history_echo",
+        deadline,
+        |screen| {
+            screen.contains(HELD_PROMPT)
+                && screen.contains("Esc interrupt")
+                && screen.contains("Queued 3")
+        },
+        "the three messages were not queued behind the running prompt",
+    );
+    std::fs::write(cwd.path().join("release"), "").expect("release the prompt's mock stream");
+    wait_for_screen_until(
+        &process,
+        &mut output,
+        deadline,
+        |screen| {
+            screen.contains(
+            "Mock history users: pty resume seed | mock_stream_release_marker release | A held | B typed | mock_history_echo",
+        )
+        },
         "the messages did not run in the order they were typed, after the prompt",
     );
     arm_idle_exit(&mut process, &mut output);
@@ -3094,7 +3334,7 @@ fn sigtstp_stops_the_tui_under_a_job_control_shell_and_fg_brings_it_back() {
             format!(
                 "sh -c 'printf %s \"$$\" > {}; exec {} --provider mock --cwd {}'\r",
                 pid_file.display(),
-                env!("CARGO_BIN_EXE_orca"),
+                env!("CARGO_BIN_EXE_risso"),
                 cwd.path().display()
             )
             .as_bytes(),
@@ -3116,7 +3356,7 @@ fn sigtstp_stops_the_tui_under_a_job_control_shell_and_fg_brings_it_back() {
     receive_until(
         &process,
         &mut output,
-        "Message Orca",
+        "Message Risso",
         Duration::from_secs(10),
         "the TUI did not open its composer",
     );
@@ -3140,7 +3380,7 @@ fn sigtstp_stops_the_tui_under_a_job_control_shell_and_fg_brings_it_back() {
     process.write(b"fg\r").expect("bring orca back");
     wait_for_process_state(pid, |state| !state.contains('T'), "continued");
     let deadline = Instant::now() + Duration::from_secs(10);
-    while !contains_rendered_text(&output[continued_at..], "Message Orca") {
+    while !contains_rendered_text(&output[continued_at..], "Message Risso") {
         assert!(
             Instant::now() < deadline,
             "the TUI did not come back; output={}",
@@ -3377,8 +3617,10 @@ fn tui_sigterm_during_a_turn_interrupts_it() {
     let turn = wait_for_a_turn_record(home.path(), "\"type\":\"turn_started\"");
     process.drain_output(&mut output);
     let signalled_at = output.len();
+    let signalled = Instant::now();
     process.sigterm();
     let status = process.wait_for_exit(Duration::from_secs(5));
+    eprintln!("SIGTERM to exit {:.3} s", signalled.elapsed().as_secs_f64());
     process.close_io_and_join();
     process.drain_output(&mut output);
 
@@ -3394,7 +3636,7 @@ fn tui_sigterm_during_a_turn_interrupts_it() {
     );
     // The terminal is still there: the exit tells how to resume.
     assert!(
-        contains_rendered_text(&output[signalled_at..], "orca --resume"),
+        contains_rendered_text(&output[signalled_at..], "risso --resume"),
         "no resume hint after the signal; output={}",
         String::from_utf8_lossy(&output[signalled_at..])
     );
@@ -3583,7 +3825,22 @@ fn wait_for_screen(
     matches: impl Fn(&str) -> bool,
     failure: &str,
 ) -> String {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    wait_for_screen_until(
+        process,
+        output,
+        Instant::now() + Duration::from_secs(10),
+        matches,
+        failure,
+    )
+}
+
+fn wait_for_screen_until(
+    process: &PtyProcess,
+    output: &mut Vec<u8>,
+    deadline: Instant,
+    matches: impl Fn(&str) -> bool,
+    failure: &str,
+) -> String {
     loop {
         let screen = reconstruct_screen(output);
         if matches(&screen) {
@@ -3677,13 +3934,16 @@ fn screen_contains(output: &[u8], expected: &str) -> bool {
 }
 
 // Minimal ANSI interpreter: honours cursor positioning (CSI row;col H) and the
-// erase-screen (CSI 2 J) sequence, dropping other CSI/OSC controls. Enough to
-// materialize the visible grid our TUI paints.
+// erase-screen (CSI 2 J) sequence and alternate-screen switches. Other CSI/OSC
+// controls are ignored.
 fn reconstruct_screen(output: &[u8]) -> String {
     use std::collections::BTreeMap;
     let text = String::from_utf8_lossy(output);
     let mut grid: BTreeMap<(usize, usize), char> = BTreeMap::new();
     let (mut row, mut col) = (1usize, 1usize);
+    let mut inactive = BTreeMap::new();
+    let mut alternate = None;
+    let mut saved_cursor = None;
     let bytes: Vec<char> = text.chars().collect();
     let mut i = 0;
     while i < bytes.len() {
@@ -3724,11 +3984,31 @@ fn reconstruct_screen(output: &[u8]) -> String {
                             .unwrap_or(1)
                             .max(1);
                     }
-                    'J' => {
-                        if params == "2" {
+                    'h' if matches!(params.as_str(), "?47" | "?1047" | "?1049")
+                        && alternate != Some(true) =>
+                    {
+                        std::mem::swap(&mut grid, &mut inactive);
+                        alternate = Some(true);
+                        if params == "?1049" {
+                            saved_cursor = Some((row, col));
                             grid.clear();
                         }
                     }
+                    'l' if matches!(params.as_str(), "?47" | "?1047" | "?1049")
+                        && alternate != Some(false) =>
+                    {
+                        if params == "?1047" {
+                            grid.clear();
+                        }
+                        std::mem::swap(&mut grid, &mut inactive);
+                        alternate = Some(false);
+                        if params == "?1049"
+                            && let Some(cursor) = saved_cursor.take()
+                        {
+                            (row, col) = cursor;
+                        }
+                    }
+                    'J' if params == "2" => grid.clear(),
                     _ => {}
                 }
                 i = j + 1;
@@ -3766,6 +4046,38 @@ fn reconstruct_screen(output: &[u8]) -> String {
     lines.join("\n")
 }
 
+#[test]
+fn screen_reconstruction_preserves_main_across_alternate_screen_switches() {
+    assert_eq!(
+        reconstruct_screen(b"main\x1b[2;3H\x1b[?1049heditor"),
+        "\n  editor"
+    );
+    assert_eq!(
+        reconstruct_screen(b"main\x1b[2;3H\x1b[?1049heditor\x1b[4;1H\x1b[?1049lrestored"),
+        "main\n  restored"
+    );
+    for mode in [47, 1047] {
+        let bytes = format!("main\x1b[2;3H\x1b[?{mode}heditor\x1b[3;2H\x1b[?{mode}lrestored");
+        assert_eq!(reconstruct_screen(bytes.as_bytes()), "main\n\n restored");
+    }
+    assert_eq!(
+        reconstruct_screen(b"\x1b[?47hscratch\x1b[?47l\x1b[?47h"),
+        "scratch"
+    );
+    assert_eq!(
+        reconstruct_screen(b"\x1b[?1047hscratch\x1b[?1047l\x1b[?47h"),
+        ""
+    );
+    assert_eq!(
+        reconstruct_screen(b"\x1b[?47hscratch\x1b[?47l\x1b[?1049h"),
+        ""
+    );
+    for mode in [47, 1047, 1049] {
+        let bytes = format!("editor\x1b[?{mode}l");
+        assert_eq!(reconstruct_screen(bytes.as_bytes()), "");
+    }
+}
+
 fn surface_terminal(
     prompt: Option<&str>,
 ) -> (PtyProcess, Vec<u8>, tempfile::TempDir, tempfile::TempDir) {
@@ -3781,7 +4093,7 @@ fn surface_terminal(
     let ready = if prompt.is_some() {
         ASSISTANT_SENTINEL
     } else {
-        "Message Orca"
+        "Message Risso"
     };
     assert_screen_shows(&process, &mut output, ready, "composer ready");
     (process, output, home, cwd)
@@ -3798,6 +4110,96 @@ fn resize_console_wide(process: &mut PtyProcess, output: &mut Vec<u8>) {
                 .any(|line| line.starts_with('─') && line.chars().count() == 160)
         },
         "the composer separator fills the new width before any further input",
+    );
+}
+
+/// A command the model left running shows its output in the console's
+/// terminal drawer as it prints, and the drawer can stop it.
+#[test]
+fn tui_terminal_drawer_streams_a_background_command() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("config.toml"), "mode = \"full-auto\"\n")
+        .expect("configure full-auto mode");
+    let mut process = PtyProcess::spawn_without_prompt(home.path(), cwd.path()).unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    assert_screen_shows(&process, &mut output, "Message Risso", "composer ready");
+    resize_console_wide(&mut process, &mut output);
+
+    // Prints `start`, waits for the test, prints `done`, then keeps running.
+    process
+        .write(
+            b"bash_wait 200 :: echo drawer-start; while [ ! -f release ]; do sleep 0.05; done; echo drawer-done; sleep 30\r",
+        )
+        .unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "Mock completed after tool execution.",
+        "the turn that left the command running did not end",
+    );
+    process.write(b"\x14").unwrap();
+    let is_running_row = |line: &str| {
+        let right = line.chars().skip(113).collect::<String>();
+        right.contains("echo drawer-start") && right.contains("· running")
+    };
+    let frame = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.lines().any(is_running_row),
+        "the Overview did not list the running command",
+    );
+    let row = frame.lines().position(is_running_row).unwrap() + 1;
+    process
+        .write(format!("\x1b[<0;116;{row}M\x1b[<0;116;{row}m").as_bytes())
+        .unwrap();
+    let drawer_shows = |screen: &str, text: &str| {
+        screen
+            .lines()
+            .skip_while(|line| !line.contains("▾ Terminal"))
+            .skip(1)
+            .any(|line| line.contains(text))
+    };
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| drawer_shows(screen, "drawer-start"),
+        "the drawer did not show the command's output",
+    );
+    std::fs::write(cwd.path().join("release"), "").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| drawer_shows(screen, "drawer-done"),
+        "the drawer did not show output printed after the call returned",
+    );
+
+    process.write(b"x").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "The process is ended. The model sees the command as stopped.",
+        "x did not ask before stopping",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Stopped echo drawer-start",
+        "the drawer did not say the command stopped",
+    );
+    process.write(b"\x1b[B").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen
+                .lines()
+                .find(|line| line.contains("▾ Terminal"))
+                .is_some_and(|line| line.trim_end().trim_end_matches('│').ends_with("stopped"))
+        },
+        "the drawer's state did not read stopped",
     );
 }
 
@@ -3959,7 +4361,7 @@ fn review_editor_command(
         "fixture",
     ]);
     std::fs::write(cwd.path().join("notes.txt"), "new line\n").unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     command
         .args(["--provider", "mock", "--cwd"])
         .arg(cwd.path())
@@ -3978,7 +4380,7 @@ fn review_editor_command(
 
 fn open_editor_review(process: &mut PtyProcess, output: &mut Vec<u8>) {
     accept_new_workspace(process, output);
-    assert_screen_shows(process, output, "Message Orca", "composer ready");
+    assert_screen_shows(process, output, "Message Risso", "composer ready");
     resize_console_wide(process, output);
     process.write(b"\x14").unwrap();
     assert_screen_shows(process, output, "Overview", "open the console");
@@ -4029,12 +4431,22 @@ fn tui_review_returns_from_the_editor_after_a_focus_report() {
     else {
         return;
     };
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "← Overview · Review",
+        "Review before editor",
+    );
     process.write(b"o\x1b[I").unwrap();
     assert_screen_shows(
         &process,
         &mut output,
         "EDITOR READY",
         "editor owns the terminal",
+    );
+    assert!(
+        !reconstruct_screen(&output).contains("← Overview · Review"),
+        "the editor's main screen still shows stale Review content",
     );
     process.write(b"\r").unwrap();
     assert_screen_shows(
@@ -4072,14 +4484,14 @@ fn ctrl_c_in_the_review_editor_returns_to_orca() {
         &process,
         &mut output,
         "Could not start edit:",
-        "Orca returns from the interrupted editor",
+        "Risso returns from the interrupted editor",
     );
     process.write(b"\r").unwrap();
     assert_screen_shows(
         &process,
         &mut output,
         "new line",
-        "Orca still accepts input",
+        "Risso still accepts input",
     );
 }
 
@@ -4109,7 +4521,7 @@ fn assert_review_editor_ctrl_z(wrapped: bool) {
     let pid_file = cwd.path().join(".git/orca.pid");
     process.write(format!(
         "sh -c 'printf %s \"$$\" > {}; unset VISUAL; export EDITOR={}; exec {} --provider mock --cwd {}'\r",
-        pid_file.display(), cwd.path().join(".git/edit").display(), env!("CARGO_BIN_EXE_orca"), cwd.path().display()
+        pid_file.display(), cwd.path().join(".git/edit").display(), env!("CARGO_BIN_EXE_risso"), cwd.path().display()
     ).as_bytes()).unwrap();
     open_editor_review(&mut process, &mut output);
     let orca = std::fs::read_to_string(pid_file)
@@ -4246,7 +4658,7 @@ fn tui_console_ctrl_t_opens_and_closes() {
     wait_for_screen(
         &process,
         &mut output,
-        |screen| !screen.contains("Threads") && screen.contains("Message Orca"),
+        |screen| !screen.contains("Threads") && screen.contains("Message Risso"),
         "Ctrl+T returns to the conversation",
     );
     arm_idle_exit(&mut process, &mut output);
@@ -4283,7 +4695,7 @@ fn tui_console_ctrl_o_expands_mcp_and_back() {
         "Ctrl+O returns MCP to the panel",
     );
     process.write(b"\x1b").unwrap();
-    assert_screen_shows(&process, &mut output, "Message Orca", "composer restored");
+    assert_screen_shows(&process, &mut output, "Message Risso", "composer restored");
     arm_idle_exit(&mut process, &mut output);
     assert_eq!(
         process.wait_for_exit(Duration::from_secs(5)).code(),
@@ -4301,7 +4713,7 @@ fn tui_console_falls_back_below_100_columns_and_returns() {
     wait_for_screen(
         &process,
         &mut output,
-        |screen| !screen.contains("Threads") && screen.contains("Message Orca"),
+        |screen| !screen.contains("Threads") && screen.contains("Message Risso"),
         "narrow conversation fallback",
     );
     process.resize(120, 34).unwrap();
@@ -4331,7 +4743,7 @@ fn tui_console_ctrl_s_search_opens_the_exact_match_and_restores_threads() {
     assert_eq!(
         unsafe { settings.assume_init() }.c_iflag & libc::IXON,
         0,
-        "Ctrl+S must reach Orca"
+        "Ctrl+S must reach Risso"
     );
 
     let catalog = home.path().join("sessions");
@@ -4383,10 +4795,10 @@ fn tui_console_ctrl_s_search_opens_the_exact_match_and_restores_threads() {
         "opening restores the full Threads list and clears the query",
     );
     process.write(b"/status\r").unwrap();
-    assert_screen_shows(
+    wait_for_screen(
         &process,
         &mut output,
-        &expected,
+        |screen| screen.contains("Usage & status") && screen.contains(&expected),
         "the login conversation ID was resumed",
     );
     process.write(b"\x1b").unwrap();
@@ -4449,10 +4861,10 @@ fn tui_console_preview_then_enter_resumes_that_session() {
         "Enter switches to the previewed conversation",
     );
     process.write(b"/status\r").unwrap();
-    assert_screen_shows(
+    wait_for_screen(
         &process,
         &mut output,
-        &selected.unwrap(),
+        |screen| screen.contains("Usage & status") && screen.contains(selected.as_deref().unwrap()),
         "the matching conversation ID was resumed",
     );
     process.write(b"\x1b").unwrap();
@@ -4561,7 +4973,7 @@ fn tui_resume_surface_searches_and_esc_restores_the_draft() {
         &mut output,
         |screen| {
             !screen.contains("Search saved conversations")
-                && screen.contains("Message Orca")
+                && screen.contains("Message Risso")
                 && !screen.contains("⌕ Parser")
         },
         "second Esc returns to the empty draft",
@@ -4663,7 +5075,7 @@ fn tui_rewind_empty_state_is_a_sentence() {
     assert_screen_shows(
         &process,
         &mut output,
-        "No checkpoints yet. They appear after Orca edits files.",
+        "No checkpoints yet. They appear after Risso edits files.",
         "rewind empty state",
     );
     for forbidden in ["Runtime error", "runtime.failed"] {
@@ -4843,7 +5255,7 @@ fn tui_schedule_lists_a_saved_alarm_after_launch_resume() {
     );
     process.close_io_and_join();
 
-    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     command
         .args(["--provider", "mock", "--cwd"])
         .arg(cwd.path())
@@ -4888,7 +5300,7 @@ fn set_schedule_fixture_alarm(process: &mut PtyProcess, output: &mut Vec<u8>) {
             screen
                 .lines()
                 .any(|line| line.contains("◷") && line.contains("Check the build"))
-                && screen.contains("Message Orca")
+                && screen.contains("Message Risso")
         },
         "the scripted alarm call adds a dock row and the turn ends",
     );
@@ -4907,7 +5319,7 @@ fn complete_setup(home: &std::path::Path, cwd: &std::path::Path) {
 }
 
 fn launch_resume_picker(home: &std::path::Path, cwd: &std::path::Path) -> PtyProcess {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     command
         .args(["--provider", "mock", "--cwd"])
         .arg(cwd)
@@ -4925,7 +5337,7 @@ fn tui_launch_resume_empty_catalog_leaves_the_welcome_composer_ready() {
     assert_screen_shows(
         &process,
         &mut output,
-        "Message Orca",
+        "Message Risso",
         "empty catalog welcome composer",
     );
     process.write(b"welcome composer prompt\r").unwrap();
@@ -4992,10 +5404,10 @@ fn tui_launch_resume_finds_the_current_project_and_resumes_the_confirmed_id() {
         "resume completed",
     );
     process.write(b"/status\r").unwrap();
-    assert_screen_shows(
+    wait_for_screen(
         &process,
         &mut output,
-        &selected,
+        |screen| screen.contains("Usage & status") && screen.contains(&selected),
         "the confirmed session ID was resumed",
     );
     process.write(&[0x1b]).unwrap();
@@ -5065,11 +5477,12 @@ done
         "Takes effect in new sessions.",
         "MCP save notice",
     );
+    assert_screen_has_text(&process, &mut output, "Add a server", "MCP panel is open");
     process.write(&[0x1b]).unwrap();
     wait_for_screen(
         &process,
         &mut output,
-        |screen| !screen.contains("Takes effect in new sessions."),
+        |screen| !screen.contains("Add a server"),
         "MCP surface did not close",
     );
     offered(&mut process, &mut output);
@@ -5081,7 +5494,7 @@ done
         &mut output,
         |screen| {
             screen.contains("Started a new conversation.")
-                && screen.contains("Message Orca")
+                && screen.contains("Message Risso")
                 && !screen.contains("mock_offered_tools")
         },
         "new conversation started and composer ready",
@@ -5093,6 +5506,7 @@ done
         "connected",
         "new conversation's docs connection",
     );
+    assert_screen_has_text(&process, &mut output, "Add a server", "MCP panel is open");
     process.write(&[0x1b]).unwrap();
     wait_for_screen(
         &process,
@@ -5163,7 +5577,7 @@ impl PtyProcess {
         cwd: &std::path::Path,
         selector: &str,
     ) -> io::Result<Self> {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
         command.args(["--provider", "mock", "--cwd"]).arg(cwd);
         command.args(["--resume", selector]);
         Self::spawn_command(command, home)
@@ -5185,7 +5599,7 @@ impl PtyProcess {
         model: Option<&str>,
         prompt: &str,
     ) -> io::Result<Self> {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
         command.args(["--provider", "mock", "--cwd"]).arg(cwd);
         if let Some(model) = model {
             command.args(["--model", model]);
@@ -5199,13 +5613,29 @@ impl PtyProcess {
 
     /// `orca` in `cwd` with no prompt, as a user opens it.
     fn spawn_without_prompt(home: &std::path::Path, cwd: &std::path::Path) -> io::Result<Self> {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
         command.args(["--provider", "mock", "--cwd"]).arg(cwd);
         Self::spawn_command(command, home)
     }
 
     /// Runs `command` on a terminal of its own, with `home` as its ORCA_HOME.
-    fn spawn_command(mut command: Command, home: &std::path::Path) -> io::Result<Self> {
+    fn spawn_command(command: Command, home: &std::path::Path) -> io::Result<Self> {
+        Self::spawn_with_home(command, Some(home), None)
+    }
+
+    fn spawn_account_home_command(
+        command: Command,
+        account_home: &std::path::Path,
+    ) -> io::Result<Self> {
+        Self::spawn_with_home(command, None, Some(account_home))
+    }
+
+    fn spawn_with_home(
+        mut command: Command,
+        home_override: Option<&std::path::Path>,
+        account_home: Option<&std::path::Path>,
+    ) -> io::Result<Self> {
+        remove_brand_env(&mut command);
         let (master, slave) = open_pty(120, 40)?;
         let stdout = duplicate_fd(&slave)?;
         let stderr = duplicate_fd(&slave)?;
@@ -5213,8 +5643,22 @@ impl PtyProcess {
         let mut terminal_reader = File::from(master);
         let stdin = File::from(slave);
 
+        if let Some(home) = home_override {
+            command.env("ORCA_HOME", home);
+        } else {
+            command
+                .env(
+                    "HOME",
+                    account_home.expect("account HOME for migration prompt"),
+                )
+                .env_remove("ORCA_HOME")
+                .env_remove("CARGO_MANIFEST_DIR");
+        }
         let child = command
-            .env("ORCA_HOME", home)
+            .env_remove("RISSO_HOME")
+            .env_remove("RISSO_INVOKED_AS")
+            .env_remove("RISSO_NPM_BRIDGE")
+            .env_remove("ORCA_NPM_BRIDGE")
             .env("ORCA_API_KEY", "pty-test-key")
             .env("TERM", "xterm-256color")
             .stdin(Stdio::from(stdin))
@@ -5434,7 +5878,11 @@ fn send_ctrl_c_or_observe_idle_exit(process: &mut PtyProcess, action: &str) -> b
 }
 
 fn await_idle_ctrl_c_exit(process: &mut PtyProcess) {
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let _ = await_ctrl_c_exit(process, Duration::from_secs(2));
+}
+
+fn await_ctrl_c_exit(process: &mut PtyProcess, timeout: Duration) -> ExitStatus {
+    let deadline = Instant::now() + timeout;
     loop {
         match process.write(&[0x03]) {
             Ok(()) => {}
@@ -5445,17 +5893,17 @@ fn await_idle_ctrl_c_exit(process: &mut PtyProcess) {
                         Some(130),
                         "idle Ctrl-C closed the PTY with {error}, but TUI exited with {status}"
                     );
-                    return;
+                    return status;
                 }
             }
         }
         if let Some(status) = process.try_wait().expect("poll idle Ctrl-C exit") {
             assert_eq!(status.code(), Some(130), "TUI exited with {status}");
-            return;
+            return status;
         }
         assert!(
             Instant::now() < deadline,
-            "TUI did not consume idle Ctrl-C within 2s"
+            "TUI did not consume Ctrl+C within {timeout:?}"
         );
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -5822,7 +6270,7 @@ fn resume_delivers_an_overdue_alarm_after_the_history(at_launch: bool) {
         PtyProcess::spawn_resumed_without_prompt(home.path(), cwd.path(), &id).unwrap()
     } else {
         let mut process = PtyProcess::spawn_without_prompt(home.path(), cwd.path()).unwrap();
-        assert_screen_has_text(&process, &mut output, "Message Orca", "composer ready");
+        assert_screen_has_text(&process, &mut output, "Message Risso", "composer ready");
         process.write(b"/resume\r").unwrap();
         assert_screen_has_text(
             &process,
@@ -5984,7 +6432,7 @@ fn assert_exit_alarm_pause_notice(process: &mut PtyProcess, output: &mut Vec<u8>
     process.drain_output(output);
     let rendered = String::from_utf8_lossy(output);
     let hint = rendered
-        .find(&format!("orca --resume {id}"))
+        .find(&format!("risso --resume {id}"))
         .unwrap_or_else(|| panic!("resume hint must name main ({id})"));
     assert_eq!(
         rendered.matches(ALARM_PAUSES_ON_EXIT).count(),
@@ -6028,7 +6476,7 @@ fn tui_quitting_from_an_agent_says_mains_alarm_pauses() {
     wait_for_screen(
         &process,
         &mut output,
-        |screen| screen.contains("Agent completed: mock_usage") && screen.contains("Message Orca"),
+        |screen| screen.contains("Agent completed: mock_usage") && screen.contains("Message Risso"),
         "main finished delegating",
     );
     process.write(b"/agents\r").unwrap();

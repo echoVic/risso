@@ -17,7 +17,7 @@ status in the event stream:
 | `--max-tool-calls 0` | 4 | `stopped` |
 
 Usage:
-    python3 scripts/eval/exit_code_probe.py [--binary target/release/orca]
+    python3 scripts/eval/exit_code_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 CMD = base64.b64encode(b"echo EXIT-CODE-PROBE").decode()
 
@@ -47,7 +48,7 @@ def free_port() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-exit-code-probe")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
@@ -62,13 +63,12 @@ def main() -> int:
     provider = mock_provider.serve(port, str(out_dir / "provider-requests.jsonl"), "127.0.0.1")
     home = tempfile.mkdtemp(prefix="orca-exit-code-home-")
     work = tempfile.mkdtemp(prefix="orca-exit-code-work-")
-    env = dict(os.environ)
+    env = isolated_env()
     env.update({
         "ORCA_HOME": home,
         "ORCA_API_KEY": "exit-code-probe",
         "ORCA_BASE_URL": f"http://127.0.0.1:{port}",
     })
-    env.pop("DEEPSEEK_API_KEY", None)
 
     checks: list[tuple[str, bool, str, str]] = []
     results: list[dict] = []
@@ -134,10 +134,10 @@ def main() -> int:
         # fails for an unrelated reason and the run never reaches approval. The Linux
         # binary in a privileged container is the environment where the contract applies.
         musl_dir = Path(__file__).resolve().parent.parent.parent / "target/x86_64-unknown-linux-musl/release"
-        if (musl_dir / "orca").exists():
+        if (musl_dir / "risso").exists():
             script = (
                 "apk add --no-cache bubblewrap >/dev/null 2>&1; mkdir -p /work /tmp/orca-home; "
-                "cd /work; /mnt/orca exec --mode suggest --output-format jsonl --no-history -- "
+                "cd /work; /mnt/risso exec --mode suggest --output-format jsonl --no-history -- "
                 f"'FIMODE=tool_script FITOOL=cmd FICMD64={CMD}'"
             )
             denied = subprocess.run(

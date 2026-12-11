@@ -22,6 +22,7 @@ static ORCA_HOME_TEST_LOCK: Mutex<()> = Mutex::new(());
 #[cfg(windows)]
 struct WindowsSandboxTestHome {
     previous_home: Option<OsString>,
+    _risso_home: orca_core::home::TestRissoHomeGuard,
     _home: tempfile::TempDir,
     _lock: MutexGuard<'static, ()>,
 }
@@ -39,6 +40,7 @@ impl WindowsSandboxTestHome {
             .prefix("orca-shell-session-contract-")
             .tempdir()
             .expect("create isolated ORCA_HOME");
+        let risso_home = orca_core::home::TestRissoHomeGuard::clear();
         let previous_home = std::env::var_os("ORCA_HOME");
         unsafe { std::env::set_var("ORCA_HOME", home.path()) };
         orca_windows_sandbox::CapabilityStore::new(home.path().join("windows-capabilities"))
@@ -46,6 +48,7 @@ impl WindowsSandboxTestHome {
             .expect("provision Windows sandbox setup for shell session workspace");
         Self {
             previous_home,
+            _risso_home: risso_home,
             _home: home,
             _lock: lock,
         }

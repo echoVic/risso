@@ -5,24 +5,33 @@
 //! the provider only when asked to (`--online`), with one free `GET /models`
 //! that checks the API key.
 
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use orca_core::brand::launched_command_name;
 #[cfg(not(windows))]
 use orca_core::capability::{EnforcementState, SandboxEnforcementDecision};
 use orca_core::config::file::{self, ConfigOverrides, FileConfig};
 use orca_core::config::folder_trust::{self, TrustLevel};
 use orca_core::config::toml_text::crlf_to_lf;
+use orca_core::home::{default_home_in, home_override_with};
 use orca_platform::host::HostPlatform;
 use orca_provider::key_check::{self, KeyCheck};
 use serde::Serialize;
 
+use crate::command::migrate::{
+    clash_lines, conflict_message, default_paths, display_error, display_path, incomplete_guidance,
+    legacy_link_in_place, migration_date, plural_suffix,
+};
+use crate::home_migration::{self, MARKER_FILE, MigrationStatus, PendingShape};
+
 pub const DOCTOR_SCHEMA_VERSION: u32 = 1;
-pub const CANONICAL_PACKAGE: &str = "@blade-ai/orca";
-pub const CANONICAL_WEBSITE: &str = "https://orcaagent.dev";
+pub const CANONICAL_PACKAGE: &str = "@blade-ai/risso";
+pub const CANONICAL_WEBSITE: &str = "https://rissoagent.dev";
 
 /// The check `--online` adds.
 const CREDENTIALS_ONLINE: &str = "credentials-online";
@@ -86,7 +95,7 @@ impl DiagnosticReport {
 
     pub fn to_text(&self) -> String {
         let mut output = String::new();
-        let _ = writeln!(output, "Orca doctor {}", self.version);
+        let _ = writeln!(output, "Risso doctor {}", self.version);
         let _ = writeln!(output, "Package: {}", self.package);
         let _ = writeln!(output, "Website: {}", self.website);
         let _ = writeln!(output, "Platform: {}", self.platform);
@@ -194,6 +203,8 @@ pub fn collect_doctor_with_version(
     checks.push(check_model(effective_cwd, config_is_usable));
     checks.push(check_pricing(effective_cwd, config_is_usable));
     checks.push(check_folder_trust(effective_cwd));
+    #[cfg(not(test))]
+    checks.push(check_home_migration());
     checks.push(check_sandbox(effective_cwd));
 
     DiagnosticReport {
@@ -212,8 +223,8 @@ fn check_config(cwd: &Path) -> DiagnosticCheck {
     let Some(path) = path else {
         return fail_check(
             "config",
-            "cannot resolve the Orca configuration directory",
-            Some("set ORCA_HOME to a writable configuration directory"),
+            "cannot resolve the Risso configuration directory",
+            Some("set RISSO_HOME to a writable configuration directory"),
         );
     };
     let source = path.to_string_lossy();
@@ -227,7 +238,10 @@ fn check_config(cwd: &Path) -> DiagnosticCheck {
             Err(_) => fail_check(
                 "config",
                 format!("{source} has invalid TOML"),
-                Some("fix the TOML syntax, then rerun `orca doctor`"),
+                Some(&format!(
+                    "fix the TOML syntax, then rerun `{} doctor`",
+                    launched_command_name()
+                )),
             ),
         }
     } else {
@@ -243,11 +257,24 @@ fn check_config(cwd: &Path) -> DiagnosticCheck {
 }
 
 fn check_credentials(config_is_usable: bool) -> DiagnosticCheck {
-    if std::env::var_os("ORCA_API_KEY").is_some_and(|value| !value.is_empty()) {
-        return pass_check("credentials", "configured via ORCA_API_KEY");
-    }
-    if std::env::var_os("DEEPSEEK_API_KEY").is_some_and(|value| !value.is_empty()) {
-        return pass_check("credentials", "configured via DEEPSEEK_API_KEY");
+    check_credentials_with(config_is_usable, |name| std::env::var_os(name))
+}
+
+fn check_credentials_with(
+    config_is_usable: bool,
+    get_env: impl Fn(&str) -> Option<OsString>,
+) -> DiagnosticCheck {
+    for name in ["RISSO_API_KEY", "ORCA_API_KEY", "DEEPSEEK_API_KEY"] {
+        if let Some(value) = get_env(name).and_then(|value| value.into_string().ok()) {
+            if value.trim().is_empty() {
+                return fail_check(
+                    "credentials",
+                    format!("{name} is set but empty and takes precedence over other credentials"),
+                    Some("set a usable key or unset the empty variable"),
+                );
+            }
+            return pass_check("credentials", format!("configured via {name}"));
+        }
     }
     if let Some(path) = file::auth_path()
         && path.exists()
@@ -273,7 +300,7 @@ fn check_credentials(config_is_usable: bool) -> DiagnosticCheck {
                         "{} exists but has no usable DEEPSEEK_API_KEY",
                         path.display()
                     ),
-                    Some("set ORCA_API_KEY or add DEEPSEEK_API_KEY to auth.json"),
+                    Some("set RISSO_API_KEY or add DEEPSEEK_API_KEY to auth.json"),
                 );
             }
         }
@@ -289,7 +316,7 @@ fn check_credentials(config_is_usable: bool) -> DiagnosticCheck {
     fail_check(
         "credentials",
         "no API key configured",
-        Some("set ORCA_API_KEY or DEEPSEEK_API_KEY"),
+        Some("set RISSO_API_KEY or DEEPSEEK_API_KEY"),
     )
 }
 
@@ -300,7 +327,10 @@ fn check_credentials_online(cwd: &Path, config_is_usable: bool) -> DiagnosticChe
         return warn_check(
             CREDENTIALS_ONLINE,
             "not evaluated because the configuration is invalid",
-            Some("fix the config check first, then rerun `orca doctor --online`"),
+            Some(&format!(
+                "fix the config check first, then rerun `{} doctor --online`",
+                launched_command_name()
+            )),
         );
     }
     match file::load_effective_config(cwd, ConfigOverrides::default()) {
@@ -308,7 +338,10 @@ fn check_credentials_online(cwd: &Path, config_is_usable: bool) -> DiagnosticChe
         Err(error) => warn_check(
             CREDENTIALS_ONLINE,
             format!("not evaluated: cannot resolve effective configuration: {error}"),
-            Some("fix configuration errors, then rerun `orca doctor --online`"),
+            Some(&format!(
+                "fix configuration errors, then rerun `{} doctor --online`",
+                launched_command_name()
+            )),
         ),
     }
 }
@@ -324,17 +357,21 @@ fn credentials_online_check_for(config: &FileConfig) -> DiagnosticCheck {
         return warn_check(
             CREDENTIALS_ONLINE,
             "skipped: no API key configured",
-            Some("set ORCA_API_KEY or DEEPSEEK_API_KEY, then rerun `orca doctor --online`"),
+            Some(&format!(
+                "set RISSO_API_KEY or DEEPSEEK_API_KEY, then rerun `{} doctor --online`",
+                launched_command_name()
+            )),
         );
     };
     let base_url = config.base_url.as_deref();
     key_check_result(
         &key_check::models_url(base_url),
         key_check::check_api_key(base_url, api_key, ONLINE_CHECK_TIMEOUT),
+        launched_command_name(),
     )
 }
 
-fn key_check_result(url: &str, outcome: KeyCheck) -> DiagnosticCheck {
+fn key_check_result(url: &str, outcome: KeyCheck, command: &str) -> DiagnosticCheck {
     match outcome {
         KeyCheck::Valid => pass_check(CREDENTIALS_ONLINE, format!("{url} accepted the API key")),
         // A 403 can come from the account, a firewall, a region block or a
@@ -344,28 +381,30 @@ fn key_check_result(url: &str, outcome: KeyCheck) -> DiagnosticCheck {
             format!(
                 "{url} refused the request (HTTP 403): the account may lack access, or a firewall, region block or gateway refused it"
             ),
-            Some(
-                "check the key's account and any proxy or gateway in between, then rerun `orca doctor --online`",
-            ),
+            Some(&format!(
+                "check the key's account and any proxy or gateway in between, then rerun `{command} doctor --online`"
+            )),
         ),
         KeyCheck::Rejected(status) => fail_check(
             CREDENTIALS_ONLINE,
             format!("{url} rejected the API key (HTTP {status})"),
-            Some(
-                "replace the key (ORCA_API_KEY, DEEPSEEK_API_KEY, api_key in config.toml, or auth.json), then rerun `orca doctor --online`",
-            ),
+            Some(&format!(
+                "replace the key (RISSO_API_KEY, ORCA_API_KEY, DEEPSEEK_API_KEY, api_key in config.toml, or auth.json), then rerun `{command} doctor --online`"
+            )),
         ),
         KeyCheck::Unexpected(status) => warn_check(
             CREDENTIALS_ONLINE,
             format!("{url} answered HTTP {status}, which does not tell whether the key works"),
-            Some(
-                "the endpoint may not serve /models; if it does, rerun `orca doctor --online` later",
-            ),
+            Some(&format!(
+                "the endpoint may not serve /models; if it does, rerun `{command} doctor --online` later"
+            )),
         ),
         KeyCheck::Unreachable(reason) => warn_check(
             CREDENTIALS_ONLINE,
             format!("cannot reach {url}: {reason}"),
-            Some("check the network, any proxy and base_url, then rerun `orca doctor --online`"),
+            Some(&format!(
+                "check the network, any proxy and base_url, then rerun `{command} doctor --online`"
+            )),
         ),
     }
 }
@@ -375,7 +414,10 @@ fn check_model(cwd: &Path, config_is_usable: bool) -> DiagnosticCheck {
         return warn_check(
             "model",
             "not evaluated because the configuration is invalid",
-            Some("fix the config check first, then rerun `orca doctor`"),
+            Some(&format!(
+                "fix the config check first, then rerun `{} doctor`",
+                launched_command_name()
+            )),
         );
     }
     match file::load_effective_config(cwd, ConfigOverrides::default()) {
@@ -399,7 +441,10 @@ fn check_model(cwd: &Path, config_is_usable: bool) -> DiagnosticCheck {
         Err(error) => fail_check(
             "model",
             format!("cannot resolve effective configuration: {error}"),
-            Some("fix configuration errors, then rerun `orca doctor`"),
+            Some(&format!(
+                "fix configuration errors, then rerun `{} doctor`",
+                launched_command_name()
+            )),
         ),
     }
 }
@@ -450,7 +495,10 @@ fn check_folder_trust(cwd: &Path) -> DiagnosticCheck {
                 "{} is explicitly untrusted; restricted runs remain fail-closed",
                 cwd.display()
             ),
-            Some("run `orca trust add --cwd <PATH>` only after reviewing the folder"),
+            Some(&format!(
+                "run `{} trust add --cwd <PATH>` only after reviewing the folder",
+                launched_command_name()
+            )),
         ),
         None => warn_check(
             "folder-trust",
@@ -458,8 +506,166 @@ fn check_folder_trust(cwd: &Path) -> DiagnosticCheck {
                 "{} has no trust decision; treated as untrusted",
                 cwd.display()
             ),
-            Some("run `orca trust add --cwd <PATH>` only after reviewing the folder"),
+            Some(&format!(
+                "run `{} trust add --cwd <PATH>` only after reviewing the folder",
+                launched_command_name()
+            )),
         ),
+    }
+}
+
+const HOME_MIGRATION: &str = "home-migration";
+
+#[cfg(not(test))]
+fn check_home_migration() -> DiagnosticCheck {
+    let env = |name: &str| std::env::var_os(name);
+    if let Some(account_home) = dirs::home_dir() {
+        check_home_migration_in(&account_home, &env, launched_command_name())
+    } else if let Some((name, home)) = home_override_with(env) {
+        pass_check(
+            HOME_MIGRATION,
+            format!("home {} (set by {name})", home.display()),
+        )
+    } else {
+        warn_check(HOME_MIGRATION, "cannot resolve the account home", None)
+    }
+}
+
+pub fn check_home_migration_in(
+    account_home: &Path,
+    env: &dyn Fn(&str) -> Option<OsString>,
+    command: &str,
+) -> DiagnosticCheck {
+    if let Some((name, home)) = home_override_with(env) {
+        let home = display_path(account_home, &home);
+        return pass_check(HOME_MIGRATION, format!("home {home} (set by {name})"));
+    }
+    let home = default_home_in(account_home);
+    let paths = default_paths(account_home);
+    let mut check = match home_migration::migration_status_in(account_home, env) {
+        MigrationStatus::Pending(_, shape) | MigrationStatus::Dismissed(_, shape) => {
+            let action = match shape {
+                PendingShape::Absent | PendingShape::Empty => "Orca data is still in ~/.orca",
+                PendingShape::Stray => {
+                    "Merge files from ~/.risso into the Orca home before it moves to ~/.risso"
+                }
+                PendingShape::RissoHome => {
+                    "Merge data left by an older Orca into the Risso home at ~/.risso"
+                }
+            };
+            warn_check(
+                HOME_MIGRATION,
+                format!("{action}; run `{command} migrate`"),
+                None,
+            )
+        }
+        MigrationStatus::Incomplete { paths, direction } => fail_check(
+            HOME_MIGRATION,
+            format!(
+                "A migration stopped part-way. {}",
+                incomplete_guidance(command, &paths, direction)
+            ),
+            None,
+        ),
+        MigrationStatus::Conflict(paths) => {
+            warn_check(HOME_MIGRATION, conflict_message(command, &paths), None)
+        }
+        MigrationStatus::NotNeeded
+            if home == paths.from
+                && orca_core::home::is_external_legacy_home(&paths.from, &paths.to) =>
+        {
+            let target = paths
+                .from
+                .canonicalize()
+                .map(|path| display_path(account_home, &path))
+                .unwrap_or_else(|_| display_path(account_home, &paths.from));
+            pass_check(
+                HOME_MIGRATION,
+                format!(
+                    "~/.orca links to {target}. Risso keeps using it. Set RISSO_HOME or move the folder to switch."
+                ),
+            )
+        }
+        MigrationStatus::NotNeeded if home.join(MARKER_FILE).is_file() => {
+            check_completed_migration(account_home, &paths, &home, command)
+        }
+        MigrationStatus::NotNeeded => pass_check(
+            HOME_MIGRATION,
+            format!("home {}", display_path(account_home, &home)),
+        ),
+    };
+    if let Ok(clashes) = home_migration::completed_clashes(&home) {
+        for line in clash_lines(account_home, &clashes, 20) {
+            check.detail.push('\n');
+            check.detail.push_str(&line);
+        }
+    }
+    check
+}
+
+fn check_completed_migration(
+    account_home: &Path,
+    paths: &home_migration::MigrationPaths,
+    home: &Path,
+    command: &str,
+) -> DiagnosticCheck {
+    if !legacy_link_in_place(paths) {
+        return warn_check(
+            HOME_MIGRATION,
+            format!(
+                "~/.orca link is missing; Orca 0.5.x will not find your data. Run `{command} migrate` to recreate it"
+            ),
+            None,
+        );
+    }
+    let mut check = match migration_date(home) {
+        Ok(date) => pass_check(HOME_MIGRATION, format!("migrated from ~/.orca on {date}")),
+        Err(_) => warn_check(
+            HOME_MIGRATION,
+            "cannot read the migration date from the home marker",
+            None,
+        ),
+    };
+    match home_migration::plan(paths) {
+        Ok(plan) if plan.sessions_to_rewrite > 0 => warn_check(
+            HOME_MIGRATION,
+            format!(
+                "{} session{} {} recorded through ~/.orca by an older Orca; run `{command} migrate` to update the recorded paths",
+                plan.sessions_to_rewrite,
+                plural_suffix(plan.sessions_to_rewrite),
+                if plan.sessions_to_rewrite == 1 {
+                    "was"
+                } else {
+                    "were"
+                }
+            ),
+            None,
+        ),
+        Ok(plan) => {
+            for warning in &plan.warnings {
+                check.detail.push_str(&format!(
+                    "\nWarning: {}",
+                    display_error(account_home, warning)
+                ));
+            }
+            if !plan.warnings.is_empty() {
+                check.detail.push_str(&format!("\nFix the task files named above, then run `{command} migrate` if their paths need updating."));
+            }
+            check
+        }
+        Err(error) => {
+            let (path, cause) =
+                home_migration::path_error_details(&error).unwrap_or((home, &error));
+            warn_check(
+                HOME_MIGRATION,
+                format!(
+                    "cannot read the migration plan at {}: {}",
+                    display_path(account_home, path),
+                    display_error(account_home, cause)
+                ),
+                None,
+            )
+        }
     }
 }
 
@@ -469,7 +675,7 @@ fn check_sandbox(cwd: &Path) -> DiagnosticCheck {
         return fail_check(
             "sandbox",
             "cannot resolve the Windows sandbox capability directory",
-            Some("set ORCA_HOME and run the Windows sandbox setup helper"),
+            Some("set RISSO_HOME and run the Windows sandbox setup helper"),
         );
     };
     let store = orca_windows_sandbox::CapabilityStore::new(home.join("windows-capabilities"));
@@ -600,6 +806,220 @@ fn fail_check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::migrate::tests::{account, add_session, no_processes, write_journal};
+    use crate::home_migration::{DISMISSED_FILE, MARKER_FILE, MigrationPaths, migrate};
+
+    fn no_home_env(_: &str) -> Option<OsString> {
+        None
+    }
+
+    #[test]
+    fn check_home_migration_defaults_to_risso_or_reports_an_override() {
+        let home = account();
+        let check = check_home_migration_in(home.path(), &no_home_env, "orca");
+        assert_eq!(check.id, "home-migration");
+        assert_eq!(check.status, DiagnosticStatus::Pass);
+        assert_eq!(check.detail, "home ~/.risso");
+
+        let legacy = home.path().join(".orca");
+        fs::create_dir(&legacy).unwrap();
+        let outside = account();
+        for (name, path, expected) in [
+            (
+                "RISSO_HOME",
+                home.path().join("custom"),
+                "home ~/custom (set by RISSO_HOME)".to_string(),
+            ),
+            (
+                "ORCA_HOME",
+                outside.path().join("custom"),
+                format!(
+                    "home {} (set by ORCA_HOME)",
+                    outside.path().join("custom").display()
+                ),
+            ),
+        ] {
+            let check = check_home_migration_in(
+                home.path(),
+                &|candidate| (candidate == name).then(|| path.clone().into_os_string()),
+                "orca",
+            );
+            assert_eq!(check.status, DiagnosticStatus::Pass);
+            assert_eq!(check.detail, expected);
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn blank_risso_home_does_not_activate_the_legacy_override() {
+        let home = account();
+        fs::create_dir(home.path().join(".orca")).unwrap();
+        for blank in ["", "  "] {
+            let env = |name: &str| match name {
+                "RISSO_HOME" => Some(blank.into()),
+                "ORCA_HOME" => Some("/x".into()),
+                _ => None,
+            };
+            let check = check_home_migration_in(home.path(), &env, "orca");
+            assert_eq!(check.status, DiagnosticStatus::Warn);
+            assert!(check.detail.contains("`orca migrate`"));
+        }
+    }
+
+    #[test]
+    fn check_home_migration_reports_pending_dismissed_and_conflict() {
+        let home = account();
+        let legacy = home.path().join(".orca");
+        fs::create_dir(&legacy).unwrap();
+        let detail = format!("Orca data is still in ~/.orca; run `{} migrate`", "orca");
+        for dismissed in [false, true] {
+            if dismissed {
+                fs::write(legacy.join(DISMISSED_FILE), b"").unwrap();
+            }
+            let check = check_home_migration_in(home.path(), &no_home_env, "orca");
+            assert_eq!(check.status, DiagnosticStatus::Warn);
+            assert_eq!(check.detail, detail);
+        }
+        let risso = home.path().join(".risso");
+        fs::write(&risso, b"obstruction").unwrap();
+        let check = check_home_migration_in(home.path(), &no_home_env, "orca");
+        assert_eq!(check.status, DiagnosticStatus::Warn);
+        assert_eq!(
+            check.detail,
+            conflict_message("orca", &default_paths(home.path()))
+        );
+    }
+
+    #[test]
+    fn check_home_migration_reports_both_incomplete_directions_as_errors() {
+        for rollback in [false, true] {
+            let home = account();
+            write_journal(home.path(), rollback);
+            let check = check_home_migration_in(home.path(), &no_home_env, "orca");
+            assert_eq!(check.status, DiagnosticStatus::Fail);
+            let expected = match rollback {
+                false => "Run `orca migrate` to finish.",
+                true => "Run `orca migrate --rollback` to finish the rollback.",
+            };
+            assert_eq!(
+                check.detail,
+                format!("A migration stopped part-way. {expected}")
+            );
+        }
+    }
+
+    #[test]
+    fn check_home_migration_reports_marker_date_legacy_rows_and_missing_link() {
+        let home = account();
+        let paths = MigrationPaths {
+            from: home.path().join(".orca"),
+            to: home.path().join(".risso"),
+        };
+        fs::create_dir(&paths.from).unwrap();
+        migrate(&paths, no_processes, &mut |_| {}).unwrap();
+        let marker = paths.to.join(MARKER_FILE);
+        let time = chrono::DateTime::parse_from_rfc3339("2026-12-06T23:30:00Z").unwrap();
+        fs::write(
+            &marker,
+            format!(r#"{{"migratedAtMs":{}}}"#, time.timestamp_millis()),
+        )
+        .unwrap();
+        let before = fs::read(&marker).unwrap();
+
+        let check = check_home_migration_in(home.path(), &no_home_env, "orca");
+        assert_eq!(check.status, DiagnosticStatus::Pass);
+        assert_eq!(
+            check.detail,
+            format!(
+                "migrated from ~/.orca on {}",
+                time.with_timezone(&chrono::Local).format("%Y-%m-%d")
+            )
+        );
+
+        add_session(&paths.from);
+        let check = check_home_migration_in(home.path(), &no_home_env, "orca");
+        assert_eq!(check.status, DiagnosticStatus::Warn);
+        assert_eq!(
+            check.detail,
+            format!(
+                "1 session was recorded through ~/.orca by an older Orca; run `{} migrate` to update the recorded paths",
+                "orca"
+            )
+        );
+
+        #[cfg(unix)]
+        fs::remove_file(&paths.from).unwrap();
+        #[cfg(windows)]
+        fs::remove_dir(&paths.from).unwrap();
+        let check = check_home_migration_in(home.path(), &no_home_env, "orca");
+        assert_eq!(check.status, DiagnosticStatus::Warn);
+        assert_eq!(
+            check.detail,
+            "~/.orca link is missing; Orca 0.5.x will not find your data. Run `orca migrate` to recreate it"
+        );
+        assert!(!paths.from.exists());
+        assert_eq!(fs::read(marker).unwrap(), before);
+    }
+
+    #[test]
+    fn check_home_migration_names_the_index_path_when_its_plan_cannot_be_read() {
+        let home = account();
+        let paths = MigrationPaths {
+            from: home.path().join(".orca"),
+            to: home.path().join(".risso"),
+        };
+        fs::create_dir(&paths.from).unwrap();
+        migrate(&paths, no_processes, &mut |_| {}).unwrap();
+        let index = paths
+            .to
+            .join(crate::thread_store::session_index::DATABASE_FILENAME);
+        fs::write(&index, b"not a sqlite database").unwrap();
+
+        let check = check_home_migration_in(home.path(), &no_home_env, "orca");
+
+        assert_eq!(check.status, DiagnosticStatus::Warn);
+        assert!(
+            check
+                .detail
+                .contains("cannot read the migration plan at ~/.risso/sessions-index.sqlite3"),
+            "{}",
+            check.detail
+        );
+    }
+
+    #[test]
+    fn credentials_report_an_empty_environment_key_that_takes_precedence() {
+        let names = ["RISSO_API_KEY", "ORCA_API_KEY", "DEEPSEEK_API_KEY"];
+        for (values, expected, empty) in [
+            (
+                [Some("new"), Some("old"), Some("provider")],
+                names[0],
+                false,
+            ),
+            ([Some(""), Some("old"), Some("provider")], names[0], true),
+            ([None, Some(""), Some("provider")], names[1], true),
+            ([None, None, Some("provider")], names[2], false),
+        ] {
+            let check = check_credentials_with(false, |name| {
+                names
+                    .iter()
+                    .position(|candidate| *candidate == name)
+                    .and_then(|index| values[index])
+                    .map(OsString::from)
+            });
+            if empty {
+                assert_eq!(check.status, DiagnosticStatus::Fail);
+                assert!(
+                    check
+                        .detail
+                        .starts_with(&format!("{expected} is set but empty"))
+                );
+            } else {
+                assert_eq!(check.status, DiagnosticStatus::Pass);
+                assert_eq!(check.detail, format!("configured via {expected}"));
+            }
+        }
+    }
 
     #[cfg(not(windows))]
     #[test]
@@ -743,7 +1163,7 @@ mod tests {
             ),
         ];
         for (outcome, status, phrase) in cases {
-            let check = key_check_result(url, outcome);
+            let check = key_check_result(url, outcome, "orca");
 
             assert_eq!(check.id, CREDENTIALS_ONLINE);
             assert_eq!(check.status, status, "{}", check.detail);
@@ -758,7 +1178,7 @@ mod tests {
 
         // A 401 means the key; a 403 may be the account, a firewall, a
         // region block or a gateway, so it must not send a good key away.
-        let unauthorized = key_check_result(url, KeyCheck::Rejected(401));
+        let unauthorized = key_check_result(url, KeyCheck::Rejected(401), "orca");
         assert!(
             unauthorized
                 .remediation
@@ -766,7 +1186,7 @@ mod tests {
                 .is_some_and(|remedy| remedy.contains("replace the key")),
             "{unauthorized:?}"
         );
-        let forbidden = key_check_result(url, KeyCheck::Rejected(403));
+        let forbidden = key_check_result(url, KeyCheck::Rejected(403), "orca");
         assert_eq!(forbidden.status, DiagnosticStatus::Fail);
         assert_eq!(
             forbidden.detail,

@@ -780,10 +780,38 @@ fn scope_has_registered_binding(scope: ShortcutScope) -> bool {
 }
 
 fn match_binding<T: Copy>(event: KeyEvent, bindings: &[(T, KeyBinding)]) -> Option<T> {
-    bindings
-        .iter()
-        .find(|(_, binding)| binding.is_press(event))
-        .map(|(action, _)| *action)
+    let lookup = |event| {
+        bindings
+            .iter()
+            .find(|(_, binding)| binding.is_press(event))
+            .map(|(action, _)| *action)
+    };
+    lookup(event).or_else(|| {
+        let KeyCode::Char(character) = event.code else {
+            return None;
+        };
+        // Prefer an explicit shifted binding. Otherwise keep the unshifted
+        // action available when the terminal reports Shift with a Ctrl letter.
+        if character.is_ascii_alphabetic()
+            && event
+                .modifiers
+                .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+        {
+            lookup(KeyEvent {
+                modifiers: event.modifiers.difference(KeyModifiers::SHIFT),
+                ..event
+            })
+        } else {
+            None
+        }
+    })
+}
+
+pub(crate) fn fold_ascii_letter(code: KeyCode) -> KeyCode {
+    match code {
+        KeyCode::Char(character) => KeyCode::Char(character.to_ascii_lowercase()),
+        _ => code,
+    }
 }
 
 fn normalize_key_parts(key: KeyCode, mut modifiers: KeyModifiers) -> (KeyCode, KeyModifiers) {
@@ -797,12 +825,11 @@ fn normalize_key_parts(key: KeyCode, mut modifiers: KeyModifiers) -> (KeyCode, K
         }
     }
 
-    if ch.is_ascii_uppercase() {
+    if ch.is_ascii_uppercase() && !modifiers.contains(KeyModifiers::CONTROL) {
         modifiers.insert(KeyModifiers::SHIFT);
-        return (KeyCode::Char(ch.to_ascii_lowercase()), modifiers);
     }
 
-    (key, modifiers)
+    (fold_ascii_letter(key), modifiers)
 }
 
 fn c0_control_char_to_ctrl_char(ch: char) -> Option<char> {
@@ -819,6 +846,7 @@ fn c0_control_char_to_ctrl_char(ch: char) -> Option<char> {
 mod tests {
 
     use super::*;
+    use crate::input_adapter::decode_key;
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, modifiers)
@@ -837,6 +865,7 @@ mod tests {
 
         assert!(binding.is_press(key(KeyCode::Char('A'), KeyModifiers::NONE)));
         assert!(binding.is_press(key(KeyCode::Char('A'), KeyModifiers::SHIFT)));
+        assert!(!binding.is_press(key(KeyCode::Char('a'), KeyModifiers::NONE)));
     }
 
     #[test]
@@ -848,6 +877,65 @@ mod tests {
         };
 
         assert!(!binding.is_press(release));
+    }
+
+    #[test]
+    fn control_cancel_accepts_legacy_caps_lock_events() {
+        assert_eq!(
+            global_shortcut(key(KeyCode::Char('C'), KeyModifiers::CONTROL)),
+            Some(GlobalShortcut::Cancel)
+        );
+        assert_eq!(
+            global_shortcut(key(
+                KeyCode::Char('C'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )),
+            Some(GlobalShortcut::Cancel)
+        );
+        let release = KeyEvent {
+            kind: KeyEventKind::Release,
+            ..key(
+                KeyCode::Char('C'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            )
+        };
+        assert_eq!(global_shortcut(release), None);
+    }
+
+    #[test]
+    fn kitty_ctrl_shift_c_falls_back_to_cancel() {
+        for bytes in [b"\x1b[99;6u".as_slice(), b"\x1b[99:67;6u", b"\x1b[99;70u"] {
+            let key = decode_key(bytes);
+            assert_eq!(
+                global_shortcut(key),
+                Some(GlobalShortcut::Cancel),
+                "Ctrl+Shift+C should fall back to cancel for {key:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn kitty_ctrl_o_distinguishes_shift_from_caps_lock() {
+        for (bytes, expected, caps_lock) in [
+            (b"\x1b[111:79;6u".as_slice(), IdleShortcut::ExpandAll, false),
+            (b"\x1b[111;5u", IdleShortcut::ExpandToolOutput, false),
+            (b"\x1b[111;69u", IdleShortcut::ExpandToolOutput, true),
+            (b"\x1b[111:79;70u", IdleShortcut::ExpandAll, true),
+        ] {
+            let event = decode_key(bytes);
+            assert_eq!(
+                event
+                    .state
+                    .contains(crossterm::event::KeyEventState::CAPS_LOCK),
+                caps_lock,
+                "kitty lock state for {bytes:?}"
+            );
+            assert_eq!(
+                idle_shortcut(event),
+                Some(expected),
+                "kitty Ctrl+O for {event:?}"
+            );
+        }
     }
 
     #[test]

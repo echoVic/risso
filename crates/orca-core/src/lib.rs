@@ -24,6 +24,7 @@ pub mod hook_types;
 pub mod mcp_types;
 pub mod model;
 pub mod plan_types;
+pub mod project_dirs;
 pub mod proposed_plan;
 pub mod provider_types;
 pub mod redaction;
@@ -40,6 +41,8 @@ pub mod tool_types;
 pub mod verification;
 pub mod workflow_types;
 pub mod workspace_identity;
+
+pub use orca_platform::brand;
 
 #[cfg(test)]
 mod proposed_plan_tests {

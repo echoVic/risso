@@ -150,13 +150,15 @@ fn discover_with_body(
             && (cwd == project_root
                 || orca_core::config::folder_trust::is_trusted_with_config_dir(cwd, home))
     }) {
-        collect_skills(
-            &project_root.join(".orca/skills"),
-            SkillSource::Project,
-            &project_root,
-            include_body,
-            &mut skills,
-        )?;
+        for directory in orca_core::project_dirs::project_state_dirs_for_read(&project_root) {
+            collect_skills(
+                &directory.join("skills"),
+                SkillSource::Project,
+                &project_root,
+                include_body,
+                &mut skills,
+            )?;
+        }
         collect_skills(
             &project_root.join(".agents/skills"),
             SkillSource::Project,
@@ -656,6 +658,39 @@ mod tests {
             orca_core::config::folder_trust::TrustLevel::Trusted,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn project_skills_prefer_risso_with_orca_fallback() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        write_skill(
+            &project.path().join(".orca/skills/review"),
+            "Review",
+            "Legacy review",
+            "Legacy body",
+        );
+        write_skill(
+            &project.path().join(".orca/skills/audit"),
+            "Audit",
+            "Legacy audit",
+            "Audit body",
+        );
+        write_skill(
+            &project.path().join(".risso/skills/review"),
+            "Review",
+            "Current review",
+            "Current body",
+        );
+        trust_project(home.path(), project.path());
+        let skills = discover(project.path(), Some(home.path()), None).unwrap();
+        assert_eq!(
+            skills
+                .iter()
+                .map(|skill| (skill.id.as_str(), skill.body.as_str()))
+                .collect::<Vec<_>>(),
+            [("audit", "Audit body"), ("review", "Current body")]
+        );
     }
 
     #[test]

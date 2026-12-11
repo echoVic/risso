@@ -71,7 +71,7 @@ fn resume_writer_refuses_a_later_schema_two_meta() {
         let error = SessionWriter::append_to_existing(compressed.clone())
             .err()
             .expect("resume must reject the newer transcript before restoring it");
-        assert!(error.to_string().contains("upgrade Orca"), "{error}");
+        assert!(error.to_string().contains("upgrade Risso"), "{error}");
         assert!(!path.exists());
         assert_eq!(fs::read(compressed).unwrap(), original);
     });
@@ -86,7 +86,7 @@ fn rename_refuses_a_later_schema_two_meta() {
         let error = JsonlThreadStore::new()
             .rename_session("compat", "new title")
             .unwrap_err();
-        assert!(error.to_string().contains("upgrade Orca"), "{error}");
+        assert!(error.to_string().contains("upgrade Risso"), "{error}");
         assert_eq!(fs::read(path).unwrap(), original);
     });
 }
@@ -101,7 +101,7 @@ fn export_refuses_a_later_schema_two_meta() {
         let error = JsonlThreadStore::new()
             .export_session("compat", &target)
             .unwrap_err();
-        assert!(error.to_string().contains("upgrade Orca"), "{error}");
+        assert!(error.to_string().contains("upgrade Risso"), "{error}");
         assert!(!target.exists());
         assert_eq!(fs::read(path).unwrap(), original);
     });
@@ -117,7 +117,7 @@ fn an_unknown_record_type_reports_newer_version() {
     assert_eq!(issue.code, "unknown_record_type");
     assert_eq!(issue.record_type.as_deref(), Some("future.thing"));
     let error = read_transcript(&path).unwrap_err().to_string();
-    for text in ["newer version of Orca", "future.thing", "upgrade"] {
+    for text in ["newer version of Risso", "future.thing", "upgrade"] {
         assert!(error.contains(text), "{error}");
     }
 }
@@ -412,7 +412,7 @@ fn listing_reports_newer_version() {
         let error = store
             .export_session(&summary.storage_identity, &target)
             .unwrap_err();
-        assert!(error.to_string().contains("upgrade Orca"));
+        assert!(error.to_string().contains("upgrade Risso"));
         assert!(!target.exists());
     });
 }
@@ -432,7 +432,7 @@ fn resume_of_a_newer_session_is_refused_with_the_upgrade_message() {
             store.load_session("compat").unwrap_err(),
             store.rename_session("compat", "new title").unwrap_err(),
         ] {
-            assert!(error.to_string().contains("upgrade Orca"), "{error}");
+            assert!(error.to_string().contains("upgrade Risso"), "{error}");
         }
         assert_eq!(fs::read(path).unwrap(), before);
     });
@@ -1059,6 +1059,80 @@ fn export_keeps_tool_images() {
         // Portable exports retain bytes without referring to the source blobs.
         fs::remove_dir_all(assets::directory(writer.path())).unwrap();
         assert_eq!(fully_hydrated_tool_images(&export), vec![image]);
+    });
+}
+
+#[test]
+fn unchanged_thread_metadata_does_not_rewrite_the_transcript() {
+    use super::{ThreadMetadataPatch, ThreadStore};
+
+    crate::history::with_redirected_orca_home("metadata-no-op", |home| {
+        let mut writer = SessionWriter::start(home, "mock", None, "saved title").unwrap();
+        writer.enter_turn(orca_core::thread_identity::TurnId::new());
+        writer
+            .append_message(&Message::user("saved message".into()))
+            .unwrap();
+        let id = writer.session_id().unwrap();
+        let path = writer.path();
+        let file = OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        drop(file);
+        let title = read_session_meta(path).unwrap().title;
+
+        let summary = JsonlThreadStore::new()
+            .update_thread_metadata(
+                &id,
+                ThreadMetadataPatch {
+                    title: Some(title.clone()),
+                    clear_active_permission_profile: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(summary.title, title);
+        assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), modified);
+    });
+}
+
+#[test]
+fn unchanged_thread_metadata_does_not_load_image_blobs() {
+    use super::ThreadMetadataPatch;
+
+    crate::history::with_redirected_orca_home("metadata-no-op-assets", |home| {
+        let mut writer = SessionWriter::start(home, "mock", None, "image transcript").unwrap();
+        writer.enter_turn(TurnId::new());
+        writer.append_message(&image_message(1024)).unwrap();
+        let path = writer.path();
+        let id = writer.session_id().unwrap();
+        let title = read_session_meta(path).unwrap().title;
+        let before = fs::read(path).unwrap();
+        assets::remove_directory(path).unwrap();
+
+        let store = JsonlThreadStore::new();
+        store
+            .update_thread_metadata(
+                &id,
+                ThreadMetadataPatch {
+                    title: Some(title),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            store
+                .update_thread_metadata(
+                    &id,
+                    ThreadMetadataPatch {
+                        title: Some("renamed".into()),
+                        ..Default::default()
+                    }
+                )
+                .is_err()
+        );
+        assert_eq!(fs::read(path).unwrap(), before);
     });
 }
 

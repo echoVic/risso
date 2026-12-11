@@ -6,10 +6,10 @@ use orca_core::model::ModelSelection;
 #[test]
 fn exit_resume_hint_matches_claude_code_style() {
     assert_eq!(
-        exit_resume_hint(Some("a11864d0-9e08-487a-b148-da0012879b66")),
+        exit_resume_hint("risso", Some("a11864d0-9e08-487a-b148-da0012879b66")),
         Some(
             "Resume this session with:\n\
-                 orca --resume a11864d0-9e08-487a-b148-da0012879b66\n"
+                 risso --resume a11864d0-9e08-487a-b148-da0012879b66\n"
                 .to_string()
         )
     );
@@ -17,7 +17,15 @@ fn exit_resume_hint_matches_claude_code_style() {
 
 #[test]
 fn exit_resume_hint_is_absent_without_a_persisted_session() {
-    assert_eq!(exit_resume_hint(None), None);
+    assert_eq!(exit_resume_hint("risso", None), None);
+}
+
+#[test]
+fn exit_resume_hint_uses_the_launched_legacy_name() {
+    assert_eq!(
+        exit_resume_hint("orca", Some("session")),
+        Some("Resume this session with:\norca --resume session\n".to_string())
+    );
 }
 
 #[test]
@@ -9476,7 +9484,7 @@ fn empty_rewind_shows_a_sentence_not_a_runtime_error() {
     state.update(TuiEvent::RewindCheckpoints(Vec::new()));
     let frame = crate::test_support::frame_string(&mut state, 120, 34);
     assert!(
-        frame.contains("No checkpoints yet. They appear after Orca edits files."),
+        frame.contains("No checkpoints yet. They appear after Risso edits files."),
         "{frame}"
     );
     assert!(!frame.contains("Runtime error"));

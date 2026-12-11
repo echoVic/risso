@@ -1,23 +1,48 @@
 # Quickstart
 
-Install Orca, provide a DeepSeek API key, check local readiness, and choose an
+Install Risso, provide a DeepSeek API key, check local readiness, and choose an
 interactive or headless run.
 
 ## Install
 
 ```bash
-npm install -g @blade-ai/orca
-orca --version
+npm i -g @blade-ai/risso
+risso --version
 ```
 
-Native installers are published at [orcaagent.dev](https://orcaagent.dev/):
+Native installers are published at [rissoagent.dev](https://rissoagent.dev/):
 
 ```bash
-curl -fsSL https://orcaagent.dev/install.sh | sh
+curl -fsSL https://rissoagent.dev/install.sh | sh
 ```
 
 ```powershell
-irm https://orcaagent.dev/install.ps1 | iex
+irm https://rissoagent.dev/install.ps1 | iex
+```
+
+When a native installer upgrades an existing Orca install, it keeps an `orca` command that runs Risso. Set `RISSO_NO_ORCA_ALIAS=1` before running the installer to skip creating the alias.
+
+## Migrating from Orca
+
+On the first interactive launch after upgrading, choose **Migrate now** when prompted. Risso moves or merges your data into `~/.risso` and leaves a compatibility link at `~/.orca`. An explicit [Risso home](#configuration) skips migration.
+
+Run `risso migrate` to start manually, resume an interrupted move, or repair a migrated home. Use `risso migrate --dry-run` to preview the move and `risso migrate --rollback` to move the default home back. Use `risso migrate --yes` when running from a script.
+
+If you still have the npm bridge, run `orca migrate`. After you choose **Migrate now** through the npm bridge, Risso starts the package switch once migration succeeds. On macOS and Linux, it exits with “Done. Start Risso with `risso`.” after the switch completes. On Windows, it prints “Upgrade started.” The installer finishes in the same window after Risso exits. Keep the window open until npm prints its result, then run `risso`. `orca migrate` leaves the npm package in place. Use the two commands below to switch manually.
+
+If you installed Orca 0.5.x on Windows with the standalone installer, run `irm https://rissoagent.dev/install.ps1 | iex` in PowerShell to upgrade. The update offered inside Orca 0.5.x may fail to start the new installer.
+
+If you installed Orca 0.5.x with npm, use the switch commands below in place of the plain install command. A leftover 0.5.x binary can still run through the compatibility link. Remove it after upgrading.
+
+Use `.risso/` for project state. Risso still reads `.orca/` for compatibility. Start new scripts with `risso`.
+
+A project with only `.orca/` keeps writing new project files there. Rename it to `.risso/` to switch.
+
+In 0.6.x, `RISSO_*` variables take precedence and `ORCA_*` variables remain available as fallbacks. The npm bridge and upgraded native installs can keep the `orca` alias through 0.6.x. Uninstalling the bridge removes its alias.
+
+```sh
+npm install -g @blade-ai/risso@0.6
+npm uninstall -g @blade-ai/orca
 ```
 
 ## Configure credentials
@@ -26,17 +51,17 @@ Set a credential in the environment. This avoids placing a secret in a project
 file and works in CI as well as local shells.
 
 ```bash
-export ORCA_API_KEY="sk-..."
+export RISSO_API_KEY="sk-..."
 # DEEPSEEK_API_KEY is also supported.
 ```
 
-Orca also reads `$ORCA_HOME/auth.json` (or `~/.orca/auth.json`) when it
+Risso also reads `<home>/auth.json` in the [Risso home](#configuration) when it
 contains a `DEEPSEEK_API_KEY` entry. Do not commit either form of credential.
 
 ## Check local readiness
 
 ```bash
-orca doctor
+risso doctor
 ```
 
 `doctor` is local and read-only. It checks config syntax, credential presence,
@@ -47,11 +72,11 @@ To also check that the provider accepts your API key, add `--online`. It sends
 one `GET /models` request to the configured endpoint, which is not billed.
 
 ```bash
-orca doctor --online
+risso doctor --online
 ```
 
 ```bash
-orca doctor --cwd ./my-project --format json
+risso doctor --cwd ./my-project --format json
 ```
 
 The JSON report never contains the API key. Warnings exit successfully; a
@@ -60,14 +85,14 @@ failed required check exits with status `1` and includes remediation.
 ### Folder trust and unavailable sandboxes
 
 Folder trust and OS sandbox enforcement are independent security boundaries.
-`/trust` only allows Orca to load project-provided configuration, instructions,
+`/trust` only allows Risso to load project-provided configuration, instructions,
 skills, agents, and workflows. It does not install, enable, or bypass Seatbelt,
 bubblewrap, Landlock, seccomp, or Windows AppContainer.
 
-If `orca doctor` reports that sandbox enforcement is unavailable, follow the
+If `risso doctor` reports that sandbox enforcement is unavailable, follow the
 reported backend, probe failure, and remediation for the host environment. Do
 not trust the folder to work around enforcement, and do not treat unavailable
-enforcement as permission to run without a sandbox. In restricted modes, Orca
+enforcement as permission to run without a sandbox. In restricted modes, Risso
 keeps dedicated file and search tools available but removes new shell launch
 tools from the agent's tool catalog. Repair the sandbox backend, or explicitly
 select a trusted-host policy only when direct host execution is intended.
@@ -76,7 +101,7 @@ select a trusted-host policy only when direct host execution is intended.
 ## Start an interactive session
 
 ```bash
-orca --cwd ./my-project
+risso --cwd ./my-project
 ```
 
 Use `--model`, `--resume`, `--fork`, and `--continue` when needed. In the TUI,
@@ -85,13 +110,13 @@ use `/trust` only after reviewing a folder and its intended permissions.
 The first run in a folder asks you to trust it or continue untrusted. Then type
 a task and press `Enter`. With an empty input, `?` lists every key; `/` opens
 the command menu, `@` mentions a file, and `Shift+Tab` changes the approval
-mode. See [Terminal UI](terminal-ui.md) for a tour of the screen.
+mode. See [Terminal UI](#terminal-ui) for a tour of the screen.
 
 ## Run headlessly
 
 ```bash
-orca exec "Fix the failing test" --verifier "cargo test"
-orca exec --output-format jsonl --max-turns 20 "Refactor the parser" > run.jsonl
+risso exec "Fix the failing test" --verifier "cargo test"
+risso exec --output-format jsonl --max-turns 20 "Refactor the parser" > run.jsonl
 ```
 
 Use `--mode suggest|auto-edit|full-auto|plan` to select the tool approval
@@ -101,9 +126,9 @@ policy. Explicit resource limits are `--max-turns`, `--max-tool-calls`,
 Continue a recorded headless session with:
 
 ```bash
-orca exec resume SESSION_ID "Continue from the checkpoint"
+risso exec resume SESSION_ID "Continue from the checkpoint"
 ```
 
-See the [CLI Reference](cli-reference.md) for the exact public command and
-option surface, and [Configuration](configuration.md) for configuration
+See the [CLI Reference](#cli-reference) for the exact public command and
+option surface, and [Configuration](#configuration) for configuration
 precedence and trust rules.

@@ -5,9 +5,9 @@ use orca_core::approval_types::ApprovalMode;
 use orca_core::config::{OutputFormat, ProviderKind};
 
 #[derive(Debug, Parser)]
-#[command(name = "orca")]
+#[command(name = "risso")]
 #[command(version)]
-#[command(about = "Orca Agent: a DeepSeek-native terminal coding agent.")]
+#[command(about = "Risso: a DeepSeek-native terminal coding agent.")]
 pub struct Cli {
     /// Resume a saved conversation in TUI mode; omit the selector to open the picker.
     #[arg(long, num_args = 0..=1, default_missing_value = "")]
@@ -25,7 +25,7 @@ pub struct Cli {
     #[arg(long, hide = true)]
     session_picker: bool,
 
-    /// Model to use (overrides config file and ORCA_MODEL env).
+    /// Model to use (overrides config file and RISSO_MODEL (or ORCA_MODEL) env).
     #[arg(short = 'm', long)]
     model: Option<String>,
 
@@ -41,11 +41,11 @@ pub struct Cli {
     #[arg(long, conflicts_with_all = ["mode", "yolo"])]
     plan: bool,
 
-    /// API key to use (overrides config file and ORCA_API_KEY env).
+    /// API key to use (overrides config file and RISSO_API_KEY (or ORCA_API_KEY) env).
     #[arg(long)]
     api_key: Option<String>,
 
-    /// API base URL (overrides config file and ORCA_BASE_URL env).
+    /// API base URL (overrides config file and RISSO_BASE_URL (or ORCA_BASE_URL) env).
     #[arg(long)]
     base_url: Option<String>,
 
@@ -68,8 +68,10 @@ pub struct Cli {
 enum Command {
     #[command(hide = true)]
     ComputerUseDriver,
-    /// Inspect local configuration, trust, and sandbox readiness without network access.
+    /// Inspect local configuration, trust, home migration, and sandbox readiness without network access.
     Doctor(DoctorArgs),
+    /// Move the default Orca home to Risso, repair it, or roll back the move.
+    Migrate(MigrateArgs),
     /// Inspect disk usage and optionally prune archived sessions.
     Storage(StorageArgs),
     /// Restore files and/or the conversation of a saved session to an earlier turn.
@@ -102,13 +104,13 @@ struct ProtocolArgs {
     /// Workspace directory.
     #[arg(short = 'C', long, visible_alias = "cd")]
     cwd: Option<PathBuf>,
-    /// Model to use (overrides config file and ORCA_MODEL env).
+    /// Model to use (overrides config file and RISSO_MODEL (or ORCA_MODEL) env).
     #[arg(short = 'm', long)]
     model: Option<String>,
-    /// API key to use (overrides config file and ORCA_API_KEY env).
+    /// API key to use (overrides config file and RISSO_API_KEY (or ORCA_API_KEY) env).
     #[arg(long)]
     api_key: Option<String>,
-    /// API base URL (overrides config file and ORCA_BASE_URL env).
+    /// API base URL (overrides config file and RISSO_BASE_URL (or ORCA_BASE_URL) env).
     #[arg(long)]
     base_url: Option<String>,
     /// Provider implementation (internal, for testing).
@@ -118,7 +120,7 @@ struct ProtocolArgs {
 
 #[derive(Debug, Parser)]
 struct DaemonArgs {
-    /// Local Unix socket; defaults to ORCA_HOME/acp/daemon.sock.
+    /// Local Unix socket; defaults to ~/.risso/acp/daemon.sock.
     #[arg(long)]
     socket: Option<PathBuf>,
     /// The only workspace accepted by this daemon.
@@ -128,7 +130,7 @@ struct DaemonArgs {
 
 #[derive(Debug, Parser)]
 struct AcpBridgeArgs {
-    /// Local Unix socket; defaults to ORCA_HOME/acp/daemon.sock.
+    /// Local Unix socket; defaults to ~/.risso/acp/daemon.sock.
     #[arg(long)]
     socket: Option<PathBuf>,
 }
@@ -137,7 +139,7 @@ struct AcpBridgeArgs {
 struct AttachArgs {
     /// Exact session ID, or 'new' to create a daemon-owned session.
     session: String,
-    /// Local Unix socket; defaults to ORCA_HOME/acp/daemon.sock.
+    /// Local Unix socket; defaults to ~/.risso/acp/daemon.sock.
     #[arg(long)]
     socket: Option<PathBuf>,
     /// Workspace, which must match the daemon.
@@ -268,8 +270,34 @@ enum DoctorFormatArg {
 }
 
 #[derive(Debug, Parser)]
+struct MigrateArgs {
+    /// Proceed without asking for confirmation.
+    #[arg(long)]
+    yes: bool,
+
+    /// Preview the plan without changing either home.
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Move the home back to ~/.orca.
+    #[arg(long)]
+    rollback: bool,
+}
+
+impl From<MigrateArgs> for orca_runtime::command::migrate::MigrateRequest {
+    fn from(args: MigrateArgs) -> Self {
+        Self {
+            yes: args.yes,
+            dry_run: args.dry_run,
+            rollback: args.rollback,
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+// Keep the nested usage canonical because clap's static override cannot inherit the launch name.
 #[command(
-    override_usage = "orca exec [OPTIONS] [PROMPT]...\n       orca exec [OPTIONS] <COMMAND> [ARGS]"
+    override_usage = "risso exec [OPTIONS] [PROMPT]...\n       risso exec [OPTIONS] <COMMAND> [ARGS]"
 )]
 struct ExecArgs {
     /// Resume a saved conversation as a non-interactive session.
@@ -335,15 +363,15 @@ struct ExecOptions {
     #[arg(id = "exec_plan", long = "plan", conflicts_with_all = ["approval_mode", "exec_yolo"])]
     plan: bool,
 
-    /// Model to use (overrides config file and ORCA_MODEL env).
+    /// Model to use (overrides config file and RISSO_MODEL (or ORCA_MODEL) env).
     #[arg(id = "exec_model", short = 'm', long = "model")]
     model: Option<String>,
 
-    /// API key to use (overrides config file and ORCA_API_KEY env).
+    /// API key to use (overrides config file and RISSO_API_KEY (or ORCA_API_KEY) env).
     #[arg(id = "exec_api_key", long = "api-key")]
     api_key: Option<String>,
 
-    /// API base URL (overrides config file and ORCA_BASE_URL env).
+    /// API base URL (overrides config file and RISSO_BASE_URL (or ORCA_BASE_URL) env).
     #[arg(id = "exec_base_url", long = "base-url")]
     base_url: Option<String>,
 
@@ -623,15 +651,15 @@ struct WorkflowRunArgs {
     #[arg(long, value_enum, default_value_t = ProviderKind::DeepSeek, hide = true)]
     provider: ProviderKind,
 
-    /// Model to use (overrides config file and ORCA_MODEL env).
+    /// Model to use (overrides config file and RISSO_MODEL (or ORCA_MODEL) env).
     #[arg(short = 'm', long)]
     model: Option<String>,
 
-    /// API key to use (overrides config file and ORCA_API_KEY env).
+    /// API key to use (overrides config file and RISSO_API_KEY (or ORCA_API_KEY) env).
     #[arg(long)]
     api_key: Option<String>,
 
-    /// API base URL (overrides config file and ORCA_BASE_URL env).
+    /// API base URL (overrides config file and RISSO_BASE_URL (or ORCA_BASE_URL) env).
     #[arg(long)]
     base_url: Option<String>,
 
@@ -661,11 +689,11 @@ struct WorkflowWorkerArgs {
     #[arg(long, value_enum, default_value_t = ProviderKind::DeepSeek, hide = true)]
     provider: ProviderKind,
 
-    /// Model to use (overrides config file and ORCA_MODEL env).
+    /// Model to use (overrides config file and RISSO_MODEL (or ORCA_MODEL) env).
     #[arg(short = 'm', long)]
     model: Option<String>,
 
-    /// API key to use (overrides config file and ORCA_API_KEY env).
+    /// API key to use (overrides config file and RISSO_API_KEY (or ORCA_API_KEY) env).
     #[arg(long)]
     api_key: Option<String>,
 
@@ -673,13 +701,17 @@ struct WorkflowWorkerArgs {
     #[arg(long, hide = true)]
     api_key_stdin: bool,
 
-    /// API base URL (overrides config file and ORCA_BASE_URL env).
+    /// API base URL (overrides config file and RISSO_BASE_URL (or ORCA_BASE_URL) env).
     #[arg(long)]
     base_url: Option<String>,
 
     /// Persisted workflow session identifier.
     #[arg(long)]
     session_id: String,
+
+    /// Session directory selected by the workflow launcher.
+    #[arg(long, hide = true)]
+    session_dir: Option<PathBuf>,
 
     /// Full workflow input payload as JSON.
     #[arg(long)]
@@ -745,6 +777,7 @@ impl WorkflowArgs {
                     api_key_stdin: args.api_key_stdin,
                     base_url: args.base_url,
                     session_id: args.session_id,
+                    session_dir: args.session_dir,
                     input_json: args.input_json,
                 })
             }
@@ -770,11 +803,11 @@ struct SubagentWorkerArgs {
     #[arg(long, value_enum, default_value_t = ProviderKind::DeepSeek, hide = true)]
     provider: ProviderKind,
 
-    /// Model to use (overrides config file and ORCA_MODEL env).
+    /// Model to use (overrides config file and RISSO_MODEL (or ORCA_MODEL) env).
     #[arg(short = 'm', long)]
     model: Option<String>,
 
-    /// API key to use (overrides config file and ORCA_API_KEY env).
+    /// API key to use (overrides config file and RISSO_API_KEY (or ORCA_API_KEY) env).
     #[arg(long)]
     api_key: Option<String>,
 
@@ -782,7 +815,7 @@ struct SubagentWorkerArgs {
     #[arg(long, hide = true)]
     api_key_stdin: bool,
 
-    /// API base URL (overrides config file and ORCA_BASE_URL env).
+    /// API base URL (overrides config file and RISSO_BASE_URL (or ORCA_BASE_URL) env).
     #[arg(long)]
     base_url: Option<String>,
 
@@ -1167,7 +1200,7 @@ impl From<SubagentWorkerArgs> for orca_runtime::command::launch::SubagentWorkerL
 pub fn run() -> i32 {
     let mut cli = Cli::parse();
     if let Err(message) = cli.normalize_options() {
-        eprintln!("orca: {message}");
+        eprintln!("risso: {message}");
         return 2;
     }
 
@@ -1182,9 +1215,20 @@ pub fn run() -> i32 {
     );
     if cli.command.is_none() && retired_history_command {
         eprintln!(
-            "error: unrecognized subcommand 'history'\n\nUse `orca --resume` to choose a saved conversation or `orca --resume <SESSION>` to resume one directly."
+            "error: unrecognized subcommand 'history'\n\nUse `{} --resume` to choose a saved conversation or `{} --resume <SESSION>` to resume one directly.",
+            orca_core::brand::launched_command_name(),
+            orca_core::brand::launched_command_name()
         );
         return 2;
+    }
+
+    let interactive =
+        cli.command.is_none() && !matches!(cli.mode.as_deref(), Some("server" | "acp"));
+    if !interactive
+        && !matches!(cli.command, Some(Command::Doctor(_) | Command::Migrate(_)))
+        && let Err(error) = orca_core::home::claim_startup_home()
+    {
+        eprintln!("risso: warning: could not claim the default home: {error}");
     }
 
     if matches!(cli.mode.as_deref(), Some("server")) {
@@ -1324,7 +1368,7 @@ pub fn run() -> i32 {
                     0
                 }
                 Err(error) => {
-                    eprintln!("orca: {error}");
+                    eprintln!("risso: {error}");
                     1
                 }
             }
@@ -1341,10 +1385,11 @@ pub fn run() -> i32 {
                 },
             })
         }
+        Some(Command::Migrate(args)) => orca_runtime::command::migrate::run(args.into()),
         Some(Command::Exec(args)) => match args.into_request() {
             Ok(request) => orca_runtime::command::exec::run(request),
             Err(message) => {
-                eprintln!("orca: {message}");
+                eprintln!("risso: {message}");
                 1
             }
         },
@@ -1358,6 +1403,14 @@ pub fn run() -> i32 {
             orca_runtime::command::launch::run_subagent_worker(args.into())
         }
         None => {
+            if let Some(code) =
+                orca_tui::migration_prompt::run_before_launch(env!("CARGO_PKG_VERSION"))
+            {
+                return code;
+            }
+            if let Err(error) = orca_core::home::claim_startup_home() {
+                eprintln!("risso: warning: could not claim the default home: {error}");
+            }
             let resume_without_selector = cli.resume.as_deref() == Some("");
             let request = orca_runtime::command::launch::InteractiveLaunchRequest {
                 app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1376,7 +1429,7 @@ pub fn run() -> i32 {
             match orca_runtime::command::launch::prepare_interactive(request) {
                 Ok(config) => orca_tui::cli::run(config),
                 Err(error) => {
-                    eprintln!("orca: {error}");
+                    eprintln!("risso: {error}");
                     1
                 }
             }
@@ -1394,7 +1447,7 @@ fn local_result(result: std::io::Result<()>) -> i32 {
     match result {
         Ok(()) => 0,
         Err(error) => {
-            eprintln!("orca: {error}");
+            eprintln!("risso: {error}");
             1
         }
     }
@@ -1840,6 +1893,27 @@ mod tests {
     }
 
     #[test]
+    fn migrate_flags_parse_into_request() {
+        for (flags, expected) in [
+            (&[][..], (false, false, false)),
+            (&["--dry-run"][..], (false, true, false)),
+            (&["--yes"][..], (true, false, false)),
+            (&["--rollback"][..], (false, false, true)),
+            (&["--rollback", "--dry-run"][..], (false, true, true)),
+        ] {
+            let mut cli =
+                Cli::try_parse_from(["orca", "migrate"].into_iter().chain(flags.iter().copied()))
+                    .unwrap();
+            cli.normalize_options().unwrap();
+            let Some(Command::Migrate(args)) = cli.command else {
+                panic!("migrate");
+            };
+            let request: orca_runtime::command::migrate::MigrateRequest = args.into();
+            assert_eq!((request.yes, request.dry_run, request.rollback), expected);
+        }
+    }
+
+    #[test]
     fn cli_habits_familiar_model_and_directory_aliases_are_accepted() {
         for argv in [
             vec!["orca", "-m", "model", "-C", "/workspace"],
@@ -1964,8 +2038,8 @@ mod tests {
             serde_json::from_str(include_str!("../docs/public-cli-manifest.json"))
                 .expect("valid public CLI manifest");
         assert_eq!(manifest["schemaVersion"], 1);
-        assert_eq!(manifest["package"], "@blade-ai/orca");
-        assert_eq!(manifest["website"], "https://orcaagent.dev");
+        assert_eq!(manifest["package"], "@blade-ai/risso");
+        assert_eq!(manifest["website"], "https://rissoagent.dev");
 
         let command = Cli::command();
         let visible = command
@@ -2307,14 +2381,14 @@ mod tests {
 
     #[test]
     fn bare_mcp_requires_a_subcommand() {
-        let error = Cli::try_parse_from(["orca", "mcp"]).expect_err("bare mcp must fail");
+        let error = Cli::try_parse_from(["risso", "mcp"]).expect_err("bare mcp must fail");
         assert_eq!(
             error.kind(),
             clap::error::ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand,
             "unexpected error kind: {error}"
         );
         assert!(
-            error.to_string().contains("Usage: orca mcp <COMMAND>"),
+            error.to_string().contains("Usage: risso mcp <COMMAND>"),
             "expected usage in output: {error}"
         );
     }

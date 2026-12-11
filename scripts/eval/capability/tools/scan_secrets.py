@@ -2,7 +2,7 @@
 """Scan a capability run directory for leaked provider credentials.
 
 The evaluator passes the real API key through the environment, so every run must be checked
-before its artifacts are kept or shared. This scans for the exact key from `~/.orca/auth.json`,
+before its artifacts are kept or shared. This scans for the exact key used by the evaluator,
 for `Authorization: Bearer ...` values, and for unquoted `sk-...` tokens that are not part of a
 task/session id. Exits 1 when the exact key appears; other hits are reported as `review`.
 """
@@ -15,20 +15,15 @@ import pathlib
 import re
 import sys
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from source_home import api_key, source_home
+
 ID_FRAGMENT = re.compile(r"(task|session|turn|call|item|run|tool)-")
 # The Orca repository ships `sk-test-...` keys in its own provider tests; the capability run
 # copies that workspace for the real-repo rungs, so those tokens are expected, not leaked.
 BENIGN_SK = ("sk-test-", "sk-example", "sk-dummy")
 SK_TOKEN = re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}")
 AUTH_BEARER = re.compile(r"authorization\s*[:=]\s*['\"]?bearer\s+([A-Za-z0-9._-]{8,})", re.I)
-
-
-def provider_key() -> str | None:
-    path = pathlib.Path.home() / ".orca" / "auth.json"
-    try:
-        return json.loads(path.read_text(encoding="utf-8")).get("DEEPSEEK_API_KEY")
-    except (OSError, ValueError):
-        return None
 
 
 def scan(roots: list[pathlib.Path], key: str | None) -> dict:
@@ -54,6 +49,7 @@ def scan(roots: list[pathlib.Path], key: str | None) -> dict:
     return {
         "scanned_files": scanned,
         "exact_key_hits": exact,
+        "exact_key_checked": key is not None,
         "authorization_bearer_hits": bearer,
         "sk_token_hits": sk_tokens,
         "ok": not exact,
@@ -65,7 +61,10 @@ def main() -> int:
     parser.add_argument("roots", nargs="+", type=pathlib.Path)
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
-    report = scan(args.roots, provider_key())
+    key = api_key()
+    if key is None:
+        print(f"Exact-key scan unavailable. Set the provider key or check {source_home() / 'auth.json'}.", file=sys.stderr)
+    report = scan(args.roots, key)
     if args.json:
         print(json.dumps(report, indent=2))
     else:

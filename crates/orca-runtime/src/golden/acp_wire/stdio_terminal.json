@@ -117,8 +117,8 @@
             }
           },
           "agentInfo": {
-            "name": "orca",
-            "title": "Orca",
+            "name": "risso",
+            "title": "Risso",
             "version": "test"
           },
           "authMethods": [],

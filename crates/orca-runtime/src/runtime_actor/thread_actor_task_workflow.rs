@@ -406,7 +406,7 @@ impl ThreadActor {
             Ok(pending) => pending,
             Err(error) => {
                 eprintln!(
-                    "orca: typed provider completion preparation deferred for {operation_id:?}: {error}"
+                    "risso: typed provider completion preparation deferred for {operation_id:?}: {error}"
                 );
                 self.background_controller.retain_provider_preparation(
                     operation_id,
@@ -425,7 +425,7 @@ impl ThreadActor {
             Ok(()) => Ok(()),
             Err(error) => {
                 eprintln!(
-                    "orca: typed provider completion settlement deferred for {operation_id:?}: {error}"
+                    "risso: typed provider completion settlement deferred for {operation_id:?}: {error}"
                 );
                 pending.retry_at =
                     tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
@@ -1115,7 +1115,7 @@ impl ThreadActor {
             };
             if let Err(error) = result {
                 eprintln!(
-                    "orca: typed provider terminal outpaced legacy task mirror for {}: {error}",
+                    "risso: typed provider terminal outpaced legacy task mirror for {}: {error}",
                     typed.task_id.as_str()
                 );
             }
@@ -1137,7 +1137,7 @@ impl ThreadActor {
             .clear_typed_provider_outcome(typed.task_id.as_str())
         {
             eprintln!(
-                "orca: typed provider durable outcome cleanup failed for {}: {error}",
+                "risso: typed provider durable outcome cleanup failed for {}: {error}",
                 typed.task_id.as_str()
             );
         }

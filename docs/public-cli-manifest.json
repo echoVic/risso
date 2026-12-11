@@ -1,11 +1,15 @@
 {
   "schemaVersion": 1,
-  "package": "@blade-ai/orca",
-  "website": "https://orcaagent.dev",
+  "package": "@blade-ai/risso",
+  "website": "https://rissoagent.dev",
   "commands": {
-    "root": ["doctor", "storage", "rewind", "exec", "app-server", "acp", "workflow", "trust", "mcp", "daemon", "acp-bridge", "attach"],
+    "root": ["doctor", "migrate", "storage", "rewind", "exec", "app-server", "acp", "workflow", "trust", "mcp", "daemon", "acp-bridge", "attach"],
     "doctor": {
       "options": ["--cwd", "--format", "--json", "--online"],
+      "subcommands": []
+    },
+    "migrate": {
+      "options": ["--yes", "--dry-run", "--rollback"],
       "subcommands": []
     },
     "storage": {

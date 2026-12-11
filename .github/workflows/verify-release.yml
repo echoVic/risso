@@ -27,9 +27,22 @@ jobs:
         run: |
           node scripts/release/verify-published.mjs \
             --version "${{ inputs.version }}" \
-            --repo "${{ github.repository }}" \
-            --package "@blade-ai/orca" \
-            --bin "orca"
+            --repo "${{ github.repository }}"
+      - name: Smoke the published shell installer
+        env:
+          RISSO_REPO: ${{ github.repository }}
+          RISSO_VERSION: ${{ inputs.version }}
+          RISSO_NON_INTERACTIVE: "1"
+        run: |
+          export INSTALL_DIR="$RUNNER_TEMP/risso-installer-smoke/bin"
+          sh install.sh
+          test ! -e "$INSTALL_DIR/orca"
+          test ! -L "$INSTALL_DIR/orca"
+          test "$("$INSTALL_DIR/risso" --version)" = "risso $RISSO_VERSION"
+          cp "$INSTALL_DIR/risso" "$INSTALL_DIR/orca"
+          sh install.sh
+          test "$(readlink "$INSTALL_DIR/orca")" = risso
+          test "$("$INSTALL_DIR/orca" --version)" = "risso $RISSO_VERSION"
 
   verify-windows:
     strategy:
@@ -56,33 +69,52 @@ jobs:
           New-Item -ItemType Directory -Force -Path $root | Out-Null
           Set-Content -Path (Join-Path $root "package.json") -Value '{"private":true}'
           Push-Location $root
-          # npm can take minutes after a publish to serve the new version.
+          # npm can serve the main package before the runner's optional payload.
           $attempts = 60
+          $packages = @("@blade-ai/risso@${{ inputs.version }}", "@blade-ai/orca@${{ inputs.version }}")
           for ($attempt = 1; $attempt -le $attempts; $attempt++) {
-            npm install --ignore-scripts --save-exact "@blade-ai/orca@${{ inputs.version }}"
-            if ($LASTEXITCODE -eq 0) { break }
-            if ($attempt -eq $attempts) { throw "npm install failed $attempts times" }
-            Write-Host "npm install attempt $attempt/$attempts failed; retrying in 15s"
+            npm install --ignore-scripts --save-exact --prefer-online @packages
+            if ($LASTEXITCODE -eq 0) {
+              $risso = & node "node_modules/@blade-ai/risso/bin/risso.js" --version
+              $rissoExit = $LASTEXITCODE
+              $orca = & node "node_modules/@blade-ai/orca/bin/orca.js" --version
+              if ($rissoExit -eq 0 -and $LASTEXITCODE -eq 0 -and $risso -eq "risso ${{ inputs.version }}" -and $orca -eq $risso) {
+                Write-Host "risso and orca: $risso"
+                break
+              }
+            }
+            if ($attempt -eq $attempts) { throw "npm smoke did not pass in $attempts attempts" }
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $root "node_modules"), (Join-Path $root "package-lock.json")
             Start-Sleep -Seconds 15
           }
-          node (Join-Path $root "node_modules/@blade-ai/orca/bin/orca.js") --version
           Pop-Location
       - name: Smoke the published PowerShell installer
         shell: powershell
         run: |
           $root = Join-Path $env:RUNNER_TEMP "orca-installer-smoke"
-          & ./install.ps1 `
-            -Repo "${{ github.repository }}" `
-            -Version "${{ inputs.version }}" `
-            -InstallDir (Join-Path $root "bin") `
-            -NonInteractive
+          $installer = @{
+            Repo = "${{ github.repository }}"
+            Version = "${{ inputs.version }}"
+            InstallDir = Join-Path $root "bin"
+            NonInteractive = $true
+          }
+          $rissoPath = Join-Path $installer.InstallDir "risso.exe"
+          $aliasPath = Join-Path $installer.InstallDir "orca.exe"
+          & ./install.ps1 @installer
+          if (Test-Path -LiteralPath $aliasPath) { throw "Fresh installation created $aliasPath" }
+          Copy-Item -LiteralPath $rissoPath -Destination $aliasPath
+          & ./install.ps1 @installer
+          foreach ($name in @("risso.exe", "orca.exe")) {
+            $output = & (Join-Path $installer.InstallDir $name) --version
+            if ($LASTEXITCODE -ne 0 -or $output -ne "risso ${{ inputs.version }}") { throw "Unexpected $name version: $output" }
+          }
       - name: Smoke the installed native Windows runner and sandbox lifecycle
         shell: pwsh
         run: |
           $root = Join-Path $env:RUNNER_TEMP "orca-native-helper-smoke"
           $installDir = Join-Path (Join-Path $env:RUNNER_TEMP "orca-installer-smoke") "bin"
-          $runner = Join-Path $installDir "orca-windows-runner.exe"
-          $setup = Join-Path $installDir "orca-windows-sandbox-setup.exe"
+          $runner = Join-Path $installDir "risso-windows-runner.exe"
+          $setup = Join-Path $installDir "risso-windows-sandbox-setup.exe"
           $workspace = Join-Path $root "workspace"
           $stateDir = Join-Path $root "state"
           New-Item -ItemType Directory -Force -Path $workspace | Out-Null
@@ -162,15 +194,25 @@ jobs:
         run: |
           $root = Join-Path $env:RUNNER_TEMP "orca-release-smoke"
           New-Item -ItemType Directory -Force -Path $root | Out-Null
-          gh release download "v${{ inputs.version }}" --repo "${{ github.repository }}" --pattern "orca-${{ matrix.target }}.zip" --pattern "orca-${{ matrix.target }}.zip.sha256" --dir $root
-          $archive = Join-Path $root "orca-${{ matrix.target }}.zip"
-          $expected = ((Get-Content ("$archive.sha256") -Raw).Trim() -split "\s+")[0].ToLowerInvariant()
-          $actual = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
-          if ($expected -ne $actual) { throw "Windows release checksum mismatch" }
-          Expand-Archive -LiteralPath $archive -DestinationPath (Join-Path $root "extract") -Force
-          foreach ($member in @("orca-windows-runner.exe", "orca-windows-sandbox-setup.exe", "LICENSE")) {
-            if (-not (Test-Path (Join-Path $root "extract/$member") -PathType Leaf)) {
-              throw "Windows release bundle is missing $member"
-            }
+          $bundles = @{
+            risso = @("risso.exe", "risso-windows-runner.exe", "risso-windows-sandbox-setup.exe", "LICENSE")
+            orca = @("orca.exe", "orca-windows-runner.exe", "orca-windows-sandbox-setup.exe", "LICENSE")
           }
-          & (Join-Path $root "extract/orca.exe") --version
+          foreach ($name in @("risso", "orca")) {
+            $archiveName = "$name-${{ matrix.target }}.zip"
+            gh release download "v${{ inputs.version }}" --repo "${{ github.repository }}" --pattern $archiveName --pattern "$archiveName.sha256" --dir $root
+            if ($LASTEXITCODE -ne 0) { throw "Failed to download $archiveName" }
+            $archive = Join-Path $root $archiveName
+            $expected = ((Get-Content ("$archive.sha256") -Raw).Trim() -split "\s+")[0].ToLowerInvariant()
+            $actual = (Get-FileHash -Algorithm SHA256 $archive).Hash.ToLowerInvariant()
+            if ($expected -ne $actual) { throw "$archiveName checksum mismatch" }
+            $extract = Join-Path $root $name
+            Expand-Archive -LiteralPath $archive -DestinationPath $extract -Force
+            foreach ($member in $bundles[$name]) {
+              if (-not (Test-Path (Join-Path $extract $member) -PathType Leaf)) {
+                throw "$archiveName is missing $member"
+              }
+            }
+            $output = & (Join-Path $extract "$name.exe") --version
+            if ($LASTEXITCODE -ne 0 -or $output -ne "risso ${{ inputs.version }}") { throw "Unexpected $name.exe version: $output" }
+          }

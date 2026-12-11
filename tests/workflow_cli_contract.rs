@@ -25,7 +25,7 @@ fn workflow_run_command_executes_script() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "workflow",
             "run",
@@ -58,8 +58,11 @@ fn workflow_run_named_script_resolves_project_workflow() {
     .unwrap();
     trust_project(&home, temp.path());
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "workflow",
             "run",
@@ -89,8 +92,11 @@ fn disable_workflows_setting_blocks_launch() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", temp.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["workflow", "run", script.to_str().unwrap()])
         .output()
         .expect("run workflow");
@@ -109,9 +115,12 @@ fn workflow_list_and_show_inspect_persisted_runs() {
     )
     .unwrap();
 
-    let run = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let run = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", temp.path().join("home"))
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "workflow",
             "run",
@@ -131,9 +140,12 @@ fn workflow_list_and_show_inspect_persisted_runs() {
 
     wait_for_workflow_terminal_status(temp.path(), Some(&home), task_id);
 
-    let list = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let list = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["workflow", "list"])
         .output()
         .expect("list workflows");
@@ -147,9 +159,12 @@ fn workflow_list_and_show_inspect_persisted_runs() {
     assert_eq!(runs[0]["workflowName"], "audit");
     assert_eq!(runs[0]["status"], "completed");
 
-    let show = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let show = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["workflow", "show", task_id])
         .output()
         .expect("show workflow");
@@ -173,10 +188,13 @@ fn workflow_source_command_prints_saved_workflow_source() {
     fs::write(&script, source).unwrap();
     trust_project(&home.join(".orca"), temp.path());
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("HOME", &home)
         .env("ORCA_HOME", home.join(".orca"))
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["workflow", "source", "audit"])
         .output()
         .unwrap();
@@ -215,9 +233,12 @@ fn workflow_run_returns_before_slow_workflow_completes() {
     .unwrap();
 
     let started = Instant::now();
-    let run = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let run = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "workflow",
             "run",
@@ -263,22 +284,91 @@ fn workflow_run_returns_before_slow_workflow_completes() {
     );
 }
 
+struct WorkflowReleaseMarker<'a>(&'a mut tempfile::TempDir);
+
+impl WorkflowReleaseMarker<'_> {
+    fn path(&self) -> &std::path::Path {
+        self.0.path()
+    }
+
+    fn marker_path(&self) -> std::path::PathBuf {
+        self.path().join("release")
+    }
+}
+
+impl Drop for WorkflowReleaseMarker<'_> {
+    fn drop(&mut self) {
+        if fs::write(self.marker_path(), b"release").is_ok() && thread::panicking() {
+            // Keep the marker visible to a detached worker after unwinding.
+            self.0.disable_cleanup(true);
+        }
+    }
+}
+
+#[test]
+fn workflow_release_marker_survives_test_unwind() {
+    let mut temp = tempdir().unwrap();
+    let root = temp.path().to_path_buf();
+    let panic = std::panic::catch_unwind(move || {
+        let _release = WorkflowReleaseMarker(&mut temp);
+        panic!("simulate failure before workflow stop");
+    });
+    assert!(panic.is_err());
+    let marker = fs::read(root.join("release"));
+    if root.exists() {
+        fs::remove_dir_all(root).unwrap();
+    }
+    assert_eq!(
+        marker.expect("release marker must outlive the panicking test"),
+        b"release"
+    );
+}
+
 #[test]
 fn workflow_stop_requests_real_background_stop() {
-    let temp = tempdir().unwrap();
-    let home = temp.path().join("home");
-    let script = temp.path().join("stoppable.js");
-    // The first model call is deterministically slow via the mock provider's
-    // in-provider delay, so the run is reliably active when we request the stop.
+    let mut temp = tempdir().unwrap();
+    let release = WorkflowReleaseMarker(&mut temp);
+    let root = release.path();
+    let home = root.join("home");
+    let script = root.join("stoppable.js");
+    // Keep the first mock model call running until the stop request cancels it.
+    let marker_prompt = format!(
+        "mock_stream_release_marker {}",
+        release.marker_path().display()
+    );
+    let marker_prompt = serde_json::to_string(&marker_prompt).unwrap();
     fs::write(
         &script,
-        "export const meta = { name: 'stoppable', description: 'Stoppable workflow', phases: [] };\nawait agent('mock_stream_delay_ms 6000');\nexport default await agent('second');",
+        format!("export const meta = {{ name: 'stoppable', description: 'Stoppable workflow', phases: [] }};\nawait agent({marker_prompt});\nexport default await agent('second');"),
     )
     .unwrap();
 
-    let run = Command::new(env!("CARGO_BIN_EXE_orca"))
-        .current_dir(temp.path())
+    // This writer is intentionally outside the CLI's three standard handles.
+    // std's Windows launcher passes it to the CLI alongside its captured stdout.
+    #[cfg(windows)]
+    let (extra_read, extra_write) = {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::{HANDLE_FLAG_INHERIT, SetHandleInformation};
+        let (read, write) = std::io::pipe().unwrap();
+        assert_ne!(
+            unsafe {
+                SetHandleInformation(
+                    write.as_raw_handle(),
+                    HANDLE_FLAG_INHERIT,
+                    HANDLE_FLAG_INHERIT,
+                )
+            },
+            0
+        );
+        (read, write)
+    };
+
+    let run = Command::new(env!("CARGO_BIN_EXE_risso"))
+        .current_dir(root)
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "workflow",
             "run",
@@ -296,11 +386,46 @@ fn workflow_stop_requests_real_background_stop() {
 
     // Poll until the run is active so the stop request provably lands on a live
     // task while the first model call is still streaming.
-    wait_until_active(temp.path(), Some(&home), task_id);
+    wait_until_active(root, Some(&home), task_id);
 
-    let stop = Command::new(env!("CARGO_BIN_EXE_orca"))
-        .current_dir(temp.path())
+    #[cfg(windows)]
+    let extra_eof = {
+        drop(extra_write);
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::ERROR_BROKEN_PIPE;
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let result = unsafe {
+                PeekNamedPipe(
+                    extra_read.as_raw_handle(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if result == 0 {
+                assert_eq!(
+                    std::io::Error::last_os_error().raw_os_error(),
+                    Some(ERROR_BROKEN_PIPE as i32)
+                );
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    let stop = Command::new(env!("CARGO_BIN_EXE_risso"))
+        .current_dir(root)
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["workflow", "stop", task_id])
         .output()
         .expect("stop workflow");
@@ -310,16 +435,21 @@ fn workflow_stop_requests_real_background_stop() {
         Some(0),
         "stop failed: stderr={} show={}",
         String::from_utf8_lossy(&stop.stderr),
-        workflow_show(temp.path(), Some(&home), task_id)
+        workflow_show(root, Some(&home), task_id)
     );
     let stop_value: Value = serde_json::from_slice(&stop.stdout).unwrap();
     assert_eq!(stop_value["status"], "stop_requested");
     assert_eq!(stop_value["taskId"], task_id);
     assert_eq!(stop_value["runId"], run_id);
 
-    wait_for_workflow_terminal_status(temp.path(), Some(&home), task_id);
-    let stopped = workflow_show(temp.path(), Some(&home), task_id);
+    wait_for_workflow_terminal_status(root, Some(&home), task_id);
+    let stopped = workflow_show(root, Some(&home), task_id);
     assert_eq!(stopped["status"], "stopped");
+    #[cfg(windows)]
+    assert!(
+        extra_eof,
+        "running workflow worker retained an unlisted pipe writer"
+    );
 }
 
 #[test]
@@ -335,9 +465,12 @@ fn workflow_pause_resume_and_clone_control_persisted_run() {
     )
     .unwrap();
 
-    let run = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let run = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "workflow",
             "run",
@@ -358,9 +491,12 @@ fn workflow_pause_resume_and_clone_control_persisted_run() {
     // before its worker reaches the pause barrier, allowing an immediate resume
     // to race worker startup on fast Windows runners.
     wait_for_workflow_status(temp.path(), Some(&home), task_id, "running");
-    let pause = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let pause = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["workflow", "pause", task_id])
         .output()
         .expect("pause workflow");
@@ -376,9 +512,12 @@ fn workflow_pause_resume_and_clone_control_persisted_run() {
 
     wait_for_workflow_status(temp.path(), Some(&home), task_id, "paused");
 
-    let list = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let list = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "workflow", "list", "--name", "pausable", "--status", "paused",
         ])
@@ -388,9 +527,12 @@ fn workflow_pause_resume_and_clone_control_persisted_run() {
     let listed: Value = serde_json::from_slice(&list.stdout).unwrap();
     assert_eq!(listed.as_array().unwrap().len(), 1);
 
-    let clone = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let clone = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["workflow", "clone", run_id])
         .output()
         .expect("clone workflow");
@@ -399,9 +541,12 @@ fn workflow_pause_resume_and_clone_control_persisted_run() {
     assert_eq!(cloned["status"], "draft_created");
     assert_eq!(cloned["workflowName"], "pausable");
 
-    let resume = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let resume = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["workflow", "resume", run_id])
         .output()
         .expect("resume workflow");
@@ -420,17 +565,27 @@ fn workflow_pause_resume_and_clone_control_persisted_run() {
 #[test]
 fn workflow_restart_commands_launch_from_persisted_run_record() {
     let temp = tempdir().unwrap();
+    let workspace = temp.path().canonicalize().unwrap();
     let home = temp.path().join("home");
+    fs::create_dir(workspace.join(".orca")).unwrap();
     let script = temp.path().join("restartable.js");
     fs::write(
         &script,
-        "export const meta = { name: 'restartable', description: 'Restartable workflow', phases: ['scan', 'review'] };\nconst scan = await phase('scan', async () => agent('first'));\nconst review = await phase('review', async () => agent('second'));\nexport default `${scan} ${review}`;",
+        "export const meta = { name: 'restartable', description: 'Restartable workflow', phases: ['scan', 'review'] };
+         createTaskList('audit', ['inspect project']);
+         claimTask('audit', { by: 'original' });
+         const scan = await phase('scan', async () => agent('first'));
+         const review = await phase('review', async () => agent('second'));
+         export default `${scan} ${review}`;",
     )
     .unwrap();
 
-    let run = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let run = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "workflow",
             "run",
@@ -446,10 +601,24 @@ fn workflow_restart_commands_launch_from_persisted_run_record() {
     let task_id = launched["taskId"].as_str().unwrap();
     let run_id = launched["runId"].as_str().unwrap();
     wait_for_workflow_terminal_status(temp.path(), Some(&home), task_id);
+    let original = workflow_show(temp.path(), Some(&home), task_id);
+    assert_eq!(original["status"], "completed");
+    let run_dir = std::path::Path::new(original["runDir"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    assert!(run_dir.starts_with(workspace.join(".orca/workflow-sessions")));
+    let task_lists_path = run_dir.join("task-lists.json");
+    let read_task_lists =
+        || -> Value { serde_json::from_slice(&fs::read(&task_lists_path).unwrap()).unwrap() };
+    assert_eq!(read_task_lists()["lists"]["audit"][0]["status"], "running");
+    fs::create_dir(workspace.join(".risso")).unwrap();
 
-    let restart_failed = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let restart_failed = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["workflow", "restart-failed", run_id])
         .output()
         .expect("restart failed workflow agents");
@@ -459,10 +628,27 @@ fn workflow_restart_commands_launch_from_persisted_run_record() {
     assert_eq!(restarted["workflowName"], "restartable");
     let restarted_task = restarted["taskId"].as_str().unwrap();
     wait_for_workflow_terminal_status(temp.path(), Some(&home), restarted_task);
+    let completed = workflow_show(temp.path(), Some(&home), restarted_task);
+    assert_eq!(completed["status"], "completed");
+    assert!(
+        completed["finalSummary"]
+            .as_str()
+            .unwrap()
+            .ends_with("(cached 2 agents)")
+    );
+    let restarted_dir = std::path::Path::new(completed["runDir"].as_str().unwrap())
+        .canonicalize()
+        .unwrap();
+    assert_eq!(restarted_dir.parent(), run_dir.parent());
+    assert!(restarted_dir.join("cli-launch.json").is_file());
+    assert_eq!(read_task_lists()["lists"]["audit"][0]["status"], "pending");
 
-    let restart_phase = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let restart_phase = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .env("ORCA_HOME", &home)
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args(["workflow", "restart-phase", run_id, "review"])
         .output()
         .expect("restart workflow phase");
@@ -475,6 +661,19 @@ fn workflow_restart_commands_launch_from_persisted_run_record() {
         Some(&home),
         restarted["taskId"].as_str().unwrap(),
     );
+    let completed = workflow_show(
+        temp.path(),
+        Some(&home),
+        restarted["taskId"].as_str().unwrap(),
+    );
+    assert_eq!(completed["status"], "completed");
+    assert!(
+        completed["finalSummary"]
+            .as_str()
+            .unwrap()
+            .ends_with("(cached 1 agent)")
+    );
+    assert!(!workspace.join(".risso/workflow-sessions").exists());
 }
 
 #[test]
@@ -487,7 +686,7 @@ fn workflow_run_resume_from_run_id_rejects_cross_process_cache_resume() {
     )
     .unwrap();
 
-    let run = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let run = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .args([
             "workflow",
@@ -504,7 +703,7 @@ fn workflow_run_resume_from_run_id_rejects_cross_process_cache_resume() {
     let run_id = launched["runId"].as_str().unwrap();
     let task_id = launched["taskId"].as_str().unwrap();
 
-    let resume = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let resume = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .args([
             "workflow",
@@ -524,7 +723,7 @@ fn workflow_run_resume_from_run_id_rejects_cross_process_cache_resume() {
     );
     let stderr = String::from_utf8_lossy(&resume.stderr);
     assert!(
-        stderr.contains("only available inside the active Orca session"),
+        stderr.contains("only available inside the active Risso session"),
         "unexpected stderr: {stderr}"
     );
 
@@ -532,10 +731,14 @@ fn workflow_run_resume_from_run_id_rejects_cross_process_cache_resume() {
 }
 
 fn workflow_show(cwd: &std::path::Path, home: Option<&std::path::Path>, task_id: &str) -> Value {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     command.current_dir(cwd);
     if let Some(home) = home {
-        command.env("ORCA_HOME", home);
+        command
+            .env_remove("RISSO_HOME")
+            .env_remove("RISSO_INVOKED_AS")
+            .env_remove("RISSO_NPM_BRIDGE")
+            .env("ORCA_HOME", home);
     }
     let output = command
         .args(["workflow", "show", task_id])

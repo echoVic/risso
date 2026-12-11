@@ -5,7 +5,9 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 pub use command::{CommandSpec, cmd_script, quoted_cmd_script};
-pub use resolve::{ShellResolver, resolve_program, resolve_program_in};
+pub use resolve::{ShellResolver, executable_on_path, resolve_program, resolve_program_in};
+#[cfg(windows)]
+pub(crate) use resolve::{executable_guard_roots, find_windows_program_on_path};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PowerShellEdition {

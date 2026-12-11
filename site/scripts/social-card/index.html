@@ -1,0 +1,159 @@
+<!doctype html>
+<!-- From the repository root, set CHROME to the path to your Chrome executable and run
+     "$CHROME" --headless --allow-file-access-from-files --virtual-time-budget=1000 --hide-scrollbars --disable-gpu --force-device-scale-factor=1 \
+       --window-size=1200,630 --screenshot="$PWD/site/public/orca-social.png" \
+       "file://$PWD/site/scripts/social-card/index.html"
+
+     The bundled JetBrains Mono 2.304 webfont is distributed under OFL.txt.
+     Sans-serif text uses system fonts.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=1200, initial-scale=1">
+  <title>Risso social card</title>
+  <style>
+    @font-face {
+      font-family: "JetBrains Mono";
+      src: url("JetBrainsMono-Regular.woff2") format("woff2");
+      font-weight: 400;
+      font-style: normal;
+    }
+
+    :root {
+      --surface: #0b1020;
+      --fg: #f8fafc;
+      --muted: #94a3b8;
+      --accent-2: #22d3ee;
+      --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+      --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, "Cascadia Code", monospace;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { margin: 0; width: 1200px; height: 630px; overflow: hidden; }
+    body {
+      color: var(--fg);
+      background:
+        linear-gradient(90deg, #052e2f, #0fa6b6) right / 42% 100% no-repeat,
+        linear-gradient(#0f172a, #052e2f);
+      font-family: var(--font-body);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .card {
+      position: absolute;
+      left: 80px;
+      top: 70px;
+      width: 1040px;
+      height: 490px;
+      padding: 43px 44px 27px;
+      border: 2px solid #243554;
+      border-radius: 32px;
+      background: var(--surface);
+      box-shadow: 9px 19px 0 #07111f;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      height: 85px;
+    }
+
+    .mark {
+      display: grid;
+      place-items: center;
+      width: 82px;
+      height: 82px;
+      margin-right: 25px;
+      border: 3px solid #38bdf8;
+      border-radius: 17px;
+      background: #10233c;
+    }
+
+    .mark img { width: 54px; height: 54px; }
+    .brand-copy { margin-top: 4px; }
+    .brand-name {
+      margin: 0 0 2px;
+      font-size: 49px;
+      line-height: 1;
+      letter-spacing: -0.5px;
+      font-weight: 700;
+    }
+    .tagline {
+      margin: 0;
+      color: #38bdf8;
+      font: 22px/1.25 var(--font-mono);
+      letter-spacing: 1.25px;
+    }
+
+    .headline {
+      margin: 64px 0 42px;
+      font-size: 65px;
+      line-height: 70px;
+      letter-spacing: 0;
+      font-weight: 700;
+    }
+    .headline span {
+      display: block;
+      width: fit-content;
+      background: linear-gradient(90deg, #4f7cff, var(--accent-2));
+      -webkit-background-clip: text;
+      background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+
+    .bottom { display: flex; align-items: stretch; gap: 38px; }
+    .command {
+      width: 652px;
+      flex: none;
+      height: 85px;
+      padding: 16px 26px 9px;
+      border: 2px solid #1e293b;
+      border-radius: 18px;
+      background: #020617;
+    }
+    .command-line {
+      color: var(--accent-2);
+      font: 28px/1.25 var(--font-mono);
+      white-space: nowrap;
+    }
+    .details {
+      letter-spacing: .14px;
+      color: var(--muted);
+      font: 18px/1.1 var(--font-mono);
+      white-space: nowrap;
+    }
+
+    .chip {
+      width: 191px;
+      height: 85px;
+      padding: 14px 24px;
+      border: 2px solid #334155;
+      border-radius: 18px;
+      background: #111827;
+      font: 18px/34px var(--font-mono);
+      white-space: nowrap;
+    }
+    .chip span { display: block; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <div class="brand">
+      <div class="mark"><img src="../../public/orca-icon.svg" alt="Whale icon"></div>
+      <div class="brand-copy">
+        <h1 class="brand-name">Risso Agent</h1>
+        <p class="tagline">DeepSeek-native terminal coding agent</p>
+      </div>
+    </div>
+    <h2 class="headline">Local coding agent<span>workflows for DeepSeek.</span></h2>
+    <div class="bottom">
+      <div class="command">
+        <div class="command-line">$ npm install -g @blade-ai/risso</div>
+        <div class="details">approvals · subagents · verifier loop · resume</div>
+      </div>
+      <div class="chip">1M context<span>Rust native</span></div>
+    </div>
+  </main>
+</body>
+</html>

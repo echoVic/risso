@@ -130,9 +130,12 @@ fn run_exec(format: &str, failures: usize) -> String {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let mut endpoint = ScriptedEndpoint::start(failures);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(cwd.path())
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .env("ORCA_API_KEY", "local-contract-fixture")
         .env("DEEPSEEK_API_KEY", "local-contract-fixture")
         .env("NO_PROXY", "127.0.0.1,localhost")

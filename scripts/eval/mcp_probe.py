@@ -13,7 +13,7 @@ minimal stdio MCP server, and checks the whole chain:
 6. a server that never answers `initialize` fails startup without hanging the session.
 
 Usage:
-    python3 scripts/eval/mcp_probe.py [--binary target/release/orca]
+    python3 scripts/eval/mcp_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 SERVER = str(Path(__file__).resolve().parent / "mock_mcp_server.py")
 
@@ -42,7 +43,7 @@ def free_port() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-mcp-probe")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
@@ -86,9 +87,8 @@ def main() -> int:
             config.append(f"startup_timeout_ms = {settings['startup_timeout_ms']}")
         (Path(home) / "config.toml").write_text("\n".join(config) + "\n", encoding="utf-8")
 
-        env = dict(os.environ)
+        env = isolated_env()
         env.update({"ORCA_HOME": home, "ORCA_API_KEY": "mcp-probe", "ORCA_BASE_URL": f"http://127.0.0.1:{port}"})
-        env.pop("DEEPSEEK_API_KEY", None)
         env["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{env.get('PATH', '')}"
 
         started = time.time()

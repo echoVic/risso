@@ -1,6 +1,6 @@
 {
   "license": "MIT",
-  "homepage": "https://orcaagent.dev/",
+  "homepage": "https://rissoagent.dev/",
   "files": [
     "vendor",
     "README.md",
@@ -8,7 +8,7 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/echoVic/orca-agent.git"
+    "url": "git+https://github.com/echoVic/risso.git"
   },
   "engines": {
     "node": ">=16"

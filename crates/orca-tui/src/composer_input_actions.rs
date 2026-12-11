@@ -497,6 +497,36 @@ mod tests {
     }
 
     #[test]
+    fn kitty_ctrl_b_preserves_shift_selection() {
+        for (bytes, selecting) in [
+            (b"\x1b[98:66;6u".as_slice(), true),
+            (b"\x1b[98;6u", true),
+            (b"\x1b[98;5u", false),
+            (b"\x1b[98;69u", false),
+            (b"\x1b[98:66;70u", true),
+        ] {
+            let (mut state, config, theme, mut vim, mut textarea) =
+                editor_fixture("draft", "draft".len(), false);
+            let key = crate::input_adapter::decode_key(bytes);
+            assert!(handle_composer_editor_shortcut(
+                &Event::Key(key),
+                &key,
+                &mut state,
+                &config,
+                &mut textarea,
+                &mut vim,
+                &theme,
+            ));
+            assert_eq!(textarea_cursor_byte_index(&textarea), "draf".len());
+            assert_eq!(
+                textarea.is_selecting(),
+                selecting,
+                "kitty Ctrl+B selection for {key:?}"
+            );
+        }
+    }
+
+    #[test]
     fn word_deletion_keeps_an_identifier_with_underscores_together() {
         for (text, left) in [
             ("cargo test foo_bar", "cargo test "),

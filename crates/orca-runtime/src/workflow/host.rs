@@ -1344,8 +1344,8 @@ process.stdout.write(String(process.permission.has("child")));
 }
 
 fn node_command() -> PathBuf {
-    for key in ["ORCA_NODE_PATH", "ORCA_NODE"] {
-        if let Some(path) = env::var_os(key).filter(|path| !path.is_empty()) {
+    for suffix in ["NODE_PATH", "NODE"] {
+        if let Some(path) = orca_core::brand::env_var_os(suffix).filter(|path| !path.is_empty()) {
             return PathBuf::from(path);
         }
     }
@@ -1362,7 +1362,7 @@ fn node_command() -> PathBuf {
 }
 
 fn node_from_npm_package_root() -> Option<PathBuf> {
-    let package_root = env::var_os("ORCA_MANAGED_PACKAGE_ROOT")?;
+    let package_root = orca_core::brand::env_var_os("MANAGED_PACKAGE_ROOT")?;
     let package_root = PathBuf::from(package_root);
     for candidate in [
         package_root.join("node").join("bin").join("node"),

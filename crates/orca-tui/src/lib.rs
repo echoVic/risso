@@ -71,6 +71,7 @@ mod mcp_prompt_actions;
 mod mcp_server_actions;
 mod mention_menu_actions;
 mod mention_search_manager;
+pub mod migration_prompt;
 mod operation_controller;
 mod plan_approval_actions;
 mod plan_panel;
@@ -393,14 +394,25 @@ pub(crate) mod test_support {
 
     static PROCESS_ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    pub(crate) fn lock_process_env() -> MutexGuard<'static, ()> {
-        PROCESS_ENV_LOCK
+    pub(crate) struct ProcessEnvGuard {
+        // Fields drop in declaration order, so restore RISSO_HOME before releasing the lock.
+        _risso_home: orca_core::home::TestRissoHomeGuard,
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    pub(crate) fn lock_process_env() -> ProcessEnvGuard {
+        let lock = PROCESS_ENV_LOCK
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let risso_home = orca_core::home::TestRissoHomeGuard::clear();
+        ProcessEnvGuard {
+            _risso_home: risso_home,
+            _lock: lock,
+        }
     }
 
     pub(crate) struct OrcaHomeGuard {
-        _lock: MutexGuard<'static, ()>,
+        _lock: ProcessEnvGuard,
         home: tempfile::TempDir,
         previous: Option<OsString>,
     }

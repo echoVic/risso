@@ -91,7 +91,7 @@ class OrcaInstalledAgentTests(unittest.TestCase):
         package_command = second.kwargs["command"]
 
         # The binary is in place before anything can block on the network.
-        self.assertIn("cp /mnt/orca-bin/orca /usr/local/bin/orca", copy_command)
+        self.assertIn("cp /mnt/orca-bin/risso /usr/local/bin/orca", copy_command)
         self.assertNotIn("apt-get", copy_command)
 
         # The package step never fails the trial and never runs when unneeded.
@@ -138,7 +138,7 @@ class OrcaInstalledAgentTests(unittest.TestCase):
         asyncio.run(agent.install(SimpleNamespace(upload_file=upload_file)))
 
         self.assertEqual([step[0] for step in steps], ["exec", "upload", "exec"])
-        self.assertIn("cp /mnt/orca-bin/orca /usr/local/bin/orca", steps[0][1])
+        self.assertIn("cp /mnt/orca-bin/risso /usr/local/bin/orca", steps[0][1])
         self.assertIn(f"mkdir -p {orca_agent.CA_BUNDLE_DIR}", steps[0][1])
         self.assertEqual(
             steps[1], ("upload", "/host/cacert.pem", orca_agent.CA_BUNDLE_IN_CONTAINER)
@@ -624,6 +624,32 @@ class OrcaInstalledAgentTests(unittest.TestCase):
             auth = Path(home) / ".orca" / "auth.json"
             self.assertEqual(json.loads(auth.read_text()), {"DEEPSEEK_API_KEY": "sk-test-key-178"})
             self.assertEqual(auth.stat().st_mode & 0o777, 0o600)
+
+    def test_load_api_key_reads_a_risso_only_home(self) -> None:
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {"HOME": home}, clear=True):
+            risso = Path(home) / ".risso"
+            risso.mkdir()
+            (risso / "auth.json").write_text('{"DEEPSEEK_API_KEY":"fixture-key"}', encoding="utf-8")
+            self.assertEqual(orca_agent._load_api_key(), "fixture-key")
+            external = Path(home) / "external"
+            external.mkdir()
+            orca = Path(home) / ".orca"
+            os.symlink(external, orca)
+            (external / "auth.json").write_text('{"DEEPSEEK_API_KEY":"external-fixture"}', encoding="utf-8")
+            self.assertEqual(orca_agent._load_api_key(), "external-fixture")
+            orca.unlink()
+            os.symlink(risso, orca)
+            self.assertEqual(orca_agent._load_api_key(), "fixture-key")
+            orca.unlink()
+            orca.mkdir()
+            (orca / "auth.json").write_text('{"DEEPSEEK_API_KEY":"legacy-fixture"}', encoding="utf-8")
+            self.assertEqual(orca_agent._load_api_key(), "legacy-fixture")
+            for name in (".risso-home", "migrated-from-orca.json"):
+                marker = risso / name
+                marker.touch()
+                self.assertEqual(orca_agent._load_api_key(), "fixture-key")
+                marker.unlink()
+
 
     def test_run_redacts_the_key_from_persisted_artifacts(self) -> None:
         leaked = 'tool output: DEEPSEEK_API_KEY=sk-test-key-178\n'

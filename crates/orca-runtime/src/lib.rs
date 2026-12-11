@@ -54,6 +54,7 @@ pub mod goal_store;
 pub mod goal_tracker;
 pub mod goal_verifier;
 pub mod history;
+pub mod home_migration;
 pub mod hooks;
 mod image_routing;
 pub mod instructions;
@@ -103,6 +104,7 @@ pub mod subagent_event_relay;
 mod subagent_placement;
 pub mod task_view;
 mod terminal_service;
+pub mod terminal_view;
 
 pub fn shell_readiness_warning(config: &orca_core::config::RunConfig) -> Option<String> {
     shell_readiness::ShellReadiness::for_config(config).startup_warning()
@@ -388,6 +390,8 @@ pub mod task_output;
 mod task_owner;
 pub mod tasks;
 pub mod termination_signals;
+#[cfg(test)]
+mod test_home_guard;
 pub mod thread;
 pub mod thread_store;
 pub mod tool_execution;

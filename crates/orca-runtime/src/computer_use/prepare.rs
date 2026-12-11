@@ -154,7 +154,7 @@ fn prepare(
     ) {
         RiskTier::HostTerminal => {
             return Err(format!(
-                "Orca cannot operate the terminal it runs in ({}).",
+                "Risso cannot operate the terminal it runs in ({}).",
                 app.name
             ));
         }
@@ -537,7 +537,7 @@ mod tests {
         ));
         assert_eq!(
             prepare_invocation(&mut invocation, &config, &service).unwrap_err(),
-            "Orca cannot operate the terminal it runs in (cmux)."
+            "Risso cannot operate the terminal it runs in (cmux)."
         );
     }
 

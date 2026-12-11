@@ -10,7 +10,7 @@ mod registry;
 mod sse;
 pub mod transport;
 
-pub use auth::{MCP_AUTH_REQUIRED, McpAuthKind, is_auth_required};
+pub use auth::{MCP_AUTH_REQUIRED, McpAuthKind, is_auth_required, model_auth_error};
 pub use client::McpRequestError;
 pub use registry::{
     McpChangeSubscription, McpLoadedTools, McpPromptExpansion, McpRegistry, McpRegistrySnapshot,
@@ -19,3 +19,6 @@ pub use registry::{
 pub use transport::{
     McpElicitationHandler, McpElicitationMode, McpElicitationRequest, McpElicitationResponse,
 };
+
+#[cfg(any(test, feature = "test-utils"))]
+pub use registry::initialize_registry_for_test;

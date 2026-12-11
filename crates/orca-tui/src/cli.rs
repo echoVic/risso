@@ -55,12 +55,12 @@ pub fn run(config: RunConfig) -> i32 {
                 Ok(UpdatePromptChoice::Skip) => {}
                 Ok(UpdatePromptChoice::SkipUntilNext) => {
                     if let Err(error) = dismiss_version(&info.latest) {
-                        eprintln!("orca: warning: failed to save update dismissal: {error}");
+                        eprintln!("risso: warning: failed to save update dismissal: {error}");
                     }
                 }
                 Ok(UpdatePromptChoice::Quit) => return 130,
                 Err(error) => {
-                    eprintln!("orca: warning: failed to read update choice: {error}");
+                    eprintln!("risso: warning: failed to read update choice: {error}");
                 }
             }
         }
@@ -75,7 +75,7 @@ pub fn run_attached(config: RunConfig, socket: std::path::PathBuf, session: Stri
     #[cfg(not(unix))]
     {
         let _ = (config, socket, session);
-        eprintln!("orca: local ACP attachment requires Unix; standalone TUI remains available");
+        eprintln!("risso: local ACP attachment requires Unix; standalone TUI remains available");
         1
     }
     #[cfg(unix)]
@@ -99,9 +99,7 @@ fn prompt_for_update(info: &UpdateInfo) -> io::Result<UpdatePromptChoice> {
             if key.kind == KeyEventKind::Release {
                 continue;
             }
-            if key.modifiers.contains(KeyModifiers::CONTROL)
-                && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('d'))
-            {
+            if is_update_quit_key(key) {
                 break UpdatePromptChoice::Quit;
             }
             match key.code {
@@ -124,6 +122,12 @@ fn prompt_for_update(info: &UpdateInfo) -> io::Result<UpdatePromptChoice> {
     Ok(choice)
 }
 
+fn is_update_quit_key(key: crossterm::event::KeyEvent) -> bool {
+    key.kind != KeyEventKind::Release
+        && key.modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(key.code, KeyCode::Char('c' | 'C' | 'd' | 'D'))
+}
+
 fn render_update_prompt(
     stdout: &mut io::Stdout,
     info: &UpdateInfo,
@@ -132,14 +136,14 @@ fn render_update_prompt(
 ) -> io::Result<()> {
     stdout.execute(cursor::MoveToColumn(0))?;
     stdout.execute(terminal::Clear(terminal::ClearType::FromCursorDown))?;
-    write_update_prompt_body(stdout, info, highlighted, &action.command_display())
+    write_update_prompt_body(stdout, info, highlighted, action)
 }
 
 fn write_update_prompt_body(
     writer: &mut impl Write,
     info: &UpdateInfo,
     highlighted: UpdatePromptChoice,
-    command_display: &str,
+    action: &UpdateAction,
 ) -> io::Result<()> {
     write!(
         writer,
@@ -152,7 +156,7 @@ fn write_update_prompt_body(
         writer,
         1,
         "Update now",
-        Some(command_display),
+        Some(&update_command_hint(action)),
         highlighted == UpdatePromptChoice::UpdateNow,
     )?;
     write_update_choice_row(
@@ -184,35 +188,43 @@ fn write_update_choice_row(
     let marker = if selected { ">" } else { " " };
     write!(writer, "{marker} {number}. {label}")?;
     if let Some(detail) = detail {
-        write!(writer, " (runs \u{60}{detail}\u{60})")?;
+        write!(writer, " (runs {detail})")?;
     }
     write!(writer, "\r\n")
 }
 
+fn update_command_hint(action: &UpdateAction) -> String {
+    let display = action.command_display();
+    if matches!(action, UpdateAction::SwitchNpmPackage { .. }) {
+        display
+    } else {
+        format!("`{display}`")
+    }
+}
+
 fn run_upgrade_command(action: &UpdateAction) -> i32 {
-    println!(
-        "Updating Orca via \u{60}{}\u{60}...",
-        action.command_display()
-    );
+    println!("Updating Risso via {}...", update_command_hint(action));
     match run_update(action) {
         UpdateRunOutcome::Updated => {
-            println!("Upgrade successful. Please restart orca.");
+            println!("Upgrade successful. Please restart risso.");
             0
         }
         UpdateRunOutcome::Started => {
-            println!("Upgrade started. Orca will be replaced after this process exits.");
+            println!(
+                "Upgrade started. The installer will finish after Risso exits and print its result in this window."
+            );
             0
         }
         UpdateRunOutcome::Failed(code) => {
             eprintln!(
-                "orca: upgrade failed{}",
+                "risso: upgrade failed{}",
                 code.map(|code| format!(" with exit code {code}"))
                     .unwrap_or_default()
             );
             1
         }
         UpdateRunOutcome::StartFailed(error) => {
-            eprintln!("orca: failed to start upgrade command: {error}");
+            eprintln!("risso: failed to start upgrade command: {error}");
             1
         }
     }
@@ -225,7 +237,7 @@ fn run_upgrade_command(action: &UpdateAction) -> i32 {
 /// the guard until the TUI takes the signals over. `None` when the handlers
 /// could not be set up.
 #[cfg(unix)]
-fn quit_before_the_tui_on_termination_signals()
+pub(crate) fn quit_before_the_tui_on_termination_signals()
 -> Option<orca_runtime::termination_signals::TerminationSignalGuard> {
     use orca_runtime::termination_signals::{TerminationSignal, handle_termination_signals};
     handle_termination_signals(
@@ -251,7 +263,7 @@ fn leave_raw_mode_now() {
     let _ = unsafe { libc::write(libc::STDOUT_FILENO, b"\r\n".as_ptr().cast(), 2) };
 }
 
-struct RawModeGuard;
+pub(crate) struct RawModeGuard;
 
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
@@ -322,6 +334,24 @@ mod tests {
     }
 
     #[test]
+    fn update_prompt_quit_keys_accept_caps_lock_letters() {
+        use crossterm::event::KeyEvent;
+
+        assert!(is_update_quit_key(KeyEvent::new(
+            KeyCode::Char('C'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(is_update_quit_key(KeyEvent::new(
+            KeyCode::Char('D'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        )));
+        assert!(!is_update_quit_key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::NONE,
+        )));
+    }
+
+    #[test]
     fn update_prompt_body_lists_all_choices_and_runtime_command() {
         let mut output = Vec::new();
         let info = UpdateInfo {
@@ -329,19 +359,14 @@ mod tests {
             latest: "0.1.8".to_string(),
             url: "https://example.test/releases/tag/v0.1.8".to_string(),
         };
-        let action = UpdateAction::NpmGlobalLatest;
+        let action = UpdateAction::SwitchNpmPackage { spec: "0.6".into() };
 
-        write_update_prompt_body(
-            &mut output,
-            &info,
-            UpdatePromptChoice::UpdateNow,
-            &action.command_display(),
-        )
-        .unwrap();
+        write_update_prompt_body(&mut output, &info, UpdatePromptChoice::UpdateNow, &action)
+            .unwrap();
 
         let output = String::from_utf8(output).unwrap();
         assert!(output.contains("Update available! 0.1.7 -> 0.1.8\r\n"));
-        assert!(output.contains("> 1. Update now (runs `npm install -g"));
+        assert!(output.contains("> 1. Update now (runs `npm install -g @blade-ai/risso@0.6`, then `npm uninstall -g @blade-ai/orca`)"));
         assert!(output.contains("  2. Skip\r\n"));
         assert!(output.contains("  3. Skip until next version\r\n"));
     }

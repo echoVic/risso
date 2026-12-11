@@ -220,7 +220,7 @@ impl DriverHandler for MacDriver {
                     self.shutdown();
                     return Err(error(
                         ErrorKind::VersionMismatch,
-                        "Orca was updated; start a new session to use computer use",
+                        "Risso was updated; start a new session to use computer use",
                     ));
                 }
                 self.hello_complete = true;

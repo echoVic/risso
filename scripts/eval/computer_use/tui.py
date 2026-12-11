@@ -1,15 +1,13 @@
 """A blocking, single-task TUI driver. No scheduler or detached monitor."""
 import json
 import os
-from pathlib import Path
 import signal
-import sys
 import time
 
 from approvals import parse_panel, answer_panel, source_titles
+from launch import launch_pane
 from metrics import read_jsonl, semantic, terminal, arguments
 
-HERE = Path(__file__).resolve().parent
 MOCK_PROMPT = 'orca-cu-eval mock smoke: reply only; no tools'
 
 
@@ -88,7 +86,7 @@ class TUI:
 
     def start(self):
         pid_file = self.evidence / 'process.json'
-        self.pane = self.tmux.window('orca', [sys.executable, '-I', HERE / 'launch.py', self.binary, self.base, self.provider, pid_file])
+        self.pane = launch_pane(self.tmux, self.binary, self.base, self.provider, pid_file)
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             if pid_file.exists():
@@ -97,7 +95,7 @@ class TUI:
             if not self.tmux.alive(self.pane):
                 (self.evidence / 'startup-failure.txt').write_text(pane)
                 raise RuntimeError('Orca exited during startup; see startup-failure.txt')
-            if 'Message Orca' in pane:
+            if 'Message Risso' in pane:
                 (self.evidence / 'ready.txt').write_text(pane)
                 return
             if '╭ Welcome' in pane:

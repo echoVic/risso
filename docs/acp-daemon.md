@@ -2,7 +2,7 @@
 
 The opt-in local daemon owns one `RuntimeHost` and the shared session actors.
 Editor bridges, the hosted TUI, and headless clients use the same ACP session ID.
-The existing standalone TUI and `orca --mode=acp` are unchanged, including on
+The existing standalone TUI and `risso --mode=acp` are unchanged, including on
 Windows. Local socket commands currently return an explicit unsupported error
 on non-Unix platforms.
 
@@ -12,19 +12,19 @@ Start a foreground daemon with the workspace and provider configuration it
 should own. It reads credentials in this process only:
 
 ```sh
-orca --cwd /absolute/workspace daemon
+risso --cwd /absolute/workspace daemon
 ```
 
-The default socket is `$ORCA_HOME/acp/daemon.sock`, or
-`~/.orca/acp/daemon.sock` when `ORCA_HOME` is unset. An explicit `--socket`
+The default socket is `acp/daemon.sock` in the resolved Risso home, typically
+`~/.risso/acp/daemon.sock`. An explicit `--socket`
 must name an absolute path in a private directory owned by the current user.
 For example:
 
 ```sh
-orca --cwd /absolute/workspace daemon --socket /private/user-dir/orca.sock
-orca attach new --cwd /absolute/workspace --socket /private/user-dir/orca.sock
-orca attach SESSION_UUID --cwd /absolute/workspace --socket /private/user-dir/orca.sock
-orca attach SESSION_UUID --cwd /absolute/workspace --socket /private/user-dir/orca.sock --exec "inspect the tests"
+risso --cwd /absolute/workspace daemon --socket /private/user-dir/risso.sock
+risso attach new --cwd /absolute/workspace --socket /private/user-dir/risso.sock
+risso attach SESSION_UUID --cwd /absolute/workspace --socket /private/user-dir/risso.sock
+risso attach SESSION_UUID --cwd /absolute/workspace --socket /private/user-dir/risso.sock --exec "inspect the tests"
 ```
 
 The TUI reports the new session ID. Headless attachment prints that ID on stderr,
@@ -34,7 +34,7 @@ Headless permission requests are denied, not automatically approved.
 Configure an ACP editor to execute:
 
 ```sh
-orca acp-bridge --socket /private/user-dir/orca.sock
+risso acp-bridge --socket /private/user-dir/risso.sock
 ```
 
 The bridge copies newline-delimited standard ACP JSON-RPC between stdio and the
@@ -110,7 +110,7 @@ the implementation does not signal processes based on stale PID-file content.
 
 ## Optional Projection Metadata
 
-Plain ACP clients do not need an Orca extension. They receive ordinary standard
+Plain ACP clients do not need a Risso extension. They receive ordinary standard
 session updates and snapshot replay. A client maintaining an in-place transcript
 replica may explicitly negotiate this optional v1 extension in `initialize`:
 
@@ -132,7 +132,7 @@ Only opted-in clients receive `session/update.params._meta["orca.dev/projection"
 - `phase: "ready"`: snapshot delivery is flushed; `active` reflects current work.
 - `phase: "active"` or `"terminal"`: observer turn state. A terminal may include
   standard `stopReason` or `error`, the JSON-RPC error object the prompt's owner
-  receives (daemons up to v0.5.8 sent its `data` text alone); Orca projection
+  receives (daemons up to v0.5.8 sent its `data` text alone); Risso projection
   clients also receive the typed `terminal` value so failure class, budget,
   cancellation, and shutdown reasons survive transport.
 - `phase: "reload_required"`: abandon the replica and reconnect/load.

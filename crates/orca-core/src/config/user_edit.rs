@@ -131,6 +131,14 @@ pub fn add_user_mcp_server(server: &McpServerConfig) -> io::Result<PathBuf> {
 /// refused: Orca would give both servers' tools the same names and connect
 /// only one of them.
 pub fn add_user_mcp_server_in(dir: &Path, server: &McpServerConfig) -> io::Result<PathBuf> {
+    add_user_mcp_server_with_command(dir, server, crate::brand::launched_command_name())
+}
+
+fn add_user_mcp_server_with_command(
+    dir: &Path,
+    server: &McpServerConfig,
+    command: &str,
+) -> io::Result<PathBuf> {
     validate_mcp_server_name(&server.name).map_err(io::Error::other)?;
     let path = user_config_path_in(dir);
     let canonical = canonical_mcp_name(&server.name);
@@ -139,7 +147,7 @@ pub fn add_user_mcp_server_in(dir: &Path, server: &McpServerConfig) -> io::Resul
         let names = servers.names();
         if names.contains(&server.name.as_str()) {
             return Err(io::Error::other(format!(
-                "MCP server '{}' already exists in {}; remove it first with 'orca mcp remove {}'",
+                "MCP server '{}' already exists in {}; remove it first with '{command} mcp remove {}'",
                 server.name,
                 path.display(),
                 server.name
@@ -150,7 +158,7 @@ pub fn add_user_mcp_server_in(dir: &Path, server: &McpServerConfig) -> io::Resul
             .find(|existing| canonical_mcp_name(existing) == canonical)
         {
             return Err(io::Error::other(format!(
-                "MCP server name '{}' clashes with '{existing}' in {}: Orca names both servers' tools mcp__{canonical}__*; choose another name, or remove '{existing}' first with 'orca mcp remove {existing}'",
+                "MCP server name '{}' clashes with '{existing}' in {}: Risso names both servers' tools mcp__{canonical}__*; choose another name, or remove '{existing}' first with '{command} mcp remove {existing}'",
                 server.name,
                 path.display(),
             )));
@@ -475,7 +483,7 @@ pub fn user_permission_rules_in(dir: &Path) -> io::Result<PermissionRules> {
 
 fn resolve_config_dir() -> io::Result<PathBuf> {
     super::file::config_dir()
-        .ok_or_else(|| io::Error::other("could not resolve the Orca configuration directory"))
+        .ok_or_else(|| io::Error::other("could not resolve the Risso configuration directory"))
 }
 
 /// An array of tables in a document, in the form the file writes it: tables
@@ -1227,10 +1235,14 @@ mod tests {
         let document: DocumentMut = content.parse().unwrap();
         assert_eq!(document["mcp_servers"].as_array().map(|a| a.len()), Some(2));
         assert_eq!(listed_names(dir.path()), ["a", "b"]);
-        let error = add_user_mcp_server_in(dir.path(), &stdio_server("a", "z")).unwrap_err();
+        let error = add_user_mcp_server_with_command(dir.path(), &stdio_server("a", "z"), "orca")
+            .unwrap_err();
         assert!(error.to_string().contains("already exists"), "{error}");
-        let error = add_user_mcp_server_in(dir.path(), &stdio_server("B", "z")).unwrap_err();
+        assert!(error.to_string().contains("orca mcp remove a"), "{error}");
+        let error = add_user_mcp_server_with_command(dir.path(), &stdio_server("B", "z"), "orca")
+            .unwrap_err();
         assert!(error.to_string().contains("clashes with 'b'"), "{error}");
+        assert!(error.to_string().contains("orca mcp remove b"), "{error}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
 
         remove_user_mcp_server_in(dir.path(), "a").unwrap();

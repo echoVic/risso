@@ -1,5 +1,5 @@
 // Reproduces the npm wrapper's launch behavior against the locally-built
-// debug binary. Same mechanism as npm/orca/bin/orca.js:78 — spawn with
+// debug binary. Same mechanism as npm/risso/bin/risso.js — spawn with
 // stdio:"inherit" — which is what flips O_NONBLOCK onto the inherited tty
 // fds and triggers `os error 35` (EAGAIN) during resize redraw storms.
 //
@@ -13,10 +13,10 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, "..", "..");
-const binary = path.join(repoRoot, "target", "debug", "orca");
+const binary = path.join(repoRoot, "target", "debug", "risso");
 
 if (!existsSync(binary)) {
-  console.error(`Missing ${binary}. Build it first: cargo build --bin orca`);
+  console.error(`Missing ${binary}. Build it first: cargo build --bin risso`);
   process.exit(1);
 }
 

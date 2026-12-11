@@ -21,8 +21,9 @@ pub(crate) struct ExitConversation {
     pub(crate) pending_alarms: usize,
 }
 
-pub(crate) fn exit_resume_hint(session_id: Option<&str>) -> Option<String> {
-    session_id.map(|session_id| format!("Resume this session with:\norca --resume {session_id}\n"))
+pub(crate) fn exit_resume_hint(name: &str, session_id: Option<&str>) -> Option<String> {
+    session_id
+        .map(|session_id| format!("Resume this session with:\n{name} --resume {session_id}\n"))
 }
 
 pub(crate) fn pending_alarm_count(thread: Option<&RuntimeThreadHandle>) -> usize {

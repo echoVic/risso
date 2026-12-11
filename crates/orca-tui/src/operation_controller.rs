@@ -31,6 +31,11 @@ pub(crate) struct TuiSurfaceTaskControl {
     pub(crate) last_valid_mcp: Arc<Mutex<Option<crate::protocol::McpAttachmentConfigs>>>,
 }
 
+/// Holds the next background command stop until the test lets it go.
+#[cfg(test)]
+pub(crate) static TERMINAL_STOP_GATE: std::sync::Mutex<Option<crossbeam_channel::Receiver<()>>> =
+    std::sync::Mutex::new(None);
+
 impl TuiSurfaceTaskControl {
     pub(crate) fn new() -> Self {
         Self {
@@ -437,6 +442,58 @@ impl TuiSurfaceTaskControl {
             &runtime.typed_surface(),
             request,
         ))
+    }
+
+    /// Main's background commands, and a page of one, read without the hosted
+    /// controller, which a running turn keeps busy. `None` before main's
+    /// runtime thread exists.
+    pub(crate) fn read_terminal(
+        &self,
+        request: &crate::protocol::TerminalReadRequest,
+    ) -> Option<Result<crate::protocol::TerminalReadResult, String>> {
+        let runtime = self.main_runtime()?;
+        let read = || {
+            let tasks = if request.list {
+                Some(runtime.terminal_tasks()?)
+            } else {
+                None
+            };
+            let page = match &request.task_id {
+                Some(task_id) => runtime.read_terminal_output(
+                    task_id,
+                    request.offset,
+                    crate::protocol::TERMINAL_PAGE_BYTES,
+                )?,
+                None => None,
+            };
+            Ok(crate::protocol::TerminalReadResult {
+                thread_id: runtime.thread_id().to_owned(),
+                tasks,
+                page,
+            })
+        };
+        Some(
+            read().map_err(|error: orca_runtime::runtime_host::RuntimeHostError| error.to_string()),
+        )
+    }
+
+    /// Stops one of main's background commands. `None` before main's runtime
+    /// thread exists.
+    pub(crate) fn stop_terminal_task(&self, task_id: &str) -> Option<Result<bool, String>> {
+        #[cfg(test)]
+        if let Some(gate) = TERMINAL_STOP_GATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            let _ = gate.recv();
+        }
+        let runtime = self.main_runtime()?;
+        Some(
+            runtime
+                .stop_terminal_task(task_id)
+                .map_err(|error| error.to_string()),
+        )
     }
 
     /// Called once by the controller as it starts, before it takes its

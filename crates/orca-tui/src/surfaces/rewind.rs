@@ -210,7 +210,7 @@ pub(super) fn view(
             CheckpointList::WaitingForTurn | CheckpointList::Loading => "Loading checkpoints…",
             CheckpointList::Disabled => "Rewind is off in this session's settings.",
             CheckpointList::Loaded(rows) if rows.is_empty() => {
-                "No checkpoints yet. They appear after Orca edits files."
+                "No checkpoints yet. They appear after Risso edits files."
             }
             CheckpointList::Loaded(_) => "No checkpoints match your search.",
         }

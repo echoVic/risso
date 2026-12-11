@@ -75,7 +75,7 @@ class ContainerServer:
         self.process = subprocess.Popen(
             [
                 "docker", "exec", "-i", name, "sh", "-c",
-                "cd /work && /mnt/orca --mode server --api-key permission-probe "
+                "cd /work && /mnt/risso --mode server --api-key permission-probe "
                 f"--base-url http://host.docker.internal:{port}",
             ],
             stdin=subprocess.PIPE,
@@ -143,7 +143,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=240.0)
     args = parser.parse_args()
     binary_dir = Path(args.binary).resolve()
-    if not (binary_dir / "orca").exists():
+    if not (binary_dir / "risso").exists():
         print(f"binary not found under {binary_dir}", file=sys.stderr)
         return 2
 

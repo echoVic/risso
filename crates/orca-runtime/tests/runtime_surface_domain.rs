@@ -30,6 +30,37 @@ use tempfile::tempdir;
 
 static ORCA_HOME_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+struct OrcaHomeGuard {
+    previous: Option<std::ffi::OsString>,
+    _risso_home: orca_core::home::TestRissoHomeGuard,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl OrcaHomeGuard {
+    fn new(home: &std::path::Path) -> Self {
+        let lock = ORCA_HOME_TEST_LOCK.lock().unwrap();
+        let risso_home = orca_core::home::TestRissoHomeGuard::clear();
+        let previous = std::env::var_os("ORCA_HOME");
+        unsafe { std::env::set_var("ORCA_HOME", home) };
+        Self {
+            previous,
+            _risso_home: risso_home,
+            _lock: lock,
+        }
+    }
+}
+
+impl Drop for OrcaHomeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match self.previous.take() {
+                Some(value) => std::env::set_var("ORCA_HOME", value),
+                None => std::env::remove_var("ORCA_HOME"),
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct GoalExecutionGate {
     state: Mutex<(bool, bool)>,
@@ -133,11 +164,9 @@ impl ThreadOperationExecutor for GoalExecutionGate {
 
 #[test]
 fn goal_set_and_run_commits_the_goal_store_binding_and_requested_operation_atomically() {
-    let _lock = ORCA_HOME_TEST_LOCK.lock().unwrap();
     let home = tempdir().unwrap();
     let cwd = tempdir().unwrap();
-    let previous = std::env::var_os("ORCA_HOME");
-    unsafe { std::env::set_var("ORCA_HOME", home.path()) };
+    let _home_guard = OrcaHomeGuard::new(home.path());
 
     let executor = Arc::new(GoalExecutionGate::default());
     let host = RuntimeHost::start_with_executor(executor.clone()).unwrap();
@@ -498,20 +527,13 @@ fn goal_set_and_run_commits_the_goal_store_binding_and_requested_operation_atomi
         }
     ));
     host.shutdown().unwrap();
-
-    match previous {
-        Some(previous) => unsafe { std::env::set_var("ORCA_HOME", previous) },
-        None => unsafe { std::env::remove_var("ORCA_HOME") },
-    }
 }
 
 #[test]
 fn goal_pause_commits_goal_state_and_operation_cancellation_before_terminal_wake() {
-    let _lock = ORCA_HOME_TEST_LOCK.lock().unwrap();
     let home = tempdir().unwrap();
     let cwd = tempdir().unwrap();
-    let previous = std::env::var_os("ORCA_HOME");
-    unsafe { std::env::set_var("ORCA_HOME", home.path()) };
+    let _home_guard = OrcaHomeGuard::new(home.path());
 
     let executor = Arc::new(GoalCancellationGate::default());
     let host = RuntimeHost::start_with_executor(executor.clone()).unwrap();
@@ -674,22 +696,15 @@ fn goal_pause_commits_goal_state_and_operation_cancellation_before_terminal_wake
             )
     }));
     host.shutdown().unwrap();
-
-    match previous {
-        Some(previous) => unsafe { std::env::set_var("ORCA_HOME", previous) },
-        None => unsafe { std::env::remove_var("ORCA_HOME") },
-    }
 }
 
 #[test]
 fn goal_create_is_durable_before_the_facade_replies_and_restores_into_snapshot() {
-    let _lock = ORCA_HOME_TEST_LOCK.lock().unwrap();
     let home = tempdir().unwrap();
     let home_path = home.path().to_path_buf();
     let cwd = tempdir().unwrap();
     let cwd_path = cwd.path().to_path_buf();
-    let previous = std::env::var_os("ORCA_HOME");
-    unsafe { std::env::set_var("ORCA_HOME", &home_path) };
+    let _home_guard = OrcaHomeGuard::new(&home_path);
 
     let host = RuntimeHost::start().unwrap();
     let thread = host
@@ -772,20 +787,13 @@ fn goal_create_is_durable_before_the_facade_replies_and_restores_into_snapshot()
         "the typed Goal tombstone must survive restart"
     );
     host.shutdown().unwrap();
-
-    match previous {
-        Some(previous) => unsafe { std::env::set_var("ORCA_HOME", previous) },
-        None => unsafe { std::env::remove_var("ORCA_HOME") },
-    }
 }
 
 #[test]
 fn quiescent_goal_pause_commits_without_fabricating_an_operation_and_survives_restart() {
-    let _lock = ORCA_HOME_TEST_LOCK.lock().unwrap();
     let home = tempdir().unwrap();
     let cwd = tempdir().unwrap();
-    let previous = std::env::var_os("ORCA_HOME");
-    unsafe { std::env::set_var("ORCA_HOME", home.path()) };
+    let _home_guard = OrcaHomeGuard::new(home.path());
 
     let host = RuntimeHost::start().unwrap();
     let thread = host
@@ -877,20 +885,13 @@ fn quiescent_goal_pause_commits_without_fabricating_an_operation_and_survives_re
     assert!(recovered.queued_operations.is_empty());
     assert!(recovered.operation_history.is_empty());
     host.shutdown().unwrap();
-
-    match previous {
-        Some(previous) => unsafe { std::env::set_var("ORCA_HOME", previous) },
-        None => unsafe { std::env::remove_var("ORCA_HOME") },
-    }
 }
 
 #[test]
 fn restart_only_acknowledges_a_goal_receipt_already_present_in_the_surface_ledger() {
-    let _lock = ORCA_HOME_TEST_LOCK.lock().unwrap();
     let home = tempdir().unwrap();
     let cwd = tempdir().unwrap();
-    let previous = std::env::var_os("ORCA_HOME");
-    unsafe { std::env::set_var("ORCA_HOME", home.path()) };
+    let _home_guard = OrcaHomeGuard::new(home.path());
 
     let host = RuntimeHost::start().unwrap();
     let thread = host
@@ -953,20 +954,13 @@ fn restart_only_acknowledges_a_goal_receipt_already_present_in_the_surface_ledge
             .is_empty(),
         "startup must settle the already-projected exact receipt without a duplicate Goal patch"
     );
-
-    match previous {
-        Some(previous) => unsafe { std::env::set_var("ORCA_HOME", previous) },
-        None => unsafe { std::env::remove_var("ORCA_HOME") },
-    }
 }
 
 #[test]
 fn restart_adopts_a_pre_surface_goal_without_rewriting_its_objective() {
-    let _lock = ORCA_HOME_TEST_LOCK.lock().unwrap();
     let home = tempdir().unwrap();
     let cwd = tempdir().unwrap();
-    let previous = std::env::var_os("ORCA_HOME");
-    unsafe { std::env::set_var("ORCA_HOME", home.path()) };
+    let _home_guard = OrcaHomeGuard::new(home.path());
 
     let host = RuntimeHost::start().unwrap();
     let thread = host
@@ -1023,11 +1017,6 @@ fn restart_adopts_a_pre_surface_goal_without_rewriting_its_objective() {
         2
     );
     host.shutdown().unwrap();
-
-    match previous {
-        Some(previous) => unsafe { std::env::set_var("ORCA_HOME", previous) },
-        None => unsafe { std::env::remove_var("ORCA_HOME") },
-    }
 }
 
 fn attach_snapshot(
@@ -1093,3 +1082,6 @@ fn test_config(cwd: PathBuf, history_mode: HistoryMode) -> RunConfig {
         auto_memory: false,
     }
 }
+
+#[path = "../src/test_home_guard.rs"]
+mod test_home_guard;

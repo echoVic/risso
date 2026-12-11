@@ -4,11 +4,14 @@ Run with: python3 -m unittest scripts/eval/code_mode/test_run.py
 """
 
 import json
+import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -183,6 +186,41 @@ class MakeHome(unittest.TestCase):
                     parsed = tomllib.loads(text)
                     self.assertEqual(parsed["tools"]["script"], {"enabled": scripts_on})
                     self.assertEqual(parsed["tools"]["max_read_parallel"], 4)
+
+
+class Credentials(unittest.TestCase):
+    def test_explicit_home_uses_its_key_and_default_only_forwards_env_keys(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            account = root / "account"
+            default = account / ".risso"
+            explicit = root / "selected"
+            default.mkdir(parents=True)
+            explicit.mkdir()
+            for home, key in ((default, "default-file"), (explicit, "selected-file")):
+                (home / "auth.json").write_text(json.dumps({"DEEPSEEK_API_KEY": key}))
+            argv = ["run.py", "--binary", str(root / "stub"), "--cwd", str(root),
+                    "--out", str(root / "out"), "--only", "workflow-events"]
+            for options, extra_env, expected_env_key, expected_file_key in (
+                (["--home", str(explicit)], {}, "selected-file", "selected-file"),
+                (["--home", str(explicit)], {"RISSO_API_KEY": "environment"}, "selected-file", "selected-file"),
+                ([], {}, None, "default-file"),
+                ([], {"RISSO_API_KEY": "environment"}, "environment", "default-file"),
+            ):
+                with self.subTest(options=options, env=extra_env):
+                    def child(_argv, *, env, **_options):
+                        self.assertEqual(env.get("DEEPSEEK_API_KEY"), expected_env_key)
+                        copied = json.loads((Path(env["ORCA_HOME"]) / "auth.json").read_text())
+                        self.assertEqual(copied["DEEPSEEK_API_KEY"], expected_file_key)
+                        return subprocess.CompletedProcess(_argv, 0, stdout="", stderr="")
+
+                    with patch.dict(os.environ, {"HOME": str(account), **extra_env}, clear=True), \
+                            patch.object(sys, "argv", argv + options), \
+                            patch.object(run.expected, "is_right", return_value=True), \
+                            patch.object(run.subprocess, "run", side_effect=child) as invocation, \
+                            patch("builtins.print"):
+                        self.assertEqual(run.main(), 0)
+                        self.assertEqual(invocation.call_count, 2)
 
 
 class Summarize(unittest.TestCase):

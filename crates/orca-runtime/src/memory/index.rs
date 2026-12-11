@@ -19,7 +19,7 @@ pub(super) fn rebuild_best_effort(
     records: &[IndexRecord<'_>],
 ) {
     if let Err(error) = rebuild(root, ledger_fingerprint, records) {
-        eprintln!("orca: warning: automatic memory search index rebuild failed: {error}");
+        eprintln!("risso: warning: automatic memory search index rebuild failed: {error}");
     }
 }
 

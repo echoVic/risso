@@ -46,6 +46,7 @@ static ORCA_HOME_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 struct OrcaHomeGuard {
     previous: Option<OsString>,
+    _risso_home: orca_core::home::TestRissoHomeGuard,
     _lock: MutexGuard<'static, ()>,
     _home: tempfile::TempDir,
 }
@@ -56,6 +57,7 @@ impl OrcaHomeGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let home = tempfile::tempdir().expect("create temporary ORCA_HOME");
+        let risso_home = orca_core::home::TestRissoHomeGuard::clear();
         let previous = std::env::var_os("ORCA_HOME");
         // This guard serializes environment mutation until the host shuts down.
         unsafe {
@@ -63,6 +65,7 @@ impl OrcaHomeGuard {
         }
         Self {
             previous,
+            _risso_home: risso_home,
             _lock: lock,
             _home: home,
         }
@@ -348,7 +351,7 @@ fn acp_initialize_returns_exact_session_and_mcp_capabilities() {
     );
     assert_eq!(
         response.agent_info.as_ref().map(|i| i.name.as_str()),
-        Some("orca")
+        Some("risso")
     );
     assert_eq!(
         response.agent_info.as_ref().map(|i| i.version.as_str()),
@@ -1420,3 +1423,6 @@ fn acp_prompt_on_unknown_session_returns_error() {
     assert!(result.is_err(), "prompt on unknown session should fail");
     host.shutdown().expect("shutdown");
 }
+
+#[path = "../src/test_home_guard.rs"]
+mod test_home_guard;

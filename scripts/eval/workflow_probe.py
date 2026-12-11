@@ -16,7 +16,7 @@ The model is the local `mock_provider`, so a workflow agent call really happens 
 nothing. Requires `node` on PATH (the workflow host is a Node process).
 
 Usage:
-    python3 scripts/eval/workflow_probe.py [--binary target/release/orca]
+    python3 scripts/eval/workflow_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 TWO_PHASE = """export const meta = { name: 'two', description: 'restart probe', phases: ['alpha', 'beta'] };
 const a = await phase('alpha', async () => agent('FIMODE=clean alpha ok'));
@@ -59,7 +60,7 @@ def free_port() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-workflow-probe")
     parser.add_argument("--settle", type=float, default=20.0, help="seconds to let a launched run finish")
     args = parser.parse_args()
@@ -88,13 +89,12 @@ def main() -> int:
     project_workflow.parent.mkdir(parents=True, exist_ok=True)
     project_workflow.write_text(NAMED)
     dead_port = free_port()  # nothing listens here: a deterministic agent failure
-    env = dict(os.environ)
+    env = isolated_env()
     env.update({
         "ORCA_HOME": home,
         "ORCA_API_KEY": "workflow-probe",
         "ORCA_BASE_URL": f"http://127.0.0.1:{port}",
     })
-    env.pop("DEEPSEEK_API_KEY", None)
     # The project workflow only resolves in a trusted workspace.
     subprocess.run([binary, "trust", "add", "--cwd", work], capture_output=True, env=env, cwd=work)
 

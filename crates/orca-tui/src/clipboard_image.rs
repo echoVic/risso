@@ -422,7 +422,7 @@ fn read_platform_clipboard_images() -> Result<Vec<ClipboardImagePayload>, Clipbo
 fn read_image_paths(paths: &[PathBuf]) -> Result<Vec<ClipboardImagePayload>, ClipboardImageError> {
     if paths.len() > MAX_COMPOSER_IMAGE_COUNT {
         return Err(ClipboardImageError::LimitExceeded(format!(
-            "image attachment count exceeds Orca's {MAX_COMPOSER_IMAGE_COUNT}-image limit"
+            "image attachment count exceeds Risso's {MAX_COMPOSER_IMAGE_COUNT}-image limit"
         )));
     }
     let mut total = 0usize;
@@ -509,7 +509,7 @@ fn decode_clipboard_payloads(
     }
     if encoded.images.len() > MAX_COMPOSER_IMAGE_COUNT {
         return Err(ClipboardImageError::LimitExceeded(format!(
-            "image attachment count exceeds Orca's {MAX_COMPOSER_IMAGE_COUNT}-image limit"
+            "image attachment count exceeds Risso's {MAX_COMPOSER_IMAGE_COUNT}-image limit"
         )));
     }
     let mut total = 0usize;
@@ -627,7 +627,7 @@ if ($imageFiles.Count -gt 0) {{
 fn enforce_encoded_limit(bytes: usize) -> Result<(), ClipboardImageError> {
     if bytes > MAX_COMPOSER_IMAGE_BYTES {
         return Err(ClipboardImageError::LimitExceeded(format!(
-            "attached images exceed Orca's {} MiB inline limit",
+            "attached images exceed Risso's {} MiB inline limit",
             MAX_COMPOSER_IMAGE_BYTES / (1024 * 1024)
         )));
     }
@@ -638,7 +638,7 @@ fn enforce_dimension_limit(width: u32, height: u32) -> Result<(), ClipboardImage
     let pixels = u64::from(width).saturating_mul(u64::from(height));
     if pixels > MAX_COMPOSER_IMAGE_PIXELS {
         return Err(ClipboardImageError::LimitExceeded(format!(
-            "image dimensions exceed Orca's {MAX_COMPOSER_IMAGE_PIXELS}-pixel preview limit"
+            "image dimensions exceed Risso's {MAX_COMPOSER_IMAGE_PIXELS}-pixel preview limit"
         )));
     }
     Ok(())

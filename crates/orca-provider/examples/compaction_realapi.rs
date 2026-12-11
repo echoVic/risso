@@ -14,20 +14,12 @@ use orca_provider::context::{self, CompactionKind, ContextConfig};
 use orca_provider::prompt_cache::measure_deepseek_prefix_reuse;
 
 fn load_api_key() -> Option<String> {
-    for name in ["ORCA_API_KEY", "DEEPSEEK_API_KEY"] {
-        if let Ok(key) = std::env::var(name)
-            && !key.is_empty()
-        {
-            return Some(key);
-        }
+    if let Some(key) = orca_core::config::file::environment_api_key() {
+        return Some(key);
     }
     let path = std::env::var_os("ORCA_AUTH_FILE")
         .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("ORCA_HOME")
-                .map(|home| std::path::PathBuf::from(home).join("auth.json"))
-        })
-        .or_else(|| dirs::home_dir().map(|home| home.join(".orca/auth.json")))?;
+        .or_else(orca_core::config::file::auth_path)?;
     let content = std::fs::read_to_string(path).ok()?;
     let values: HashMap<String, String> = serde_json::from_str(&content).ok()?;
     values
@@ -38,12 +30,14 @@ fn load_api_key() -> Option<String> {
 
 struct IsolatedCache {
     previous: Option<std::ffi::OsString>,
+    _risso_home: orca_core::home::TestRissoHomeGuard,
     _directory: tempfile::TempDir,
 }
 
 impl IsolatedCache {
     fn new() -> Self {
         let directory = tempfile::tempdir().expect("isolated summary cache");
+        let risso_home = orca_core::home::TestRissoHomeGuard::clear();
         let previous = std::env::var_os("ORCA_HOME");
         // This example sets the environment before starting provider workers.
         unsafe {
@@ -51,6 +45,7 @@ impl IsolatedCache {
         }
         Self {
             previous,
+            _risso_home: risso_home,
             _directory: directory,
         }
     }
@@ -90,7 +85,9 @@ fn probe(conversation: &Conversation, config: &ProviderConfig) -> Result<(), Str
 
 fn run() -> Result<(), String> {
     let Some(api_key) = load_api_key() else {
-        return Err("NOT RUN: API key absent (ORCA_API_KEY/DEEPSEEK_API_KEY or ORCA_AUTH_FILE/ORCA_HOME/default auth.json); not a pass".to_string());
+        return Err(
+            "NOT RUN: API key absent (environment or ~/.risso/auth.json); not a pass".to_string(),
+        );
     };
     let _cache = IsolatedCache::new();
 

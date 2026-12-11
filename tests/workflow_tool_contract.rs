@@ -160,7 +160,7 @@ fn expected_workflow_script() -> &'static str {
 
 #[test]
 fn workflow_tool_launches_background_task_and_returns_output() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -238,7 +238,7 @@ fn workflow_tool_launches_background_task_and_returns_output() {
 
 #[test]
 fn workflow_draft_tool_creates_preview_without_launching_workflow() {
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -289,7 +289,7 @@ fn workflow_draft_tool_creates_preview_without_launching_workflow() {
 #[test]
 fn workflow_draft_action_save_persists_preview_as_project_command() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(temp.path())
         .args([
             "exec",
@@ -325,7 +325,7 @@ fn workflow_draft_action_save_persists_preview_as_project_command() {
 
     let saved = temp
         .path()
-        .join(".orca")
+        .join(".risso")
         .join("workflows")
         .join("mock-workflow.js");
     assert!(saved.exists(), "saved project workflow should exist");

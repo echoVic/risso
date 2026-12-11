@@ -56,7 +56,7 @@ pub(crate) fn session_selector(session: &SessionSummary) -> String {
 pub(crate) fn blocked_storage_message(session: &SessionSummary) -> String {
     if session.health == StoredSessionHealth::NewerVersion {
         return format!(
-            "Session '{}' was written by a newer version of Orca. Upgrade Orca to open it.",
+            "Session '{}' was written by a newer version of Risso. Upgrade Risso to open it.",
             session.title
         );
     }

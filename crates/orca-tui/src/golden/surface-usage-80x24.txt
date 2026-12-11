@@ -1,5 +1,5 @@
 
-  Orca  v0.4.32
+  Risso  v0.4.32
 
   model   deepseek-flash · max · auto-edit
   cwd     /work/demo-app

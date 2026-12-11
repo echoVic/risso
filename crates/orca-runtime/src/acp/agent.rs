@@ -1494,7 +1494,7 @@ fn decode_prompt_content(
                     inline_image_bytes = inline_image_bytes.saturating_add(decoded_image.len());
                     if inline_image_bytes > ACP_MAX_INLINE_IMAGE_BYTES {
                         return Err(format!(
-                            "ACP image input exceeds Orca's {} MiB inline limit",
+                            "ACP image input exceeds Risso's {} MiB inline limit",
                             ACP_MAX_INLINE_IMAGE_BYTES / (1024 * 1024)
                         ));
                     }
@@ -2452,14 +2452,14 @@ fn validate_extension_response_identity(
 ) -> Result<(), String> {
     if version != ORCA_ACP_INTERACTION_EXTENSION_VERSION {
         return Err(format!(
-            "unsupported Orca ACP interaction extension version {version}"
+            "unsupported Risso ACP interaction extension version {version}"
         ));
     }
     if observed_session_id != expected_session_id {
-        return Err("Orca ACP interaction response session id mismatch".to_string());
+        return Err("Risso ACP interaction response session id mismatch".to_string());
     }
     if observed_interaction_id != expected_interaction_id {
-        return Err("Orca ACP interaction response interaction id mismatch".to_string());
+        return Err("Risso ACP interaction response interaction id mismatch".to_string());
     }
     Ok(())
 }
@@ -3117,8 +3117,8 @@ impl OrcaAcpAgent {
                     .then(|| super::observer::metadata(serde_json::json!({"version": 1}))),
             )
             .agent_info(
-                Implementation::new("orca", self.base_config.app_version.clone())
-                    .title("Orca".to_string()),
+                Implementation::new("risso", self.base_config.app_version.clone())
+                    .title("Risso".to_string()),
             ))
     }
 
@@ -4377,7 +4377,7 @@ mod tests {
             },
         )
         .expect_err("unknown extension versions must fail closed");
-        assert!(error.contains("unsupported Orca ACP interaction extension version"));
+        assert!(error.contains("unsupported Risso ACP interaction extension version"));
     }
 
     #[test]

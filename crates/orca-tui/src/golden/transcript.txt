@@ -29,6 +29,6 @@
 
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────
- ›  Message Orca…  / commands · @ files · $ skills
+ ›  Message Risso…  / commands · @ files · $ skills
 ────────────────────────────────────────────────────────────────────────────────────────────────────
  ⇧Tab auto-edit      /Users/dev/Documents/GitHub/blade-deepseek       deepseek-flash · max · ? help

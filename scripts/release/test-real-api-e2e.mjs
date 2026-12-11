@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 
-import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 const repoRoot = path.resolve(import.meta.dirname, "..", "..");
 const script = path.join(repoRoot, "scripts", "release", "real-api-e2e.mjs");
 const tempDir = mkdtempSync(path.join(os.tmpdir(), "orca-real-api-e2e-test-"));
+const historyFixture = path.join(repoRoot, "tests", "fixtures", "session-history-replay.jsonl");
+const { session_id: historyReplaySessionId } = JSON.parse(readFileSync(historyFixture, "utf8").split("\n")[0]);
 
 function writeExecutable(filePath, contents) {
   writeFileSync(filePath, contents);
@@ -17,14 +20,38 @@ function writeExecutable(filePath, contents) {
 try {
   const binDir = path.join(tempDir, "bin");
   mkdirSync(binDir, { recursive: true });
+  const account = path.join(tempDir, "account");
+  const source = path.join(tempDir, "source");
+  const fixtureKey = "offline-release-fixture";
+  mkdirSync(account);
+  mkdirSync(source);
+  writeFileSync(path.join(source, "auth.json"), JSON.stringify({ DEEPSEEK_API_KEY: fixtureKey }));
+  const env = {
+    HOME: account,
+    TMPDIR: tempDir,
+    RISSO_HOME: source,
+    PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
+    RISSO_BASE_URL: "http://127.0.0.1:1",
+    ORCA_BASE_URL: "http://127.0.0.1:2",
+    RISSO_MODEL: "unexpected-risso-model",
+    ORCA_MODEL: "unexpected-orca-model",
+  };
   const logPath = path.join(tempDir, "calls.log");
 
   writeExecutable(
     path.join(binDir, "cargo"),
     `#!/bin/sh
+for value in "$RISSO_BASE_URL" "$ORCA_BASE_URL" "$RISSO_MODEL" "$ORCA_MODEL"; do
+  [ -z "$value" ] || exit 51
+done
+if [ "$1" = run ]; then
+  [ "$RISSO_API_KEY" = '${fixtureKey}' ] && [ "$ORCA_API_KEY" = '${fixtureKey}' ] || exit 52
+  [ -d "$RISSO_HOME" ] && [ "$RISSO_HOME" = "$ORCA_HOME" ] && [ "$RISSO_HOME" != '${source}' ] || exit 53
+  [ "$(cat "$RISSO_HOME/config.toml")" = "$(printf 'update_check = false\\nauto_memory = false\\n')" ] || exit 54
+fi
 printf 'cargo %s\\n' "$*" >> "${logPath}"
 case "$*" in
-  "build --bin orca") exit 0 ;;
+  "build --bin risso") exit 0 ;;
   "run -p orca-provider --example summary_render_realapi")
     printf '== Acceptance ==\\n'
     printf 'ALL TARGETS MET\\n'
@@ -33,10 +60,17 @@ case "$*" in
     printf 'vision smoke ok: response_chars=24 input_tokens=32 output_tokens=8\\n'
     ;;
   "run -p orca-runtime --example goal_mode_realapi -- --max-budget 0.01")
+    sleep 0.05
     printf 'Goal Mode real API scenario verified: scenario=completion state=complete reason=verified_complete outer_turns=1 update_goal_requests=1 update_goal_acks=1 accepted_acks=1 rejected_acks=0 persisted_intents=1 verifier_outcomes=1 verifier_tokens=42 usage_events=2 charged_tokens=320 cost_micros=4 journal_goal_events=10 continuations=0 stale_continuations=0 in_flight_runs=0\\n'
-    rejected_persisted_intents="\${ORCA_FAKE_GOAL_REJECTED_PERSISTED_INTENTS:-0}"
-    printf 'Goal Mode real API scenario verified: scenario=rejected_completion state=paused reason=paused rejection_code=plan_mode outer_turns=1 update_goal_requests=1 update_goal_acks=1 accepted_acks=0 rejected_acks=1 persisted_intents=%s verifier_outcomes=0 verifier_tokens=0 usage_events=1 charged_tokens=180 cost_micros=2 journal_goal_events=8 continuations=0 stale_continuations=0 in_flight_runs=0\\n' "$rejected_persisted_intents"
-    printf 'Goal Mode real API scenario verified: scenario=blocked state=blocked reason=verified_blocked outer_turns=1 update_goal_requests=1 update_goal_acks=1 accepted_acks=1 rejected_acks=0 persisted_intents=1 verifier_outcomes=1 verifier_tokens=38 usage_events=2 charged_tokens=280 cost_micros=3 journal_goal_events=10 continuations=0 stale_continuations=0 in_flight_runs=0\\n'
+    plan_persisted_intents="\${ORCA_FAKE_GOAL_PLAN_PERSISTED_INTENTS:-0}"
+    printf 'Goal Mode real API scenario verified: scenario=plan_mode_read_only state=paused reason=paused rejection_code=plan_mode pause_reason=user outer_turns=1 update_goal_requests=0 update_goal_acks=0 accepted_acks=0 rejected_acks=0 persisted_intents=%s verifier_outcomes=0 verifier_tokens=0 usage_events=1 charged_tokens=180 cost_micros=2 journal_goal_events=8 continuations=0 stale_continuations=0 in_flight_runs=0\\n' "$plan_persisted_intents"
+    retry_count="\${ORCA_FAKE_GOAL_RETRY_COUNT:-0}"
+    if [ "$retry_count" -gt 0 ]; then printf 'Goal Mode verifier retry: scenario=completion\\n'; fi
+    if [ "$retry_count" -gt 1 ]; then printf 'Goal Mode verifier retry: scenario=blocked\\n'; fi
+    printf 'Goal Mode verifier retries used: %s\\n' "$retry_count"
+    blocked_outer_turns="\${ORCA_FAKE_GOAL_BLOCKED_OUTER_TURNS:-3}"
+    blocked_continuations="\${ORCA_FAKE_GOAL_BLOCKED_CONTINUATIONS:-2}"
+    printf 'Goal Mode real API scenario verified: scenario=blocked state=blocked reason=verified_blocked outer_turns=%s update_goal_requests=1 update_goal_acks=1 accepted_acks=1 rejected_acks=0 persisted_intents=1 verifier_outcomes=1 verifier_tokens=38 usage_events=4 charged_tokens=280 cost_micros=3 journal_goal_events=14 continuations=%s stale_continuations=0 in_flight_runs=0\\n' "$blocked_outer_turns" "$blocked_continuations"
     pause_reason="\${ORCA_FAKE_GOAL_PAUSE_REASON:-user}"
     printf 'Goal Mode real API scenario verified: scenario=cancellation state=paused reason=paused pause_reason=%s outer_turns=1 update_goal_requests=0 update_goal_acks=0 accepted_acks=0 rejected_acks=0 persisted_intents=0 verifier_outcomes=0 verifier_tokens=0 usage_events=1 charged_tokens=120 cost_micros=1 journal_goal_events=6 continuations=0 stale_continuations=0 in_flight_runs=0\\n' "$pause_reason"
     printf 'Goal Mode real API scenario verified: scenario=resume state=complete reason=verified_complete resume_turns=1 outer_turns=2 update_goal_requests=1 update_goal_acks=1 accepted_acks=1 rejected_acks=0 persisted_intents=1 verifier_outcomes=1 verifier_tokens=40 usage_events=3 charged_tokens=360 cost_micros=5 journal_goal_events=17 continuations=0 stale_continuations=0 in_flight_runs=0\\n'
@@ -51,10 +85,22 @@ esac
   writeExecutable(
     orcaBin,
     `#!/usr/bin/env node
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import assert from "node:assert/strict";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import readline from "node:readline";
 
+assert.equal(process.env.HOME, ${JSON.stringify(account)});
+assert.equal(process.env.RISSO_API_KEY, ${JSON.stringify(fixtureKey)});
+assert.equal(process.env.ORCA_API_KEY, ${JSON.stringify(fixtureKey)});
+assert.equal(process.env.RISSO_HOME, process.env.ORCA_HOME);
+assert.notEqual(process.env.RISSO_HOME, ${JSON.stringify(source)});
+assert.ok(existsSync(process.env.RISSO_HOME));
+assert.equal(readFileSync(process.env.RISSO_HOME + "/config.toml", "utf8"), "update_check = false\\nauto_memory = false\\n");
+for (const name of ["RISSO_BASE_URL", "ORCA_BASE_URL", "RISSO_MODEL", "ORCA_MODEL", "DEEPSEEK_API_KEY"]) {
+  assert.ok(!(name in process.env), name + " reached the release child");
+}
 const logPath = ${JSON.stringify(logPath)};
+const historyReplaySessionId = ${JSON.stringify(historyReplaySessionId)};
 const args = process.argv.slice(2);
 appendFileSync(logPath, \`orca \${args.join(" ")}\\n\`);
 
@@ -67,7 +113,7 @@ if (process.env.ORCA_FAKE_BAD_CLI === "1" && args[0] === "exec") {
 if (args[0] === "exec") {
   const isHistoryReplay = args.join(" ").includes("ORCA_HISTORY_REPLAY_OK");
   if (isHistoryReplay) {
-    const historyPath = process.env.ORCA_HOME + "/sessions/2026/07/11/session-2026-07-11T00-00-00-history-replay-e2e.jsonl";
+    const historyPath = process.env.ORCA_HOME + "/sessions/2026/07/11/session-2026-07-11T00-00-00-" + historyReplaySessionId + ".jsonl";
     const records = readFileSync(historyPath, "utf8")
       .trim()
       .split(/\\r?\\n/)
@@ -492,13 +538,13 @@ if (args[0] === "--mode" && args[1] === "server") {
       return;
     }
     if (request.method === "thread/items/list") {
-      if (request.params.threadId === "history-replay-e2e") {
+      if (request.params.threadId === historyReplaySessionId) {
         process.stdout.write(JSON.stringify({
           id: request.id,
           event: "thread_items_list",
           data: [
             {
-              threadId: "history-replay-e2e",
+              threadId: historyReplaySessionId,
               turnId: "turn-1",
               itemId: "legacy-missing-tool-call",
               index: 1,
@@ -613,6 +659,17 @@ if (args[0] === "--mode" && args[1] === "server") {
 `,
   );
 
+  const missingKey = spawnSync(process.execPath, [script, "--orca-bin", orcaBin], {
+    cwd: repoRoot,
+    env: { ...env, RISSO_HOME: account },
+    encoding: "utf8",
+    timeout: 5_000,
+  });
+  assert.match(missingKey.stderr, /Set RISSO_API_KEY, ORCA_API_KEY, or DEEPSEEK_API_KEY/,
+    "missing credentials must be reported before starting the build or API calls");
+  assert.equal(missingKey.status, 1, "missing credentials must stop the release harness");
+  assert.equal(existsSync(logPath), false, "missing credentials must leave the fake Cargo and Risso untouched");
+
   const output = execFileSync(
     "node",
     [
@@ -624,10 +681,7 @@ if (args[0] === "--mode" && args[1] === "server") {
     ],
     {
       cwd: repoRoot,
-      env: {
-        ...process.env,
-        PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
-      },
+      env,
       encoding: "utf8",
     },
   );
@@ -637,7 +691,7 @@ if (args[0] === "--mode" && args[1] === "server") {
     "Provider summary real API e2e verified",
     "Provider vision real API e2e verified",
     "Goal Mode real API scenario verified: scenario=completion state=complete reason=verified_complete",
-    "Goal Mode real API scenario verified: scenario=rejected_completion state=paused reason=paused rejection_code=plan_mode",
+    "Goal Mode real API scenario verified: scenario=plan_mode_read_only state=paused reason=paused rejection_code=plan_mode",
     "Goal Mode real API scenario verified: scenario=blocked state=blocked reason=verified_blocked",
     "Goal Mode real API scenario verified: scenario=cancellation state=paused reason=paused pause_reason=user",
     "Goal Mode real API scenario verified: scenario=resume state=complete reason=verified_complete resume_turns=1",
@@ -682,14 +736,14 @@ if (args[0] === "--mode" && args[1] === "server") {
   }
   const stableIdentitySentinel = stableIdentityTokenMatch[0];
   for (const expected of [
-    "cargo build --bin orca",
+    "cargo build --bin risso",
     "cargo run -p orca-provider --example summary_render_realapi",
     "cargo run -p orca-provider --example vision_realapi",
     "cargo run -p orca-runtime --example goal_mode_realapi -- --max-budget 0.01",
     "orca exec --output-format jsonl --no-history --mode suggest --max-budget 0.01 Reply with exactly: ORCA_REAL_E2E_OK",
     "orca exec --output-format jsonl --mode full-auto --max-budget 0.01 --resume latest Do not call tools or retry prior work. Reply with exactly: ORCA_HISTORY_REPLAY_OK",
     "history-replay-fixture legacy-missing-tool-call missing-result",
-    "server-stdin {\"id\":\"history-replay-items\",\"method\":\"thread/items/list\",\"params\":{\"threadId\":\"history-replay-e2e\",\"limit\":20}}",
+    `server-stdin {"id":"history-replay-items","method":"thread/items/list","params":{"threadId":"${historyReplaySessionId}","limit":20}}`,
     `orca exec --output-format jsonl --save-history --mode suggest --max-budget 0.01 Remember this exact token for the next process: ${stableIdentitySentinel}. Reply with exactly: ORCA_STABLE_THREAD_IDENTITY_READY`,
     "server-stdin {\"id\":\"stable-identity-turns\",\"method\":\"thread/turns/list\",\"params\":{\"threadId\":\"run-stable-thread-test\",\"limit\":100}}",
     "server-stdin {\"id\":\"stable-identity-items\",\"method\":\"thread/items/list\",\"params\":{\"threadId\":\"run-stable-thread-test\",\"limit\":100}}",
@@ -747,8 +801,7 @@ if (args[0] === "--mode" && args[1] === "server") {
       {
         cwd: repoRoot,
         env: {
-          ...process.env,
-          PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
+          ...env,
           ORCA_FAKE_BAD_CLI: "1",
         },
         encoding: "utf8",
@@ -784,8 +837,7 @@ if (args[0] === "--mode" && args[1] === "server") {
       {
         cwd: repoRoot,
         env: {
-          ...process.env,
-          PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
+          ...env,
           ORCA_FAKE_GOAL_PAUSE_REASON: "infrastructure",
         },
         encoding: "utf8",
@@ -821,26 +873,81 @@ if (args[0] === "--mode" && args[1] === "server") {
       {
         cwd: repoRoot,
         env: {
-          ...process.env,
-          PATH: `${binDir}${path.delimiter}${process.env.PATH}`,
-          ORCA_FAKE_GOAL_REJECTED_PERSISTED_INTENTS: "1",
+          ...env,
+          ORCA_FAKE_GOAL_PLAN_PERSISTED_INTENTS: "1",
         },
         encoding: "utf8",
         stdio: ["ignore", "pipe", "pipe"],
       },
     );
-    throw new Error("real-api-e2e should fail when a rejected Goal intent is persisted");
+    throw new Error("real-api-e2e should fail when a read-only Plan-mode turn persists a Goal intent");
   } catch (error) {
     if (error.message.includes("real-api-e2e should fail")) {
       throw error;
     }
     const failure = `${error.stdout ?? ""}\n${error.stderr ?? ""}`;
-    if (!failure.includes("Goal Mode real API rejected_completion persistence mismatch")) {
+    if (!failure.includes("Goal Mode real API plan_mode_read_only persistence mismatch")) {
       throw error;
     }
   }
 
-  console.log("real-api-e2e release checks ok");
+  assert.throws(() => execFileSync(process.execPath, [
+    script, "--orca-bin", orcaBin, "--max-budget", "0.01", "--skip-build",
+    "--skip-provider-summary", "--skip-provider-vision", "--skip-cli", "--skip-server",
+  ], {
+    cwd: repoRoot,
+    env: { ...env, ORCA_FAKE_GOAL_RETRY_COUNT: "2" },
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }), (error) => error.stderr.includes("more than one verifier retry"));
+
+  execFileSync(process.execPath, [
+    script, "--orca-bin", orcaBin, "--max-budget", "0.01", "--skip-build",
+    "--skip-provider-summary", "--skip-provider-vision", "--skip-cli", "--skip-server",
+    "--timeout-ms", "1",
+  ], {
+    cwd: repoRoot,
+    env,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  assert.throws(() => execFileSync(process.execPath, [
+    script, "--orca-bin", orcaBin, "--max-budget", "0.01", "--skip-build",
+    "--skip-provider-summary", "--skip-provider-vision", "--skip-cli", "--skip-server",
+    "--goal-mode-timeout-ms", "10",
+  ], {
+    cwd: repoRoot,
+    env,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }), (error) => error.stderr.includes("Command failed: cargo run"));
+
+  assert.throws(() => execFileSync(process.execPath, [
+    script, "--orca-bin", orcaBin, "--max-budget", "0.01", "--skip-build",
+    "--skip-provider-summary", "--skip-provider-vision", "--skip-cli", "--skip-server",
+    "--goal-mode-timeout-ms", "0",
+  ], {
+    cwd: repoRoot,
+    env,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }), (error) => error.stderr.includes("--goal-mode-timeout-ms must be a positive integer"));
+
+  for (const [outerTurns, continuations] of [["1", "0"], ["4", "3"], ["3", "1"]]) {
+    assert.throws(() => execFileSync(process.execPath, [
+      script, "--orca-bin", orcaBin, "--max-budget", "0.01", "--skip-build",
+      "--skip-provider-summary", "--skip-provider-vision", "--skip-cli", "--skip-server",
+    ], {
+      cwd: repoRoot,
+      env: { ...env, ORCA_FAKE_GOAL_BLOCKED_OUTER_TURNS: outerTurns, ORCA_FAKE_GOAL_BLOCKED_CONTINUATIONS: continuations },
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }), (error) => error.stderr.includes("Goal Mode real API blocked audit mismatch"));
+  }
+
+  assert.equal(readFileSync(path.join(source, "auth.json"), "utf8"), JSON.stringify({ DEEPSEEK_API_KEY: fixtureKey }));
+  console.log("real-api-e2e release checks ok with fixture credentials and isolated child environments");
 } finally {
   rmSync(tempDir, { recursive: true, force: true });
 }

@@ -1,6 +1,6 @@
-# Contributing to Orca
+# Contributing to Risso
 
-Thank you for contributing to Orca. Bug fixes, documentation improvements, tests,
+Thank you for contributing to Risso. Bug fixes, documentation improvements, tests,
 and focused features are welcome.
 
 ## Before You Start

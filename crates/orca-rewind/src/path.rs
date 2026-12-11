@@ -57,7 +57,13 @@ pub(crate) fn read_regular_file(path: &Path, limit: u64) -> io::Result<BoundedFi
 /// Directories the workspace observer never captures, and that a restore must
 /// therefore never write into: the transcript is untrusted audit data (§6.3,
 /// §12.3).
-pub(crate) const EXCLUDED_DIRECTORIES: [&str; 4] = [".git", ".orca", "target", "node_modules"];
+pub(crate) const EXCLUDED_DIRECTORIES: [&str; 5] = [
+    ".git",
+    orca_platform::brand::PROJECT_DIR_NAME,
+    orca_platform::brand::LEGACY_PROJECT_DIR_NAME,
+    "target",
+    "node_modules",
+];
 
 /// If `rel` lies inside an excluded directory, return that directory name.
 ///
@@ -457,6 +463,7 @@ mod tests {
             Some("node_modules")
         );
         assert_eq!(excluded_directory(".orca/rewind/x"), Some(".orca"));
+        assert_eq!(excluded_directory(".risso/rewind/x"), Some(".risso"));
         assert_eq!(excluded_directory("src/main.rs"), None);
         assert_eq!(excluded_directory("target"), None);
         assert_eq!(excluded_directory(".gitignore"), None);

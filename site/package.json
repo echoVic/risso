@@ -1,20 +1,22 @@
 {
-  "name": "orca-site",
+  "name": "risso-site",
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build && node --stack-size=8192 scripts/prerender.mjs",
     "prerender": "node scripts/prerender.mjs",
-    "check:seo": "node scripts/check-seo.mjs",
+    "check:seo": "node scripts/check-seo.mjs && node scripts/check-docs-links.mjs",
     "preview": "vite preview"
   },
   "dependencies": {
     "@mdx-js/react": "^3.1.1",
     "@mdx-js/rollup": "^3.1.1",
     "@vitejs/plugin-react": "6.1.2",
-    "github-slugger": "^2.0.0",
     "highlight.js": "^11.12.0",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
@@ -26,6 +28,7 @@
     "vite": "8.3.4"
   },
   "devDependencies": {
+    "@mdx-js/mdx": "^3.1.1",
     "@mermaid-js/mermaid-cli": "^12.0.0",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0"

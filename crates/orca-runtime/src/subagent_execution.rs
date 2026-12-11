@@ -3072,11 +3072,15 @@ mod tests {
             &|| running(&task_registry) == 2 && task_registry.list().len() == 4,
             "two running children and two accepted ones",
         );
-        let queued = task_registry
-            .list()
-            .into_iter()
-            .filter(|task| task.status == orca_core::task_types::TaskStatus::Queued)
-            .collect::<Vec<_>>();
+        // The in-memory registry publishes insertion before the arbiter records
+        // its decision. Take the same lock used by submit_subagent_with_intent.
+        let queued = task_registry.scope_arbiter().serialize(|| {
+            task_registry
+                .list()
+                .into_iter()
+                .filter(|task| task.status == orca_core::task_types::TaskStatus::Queued)
+                .collect::<Vec<_>>()
+        });
         assert_eq!(queued.len(), 2, "the rest wait instead of failing");
         for task in &queued {
             let record = task_registry.get(&task.id).expect("record");
@@ -5035,7 +5039,7 @@ done
         let detached = task_registry.create_subagent("detached worker".to_string(), None);
         let worker = Command::new("sh")
             .arg("-c")
-            .arg("sleep 30")
+            .arg("exec sleep 30")
             .spawn()
             .expect("spawn the worker's process");
         let worker_pid = worker.id();

@@ -32,7 +32,7 @@ pub fn run_with_surface_host(surface_host: RuntimeSurfaceHostHandle, config: Run
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("orca: failed to build tokio runtime: {e}");
+            eprintln!("risso: failed to build tokio runtime: {e}");
             return 1;
         }
     };

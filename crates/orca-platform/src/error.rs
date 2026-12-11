@@ -28,6 +28,7 @@ pub enum PlatformError {
     },
     Io {
         kind: io::ErrorKind,
+        raw_os_error: Option<i32>,
         message: String,
     },
 }
@@ -36,6 +37,7 @@ impl PlatformError {
     pub fn io(operation: &str, error: io::Error) -> Self {
         Self::Io {
             kind: error.kind(),
+            raw_os_error: error.raw_os_error(),
             message: format!("{operation}: {error}"),
         }
     }
@@ -51,7 +53,10 @@ impl fmt::Display for PlatformError {
                 write!(formatter, "required executable was not found: {executable}")
             }
             Self::InvalidShellOverride { value, reason } => {
-                write!(formatter, "invalid ORCA_SHELL override {value:?}: {reason}")
+                write!(
+                    formatter,
+                    "invalid RISSO_SHELL (or ORCA_SHELL) override {value:?}: {reason}"
+                )
             }
             Self::InvalidPathIdentity { path, reason } => {
                 write!(

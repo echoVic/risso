@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::history::SessionWriter;
 
 const INSTRUCTIONS_FILE: &str = "AGENTS.md";
+#[cfg(test)]
 const RULES_DIR: &str = ".orca/rules";
 const CHAIN_BYTES: usize = 65_536;
 const BUDGET_NOTE: &str = "\n\n[Instruction budget: ";
@@ -79,7 +80,7 @@ pub fn load_for_cwd_or_default(cwd: &Path) -> ProjectInstructions {
     match load_for_cwd(cwd) {
         Ok(instructions) => instructions,
         Err(error) => {
-            eprintln!("orca: warning: failed to load project instructions: {error}");
+            eprintln!("risso: warning: failed to load project instructions: {error}");
             ProjectInstructions::default()
         }
     }
@@ -124,8 +125,19 @@ fn load_for_cwd_with_home(
     if let Some(project_root) = &project_root {
         let home = orca_home_path.expect("trusted project has a configuration directory");
         let root_agents = project_root.join(INSTRUCTIONS_FILE);
-        let rules = sorted_markdown_files(&project_root.join(RULES_DIR))?;
-        for path in std::iter::once(root_agents).chain(rules) {
+        let mut rules = BTreeMap::new();
+        for directory in orca_core::project_dirs::project_state_dirs_for_read(project_root) {
+            for path in sorted_markdown_files(&directory.join("rules"))? {
+                if trusted_project_file(project_root, &path, home) {
+                    let name = path
+                        .file_name()
+                        .expect("a rule path has a filename")
+                        .to_owned();
+                    rules.entry(name).or_insert(path);
+                }
+            }
+        }
+        for path in std::iter::once(root_agents).chain(rules.into_values()) {
             if !path.is_file() || !trusted_project_file(project_root, &path, home) {
                 continue;
             }
@@ -1310,7 +1322,12 @@ mod tests {
             format!(
                 "<project-instructions>\n# {}\nRoot rules\n\n# {}\nBuild rules\n</project-instructions>",
                 project.path().join("AGENTS.md").display(),
-                project.path().join(RULES_DIR).join("build.md").display()
+                project
+                    .path()
+                    .join(".orca")
+                    .join("rules")
+                    .join("build.md")
+                    .display()
             )
         );
     }
@@ -1584,6 +1601,29 @@ mod tests {
                 ]
             );
         });
+    }
+
+    #[test]
+    fn project_rules_prefer_risso_with_orca_fallback() {
+        let project = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+        let legacy = project.path().join(".orca/rules");
+        let current = project.path().join(".risso/rules");
+        fs::write(
+            project.path().join("Cargo.toml"),
+            "[package]\nname = 'test'\n",
+        )
+        .unwrap();
+        fs::create_dir_all(&legacy).unwrap();
+        fs::create_dir_all(&current).unwrap();
+        fs::write(legacy.join("010-review.md"), "Legacy review").unwrap();
+        fs::write(legacy.join("020-audit.md"), "Legacy audit").unwrap();
+        fs::write(current.join("010-review.md"), "Current review").unwrap();
+        trust_project(home.path(), project.path());
+        let instructions = load_for_cwd_with_home(project.path(), Some(home.path())).unwrap();
+        let block = instructions.to_system_prompt_block().unwrap();
+        assert!(!block.contains("Legacy review"));
+        assert!(block.find("Current review").unwrap() < block.find("Legacy audit").unwrap());
     }
 
     #[test]

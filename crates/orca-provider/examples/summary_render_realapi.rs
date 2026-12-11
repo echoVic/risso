@@ -10,7 +10,7 @@
 //!   normal main-context cache hit         >= 90% on the second identical turn
 //!   summary cache second lookup           skips the API (local content cache)
 //!
-//! Requires DEEPSEEK_API_KEY (env var or ~/.orca/auth.json).
+//! Requires a DeepSeek key from the environment or the Risso home's auth.json.
 //! Run: `cargo run -p orca-provider --example summary_render_realapi`
 
 use std::collections::HashMap;
@@ -51,12 +51,10 @@ fn micro_compact_tool_output(content: &str) -> String {
 }
 
 fn load_api_key() -> Option<String> {
-    if let Ok(key) = std::env::var("DEEPSEEK_API_KEY")
-        && !key.is_empty()
-    {
+    if let Some(key) = orca_core::config::file::environment_api_key() {
         return Some(key);
     }
-    let path = dirs::home_dir()?.join(".orca").join("auth.json");
+    let path = orca_core::config::file::auth_path()?;
     let content = std::fs::read_to_string(path).ok()?;
     let map: HashMap<String, String> = serde_json::from_str(&content).ok()?;
     map.get("DEEPSEEK_API_KEY")
@@ -80,7 +78,7 @@ fn summary_prompt_tokens(config: &ProviderConfig, collapsed_text: &str) -> (u64,
 
 fn main() {
     let Some(api_key) = load_api_key() else {
-        eprintln!("DEEPSEEK_API_KEY not found (env or ~/.orca/auth.json); skipping real-API eval.");
+        eprintln!("API key not found (environment or ~/.risso/auth.json); skipping real-API eval.");
         std::process::exit(1);
     };
 

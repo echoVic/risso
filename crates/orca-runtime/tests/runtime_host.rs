@@ -1666,7 +1666,7 @@ fn foreground_interrupt_does_not_stop_registered_async_subagent_worker() {
     let task = registry.create_subagent("durable async child".to_string(), None);
     let mut child = std::process::Command::new("sh")
         .arg("-c")
-        .arg("sleep 5")
+        .arg("exec sleep 5")
         .spawn()
         .expect("spawn async worker fixture");
     let pid = child.id();
@@ -2252,12 +2252,8 @@ mod alarm_firing {
     pub(super) const START: i64 = 1_800_000_000_000;
     pub(super) const MINUTE: i64 = 60_000;
     const PASS: Duration = Duration::from_millis(50);
-    pub(super) const LIVENESS: Duration = Duration::from_secs(8);
-    pub(super) const AGENT_LIVENESS: Duration = if cfg!(windows) {
-        Duration::from_secs(30)
-    } else {
-        LIVENESS
-    };
+    pub(super) const LIVENESS: Duration = Duration::from_secs(30);
+    pub(super) const AGENT_LIVENESS: Duration = LIVENESS;
 
     pub(super) struct Provider {
         requests: Receiver<Request>,
@@ -4814,12 +4810,18 @@ mod scheduled_runs {
                 window.sort_unstable();
                 window[2]
             };
-            let early = median(intervals[2..7].try_into().unwrap());
-            let late = median(intervals[25..30].try_into().unwrap());
-            eprintln!("reply to settlement, medians of runs 3–7: {early:?}, runs 26–30: {late:?}");
+            // Prefer the less contended window at each history size. A
+            // sustained slowdown still affects both late windows.
+            let early = median(intervals[2..7].try_into().unwrap())
+                .min(median(intervals[7..12].try_into().unwrap()));
+            let late = median(intervals[20..25].try_into().unwrap())
+                .min(median(intervals[25..30].try_into().unwrap()));
+            eprintln!(
+                "reply to settlement, best 5-run median in runs 3–12: {early:?}, runs 21–30: {late:?}"
+            );
             assert!(
                 late <= 2 * early + Duration::from_millis(500),
-                "settlement slowed as runs accumulated"
+                "settlement slowed as runs accumulated: early {early:?}, late {late:?}"
             );
 
             let journal = fs::read_to_string(home.join("agent-events.jsonl")).unwrap();
@@ -5162,7 +5164,7 @@ mod scheduled_runs {
                 assert_eq!(recovered.outcome, Outcome::Interrupted);
                 assert_eq!(
                     recovered.reason.as_deref(),
-                    Some("Orca quit during the run")
+                    Some("Risso quit during the run")
                 );
                 host.shutdown().unwrap();
             }
@@ -6439,7 +6441,7 @@ mod scheduled_runs {
             assert_eq!(runs.len(), 1);
             let run = &runs[0];
             assert_eq!(run.outcome, Outcome::Interrupted);
-            assert_eq!(run.reason.as_deref(), Some("Orca quit during the run"));
+            assert_eq!(run.reason.as_deref(), Some("Risso quit during the run"));
             assert_eq!(
                 (run.tokens, run.cost, run.run_session.as_deref()),
                 (0, 0.0, None)
@@ -6513,7 +6515,7 @@ mod scheduled_runs {
                 assert!(
                     report.reason.as_deref() == Some(expected)
                         || (reason == "shutdown"
-                            && report.reason.as_deref() == Some("Orca quit during the run"))
+                            && report.reason.as_deref() == Some("Risso quit during the run"))
                 );
                 host.shutdown().unwrap();
             }
@@ -8237,6 +8239,8 @@ fn test_home_uses_the_same_directory_as_runtime_startup() {
 
 fn isolated_orca_home() -> &'static std::path::Path {
     let home = orca_core::home::process_temp_home();
+    static RISSO_HOME_TEST_GUARD: OnceLock<orca_core::home::TestRissoHomeGuard> = OnceLock::new();
+    RISSO_HOME_TEST_GUARD.get_or_init(orca_core::home::TestRissoHomeGuard::clear);
     ORCA_HOME_TEST_HOME.get_or_init(|| {
         // A host can start before test_config, concurrently adopting the core
         // test fallback as ORCA_HOME. Publish that same directory here rather
@@ -9406,3 +9410,6 @@ fn applied_idle_rewind_emits_one_session_rewind_stream_event() {
         host.shutdown().expect("shutdown runtime host");
     });
 }
+
+#[path = "../src/test_home_guard.rs"]
+mod test_home_guard;

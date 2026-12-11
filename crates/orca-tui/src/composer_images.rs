@@ -158,7 +158,7 @@ impl ComposerImageState {
         if next_count > MAX_COMPOSER_IMAGE_COUNT {
             self.deferred_submit = None;
             return Err(format!(
-                "image attachment count exceeds Orca's {MAX_COMPOSER_IMAGE_COUNT}-image limit"
+                "image attachment count exceeds Risso's {MAX_COMPOSER_IMAGE_COUNT}-image limit"
             ));
         }
         let incoming_bytes = payloads
@@ -177,7 +177,7 @@ impl ComposerImageState {
         if total_bytes > MAX_COMPOSER_IMAGE_BYTES {
             self.deferred_submit = None;
             return Err(format!(
-                "attached images exceed Orca's {} MiB inline limit",
+                "attached images exceed Risso's {} MiB inline limit",
                 MAX_COMPOSER_IMAGE_BYTES / (1024 * 1024)
             ));
         }

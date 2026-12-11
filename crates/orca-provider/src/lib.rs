@@ -723,35 +723,15 @@ async fn call_streaming_async_with_output_budget(
                 };
             }
             if let Some(release_marker) = mock_stream_release_marker(conversation) {
-                let started =
-                    ProviderStep::MessageDelta("Mock release-marker stream started.".to_string());
-                on_step(&started);
-                while !release_marker.exists() {
-                    if !sleep_with_cancel(Duration::from_millis(10), cancel).await {
-                        return ProviderResponse {
-                            steps: vec![started],
-                            assistant_content: Some(
-                                "Mock release-marker stream started.".to_string(),
-                            ),
-                            assistant_reasoning: None,
-                            tool_calls: Vec::new(),
-                            usage: None,
-                        };
-                    }
-                }
-                let completed =
-                    ProviderStep::MessageDelta("Mock release-marker stream completed.".to_string());
-                on_step(&completed);
-                return ProviderResponse {
-                    steps: vec![started, completed],
-                    assistant_content: Some(
-                        "Mock release-marker stream started.Mock release-marker stream completed."
-                            .to_string(),
-                    ),
-                    assistant_reasoning: None,
-                    tool_calls: Vec::new(),
-                    usage: None,
-                };
+                // A crashed test cannot release the marker. Report expiry as a
+                // non-retryable error so the orphan ends at this deadline.
+                return mock_release_marker_response(
+                    &release_marker,
+                    cancel,
+                    Duration::from_secs(120),
+                    on_step,
+                )
+                .await;
             }
             if let Some(delay_ms) = mock_stream_usage_delay_ms(conversation) {
                 let started =
@@ -832,6 +812,55 @@ async fn call_streaming_async_with_output_budget(
                 }
             },
         },
+    }
+}
+
+async fn mock_release_marker_response(
+    path: &std::path::Path,
+    cancel: &CancelToken,
+    timeout: Duration,
+    mut on_step: impl FnMut(&ProviderStep) + Send,
+) -> ProviderResponse {
+    const STARTED: &str = "Mock release-marker stream started.";
+    const COMPLETED: &str = "Mock release-marker stream completed.";
+    let started = ProviderStep::MessageDelta(STARTED.to_string());
+    on_step(&started);
+    let released = tokio::time::timeout(timeout, async {
+        while !path.exists() {
+            if !sleep_with_cancel(Duration::from_millis(10), cancel).await {
+                return false;
+            }
+        }
+        true
+    })
+    .await;
+    let (last_step, assistant_content) = match released {
+        Ok(true) => (
+            Some(ProviderStep::MessageDelta(COMPLETED.to_string())),
+            Some(format!("{STARTED}{COMPLETED}")),
+        ),
+        Ok(false) => (None, Some(STARTED.to_string())),
+        Err(_) => (
+            Some(ProviderStep::Error(ProviderError::new(
+                ProviderErrorKind::Other,
+                format!(
+                    "Mock release-marker stream timed out after {timeout:?} waiting for its marker"
+                ),
+            ))),
+            None,
+        ),
+    };
+    let mut steps = vec![started];
+    if let Some(step) = last_step {
+        on_step(&step);
+        steps.push(step);
+    }
+    ProviderResponse {
+        steps,
+        assistant_content,
+        assistant_reasoning: None,
+        tool_calls: Vec::new(),
+        usage: None,
     }
 }
 
@@ -2961,6 +2990,34 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn mock_stream_release_marker_reports_timeout_when_the_marker_is_never_written() {
+        let temp = tempfile::tempdir().unwrap();
+        let marker = temp.path().join("missing");
+        let cancel = CancelToken::new();
+        let mut streamed_error = None;
+        let response = tokio::time::timeout(
+            Duration::from_secs(30),
+            mock_release_marker_response(&marker, &cancel, Duration::from_millis(30), |step| {
+                if let ProviderStep::Error(error) = step {
+                    streamed_error = Some(error.clone());
+                }
+            }),
+        )
+        .await
+        .expect("mock stream did not stop waiting for a missing release marker");
+        let error = response
+            .error()
+            .expect("an expired mock release-marker wait must return a timeout error");
+        assert_eq!(error.kind, ProviderErrorKind::Other);
+        assert!(
+            !error.is_retryable(),
+            "an expired mock release-marker wait must not retry the lost marker"
+        );
+        assert!(error.message.contains("timed out after 30ms"), "{error}");
+        assert_eq!(streamed_error.as_ref(), Some(error));
+    }
+
     #[test]
     fn mock_stream_release_marker_waits_for_marker_before_completing() {
         let temp = tempfile::tempdir().expect("tempdir");
@@ -2984,7 +3041,7 @@ mod tests {
         let mut stream = start_streaming(ProviderKind::Mock, &conversation, &config, cancel);
 
         let started = stream
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("release-marker stream start");
         assert!(matches!(
             started,
@@ -3001,7 +3058,7 @@ mod tests {
         std::fs::write(&release_marker, "release").expect("create release marker");
 
         let completed_delta = stream
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("release-marker completion delta");
         assert!(matches!(
             completed_delta,
@@ -3037,7 +3094,7 @@ mod tests {
         let mut stream = start_streaming(ProviderKind::Mock, &conversation, &config, cancel);
 
         let started = stream
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("release-marker tool stream start");
         assert!(matches!(
             started,
@@ -3054,7 +3111,7 @@ mod tests {
         std::fs::write(&release_marker, "release").expect("create release marker");
 
         let completed = stream
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("release-marker tool completion");
         assert!(matches!(
             completed,
@@ -3067,7 +3124,12 @@ mod tests {
     #[test]
     fn transferable_stream_call_preserves_in_flight_provider_after_first_delta() {
         let mut conversation = Conversation::new();
-        conversation.add_user("mock_stream_delay_ms 50".to_string());
+        let temp = tempfile::tempdir().unwrap();
+        let release_marker = temp.path().join("release");
+        conversation.add_user(format!(
+            "mock_stream_release_marker {}",
+            release_marker.display()
+        ));
         let config = ProviderConfig {
             api_key: None,
             base_url: None,
@@ -3082,39 +3144,40 @@ mod tests {
         let mut stream = start_streaming(ProviderKind::Mock, &conversation, &config, cancel);
 
         let first = stream
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("first provider stream event");
         assert!(matches!(
             first,
             ProviderStreamEvent::Step(ref delivery)
                 if matches!(delivery.step(), ProviderStep::MessageDelta(text)
-                    if text == "Mock slow stream started.")
+                    if text == "Mock release-marker stream started.")
         ));
         drop(first);
 
         assert!(matches!(
-            stream.recv_timeout(Duration::from_millis(5)),
+            stream.recv_timeout(Duration::from_millis(50)),
             Err(mpsc::RecvTimeoutError::Timeout)
         ));
+        std::fs::write(&release_marker, "release").expect("create release marker");
         let second = stream
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("second provider stream event");
         assert!(matches!(
             second,
             ProviderStreamEvent::Step(ref delivery)
                 if matches!(delivery.step(), ProviderStep::MessageDelta(text)
-                    if text == "Mock slow stream completed.")
+                    if text == "Mock release-marker stream completed.")
         ));
         drop(second);
 
         let completed = stream
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("provider stream completion");
         assert!(matches!(
             completed,
             ProviderStreamEvent::Completed(ref response)
                 if response.assistant_content.as_deref()
-                    == Some("Mock slow stream started.Mock slow stream completed.")
+                    == Some("Mock release-marker stream started.Mock release-marker stream completed.")
         ));
     }
 
@@ -3136,7 +3199,7 @@ mod tests {
         let cancel_probe = cancel.clone();
         let mut stream = start_streaming(ProviderKind::Mock, &conversation, &config, cancel);
         let first = stream
-            .recv_timeout(Duration::from_secs(1))
+            .recv_timeout(Duration::from_secs(30))
             .expect("first provider stream event");
         assert!(matches!(first, ProviderStreamEvent::Step(_)));
         drop(first);

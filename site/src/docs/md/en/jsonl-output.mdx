@@ -1,14 +1,14 @@
 # JSONL Output
 
-By default, orca exec writes readable text. Set --output-format jsonl when
+By default, risso exec writes readable text. Set --output-format jsonl when
 another program should consume the event stream. Each stdout line is one JSON
 event envelope.
 
 ~~~bash
-orca exec --output-format jsonl "Inspect the repository" > run.jsonl
+risso exec --output-format jsonl "Inspect the repository" > run.jsonl
 ~~~
 
-The output path belongs to the shell, not to an Orca option. Use redirection,
+The output path belongs to the shell, not to a Risso option. Use redirection,
 a pipe, or a process supervisor to decide where the stream goes.
 
 ## Envelope
@@ -28,12 +28,12 @@ Treat type and payload as a versioned protocol. Consumers should retain unknown
 event types rather than assuming that a stream contains only the examples they
 currently recognize.
 
-orca exec may merge consecutive assistant.reasoning.delta or
+risso exec may merge consecutive assistant.reasoning.delta or
 assistant.message.delta events for the same item. Concatenated payload.text is
 unchanged. Merged events retain the first envelope, so seq may skip values.
 model.response.completed carries the full assistant_reasoning and assistant_content.
 
-Orca emits `provider.retry` live before a scheduled retry. The payload gives
+Risso emits `provider.retry` live before a scheduled retry. The payload gives
 `attempt` (the 1-based count of completed HTTP sends), `max_attempts` (the shared
 send limit), `delay_ms` (the scheduled wait including any active quota cooldown),
 `kind` (the provider error kind), and `reason` (up to 200 characters of the redacted
@@ -43,7 +43,7 @@ After a successful retry, `context.updated` reports that attempt's input tokens.
 `usage.updated` includes usage reported by failed attempts as well.
 
 ~~~bash
-orca exec --output-format jsonl "Run the test suite" |
+risso exec --output-format jsonl "Run the test suite" |
   jq -c 'select(.type == "tool.call.completed")'
 ~~~
 
@@ -63,7 +63,7 @@ A JSONL run writes its event stream to stdout but does not record local history
 by default. Add --save-history when it must be resumable:
 
 ~~~bash
-orca exec --output-format jsonl --save-history \
+risso exec --output-format jsonl --save-history \
   "Fix the parser" > parser-run.jsonl
 ~~~
 

@@ -556,6 +556,16 @@ pub enum TuiEvent {
         request: TaskTranscriptRequest,
         result: TaskTranscriptResult,
     },
+    /// The main conversation's background commands, and a page of one.
+    TerminalRead {
+        request: TerminalReadRequest,
+        result: Result<TerminalReadResult, String>,
+    },
+    /// Whether a background command was stopped: `false` when it had ended.
+    TerminalStopped {
+        task_id: String,
+        result: Result<bool, String>,
+    },
     WorkflowNotification {
         id: String,
         prompt: String,
@@ -833,6 +843,35 @@ pub struct TuiTaskLifecycle {
     pub kind: String,
     pub status: String,
     pub turn: u32,
+}
+
+/// Said when background commands are asked for before a conversation runs.
+pub(crate) const TERMINAL_UNAVAILABLE: &str =
+    "Background commands are unavailable until a conversation starts.";
+
+/// A read of main's background commands, tagged so a late answer can be
+/// dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalReadRequest {
+    pub token: u64,
+    /// The command to read a page of; `None` reads only the list.
+    pub task_id: Option<String>,
+    pub offset: usize,
+    /// Whether to read the list of commands too. Page reads between list
+    /// reads leave it out.
+    pub list: bool,
+}
+
+/// The most output one read returns.
+pub(crate) const TERMINAL_PAGE_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalReadResult {
+    /// Main's thread, so a resumed or switched conversation is noticed.
+    pub thread_id: String,
+    /// The commands, when the request asked for the list.
+    pub tasks: Option<Vec<orca_runtime::terminal_view::TerminalTaskView>>,
+    pub page: Option<orca_runtime::terminal_view::TerminalOutputPage>,
 }
 
 /// A read-only child transcript lookup. The runtime validates the task's
@@ -1127,6 +1166,13 @@ pub enum UserAction {
         task_id: String,
     },
     ReadTaskTranscript(TaskTranscriptRequest),
+    /// Reads main's background commands, and a page of one when `task_id` is
+    /// set. The dispatcher answers it without the controller.
+    ReadTerminal(TerminalReadRequest),
+    /// Stops one of main's background commands.
+    StopTerminalTask {
+        task_id: String,
+    },
     RespondToInteraction {
         key: TuiInteractionKey,
         response: TuiInteractionResponse,

@@ -2307,7 +2307,7 @@ fn tool_actor_context_executes_workflow_draft_preview() {
     assert!(
         script_path.starts_with(
             temp.path()
-                .join(".orca/workflow-sessions/session-1/workflow-drafts")
+                .join(".risso/workflow-sessions/session-1/workflow-drafts")
         )
     );
 }

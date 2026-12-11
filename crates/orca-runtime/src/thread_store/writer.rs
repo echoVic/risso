@@ -692,7 +692,7 @@ impl std::fmt::Display for StoredSessionHealthError {
         if self.health == StoredSessionHealth::NewerVersion {
             write!(
                 formatter,
-                "stored session {} was written by a newer version of Orca",
+                "stored session {} was written by a newer version of Risso",
                 self.path.display()
             )?;
             if let Some(record_type) = self
@@ -705,7 +705,7 @@ impl std::fmt::Display for StoredSessionHealthError {
                     " (it contains a {record_type:?} record this version does not know)"
                 )?;
             }
-            return write!(formatter, ", please upgrade Orca to open it");
+            return write!(formatter, ", please upgrade Risso to open it");
         }
         let detail = self
             .issue
@@ -3731,6 +3731,7 @@ mod tests {
 
     fn spawn_append_probe(path: &Path, worker: u64, count: u64) -> Child {
         Command::new(std::env::current_exe().expect("test executable"))
+            .env_remove("ORCA_HOME")
             .args([
                 "--exact",
                 "thread_store::writer::tests::thread_store_append_probe_child",

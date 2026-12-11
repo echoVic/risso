@@ -99,7 +99,7 @@ def run_task(task, args, base, out, tmux, services, native):
     dump(evidence / 'preflight.json', before)
     dump(evidence / 'service-health.json', services.health())
     prompt = MOCK_PROMPT if args.dry_run else task['prompt'].format(port=services.port)
-    tui = TUI(tmux, REPO / 'target/release/orca', base, evidence, 'mock' if args.dry_run else 'deepseek')
+    tui = TUI(tmux, REPO / 'target/release/risso', base, evidence, 'mock' if args.dry_run else 'deepseek')
     verification = {'passed': None, 'reason': 'dry run; GUI verification skipped'}
     reason, exit_proof, cleanup, errors = 'not_started', {}, {}, []
     # Existing windows the task provides: Orca asks about them, and the harness approves.
@@ -192,9 +192,9 @@ def main(argv=None):
     out = (args.out or REPO / '.superpowers/sdd' / f'{now:%Y-%m-%d}-computer-use-eval' / run_id).resolve()
     if out.exists():
         raise ValueError('Output directory already exists; choose a new --out to preserve evidence')
-    binary = REPO / 'target/release/orca'
+    binary = REPO / 'target/release/risso'
     if not binary.is_file():
-        raise RuntimeError('Build target/release/orca with env -u NODE_OPTIONS cargo build --release --locked --bin orca')
+        raise RuntimeError('Build target/release/risso with env -u NODE_OPTIONS cargo build --release --locked --bin risso')
     BASE.mkdir(parents=True, exist_ok=True)
     rows = []
     env = {'dry_run': args.dry_run, 'started_at': now.isoformat(), 'selected_tasks': [t['id'] for t in tasks],

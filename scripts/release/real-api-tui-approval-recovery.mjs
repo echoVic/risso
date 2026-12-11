@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 
+import { realApiEnv, sourceApiKey, withoutProviderSettings, writeRealApiConfig } from "./source-home.mjs";
 import { spawn } from "node:child_process";
 import {
-  copyFileSync,
   existsSync,
   mkdtempSync,
   mkdirSync,
@@ -118,7 +118,7 @@ function validateFakeTrace(output) {
 }
 
 async function runFake(args) {
-  const processRun = spawnCaptured(args.bin, [], { env: process.env }, args.timeoutMs);
+  const processRun = spawnCaptured(args.bin, [], { env: withoutProviderSettings() }, args.timeoutMs);
   const result = await processRun.closed;
   if (result.timedOut) throw new Error("TUI fake child timed out or remained unreaped");
   if (result.code !== 0) {
@@ -126,18 +126,6 @@ async function runFake(args) {
   }
   validateFakeTrace(result.output);
   console.log(fakeSentinel);
-}
-
-function isolatedHome() {
-  const home = mkdtempSync(path.join(os.tmpdir(), "orca-real-tui-home-"));
-  const sourceHome = process.env.ORCA_HOME ?? path.join(os.homedir(), ".orca");
-  const sourceAuth = path.join(sourceHome, "auth.json");
-  if (existsSync(sourceAuth)) copyFileSync(sourceAuth, path.join(home, "auth.json"));
-  if (!process.env.ORCA_API_KEY && !existsSync(path.join(home, "auth.json"))) {
-    rmSync(home, { recursive: true, force: true });
-    throw new Error("DeepSeek credentials are required through ORCA_API_KEY or ORCA_HOME/auth.json");
-  }
-  return home;
 }
 
 async function waitFor(run, expected, timeoutMs, label) {
@@ -238,11 +226,13 @@ async function exitTui(run) {
 }
 
 async function runReal(args) {
-  const home = isolatedHome();
+  const apiKey = sourceApiKey();
+  if (!apiKey) throw new Error("Set RISSO_API_KEY, ORCA_API_KEY, or DEEPSEEK_API_KEY, or configure DeepSeek in the Risso home auth.json");
+  const home = mkdtempSync(path.join(os.tmpdir(), "orca-real-tui-home-"));
   const cwd = path.join(home, "workspace");
   mkdirSync(cwd);
   const token = `ORCA_TUI_RECOVERY_${Date.now()}_${process.pid}`;
-  const env = { ...process.env, ORCA_HOME: home, TERM: "xterm-256color" };
+  const env = { ...realApiEnv(home, apiKey), TERM: "xterm-256color" };
   const activeRuns = new Set();
   const startTui = async (tuiArgs) => {
     const run = spawnTui(args.bin, tuiArgs, env, args.timeoutMs, cwd);
@@ -259,13 +249,14 @@ async function runReal(args) {
         console.log("TUI welcome acknowledged without trusting the workspace");
         break;
       }
-      if (screen.includes("Message Orca")) break;
+      if (screen.includes("Message Risso")) break;
       if (Date.now() >= readyDeadline) throw new Error("TUI did not reach welcome or main UI");
       await new Promise((resolve) => setTimeout(resolve, 25));
     }
     return run;
   };
   try {
+    writeRealApiConfig(home);
     writeFileSync(path.join(cwd, ".orca-release-token"), token);
     const approvalPrompt = [
       "Use request_permissions to request write access to the current workspace,",

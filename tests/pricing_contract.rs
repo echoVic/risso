@@ -11,8 +11,11 @@ use serde_json::Value;
 /// `mock_usage` reports 120 input tokens (10 cached) and 30 output tokens on
 /// the default model, `deepseek-flash`.
 fn mock_usage_cost(home: &Path) -> f64 {
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home)
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -89,8 +92,11 @@ fn cargo_spawned_exec_inherits_offline_pricing_without_writing_a_cache() {
         "ORCA_PRICING_URL must be set to off for offline pricing tests"
     );
     let home = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .current_dir(home.path())
         .args(["exec", "--provider", "mock", "mock_usage"])
         .stdin(Stdio::null())

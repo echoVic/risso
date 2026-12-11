@@ -6,7 +6,7 @@ use crate::protocol::UserAction;
 const MANIFEST: &str = include_str!(
     "../../../docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract.manifest.json"
 );
-const CURRENT_ACTIONS: [(&str, &str); 60] = [
+const CURRENT_ACTIONS: [(&str, &str); 62] = [
     ("OpenToolImages", "authoritative_read"),
     ("StartSideConversation", "host_session_lifecycle_mutation"),
     ("ToggleSideConversation", "host_session_lifecycle_mutation"),
@@ -50,6 +50,8 @@ const CURRENT_ACTIONS: [(&str, &str); 60] = [
     ("FollowUpTask", "task_mutation"),
     ("ForegroundTask", "task_ownership_mutation"),
     ("ReadTaskTranscript", "task_read"),
+    ("ReadTerminal", "authoritative_read"),
+    ("StopTerminalTask", "task_mutation"),
     ("RespondToInteraction", "interaction_mutation"),
     ("Backtrack", "history_mutation"),
     ("ListRewindCheckpoints", "authoritative_read"),
@@ -116,6 +118,8 @@ fn current_user_action_name(action: &UserAction) -> &'static str {
         UserAction::ForegroundTask { .. } => "ForegroundTask",
         UserAction::OpenToolImages { .. } => "OpenToolImages",
         UserAction::ReadTaskTranscript(_) => "ReadTaskTranscript",
+        UserAction::ReadTerminal(_) => "ReadTerminal",
+        UserAction::StopTerminalTask { .. } => "StopTerminalTask",
         UserAction::RespondToInteraction { .. } => "RespondToInteraction",
         UserAction::Backtrack => "Backtrack",
         UserAction::ListRewindCheckpoints => "ListRewindCheckpoints",

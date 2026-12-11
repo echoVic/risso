@@ -175,8 +175,11 @@ struct ChildGuard {
 
 impl ChildGuard {
     fn spawn(home: &Path, workspace: &Path) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_orca"))
+        let child = Command::new(env!("CARGO_BIN_EXE_risso"))
             .env("ORCA_HOME", home)
+            .env_remove("RISSO_HOME")
+            .env_remove("RISSO_INVOKED_AS")
+            .env_remove("RISSO_NPM_BRIDGE")
             .current_dir(workspace)
             .args(["--mode", "server", "--provider", "mock"])
             .stdin(Stdio::piped())

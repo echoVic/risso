@@ -606,9 +606,9 @@ pub(crate) fn execute_workflow_draft_action_tool(
         }
         "save" => {
             let workflow_dir = match input.scope.as_deref().unwrap_or("project") {
-                "project" => cwd.join(".orca").join("workflows"),
+                "project" => orca_core::project_dirs::project_state_dir(cwd).join("workflows"),
                 "user" => orca_core::home::orca_home()
-                    .unwrap_or_else(|| cwd.join(".orca"))
+                    .unwrap_or_else(|| orca_core::project_dirs::project_state_dir(cwd))
                     .join("workflows"),
                 other => {
                     return Ok(tool_types::ToolResult::invalid_input(
@@ -1359,13 +1359,14 @@ export const meta = {
     #[cfg(unix)]
     #[test]
     fn recorded_workflow_draft_action_refuses_a_link_at_the_session_directory() {
-        check_draft_action_with_replaced_session(false);
+        check_draft_action_with_replaced_session(false, ".risso");
     }
 
     #[cfg(unix)]
     #[test]
     fn process_local_workflow_draft_action_reads_from_its_owned_session() {
-        check_draft_action_with_replaced_session(true);
+        check_draft_action_with_replaced_session(true, ".risso");
+        check_draft_action_with_replaced_session(true, ".orca");
     }
 
     #[cfg(unix)]
@@ -1374,12 +1375,15 @@ export const meta = {
     }
 
     #[cfg(unix)]
-    fn check_draft_action_with_replaced_session(process_local: bool) {
+    fn check_draft_action_with_replaced_session(process_local: bool, state_dir: &str) {
         let _home = crate::history::lock_test_env();
         let fixture = tempfile::tempdir().unwrap();
         let base = fixture.path().canonicalize().unwrap();
         let cwd = base.join("workspace");
         std::fs::create_dir(&cwd).unwrap();
+        if state_dir == ".orca" {
+            std::fs::create_dir(cwd.join(".orca")).unwrap();
+        }
         let mut config = config();
         config.cwd = Some(cwd.clone());
         let registry = if process_local {
@@ -1422,7 +1426,7 @@ export const meta = {
             None,
             None,
         );
-        let saved = cwd.join(".orca/workflows/fixture.js");
+        let saved = cwd.join(state_dir).join("workflows/fixture.js");
         if process_local {
             assert_eq!(
                 result.unwrap().status,
@@ -1623,7 +1627,7 @@ export const meta = {
         assert_eq!(
             result.unwrap_err().to_string(),
             format!(
-                "workspace path changed while Orca was running: {}",
+                "workspace path changed while Risso was running: {}",
                 user.display()
             )
         );

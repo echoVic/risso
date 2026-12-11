@@ -1038,7 +1038,7 @@ pub(crate) fn hosted_tui_controller_loop(
                             attachment: session_attachment,
                             reason: orca_runtime::recap::RecapSkipReason::Ineligible,
                         });
-                        eprintln!("orca: unable to read recap source snapshot: {error}");
+                        eprintln!("risso: unable to read recap source snapshot: {error}");
                         continue;
                     }
                 };
@@ -1200,6 +1200,18 @@ pub(crate) fn hosted_tui_controller_loop(
                         );
                     let _ = event_tx.send(TuiEvent::ToolImagesLoaded { call_id, result });
                 });
+            }
+            Ok(UserAction::ReadTerminal(request)) => {
+                let result = control
+                    .read_terminal(&request)
+                    .unwrap_or_else(|| Err(crate::protocol::TERMINAL_UNAVAILABLE.to_owned()));
+                let _ = event_tx.send(TuiEvent::TerminalRead { request, result });
+            }
+            Ok(UserAction::StopTerminalTask { task_id }) => {
+                let result = control
+                    .stop_terminal_task(&task_id)
+                    .unwrap_or_else(|| Err(crate::protocol::TERMINAL_UNAVAILABLE.to_owned()));
+                let _ = event_tx.send(TuiEvent::TerminalStopped { task_id, result });
             }
             Ok(UserAction::ReadTaskTranscript(request)) => {
                 let result = control.read_task_transcript(&request).unwrap_or_else(|| {

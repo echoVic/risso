@@ -12,7 +12,7 @@ This suite checks the **failure** paths an IDE client can actually produce, over
 * The bridge must survive all of it and still serve a valid session afterwards.
 
 Usage:
-    python3 scripts/eval/acp_param_probe.py [--binary target/release/orca]
+    python3 scripts/eval/acp_param_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 
 def free_port() -> int:
@@ -107,7 +108,7 @@ def describe(message: dict | None) -> str:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-acp-param-probe")
     parser.add_argument("--timeout", type=float, default=60.0)
     args = parser.parse_args()
@@ -124,13 +125,12 @@ def main() -> int:
     provider = mock_provider.serve(port, str(out_dir / "provider-requests.jsonl"))
     home, work = tempfile.mkdtemp(prefix="orca-acp-home-"), tempfile.mkdtemp(prefix="orca-acp-work-")
     sock = str(Path(home) / "acp" / "daemon.sock")
-    env = dict(os.environ)
+    env = isolated_env()
     env.update({
         "ORCA_HOME": home,
         "ORCA_API_KEY": "acp-param-probe",
         "ORCA_BASE_URL": f"http://127.0.0.1:{port}",
     })
-    env.pop("DEEPSEEK_API_KEY", None)
 
     checks: list[tuple[str, bool, str, str]] = []
     results: list[dict] = []

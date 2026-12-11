@@ -1049,13 +1049,15 @@ mod tests {
     #[test]
     fn apply_patch_flag_off_preserves_the_serialized_provider_prefix() {
         // Includes byte paging for saved read_file results and background command notices.
+        // A new digest means the serialized provider prefix changed, costing one prompt-cache
+        // miss per session. For intended prompt or tool changes, update the digests below.
         assert_eq!(
             patch_prefix_digests(),
             [
-                "9ae337de64b899f8f8fad73b87d9a9c70aa57e38daae79af270346e2f583369f",
-                "8884dc933542a3bc614b9262bdad273a8b261ff4f88dbeeed9ddbf13c2b24369",
-                "2a4e220994210f0092563f34d27745878a9a6fdea2fc5c43637f2b01dc958f4a",
-                "429cfd559a63bebd770796cf08bdb70f4c8f6a7cfe8ede291d522b9bf11e0601",
+                "ade84992822f3fd1c90adfc6c04370c7cb04e723373084842942ecc86bf23c77",
+                "53a16cc263fa10cfa93071b751b8acb396da87942bd2e97157afb70beaa32040",
+                "720e84229acd2ce54ec5c51b1a211a39ebb09ce53b7a67ecd5a95d33cd5fc832",
+                "326b758f59042e197c1fd984450f49c9372698888262de91540aec81b0ebacf8",
             ]
         );
     }

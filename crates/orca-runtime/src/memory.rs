@@ -167,7 +167,7 @@ pub(crate) fn refresh_project_memory_context(
     };
     let project_root = project_memory_dir(&root, cwd);
     if let Err(error) = ensure_project_metadata(&project_root, cwd, &CancelToken::new()) {
-        eprintln!("orca: warning: project memory metadata is unavailable: {error}");
+        eprintln!("risso: warning: project memory metadata is unavailable: {error}");
     }
     refresh_project_memory_context_from_root(conversation, &project_root, prompt);
 }
@@ -216,7 +216,7 @@ pub(crate) fn enqueue_automatic_memory_turn(
         return Ok(None);
     }
     let Some(root) = memory_root() else {
-        return Err("cannot determine ORCA_HOME or home directory".to_string());
+        return Err("cannot determine RISSO_HOME (or ORCA_HOME) or home directory".to_string());
     };
     let project_root = project_memory_dir(&root, cwd);
     ensure_project_metadata(&project_root, cwd, cancel)?;
@@ -257,7 +257,7 @@ impl AutomaticMemoryWorker {
         {
             Ok(join) => join,
             Err(error) => {
-                eprintln!("orca: warning: automatic memory worker could not start: {error}");
+                eprintln!("risso: warning: automatic memory worker could not start: {error}");
                 return None;
             }
         };
@@ -274,7 +274,7 @@ impl AutomaticMemoryWorker {
             .send(AutomaticMemoryWorkerCommand::Wake(work))
             .is_err()
         {
-            eprintln!("orca: warning: automatic memory worker is unavailable");
+            eprintln!("risso: warning: automatic memory worker is unavailable");
         }
     }
 
@@ -363,7 +363,7 @@ fn drain_automatic_memory_jobs(
             Ok(Some(claimed)) => claimed,
             Ok(None) => break,
             Err(error) => {
-                eprintln!("orca: warning: automatic memory job claim failed: {error}");
+                eprintln!("risso: warning: automatic memory job claim failed: {error}");
                 return Some(AUTO_MEMORY_WORKER_RETRY_DELAY);
             }
         };
@@ -372,7 +372,7 @@ fn drain_automatic_memory_jobs(
     match jobs::next_claim_delay(&work.project_root, cancel) {
         Ok(delay) => delay,
         Err(error) => {
-            eprintln!("orca: warning: automatic memory retry scheduling failed: {error}");
+            eprintln!("risso: warning: automatic memory retry scheduling failed: {error}");
             (!cancel.is_cancelled()).then_some(AUTO_MEMORY_WORKER_RETRY_DELAY)
         }
     }
@@ -388,7 +388,7 @@ fn process_automatic_memory_job(
         return;
     }
     if let Err(error) = jobs::heartbeat(&work.project_root, claimed) {
-        eprintln!("orca: warning: automatic memory job lease was lost: {error}");
+        eprintln!("risso: warning: automatic memory job lease was lost: {error}");
         return;
     }
     let mut conversation = Conversation::new();
@@ -415,7 +415,7 @@ fn process_automatic_memory_job(
             let redacted = crate::thread_store::redact_sensitive_text(&error);
             if let Err(mark_error) = jobs::fail(&work.project_root, claimed, &redacted) {
                 eprintln!(
-                    "orca: warning: automatic memory job failure was not recorded: {mark_error}"
+                    "risso: warning: automatic memory job failure was not recorded: {mark_error}"
                 );
             }
             return;
@@ -427,7 +427,9 @@ fn process_automatic_memory_job(
     }) {
         let redacted = crate::thread_store::redact_sensitive_text(error);
         if let Err(mark_error) = jobs::fail(&work.project_root, claimed, &redacted) {
-            eprintln!("orca: warning: automatic memory job failure was not recorded: {mark_error}");
+            eprintln!(
+                "risso: warning: automatic memory job failure was not recorded: {mark_error}"
+            );
         }
         return;
     }
@@ -448,7 +450,7 @@ fn process_automatic_memory_job(
             let redacted = crate::thread_store::redact_sensitive_text(&error);
             if let Err(mark_error) = jobs::fail(&work.project_root, claimed, &redacted) {
                 eprintln!(
-                    "orca: warning: automatic memory job failure was not recorded: {mark_error}"
+                    "risso: warning: automatic memory job failure was not recorded: {mark_error}"
                 );
             }
         }
@@ -501,7 +503,7 @@ fn refresh_project_memory_context_from_root(
 
 pub fn remember_user(note: &str) -> Result<PathBuf, String> {
     let Some(root) = memory_root() else {
-        return Err("cannot determine ORCA_HOME or home directory".to_string());
+        return Err("cannot determine RISSO_HOME (or ORCA_HOME) or home directory".to_string());
     };
     let path = root.join("user.md");
     append_note(&path, note)?;
@@ -510,7 +512,7 @@ pub fn remember_user(note: &str) -> Result<PathBuf, String> {
 
 pub fn remember_project(cwd: &Path, note: &str) -> Result<PathBuf, String> {
     let Some(root) = memory_root() else {
-        return Err("cannot determine ORCA_HOME or home directory".to_string());
+        return Err("cannot determine RISSO_HOME (or ORCA_HOME) or home directory".to_string());
     };
     let project_root = project_memory_dir(&root, cwd);
     ensure_project_metadata(&project_root, cwd, &CancelToken::new())?;

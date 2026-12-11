@@ -18,7 +18,7 @@ shift 2
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$REPO_ROOT"
 
-BINARY="target/x86_64-unknown-linux-musl/release/orca"
+BINARY="target/x86_64-unknown-linux-musl/release/risso"
 MOUNTS='[{"type":"bind","source":"'"$REPO_ROOT"'/target/x86_64-unknown-linux-musl/release","target":"/mnt/orca-bin","read_only":true}]'
 
 case "$SUITE" in
@@ -36,7 +36,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 BIN_VERSION="$(docker run --rm -v "$REPO_ROOT/target/x86_64-unknown-linux-musl/release:/mnt:ro" \
-  alpine:latest /mnt/orca --version 2>/dev/null | awk '{print $2}' || echo unknown)"
+  alpine:latest /mnt/risso --version 2>/dev/null | awk '{print $2}' || echo unknown)"
 BIN_SHA="$(shasum -a 256 "$BINARY" 2>/dev/null | awk '{print $1}' || echo unknown)"
 
 mkdir -p "jobs/$JOB"

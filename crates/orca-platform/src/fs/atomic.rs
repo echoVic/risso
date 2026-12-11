@@ -13,7 +13,8 @@ pub enum AtomicWritePolicy {
     ReplaceDestination,
 }
 
-/// Move a file within its directory and persist the directory change.
+/// Move a file over its destination within the same directory and persist the
+/// directory change. An existing destination is replaced, matching Unix rename.
 pub fn move_file_for_cleanup(source: &Path, destination: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -291,6 +292,7 @@ fn create_temporary(
     }
     Err(PlatformError::Io {
         kind: io::ErrorKind::AlreadyExists,
+        raw_os_error: None,
         message: "could not allocate a unique atomic temporary file name".to_string(),
     })
 }
@@ -388,7 +390,8 @@ mod platform {
     };
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers,
-        MOVEFILE_WRITE_THROUGH, MoveFileExW, REPLACEFILE_WRITE_THROUGH, ReplaceFileW,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, REPLACEFILE_WRITE_THROUGH,
+        ReplaceFileW,
     };
 
     use super::*;
@@ -402,6 +405,7 @@ mod platform {
     pub(super) fn lock_atomic_write() -> Result<MutexGuard<'static, ()>, PlatformError> {
         ATOMIC_WRITE_LOCK.lock().map_err(|_| PlatformError::Io {
             kind: io::ErrorKind::Other,
+            raw_os_error: None,
             message: "atomic write lock poisoned".to_string(),
         })
     }
@@ -537,7 +541,7 @@ mod platform {
             MoveFileExW(
                 source.as_ptr(),
                 destination.as_ptr(),
-                MOVEFILE_WRITE_THROUGH,
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
             )
         } == 0
         {
@@ -620,5 +624,29 @@ mod platform {
             assert!(!retryable_replace_error(ERROR_FILE_NOT_FOUND as i32, false));
             assert!(!retryable_replace_error(1177, true));
         }
+    }
+}
+
+#[cfg(test)]
+mod cleanup_move_tests {
+    use super::move_file_for_cleanup;
+
+    #[test]
+    fn cleanup_move_replaces_an_existing_destination() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source");
+        let destination = directory.path().join("destination");
+        std::fs::write(&source, b"new contents").unwrap();
+        std::fs::write(&destination, b"old contents").unwrap();
+
+        move_file_for_cleanup(&source, &destination)
+            .expect("cleanup move must replace the old destination");
+
+        assert!(!source.exists(), "source must be moved");
+        assert_eq!(
+            std::fs::read(destination).unwrap(),
+            b"new contents",
+            "cleanup move must replace the old destination"
+        );
     }
 }

@@ -8,7 +8,7 @@ the result through the task tools. This is the L1 surface for delegation, which
 Terminal-Bench barely exercises.
 
 Usage:
-    python3 scripts/eval/subagent_probe.py [--binary target/release/orca]
+    python3 scripts/eval/subagent_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 CASES = [
     {
@@ -80,14 +81,13 @@ def run_case(binary: str, port: int, case: dict, timeout: float, out_dir: Path) 
     prompt = case["tokens"]
     with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as cwd:
         command = (
-            f"orca exec --mode full-auto --output-format jsonl"
+            f"{shlex.quote(binary)} exec --mode full-auto --output-format jsonl"
             f" --base-url http://127.0.0.1:{port} --api-key subagent-probe"
             f" --cwd {shlex.quote(cwd)} --no-history -- {shlex.quote(prompt)}"
         )
-        env = dict(os.environ)
+        env = isolated_env()
         env["ORCA_HOME"] = home
         env["PATH"] = f"{Path(binary).parent}{os.pathsep}{env.get('PATH','')}"
-        env.pop("DEEPSEEK_API_KEY", None)
         started = time.time()
         try:
             completed = subprocess.run(
@@ -174,7 +174,7 @@ def verdict(case: dict, result: dict, child_requests: int) -> tuple[str, list[st
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-subagent-probe")
     parser.add_argument("--timeout", type=float, default=180.0)
     args = parser.parse_args()

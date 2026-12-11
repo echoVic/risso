@@ -9,6 +9,11 @@ const FORBIDDEN_PUBLIC_CLI_CLAIMS: &[&str] = &[
     "orca context",
     "orca config ",
     "orca skill",
+    "risso sessions",
+    "risso goal",
+    "risso context",
+    "risso config ",
+    "risso skill",
     "--max-cost ",
     "--output ",
     "--approval",
@@ -386,7 +391,7 @@ fn computer_use_docs_cover_the_users_windows() {
         let scope = match locale {
             "en" => [
                 "do not cover your windows",
-                "only for apps Orca has used in this session",
+                "only for apps Risso has used in this session",
                 "Known limits",
             ],
             _ => [

@@ -43,7 +43,7 @@ def run_case(binary_dir: Path, port: int, command: str, trust: bool, timeout: fl
     token = base64.b64encode(command.encode()).decode()
     prompt = f"FIMODE=tool_script FITOOL=cmd FICMD64={token}"
     prefix = (
-        "mkdir -p /tmp/orca-home; /mnt/orca trust add --cwd /work >/dev/null 2>&1; "
+        "mkdir -p /tmp/orca-home; /mnt/risso trust add --cwd /work >/dev/null 2>&1; "
         if trust
         else ""
     )
@@ -51,7 +51,7 @@ def run_case(binary_dir: Path, port: int, command: str, trust: bool, timeout: fl
         "apk add --no-cache bubblewrap >/dev/null 2>&1; "
         "mkdir -p /work /tmp/orca-home; "
         + prefix
-        + "cd /work; /mnt/orca exec --mode auto-edit --output-format jsonl --no-history -- "
+        + "cd /work; /mnt/risso exec --mode auto-edit --output-format jsonl --no-history -- "
         + f"'{prompt}'"
     )
     result = subprocess.run(
@@ -104,7 +104,7 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=240.0)
     args = parser.parse_args()
     binary_dir = Path(args.binary).resolve()
-    if not (binary_dir / "orca").exists():
+    if not (binary_dir / "risso").exists():
         print(f"binary not found under {binary_dir}", file=sys.stderr)
         return 2
 

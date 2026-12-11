@@ -475,11 +475,11 @@ const TUI_ENTRYPOINT_SOURCE_ANCHORS = new Map([
       ],
       [
         "crates/orca-tui/src/hosted_submission.rs",
-        /if\s+cfg\.desktop_notifications\s*\{\s*let\s+_\s*=\s*orca_runtime::notify::notify\("Orca",\s*"Task completed"\)/,
+        /if\s+cfg\.desktop_notifications\s*\{\s*let\s+_\s*=\s*orca_runtime::notify::notify\("Risso",\s*"Task completed"\)/,
       ],
       [
         "crates/orca-tui/src/hosted_workflow.rs",
-        /if\s+cfg\.desktop_notifications\s*\{\s*let\s+_\s*=\s*orca_runtime::notify::notify\("Orca",\s*"Workflow launched"\)/,
+        /if\s+cfg\.desktop_notifications\s*\{\s*let\s+_\s*=\s*orca_runtime::notify::notify\("Risso",\s*"Workflow launched"\)/,
       ],
     ]),
   ],
@@ -1121,6 +1121,12 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
   ["crates/orca-tui/src/rewind_actions.rs:handle_rewind_key:user_action.route", 1],
   ["crates/orca-tui/src/surfaces/rewind.rs:request_preview:user_action.route", 1],
   ["crates/orca-tui/src/surfaces/rewind.rs:request_list_when_idle:user_action.route", 1],
+  ["crates/orca-tui/src/console/terminal.rs:tick:user_action.route", 1],
+  ["crates/orca-tui/src/action_dispatcher.rs:enqueue_action:user_action.route", 1],
+  ["crates/orca-tui/src/composer_image_actions.rs:begin_image_paste:user_action.route", 1],
+  ["crates/orca-tui/src/queued_input_actions.rs:dispatch_follow_up:user_action.route", 1],
+  ["crates/orca-tui/src/queued_input_actions.rs:restore_latest_queued_message:user_action.route", 1],
+  ["crates/orca-tui/src/renderer_input_router.rs:route:user_action.route", 1],
   ["crates/orca-tui/src/hosted_controller.rs:hosted_tui_controller_loop:thread.tool_result_images", 1],
   ["crates/orca-tui/src/action_dispatcher.rs:route_action:controller.control", 3],
   ["crates/orca-tui/src/action_dispatcher.rs:drop:controller.control", 1],
@@ -1271,6 +1277,7 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ["crates/orca-tui/src/console/review/render.rs:render_diff:diff.hunk_rows.clear", 1],
   ["crates/orca-tui/src/console/review/render.rs:render_diff:line.spans.insert", 1],
   ["crates/orca-tui/src/console/review/git.rs:numstat:stats.insert", 1],
+  ["crates/orca-tui/src/console/terminal.rs:append:self.raw.clear", 1],
   ["crates/orca-tui/src/runtime_event_actions.rs:restore_conversation_draft:state.conversation_drafts.insert", 1],
   ["crates/orca-tui/src/runtime_event_actions.rs:restore_conversation_draft:state.atomic_skill_tokens.clear", 1],
   ["crates/orca-tui/src/session_catalog.rs:rebuild_child_index:self.children.clear", 1],
@@ -1980,11 +1987,11 @@ function invariantRegistry() {
       },
     ],
     [
-      "closed_inventory.current_tui_user_actions has exactly 60 unique variants matching UserAction at baseline",
+      "closed_inventory.current_tui_user_actions has exactly 62 unique variants matching UserAction at baseline",
         (manifest) => {
         assertCondition(
-          manifest.closed_inventory.current_tui_user_actions.length === 60,
-          "current_tui_user_actions must contain 60 variants",
+          manifest.closed_inventory.current_tui_user_actions.length === 62,
+          "current_tui_user_actions must contain 62 variants",
         );
         assertUnique(
           manifest.closed_inventory.current_tui_user_actions,
@@ -4398,7 +4405,10 @@ function scanTuiMutationSurface({ repoRoot, sourceOverrides, sourcePaths: suppli
       }
     }
     const actionAliases = userActionAliases(source);
-    for (const match of source.matchAll(/\.\s*send\s*\(/g)) {
+    // `try_send` routes a UserAction just as `send` does. Only a `try_send`
+    // whose argument is plainly a UserAction is recorded; one the scan can't
+    // resolve (a dispatcher forwarding queued actions) stays out, as before.
+    for (const match of source.matchAll(/\.\s*(try_)?send\s*\(/g)) {
       const receiver = receiverExpressionBefore(source, match.index);
       const functionInfo = containingFunction(source, match.index, relativePath);
       const flow = simpleFlowVariables(source, functionInfo, match.index, actionAliases);
@@ -4406,7 +4416,7 @@ function scanTuiMutationSurface({ repoRoot, sourceOverrides, sourcePaths: suppli
       const argument = firstCallArgument(source, openParenthesis);
       if (userActionExpressionState(argument, flow.variables, actionAliases)) {
         recordSite(functionInfo.name, "user_action.route");
-      } else if (possibleUserActionSender(receiver, flow.userActionSenders)) {
+      } else if (!match[1] && possibleUserActionSender(receiver, flow.userActionSenders)) {
         const key = `${relativePath}:${functionInfo.name}:${receiver.replace(/\s/g, "")}.send`;
         unresolvedUserActionSendSites.set(
           key,

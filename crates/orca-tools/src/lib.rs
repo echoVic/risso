@@ -735,7 +735,7 @@ mod tests {
                 .error
                 .as_deref()
                 .unwrap()
-                .contains("workspace path changed while Orca was running")
+                .contains("workspace path changed while Risso was running")
         );
         fs::remove_dir(cwd).unwrap();
     }
@@ -838,7 +838,7 @@ mod tests {
         assert_eq!(
             read_workspace_notes(&accepted).error.as_deref().unwrap(),
             format!(
-                "workspace path changed while Orca was running: {}",
+                "workspace path changed while Risso was running: {}",
                 accepted.display()
             )
         );

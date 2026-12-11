@@ -1,23 +1,34 @@
-//! The one place that decides where Orca keeps its own files.
+//! The one place that decides where Risso keeps its own files.
 //!
-//! The Orca home holds configuration, folder trust, credentials, sessions,
-//! task sessions, goals, memory and caches. It is `ORCA_HOME` when that is
-//! set and `~/.orca` otherwise; project-local files never influence it.
-//! Everything that reads or writes under it resolves the path with
-//! [`orca_home`].
+//! The home holds configuration, folder trust, credentials, sessions, task
+//! sessions, goals, memory and caches. [`orca_home`] uses the per-thread
+//! override first, then `RISSO_HOME`, then `ORCA_HOME`. By default it uses
+//! `~/.risso` when it carries a Risso home marker, `~/.orca` while it is a
+//! real directory otherwise, and `~/.risso` for a fresh account. An external
+//! `~/.orca` symlink also counts unless it is the compatibility link to
+//! `~/.risso`. Project-local
+//! files never influence it.
 //!
-//! Test builds never touch the real `~/.orca`. When no override and no
-//! `ORCA_HOME` names a home, [`orca_home`] returns a temporary directory that
-//! is private to the process; these live in `<temp dir>/orca-th`, so
-//! one `rm -rf` clears what test runs leave behind, and each process that
-//! creates one there removes those last changed more than a day ago. A test
-//! build is this crate's own `cfg(test)`, or any build that enables the
-//! `test-utils` feature while cargo or nextest is running it (see
-//! `test_utils_default_home`). Other crates enable the feature through a
-//! dev-dependency, so release builds keep the `~/.orca` default.
+//! When there is no override or environment setting, test runs use a
+//! process-private temporary home. These homes live in `<temp dir>/orca-th`,
+//! and each process that creates one there removes those last changed more
+//! than a day ago. This applies in this crate's own `cfg(test)` and in builds
+//! with `test-utils` while running under cargo or nextest.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use orca_platform::fs::{AtomicWritePolicy, atomic_write_private};
+
+/// The marker written into a home created by Risso.
+pub const HOME_MARKER_FILE: &str = ".risso-home";
+/// The marker written after an Orca home has been migrated.
+pub const MARKER_FILE: &str = "migrated-from-orca.json";
+
+/// The environment variable that names the Risso home. `ORCA_HOME` is still
+/// read when it is unset.
+pub const RISSO_HOME_ENV: &str = "RISSO_HOME";
 
 /// The environment variable that names the Orca home.
 pub const ORCA_HOME_ENV: &str = "ORCA_HOME";
@@ -56,27 +67,110 @@ pub fn current_orca_home_override() -> Option<PathBuf> {
         .or_else(current_test_orca_home)
 }
 
-/// Resolve the user-owned Orca home without creating it: the per-thread
-/// override when one is installed, else `ORCA_HOME`, else `~/.orca`. In a test
-/// build the last step is the process's temporary home instead.
+/// Resolve the user-owned home without creating it. Use the per-thread
+/// override, the environment, then the account default. Test runs use the
+/// process's temporary home as their fallback.
 pub fn orca_home() -> Option<PathBuf> {
     current_orca_home_override()
         .or_else(home_from_environment)
         .or_else(default_orca_home)
 }
 
-/// `ORCA_HOME`, unless it is unset or blank: a blank value would name the
-/// working directory, which project files control.
-fn home_from_environment() -> Option<PathBuf> {
-    let value = std::env::var_os(ORCA_HOME_ENV)?;
-    if value.to_str().is_some_and(|text| text.trim().is_empty()) {
-        return None;
-    }
-    Some(PathBuf::from(value))
+/// Resolve the explicit home override. A set, blank `RISSO_HOME` wins over
+/// `ORCA_HOME` and means that no override is active.
+pub fn home_override_with(
+    get: impl Fn(&str) -> Option<OsString>,
+) -> Option<(&'static str, PathBuf)> {
+    let (name, value) = get(RISSO_HOME_ENV)
+        .map(|value| (RISSO_HOME_ENV, value))
+        .or_else(|| get(ORCA_HOME_ENV).map(|value| (ORCA_HOME_ENV, value)))?;
+    value
+        .to_str()
+        .is_none_or(|text| !text.trim().is_empty())
+        .then(|| (name, PathBuf::from(value)))
 }
 
+fn home_from_environment() -> Option<PathBuf> {
+    home_override_with(|name| std::env::var_os(name)).map(|(_, path)| path)
+}
+
+/// Resolve the default home. A Risso marker is required before `~/.risso`
+/// takes precedence. A symlinked `~/.risso` counts when its target is a
+/// marked directory. `~/.orca` counts when it resolves to a directory, except
+/// for the compatibility link that resolves to the selected Risso home.
+pub fn default_home_in(account_home: &Path) -> PathBuf {
+    let current = account_home.join(crate::brand::HOME_DIR_NAME);
+    let legacy = account_home.join(crate::brand::LEGACY_HOME_DIR_NAME);
+    if is_risso_home(&current) {
+        current
+    } else if is_external_legacy_home(&legacy, &current) {
+        legacy
+    } else {
+        current
+    }
+}
+
+/// Whether `~/.orca` is a user-owned home link rather than Risso's
+/// compatibility link. Broken links and links to files do not count.
+pub fn is_external_legacy_home(legacy: &Path, current: &Path) -> bool {
+    let Ok(metadata) = legacy.symlink_metadata() else {
+        return false;
+    };
+    if metadata.file_type().is_symlink() {
+        let Ok(target) = legacy.canonicalize() else {
+            return false;
+        };
+        let Ok(current_target) = current.canonicalize() else {
+            return target.is_dir();
+        };
+        return target.is_dir() && target != current_target;
+    }
+    metadata.is_dir()
+}
+
+/// Whether a path is a marked Risso home. Broken links and files do not count.
+pub fn is_risso_home(path: &Path) -> bool {
+    path.is_dir() && (path.join(HOME_MARKER_FILE).is_file() || path.join(MARKER_FILE).is_file())
+}
+
+/// Claim a fresh default home for Risso. This is intentionally idempotent.
+pub fn claim_startup_home() -> std::io::Result<()> {
+    #[cfg(any(test, feature = "test-utils"))]
+    if cfg!(test) || std::env::var_os(CARGO_MANIFEST_DIR_ENV).is_some() {
+        return Ok(());
+    }
+    if current_orca_home_override().is_none()
+        && let Some(account) = dirs::home_dir()
+    {
+        claim_default_home_in(&account, |name| std::env::var_os(name))?;
+    }
+    Ok(())
+}
+
+fn claim_default_home_in(
+    account_home: &Path,
+    env: impl Fn(&str) -> Option<OsString>,
+) -> std::io::Result<bool> {
+    if home_override_with(env).is_some() {
+        return Ok(false);
+    }
+    let home = account_home.join(crate::brand::HOME_DIR_NAME);
+    if default_home_in(account_home) != home || is_risso_home(&home) {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(&home)?;
+    atomic_write_private(
+        &home.join(HOME_MARKER_FILE),
+        b"",
+        AtomicWritePolicy::ReplaceDestination,
+    )
+    .map_err(std::io::Error::other)?;
+    Ok(true)
+}
+
+#[cfg(not(any(test, feature = "test-utils")))]
 fn user_default_home() -> Option<PathBuf> {
-    dirs::home_dir().map(|home| home.join(".orca"))
+    dirs::home_dir().map(|account| default_home_in(&account))
 }
 
 /// Resolve the user-level `.agents` directory for skill discovery. Test runs use
@@ -106,7 +200,7 @@ fn default_orca_home() -> Option<PathBuf> {
 
 #[cfg(all(feature = "test-utils", not(test)))]
 fn default_orca_home() -> Option<PathBuf> {
-    test_utils_default_home()
+    test_utils_default_home(dirs::home_dir().as_deref())
 }
 
 /// Set by cargo and nextest for every test process they launch, and inherited
@@ -114,23 +208,52 @@ fn default_orca_home() -> Option<PathBuf> {
 #[cfg(any(test, feature = "test-utils"))]
 const CARGO_MANIFEST_DIR_ENV: &str = "CARGO_MANIFEST_DIR";
 
+/// Clears an inherited `RISSO_HOME` for an in-process test that temporarily
+/// sets `ORCA_HOME`, restoring the caller's environment when dropped.
+#[cfg(any(test, feature = "test-utils"))]
+#[doc(hidden)]
+pub struct TestRissoHomeGuard {
+    original: Option<std::ffi::OsString>,
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl TestRissoHomeGuard {
+    pub fn clear() -> Self {
+        let original = std::env::var_os(RISSO_HOME_ENV);
+        unsafe { std::env::remove_var(RISSO_HOME_ENV) };
+        Self { original }
+    }
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+impl Drop for TestRissoHomeGuard {
+    fn drop(&mut self) {
+        unsafe {
+            match self.original.take() {
+                Some(value) => std::env::set_var(RISSO_HOME_ENV, value),
+                None => std::env::remove_var(RISSO_HOME_ENV),
+            }
+        }
+    }
+}
+
 /// What a `test-utils` build falls back to when nothing names a home: the
 /// process's temporary home, but only while cargo or nextest is running it.
 ///
 /// Dev-dependencies switch the feature on, so the `orca` binary that the
 /// integration tests run carries the fallback and stays in `target/` after
 /// `cargo test`. Whoever starts that binary from a terminal must still get the
-/// real `~/.orca`: a fresh temporary home on every run would hide their
+/// account default: a fresh temporary home on every run would hide their
 /// config, API key and first-run acknowledgement. `CARGO_MANIFEST_DIR` marks a
 /// test run (it reaches the test processes and the `orca` they spawn) and is
 /// absent in a terminal. This only resolves a path in the user's home; it
 /// creates and writes nothing there.
 #[cfg(any(test, feature = "test-utils"))]
-fn test_utils_default_home() -> Option<PathBuf> {
+fn test_utils_default_home(account_home: Option<&Path>) -> Option<PathBuf> {
     if std::env::var_os(CARGO_MANIFEST_DIR_ENV).is_some() {
         Some(adopt_process_temp_home())
     } else {
-        user_default_home()
+        account_home.map(default_home_in)
     }
 }
 
@@ -274,12 +397,13 @@ mod tests {
     use std::ffi::OsString;
     use std::sync::MutexGuard;
 
-    /// Holds the environment lock and puts `ORCA_HOME`, `CARGO_MANIFEST_DIR`
+    /// Holds the environment lock and puts `RISSO_HOME`, `ORCA_HOME`, `CARGO_MANIFEST_DIR`
     /// and this thread's overrides back the way they were, even when the test
     /// panics.
     struct HomeScope {
         _lock: MutexGuard<'static, ()>,
         original_home: Option<OsString>,
+        original_risso_home: Option<OsString>,
         original_manifest_dir: Option<OsString>,
     }
 
@@ -288,11 +412,14 @@ mod tests {
             let lock = ENV_LOCK
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            Self {
+            let scope = Self {
                 _lock: lock,
                 original_home: std::env::var_os(ORCA_HOME_ENV),
+                original_risso_home: std::env::var_os(RISSO_HOME_ENV),
                 original_manifest_dir: std::env::var_os(CARGO_MANIFEST_DIR_ENV),
-            }
+            };
+            scope.set_risso_env(None);
+            scope
         }
 
         fn set_env(&self, value: &str) {
@@ -301,6 +428,10 @@ mod tests {
 
         fn remove_env(&self) {
             unsafe { std::env::remove_var(ORCA_HOME_ENV) };
+        }
+
+        fn set_risso_env(&self, value: Option<&str>) {
+            restore(RISSO_HOME_ENV, value.map(OsString::from));
         }
 
         fn set_manifest_dir(&self, value: &str) {
@@ -317,6 +448,7 @@ mod tests {
             install_test_orca_home(None);
             install_host_orca_home(None);
             restore(ORCA_HOME_ENV, self.original_home.take());
+            restore(RISSO_HOME_ENV, self.original_risso_home.take());
             restore(CARGO_MANIFEST_DIR_ENV, self.original_manifest_dir.take());
         }
     }
@@ -355,6 +487,157 @@ mod tests {
             Some(first.into_os_string()),
             "child processes inherit the same home"
         );
+    }
+
+    #[test]
+    fn default_home_resolver_matrix() {
+        let risso_shapes = [
+            "absent",
+            "empty",
+            "stray",
+            MARKER_FILE,
+            HOME_MARKER_FILE,
+            "file",
+        ];
+        #[cfg(not(unix))]
+        let legacy_shapes = ["absent", "directory"];
+        #[cfg(unix)]
+        let legacy_shapes = ["absent", "directory", "link", "broken"];
+        #[cfg(unix)]
+        let risso_shapes = risso_shapes.into_iter().chain(["link"]);
+        for current in risso_shapes {
+            for &old in &legacy_shapes {
+                let account = tempfile::tempdir().unwrap();
+                #[cfg(unix)]
+                let external = tempfile::tempdir().unwrap();
+                let risso = account.path().join(".risso");
+                let orca = account.path().join(".orca");
+                match current {
+                    "absent" => {}
+                    "file" => std::fs::write(&risso, b"file").unwrap(),
+                    #[cfg(unix)]
+                    "link" => {
+                        let target = account.path().join("marked");
+                        std::fs::create_dir(&target).unwrap();
+                        std::fs::write(target.join(HOME_MARKER_FILE), b"").unwrap();
+                        fixture_link(&target, &risso);
+                    }
+                    _ => {
+                        std::fs::create_dir(&risso).unwrap();
+                        if current != "empty" {
+                            std::fs::write(risso.join(current), b"").unwrap();
+                        }
+                    }
+                }
+                match old {
+                    "directory" => std::fs::create_dir(&orca).unwrap(),
+                    #[cfg(unix)]
+                    "link" => fixture_link(external.path(), &orca),
+                    #[cfg(unix)]
+                    "broken" => fixture_link(Path::new("missing-legacy-target"), &orca),
+                    _ => {}
+                }
+                let expected = if ["directory", "link"].contains(&old)
+                    && ![MARKER_FILE, HOME_MARKER_FILE, "link"].contains(&current)
+                {
+                    orca
+                } else {
+                    risso
+                };
+                assert_eq!(default_home_in(account.path()), expected, "{current}/{old}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn fixture_link(target: &Path, path: &Path) {
+        std::os::unix::fs::symlink(target, path).unwrap();
+    }
+
+    #[test]
+    fn claim_is_private_idempotent_and_skips_explicit_or_legacy_homes() {
+        let account = tempfile::tempdir().unwrap();
+        let risso = account.path().join(".risso");
+        for variable in [RISSO_HOME_ENV, ORCA_HOME_ENV] {
+            assert!(
+                !claim_default_home_in(account.path(), |name| (name == variable)
+                    .then(|| "separate".into()))
+                .unwrap()
+            );
+            assert!(!risso.exists());
+        }
+        assert!(claim_default_home_in(account.path(), |_| None).unwrap());
+        assert!(risso.join(HOME_MARKER_FILE).is_file());
+        assert!(!claim_default_home_in(account.path(), |_| None).unwrap());
+
+        let account = tempfile::tempdir().unwrap();
+        let risso = account.path().join(".risso");
+        let orca = account.path().join(".orca");
+        std::fs::create_dir(&orca).unwrap();
+        assert!(!claim_default_home_in(account.path(), |_| None).unwrap());
+        assert!(!risso.exists());
+        std::fs::create_dir(&risso).unwrap();
+        std::fs::write(risso.join("config.toml"), b"# stray").unwrap();
+        assert!(!claim_default_home_in(account.path(), |_| None).unwrap());
+        assert!(!risso.join(HOME_MARKER_FILE).exists());
+        assert_eq!(default_home_in(account.path()), orca);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_legacy_links_are_homes_but_compatibility_links_are_not() {
+        let account = tempfile::tempdir().unwrap();
+        let current = account.path().join(".risso");
+        let legacy = account.path().join(".orca");
+        let external = tempfile::tempdir().unwrap();
+        std::fs::create_dir(&current).unwrap();
+        std::os::unix::fs::symlink(external.path(), &legacy).unwrap();
+        assert_eq!(default_home_in(account.path()), legacy);
+        assert!(!claim_default_home_in(account.path(), |_| None).unwrap());
+        assert!(!current.join(HOME_MARKER_FILE).exists());
+
+        std::fs::write(current.join(HOME_MARKER_FILE), b"").unwrap();
+        std::fs::remove_file(&legacy).unwrap();
+        std::os::unix::fs::symlink(".risso", &legacy).unwrap();
+        assert_eq!(default_home_in(account.path()), current);
+
+        std::fs::remove_file(&legacy).unwrap();
+        std::os::unix::fs::symlink("missing", &legacy).unwrap();
+        assert_eq!(default_home_in(account.path()), current);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn claimed_marker_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let account = tempfile::tempdir().unwrap();
+        assert!(claim_default_home_in(account.path(), |_| None).unwrap());
+        let mode = std::fs::metadata(account.path().join(".risso/.risso-home"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn risso_home_wins_over_orca_home() {
+        let scope = HomeScope::new();
+        scope.set_env("/b");
+        scope.set_risso_env(Some("/a"));
+        assert_eq!(home_from_environment(), Some(PathBuf::from("/a")));
+        install_test_orca_home(Some(PathBuf::from("/override")));
+        assert_eq!(orca_home(), Some(PathBuf::from("/override")));
+        scope.set_risso_env(None);
+        assert_eq!(home_from_environment(), Some(PathBuf::from("/b")));
+        install_test_orca_home(None);
+        scope.set_env("/x");
+        for blank in ["", "  "] {
+            scope.set_risso_env(Some(blank));
+            assert_eq!(home_from_environment(), None);
+            assert_eq!(orca_home(), default_orca_home());
+        }
     }
 
     #[test]
@@ -399,12 +682,25 @@ mod tests {
         scope.remove_env();
         scope.remove_manifest_dir();
 
-        // Resolving the path is all this does: the user's real home is never
-        // created or written, and nothing is exported to child processes.
+        let account = tempfile::tempdir().unwrap();
         assert_eq!(
-            test_utils_default_home(),
-            dirs::home_dir().map(|home| home.join(".orca")),
-            "a test-utils binary run from a terminal keeps ~/.orca"
+            test_utils_default_home(Some(account.path())),
+            Some(account.path().join(".risso"))
+        );
+        std::fs::create_dir(account.path().join(".orca")).unwrap();
+        assert_eq!(
+            test_utils_default_home(Some(account.path())),
+            Some(account.path().join(".orca"))
+        );
+        std::fs::create_dir(account.path().join(".risso")).unwrap();
+        assert_eq!(
+            test_utils_default_home(Some(account.path())),
+            Some(account.path().join(".orca"))
+        );
+        std::fs::write(account.path().join(".risso").join(HOME_MARKER_FILE), b"").unwrap();
+        assert_eq!(
+            test_utils_default_home(Some(account.path())),
+            Some(account.path().join(".risso"))
         );
         assert_eq!(std::env::var_os(ORCA_HOME_ENV), None);
     }
@@ -415,7 +711,7 @@ mod tests {
         scope.remove_env();
         scope.set_manifest_dir("/somewhere/crates/orca-core");
 
-        let home = test_utils_default_home().expect("a test run always has a home");
+        let home = test_utils_default_home(None).expect("a test run always has a home");
 
         assert_eq!(home, process_temp_home());
         assert_eq!(std::env::var_os(ORCA_HOME_ENV), Some(home.into_os_string()));
@@ -502,7 +798,7 @@ mod tests {
             std::fs::write(directory.join("content"), b"").expect("its content");
         }
         std::fs::write(&file, b"").expect("a file");
-        std::os::unix::fs::symlink(&target, &link).expect("a link");
+        fixture_link(&target, &link);
         for directory in [&stale, &unrelated, &target] {
             last_changed(directory, 25 * HOURS);
         }

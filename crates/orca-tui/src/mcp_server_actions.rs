@@ -20,7 +20,7 @@ use crate::prestart_mcp::McpServers;
 use crate::protocol::{TuiEvent, UserAction};
 use crate::surface_projection::{McpCatalogView, McpServerStatusView};
 
-const NO_CONFIG_DIR: &str = "could not resolve the Orca configuration directory";
+const NO_CONFIG_DIR: &str = "could not resolve the Risso configuration directory";
 
 /// Why there is nothing to reconnect: no thread, and no MCP servers that
 /// started with the TUI, as while a thread is taking them over.
@@ -521,7 +521,7 @@ mod tests {
         assert_eq!(
             notices_among(event_rx.try_iter()),
             [
-                "failed to log out of MCP server linear: could not resolve the Orca configuration directory"
+                "failed to log out of MCP server linear: could not resolve the Risso configuration directory"
             ]
         );
         assert_eq!(
@@ -536,7 +536,7 @@ mod tests {
                 None,
                 &event_tx,
             ),
-            Err("could not resolve the Orca configuration directory".to_string())
+            Err("could not resolve the Risso configuration directory".to_string())
         );
     }
 

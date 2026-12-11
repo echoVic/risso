@@ -259,7 +259,7 @@ impl ThreadActor {
             pending.finalize_intent_id.clone(),
             &terminal_batch,
         ) {
-            eprintln!("orca: typed surface admission repair terminal retry failed: {error:?}");
+            eprintln!("risso: typed surface admission repair terminal retry failed: {error:?}");
             let finalize_intent_id = pending.finalize_intent_id.clone();
             let terminal_commit_id = pending.terminal_commit_id.clone();
             let repair = surface::RetryFinalizationToken::new(
@@ -429,7 +429,7 @@ impl ThreadActor {
     pub(super) fn mirror_surface_task_ownership(pending: &PendingSurfaceTaskOwnership) {
         let Some(task) = pending.task_registry.get(pending.task_id.as_str()) else {
             eprintln!(
-                "orca: durable task ownership could not find legacy task {}",
+                "risso: durable task ownership could not find legacy task {}",
                 pending.task_id.as_str()
             );
             return;
@@ -447,7 +447,9 @@ impl ThreadActor {
             _ => Ok(()),
         };
         if let Err(error) = result {
-            eprintln!("orca: durable task ownership outpaced legacy registry persistence: {error}");
+            eprintln!(
+                "risso: durable task ownership outpaced legacy registry persistence: {error}"
+            );
         }
     }
 
@@ -4725,7 +4727,7 @@ impl ThreadActor {
         if !admitted {
             match last_error {
                 Some(error) => {
-                    eprintln!("orca: typed surface admission commit failed: {error:?}");
+                    eprintln!("risso: typed surface admission commit failed: {error:?}");
                     if matches!(error, surface::SurfaceCommitError::Ledger(_)) {
                         let goal = match (goal_mutation.as_ref(), goal_commit_authority.as_ref()) {
                             (Some((runtime, mutation)), Some((goal_fence, receipt_digest))) => {
@@ -4802,7 +4804,7 @@ impl ThreadActor {
             .coordinator
             .commit_generation_batch(fence.clone(), &started_batch)
         {
-            eprintln!("orca: typed surface start commit failed: {error:?}");
+            eprintln!("risso: typed surface start commit failed: {error:?}");
             if let Err(repair_error) = self.repair_surface_admission_failure(
                 &fence,
                 "typed surface generation start commit failed",
@@ -4857,7 +4859,7 @@ impl ThreadActor {
             .coordinator
             .commit_generation_batch(fence.clone(), &resolved_batch)
         {
-            eprintln!("orca: typed surface input resolution commit failed: {error:?}");
+            eprintln!("risso: typed surface input resolution commit failed: {error:?}");
             if let Err(repair_error) = self.repair_surface_admission_failure(
                 &fence,
                 "typed surface input resolution commit failed",
@@ -4922,7 +4924,7 @@ impl ThreadActor {
             .coordinator
             .commit_generation_batch(fence.clone(), &loop_started_batch)
         {
-            eprintln!("orca: typed surface agent-loop start commit failed: {error:?}");
+            eprintln!("risso: typed surface agent-loop start commit failed: {error:?}");
             if let Some((registry, task_id)) = &main_session_task {
                 let _ = registry.fail(
                     task_id,
@@ -5127,7 +5129,7 @@ impl ThreadActor {
             }
         };
         if let Err(error) = start_result {
-            eprintln!("orca: typed surface runtime start failed: {error}");
+            eprintln!("risso: typed surface runtime start failed: {error}");
             if let Some((registry, task_id)) = &main_session_task {
                 let _ = registry.fail(
                     task_id,
@@ -5285,7 +5287,7 @@ impl ThreadActor {
                 &stop_and_finalization_batch,
             )
         {
-            eprintln!("orca: typed surface admission repair failed: {error:?}");
+            eprintln!("risso: typed surface admission repair failed: {error:?}");
             self.resident_surface
                 .commit
                 .prepare_admission_repair(PendingSurfaceAdmissionRepair {
@@ -5336,7 +5338,7 @@ impl ThreadActor {
             finalize_intent_id.clone(),
             &terminal_batch,
         ) {
-            eprintln!("orca: typed surface admission repair terminal failed: {error:?}");
+            eprintln!("risso: typed surface admission repair terminal failed: {error:?}");
             let repair = surface::RetryFinalizationToken::new(
                 original_request_id,
                 snapshot.thread.thread_id.clone(),
@@ -5490,7 +5492,9 @@ impl ThreadActor {
                     .commit_resume_abort_batch(fence.clone(), &batch)
                     .map(|_| ())
                     .map_err(|error| {
-                        eprintln!("orca: {message}: typed surface resume repair failed: {error:?}");
+                        eprintln!(
+                            "risso: {message}: typed surface resume repair failed: {error:?}"
+                        );
                         surface::SurfaceClientCommandError::RuntimeUnavailable
                     })
             })
@@ -6132,6 +6136,7 @@ impl ThreadActor {
             runtime_usage,
             completed_turn,
             Some(prepared),
+            None,
         ) {
             Ok(Some(_)) => {
                 if let Some(fence) = active.surface_operation.as_ref() {
@@ -6175,6 +6180,7 @@ impl ThreadActor {
         runtime_usage: UsageTotals,
         completed_turn: Option<CompletedTurnOutcome>,
         goal_finalization: Option<PreparedGoalSurfaceFinalization>,
+        goal_verification: Option<GoalVerifierOutput>,
     ) -> Result<Option<surface::OperationTerminalAtCursor>, RuntimeHostError> {
         let surface_usage = surface_usage_totals(runtime_usage);
         let fence = active.surface_operation.clone().ok_or_else(|| {
@@ -6583,6 +6589,7 @@ impl ThreadActor {
                     terminal: terminal.clone(),
                     surface_usage,
                     completed_turn: completed_turn.clone(),
+                    goal_verification,
                     active_workflow,
                     last_model_response,
                     config: active.config.clone(),
@@ -7172,6 +7179,7 @@ impl ThreadActor {
         active: ActiveOperation,
         mut result: OperationTaskResult,
         runtime_usage: UsageTotals,
+        goal_verification: Option<GoalVerifierOutput>,
     ) -> Result<(), RuntimeHostError> {
         let writer_error = result.writer.finish_generation(true).err();
         let (outcome, completed_turn) = if let Some(error) = writer_error {
@@ -7232,8 +7240,14 @@ impl ThreadActor {
                 }
             }
         };
-        match self.finish_surface_operation(&active, &outcome, runtime_usage, completed_turn, None)
-        {
+        match self.finish_surface_operation(
+            &active,
+            &outcome,
+            runtime_usage,
+            completed_turn,
+            None,
+            goal_verification,
+        ) {
             Ok(Some(_)) => {}
             Ok(None) => {
                 self.active = Some(active);
@@ -7283,7 +7297,12 @@ impl ThreadActor {
             completed_turn,
         )?
         else {
-            return self.finish_surface_goal_without_continuation(active, result, runtime_usage);
+            return self.finish_surface_goal_without_continuation(
+                active,
+                result,
+                runtime_usage,
+                None,
+            );
         };
         if self.goal_controller.is_blocking() {
             self.fail_surface_goal_continuation(
@@ -7386,10 +7405,13 @@ impl ThreadActor {
                     }
                 }
             }
-            Ok(GoalSurfaceContinuationWorkerResult::NoContinuation) => {
-                if let Err(error) =
-                    self.finish_surface_goal_without_continuation(active, result, runtime_usage)
-                {
+            Ok(GoalSurfaceContinuationWorkerResult::NoContinuation(verification)) => {
+                if let Err(error) = self.finish_surface_goal_without_continuation(
+                    active,
+                    result,
+                    runtime_usage,
+                    verification,
+                ) {
                     self.operation_recovery.terminal_blocked = Some(error.to_string());
                 }
             }
@@ -7664,7 +7686,7 @@ impl ThreadActor {
             .coordinator
             .commit_actor_batch(&resume_batch)
         {
-            eprintln!("orca: typed surface resume reservation commit failed: {error:?}");
+            eprintln!("risso: typed surface resume reservation commit failed: {error:?}");
             let _ = self
                 .repair_surface_resume_failure(&fence, "typed surface resume reservation failed");
             return Err(surface::SurfaceClientCommandError::RuntimeUnavailable);
@@ -7694,7 +7716,7 @@ impl ThreadActor {
             .coordinator
             .commit_generation_batch(fence.clone(), &started_batch)
         {
-            eprintln!("orca: typed surface resume Started commit failed: {error:?}");
+            eprintln!("risso: typed surface resume Started commit failed: {error:?}");
             if self
                 .repair_surface_resume_failure(&fence, "typed surface resume Started commit failed")
                 .is_err()
@@ -7743,7 +7765,7 @@ impl ThreadActor {
                 .coordinator
                 .commit_generation_batch(fence.clone(), &resolved_batch)
             {
-                eprintln!("orca: typed surface resume input commit failed: {error:?}");
+                eprintln!("risso: typed surface resume input commit failed: {error:?}");
                 if self
                     .repair_surface_resume_failure(
                         &fence,
@@ -7789,7 +7811,7 @@ impl ThreadActor {
             .coordinator
             .commit_generation_batch(fence.clone(), &loop_started_batch)
         {
-            eprintln!("orca: typed surface resume loop commit failed: {error:?}");
+            eprintln!("risso: typed surface resume loop commit failed: {error:?}");
             if self
                 .repair_surface_resume_failure(&fence, "typed surface resume loop failed")
                 .is_err()

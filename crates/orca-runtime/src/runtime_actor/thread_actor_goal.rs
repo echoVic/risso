@@ -550,11 +550,11 @@ impl ThreadActor {
         ) {
             Ok(true) => {}
             Ok(false) => eprintln!(
-                "orca: durable Goal outbox deferred exact acknowledgement for {}",
+                "risso: durable Goal outbox deferred exact acknowledgement for {}",
                 mutation.receipt.store_commit_id
             ),
             Err(error) => eprintln!(
-                "orca: durable Goal outbox acknowledgement will retry from recovery: {error}"
+                "risso: durable Goal outbox acknowledgement will retry from recovery: {error}"
             ),
         }
     }
@@ -672,7 +672,7 @@ impl ThreadActor {
                     legacy_completion: Some(active.completion.clone()),
                     legacy_terminal: Some(legacy_terminal),
                 });
-                eprintln!("orca: typed Goal recovery terminal commit failed: {error:?}");
+                eprintln!("risso: typed Goal recovery terminal commit failed: {error:?}");
                 return Ok(());
             }
             self.cache_surface_terminal(value);

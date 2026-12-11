@@ -69,7 +69,7 @@ pub(crate) fn make_textarea_with_returned_text<'a>(
     textarea
 }
 
-const COMPOSER_PLACEHOLDER: &str = "Message Orca…  / commands · @ files · $ skills";
+const COMPOSER_PLACEHOLDER: &str = "Message Risso…  / commands · @ files · $ skills";
 pub(crate) const DRAFT_CLEARED_HINT: &str = "Draft cleared · ↑ brings it back";
 pub(crate) const NOTHING_TO_BACKTRACK_HINT: &str = "Nothing earlier to go back to.";
 
@@ -111,7 +111,13 @@ pub(crate) fn textarea_cursor_byte_index(textarea: &TextArea) -> usize {
 /// `TextArea::input` for the composer. Left, Right, Up and Down, and their
 /// Ctrl+B, Ctrl+F, Ctrl+P and Ctrl+N forms, with or without Shift, move
 /// through `move_composer_cursor`.
-pub(crate) fn composer_input(textarea: &mut TextArea, input: Input) -> bool {
+pub(crate) fn composer_input(textarea: &mut TextArea, mut input: Input) -> bool {
+    if input.ctrl
+        && !input.alt
+        && let Key::Char(character) = input.key
+    {
+        input.key = Key::Char(character.to_ascii_lowercase());
+    }
     let movement = match (input.key, input.ctrl, input.alt) {
         (Key::Right, false, false) | (Key::Char('f'), true, false) => CursorMove::Forward,
         (Key::Left, false, false) | (Key::Char('b'), true, false) => CursorMove::Back,

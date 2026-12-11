@@ -58,7 +58,7 @@ impl TurnWindows {
         if start.is_none() {
             *start = Some(service.snapshot_windows().map_err(|error| {
                 format!(
-                    "Orca could not list the open windows, so it cannot tell which are the user's ({error}); try again"
+                    "Risso could not list the open windows, so it cannot tell which are the user's ({error}); try again"
                 )
             })?);
         }

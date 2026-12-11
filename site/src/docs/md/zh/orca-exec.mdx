@@ -1,19 +1,19 @@
-# orca exec
+# risso exec
 
-orca exec 用于执行一个非交互任务，是脚本和 CI 的公开入口。需要在任务运行时检查完整对话时，应使用交互式 TUI。
+risso exec 用于执行一个非交互任务，是脚本和 CI 的公开入口。需要在任务运行时检查完整对话时，应使用交互式 TUI。
 
 ## 语法
 
 ~~~text
-orca exec [OPTIONS] [PROMPT]...
-orca exec [OPTIONS] resume [SESSION_ID] [PROMPT]...
+risso exec [OPTIONS] [PROMPT]...
+risso exec [OPTIONS] resume [SESSION_ID] [PROMPT]...
 ~~~
 
 提示词是位置参数。传入 - 时从标准输入读取提示词。
 
 ~~~bash
-orca exec "修复解析器失败的测试" --verifier "cargo test -p parser"
-printf '%s\n' "总结已修改的文件" | orca exec -
+risso exec "修复解析器失败的测试" --verifier "cargo test -p parser"
+printf '%s\n' "总结已修改的文件" | risso exec -
 ~~~
 
 ## 执行参数
@@ -37,39 +37,39 @@ printf '%s\n' "总结已修改的文件" | orca exec -
 ~~~bash
 set -o pipefail
 
-orca exec \
+risso exec \
   --cwd "$GITHUB_WORKSPACE" \
   --mode auto-edit \
   --max-turns 20 \
   --max-cost-usd 3 \
   --verifier "npm test" \
   "修复失败的测试" \
-  > orca-events.txt
+  > risso-events.txt
 ~~~
 
 需要结构化事件时，选择 JSONL 并由 shell 重定向标准输出：
 
 ~~~bash
-orca exec \
+risso exec \
   --output-format jsonl \
   --save-history \
   --verifier "cargo test" \
   "修复回归" \
-  > orca-events.jsonl
+  > risso-events.jsonl
 ~~~
 
 自动化应使用进程退出状态和验证器输出作为门槛。已公开的退出码为 0（成功）、1（失败）、2（验证失败）、3（需要批准或被拒绝）、4（预算耗尽）、5（受阻）和 130（已取消）。具体约定见 `docs/harness-contract.md` 的 “Exit Codes” 部分。继续使用 `--verifier` 检查任务结果。
 
-运行受阻（退出码 5）时，`report_blocker` 可以附带一个回答后便能继续工作的问题。记录了历史的会话可用 `orca exec resume <session-id> "<你的回答>"` 继续，回答会作为恢复运行的提示词。JSONL 运行需加 `--save-history`，才能在 `session.completed` 中取得可恢复的 `session_id`；问题位于 `payload.terminal.blocked.blocker.question`。
+运行受阻（退出码 5）时，`report_blocker` 可以附带一个回答后便能继续工作的问题。记录了历史的会话可用 `risso exec resume <session-id> "<你的回答>"` 继续，回答会作为恢复运行的提示词。JSONL 运行需加 `--save-history`，才能在 `session.completed` 中取得 `resume.session_id` 和 `resume.command`。恢复命令是 `risso exec resume`，通过 `orca` 启动时则是 `orca exec resume`。Harness 应按返回值执行命令，并将会话 ID 和回答作为单独的参数传入。文本提示 `To continue this session, run: …` 也沿用启动时的命令名。问题位于 `payload.terminal.blocked.blocker.question`。
 
 ## 中止运行
 
-orca exec 一启动就接管 SIGINT 和 SIGTERM，在任何 MCP 服务器或任务命令启动之前就已生效。收到其中一个信号后，它停止任务命令和 MCP 服务器，写入本次运行的终止记录，然后退出：SIGINT 的退出码是 130，SIGTERM 是 143。JSONL 输出的最后一个事件就是终止记录，即 status 为 cancelled 的 session.completed。
+risso exec 一启动就接管 SIGINT 和 SIGTERM，在任何 MCP 服务器或任务命令启动之前就已生效。收到其中一个信号后，它停止任务命令和 MCP 服务器，写入本次运行的终止记录，然后退出：SIGINT 的退出码是 130，SIGTERM 是 143。JSONL 输出的最后一个事件就是终止记录，即 status 为 cancelled 的 session.completed。
 
 第一个信号之后半秒之内到达的任何信号，都算作同一个：向整个进程组发信号的包装脚本或任务调度器可能把它送达两次。此后再收到信号，它会立即退出。收尾超过 10 秒时，它不再等待，直接退出。Windows 上，控制台的 Ctrl+C 按同样方式处理，退出码为 130；任务调度器用来停止进程组的 Ctrl+Break，以及注销和关机，按 SIGTERM 处理，退出码为 143。
 
 ## 相关页面
 
-- [恢复无头运行](orca-exec-resume.md)
-- [消费 JSONL 输出](jsonl-output.md)
-- [CLI 参考](cli-reference.md)
+- [恢复无头运行](#orca-exec-resume)
+- [消费 JSONL 输出](#jsonl-output)
+- [CLI 参考](#cli-reference)

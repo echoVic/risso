@@ -10,7 +10,7 @@ directly: start a ticking service with `lifetime=workspace`, end the session, an
 whether the service is still alive and still writing afterwards.
 
 Usage:
-    python3 scripts/eval/workspace_lifetime_probe.py [--binary target/release/orca]
+    python3 scripts/eval/workspace_lifetime_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 # 40 one-second ticks: long enough to observe after the session ends.
 SERVICE = "i=0; while [ $i -lt 40 ]; do echo tick-$i >> {marker}; i=$((i+1)); sleep 1; done; echo finished"
@@ -48,9 +49,8 @@ def tick_count(marker: Path) -> int:
 def run_case(binary: str, port: int, lifetime: str | None) -> dict:
     work = tempfile.mkdtemp()
     marker = Path(work) / "ticks"
-    env = dict(os.environ)
+    env = isolated_env()
     env["ORCA_HOME"] = tempfile.mkdtemp()
-    env.pop("DEEPSEEK_API_KEY", None)
     command = SERVICE.format(marker=marker)
     tokens = [
         "FIMODE=tool_script",
@@ -96,7 +96,7 @@ def run_case(binary: str, port: int, lifetime: str | None) -> dict:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
     if not Path(binary).exists():

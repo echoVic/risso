@@ -49,14 +49,14 @@ pub(crate) fn handle_transcript_search_key(key: KeyEvent, state: &mut AppState) 
             state.search_previous();
         }
         KeyCode::Enter => state.search_next(),
-        KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Char('g' | 'G') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             if key.modifiers.contains(KeyModifiers::SHIFT) {
                 state.search_previous();
             } else {
                 state.search_next();
             }
         }
-        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             state.transcript.search.clear_query();
             state.refresh_transcript_search();
         }
@@ -531,13 +531,13 @@ mod tests {
         );
         assert_eq!(state.transcript.search.active_ordinal(), first);
         handle_transcript_search_key(
-            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('G'), KeyModifiers::CONTROL),
             &mut state,
         );
         assert_ne!(state.transcript.search.active_ordinal(), first);
         handle_transcript_search_key(
             KeyEvent::new(
-                KeyCode::Char('g'),
+                KeyCode::Char('G'),
                 KeyModifiers::CONTROL | KeyModifiers::SHIFT,
             ),
             &mut state,
@@ -546,6 +546,39 @@ mod tests {
 
         handle_transcript_search_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &mut state);
         assert!(!state.transcript.search.open);
+    }
+
+    #[test]
+    fn kitty_ctrl_g_uses_shift_to_search_backward() {
+        for (bytes, backward) in [
+            (b"\x1b[103:71;6u".as_slice(), true),
+            (b"\x1b[103;5u", false),
+            (b"\x1b[103;69u", false),
+            (b"\x1b[103:71;70u", true),
+        ] {
+            let mut state = state_with_search_matches();
+            state.replace_transcript_search_query("a");
+            state.refresh_transcript_search();
+            let search = &state.transcript.search;
+            let count = search.match_count();
+            assert!(
+                count > 2,
+                "search needs distinct forward and backward matches"
+            );
+            let start = search.active_index().unwrap();
+            let expected = (start + if backward { count - 1 } else { 1 }) % count;
+
+            let key = crate::input_adapter::decode_key(bytes);
+            assert_eq!(
+                handle_transcript_search_key(key, &mut state),
+                SearchKeyFlow::Handled
+            );
+            assert_eq!(
+                state.transcript.search.active_index(),
+                Some(expected),
+                "kitty Ctrl+G took the wrong direction for {key:?}"
+            );
+        }
     }
 
     #[test]
@@ -2049,9 +2082,7 @@ where
         }
         if layer.is_none()
             && (crate::console::actions::escape_column(state)
-                || crate::console::preview::close_saved_agent(state)
-                || (crate::console::overview::shell_output_open(state)
-                    && crate::console::overview::close_shell_output(state)))
+                || crate::console::preview::close_saved_agent(state))
         {
             vim_state.cancel_pending_command();
             return Ok(KeyEventFlow::Continue);

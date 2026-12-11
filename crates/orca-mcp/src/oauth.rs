@@ -670,14 +670,14 @@ fn register(
     })?;
     let failed = |why: String| {
         format!(
-            "failed to register Orca with the authorization server of MCP server '{name}': {why}"
+            "failed to register Risso with the authorization server of MCP server '{name}': {why}"
         )
     };
     let response = client
         .post(endpoint)
         .header(ACCEPT, "application/json")
         .json(&json!({
-            "client_name": "Orca",
+            "client_name": "Risso",
             "redirect_uris": [redirect_uri],
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],
@@ -1012,7 +1012,7 @@ fn answer_callback(
         respond(
             &mut stream,
             "400 Bad Request",
-            "This is not the login Orca is waiting for. Finish the login Orca opened most recently.",
+            "This is not the login Risso is waiting for. Finish the login Risso opened most recently.",
         );
         return None;
     }
@@ -1033,7 +1033,7 @@ fn answer_callback(
         Err(_) => respond(
             &mut stream,
             "400 Bad Request",
-            "Login failed. Return to Orca to see why.",
+            "Login failed. Return to Risso to see why.",
         ),
     }
     Some(outcome)
@@ -1102,7 +1102,7 @@ fn read_request_line(
 /// Answers with a short page, and closes the connection.
 fn respond(stream: &mut TcpStream, status: &str, message: &str) {
     let body =
-        format!("<!doctype html><meta charset=\"utf-8\"><title>Orca</title><p>{message}</p>\n");
+        format!("<!doctype html><meta charset=\"utf-8\"><title>Risso</title><p>{message}</p>\n");
     let _ = write!(
         stream,
         "HTTP/1.1 {status}\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -1169,7 +1169,7 @@ mod tests {
         assert_eq!(
             registration.json(),
             json!({
-                "client_name": "Orca",
+                "client_name": "Risso",
                 "redirect_uris": [redirect_uri],
                 "grant_types": ["authorization_code", "refresh_token"],
                 "response_types": ["code"],
@@ -1406,11 +1406,11 @@ mod tests {
         let (browser, pages) = browser_with_a_stray_callback();
 
         login(&server.config("docs"), options(&credentials, browser))
-            .expect("the callback with the state Orca sent logs in");
+            .expect("the callback with the state Risso sent logs in");
 
         let stray = pages.recv_timeout(FIXTURE_WAIT).expect("the stray page");
         assert!(
-            stray.contains("This is not the login Orca is waiting for"),
+            stray.contains("This is not the login Risso is waiting for"),
             "{stray}"
         );
         let right = pages.recv_timeout(FIXTURE_WAIT).expect("the login page");

@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use crossbeam_channel::Sender;
 use orca_core::task_types::{BackgroundTaskSummary, TaskStatus, TaskType};
 use orca_runtime::history::SessionSummary;
+use orca_runtime::terminal_view::{TerminalTaskState, TerminalTaskView};
 use ratatui::{
     Frame,
     layout::{Position, Rect},
@@ -39,12 +40,6 @@ pub(crate) struct OverviewState {
     background_collapsed: bool,
     background_expanded: bool,
     hits: Vec<(Rect, RowId)>,
-    pub(crate) shell_output: Option<ShellOutput>,
-}
-
-pub(crate) struct ShellOutput {
-    id: String,
-    pub(crate) scroll: super::details::DetailsScroll,
 }
 
 enum Row<'a> {
@@ -53,7 +48,31 @@ enum Row<'a> {
     LiveAgent(&'a BackgroundTaskSummary),
     SavedAgent(&'a SessionSummary),
     Task(&'a BackgroundTaskSummary),
+    /// A background command of main's that the task list has not settled.
+    Terminal(&'a TerminalTaskView),
     ToggleBackgroundLimit(bool),
+}
+
+/// An entry of the Background tasks section.
+enum Background<'a> {
+    Task(&'a BackgroundTaskSummary),
+    Terminal(&'a TerminalTaskView),
+}
+
+impl Background<'_> {
+    fn id(&self) -> &str {
+        match self {
+            Self::Task(task) => &task.id,
+            Self::Terminal(task) => &task.task_id,
+        }
+    }
+
+    fn started_at_ms(&self) -> i64 {
+        match self {
+            Self::Task(task) => task.created_at_ms,
+            Self::Terminal(task) => task.started_at_ms,
+        }
+    }
 }
 
 impl Row<'_> {
@@ -66,6 +85,7 @@ impl Row<'_> {
                 RowId::SavedAgent(session_catalog_identity(summary).to_owned())
             }
             Self::Task(task) => RowId::Task(task.id.clone()),
+            Self::Terminal(task) => RowId::Task(task.task_id.clone()),
             Self::ToggleBackgroundLimit(_) => RowId::ToggleBackgroundLimit,
         }
     }
@@ -150,13 +170,23 @@ fn rows(state: &AppState) -> Vec<Row<'_>> {
         _ => None,
     });
     // Main-conversation shell commands live alongside the task workspace's list.
-    let shell = state.command_tasks().iter().filter(|_| {
-        previewed_id.is_none()
-            && (child_open.is_some() || state.conversation_target().task_id().is_none())
-    });
-    let mut background: Vec<_> = background.chain(shell).collect();
+    let main_view = previewed_id.is_none()
+        && (child_open.is_some() || state.conversation_target().task_id().is_none());
+    let shell = state.command_tasks().iter().filter(|_| main_view);
+    let mut background: Vec<_> = background.chain(shell).map(Background::Task).collect();
+    // Running commands reach the task list only when they end; until then
+    // the drawer's list has them.
+    if main_view {
+        let settled: HashSet<String> = background.iter().map(|task| task.id().to_owned()).collect();
+        background.extend(
+            super::terminal::listed(state)
+                .iter()
+                .filter(|task| !settled.contains(&task.task_id))
+                .map(Background::Terminal),
+        );
+    }
     background.sort_by(|left, right| {
-        (left.created_at_ms, &left.id).cmp(&(right.created_at_ms, &right.id))
+        (left.started_at_ms(), left.id()).cmp(&(right.started_at_ms(), right.id()))
     });
     if !background.is_empty() {
         let collapsed = console.overview.background_collapsed;
@@ -172,7 +202,10 @@ fn rows(state: &AppState) -> Vec<Row<'_>> {
             if !expanded {
                 background.truncate(BACKGROUND_LIMIT);
             }
-            rows.extend(background.into_iter().map(Row::Task));
+            rows.extend(background.into_iter().map(|entry| match entry {
+                Background::Task(task) => Row::Task(task),
+                Background::Terminal(task) => Row::Terminal(task),
+            }));
             if count > BACKGROUND_LIMIT {
                 rows.push(Row::ToggleBackgroundLimit(expanded));
             }
@@ -187,6 +220,44 @@ pub(crate) fn task_status(status: TaskStatus) -> &'static str {
     } else {
         crate::ui::task_status_label(status)
     }
+}
+
+/// The task status a background command's state reads as.
+pub(crate) fn terminal_status(state: &TerminalTaskState) -> TaskStatus {
+    match state {
+        TerminalTaskState::Running => TaskStatus::Running,
+        TerminalTaskState::Exited { code: Some(0) } => TaskStatus::Completed,
+        TerminalTaskState::Exited { .. }
+        | TerminalTaskState::Failed { .. }
+        | TerminalTaskState::TimedOut => TaskStatus::Failed,
+        TerminalTaskState::Stopped => TaskStatus::Stopped,
+    }
+}
+
+/// How a background command's state reads: `running`, `done`, `exit 2`,
+/// `failed`, `stopped` or `timed out`.
+pub(crate) fn terminal_state_label(state: &TerminalTaskState) -> String {
+    match state {
+        TerminalTaskState::Running => "running".into(),
+        TerminalTaskState::Exited { code: Some(0) } => "done".into(),
+        TerminalTaskState::Exited { code: Some(code) }
+        | TerminalTaskState::Failed { code: Some(code) } => format!("exit {code}"),
+        TerminalTaskState::Exited { code: None } | TerminalTaskState::Failed { code: None } => {
+            "failed".into()
+        }
+        TerminalTaskState::Stopped => "stopped".into(),
+        TerminalTaskState::TimedOut => "timed out".into(),
+    }
+}
+
+fn terminal_line(task: &TerminalTaskView, width: u16) -> String {
+    let suffix = format!("{HINT_SEPARATOR}{}", terminal_state_label(&task.state));
+    let width = usize::from(width).saturating_sub(6 + suffix.width());
+    let name = crate::command_surface::single_line(&task.description);
+    format!(
+        "  {}{suffix}",
+        chrome::truncate_renderer_width(&name, width)
+    )
 }
 
 fn task_name(task: &BackgroundTaskSummary) -> &str {
@@ -257,6 +328,12 @@ pub(crate) fn render(frame: &mut Frame, area: Rect, state: &mut AppState, theme:
                     theme.task_status_style(task.status),
                 ));
                 task_line(task, area.width, child_open == Some(task.id.as_str()))
+            }
+            Row::Terminal(task) => {
+                marker = Some(chrome::surface_item_marker(
+                    theme.task_status_style(terminal_status(&task.state)),
+                ));
+                terminal_line(task, area.width)
             }
             Row::SavedAgent(summary) => {
                 format!("  {}", crate::command_surface::single_line(&summary.title))
@@ -337,11 +414,9 @@ fn activate(state: &mut AppState, id: RowId, action_tx: &Sender<UserAction>) {
         Row::SavedAgent(summary) => Some(summary.clone()),
         _ => None,
     };
-    let shell = matches!(row, Row::Task(task) if task.task_type == TaskType::Shell);
+    let shell = matches!(row, Row::Task(task) if task.task_type == TaskType::Shell)
+        || matches!(row, Row::Terminal(_));
     let console = state.console.as_mut().unwrap();
-    if !shell {
-        console.overview.shell_output = None;
-    }
     console.overview.selected = Some(id.clone());
     match id {
         RowId::Detail(tab) => {
@@ -369,10 +444,7 @@ fn activate(state: &mut AppState, id: RowId, action_tx: &Sender<UserAction>) {
         RowId::Task(id) => {
             console.focus = ConsoleFocus::Center;
             if shell {
-                console.overview.shell_output = Some(ShellOutput {
-                    id,
-                    scroll: Default::default(),
-                });
+                super::terminal::open_and_focus(state, &id);
             } else {
                 state.show_agents();
                 preview::close_saved_agent(state);
@@ -426,96 +498,6 @@ pub(crate) fn child_header_hit(state: &AppState, position: Position) -> bool {
                 .child_header_area
                 .is_some_and(|area| area.contains(position))
         })
-}
-
-pub(crate) fn shell_output_open(state: &AppState) -> bool {
-    state.console_layout() != super::ConsoleLayout::Off
-        && state
-            .console
-            .as_ref()
-            .unwrap()
-            .overview
-            .shell_output
-            .is_some()
-}
-
-pub(crate) fn close_shell_output(state: &mut AppState) -> bool {
-    state
-        .console
-        .as_mut()
-        .is_some_and(|console| console.overview.shell_output.take().is_some())
-}
-
-pub(crate) fn render_shell_output(
-    frame: &mut Frame,
-    area: Rect,
-    state: &mut AppState,
-    theme: &Theme,
-) {
-    state.viewport.stack_area = Some(area);
-    let id = state
-        .console
-        .as_ref()
-        .unwrap()
-        .overview
-        .shell_output
-        .as_ref()
-        .unwrap()
-        .id
-        .as_str();
-    let task = state.command_tasks().iter().find(|task| task.id == id);
-    let title = task.map_or(id, task_name);
-    let heading = format!("← Main · {}", crate::command_surface::single_line(title));
-    frame.render_widget(
-        chrome::preview_banner(theme, &heading, area.width),
-        Rect { height: 1, ..area },
-    );
-    let body = Rect {
-        y: area.y + 1,
-        height: area.height.saturating_sub(1),
-        ..area
-    };
-    let message =
-        state
-            .transcript
-            .messages
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, message)| {
-                state
-                    .command_row_task(index)
-                    .is_some_and(|(task_id, _)| task_id == id)
-                    .then_some(message)
-            });
-    let lines = if let Some(message) = message {
-        crate::ui::build_lines_for_message_after(
-            None,
-            message,
-            theme,
-            usize::from(body.width),
-            state.tick,
-            true,
-            None,
-        )
-    } else {
-        vec![chrome::group_line(theme, "No command output yet.")]
-    };
-    let output = state
-        .console
-        .as_mut()
-        .unwrap()
-        .overview
-        .shell_output
-        .as_mut()
-        .unwrap();
-    let offset = output.scroll.fit(lines.len(), body.height);
-    let visible = lines
-        .into_iter()
-        .skip(offset)
-        .take(usize::from(body.height))
-        .collect::<Vec<_>>();
-    frame.render_widget(ratatui::widgets::Paragraph::new(visible), body);
 }
 
 #[cfg(test)]

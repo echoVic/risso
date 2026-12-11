@@ -17,32 +17,32 @@ import {
   type SeoEntry
 } from "./shared";
 
-const npmCommand = "npm install -g @blade-ai/orca";
-const curlCommand = "curl -fsSL https://orcaagent.dev/install.sh | sh";
+const npmCommand = "npm i -g @blade-ai/risso";
+const curlCommand = "curl -fsSL https://rissoagent.dev/install.sh | sh";
 const powershellCommand =
-  "& ([scriptblock]::Create((irm https://orcaagent.dev/install.ps1))) -SetupSandbox";
+  "& ([scriptblock]::Create((irm https://rissoagent.dev/install.ps1))) -SetupSandbox";
 
 const canonicalUrl = `${canonicalOrigin}/`;
 
 const seoCopy = {
   en: {
-    title: "Orca Agent - DeepSeek-native terminal coding agent",
+    title: "Risso Agent - DeepSeek-native terminal coding agent",
     description:
-      "Orca Agent is a DeepSeek-native local terminal coding agent for long-context coding, multi-turn tool use, prefix-cache friendly prompts, persistent goals, resumable history, and approval-aware automation.",
-    ogTitle: "Orca Agent - DeepSeek-native terminal coding agent",
+      "Risso Agent, formerly Orca Agent, is a DeepSeek-native local terminal coding agent for long-context coding, multi-turn tool use, prefix-cache friendly prompts, persistent goals, resumable history, and approval-aware automation.",
+    ogTitle: "Risso Agent - DeepSeek-native terminal coding agent",
     ogDescription:
-      "Orca Agent runs DeepSeek-native coding work locally with long context, multi-turn tools, prefix-cache friendly prompts, persistent goals, resumable history, and verifier-gated automation.",
-    imageAlt: "Orca Agent terminal coding agent product preview",
+      "Risso Agent runs DeepSeek-native coding work locally with long context, multi-turn tools, prefix-cache friendly prompts, persistent goals, resumable history, and verifier-gated automation.",
+    imageAlt: "Risso Agent terminal coding agent product preview",
     locale: "en_US",
   },
   zh: {
-    title: "Orca Agent - DeepSeek 原生终端代码智能体",
+    title: "Risso Agent - DeepSeek 原生终端代码智能体",
     description:
-      "Orca Agent 是 DeepSeek 原生的本地终端代码智能体，支持长上下文编码、多轮工具调用、前缀缓存友好提示词、持久 goal、可恢复历史和审批可控自动化。",
-    ogTitle: "Orca Agent - DeepSeek 原生终端代码智能体",
+      "Risso Agent（原名 Orca Agent）是 DeepSeek 原生的本地终端代码智能体，支持长上下文编码、多轮工具调用、前缀缓存友好提示词、持久 goal、可恢复历史和审批可控自动化。",
+    ogTitle: "Risso Agent - DeepSeek 原生终端代码智能体",
     ogDescription:
-      "Orca Agent 在本地终端运行 DeepSeek 原生代码任务，覆盖长上下文、多轮工具、前缀缓存友好提示词、持久 goal、可恢复历史和 verifier 校验自动化。",
-    imageAlt: "Orca Agent 终端代码智能体产品预览",
+      "Risso Agent 在本地终端运行 DeepSeek 原生代码任务，覆盖长上下文、多轮工具、前缀缓存友好提示词、持久 goal、可恢复历史和 verifier 校验自动化。",
+    imageAlt: "Risso Agent 终端代码智能体产品预览",
     locale: "zh_CN",
   },
 } as const;
@@ -51,10 +51,10 @@ const copy = {
   en: {
     langName: "English",
     aria: {
-      home: "Orca Agent home",
+      home: "Risso Agent home",
       nav: "Main navigation",
       language: "Language",
-      tui: "Orca Agent TUI preview",
+      tui: "Risso Agent TUI preview",
       commands: "Command examples",
       install: "Install commands",
     },
@@ -71,11 +71,14 @@ const copy = {
     },
     hero: {
       pill: `${releaseVersion} · Rust-native`,
-      titlePrefix: "Orca Agent —",
+      titlePrefix: "Risso Agent —",
       titleHighlight: "DeepSeek-native",
       titleSuffix: "terminal coding agent",
+      formerName: "Formerly Orca. Existing installs move over on first launch; see ",
+      migrationLabel: "Migrating from Orca",
+      migrationHref: "/docs/#quickstart/migrating-from-orca",
       subtitle:
-        "Orca is a local terminal coding agent built around DeepSeek: long-context coding, multi-turn tool use, prefix-cache friendly prompts, resumable history, persistent goals, and approval-aware automation in one Rust binary.",
+        "Risso is a local terminal coding agent built around DeepSeek: long-context coding, multi-turn tool use, prefix-cache friendly prompts, resumable history, persistent goals, and approval-aware automation in one Rust binary.",
       primary: "Get started",
       secondary: "View on GitHub",
       meta: {
@@ -91,7 +94,7 @@ const copy = {
     features: [
       {
         title: "DeepSeek-native",
-        body: "Built around DeepSeek reasoning, max reasoning effort by default, SSE streaming, tool-use semantics, and prefix-cache behavior. One orca exec hands off the task — no context switch.",
+        body: "Built around DeepSeek reasoning, max reasoning effort by default, SSE streaming, tool-use semantics, and prefix-cache behavior. One risso exec hands off the task — no context switch.",
       },
       {
         title: "1M context, self-managed",
@@ -126,21 +129,21 @@ const copy = {
     },
     quickStart: {
       eyebrow: "Quick Start",
-      title: "Install once, then just run orca.",
+      title: "Install once, then just run risso.",
       subtitle:
-        "After installation, start Orca Agent from your terminal. The first run guides you through the DeepSeek API key, then drops you straight into the interactive coding TUI.",
+        "After installation, start Risso Agent from your terminal. The first run guides you through the DeepSeek API key, then drops you straight into the interactive coding TUI.",
       steps: [
         {
           k: "01",
           title: "Install",
           body: "Use npm for the fastest path, or choose the native curl or PowerShell installer below.",
-          code: ["npm install -g @blade-ai/orca"],
+          code: ["npm i -g @blade-ai/risso"],
         },
         {
           k: "02",
-          title: "Run Orca Agent",
-          body: "Launch the TUI. If no API key is configured yet, Orca opens the setup flow and saves it for future sessions.",
-          code: ["orca"],
+          title: "Run Risso Agent",
+          body: "Launch the TUI. If no API key is configured yet, Risso opens the setup flow and saves it for future sessions.",
+          code: ["risso"],
         },
         {
           k: "03",
@@ -171,7 +174,7 @@ const copy = {
       },
       {
         title: "Reusable workflows",
-        body: "Run project or user workflows from .orca/workflows/ when a process deserves a repeatable shape.",
+        body: "Run project or user workflows from .risso/workflows/ when a process deserves a repeatable shape.",
       },
       {
         title: "Approval-aware automation",
@@ -181,12 +184,12 @@ const copy = {
     capabilitiesEyebrow: "Control surface",
     capabilitiesTitle: "Inspect, resume, and gate every turn.",
     capabilitiesSubtitle:
-      "From prompt to tool call to result, Orca keeps coding runs readable, verifiable, and resumable instead of hiding them behind a black box.",
+      "From prompt to tool call to result, Risso keeps coding runs readable, verifiable, and resumable instead of hiding them behind a black box.",
     builtInToolsLabel: "Built-in tools",
     capabilities: [
       {
         title: "Sessions & resume",
-        body: "Local JSONL transcripts under ~/.orca/sessions/, with --resume to continue and --fork to branch a new run.",
+        body: "Local JSONL transcripts under ~/.risso/sessions/, with --resume to continue and --fork to branch a new run.",
       },
       {
         title: "Verifier loop",
@@ -204,7 +207,7 @@ const copy = {
     workflowEyebrow: "Command surface",
     workflowTitle: "One set of verbs across the real dev loop.",
     codeTabs: {
-      exec: "orca exec",
+      exec: "risso exec",
       goal: "Persistent goal",
       history: "Resume",
       config: "Config",
@@ -218,16 +221,16 @@ const copy = {
       goalEdit: "update + reactivate",
       goalPause: "stop auto-continuation",
       goalResume: "continue when idle",
-      goalStored: "  Stored by session id in ~/.orca/goals_1.json — survives restarts.",
+      goalStored: "  Stored by session id in ~/.risso/goals.sqlite3 — survives restarts.",
       historyBrowse: "Resume or branch a saved conversation",
       historyStored:
-        "  Stored under ~/.orca/sessions/YYYY/MM/DD/ for future resume.",
+        "  Stored under ~/.risso/sessions/YYYY/MM/DD/ for future resume.",
       configMainLoop: "main loop v4-pro, aux tasks v4-flash",
       configReasoning: "max reasoning effort",
       configPriority: "Priority: env vars > CLI args > config file > defaults",
     },
     comparison: {
-      eyebrow: "Why teams pick Orca Agent",
+      eyebrow: "Why teams pick Risso Agent",
       title: "A local DeepSeek workflow, not another chat window.",
       columns: [
         {
@@ -247,7 +250,7 @@ const copy = {
           ],
         },
         {
-          title: "Orca Agent",
+          title: "Risso Agent",
           items: [
             "DeepSeek routing, max reasoning effort, and prefix-cache-friendly prompts are first-class.",
             "Persistent goals, workflows, and verifier gates keep long tasks moving.",
@@ -261,12 +264,12 @@ const copy = {
       title: "Answers before you install.",
       items: [
         {
-          q: "Does Orca Agent only work with DeepSeek?",
-          a: "Orca Agent is tuned for DeepSeek V4 and gives the best experience there, but the config can point at an OpenAI-compatible endpoint when your team needs that.",
+          q: "Does Risso Agent only work with DeepSeek?",
+          a: "Risso Agent is tuned for DeepSeek V4 and gives the best experience there, but the config can point at an OpenAI-compatible endpoint when your team needs that.",
         },
         {
           q: "Will my session history be lost?",
-          a: "No. Orca stores local JSONL transcripts under ~/.orca/sessions/ and supports --resume and --fork.",
+          a: "No. Risso stores local JSONL transcripts under ~/.risso/sessions/ and supports --resume and --fork.",
         },
         {
           q: "Can I keep control over edits and shell commands?",
@@ -274,11 +277,11 @@ const copy = {
         },
         {
           q: "What makes persistent goals different from a long prompt?",
-          a: "A /goal survives restarts, auto-continues successful turns, and requires an explicit complete or blocked audit before Orca stops.",
+          a: "A /goal survives restarts, auto-continues successful turns, and requires an explicit complete or blocked audit before Risso stops.",
         },
         {
-          q: "Which platforms does Orca Agent support?",
-          a: "Orca Agent ships native binaries for macOS, Linux, and Windows on arm64 and x64, plus an npm package that wraps the binary.",
+          q: "Which platforms does Risso Agent support?",
+          a: "Risso Agent ships native binaries for macOS, Linux, and Windows on arm64 and x64, plus an npm package that wraps the binary.",
         },
         {
           q: "How does the sandbox protect my machine?",
@@ -289,12 +292,12 @@ const copy = {
           a: "Approval modes decide how tool calls are gated. Suggest mode asks before writes, auto-edit allows edits but still asks for shell and network, and full-auto runs everything within policy. You can also grant a tool once or for the session.",
         },
         {
-          q: "Can Orca Agent use MCP tools?",
-          a: "Yes. Orca Agent supports the Model Context Protocol: add stdio or HTTP servers with orca mcp, and their tools appear in the same approval-aware registry as built-in tools.",
+          q: "Can Risso Agent use MCP tools?",
+          a: "Yes. Risso Agent supports the Model Context Protocol: add stdio or HTTP servers with risso mcp, and their tools appear in the same approval-aware registry as built-in tools.",
         },
         {
-          q: "Is Orca Agent the same as other projects named Orca?",
-          a: "No. Orca Agent is the DeepSeek-native terminal coding agent in this repository, published at orcaagent.dev. The stablyai/orca desktop app, Plotly's orca package, and the GNOME Orca screen reader are unrelated projects.",
+          q: "Is Risso Agent the same as projects that share its former name?",
+          a: "No. Risso Agent, formerly Orca Agent, is the DeepSeek-native terminal coding agent in this repository, published at rissoagent.dev. The stablyai/orca desktop app, Plotly's orca package, and the GNOME Orca screen reader are unrelated projects.",
         },
       ],
     },
@@ -309,7 +312,8 @@ const copy = {
     install: {
       eyebrow: "Install",
       title: "Use npm, or install the native binary directly.",
-      cardLabel: "Install Orca Agent",
+      cardLabel: "Install Risso Agent",
+      migration: "Migrating from Orca",
       methodLabel: "Install method",
       copy: "Copy",
       copied: "✓ Copied",
@@ -333,10 +337,10 @@ const copy = {
   zh: {
     langName: "中文",
     aria: {
-      home: "Orca Agent 首页",
+      home: "Risso Agent 首页",
       nav: "主导航",
       language: "语言",
-      tui: "Orca Agent TUI 预览",
+      tui: "Risso Agent TUI 预览",
       commands: "命令示例",
       install: "安装命令",
     },
@@ -353,11 +357,14 @@ const copy = {
     },
     hero: {
       pill: `${releaseVersion} · Rust 原生`,
-      titlePrefix: "Orca Agent —",
+      titlePrefix: "Risso Agent —",
       titleHighlight: "DeepSeek 原生",
       titleSuffix: "终端编程智能体",
+      formerName: "原名 Orca。升级后首次启动时可迁移已有安装，见",
+      migrationLabel: "从 Orca 迁移",
+      migrationHref: "/docs/#quickstart/从-orca-迁移",
       subtitle:
-        "Orca 是围绕 DeepSeek 构建的本地终端代码智能体：长上下文编码、多轮工具调用、前缀缓存友好提示词、可恢复历史、持久 goal，以及带审批策略的自动化，都内建在一个 Rust 二进制里。",
+        "Risso 是围绕 DeepSeek 构建的本地终端代码智能体：长上下文编码、多轮工具调用、前缀缓存友好提示词、可恢复历史、持久 goal，以及带审批策略的自动化，都内建在一个 Rust 二进制里。",
       primary: "开始使用",
       secondary: "查看 GitHub",
       meta: {
@@ -373,7 +380,7 @@ const copy = {
     features: [
       {
         title: "DeepSeek 原生",
-        body: "围绕 DeepSeek 推理构建，默认启用 max reasoning effort，并适配 SSE 流式输出、工具调用语义和前缀缓存行为。一个 orca exec 就能交付任务，不必切换上下文。",
+        body: "围绕 DeepSeek 推理构建，默认启用 max reasoning effort，并适配 SSE 流式输出、工具调用语义和前缀缓存行为。一个 risso exec 就能交付任务，不必切换上下文。",
       },
       {
         title: "1M 上下文，自主管理",
@@ -408,21 +415,21 @@ const copy = {
     },
     quickStart: {
       eyebrow: "快速上手",
-      title: "安装一次，然后直接运行 orca。",
+      title: "安装一次，然后直接运行 risso。",
       subtitle:
-        "安装后在终端输入 orca。首次运行会引导你配置 DeepSeek API key，然后直接进入交互式终端开始写代码。",
+        "安装后在终端输入 risso。首次运行会引导你配置 DeepSeek API key，然后直接进入交互式终端开始写代码。",
       steps: [
         {
           k: "01",
           title: "安装",
           body: "npm 是最快路径；直接安装原生二进制时，可在下方选择 curl 或 PowerShell。",
-          code: ["npm install -g @blade-ai/orca"],
+          code: ["npm i -g @blade-ai/risso"],
         },
         {
           k: "02",
-          title: "运行 Orca Agent",
-          body: "启动 TUI。如果还没有配置 API key，Orca 会打开初始化引导，并为之后的会话保存配置。",
-          code: ["orca"],
+          title: "运行 Risso Agent",
+          body: "启动 TUI。如果还没有配置 API key，Risso 会打开初始化引导，并为之后的会话保存配置。",
+          code: ["risso"],
         },
         {
           k: "03",
@@ -453,7 +460,7 @@ const copy = {
       },
       {
         title: "复用工作流",
-        body: "把团队流程放进 .orca/workflows/，让重复任务不再每次重新讲一遍。",
+        body: "把团队流程放进 .risso/workflows/，让重复任务不再每次重新讲一遍。",
       },
       {
         title: "可审批自动化",
@@ -463,12 +470,12 @@ const copy = {
     capabilitiesEyebrow: "控制界面",
     capabilitiesTitle: "每一轮都可检查、可恢复、可校验。",
     capabilitiesSubtitle:
-      "从提示词到工具调用再到结果，Orca 让代码任务保持可读、可验证、可恢复，而不是藏在黑箱里。",
+      "从提示词到工具调用再到结果，Risso 让代码任务保持可读、可验证、可恢复，而不是藏在黑箱里。",
     builtInToolsLabel: "内置工具",
     capabilities: [
       {
         title: "会话与恢复",
-        body: "JSONL 会话记录存放在 ~/.orca/sessions/，可用 --resume 继续，也可用 --fork 分支出新的运行。",
+        body: "JSONL 会话记录存放在 ~/.risso/sessions/，可用 --resume 继续，也可用 --fork 分支出新的运行。",
       },
       {
         title: "验证器循环",
@@ -486,7 +493,7 @@ const copy = {
     workflowEyebrow: "命令界面",
     workflowTitle: "用同一套动词覆盖真实开发循环。",
     codeTabs: {
-      exec: "orca exec",
+      exec: "risso exec",
       goal: "持久 goal",
       history: "恢复会话",
       config: "配置",
@@ -500,15 +507,15 @@ const copy = {
       goalEdit: "更新并重新激活",
       goalPause: "停止自动继续",
       goalResume: "空闲时继续",
-      goalStored: "  按 session id 存在 ~/.orca/goals_1.json — 重启后仍保留。",
+      goalStored: "  按 session id 存在 ~/.risso/goals.sqlite3 — 重启后仍保留。",
       historyBrowse: "恢复或分支一个已保存会话",
-      historyStored: "  存放在 ~/.orca/sessions/YYYY/MM/DD/，供后续恢复。",
+      historyStored: "  存放在 ~/.risso/sessions/YYYY/MM/DD/，供后续恢复。",
       configMainLoop: "主循环 v4-pro，辅助任务 v4-flash",
       configReasoning: "max 推理强度",
       configPriority: "优先级：环境变量 > CLI 参数 > 配置文件 > 默认值",
     },
     comparison: {
-      eyebrow: "为什么选择 Orca Agent",
+      eyebrow: "为什么选择 Risso Agent",
       title: "不是再开一个聊天窗口，而是本地 DeepSeek 开发工作流。",
       columns: [
         {
@@ -528,7 +535,7 @@ const copy = {
           ],
         },
         {
-          title: "Orca Agent",
+          title: "Risso Agent",
           items: [
             "DeepSeek 路由、max reasoning effort 和前缀缓存友好提示词是一等能力。",
             "持久 goal、workflow 和 verifier gate 能支撑更长任务。",
@@ -542,12 +549,12 @@ const copy = {
       title: "安装前先把疑虑说清楚。",
       items: [
         {
-          q: "Orca Agent 只能用 DeepSeek 吗？",
-          a: "Orca Agent 针对 DeepSeek V4 做了调优，在 DeepSeek 上体验最好；如果团队需要，也可以把配置指向 OpenAI-compatible endpoint。",
+          q: "Risso Agent 只能用 DeepSeek 吗？",
+          a: "Risso Agent 针对 DeepSeek V4 做了调优，在 DeepSeek 上体验最好；如果团队需要，也可以把配置指向 OpenAI-compatible endpoint。",
         },
         {
           q: "会话历史会不会丢？",
-          a: "不会。Orca 在 ~/.orca/sessions/ 下保存本地 JSONL transcript，并支持 --resume 和 --fork。",
+          a: "不会。Risso 在 ~/.risso/sessions/ 下保存本地 JSONL transcript，并支持 --resume 和 --fork。",
         },
         {
           q: "我能控制文件修改和 shell 命令吗？",
@@ -555,11 +562,11 @@ const copy = {
         },
         {
           q: "持久 goal 和写一个长 prompt 有什么不同？",
-          a: "/goal 会跨重启保留，成功后自动继续，并要求 Orca 明确审计为 complete 或 blocked 后才停止。",
+          a: "/goal 会跨重启保留，成功后自动继续，并要求 Risso 明确审计为 complete 或 blocked 后才停止。",
         },
         {
-          q: "Orca Agent 支持哪些平台？",
-          a: "Orca Agent 提供 macOS、Linux、Windows 的 arm64 / x64 原生二进制，以及一个封装二进制的 npm 包。",
+          q: "Risso Agent 支持哪些平台？",
+          a: "Risso Agent 提供 macOS、Linux、Windows 的 arm64 / x64 原生二进制，以及一个封装二进制的 npm 包。",
         },
         {
           q: "沙箱怎么保护我的电脑？",
@@ -570,12 +577,12 @@ const copy = {
           a: "审批模式决定工具调用的门槛。suggest 模式在写入前询问，auto-edit 允许编辑但仍询问 shell 和网络，full-auto 在策略范围内全自动运行。也可以对单个工具授予一次或整会话权限。",
         },
         {
-          q: "Orca Agent 能用 MCP 工具吗？",
-          a: "可以。Orca Agent 支持 Model Context Protocol：用 orca mcp 添加 stdio 或 HTTP 服务器，它们的工具会和内置工具一样出现在同一个带审批的注册表里。",
+          q: "Risso Agent 能用 MCP 工具吗？",
+          a: "可以。Risso Agent 支持 Model Context Protocol：用 risso mcp 添加 stdio 或 HTTP 服务器，它们的工具会和内置工具一样出现在同一个带审批的注册表里。",
         },
         {
-          q: "Orca Agent 和别的 Orca 项目是同一个吗？",
-          a: "不是。Orca Agent 是本仓库的 DeepSeek 原生终端编程智能体，官网为 orcaagent.dev。stablyai/orca 桌面端、Plotly 的 orca 包和 GNOME Orca 屏幕阅读器都是无关项目。",
+          q: "Risso Agent 和使用其旧名称的项目是同一个吗？",
+          a: "不是。Risso Agent（原名 Orca Agent）是本仓库的 DeepSeek 原生终端编程智能体，官网为 rissoagent.dev。stablyai/orca 桌面端、Plotly 的 orca 包和 GNOME Orca 屏幕阅读器都是无关项目。",
         },
       ],
     },
@@ -590,7 +597,8 @@ const copy = {
     install: {
       eyebrow: "安装",
       title: "使用 npm，或直接安装原生二进制。",
-      cardLabel: "安装 Orca Agent",
+      cardLabel: "安装 Risso Agent",
+      migration: "从 Orca 迁移",
       methodLabel: "安装方式",
       copy: "复制",
       copied: "✓ 已复制",
@@ -728,7 +736,7 @@ const approvalOptions = [
   { key: "1", label: "Allow once", detail: "run it now" },
   { key: "2", label: "Allow this exact call", detail: "remember only this exact call" },
   { key: "3", label: "Allow edit this session", detail: "skip approval for this tool until you quit" },
-  { key: "4", label: "Deny", detail: "ask Orca for another way" },
+  { key: "4", label: "Deny", detail: "ask Risso for another way" },
 ];
 const approvalLabelWidth = Math.max(...approvalOptions.map((option) => option.label.length));
 
@@ -845,16 +853,16 @@ function renderCodeTab(tab: CodeTab, t: (typeof copy)[Locale]) {
       <pre>
         <span className="k-com"># {c.execTask}</span>
         {"\n"}
-        <span className="k-cmd">orca</span> exec <span className="k-str">"fix this test"</span>
+        <span className="k-cmd">risso</span> exec <span className="k-str">"fix this test"</span>
         {"\n\n"}
         <span className="k-com"># {c.execRefactor}</span>
         {"\n"}
-        <span className="k-cmd">orca</span> exec <span className="k-flag">--approval-mode</span>{" "}
+        <span className="k-cmd">risso</span> exec <span className="k-flag">--approval-mode</span>{" "}
         full-auto <span className="k-str">"refactor the auth module"</span>
         {"\n\n"}
         <span className="k-com"># {c.execModel}</span>
         {"\n"}
-        <span className="k-cmd">orca</span> exec <span className="k-flag">--model</span>{" "}
+        <span className="k-cmd">risso</span> exec <span className="k-flag">--model</span>{" "}
         deepseek-v4-pro <span className="k-flag">--verifier</span>{" "}
         <span className="k-str">"cargo test"</span>{" "}
         <span className="k-str">"fix the failing test"</span>
@@ -882,14 +890,14 @@ function renderCodeTab(tab: CodeTab, t: (typeof copy)[Locale]) {
       <pre>
         <span className="k-com"># {c.historyBrowse}</span>
         {"\n"}
-        <span className="k-cmd">orca</span> <span className="k-flag">--resume</span>
+        <span className="k-cmd">risso</span> <span className="k-flag">--resume</span>
         {"\n"}
-        <span className="k-cmd">orca</span> <span className="k-flag">--resume</span> latest
+        <span className="k-cmd">risso</span> <span className="k-flag">--resume</span> latest
         {"\n"}
-        <span className="k-cmd">orca</span> exec <span className="k-flag">--resume</span> latest{" "}
+        <span className="k-cmd">risso</span> exec <span className="k-flag">--resume</span> latest{" "}
         <span className="k-str">"continue the refactor"</span>
         {"\n"}
-        <span className="k-cmd">orca</span> exec <span className="k-flag">--fork</span> latest{" "}
+        <span className="k-cmd">risso</span> exec <span className="k-flag">--fork</span> latest{" "}
         <span className="k-str">"try another approach"</span>
         {"\n"}
         <span className="k-out">{c.historyStored}</span>
@@ -897,7 +905,7 @@ function renderCodeTab(tab: CodeTab, t: (typeof copy)[Locale]) {
     ),
     config: (
       <pre>
-        <span className="k-com"># ~/.orca/config.toml</span>
+        <span className="k-com"># ~/.risso/config.toml</span>
         {"\n"}
         model = <span className="k-str">"auto"</span>{" "}
         <span className="k-com"># {c.configMainLoop}</span>
@@ -1117,7 +1125,7 @@ function App() {
       <header className="nav">
         <a className="brand" href="#top" aria-label={t.aria.home}>
           <img className="brand-mark" src="/orca-icon.svg" alt="" aria-hidden="true" />
-          <span>Orca Agent</span>
+          <span>Risso Agent</span>
         </a>
         <div className="nav-actions">
           <nav aria-label={t.aria.nav}>
@@ -1165,6 +1173,9 @@ function App() {
             {locale === "zh" ? "" : " "}
             {t.hero.titleSuffix}
           </h1>
+          <p className="hero-migration">
+            {t.hero.formerName}<a href={t.hero.migrationHref}>{t.hero.migrationLabel}</a>{locale === "zh" ? "。" : "."}
+          </p>
           <p className="subtitle">{t.hero.subtitle}</p>
 
           <div className="actions">
@@ -1205,7 +1216,7 @@ function App() {
             <span />
             <span />
             <span />
-            <span className="terminal-title">orca · TUI — ~/projects/api</span>
+            <span className="terminal-title">Risso</span>
           </div>
           <div className="tui-body" aria-hidden="true">
             {tuiBlocks.slice(0, tui.visibleCount).map((block, index) =>
@@ -1257,7 +1268,7 @@ function App() {
               {tui.phase === "typing" && tui.typed ? (
                 <span className="input">{tui.typed}</span>
               ) : (
-                <span className="placeholder">Message Orca…&nbsp; / commands · @ files · $ skills</span>
+                <span className="placeholder">Message Risso…&nbsp; / commands · @ files · $ skills</span>
               )}
               <span className="tui-cur" />
             </div>
@@ -1528,7 +1539,8 @@ function App() {
             <a href={links.releases} rel="noreferrer">
               {t.install.releases}
             </a>
-            .
+            .{" "}
+            <a href={t.hero.migrationHref}>{t.install.migration}</a>
           </p>
         </div>
       </section>
@@ -1536,7 +1548,7 @@ function App() {
       <footer>
         <a className="foot-brand" href="#top">
           <img className="brand-mark" src="/orca-icon.svg" alt="" aria-hidden="true" />
-          <span>Orca Agent</span>
+          <span>Risso Agent</span>
         </a>
         <div className="links">
           <a href={links.github} rel="noreferrer">

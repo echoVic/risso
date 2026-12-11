@@ -52,6 +52,7 @@ static ORCA_HOME_TEST_LOCK: Mutex<()> = Mutex::new(());
 /// rest.
 struct OrcaHomeGuard {
     previous: Option<std::ffi::OsString>,
+    _risso_home: orca_core::home::TestRissoHomeGuard,
     _home: Option<tempfile::TempDir>,
     _lock: std::sync::MutexGuard<'static, ()>,
 }
@@ -70,10 +71,12 @@ impl OrcaHomeGuard {
         let lock = ORCA_HOME_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let risso_home = orca_core::home::TestRissoHomeGuard::clear();
         let previous = std::env::var_os("ORCA_HOME");
         unsafe { std::env::set_var("ORCA_HOME", home) };
         Self {
             previous,
+            _risso_home: risso_home,
             _home: None,
             _lock: lock,
         }
@@ -160,6 +163,10 @@ fn explicit_history_disabled_one_shot_starts_an_ephemeral_typed_surface() {
             .env(EPHEMERAL_CONFIG_CHILD_ENV, "1")
             .env(EPHEMERAL_CONFIG_CWD_ENV, cwd.path())
             .env("ORCA_HOME", home.path())
+            .env(test_home_guard::FIXTURE_HOME, home.path())
+            .env_remove("RISSO_HOME")
+            .env_remove("RISSO_INVOKED_AS")
+            .env_remove("RISSO_NPM_BRIDGE")
             .output()
             .expect("run isolated ephemeral runtime test");
         assert!(
@@ -178,10 +185,12 @@ fn explicit_history_disabled_one_shot_starts_an_ephemeral_typed_surface() {
             entries.is_empty(),
             "ephemeral one-shot wrote persistent ORCA_HOME state: {entries:?}"
         );
-        assert!(
-            !directory_tree_has_files(&cwd.path().join(".orca")),
-            "ephemeral one-shot wrote persistent workspace state"
-        );
+        for directory in [".risso", ".orca"] {
+            assert!(
+                !directory_tree_has_files(&cwd.path().join(directory)),
+                "ephemeral one-shot wrote persistent workspace state under {directory}"
+            );
+        }
         return;
     }
 
@@ -944,7 +953,10 @@ fn typed_workflow_launch_untrusted_workspace_preserves_trust_advice() {
         SurfaceMutationErrorCode::UnknownWorkflow
     );
     assert!(error.error().message.as_str().contains("not trusted"));
-    assert!(error.error().message.as_str().contains("orca trust add"));
+    assert!(error.error().message.as_str().contains(&format!(
+        "{} trust add",
+        orca_core::brand::launched_command_name()
+    )));
     assert_eq!(error.error().winning_request_id, None);
     assert_eq!(error.error().current_revision, None);
     WorkflowLaunchFixture::assert_nothing_launched(&before, &fixture.snapshot());
@@ -1641,11 +1653,9 @@ fn cold_owner_takeover_reconciles_crashed_workflow_task_and_operation() {
     )
     .expect("trusted workflow workspace");
     let fixture_output = home.path().join("workflow-crash-fixture.json");
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .arg("--exact")
-        .arg("typed_workflow_crash_fixture")
-        .arg("--nocapture")
-        .env("ORCA_WORKFLOW_CRASH_FIXTURE", "1")
+    let status = workflow_crash_fixture_command()
+        .env("ORCA_HOME", home.path())
+        .env(test_home_guard::FIXTURE_HOME, home.path())
         .env("ORCA_WORKFLOW_CRASH_HOME", home.path())
         .env("ORCA_WORKFLOW_CRASH_CWD", cwd.path())
         .env("ORCA_WORKFLOW_CRASH_OUTPUT", &fixture_output)
@@ -1738,11 +1748,9 @@ fn cold_owner_takeover_settles_workflow_when_task_exists_but_run_state_is_missin
     )
     .expect("trusted workflow workspace");
     let fixture_output = home.path().join("workflow-missing-state-fixture.json");
-    let status = std::process::Command::new(std::env::current_exe().unwrap())
-        .arg("--exact")
-        .arg("typed_workflow_crash_fixture")
-        .arg("--nocapture")
-        .env("ORCA_WORKFLOW_CRASH_FIXTURE", "1")
+    let status = workflow_crash_fixture_command()
+        .env("ORCA_HOME", home.path())
+        .env(test_home_guard::FIXTURE_HOME, home.path())
         .env("ORCA_WORKFLOW_CRASH_HOME", home.path())
         .env("ORCA_WORKFLOW_CRASH_CWD", cwd.path())
         .env("ORCA_WORKFLOW_CRASH_OUTPUT", &fixture_output)
@@ -1858,12 +1866,10 @@ fn cold_owner_takeover_preserves_durable_workflow_success_before_projection() {
         .path()
         .join("workflow-completed-before-projection.json");
     let mut fixture = HeldFixture(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg("typed_workflow_crash_fixture")
-            .arg("--nocapture")
-            .env("ORCA_WORKFLOW_CRASH_FIXTURE", "1")
+        workflow_crash_fixture_command()
             .env("ORCA_WORKFLOW_HOLD_FIXTURE", "1")
+            .env("ORCA_HOME", home.path())
+            .env(test_home_guard::FIXTURE_HOME, home.path())
             .env("ORCA_WORKFLOW_CRASH_HOME", home.path())
             .env("ORCA_WORKFLOW_CRASH_CWD", cwd.path())
             .env("ORCA_WORKFLOW_CRASH_OUTPUT", &fixture_output)
@@ -2003,12 +2009,10 @@ fn workflow_launch_replay_uses_surface_identity_when_activation_store_is_missing
     .expect("trusted workflow workspace");
     let fixture_output = home.path().join("workflow-launch-surface-identity.json");
     let mut fixture = HeldFixture(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg("typed_workflow_crash_fixture")
-            .arg("--nocapture")
-            .env("ORCA_WORKFLOW_CRASH_FIXTURE", "1")
+        workflow_crash_fixture_command()
             .env("ORCA_WORKFLOW_HOLD_FIXTURE", "1")
+            .env("ORCA_HOME", home.path())
+            .env(test_home_guard::FIXTURE_HOME, home.path())
             .env("ORCA_WORKFLOW_CRASH_HOME", home.path())
             .env("ORCA_WORKFLOW_CRASH_CWD", cwd.path())
             .env("ORCA_WORKFLOW_CRASH_OUTPUT", &fixture_output)
@@ -2108,6 +2112,17 @@ fn workflow_launch_replay_uses_surface_identity_when_activation_store_is_missing
     host.shutdown().expect("shutdown takeover host");
 }
 
+fn workflow_crash_fixture_command() -> Command {
+    // Keep the fixture's diagnostics on its explicit stdio. On Windows the
+    // test's original capture handles must not also enter as extra handles.
+    orca_platform::process::clear_current_process_std_handle_inheritance();
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "typed_workflow_crash_fixture", "--nocapture"])
+        .env("ORCA_WORKFLOW_CRASH_FIXTURE", "1");
+    command
+}
+
 #[test]
 fn typed_workflow_crash_fixture() {
     if std::env::var_os("ORCA_WORKFLOW_CRASH_FIXTURE").is_none() {
@@ -2121,6 +2136,7 @@ fn typed_workflow_crash_fixture() {
     let output_path = std::path::PathBuf::from(
         std::env::var_os("ORCA_WORKFLOW_CRASH_OUTPUT").expect("fixture output"),
     );
+    let _risso_home = orca_core::home::TestRissoHomeGuard::clear();
     unsafe { std::env::set_var("ORCA_HOME", &home) };
     let mut config = test_config(cwd);
     config.approval_mode = ApprovalMode::FullAuto;
@@ -2202,8 +2218,8 @@ impl Drop for HeldFixture {
 
 /// Leave a child of this process between fork and exec, as the owner's own
 /// launch of the workflow host can be at the moment the owner is killed. Until
-/// it execs, that child shares every descriptor of this process, including the
-/// lock behind the surface owner lease (issue #119). Returns once it exists.
+/// it execs, that child holds the lock behind the surface owner lease
+/// (issue #119). Its stdout and stderr are separate from the test capture.
 #[cfg(unix)]
 fn leave_a_child_between_fork_and_exec() {
     use std::io::Read;
@@ -2212,6 +2228,9 @@ fn leave_a_child_between_fork_and_exec() {
 
     let (mut forked, signal) = std::io::pipe().expect("fork signal pipe");
     let mut child = Command::new("true");
+    child
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
     // SAFETY: write and sleep are async-signal-safe, and the pipe stays open
     // in the forked child until it execs.
     unsafe {
@@ -2324,3 +2343,6 @@ fn directory_tree_has_files(path: &std::path::Path) -> bool {
         path.is_file() || (path.is_dir() && directory_tree_has_files(&path))
     })
 }
+
+#[path = "../src/test_home_guard.rs"]
+mod test_home_guard;

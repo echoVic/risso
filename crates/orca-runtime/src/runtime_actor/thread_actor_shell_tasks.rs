@@ -163,7 +163,7 @@ impl ThreadActor {
                     pending.failed_commits = pending.failed_commits.saturating_add(1);
                     if pending.failed_commits >= SHELL_TASK_END_COMMIT_ATTEMPTS {
                         let message = format!(
-                            "orca: dropped how command task {} ended: its commit failed {} times, \
+                            "risso: dropped how command task {} ended: its commit failed {} times, \
                              the last because of {failure}",
                             pending.end.task_id, pending.failed_commits
                         );

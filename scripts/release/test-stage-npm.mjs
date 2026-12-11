@@ -2,7 +2,7 @@
 
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -14,14 +14,14 @@ if (!VERSION) {
 }
 
 const TARGETS = [
-  ["orca-darwin-arm64", "aarch64-apple-darwin", "darwin-arm64"],
-  ["orca-darwin-x64", "x86_64-apple-darwin", "darwin-x64"],
-  ["orca-linux-arm64", "aarch64-unknown-linux-gnu", "linux-arm64"],
-  ["orca-linux-x64", "x86_64-unknown-linux-gnu", "linux-x64"],
-  ["orca-win32-arm64", "aarch64-pc-windows-msvc", "win32-arm64", "orca.exe", "zip", ["orca-windows-runner.exe", "orca-windows-sandbox-setup.exe"]],
-  ["orca-win32-x64", "x86_64-pc-windows-msvc", "win32-x64", "orca.exe", "zip", ["orca-windows-runner.exe", "orca-windows-sandbox-setup.exe"]]
+  ["risso-darwin-arm64", "aarch64-apple-darwin", "darwin-arm64"],
+  ["risso-darwin-x64", "x86_64-apple-darwin", "darwin-x64"],
+  ["risso-linux-arm64", "aarch64-unknown-linux-gnu", "linux-arm64"],
+  ["risso-linux-x64", "x86_64-unknown-linux-gnu", "linux-x64"],
+  ["risso-win32-arm64", "aarch64-pc-windows-msvc", "win32-arm64", "risso.exe", "zip", ["risso-windows-runner.exe", "risso-windows-sandbox-setup.exe"]],
+  ["risso-win32-x64", "x86_64-pc-windows-msvc", "win32-x64", "risso.exe", "zip", ["risso-windows-runner.exe", "risso-windows-sandbox-setup.exe"]]
 ];
-const HOMEPAGE = "https://orcaagent.dev/";
+const HOMEPAGE = "https://rissoagent.dev/";
 
 function readJson(filePath) {
   return JSON.parse(readFileSync(filePath, "utf8"));
@@ -41,16 +41,16 @@ function assertExists(filePath) {
 
 function writeFakeBinary(filePath) {
   mkdirSync(path.dirname(filePath), { recursive: true });
-  writeFileSync(filePath, `#!/bin/sh\necho orca ${VERSION}\n`);
+  writeFileSync(filePath, `#!/bin/sh\necho risso ${VERSION}\n`);
   chmodSync(filePath, 0o755);
 }
 
-function writeArtifactSet(artifactsDir, triple, binaryName = "orca", archiveExtension = "tar.gz", helpers = []) {
-  const packageDir = path.join(artifactsDir, `orca-${triple}`);
+function writeArtifactSet(artifactsDir, triple, binaryName = "risso", archiveExtension = "tar.gz", helpers = []) {
+  const packageDir = path.join(artifactsDir, `risso-${triple}`);
   const binary = path.join(packageDir, binaryName);
   writeFakeBinary(binary);
   for (const helper of helpers) writeFakeBinary(path.join(packageDir, helper));
-  const archive = path.join(artifactsDir, `orca-${triple}.${archiveExtension}`);
+  const archive = path.join(artifactsDir, `risso-${triple}.${archiveExtension}`);
   if (archiveExtension === "zip") {
     execFileSync("zip", ["-j", "-q", archive, binary, ...helpers.map((helper) => path.join(packageDir, helper))]);
   } else {
@@ -60,7 +60,7 @@ function writeArtifactSet(artifactsDir, triple, binaryName = "orca", archiveExte
   writeFileSync(`${archive}.sha256`, `${digest}  ${path.basename(archive)}\n`);
 }
 
-const tempDir = mkdtempSync(path.join(os.tmpdir(), "orca-stage-test-"));
+const tempDir = mkdtempSync(path.join(os.tmpdir(), "risso-stage-test-"));
 
 try {
   const artifactsDir = path.join(tempDir, "artifacts");
@@ -84,25 +84,35 @@ try {
     { cwd: repoRoot, stdio: "pipe" }
   );
 
-  for (const [aliasDir, triple, suffix, binaryName = "orca", , helpers = []] of TARGETS) {
+  const tarballs = path.join(outDir, "tarballs");
+  const expectedTarballs = [
+    `blade-ai-orca-${VERSION}.tgz`,
+    `blade-ai-risso-${VERSION}.tgz`,
+    ...TARGETS.map(([, , suffix]) => `blade-ai-risso-${VERSION}-${suffix}.tgz`),
+  ];
+  assertEqual(JSON.stringify(readdirSync(tarballs).sort()), JSON.stringify(expectedTarballs.sort()), "staged tarball set");
+  const bridge = JSON.parse(execFileSync("tar", ["-xOf", path.join(tarballs, `blade-ai-orca-${VERSION}.tgz`), "package/package.json"], { encoding: "utf8" }));
+  assertEqual(bridge.dependencies?.["@blade-ai/risso"], VERSION, "bridge's exact Risso pin");
+
+  for (const [aliasDir, triple, suffix, binaryName = "risso", , helpers = []] of TARGETS) {
     const packageJson = readJson(path.join(outDir, "stage", aliasDir, "package.json"));
-    assertEqual(packageJson.name, "@blade-ai/orca", `${aliasDir} package name`);
+    assertEqual(packageJson.name, "@blade-ai/risso", `${aliasDir} package name`);
     assertEqual(packageJson.version, `${VERSION}-${suffix}`, `${aliasDir} package version`);
     assertEqual(packageJson.homepage, HOMEPAGE, `${aliasDir} homepage`);
     assertExists(path.join(outDir, "stage", aliasDir, "vendor", triple, "bin", binaryName));
     for (const helper of helpers) assertExists(path.join(outDir, "stage", aliasDir, "vendor", triple, "bin", helper));
-    assertExists(path.join(outDir, "tarballs", `blade-ai-orca-${VERSION}-${suffix}.tgz`));
+    assertExists(path.join(outDir, "tarballs", `blade-ai-risso-${VERSION}-${suffix}.tgz`));
   }
 
-  const mainPackage = readJson(path.join(outDir, "stage", "orca", "package.json"));
-  assertEqual(mainPackage.name, "@blade-ai/orca", "main package name");
+  const mainPackage = readJson(path.join(outDir, "stage", "risso", "package.json"));
+  assertEqual(mainPackage.name, "@blade-ai/risso", "main package name");
   assertEqual(mainPackage.version, VERSION, "main package version");
   assertEqual(mainPackage.homepage, HOMEPAGE, "main package homepage");
 
   const expectedOptionalDependencies = Object.fromEntries(
     TARGETS.map(([aliasDir, , suffix]) => [
       `@blade-ai/${aliasDir}`,
-      `npm:@blade-ai/orca@${VERSION}-${suffix}`
+      `npm:@blade-ai/risso@${VERSION}-${suffix}`
     ])
   );
   assertEqual(
@@ -111,11 +121,11 @@ try {
     "main package optionalDependencies"
   );
 
-  assertExists(path.join(outDir, "tarballs", `blade-ai-orca-${VERSION}.tgz`));
+  assertExists(path.join(outDir, "tarballs", `blade-ai-risso-${VERSION}.tgz`));
 
   const stageScript = path.join(repoRoot, "scripts", "release", "stage-npm.mjs");
   const expectFailure = (label, mutate, expected) => {
-    const [, triple, , binaryName = "orca", archiveExtension = "tar.gz"] = TARGETS[0];
+    const [, triple, , binaryName = "risso", archiveExtension = "tar.gz"] = TARGETS[0];
     writeArtifactSet(artifactsDir, triple, binaryName, archiveExtension, TARGETS[0][5]);
     mutate(triple, binaryName, archiveExtension);
     try {
@@ -131,9 +141,9 @@ try {
       if (!output.includes(expected)) throw new Error(`${label} missing ${expected}: ${output}`);
     }
   };
-  expectFailure("missing-checksum", (triple, _binary, extension) => rmSync(path.join(artifactsDir, `orca-${triple}.${extension}.sha256`)), "Missing checksum artifact");
-  expectFailure("bad-checksum", (triple, _binary, extension) => writeFileSync(path.join(artifactsDir, `orca-${triple}.${extension}.sha256`), `${"0".repeat(64)}  bad\n`), "Checksum mismatch");
-  expectFailure("binary-mismatch", (triple, binary) => writeFileSync(path.join(artifactsDir, `orca-${triple}`, binary), "different"), "Package/archive binary mismatch");
+  expectFailure("missing-checksum", (triple, _binary, extension) => rmSync(path.join(artifactsDir, `risso-${triple}.${extension}.sha256`)), "Missing checksum artifact");
+  expectFailure("bad-checksum", (triple, _binary, extension) => writeFileSync(path.join(artifactsDir, `risso-${triple}.${extension}.sha256`), `${"0".repeat(64)}  bad\n`), "Checksum mismatch");
+  expectFailure("binary-mismatch", (triple, binary) => writeFileSync(path.join(artifactsDir, `risso-${triple}`, binary), "different"), "Package/archive binary mismatch");
   console.log("stage-npm alias distribution ok");
 } finally {
   rmSync(tempDir, { recursive: true, force: true });

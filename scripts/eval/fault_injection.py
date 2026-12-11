@@ -7,7 +7,7 @@ whether the recovery behaviour matches the documented contract. This is the L1
 aimed at the failure classes that cost whole Terminal-Bench trials.
 
 Usage:
-    python3 scripts/eval/fault_injection.py [--binary target/release/orca]
+    python3 scripts/eval/fault_injection.py [--binary target/release/risso]
                                             [--out jobs/eval-fault-injection]
 """
 
@@ -26,6 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402  (local module next to this file)
+from source_home import isolated_env
 
 TERMINAL_MARKER = "stream ended before terminal marker"
 
@@ -179,9 +180,8 @@ def parse_events(stdout: str) -> dict:
 def run_scenario(binary: str, port: int, scenario: dict, timeout: float, out_file: Path) -> dict:
     prompt = scenario.get("tokens") or f"Reply with one short sentence. FIMODE={scenario['mode']}"
     with tempfile.TemporaryDirectory() as home, tempfile.TemporaryDirectory() as cwd:
-        env = dict(os.environ)
+        env = isolated_env()
         env["ORCA_HOME"] = home
-        env.pop("DEEPSEEK_API_KEY", None)
         command = [
             binary,
             "exec",
@@ -256,7 +256,7 @@ def verdict(scenario: dict, result: dict, attempts: int) -> tuple[str, list[str]
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-fault-injection")
     parser.add_argument("--timeout", type=float, default=180.0)
     args = parser.parse_args()

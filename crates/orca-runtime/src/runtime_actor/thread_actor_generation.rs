@@ -97,6 +97,8 @@ fn settled_subagent_batch(
                         Some(
                             crate::tasks::SUBAGENT_STOPPED_BY_PERSON
                                 | crate::tasks::SUBAGENT_STOPPED_BY_PERSON_IN_CONVERSATION
+                                | crate::tasks::LEGACY_SUBAGENT_STOPPED_BY_PERSON
+                                | crate::tasks::LEGACY_SUBAGENT_STOPPED_BY_PERSON_IN_CONVERSATION
                         )
                     ),
                 }
@@ -659,12 +661,12 @@ impl ThreadActor {
             causative_generation,
         ) {
             Ok(true) => eprintln!(
-                "orca: subagent relay lifecycle fault recorded for {task_id} ({:?}): {error}",
+                "risso: subagent relay lifecycle fault recorded for {task_id} ({:?}): {error}",
                 error.kind()
             ),
             Ok(false) => {}
             Err(record_error) => eprintln!(
-                "orca: subagent relay lifecycle fault for {task_id} ({:?}): {error}; \
+                "risso: subagent relay lifecycle fault for {task_id} ({:?}): {error}; \
                  diagnostic persistence failed: {record_error}",
                 error.kind()
             ),
@@ -6785,7 +6787,7 @@ mod task_transcript_query_tests {
             (
                 Some(TaskStatus::Stopped),
                 Some(
-                    "the person using Orca stopped this subagent from its conversation; it was not stopped by you and it did not fail. Do not start it again unless they ask.",
+                    "the person using Risso stopped this subagent from its conversation; it was not stopped by you and it did not fail. Do not start it again unless they ask.",
                 ),
                 Task::Stopped,
                 Agent::Cancelled,
@@ -6843,6 +6845,73 @@ mod task_transcript_query_tests {
             assert!(
                 matches!(&events[1], (surface::SurfaceScope::Generation { .. }, surface::SurfaceEvent::Subagent(surface::SubagentPatch::Settled { status, error, .. })) if *status == expected_agent && error.is_some() == ended.is_none())
             );
+        }
+
+        // Load 0.5.x sentences from disk with and without the saved origin field.
+        for (origin, sentence) in [
+            (
+                "agents_panel",
+                "the person using Orca stopped this subagent from the Agents panel; it was not stopped by you and it did not fail. Do not start it again unless they ask.",
+            ),
+            (
+                "agent_conversation",
+                "the person using Orca stopped this subagent from its conversation; it was not stopped by you and it did not fail. Do not start it again unless they ask.",
+            ),
+        ] {
+            for has_origin in [true, false] {
+                let saved = persisted.create_subagent("legacy kept child".into(), None);
+                persisted.mark_running(&saved.id).unwrap();
+                assert!(persisted.mark_subagent_result_pending(&saved.id));
+                persisted.stop(&saved.id, sentence.into()).unwrap();
+                let path = home.path().join("stop-rebuild/tasks.json");
+                let mut tasks: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                if has_origin {
+                    tasks[&saved.id]["person_stop_origin"] = origin.into();
+                }
+                std::fs::write(&path, serde_json::to_vec(&tasks).unwrap()).unwrap();
+                let reopened = crate::tasks::TaskRegistry::new_persistent(
+                    "stop-rebuild".into(),
+                    home.path().into(),
+                )
+                .unwrap();
+                let record = reopened.get(&saved.id).unwrap();
+                assert_eq!(record.control.stopped_by_person().is_some(), has_origin);
+                let notice = reopened
+                    .claim_subagent_results_for_parent(None)
+                    .into_iter()
+                    .find(|result| result.task_id == saved.id)
+                    .unwrap()
+                    .model_notification();
+                assert_eq!(
+                    notice.contains("This is a child agent's own report"),
+                    !has_origin,
+                    "{notice}"
+                );
+                let events = settled_subagent_batch(
+                    &task,
+                    &kept,
+                    Some(&record),
+                    None,
+                    surface::UnixMillis::new(9),
+                )
+                .unwrap();
+                assert!(matches!(
+                    &events[0].1,
+                    surface::SurfaceEvent::Task(surface::TaskPatch::StatusChanged {
+                        status: Task::Stopped,
+                        result: None,
+                        error: None,
+                        ..
+                    })
+                ));
+                assert!(matches!(
+                    &events[1].1,
+                    surface::SurfaceEvent::Subagent(surface::SubagentPatch::Settled {
+                        output: None, error: None, subagent_activity_history, ..
+                    }) if subagent_activity_history.last().unwrap().activity == "stopped by user"
+                ));
+            }
         }
 
         let running = registry.create_subagent("still running".to_string(), None);

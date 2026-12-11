@@ -170,8 +170,10 @@ pub fn workspace_write_bash_command(context: WorkspaceWriteSandboxCommandContext
         .arg("/bin/sh")
         .arg("-c")
         .arg(context.command)
-        .current_dir(context.cwd)
-        .env("ORCA_SANDBOX", "seatbelt");
+        .current_dir(context.cwd);
+    for name in orca_core::brand::child_env_names("SANDBOX") {
+        cmd.env(name, "seatbelt");
+    }
     cmd
 }
 
@@ -221,8 +223,10 @@ pub fn read_only_bash_command(context: ReadOnlySandboxCommandContext<'_>) -> Com
         .arg("/bin/sh")
         .arg("-c")
         .arg(context.command)
-        .current_dir(context.cwd)
-        .env("ORCA_SANDBOX", "seatbelt");
+        .current_dir(context.cwd);
+    for name in orca_core::brand::child_env_names("SANDBOX") {
+        cmd.env(name, "seatbelt");
+    }
     cmd
 }
 
@@ -385,7 +389,20 @@ fn build_workspace_write_profile(context: WorkspaceWriteProfileContext<'_>) -> S
     append_access_deny_rules(&mut profile, denied_roots);
     if let Some(home) = dirs::home_dir() {
         append_access_deny_rule(&mut profile, "SSH_DENY", &home.join(".ssh"), false);
-        append_access_deny_rule(&mut profile, "ORCA_DENY", &home.join(".orca"), false);
+        append_access_deny_rule(
+            &mut profile,
+            "ORCA_DENY",
+            &home.join(orca_core::brand::LEGACY_HOME_DIR_NAME),
+            false,
+        );
+        // Seatbelt receives these paths literally. The Risso rule also protects
+        // reads through an old Orca home symlink that resolves to the Risso home.
+        append_access_deny_rule(
+            &mut profile,
+            "RISSO_DENY",
+            &home.join(orca_core::brand::HOME_DIR_NAME),
+            false,
+        );
     }
     if network_access {
         profile.push_rule("(allow network-outbound)");
@@ -653,9 +670,11 @@ mod tests {
         let workspace = TempDir::new().unwrap();
         let command = bash_command("true", workspace.path());
 
-        assert!(command.get_envs().any(|(key, value)| {
-            key == OsStr::new("ORCA_SANDBOX") && value == Some(OsStr::new("seatbelt"))
-        }));
+        for name in ["RISSO_SANDBOX", "ORCA_SANDBOX"] {
+            assert!(command.get_envs().any(|(key, value)| {
+                key == OsStr::new(name) && value == Some(OsStr::new("seatbelt"))
+            }));
+        }
     }
 
     #[cfg(unix)]
@@ -902,6 +921,107 @@ mod tests {
     }
 
     #[test]
+    fn workspace_write_sandbox_denies_reads_through_legacy_home_symlink() {
+        if !available() {
+            return;
+        }
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let risso = root.join("risso");
+        let orca = root.join("orca");
+        std::fs::create_dir(&risso).unwrap();
+        std::fs::write(risso.join("secret.txt"), "private\n").unwrap();
+        std::os::unix::fs::symlink("risso", &orca).unwrap();
+
+        for path in [orca.join("secret.txt"), risso.join("secret.txt")] {
+            let command = format!("/bin/cat '{}'", path.display());
+            let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+                command: &command,
+                cwd: &root,
+                readable_roots: &[],
+                additional_roots: &[],
+                metadata_writable_roots: &[],
+                metadata_read_only_paths: &[],
+                denied_roots: std::slice::from_ref(&risso),
+                network_access: true,
+                exclude_tmpdir_env_var: false,
+                exclude_slash_tmp: false,
+                allowed_unix_socket_roots: &[],
+            })
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+
+            assert!(!output.status.success(), "read {}", path.display());
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                stderr.contains("Operation not permitted"),
+                "{}: {stderr}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_write_sandbox_denies_merge_backup_credentials_inside_risso_home() {
+        let account = tempfile::tempdir().unwrap();
+        let risso = account.path().join(".risso");
+        let backup_auth = risso.join("merge-backups/20261207-120000/auth.json");
+        std::fs::create_dir_all(backup_auth.parent().unwrap()).unwrap();
+        std::fs::write(&backup_auth, "credential\n").unwrap();
+        let context = WorkspaceWriteSandboxCommandContext {
+            cwd: Path::new("/workspace"),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: std::slice::from_ref(&risso),
+            command: "cat",
+            network_access: false,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        };
+        let profile = workspace_write_profile(WorkspaceWriteProfileContext {
+            cwd: context.cwd,
+            readable_roots: context.readable_roots,
+            additional_roots: context.additional_roots,
+            metadata_writable_roots: context.metadata_writable_roots,
+            metadata_read_only_paths: context.metadata_read_only_paths,
+            denied_roots: context.denied_roots,
+            network_access: context.network_access,
+            exclude_tmpdir_env_var: context.exclude_tmpdir_env_var,
+            exclude_slash_tmp: context.exclude_slash_tmp,
+            allowed_unix_socket_roots: context.allowed_unix_socket_roots,
+        });
+        let expected = format!(
+            r#"(deny file-read* file-write* (subpath "{}"))"#,
+            risso.display()
+        );
+        assert!(profile.contains(&expected), "{profile}");
+        assert!(backup_auth.starts_with(&risso));
+        if available() {
+            let command = format!("/bin/cat '{}'", backup_auth.display());
+            let output = workspace_write_bash_command(WorkspaceWriteSandboxCommandContext {
+                command: &command,
+                cwd: account.path(),
+                readable_roots: &[],
+                additional_roots: &[],
+                metadata_writable_roots: &[],
+                metadata_read_only_paths: &[],
+                denied_roots: std::slice::from_ref(&risso),
+                network_access: false,
+                exclude_tmpdir_env_var: false,
+                exclude_slash_tmp: false,
+                allowed_unix_socket_roots: &[],
+            })
+            .output()
+            .unwrap();
+            assert!(!output.status.success(), "backup credential was readable");
+        }
+    }
+
+    #[test]
     fn sandbox_profile_allows_workspace_and_null_device() {
         let workspace = TempDir::new().unwrap();
         let content = workspace_write_profile(WorkspaceWriteProfileContext {
@@ -1040,6 +1160,32 @@ mod tests {
         assert!(roots.contains(&PathBuf::from("/bin")));
         assert!(roots.contains(&PathBuf::from("/usr")));
         assert!(roots.contains(&PathBuf::from("/System")));
+    }
+
+    #[test]
+    fn profile_denies_both_product_homes() {
+        let workspace = TempDir::new().unwrap();
+        let profile = workspace_write_profile(WorkspaceWriteProfileContext {
+            cwd: workspace.path(),
+            readable_roots: &[],
+            additional_roots: &[],
+            metadata_writable_roots: &[],
+            metadata_read_only_paths: &[],
+            denied_roots: &[],
+            network_access: true,
+            exclude_tmpdir_env_var: false,
+            exclude_slash_tmp: false,
+            allowed_unix_socket_roots: &[],
+        });
+        for name in [".ssh", ".orca", ".risso"] {
+            assert!(
+                profile.lines().any(
+                    |line| line.contains("(deny file-read* file-write* (subpath")
+                        && line.contains(&format!("/{name}\""))
+                ),
+                "missing deny rule for {name}"
+            );
+        }
     }
 
     #[test]

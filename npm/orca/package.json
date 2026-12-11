@@ -1,35 +1,13 @@
 {
   "name": "@blade-ai/orca",
-  "version": "0.5.34",
-  "description": "Orca Agent: a DeepSeek-native terminal coding agent.",
-  "keywords": [
-    "orca",
-    "orca-agent",
-    "deepseek",
-    "deepseek-agent",
-    "coding-agent",
-    "cli",
-    "terminal",
-    "ai-agent"
-  ],
-  "homepage": "https://orcaagent.dev/",
+  "version": "0.6.0-rc.1",
+  "description": "Orca is now Risso. This package keeps the `orca` command working and installs @blade-ai/risso.",
   "license": "MIT",
-  "bin": {
-    "orca": "bin/orca.js"
-  },
+  "homepage": "https://rissoagent.dev/",
+  "repository": { "type": "git", "url": "git+https://github.com/echoVic/risso.git", "directory": "npm/orca" },
   "type": "module",
-  "engines": {
-    "node": ">=16"
-  },
-  "files": [
-    "bin/orca.js",
-    "bin/signals.js",
-    "README.md",
-    "LICENSE"
-  ],
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/echoVic/orca-agent.git",
-    "directory": "npm/orca"
-  }
+  "bin": { "orca": "bin/orca.js" },
+  "files": ["bin", "README.md"],
+  "dependencies": { "@blade-ai/risso": "0.6.0-rc.1" },
+  "engines": { "node": ">=16" }
 }

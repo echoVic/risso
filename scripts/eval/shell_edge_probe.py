@@ -10,7 +10,7 @@ command that is still alive comes back `running` and is then read to its end
 through the same task.
 
 Usage:
-    python3 scripts/eval/shell_edge_probe.py [--binary target/release/orca]
+    python3 scripts/eval/shell_edge_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 CASES = [
     ("binary_output", "head -c 200 /dev/urandom", {"state": "completed"}),
@@ -63,13 +64,12 @@ def free_port() -> int:
 
 def run_orca(binary: str, port: int, prompt: str, cwd: str, timeout: float) -> list[tuple[str, dict]]:
     """Run one `orca exec` turn and return each completed tool call's result."""
-    env = dict(os.environ)
+    env = isolated_env()
     env["PATH"] = f"{Path(binary).parent}{os.pathsep}{env.get('PATH','')}"
-    env.pop("DEEPSEEK_API_KEY", None)
     with tempfile.TemporaryDirectory() as home:
         env["ORCA_HOME"] = home
         line = (
-            f"orca exec --mode full-auto --output-format jsonl"
+            f"{shlex.quote(binary)} exec --mode full-auto --output-format jsonl"
             f" --base-url http://127.0.0.1:{port} --api-key edge"
             f" --cwd {shlex.quote(cwd)} --no-history -- {shlex.quote(prompt)}"
         )
@@ -135,7 +135,7 @@ def check_huge_line(calls: list[tuple[str, dict]], cwd: str) -> tuple[list[str],
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-shell-edge")
     parser.add_argument("--timeout", type=float, default=120.0)
     args = parser.parse_args()

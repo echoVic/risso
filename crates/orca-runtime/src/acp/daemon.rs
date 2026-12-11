@@ -8,7 +8,12 @@ use orca_core::config::RunConfig;
 pub fn default_socket_path() -> io::Result<PathBuf> {
     orca_core::config::file::config_dir()
         .map(|home| home.join("acp").join("daemon.sock"))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "ORCA_HOME is unavailable"))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "RISSO_HOME (or ORCA_HOME) is unavailable",
+            )
+        })
 }
 
 #[cfg(not(unix))]
@@ -248,7 +253,7 @@ mod unix {
             let host = crate::runtime_host::RuntimeHost::start().map_err(io::Error::other)?;
             let shared = super::super::shared::SharedSessions::default();
             let mut clients = JoinSet::new();
-            eprintln!("orca: ACP daemon listening on {}", endpoint.path.display());
+            eprintln!("risso: ACP daemon listening on {}", endpoint.path.display());
             let stopped_at = loop {
                 tokio::select! {
                     _ = term.recv() => break Instant::now(),

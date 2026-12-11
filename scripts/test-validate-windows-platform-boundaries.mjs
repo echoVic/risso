@@ -31,6 +31,19 @@ const manifestPath = path.join(
   "docs/superpowers/specs/2026-07-28-native-windows-platform-foundation.manifest.json",
 );
 const baseline = JSON.parse(readFileSync(manifestPath, "utf8"));
+const updaterConsoleControl = baseline.foundation_exceptions.find(
+  ([boundaryId]) => boundaryId === "updater-ctrl-c-console-fixture",
+);
+assert.deepEqual(
+  updaterConsoleControl,
+  [
+    "updater-ctrl-c-console-fixture",
+    "crates/orca-runtime/src/update_check.rs",
+    "windows_console_control",
+    6,
+  ],
+  "the updater Ctrl+C harness must review all six console API calls",
+);
 
 assert.throws(
   () => parseManifestText('{"schema_version":'),
@@ -67,6 +80,16 @@ assert.throws(
     () => validateManifest(candidate),
     /reviewed regex drift/,
     "the manifest cannot weaken scanning by changing a reviewed regex",
+  );
+}
+
+{
+  const candidate = structuredClone(baseline);
+  candidate.platform_owner_operations = [];
+  assert.throws(
+    () => validateManifest(candidate),
+    /reviewed operation pattern set drift|platform_owner_operations must be arrays/,
+    "native rename primitives in the platform owner must remain inventoried",
   );
 }
 
@@ -380,6 +403,9 @@ const atomicJobSpawnContracts = [
   ["crates/orca-mcp/src/transport/stdio.rs", "launch_user_trusted("],
   ["crates/orca-runtime/src/hooks.rs", "launch_user_trusted("],
   ["crates/orca-runtime/src/subagent_async_worker.rs", "launch_user_trusted("],
+  ["crates/orca-runtime/src/subagent_async_worker.rs", "launch_user_trusted_worker("],
+  ["crates/orca-runtime/src/update_check.rs", "launch_user_trusted_detached("],
+  ["crates/orca-runtime/src/workflow/command.rs", "launch_user_trusted_detached("],
   ["crates/orca-runtime/src/workflow/host.rs", "launch_user_trusted("],
   ["crates/orca-runtime/src/shell_session.rs", "broker.launch(process, capability)"],
   [
@@ -459,16 +485,42 @@ assert.ok(
   "process waiters must receive the Job lease created at spawn time",
 );
 
+const nativeSpawnSource = readFileSync(
+  path.join(repoRoot, "crates/orca-platform/src/process/windows_spawn.rs"),
+  "utf8",
+);
+for (const marker of ["PROC_THREAD_ATTRIBUTE_HANDLE_LIST", "PROC_THREAD_ATTRIBUTE_JOB_LIST"]) {
+  assert.ok(nativeSpawnSource.includes(marker), `shared Windows attributes must contain ${marker}`);
+}
+assert.ok(
+  nativeSpawnSource.indexOf("AssignProcessToJobObject(job, info.hProcess)") <
+    nativeSpawnSource.indexOf("ResumeThread(thread.as_raw_handle())"),
+  "a restricted Windows child must enter its Job Object before resuming",
+);
 const terminalSource = readFileSync(
   path.join(repoRoot, "crates/orca-platform/src/terminal.rs"),
   "utf8",
+);
+for (const relativePath of [
+  "crates/orca-platform/src/terminal.rs",
+  "crates/orca-windows-sandbox/src/spawn.rs",
+]) {
+  assert.match(
+    readNormalizedSource(relativePath),
+    /let result = \{\s+let _spawn = lock_windows_spawn\(\);\s+unsafe \{\s*\(api\.create\)\(/,
+    `${relativePath} must hold the Windows spawn lock while CreatePseudoConsole starts conhost`,
+  );
+}
+assert.match(
+  terminalSource,
+  /get_current_dir\(\)\s*\.map\(windows_launch_current_dir\)/,
+  "Windows ConPTY must pass its working directory through the shared Win32 normalization",
 );
 assert.ok(
   !terminalSource.includes("portable_pty"),
   "Windows ConPTY ownership must not use a spawn-before-Job abstraction",
 );
 for (const marker of [
-  "PROC_THREAD_ATTRIBUTE_JOB_LIST",
   "ProcessJob::create_unassigned(job_name)",
   "attributes.set_job(process_job.raw_handle())",
   "STARTF_USESTDHANDLES",
@@ -526,7 +578,7 @@ assert.ok(
   runnerSource.includes("native_runner_launches_absolute_windows_program"),
   "Windows runner must include a real native execution contract",
 );
-for (const marker of ["forward_stdin", "MAX_FORWARDED_STDIN_BYTES", "spawn_named_or_inherited"]) {
+for (const marker of ["forward_stdin", "MAX_FORWARDED_STDIN_BYTES", "spawn_scoped_worker"]) {
   assert.ok(
     runnerSource.includes(marker),
     `Windows runner must enforce its bounded stdin/job contract: ${marker}`,
@@ -538,7 +590,7 @@ const asyncWorkerSource = readFileSync(
 );
 for (const marker of [
   "spawn_async_subagent_worker_via_runner",
-  "orca-windows-runner.exe",
+  'windows_helper_path(executable_dir, "windows-runner")',
   "forward_stdin",
   "contains_process(pid)",
 ]) {
@@ -634,6 +686,7 @@ assert.ok(push, "Windows CI must validate relevant main-branch pushes");
 for (const marker of [
   "branches: [main]",
   '"npm/orca/**"',
+  '"npm/risso/**"',
   '"install.ps1"',
   '"scripts/release/**"',
   '".github/workflows/release.yml"',
@@ -646,6 +699,7 @@ for (const marker of [
 }
 for (const marker of [
   '"npm/orca/**"',
+  '"npm/risso/**"',
   '"install.ps1"',
   '"scripts/release/**"',
   '".github/workflows/release.yml"',
@@ -664,17 +718,18 @@ assert.ok(linuxPush, "Linux CI must validate relevant main-branch pushes");
 for (const trigger of [linuxPullRequest[1], linuxPush[1]]) {
   for (const marker of [
     "branches: [main]",
-    '"Cargo.toml"',
+    '"**/Cargo.toml"',
     '"Cargo.lock"',
+    '".cargo/**"',
     '"src/**"',
     '"crates/**"',
     '"tests/**"',
     '"terminal_bench/**"',
+    '"npm/orca/**"',
+    '"npm/risso/**"',
     '"scripts/**"',
     '".config/nextest.toml"',
-    '".github/workflows/release.yml"',
-    '".github/workflows/runtime-contract.yml"',
-    '".github/workflows/windows-ci.yml"',
+    '".github/**"',
   ]) {
     assert.ok(
       trigger.includes(marker),
@@ -722,7 +777,7 @@ for (const marker of [
   "cargo nextest run --test tui_pty_contract --locked --profile ci-serial --no-tests=pass",
   "cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast",
   "cargo build --release --locked",
-  "target/release/orca.exe",
+  "target/release/risso.exe",
   "--version",
   "restricted_windows_pty_session_keeps_terminal_and_resizes",
   "orca-windows-runner",
@@ -1037,7 +1092,6 @@ assert.ok(
 const nativeLockBehaviorTests = [
   "goal_runtime_lease_is_shared_in_process_and_exclusive_across_processes",
   "thread_and_policy_owner_leases_fail_closed_and_wall_rollback_has_no_authority",
-  "history_rename_search_and_compress_work_for_latest",
 ];
 for (const marker of nativeLockBehaviorTests) {
   assert.ok(
@@ -1048,6 +1102,10 @@ for (const marker of nativeLockBehaviorTests) {
     windowsArm64Job[1].includes(marker),
     `Windows ARM64 CI must run the native lock behavior ${marker}`,
   );
+}
+for (const workflow of [windowsX64Job[1], windowsArm64Job[1], releaseWorkflow]) {
+  assert.doesNotMatch(workflow, /history_rename_search_and_compress_work_for_latest/,
+    "Windows behavior gates must not run the removed history filter");
 }
 const releaseWindowsX64Gate = releaseWorkflow.match(
   /- name: Run native Windows x64 behavior gates[\s\S]*?(?=\n      - name:)/,
@@ -1114,6 +1172,8 @@ assert.ok(
   "tag releases must verify successful main checks for the exact tagged commit",
 );
 for (const marker of [
+  "risso-windows-runner.exe",
+  "risso-windows-sandbox-setup.exe",
   "orca-windows-runner.exe",
   "orca-windows-sandbox-setup.exe",
   'Copy-Item "LICENSE"',
@@ -1121,14 +1181,21 @@ for (const marker of [
 ]) {
   assert.ok(releaseWorkflow.includes(marker), `release workflow must package ${marker}`);
 }
+const verifyReleaseWorkflow = readFileSync(path.join(repoRoot, ".github/workflows/verify-release.yml"), "utf8");
+for (const [source, label] of [[releaseWorkflow, "Release"], [verifyReleaseWorkflow, "Verify release"]]) {
+  for (const member of ["risso.exe", "risso-windows-runner.exe", "risso-windows-sandbox-setup.exe", "orca.exe", "orca-windows-runner.exe", "orca-windows-sandbox-setup.exe", "LICENSE"]) {
+    assert.ok(source.includes(`"${member}"`), `${label} must check Windows archive member ${member}`);
+  }
+}
 for (const marker of [
-  "orca-windows-runner.exe",
+  "risso-windows-sandbox-setup.exe",
+  "$prefix-windows-runner.exe",
   "orca-windows-sandbox-setup.exe",
   '"LICENSE"',
   "SetupSandbox",
   "RepairSandbox",
   "RemoveSandbox",
-  "echoVic/orca-agent",
+  "echoVic/risso",
 ]) {
   assert.ok(installerSource.includes(marker), `Windows installer must handle ${marker}`);
 }

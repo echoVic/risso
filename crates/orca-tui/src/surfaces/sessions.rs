@@ -1,4 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use chrono::Utc;
 use orca_runtime::history::{SessionSummary, SessionSummaryPage, StoredSessionHealth};
@@ -133,6 +134,11 @@ fn load_in_background(
                 while !catalog.backfill_complete() {
                     RuntimeSurfaceHostHandle::wait_for_saved_session_index()?;
                     catalog.reload(search, filters.archived)?;
+                    if !catalog.backfill_complete() {
+                        // A pinned index reader can defer catalog maintenance.
+                        // Give it time to release before retrying the page.
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
                 }
                 while catalog_projects(&workspace, &catalog, filters, &query).is_empty()
                     && catalog.load_more()?

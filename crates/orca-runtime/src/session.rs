@@ -144,7 +144,7 @@ pub(crate) fn record_tool_result_for_agent(
             "session history write failed; continuing with an in-memory tool result"
         );
         eprintln!(
-            "orca: warning: session history write failed ({}); continuing in degraded mode: {error}",
+            "risso: warning: session history write failed ({}); continuing in degraded mode: {error}",
             writer.path().display()
         );
         writer.mark_degraded();
@@ -349,7 +349,7 @@ pub(crate) fn record_assistant_response_for_agent<W: io::Write>(
         // reports its own failures separately.
         tracing::warn!(%error, "assistant response event write failed; keeping the in-memory response");
         eprintln!(
-            "orca: warning: assistant response event write failed; keeping the in-memory response: {error}"
+            "risso: warning: assistant response event write failed; keeping the in-memory response: {error}"
         );
     }
     conversation.internal_context.note_assistant_turn();
@@ -612,7 +612,7 @@ impl InteractiveSession {
                             session_id = Some(thread_session_id);
                             for update in &prompt_updates {
                                 if let Err(error) = writer.append_message(update) {
-                                    eprintln!("orca: warning: history write failed: {error}");
+                                    eprintln!("risso: warning: history write failed: {error}");
                                     writer.mark_degraded();
                                     break;
                                 }
@@ -620,7 +620,7 @@ impl InteractiveSession {
                             Some(writer)
                         }
                         Err(error) => {
-                            eprintln!("orca: warning: failed to reopen history: {error}");
+                            eprintln!("risso: warning: failed to reopen history: {error}");
                             None
                         }
                     }
@@ -644,7 +644,7 @@ impl InteractiveSession {
                     ) {
                         Ok(mut thread) => {
                             if let Err(error) = thread.append_items(&conversation.messages) {
-                                eprintln!("orca: warning: history write failed: {error}");
+                                eprintln!("risso: warning: history write failed: {error}");
                                 None
                             } else {
                                 let (thread_id, writer) = thread.into_thread_id_and_writer();
@@ -653,7 +653,7 @@ impl InteractiveSession {
                             }
                         }
                         Err(error) => {
-                            eprintln!("orca: warning: failed to initialize history: {error}");
+                            eprintln!("risso: warning: failed to initialize history: {error}");
                             None
                         }
                     }
@@ -1060,7 +1060,7 @@ impl InteractiveSession {
     pub fn append_message(&mut self, message: &orca_core::conversation::Message) {
         if let Some(writer) = &mut self.writer {
             if let Err(error) = writer.append_detached_message(message) {
-                eprintln!("orca: warning: history write failed: {error}");
+                eprintln!("risso: warning: history write failed: {error}");
                 self.writer = None;
             }
         }
@@ -1086,7 +1086,7 @@ impl InteractiveSession {
         match writer.complete_with_error(status, error) {
             Ok(()) => true,
             Err(error) => {
-                eprintln!("orca: warning: history completion write failed: {error}");
+                eprintln!("risso: warning: history completion write failed: {error}");
                 false
             }
         }
@@ -1288,13 +1288,13 @@ fn start_writer_with_messages(
         Ok(mut writer) => {
             for message in &conversation.messages {
                 if let Err(error) = writer.append_legacy_message(message) {
-                    eprintln!("orca: warning: history write failed: {error}");
+                    eprintln!("risso: warning: history write failed: {error}");
                     return None;
                 }
             }
             for version in conversation.nested_instructions.versions.values() {
                 if let Err(error) = writer.append_nested_instruction(version) {
-                    eprintln!("orca: warning: history write failed: {error}");
+                    eprintln!("risso: warning: history write failed: {error}");
                     return None;
                 }
             }
@@ -1311,14 +1311,14 @@ fn start_writer_with_messages(
                     inherited_marker,
                     &conversation.summary,
                 ) {
-                    eprintln!("orca: warning: history write failed: {error}");
+                    eprintln!("risso: warning: history write failed: {error}");
                     return None;
                 }
             }
             Some(writer)
         }
         Err(error) => {
-            eprintln!("orca: warning: failed to initialize history: {error}");
+            eprintln!("risso: warning: failed to initialize history: {error}");
             None
         }
     }
@@ -2369,7 +2369,7 @@ mod tests {
             let error = InteractiveSession::new_with_preloaded(&cfg, "child", None)
                 .err()
                 .expect("fork must reject the newer parent before creating a child");
-            assert!(error.to_string().contains("upgrade Orca"), "{error}");
+            assert!(error.to_string().contains("upgrade Risso"), "{error}");
             let sessions = history::list_sessions_with_archived(usize::MAX, true).unwrap();
             assert_eq!(sessions.len(), 1);
             assert_eq!(sessions[0].path, parent.path());

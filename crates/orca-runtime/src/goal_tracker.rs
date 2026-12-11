@@ -399,6 +399,10 @@ impl GoalTracker {
         Ok(self.apply_gaps(result.gaps))
     }
 
+    pub(crate) fn set_recorded_usage(&mut self, usage: GoalUsage) {
+        self.usage = usage;
+    }
+
     pub fn apply_verification(&mut self, result: GoalVerificationResult) -> GoalNextAction {
         match result {
             GoalVerificationResult::Achieved { evidence } => {
@@ -415,7 +419,18 @@ impl GoalTracker {
                 };
                 GoalNextAction::Blocked { blocker }
             }
-            GoalVerificationResult::NotAchieved { gaps } => self.apply_gaps(gaps),
+            GoalVerificationResult::NotAchieved { gaps } => {
+                let action = self.apply_gaps(gaps);
+                if matches!(action, GoalNextAction::Continue { .. })
+                    && self
+                        .remaining_budget()
+                        .is_some_and(|remaining| remaining <= 0)
+                {
+                    self.state = GoalState::BudgetLimited;
+                    return GoalNextAction::BudgetLimited;
+                }
+                action
+            }
             GoalVerificationResult::Indeterminate { message } => {
                 self.pause(GoalPauseReason::Infrastructure, message)
             }
@@ -697,6 +712,33 @@ mod tests {
     }
 
     #[test]
+    fn completion_without_evidence_is_rejected_before_verification() {
+        let mut tracker = GoalTracker::new(GoalId::new(), None);
+        tracker.begin_outer_turn(GoalTurnOrigin::User).unwrap();
+        let ack = tracker.submit_terminal_intent(GoalUpdateIntent {
+            intent_id: IntentId::new(),
+            requested_state: GoalRequestedState::Complete,
+            reason: "unproven completion".into(),
+            evidence: Vec::new(),
+            blocker: None,
+        });
+        assert!(matches!(
+            ack,
+            GoalUpdateAck::Rejected {
+                code: GoalRejectCode::MissingEvidence,
+                ..
+            }
+        ));
+        assert!(!matches!(
+            tracker
+                .finish_outer_turn(GoalTurnResult::successful())
+                .unwrap(),
+            GoalNextAction::Verify { .. } | GoalNextAction::Complete { .. }
+        ));
+        assert_eq!(tracker.state(), &GoalState::Active);
+    }
+
+    #[test]
     fn model_fixable_verifier_gap_never_becomes_blocked() {
         let mut tracker = GoalTracker::new(GoalId::new(), None);
         tracker.begin_outer_turn(GoalTurnOrigin::User).unwrap();
@@ -710,6 +752,24 @@ mod tests {
 
         assert!(matches!(action, GoalNextAction::Continue { .. }));
         assert_eq!(tracker.state(), &GoalState::Active);
+    }
+
+    #[test]
+    fn verifier_gap_cannot_continue_past_the_token_budget() {
+        let mut tracker = GoalTracker::new(GoalId::new(), Some(10));
+        tracker.set_recorded_usage(GoalUsage {
+            verifier_tokens: 11,
+            ..GoalUsage::default()
+        });
+
+        assert_eq!(
+            tracker.apply_verification(GoalVerificationResult::NotAchieved {
+                gaps: vec![model_fixable_gap()],
+            }),
+            GoalNextAction::BudgetLimited,
+            "a verifier gap must not start another turn after the budget is spent"
+        );
+        assert_eq!(tracker.state(), &GoalState::BudgetLimited);
     }
 
     #[test]

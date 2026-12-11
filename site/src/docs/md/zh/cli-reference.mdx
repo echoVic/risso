@@ -1,46 +1,49 @@
 # CLI 参考
 
-公开 CLI 契约保持精简。请对已安装的二进制运行 `orca --help`，或运行对应
+公开 CLI 契约保持精简。请对已安装的二进制运行 `risso --help`，或运行对应
 子命令的 `--help`。仓库中的 `docs/public-cli-manifest.json` 会在测试中与
 Clap 命令面保持一致。
 
 ## 安装
 
 ```bash
-npm install -g @blade-ai/orca
+npm i -g @blade-ai/risso
 ```
 
-官网和安装器的规范域名是 [orcaagent.dev](https://orcaagent.dev/)。
+已有安装需要升级？请看快速上手中的[从 Orca 迁移](#quickstart/从-orca-迁移)。
+
+官网和安装器的规范域名是 [rissoagent.dev](https://rissoagent.dev/)。
 
 ## 根命令
 
 ```text
-orca [OPTIONS] [PROMPT]...
-orca [OPTIONS] COMMAND
+risso [OPTIONS] [PROMPT]...
+risso [OPTIONS] COMMAND
 ```
 
-直接运行 `orca` 会打开交互式 TUI。没有配置模式时，新会话默认使用 `full-auto`
+直接运行 `risso` 会打开交互式 TUI。没有配置模式时，新会话默认使用 `full-auto`
 （yolo）；显式模式优先，恢复会话沿用保存的模式，除非明确覆盖。也可以把提示词
 作为位置参数传入。
 可见的根命令如下：
 
 | 命令 | 用途 |
 | --- | --- |
-| `orca doctor` | 检查本地配置、凭据、目录信任和沙箱就绪状态。 |
-| `orca storage` | 检查会话磁盘占用，预览或执行归档清理策略。 |
-| `orca exec` | 非交互执行任务，输出文本或 JSONL 事件。 |
-| `orca app-server` | 通过标准输入输出提供 JSON-RPC app 协议。 |
-| `orca acp` | 通过标准输入输出提供 Agent Client Protocol。 |
-| `orca workflow` | 执行和检查本地持久化工作流。 |
-| `orca trust` | 查看或更新目录信任。 |
-| `orca mcp` | 在用户配置中添加、列出、查看、删除、登录或登出 MCP 服务器。 |
+| `risso doctor` | 检查本地配置、凭据、目录信任、数据目录迁移和沙箱就绪状态。 |
+| `risso migrate` | 迁移或合并默认主目录，也可修复或回滚。 |
+| `risso storage` | 检查会话磁盘占用，预览或执行归档清理策略。 |
+| `risso exec` | 非交互执行任务，输出文本或 JSONL 事件。 |
+| `risso app-server` | 通过标准输入输出提供 JSON-RPC app 协议。 |
+| `risso acp` | 通过标准输入输出提供 Agent Client Protocol。 |
+| `risso workflow` | 执行和检查本地持久化工作流。 |
+| `risso trust` | 查看或更新目录信任。 |
+| `risso mcp` | 在用户配置中添加、列出、查看、删除、登录或登出 MCP 服务器。 |
 
 根选项包括 `--resume [SESSION_ID]`、`--fork ID`、`--continue`、
 `-m` / `--model MODEL`、`--mode MODE`、`--yolo`、`--plan`、`--api-key KEY`、
 `--base-url URL` 和 `-C` / `--cwd` / `--cd PATH`。`--yolo` 选择 `full-auto`，
 `--plan` 选择只读规划模式。两个快捷选项不能同时使用，也不能与 `--mode` 组合。
 
-协议入口使用 `orca app-server` 或 `orca acp`。旧的 `--mode server` 与
+协议入口使用 `risso app-server` 或 `risso acp`。旧的 `--mode server` 与
 `--mode acp` 继续可用。协议启动会拒绝提示词、历史选择参数（`--resume`、
 `--fork`、`--continue`）和审批模式快捷选项。命名协议命令接受放在子命令前后
 的模型、目录、密钥和 base URL 参数。
@@ -48,13 +51,13 @@ orca [OPTIONS] COMMAND
 `exec` 的公共参数（`--mode`、模型、目录、密钥、base URL）可以放在 `exec`
 前后，也可以放在 `exec resume` 后面。根层、`exec` 与 `resume` 层的显式值
 不同会报错，相同值可以重复。CLI 参数优先于配置和环境变量。模型、密钥和 endpoint 的帮助
-统一使用 `ORCA_MODEL`、`ORCA_API_KEY`、`ORCA_BASE_URL`；对应的 `DEEPSEEK_*`
+统一使用 `RISSO_MODEL`、`RISSO_API_KEY`、`RISSO_BASE_URL`；对应的 `DEEPSEEK_*`
 兼容别名仍然可用。
 
-## `orca doctor`
+## `risso doctor`
 
 ```text
-orca doctor [--cwd PATH] [--json | --format text|json] [--online]
+risso doctor [--cwd PATH] [--json | --format text|json] [--online]
 ```
 
 `doctor` 是只读的运行前检查。它不会启动 MCP、配置沙箱 capability、写入配置，
@@ -65,6 +68,7 @@ orca doctor [--cwd PATH] [--json | --format text|json] [--online]
 - 凭据是否存在及其来源（绝不输出凭据值）；
 - 生效模型和 endpoint 配置；
 - 最近的目录信任决策；
+- `home-migration` 检查，报告主目录是否待迁移、迁移中断或已完成，并显示合并备份及所需的修复；
 - 当前平台的沙箱后端。
 
 `--online` 会多一项 `credentials-online` 检查：用配置的 key 向配置的 endpoint
@@ -77,24 +81,43 @@ endpoint 不提供 `/models`）、10 秒内没有响应，或者没有可检查�
 JSON 是稳定的机器接口，字段使用 camelCase，例如 `schemaVersion`。
 
 ```bash
-orca doctor
-orca doctor --cd ./project --json
-orca doctor --online
+risso doctor
+risso doctor --cd ./project --json
+risso doctor --online
 ```
 
-## `orca storage`
+## `risso migrate`
 
 ```text
-orca storage [--max-bytes BYTES] [--older-than-days DAYS] [--apply]
+risso migrate [--yes] [--dry-run] [--rollback]
+```
+
+命令会将数据迁移或合并到 `~/.risso`，在 `~/.orca` 创建兼容链接，并更新已保存的会话和任务路径。显式指定[Risso 主目录](#configuration)时会跳过迁移。
+
+用 `--dry-run` 预览迁移计划和需要更新的路径数量。在终端里运行时，命令会询问
+`Proceed? [y/N]`。用 `--yes` 跳过确认，也可在没有终端的情况下执行。加上
+`--rollback` 可把迁移过的默认数据目录移回 `~/.orca`，预览和确认方式相同。
+
+迁移中断后，再运行 `risso migrate` 即可继续。迁移完成后再次运行，也可以补建缺失的旧目录链接，
+并更新旧版通过 `~/.orca` 写入的路径。迁移会合并 `~/.risso` 中的零散文件，或旧版 Orca 留在实体目录 `~/.orca` 中的数据。合并以当前使用的主目录为准，命令会逐条输出冲突的相对路径，并把冲突版本保存在 `<home>/merge-backups/<YYYYMMDD-HHMMSS>[-N]`。回滚会保留备份。若文件或不受支持的链接占用了 `~/.risso`，请关闭 Risso，将该项移到安全位置后重试。若无法读取目录，请修复其权限。
+
+成功、预览、取消或正向迁移无需操作时，退出码为 `0`。发生错误时返回 `1`（包括使用
+`--rollback` 但没有可回滚的迁移）。需要加 `--yes` 确认时返回 `2`，需要先退出其他
+Risso 或 Orca 进程时返回 `3`。
+
+## `risso storage`
+
+```text
+risso storage [--max-bytes BYTES] [--older-than-days DAYS] [--apply]
 ```
 
 不带 `--apply` 时只预览占用和候选项。归档策略、图片所有权与备份规则见
-[存储与清理](session-commands.md#存储与清理)。
+[存储与清理](#session-commands/存储与清理)。
 
-## `orca rewind`
+## `risso rewind`
 
 ```text
-orca rewind [SESSION_ID] [--last] [--at MESSAGE_ID]
+risso rewind [SESSION_ID] [--last] [--at MESSAGE_ID]
             [--mode both|code|conversation|summarize-from|summarize-up-to]
             [--dry-run] [--json] [--force] [--rollback OP_ID] [--prune]
 ```
@@ -108,14 +131,14 @@ orca rewind [SESSION_ID] [--last] [--at MESSAGE_ID]
 `session.rewind` 记录并在恢复会话时重放。会话保留最近 100 个检查点；被淘汰的
 旧检查点只能用 `conversation` 模式回退。`--rollback OP_ID` 回滚一次中断的恢复
 （journal 保留时），`--prune` 清理无引用的检查点 blob。检查点要求会话已记录
-历史，并且只记录 `edit`、`write_file` 或 `apply_patch` 触及的文件；`ORCA_DISABLE_FILE_HISTORY=1`
+历史，并且只记录 `edit`、`write_file` 或 `apply_patch` 触及的文件；`RISSO_DISABLE_FILE_HISTORY=1`
 可关闭捕获。对应 TUI 命令是 `/rewind`。
 
-## `orca exec`
+## `risso exec`
 
 ```text
-orca exec [OPTIONS] [PROMPT]...
-orca exec [OPTIONS] resume [SESSION_ID] [PROMPT]...
+risso exec [OPTIONS] [PROMPT]...
+risso exec [OPTIONS] resume [SESSION_ID] [PROMPT]...
 ```
 
 支持的执行选项：
@@ -146,10 +169,10 @@ orca exec [OPTIONS] resume [SESSION_ID] [PROMPT]...
 示例：
 
 ```bash
-orca exec "修复失败的测试" --verifier "cargo test"
-orca --plan exec --json --max-turns 20 "分析解析器" > run.jsonl
-orca exec resume SESSION_ID --resume-at MESSAGE_ID "从检查点继续"
-orca exec resume --last fix failing test
+risso exec "修复失败的测试" --verifier "cargo test"
+risso --plan exec --json --max-turns 20 "分析解析器" > run.jsonl
+risso exec resume SESSION_ID --resume-at MESSAGE_ID "从检查点继续"
+risso exec resume --last fix failing test
 ```
 
 `exec resume --last` 后的每个位置参数都属于提示词，不会消耗会话 ID。
@@ -161,44 +184,44 @@ orca exec resume --last fix failing test
 
 需要保存输出时使用 shell 重定向；CLI 没有单独的输出路径选项。
 
-## `orca workflow`
+## `risso workflow`
 
 工作流命令提供 `run`、`list`、`show`、`source`、`stop`、`pause`、`resume`、
 `clone`、`restart-failed` 和 `restart-phase`。每个操作都有自己的参数；编写
-脚本前请先查看 `orca workflow COMMAND --help`。
+脚本前请先查看 `risso workflow COMMAND --help`。
 
-## `orca trust`
+## `risso trust`
 
 ```text
-orca trust [show|add|remove] [--cwd PATH]
+risso trust [show|add|remove] [--cwd PATH]
 ```
 
 `show` 是只读操作。`add` 和 `remove` 会更新用户目录中的信任存储，执行前请
 确认目录内容和对应的沙箱策略。
 
-## `orca mcp`
+## `risso mcp`
 
 ```text
-orca mcp add NAME [OPTIONS] (--url URL | -- COMMAND [ARGS]...)
-orca mcp list [--json]
-orca mcp get NAME [--json]
-orca mcp remove NAME
-orca mcp login NAME
-orca mcp logout NAME
+risso mcp add NAME [OPTIONS] (--url URL | -- COMMAND [ARGS]...)
+risso mcp list [--json]
+risso mcp get NAME [--json]
+risso mcp remove NAME
+risso mcp login NAME
+risso mcp logout NAME
 ```
 
-`orca mcp` 只写用户拥有的 `$ORCA_HOME/config.toml`（`login`、`logout` 还会写旁边的
-凭据存储），绝不改动项目的 `.orca/config.toml`。改动在下一次会话启动时生效——不会
+`risso mcp` 只写[Risso 主目录](#configuration)中的 `<home>/config.toml`（`login`、`logout` 还会写旁边的
+凭据存储），绝不改动项目的 `.risso/config.toml`。改动在下一次会话启动时生效——不会
 影响已经在运行的会话。
 
 | 子命令 | 用途 |
 | --- | --- |
-| `orca mcp add` | 添加一个 stdio 或远程（HTTP/SSE）MCP 服务器。 |
-| `orca mcp list` | 列出已配置的服务器，每行一个；加 `--json` 输出 JSON。 |
-| `orca mcp get` | 查看某个服务器的配置。 |
-| `orca mcp remove` | 从用户配置中删除一个服务器，并删除它保存的登录（如果有）。 |
-| `orca mcp login` | 用 OAuth 登录一个远程服务器。 |
-| `orca mcp logout` | 删除一个远程服务器保存的登录。 |
+| `risso mcp add` | 添加一个 stdio 或远程（HTTP/SSE）MCP 服务器。 |
+| `risso mcp list` | 列出已配置的服务器，每行一个；加 `--json` 输出 JSON。 |
+| `risso mcp get` | 查看某个服务器的配置。 |
+| `risso mcp remove` | 从用户配置中删除一个服务器，并删除它保存的登录（如果有）。 |
+| `risso mcp login` | 用 OAuth 登录一个远程服务器。 |
+| `risso mcp logout` | 删除一个远程服务器保存的登录。 |
 
 `add` 要么带一个 stdio 命令，要么带 `--url`，二者恰好给一个：
 
@@ -213,7 +236,7 @@ orca mcp logout NAME
 | `--callback-port PORT` | 本地 OAuth 回调端口。需要 `--url`。 |
 | `-- COMMAND [ARGS]...` | stdio 服务器命令及其参数。 |
 
-`NAME` 只能含字母、数字、`-` 和 `_`，至少有一个字母或数字，不能含 `__`。Orca 用
+`NAME` 只能含字母、数字、`-` 和 `_`，至少有一个字母或数字，不能含 `__`。Risso 用
 服务器名给它的工具命名：转成小写，连续的 `-` 和 `_` 换成一个 `_`，并去掉首尾的 `_`。
 这样规范化后与已配置的服务器相同的名字（比如已有 `GitHub` 时的 `github`、已有
 `my-server` 时的 `my_server`），`add` 会拒绝，并指出与哪个服务器冲突。
@@ -229,11 +252,11 @@ orca mcp logout NAME
 里排第几，有名字时再加上名字，然后以状态码 1 退出：
 
 ```text
-orca: /home/me/.orca/config.toml: invalid MCP server entry 2 ('github'): invalid type in `env`, expected a map
+risso: /home/me/.risso/config.toml: invalid MCP server entry 2 ('github'): invalid type in `env`, expected a map
 ```
 
 对这个名字执行 `get` 也显示同样的信息，对其他服务器的 `get`、`login`、`logout` 照常
-可用。提示只说条目哪里不对，绝不显示它的值。会话不会加载这样的配置：Orca 会给出警告，
+可用。提示只说条目哪里不对，绝不显示它的值。会话不会加载这样的配置：Risso 会给出警告，
 改用默认设置启动，所以条目修好之前，MCP 服务器都不会连接。
 
 `login` 会在浏览器里打开服务器的授权页面，并把地址打印出来以防没有自动打开；
@@ -244,25 +267,24 @@ orca: /home/me/.orca/config.toml: invalid MCP server entry 2 ('github'): invalid
 示例：
 
 ```bash
-orca mcp add docs -- npx -y docs-mcp-server
-orca mcp add search --url https://mcp.example.test/mcp --bearer-token-env-var SEARCH_TOKEN
-orca mcp add tracker --url https://tracker.example.test/mcp
-orca mcp list --json
-orca mcp get docs
-orca mcp login tracker
-orca mcp logout tracker
-orca mcp remove docs
+risso mcp add docs -- npx -y docs-mcp-server
+risso mcp add search --url https://mcp.example.test/mcp --bearer-token-env-var SEARCH_TOKEN
+risso mcp add tracker --url https://tracker.example.test/mcp
+risso mcp list --json
+risso mcp get docs
+risso mcp login tracker
+risso mcp logout tracker
+risso mcp remove docs
 ```
 
 ## 配置和环境变量
 
-设置 `ORCA_HOME` 时，用户配置文件为 `$ORCA_HOME/config.toml`；否则为
-`~/.orca/config.toml`。项目可以提供 `.orca/config.toml`，但只有目录受信任后才会
+用户配置文件是[Risso 主目录](#configuration)中的 `<home>/config.toml`。项目可以提供 `.risso/config.toml`，但只有目录受信任后才会
 加载。生效优先级从高到低为命令行选项、环境变量、受信任项目配置、用户配置和内置
 默认值。
 
-支持的环境覆盖包括 `ORCA_API_KEY`/`DEEPSEEK_API_KEY`、
-`ORCA_MODEL`/`DEEPSEEK_MODEL`、`ORCA_BASE_URL`/`DEEPSEEK_BASE_URL`、`ORCA_MODE`
-和 `ORCA_REASONING_EFFORT`/`DEEPSEEK_REASONING_EFFORT`。不要把凭据提交到源码库；
-`orca doctor --format json` 只报告凭据是否存在及其来源；加上 `--online` 时还会报告
+支持的环境覆盖包括 `RISSO_API_KEY`/`DEEPSEEK_API_KEY`、
+`RISSO_MODEL`/`DEEPSEEK_MODEL`、`RISSO_BASE_URL`/`DEEPSEEK_BASE_URL`、`RISSO_MODE`
+和 `RISSO_REASONING_EFFORT`/`DEEPSEEK_REASONING_EFFORT`。不要把凭据提交到源码库；
+`risso doctor --format json` 只报告凭据是否存在及其来源；加上 `--online` 时还会报告
 服务是否接受它，但绝不输出凭据本身。

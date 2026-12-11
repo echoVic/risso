@@ -6,7 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::PlatformError;
 
 /// Identity obtained from an open filesystem handle.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct FileIdentity(u64, u64);
 
 #[derive(Clone, Copy, Debug)]
@@ -17,6 +17,16 @@ pub struct FileLinks {
 
 pub fn file_links(file: &File) -> io::Result<FileLinks> {
     platform::file_links(file)
+}
+
+/// Identity of the filesystem entry reached by `path`, following links.
+pub fn file_identity(path: &Path) -> io::Result<FileIdentity> {
+    platform::file_identity(path)
+}
+
+/// Whether both paths resolve to entries on the same filesystem volume.
+pub fn same_volume(first: &Path, second: &Path) -> io::Result<bool> {
+    Ok(file_identity(first)?.0 == file_identity(second)?.0)
 }
 
 /// Permission bits used to restore the file where the host supports Unix modes.
@@ -359,6 +369,11 @@ mod platform {
 
     pub(super) use open_directory as open_directory_for_read;
 
+    pub(super) fn file_identity(path: &Path) -> io::Result<FileIdentity> {
+        let metadata = std::fs::metadata(path)?;
+        Ok(FileIdentity(metadata.dev(), metadata.ino()))
+    }
+
     pub(super) fn file_links(file: &File) -> io::Result<FileLinks> {
         let metadata = file.metadata()?;
         Ok(FileLinks {
@@ -622,6 +637,18 @@ mod platform {
             directory = child(&directory, name)?;
         }
         Ok(directory)
+    }
+
+    pub(super) fn file_identity(path: &Path) -> io::Result<FileIdentity> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+
+        let file = std::fs::OpenOptions::new()
+            .access_mode(FILE_READ_ATTRIBUTES)
+            .share_mode(SHARE_READ_WRITE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(super::super::extended_length_path(path))?;
+        Ok(file_links(&file)?.identity)
     }
 
     pub(super) fn file_links(file: &File) -> io::Result<FileLinks> {

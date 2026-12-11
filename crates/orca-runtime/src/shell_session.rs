@@ -284,6 +284,8 @@ enum ShellInput {
 enum ShellChild {
     Process(Child),
     #[cfg(windows)]
+    WindowsDetached(orca_platform::process::ScopedChild),
+    #[cfg(windows)]
     WindowsSandbox(SandboxedChild),
     #[cfg(windows)]
     WindowsSandboxPty(SandboxedPty),
@@ -600,7 +602,9 @@ impl RuntimeShellSessionManager {
                 }
             }
             if uses_seatbelt {
-                process.env("ORCA_SANDBOX", "seatbelt");
+                for name in orca_core::brand::child_env_names("SANDBOX") {
+                    process.env(name, "seatbelt");
+                }
             }
             let stdio = configure_shell_stdio(&mut process, requested_terminal)?;
             let effective_terminal = stdio.effective_terminal();
@@ -1154,7 +1158,7 @@ fn ensure_shell_sandbox_supported(shell: ShellKind, sandbox: ShellSandboxMode) -
         {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Windows PowerShell 5.1 runs in ConstrainedLanguage inside the AppContainer sandbox and cannot satisfy Orca's shell contract; install PowerShell 7 (pwsh.exe) or use cmd.exe",
+                "Windows PowerShell 5.1 runs in ConstrainedLanguage inside the AppContainer sandbox and cannot satisfy Risso's shell contract; install PowerShell 7 (pwsh.exe) or use cmd.exe",
             ));
         }
         if !matches!(sandbox, ShellSandboxMode::DangerFullAccess)
@@ -1254,7 +1258,7 @@ fn spawn_windows_sandbox(
     })
     .map_err(io::Error::other)?;
     let capability_root = orca_core::config::folder_trust::config_dir()
-        .unwrap_or_else(|| command.cwd.join(".orca"))
+        .unwrap_or_else(|| orca_core::project_dirs::project_state_dir(&command.cwd))
         .join("windows-capabilities");
     let capabilities = CapabilityStore::new(capability_root);
     #[cfg(test)]
@@ -1592,6 +1596,8 @@ impl ShellChild {
         match self {
             Self::Process(child) => Ok(child.id()),
             #[cfg(windows)]
+            Self::WindowsDetached(child) => Ok(child.id()),
+            #[cfg(windows)]
             Self::WindowsSandbox(child) => Ok(child.id()),
             #[cfg(windows)]
             Self::WindowsSandboxPty(child) => Ok(child.id()),
@@ -1603,6 +1609,8 @@ impl ShellChild {
     fn try_wait(&mut self) -> io::Result<Option<ShellExitStatus>> {
         match self {
             Self::Process(child) => child.try_wait().map(|status| status.map(Into::into)),
+            #[cfg(windows)]
+            Self::WindowsDetached(child) => child.try_wait().map(|status| status.map(Into::into)),
             #[cfg(windows)]
             Self::WindowsSandbox(child) => child.try_wait().map(|status| {
                 status.map(|status| ShellExitStatus {
@@ -1631,6 +1639,8 @@ impl ShellChild {
         match self {
             Self::Process(child) => child.wait().map(Into::into),
             #[cfg(windows)]
+            Self::WindowsDetached(child) => child.wait().map(Into::into),
+            #[cfg(windows)]
             Self::WindowsSandbox(child) => child.wait().map(|status| ShellExitStatus {
                 success: status.success(),
                 code: status.code(),
@@ -1652,6 +1662,10 @@ impl ShellChild {
         match self {
             Self::Process(child) => orca_tools::process::kill_child_tree(child),
             #[cfg(windows)]
+            Self::WindowsDetached(child) => {
+                let _ = child.kill();
+            }
+            #[cfg(windows)]
             Self::WindowsSandbox(child) => {
                 let _ = child.kill();
             }
@@ -1669,6 +1683,8 @@ impl ShellChild {
     fn process_mut(&mut self) -> &mut Child {
         match self {
             Self::Process(child) => child,
+            #[cfg(windows)]
+            Self::WindowsDetached(_) => unreachable!("detached Windows process uses native pipes"),
             #[cfg(windows)]
             Self::WindowsSandbox(_) => unreachable!("sandbox child is not a standard child"),
             #[cfg(windows)]
@@ -1979,28 +1995,69 @@ fn spawn_configured_shell_with_broker(
         ));
     }
 
+    #[cfg(windows)]
+    if detached {
+        use orca_platform::process::ProcessStdio::Pipe;
+        let launched =
+            if capability.process_class == CapabilityProcessClass::UserTrustedIntegration {
+                broker.launch_user_trusted_detached(
+                    process,
+                    capability.request_id,
+                    capability.cwd,
+                    capability.capabilities,
+                    [Pipe, Pipe, Pipe],
+                )
+            } else {
+                broker.launch_detached(process, capability, [Pipe, Pipe, Pipe])
+            }
+            .map_err(shell_launch_error)?;
+        let mut child = launched.child;
+        let stdin = ShellInput::WindowsSandbox(child.stdin.take());
+        let stdout = Box::new(child.stdout.take().expect("native stdout pipe"));
+        let stderr = Box::new(child.stderr.take().expect("native stderr pipe"));
+        return Ok((
+            ShellChild::WindowsDetached(child),
+            launched.process_job,
+            stdin,
+            stdout,
+            Some(stderr),
+            launched.receipt,
+        ));
+    }
+
     let launched = if capability.process_class == CapabilityProcessClass::UserTrustedIntegration {
+        #[cfg(not(windows))]
         if detached {
             broker.launch_user_trusted_detached(
                 process,
-                capability.request_id.clone(),
-                capability.cwd.clone(),
-                capability.capabilities.clone(),
+                capability.request_id,
+                capability.cwd,
+                capability.capabilities,
             )
         } else {
             broker.launch_user_trusted(
                 process,
-                capability.request_id.clone(),
-                capability.cwd.clone(),
-                capability.capabilities.clone(),
+                capability.request_id,
+                capability.cwd,
+                capability.capabilities,
             )
         }
+        #[cfg(windows)]
+        broker.launch_user_trusted(
+            process,
+            capability.request_id,
+            capability.cwd,
+            capability.capabilities,
+        )
     } else {
+        #[cfg(not(windows))]
         if detached {
             broker.launch_detached(process, capability)
         } else {
             broker.launch(process, capability)
         }
+        #[cfg(windows)]
+        broker.launch(process, capability)
     }
     .map_err(shell_launch_error)?;
     let receipt = launched.receipt.clone();
@@ -2694,6 +2751,7 @@ mod tests {
             "ORCA_SHELL_ESCAPE_HOLDER".to_string(),
             Some("1".to_string()),
         );
+        env.insert("ORCA_HOME".to_string(), None);
         let tasks = TaskRegistry::new("escaped-shell-session".to_string());
         let mut sessions = RuntimeShellSessionManager::new(tasks);
         let handle = sessions

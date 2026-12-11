@@ -1,16 +1,18 @@
-# Orca Agent
+# Risso Agent
 
-Orca Agent is a terminal coding agent for DeepSeek-compatible provider
-configurations. The public package is @blade-ai/orca and the canonical
-installer is [orcaagent.dev](https://orcaagent.dev/).
+Risso Agent is a terminal coding agent for DeepSeek-compatible provider
+configurations. The public package is @blade-ai/risso and the canonical
+installer is [rissoagent.dev](https://rissoagent.dev/).
 
 ## Start here
 
 ~~~bash
-npm install -g @blade-ai/orca
-orca doctor
-orca --cwd ./my-project
+npm i -g @blade-ai/risso
+risso doctor
+risso --cwd ./my-project
 ~~~
+
+For existing installs, see [Migrating from Orca](#quickstart/migrating-from-orca).
 
 The interactive command opens the TUI. It is the best surface for reviewing
 approvals, live activity, local history, and workflow state.
@@ -19,16 +21,16 @@ For automation, use the small public command surface:
 
 | Command | Use |
 | --- | --- |
-| orca doctor | Read-only local diagnostic report. |
-| orca exec | One non-interactive task with optional limits, verifier, and JSONL output. |
-| orca workflow | Launch and control persisted workflow programs. |
-| orca trust | Inspect or change the folder-trust decision. |
+| risso doctor | Read-only local diagnostic report. |
+| risso exec | One non-interactive task with optional limits, verifier, and JSONL output. |
+| risso workflow | Launch and control persisted workflow programs. |
+| risso trust | Inspect or change the folder-trust decision. |
 
 ~~~bash
-orca exec --mode suggest --verifier "cargo test" "Fix the failing test"
-orca exec --output-format jsonl "Inspect the project" > run.jsonl
-orca workflow list --status running
-orca trust show --cwd ./my-project
+risso exec --mode suggest --verifier "cargo test" "Fix the failing test"
+risso exec --output-format jsonl "Inspect the project" > run.jsonl
+risso workflow list --status running
+risso trust show --cwd ./my-project
 ~~~
 
 ## Safety model
@@ -41,8 +43,8 @@ interrupted action before attempting it again.
 
 ## Continue reading
 
-- [Quickstart](quickstart.md)
-- [CLI reference](cli-reference.md)
-- [Approval modes](approval-modes.md)
-- [Configuration](configuration.md)
-- [Workflows](workflows.md)
+- [Quickstart](#quickstart)
+- [CLI reference](#cli-reference)
+- [Approval modes](#approval-modes)
+- [Configuration](#configuration)
+- [Workflows](#workflows)

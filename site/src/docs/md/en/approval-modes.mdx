@@ -1,6 +1,6 @@
 # Approval Modes
 
-Approval mode is one input to Orca's effective capability policy. It does not
+Approval mode is one input to Risso's effective capability policy. It does not
 override folder trust, permission rules, sandbox enforcement, or an explicit
 denial. When multiple permission rules match, the strictest result wins.
 
@@ -14,21 +14,21 @@ denial. When multiple permission rules match, the strictest result wins.
 | full-auto | Full Access using trusted host execution; still subject to OS permissions and configured denials. |
 
 Choose the narrowest mode that can complete the task. Full Access runs host
-tools without Orca's workspace sandbox; it does not override OS permissions,
+tools without Risso's workspace sandbox; it does not override OS permissions,
 workspace trust, or explicit denials.
 
 When the model requests consecutive reads such as `web_search`, `web_fetch`,
-and `read_document`, Orca can run them alongside local read tools in a batch
+and `read_document`, Risso can run them alongside local read tools in a batch
 of up to `tools.max_read_parallel` calls. Every call in the batch must already
-be allowed by the active approval policy. If any call needs approval, Orca
+be allowed by the active approval policy. If any call needs approval, Risso
 processes that batch one call at a time. Network reads also run one at a time
 under a cost cap, such as `--max-cost-usd`. Reads of the same document run
-sequentially. Orca records results in the model's request order.
+sequentially. Risso records results in the model's request order.
 
 ## Select a mode
 
 New TUI sessions default to `full-auto` (yolo) when no mode is configured;
-`orca` enters Full Access without a mode confirmation. Explicit CLI, environment,
+`risso` enters Full Access without a mode confirmation. Explicit CLI, environment,
 and user configuration choices take precedence. Resuming preserves the saved
 conversation mode unless `--yolo` or `--mode` overrides it. Headless `exec` and
 shared daemons default to `auto-edit`; an attached TUI uses the daemon’s policy.
@@ -36,46 +36,46 @@ shared daemons default to `auto-edit`; an attached TUI uses the daemon’s polic
 For a headless run, use --mode:
 
 ~~~bash
-orca exec --mode plan "Inspect the architecture and propose changes"
-orca exec --mode suggest "Fix the failing unit test"
-orca exec --mode auto-edit "Apply the reviewed formatter changes"
-orca exec --mode full-auto "Complete the task with host access"
+risso exec --mode plan "Inspect the architecture and propose changes"
+risso exec --mode suggest "Fix the failing unit test"
+risso exec --mode auto-edit "Apply the reviewed formatter changes"
+risso exec --mode full-auto "Complete the task with host access"
 ~~~
 
 Use `--yolo` as shorthand for `--mode full-auto` when you explicitly want
 Full Access at startup or when resuming a saved conversation:
 
 ~~~bash
-orca --yolo
-orca --yolo --continue
-orca --resume SESSION_ID --yolo
-orca exec --yolo "Complete the task"
-orca exec resume --last --yolo "Continue the task"
+risso --yolo
+risso --yolo --continue
+risso --resume SESSION_ID --yolo
+risso exec --yolo "Complete the task"
+risso exec resume --last --yolo "Continue the task"
 ~~~
 
 `--yolo` selects the mode for this session without a separate Full Access
 confirmation. It overrides the configured mode without changing the config
 file. Do not combine it with `--mode`. The flag also works
-before `exec` (`orca --yolo exec "Complete the task"`) and when starting a daemon
-(`orca --yolo daemon`). An attached session uses the daemon's settings.
+before `exec` (`risso --yolo exec "Complete the task"`) and when starting a daemon
+(`risso --yolo daemon`). An attached session uses the daemon's settings.
 
-Use `--plan` for read-only planning: `orca --plan` or
-`orca exec --plan "Inspect the architecture"`. It overrides the configured or
+Use `--plan` for read-only planning: `risso --plan` or
+`risso exec --plan "Inspect the architecture"`. It overrides the configured or
 resumed mode. `--plan`, `--yolo`, and `--mode` are mutually exclusive.
 
 The root interactive command also accepts `--mode`. Protocol clients can use
-`orca app-server` or `orca acp`; the legacy `--mode server` and `--mode acp`
+`risso app-server` or `risso acp`; the legacy `--mode server` and `--mode acp`
 forms remain supported. Protocol startup rejects prompts and history selectors.
 
 The configuration file uses a top-level mode value, and the environment
-override is ORCA_MODE:
+override is RISSO_MODE:
 
 ~~~toml
 mode = "suggest"
 ~~~
 
 ~~~bash
-export ORCA_MODE="suggest"
+export RISSO_MODE="suggest"
 ~~~
 
 CLI options override environment, trusted project configuration, user
@@ -118,7 +118,7 @@ the input:
 | `1` Allow once | Run this call. |
 | `2` Allow this exact call | Run it, and allow the same tool with the same target again without asking. Not offered when the call has no specific target. |
 | `3` Allow `<tool>` this session | Run it, and stop asking for this tool until you quit. For `computer` it reads **Allow all apps this session**. |
-| `4` Deny | Do not run it. The turn stops, except on an ordinary existing-window panel: Orca can continue with its own window. Esc can stop the whole turn instead: once a computer call has run in the turn, Orca's Esc listener stops the turn even while this panel is open. |
+| `4` Deny | Do not run it. The turn stops, except on an ordinary existing-window panel: Risso can continue with its own window. Esc can stop the whole turn instead: once a computer call has run in the turn, Risso's Esc listener stops the turn even while this panel is open. |
 | `5` Always allow `<tool>` (saved) | MCP tools and computer use. Run it, stop asking for this tool for the rest of the session, and save an allow rule to the user config so future sessions skip the prompt too. For `computer` it reads **Always allow all apps (saved)** and saves `pattern = "*"`. |
 | `6` Always allow the `<server>` server (saved) | MCP tools only. Run it, and do the same for every tool on that server, saving a server-wide allow rule instead. |
 | `7` Always allow this app (saved) | Computer use only. Run it, remember this app for the session, and save an allow rule for its exact bundle id. |
@@ -128,7 +128,7 @@ tool call's target is the tool's own name, so allowing that exact call again
 would allow nothing more than `3` does. If the rule cannot be saved — an
 existing config that fails to parse, for example — the call still runs and the
 rest of this session still skips the prompt; a message explains that the rule
-was not saved. See [Permission rules](#permission-rules) for the rule shape.
+was not saved. See [Permission rules](#approval-modes/permission-rules) for the rule shape.
 
 For `computer` calls with an app target, the choices are `1` Allow once,
 `2` Allow this app this session, `3` Allow all apps this session, `7` Always
@@ -136,13 +136,13 @@ allow this app (saved), `5` Always allow all apps (saved), and `4` Deny. A compu
 
 For one of your existing windows, the panel instead offers `1` **Allow this
 window once**, `2` **Allow this window this session**, and `4` **Deny**.
-Press `4` (Deny) to keep the window and let Orca continue. Esc can stop the
-whole turn instead: once a computer call has run in the turn, Orca's Esc
+Press `4` (Deny) to keep the window and let Risso continue. Esc can stop the
+whole turn instead: once a computer call has run in the turn, Risso's Esc
 listener stops the turn even while this panel is open. The window panel
 offers no saved or all-app options. Outside `full-auto`, app, wildcard and
 whole-tool allow rules do not cover these windows; only an exact window allow
 does. `full-auto` skips window approval; its password-entry rules are described
-below. See [Your windows](computer-use.md#your-windows) for the
+below. See [Your windows](#computer-use/your-windows) for the
 ownership rules and known limits.
 
 Outside `full-auto`, terminals and IDEs need approval for that app itself:
@@ -164,7 +164,7 @@ preapproves password entry. In `full-auto`, password entry uses the ordinary
 that do not run commands. Window deny and prompt rules (`bundle#window:<id>`)
 do not apply there; app deny and prompt rules still apply. Matching deny
 rules still win. See
-[Computer use](computer-use.md#app-approval).
+[Computer use](#computer-use/app-approval).
 
 If the driver detects a password field only during a point action or from a
 stale observation, it refuses unapproved input. Observe again and retry with
@@ -182,24 +182,24 @@ turn continues by itself and the conversation notes it.
 
 ## Plan mode
 
-In plan mode Orca investigates read-only, may ask clarifying questions, and
+In plan mode Risso investigates read-only, may ask clarifying questions, and
 finishes with a proposed plan. A **Plan ready** dialog then offers to implement
 it, which switches back to the mode you were in before planning (auto-edit when
 the session started in plan mode), or to stay in plan mode and refine it. You
 can switch to plan mode in the middle of a conversation. See
-[Terminal UI](terminal-ui.md).
+[Terminal UI](#terminal-ui).
 
 For `computer`, plan mode permits only `list_apps` and `observe`.
 `list_apps` needs no app approval, and `observe` asks for it unless an
 applicable rule or grant already allows it. Your existing windows need their
 own approval even for observe. Rules cannot permit other computer
 actions in plan mode. In `full-auto`, app calls run without app approval; see
-[Computer use](computer-use.md#approval-modes).
+[Computer use](#computer-use/approval-modes).
 
 ## Permission rules
 
 Permission rules decide a tool call before the mode does. They live in the user
-configuration (`~/.orca/config.toml`); a project's `.orca/config.toml` cannot
+configuration (`<home>/config.toml` in the [Risso home](#configuration)); a project's `.risso/config.toml` cannot
 set them.
 
 ~~~toml
@@ -233,13 +233,13 @@ allow rules still respect the separate window and command-running-app limits
 above. Omitting `pattern` is not the same as `pattern = "*"`, which in a path
 stays within one directory. Take care
 with allow rules: `tool = "bash"` with `decision = "allow"` and no `pattern`
-lets Orca run any command without asking.
+lets Risso run any command without asking.
 
 An MCP tool is named `mcp__<server>__<tool>`, so a rule can name one exactly,
 and `mcp__<server>__*` (or just `mcp__<server>`) covers every tool on that
 server. Write MCP rules without a `pattern`: an MCP call's target is the
 tool's own name, such as `mcp__github__create_issue`, so a pattern can only
-repeat what `tool` says. Orca normalizes the server and tool parts of a
+repeat what `tool` says. Risso normalizes the server and tool parts of a
 rule's `mcp__` name the way it names MCP tools, lowercase with every run of
 other characters turned into `_`, so `mcp__My-Server__deleteRepo` names the
 tool `mcp__my_server__deleterepo`. The details of a server in the `/mcp`
@@ -263,7 +263,7 @@ With both rules, every tool on the `github` server runs without asking except
 A pending approval stays answerable while its turn is alive. MCP approvals
 are not resumed after a restart: their tool definitions can change on
 reconnection. Approvals for tools supplied only to the turn are also refused
-on restart unless Orca can restore the same definition. Older saved approval
+on restart unless Risso can restore the same definition. Older saved approval
 continuations without that proof fail closed. Reopening history does not
 authorize a changed or missing tool; inspect the state and start a new request.
 
@@ -274,9 +274,9 @@ Inspect or change it with the public trust command only after reviewing the
 workspace:
 
 ~~~bash
-orca trust show --cwd ./project
-orca trust add --cwd ./project
-orca trust remove --cwd ./project
+risso trust show --cwd ./project
+risso trust add --cwd ./project
+risso trust remove --cwd ./project
 ~~~
 
-See [Configuration](configuration.md) for precedence and storage locations.
+See [Configuration](#configuration) for precedence and storage locations.

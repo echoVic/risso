@@ -14,7 +14,7 @@ In every case the contract is: fail (or recover) *cleanly* — name the session,
 silently drop the conversation, do not hang, do not leave the process in a bad state.
 
 Usage:
-    python3 scripts/eval/session_recovery_probe.py [--binary target/release/orca]
+    python3 scripts/eval/session_recovery_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 PROMPT = "FIMODE=clean remember this"
 
@@ -43,7 +44,7 @@ def free_port() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-session-recovery-probe")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
@@ -66,13 +67,12 @@ def main() -> int:
 
     def fresh_env() -> dict:
         home = tempfile.mkdtemp(prefix="orca-session-recovery-")
-        env = dict(os.environ)
+        env = isolated_env()
         env.update({
             "ORCA_HOME": home,
             "ORCA_API_KEY": "session-recovery-probe",
             "ORCA_BASE_URL": f"http://127.0.0.1:{port}",
         })
-        env.pop("DEEPSEEK_API_KEY", None)
         return env
 
     def run_orca(env: dict, *args: str, cwd: str) -> subprocess.CompletedProcess:

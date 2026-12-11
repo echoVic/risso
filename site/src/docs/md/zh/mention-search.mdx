@@ -27,7 +27,7 @@
 
 ## Mention 附上的内容
 
-Mention 会按原样留在你的消息里，比如 `@src/auth/token.rs`，Orca 会记住你选中的具体是哪一项。发送消息时，每个 mention 会把对应内容附在你的文字后面：
+Mention 会按原样留在你的消息里，比如 `@src/auth/token.rs`，Risso 会记住你选中的具体是哪一项。发送消息时，每个 mention 会把对应内容附在你的文字后面：
 
 | Mention | 模型收到的内容 |
 | --- | --- |
@@ -36,8 +36,8 @@ Mention 会按原样留在你的消息里，比如 `@src/auth/token.rs`，Orca �
 | 插件 | 插件的 manifest。 |
 | MCP 资源 | 从对应 MCP 服务器读取的资源内容。 |
 
-文件 mention 对应的是你在工作区里选中的那个文件。发送时如果某一项已经不可用（比如 skill 被删掉了），Orca 会报错，而不是照常发出消息。
+文件 mention 对应的是你在工作区里选中的那个文件。发送时如果某一项已经不可用（比如 skill 被删掉了），Risso 会报错，而不是照常发出消息。
 
 ## 用 `$` 插入 skill
 
-`$` 会打开同一个选择器，但只列出 skill，这是对单条消息使用某个 skill 最快的方式。Skills 来自 `~/.orca/skills`（或 `$ORCA_HOME/skills`）、`~/.agents/skills`，以及目录受信任后项目里的 `.orca/skills` 和 `.agents/skills`。详见[Skills 与插件](skills-plugins.md)。
+`$` 会打开同一个选择器，但只列出 skill，这是对单条消息使用某个 skill 最快的方式。Skills 来自 [Risso 主目录](#configuration)中的 `<home>/skills`、`~/.agents/skills`，以及目录受信任后项目里的 `.risso/skills`、旧版 `.orca/skills` 和 `.agents/skills`。详见[Skills 与插件](#skills-plugins)。

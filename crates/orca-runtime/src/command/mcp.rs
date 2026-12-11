@@ -50,7 +50,7 @@ pub fn run(request: McpCommandRequest) -> i32 {
     let Some(config_dir) = orca_core::config::file::config_dir() else {
         return fail(
             &mut stderr,
-            "could not resolve the Orca configuration directory",
+            "could not resolve the Risso configuration directory",
         );
     };
     let credentials_path =
@@ -680,7 +680,7 @@ fn success(writer: &mut impl Write, args: std::fmt::Arguments<'_>) -> i32 {
 }
 
 fn fail(writer: &mut impl Write, message: &str) -> i32 {
-    let _ = writeln!(writer, "orca: {message}");
+    let _ = writeln!(writer, "risso: {message}");
     1
 }
 
@@ -853,7 +853,7 @@ mod tests {
         assert_eq!(code, 1);
         assert_eq!(
             stderr.trim_end(),
-            "orca: invalid MCP server name 'a__b': use letters, digits, '-' and '_', without '__'"
+            "risso: invalid MCP server name 'a__b': use letters, digits, '-' and '_', without '__'"
         );
         assert_eq!(
             fs::read_to_string(config_path(temp.path())).unwrap(),
@@ -864,7 +864,7 @@ mod tests {
         assert_eq!(code, 1);
         assert_eq!(
             stderr.trim_end(),
-            "orca: invalid MCP server name 'bad name': use letters, digits, '-' and '_', without '__'"
+            "risso: invalid MCP server name 'bad name': use letters, digits, '-' and '_', without '__'"
         );
         assert_eq!(
             fs::read_to_string(config_path(temp.path())).unwrap(),
@@ -881,7 +881,8 @@ mod tests {
         assert_eq!(
             stderr.trim_end(),
             format!(
-                "orca: MCP server 'docs' already exists in {path}; remove it first with 'orca mcp remove docs'"
+                "risso: MCP server 'docs' already exists in {path}; remove it first with '{} mcp remove docs'",
+                orca_core::brand::launched_command_name()
             )
         );
         assert_eq!(
@@ -908,7 +909,8 @@ mod tests {
             assert_eq!(
                 stderr.trim_end(),
                 format!(
-                    "orca: MCP server name '{second}' clashes with '{first}' in {path}: Orca names both servers' tools mcp__{canonical}__*; choose another name, or remove '{first}' first with 'orca mcp remove {first}'"
+                    "risso: MCP server name '{second}' clashes with '{first}' in {path}: Risso names both servers' tools mcp__{canonical}__*; choose another name, or remove '{first}' first with '{} mcp remove {first}'",
+                    orca_core::brand::launched_command_name()
                 )
             );
             assert_eq!(
@@ -922,7 +924,7 @@ mod tests {
             assert_eq!(code, 1, "{name}");
             assert_eq!(
                 stderr.trim_end(),
-                format!("orca: invalid MCP server name '{name}': it needs a letter or a digit")
+                format!("risso: invalid MCP server name '{name}': it needs a letter or a digit")
             );
         }
         let servers = read_config(temp.path()).mcp_servers;
@@ -1206,11 +1208,11 @@ mod tests {
         .unwrap();
         let broken = [
             format!(
-                "orca: {}: invalid MCP server entry 2 ('github'): invalid type in `env`, expected a map",
+                "risso: {}: invalid MCP server entry 2 ('github'): invalid type in `env`, expected a map",
                 path.display()
             ),
             format!(
-                "orca: {}: invalid MCP server entry 3: missing field `name`",
+                "risso: {}: invalid MCP server entry 3: missing field `name`",
                 path.display()
             ),
         ];
@@ -1375,7 +1377,7 @@ mod tests {
         assert_eq!(code, 1);
         assert_eq!(
             stderr.trim_end(),
-            format!("orca: no MCP server named 'docs' in {path}")
+            format!("risso: no MCP server named 'docs' in {path}")
         );
     }
 
@@ -1409,7 +1411,7 @@ mod tests {
         assert_eq!(code, 1);
         assert_eq!(
             stderr.trim_end(),
-            "orca: invalid --env value 'API_KEY': expected KEY=VALUE"
+            "risso: invalid --env value 'API_KEY': expected KEY=VALUE"
         );
 
         let (code, _stdout, stderr) = run(
@@ -1424,7 +1426,7 @@ mod tests {
         assert_eq!(code, 1);
         assert_eq!(
             stderr.trim_end(),
-            "orca: invalid --header value 'NoColonHere': expected 'Name: value'"
+            "risso: invalid --header value 'NoColonHere': expected 'Name: value'"
         );
     }
 
@@ -1443,7 +1445,7 @@ mod tests {
         assert_eq!(code, 1);
         assert_eq!(
             stderr.trim_end(),
-            "orca: invalid --transport value 'carrier-pigeon': expected 'http' or 'sse'"
+            "risso: invalid --transport value 'carrier-pigeon': expected 'http' or 'sse'"
         );
     }
 
@@ -1460,7 +1462,7 @@ mod tests {
         assert_eq!(code, 1);
         assert_eq!(
             stderr.trim_end(),
-            "orca: either a command or --url is required"
+            "risso: either a command or --url is required"
         );
     }
 
@@ -1478,7 +1480,7 @@ mod tests {
             }),
         );
         assert_eq!(code, 1);
-        assert_eq!(stderr.trim_end(), "orca: --header requires --url");
+        assert_eq!(stderr.trim_end(), "risso: --header requires --url");
 
         let (code, _stdout, stderr) = run(
             temp.path(),
@@ -1492,7 +1494,7 @@ mod tests {
         assert_eq!(code, 1);
         assert_eq!(
             stderr.trim_end(),
-            "orca: --bearer-token-env-var requires --url"
+            "risso: --bearer-token-env-var requires --url"
         );
 
         let (code, _stdout, stderr) = run(
@@ -1505,7 +1507,7 @@ mod tests {
             }),
         );
         assert_eq!(code, 1);
-        assert_eq!(stderr.trim_end(), "orca: --client-id requires --url");
+        assert_eq!(stderr.trim_end(), "risso: --client-id requires --url");
 
         let (code, _stdout, stderr) = run(
             temp.path(),
@@ -1517,7 +1519,7 @@ mod tests {
             }),
         );
         assert_eq!(code, 1);
-        assert_eq!(stderr.trim_end(), "orca: --callback-port requires --url");
+        assert_eq!(stderr.trim_end(), "risso: --callback-port requires --url");
 
         assert!(!config_path(temp.path()).exists());
     }
@@ -1649,7 +1651,7 @@ mod tests {
         assert_eq!(code, 1);
         assert_eq!(
             stderr.trim_end(),
-            "orca: MCP server 'docs' is not logged in"
+            "risso: MCP server 'docs' is not logged in"
         );
     }
 
@@ -1700,7 +1702,7 @@ mod tests {
             assert_eq!(
                 stderr.trim_end(),
                 format!(
-                    "orca: MCP server '{}' does not use OAuth login",
+                    "risso: MCP server '{}' does not use OAuth login",
                     server.name
                 ),
                 "{}",
@@ -1723,7 +1725,7 @@ mod tests {
         assert_eq!(code, 1);
         assert_eq!(
             stderr.trim_end(),
-            format!("orca: no MCP server named 'ghost' in {path}")
+            format!("risso: no MCP server named 'ghost' in {path}")
         );
 
         let (code, _stdout, stderr) = run(
@@ -1735,7 +1737,7 @@ mod tests {
         assert_eq!(code, 1);
         assert_eq!(
             stderr.trim_end(),
-            format!("orca: no MCP server named 'ghost' in {path}")
+            format!("risso: no MCP server named 'ghost' in {path}")
         );
     }
 

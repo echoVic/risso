@@ -305,7 +305,7 @@ pub(crate) fn recall_project_memory_for_root(root: &Path, query: &str) -> Result
     }
     let ranked =
         ranked_candidates_from_index(root, &candidates, &query_tokens).unwrap_or_else(|error| {
-            eprintln!("orca: warning: automatic memory search index unavailable: {error}");
+            eprintln!("risso: warning: automatic memory search index unavailable: {error}");
             rank_candidates_lexically(&candidates, &query_tokens, now)
         });
 
@@ -486,7 +486,7 @@ fn publish_projection_best_effort(root: &Path, candidates: &[AutomaticMemoryCand
         &project_auto_memory_path(root),
         &render_projection(candidates),
     ) {
-        eprintln!("orca: warning: automatic memory projection rebuild failed: {error}");
+        eprintln!("risso: warning: automatic memory projection rebuild failed: {error}");
     }
 }
 

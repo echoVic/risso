@@ -1,5 +1,5 @@
 
-  Orca  vtest
+  Risso  vtest
 
   model   mock · max · auto-edit
   cwd     /tmp

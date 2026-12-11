@@ -16,7 +16,7 @@ The second half is a contract lock, not a bug hunt: if orca ever grows
 cross-process task reads, this suite is where that change becomes visible.
 
 Usage:
-    python3 scripts/eval/task_recovery_probe.py [--binary target/release/orca]
+    python3 scripts/eval/task_recovery_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 
 def free_port() -> int:
@@ -42,7 +43,7 @@ def free_port() -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-task-recovery-probe")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
@@ -57,13 +58,12 @@ def main() -> int:
     provider = mock_provider.serve(port, str(out_dir / "provider-requests.jsonl"), "127.0.0.1")
     home = tempfile.mkdtemp(prefix="orca-task-recovery-home-")
     work = tempfile.mkdtemp(prefix="orca-task-recovery-work-")
-    env = dict(os.environ)
+    env = isolated_env()
     env.update({
         "ORCA_HOME": home,
         "ORCA_API_KEY": "task-recovery-probe",
         "ORCA_BASE_URL": f"http://127.0.0.1:{port}",
     })
-    env.pop("DEEPSEEK_API_KEY", None)
 
     checks: list[tuple[str, bool, str, str]] = []
     results: list[dict] = []

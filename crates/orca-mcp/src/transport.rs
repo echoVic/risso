@@ -184,19 +184,32 @@ pub trait McpTransport: Send + Sync {
 
 /// Connects to the server `config` describes: starts a stdio server, or
 /// opens a remote one, reading a stored OAuth login from `credentials_path`.
+#[cfg(test)]
 pub(crate) fn connect_with_credentials(
     config: &McpServerConfig,
     credentials_path: Option<PathBuf>,
+) -> Result<Box<dyn McpTransport>, String> {
+    connect_with_command(
+        config,
+        credentials_path,
+        orca_core::brand::launched_command_name(),
+    )
+}
+
+pub(crate) fn connect_with_command(
+    config: &McpServerConfig,
+    credentials_path: Option<PathBuf>,
+    command: &'static str,
 ) -> Result<Box<dyn McpTransport>, String> {
     match config.transport {
         McpTransportKind::Stdio => Ok(Box::new(StdioTransport::start(config)?)),
         McpTransportKind::Http => Ok(Box::new(StreamableHttpTransport::new(
             config,
-            remote_auth(config, credentials_path)?,
+            remote_auth(config, credentials_path, command)?,
         )?)),
         McpTransportKind::Sse => Ok(Box::new(SseFallbackTransport::new(
             config,
-            remote_auth(config, credentials_path)?,
+            remote_auth(config, credentials_path, command)?,
         )?)),
     }
 }
@@ -206,9 +219,10 @@ pub(crate) fn connect_with_credentials(
 fn remote_auth(
     config: &McpServerConfig,
     credentials_path: Option<PathBuf>,
+    command: &'static str,
 ) -> Result<Arc<RemoteAuth>, String> {
     remote_url(config)?;
-    RemoteAuth::resolve(config, credentials_path).map(Arc::new)
+    RemoteAuth::resolve(config, credentials_path, command).map(Arc::new)
 }
 
 /// The `initialize` parameters: the protocol version Orca asks for, and who
@@ -218,7 +232,7 @@ pub(crate) fn initialize_params() -> Value {
         "protocolVersion": MCP_PROTOCOL_VERSION,
         "capabilities": {},
         "clientInfo": {
-            "name": "orca",
+            "name": "risso",
             "version": env!("CARGO_PKG_VERSION")
         }
     })
@@ -254,7 +268,7 @@ pub(crate) fn negotiated_protocol_version(
                 .as_str()
                 .map_or_else(|| version.to_string(), str::to_string);
             format!(
-                "MCP server '{server_name}' requires protocol version {version}, which Orca does not support"
+                "MCP server '{server_name}' requires protocol version {version}, which Risso does not support"
             )
         })
 }
@@ -439,5 +453,15 @@ mod test_support {
             self.requests.lock().unwrap().push(request);
             Ok(self.response.clone())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initialize_advertises_risso_as_the_client_name() {
+        assert_eq!(initialize_params()["clientInfo"]["name"], "risso");
     }
 }

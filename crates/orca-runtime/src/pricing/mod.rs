@@ -48,6 +48,10 @@ pub(crate) mod tests {
             .args(["--exact", name, "--nocapture", "--test-threads=1"])
             .env(CHILD_ENV, name)
             .env("ORCA_HOME", home.path())
+            .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+            .env_remove("RISSO_HOME")
+            .env_remove("RISSO_INVOKED_AS")
+            .env_remove("RISSO_NPM_BRIDGE")
             .output()
             .expect("isolated pricing test");
         assert!(

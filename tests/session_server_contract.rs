@@ -109,7 +109,9 @@ impl OrcaCommand {
                     .expect("provision Windows sandbox setup for server contract workspace");
             }
         }
-        ServerTestClient::spawn(&mut self.command, self.home.take())
+        let command =
+            std::mem::replace(&mut self.command, Command::new(env!("CARGO_BIN_EXE_risso")));
+        ServerTestClient::spawn(command, self.home.take())
     }
 
     fn get_envs(&self) -> std::process::CommandEnvs<'_> {
@@ -118,13 +120,17 @@ impl OrcaCommand {
 }
 
 fn orca_command() -> OrcaCommand {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_orca"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     let home = tempfile::Builder::new()
         .prefix("orca-server-contract-")
         .tempdir()
         .expect("create isolated ORCA_HOME");
     trust_all_test_folders(home.path());
-    command.env("ORCA_HOME", home.path());
+    command
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
+        .env("ORCA_HOME", home.path());
     let trust_config_dir = home.path().to_path_buf();
     let current_dir = std::env::current_dir().expect("current test directory");
     trust_test_folder(&current_dir, &trust_config_dir);
@@ -3409,9 +3415,21 @@ fn server_mode_command_exec_honors_cwd_and_env_overrides() {
         .find(|event| event["id"] == "cmd" && event["event"] == "command_exec_completed")
         .expect("command_exec_completed event");
     assert_eq!(completed["exitCode"], 0);
+    let expected_cwd = {
+        #[cfg(windows)]
+        {
+            orca_platform::fs::ordinary_windows_path(command_dir.to_str().unwrap())
+                .expect("ordinary Windows command cwd")
+                .into_owned()
+        }
+        #[cfg(not(windows))]
+        {
+            command_dir.display().to_string()
+        }
+    };
     assert_eq!(
         completed["stdout"],
-        format!("{}|request|added|unset", command_dir.display())
+        format!("{expected_cwd}|request|added|unset")
     );
     assert_eq!(completed["stderr"], "");
 }
@@ -10555,7 +10573,7 @@ fn parse_jsonl(stdout: &[u8]) -> Vec<Value> {
 }
 
 fn with_orca_home<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
-    let _guard = lock_env();
+    let _guard = ProcessOrcaHomeGuard::new();
     let home = tempdir().expect("temp home");
     let previous = std::env::var_os("ORCA_HOME");
     unsafe {
@@ -10570,6 +10588,22 @@ fn with_orca_home<T>(f: impl FnOnce(&std::path::Path) -> T) -> T {
         }
     }
     result
+}
+
+struct ProcessOrcaHomeGuard {
+    _risso_home: orca_core::home::TestRissoHomeGuard,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl ProcessOrcaHomeGuard {
+    fn new() -> Self {
+        let lock = lock_env();
+        let risso_home = orca_core::home::TestRissoHomeGuard::clear();
+        Self {
+            _risso_home: risso_home,
+            _lock: lock,
+        }
+    }
 }
 
 fn lock_env() -> std::sync::MutexGuard<'static, ()> {

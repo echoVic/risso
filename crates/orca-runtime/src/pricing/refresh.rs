@@ -17,10 +17,6 @@ use super::book::{self, CACHE_VERSION, CachedRates, PricingCache};
 use super::rates::Rates;
 
 pub const DEFAULT_URL: &str = "https://models.dev/api.json";
-/// Replaces [`DEFAULT_URL`]; also lets a development build refresh, which is
-/// how tests point it at a local fixture. `off` (case-insensitive) disables
-/// refresh in every build; repository Cargo processes default to `off`.
-pub const URL_ENV: &str = "ORCA_PRICING_URL";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BODY_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -130,7 +126,7 @@ fn try_fetch(
         .get(url)
         .timeout(timeout)
         .header(ACCEPT_ENCODING, "gzip")
-        .header(USER_AGENT, "orca-pricing");
+        .header(USER_AGENT, "risso-pricing");
     if let Some(etag) = previous.and_then(|cache| cache.etag.as_deref()) {
         request = request.header(IF_NONE_MATCH, etag);
     }
@@ -253,7 +249,7 @@ pub(crate) fn ensure_background_refresh(enabled: bool) {
     let cached = book::read_cache(&path, now);
     let Some(url) = refresh_url(
         true,
-        std::env::var(URL_ENV).ok(),
+        orca_core::brand::env_var("PRICING_URL"),
         crate::update_check::is_dev_build_run(),
         cached.as_ref(),
         now,
@@ -515,7 +511,7 @@ mod tests {
         );
         let heads = server.join().unwrap();
         assert!(heads[0].contains("accept-encoding: gzip"), "{heads:?}");
-        assert!(heads[0].contains("user-agent: orca-pricing"), "{heads:?}");
+        assert!(heads[0].contains("user-agent: risso-pricing"), "{heads:?}");
         assert!(!heads[0].contains("if-none-match"), "{heads:?}");
     }
 

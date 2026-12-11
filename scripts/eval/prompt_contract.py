@@ -9,7 +9,7 @@ guards against; the injection cases also assert that shell metacharacters in a
 prompt never execute.
 
 Usage:
-    python3 scripts/eval/prompt_contract.py [--binary target/release/orca]
+    python3 scripts/eval/prompt_contract.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 CASES = [
     {"name": "leading_dash", "prompt": "- leading dash prompt", "note": "issue #61"},
@@ -72,15 +73,14 @@ def run_case(binary: str, port: int, case: dict, timeout: float, out_dir: Path) 
         prompt = case["prompt"]
         # Same construction as terminal_bench/orca_agent.py.
         command = (
-            f"orca exec --mode full-auto --output-format jsonl"
+            f"{shlex.quote(binary)} exec --mode full-auto --output-format jsonl"
             f" --base-url http://127.0.0.1:{port} --api-key prompt-battery"
             f" --cwd {shlex.quote(cwd)} --no-history"
             f" -- {shlex.quote(prompt)}"
         )
-        env = dict(os.environ)
+        env = isolated_env()
         env["ORCA_HOME"] = home
         env["PATH"] = f"{Path(binary).parent}{os.pathsep}{env.get('PATH','')}"
-        env.pop("DEEPSEEK_API_KEY", None)
         started = time.time()
         try:
             completed = subprocess.run(
@@ -112,7 +112,7 @@ def run_case(binary: str, port: int, case: dict, timeout: float, out_dir: Path) 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-prompt-contract")
     parser.add_argument("--timeout", type=float, default=120.0)
     args = parser.parse_args()

@@ -180,7 +180,7 @@ class DeepCompactionRungTests(unittest.TestCase):
         home.mkdir()
         workspace.mkdir()
         prepared = subprocess.run([sys.executable, "-B", str(self.item.prepare)], cwd=workspace,
-                                  env={**os.environ, "CAPABILITY_HOME": str(home)}, capture_output=True, text=True)
+                                  env={**backend.isolated_env(), "CAPABILITY_HOME": str(home)}, capture_output=True, text=True)
         self.assertEqual(prepared.returncode, 0, prepared.stderr)
         sessions = list((home / "sessions").rglob("*.jsonl"))
         self.assertEqual(len(sessions), 1)

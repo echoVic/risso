@@ -1,6 +1,6 @@
 //! Real DeepSeek vision smoke.
 //!
-//! Loads `DEEPSEEK_API_KEY` from the environment or `~/.orca/auth.json`.
+//! Loads the DeepSeek key from the environment or the Risso home's auth.json.
 
 use std::fs;
 
@@ -9,12 +9,10 @@ use orca_core::conversation::{Conversation, ImageDetail, ImageInput, ImageSource
 use orca_provider::ProviderConfig;
 
 fn api_key() -> Option<String> {
-    if let Ok(key) = std::env::var("DEEPSEEK_API_KEY")
-        && !key.trim().is_empty()
-    {
+    if let Some(key) = orca_core::config::file::environment_api_key() {
         return Some(key);
     }
-    let path = dirs::home_dir()?.join(".orca/auth.json");
+    let path = orca_core::config::file::auth_path()?;
     let value: serde_json::Value = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
     value
         .get("DEEPSEEK_API_KEY")
@@ -24,7 +22,7 @@ fn api_key() -> Option<String> {
 
 fn main() {
     let Some(api_key) = api_key() else {
-        eprintln!("DEEPSEEK_API_KEY not found; skipping vision smoke.");
+        eprintln!("No DeepSeek API key found. Skipping vision smoke.");
         return;
     };
     let mut conversation = Conversation::new();

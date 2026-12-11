@@ -131,7 +131,7 @@ fn prepare_interactive_with_default(
 
 pub fn run_protocol(request: ProtocolLaunchRequest) -> i32 {
     if let Err(error) = validate_protocol_request(&request) {
-        eprintln!("orca: {error}");
+        eprintln!("risso: {error}");
         return 1;
     }
     let cwd = request
@@ -154,7 +154,7 @@ pub fn run_protocol(request: ProtocolLaunchRequest) -> i32 {
     let config = match build_run_config(config_request) {
         Ok(config) => config,
         Err(error) => {
-            eprintln!("orca: {error}");
+            eprintln!("risso: {error}");
             return 1;
         }
     };
@@ -170,7 +170,7 @@ fn run_acp(config: RunConfig) -> i32 {
     let host = match crate::runtime_host::RuntimeHost::start() {
         Ok(host) => host,
         Err(error) => {
-            eprintln!("orca: failed to start runtime host: {error}");
+            eprintln!("risso: failed to start runtime host: {error}");
             return 1;
         }
     };
@@ -188,7 +188,7 @@ fn run_subagent_worker_with_reader(request: SubagentWorkerLaunchRequest, reader:
     let subagent_request: SubagentRequest = match serde_json::from_str(&request.request_json) {
         Ok(request) => request,
         Err(error) => {
-            eprintln!("orca: invalid subagent worker request JSON: {error}");
+            eprintln!("risso: invalid subagent worker request JSON: {error}");
             return 1;
         }
     };
@@ -196,7 +196,7 @@ fn run_subagent_worker_with_reader(request: SubagentWorkerLaunchRequest, reader:
         match resolve_worker_api_key_from_reader(request.api_key, request.api_key_stdin, reader) {
             Ok(api_key) => api_key,
             Err(error) => {
-                eprintln!("orca: {error}");
+                eprintln!("risso: {error}");
                 return 1;
             }
         };
@@ -209,7 +209,7 @@ fn run_subagent_worker_with_reader(request: SubagentWorkerLaunchRequest, reader:
             key
         }
         _ => {
-            eprintln!("orca: invalid detached permission response public key");
+            eprintln!("risso: invalid detached permission response public key");
             return 1;
         }
     };
@@ -217,14 +217,14 @@ fn run_subagent_worker_with_reader(request: SubagentWorkerLaunchRequest, reader:
         match orca_core::thread_identity::TurnId::parse(request.child_turn_id.clone()) {
             Ok(turn_id) => turn_id,
             Err(error) => {
-                eprintln!("orca: invalid detached child turn id: {error}");
+                eprintln!("risso: invalid detached child turn id: {error}");
                 return 1;
             }
         };
     let worktree = match validate_worktree_pair(request.worktree_repo_root, request.worktree_path) {
         Ok(worktree) => worktree,
         Err(error) => {
-            eprintln!("orca: {error}");
+            eprintln!("risso: {error}");
             return 1;
         }
     };
@@ -244,7 +244,7 @@ fn run_subagent_worker_with_reader(request: SubagentWorkerLaunchRequest, reader:
     let mut config = match build_run_config(config_request) {
         Ok(config) => config,
         Err(error) => {
-            eprintln!("orca: {error}");
+            eprintln!("risso: {error}");
             return 1;
         }
     };

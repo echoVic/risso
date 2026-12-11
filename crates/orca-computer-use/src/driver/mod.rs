@@ -6,7 +6,7 @@ pub fn run_stdio() -> i32 {
     {
         use crate::serve::{LineWriter, serve};
         let Some(home) = orca_core::home::orca_home() else {
-            eprintln!("Could not resolve Orca home for computer-use session lock");
+            eprintln!("Could not resolve Risso home for computer-use session lock");
             return 2;
         };
         // Initialize AppKit and CoreGraphics on the actual main thread before

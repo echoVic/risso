@@ -3693,7 +3693,7 @@ fn a_turn_ended_by_your_denial_shows_the_notice_and_no_failure_line() {
         .iter()
         .filter(|message| {
             matches!(message, ChatMessage::System { text, .. }
-                if text == "Denied. Tell Orca what to do instead.")
+                if text == "Denied. Tell Risso what to do instead.")
         })
         .count();
     assert_eq!(notices, 1, "{:?}", state.transcript.messages);

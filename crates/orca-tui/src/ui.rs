@@ -2612,7 +2612,7 @@ fn welcome_right_column(
         vec![
             Span::styled("› ", whale),
             Span::styled("/trust", muted),
-            Span::styled(" to let Orca read and edit this directory", text),
+            Span::styled(" to let Risso read and edit this directory", text),
         ]
     } else {
         vec![
@@ -2625,14 +2625,14 @@ fn welcome_right_column(
     let mut rows = vec![vec![]];
     if wordmark {
         rows.extend([
-            vec![Span::styled("   ___                ", whale)],
-            vec![Span::styled("  / _ \\ _ __ ___ __ _ ", whale)],
-            vec![Span::styled(" | | | | '__/ __/ _` |", whale)],
-            vec![Span::styled(" | |_| | | | (_| (_| |", whale)],
-            vec![Span::styled("  \\___/|_|  \\___\\__,_|", whale), version],
+            vec![Span::styled("  ____  _", whale)],
+            vec![Span::styled(" |  _ \\(_)___ ___  ___", whale)],
+            vec![Span::styled(" | |_) | / __/ __|/ _ \\", whale)],
+            vec![Span::styled(" |  _ <| \\__ \\__ \\ (_) |", whale)],
+            vec![Span::styled(" |_| \\_\\_|___/___/\\___/", whale), version],
         ]);
     } else {
-        rows.push(vec![Span::styled("Orca", whale), version]);
+        rows.push(vec![Span::styled("Risso", whale), version]);
     }
     rows.extend([
         vec![],
@@ -5447,7 +5447,7 @@ fn render_activity(frame: &mut Frame, area: Rect, activity_lines: &[Line<'static
     frame.render_widget(paragraph, area);
 }
 
-fn format_elapsed_compact(elapsed_secs: u64) -> String {
+pub(crate) fn format_elapsed_compact(elapsed_secs: u64) -> String {
     if elapsed_secs < 60 {
         return format!("{elapsed_secs}s");
     }
@@ -6307,9 +6307,9 @@ fn approval_option_detail(
             if is_existing_window(tool, target)
                 && !target.is_some_and(|target| target.ends_with("#secure")) =>
         {
-            "keep the window to yourself; Orca opens its own"
+            "keep the window to yourself; Risso opens its own"
         }
-        ApprovalOption::Deny => "ask Orca for another way",
+        ApprovalOption::Deny => "ask Risso for another way",
     }
 }
 
@@ -6580,7 +6580,7 @@ fn render_setup(frame: &mut Frame, state: &AppState, textarea: &TextArea, theme:
                 )),
                 Line::from(""),
                 Line::from(Span::styled(
-                    "  Orca needs a DeepSeek API key to function.",
+                    "  Risso needs a DeepSeek API key to function.",
                     Style::default().fg(theme.text),
                 )),
                 Line::from(Span::styled(
@@ -6618,7 +6618,7 @@ fn render_setup(frame: &mut Frame, state: &AppState, textarea: &TextArea, theme:
                 .first_run
                 .as_ref()
                 .map(|first_run| path_for_display(&first_run.auth_path))
-                .unwrap_or_else(|| "~/.orca/auth.json".to_string());
+                .unwrap_or_else(|| "~/.risso/auth.json".to_string());
             let mut content = vec![
                 Line::from(""),
                 Line::from(Span::styled(
@@ -6639,7 +6639,7 @@ fn render_setup(frame: &mut Frame, state: &AppState, textarea: &TextArea, theme:
             content.extend([
                 Line::from(""),
                 Line::from(Span::styled(
-                    "  You're all set! Orca is ready to use.",
+                    "  You're all set! Risso is ready to use.",
                     Style::default().fg(theme.text),
                 )),
                 Line::from(""),
@@ -9121,7 +9121,7 @@ mod tests {
             "Allow this window this session",
             "skip approval for this window until you quit",
             "Deny",
-            "keep the window to yourself; Orca opens its own",
+            "keep the window to yourself; Risso opens its own",
         ] {
             assert!(frame.contains(text), "missing {text:?}: {frame}");
         }
@@ -10138,7 +10138,7 @@ mod tests {
 
     #[test]
     fn a_long_system_notice_collapses_to_its_first_line() {
-        let text = "Shell unavailable under the current restricted policy\nno OS-enforced sandbox backend\nrun Orca on a host that permits sandbox enforcement";
+        let text = "Shell unavailable under the current restricted policy\nno OS-enforced sandbox backend\nrun Risso on a host that permits sandbox enforcement";
         let collapsed = message_text(
             None,
             &ChatMessage::System {
@@ -10690,7 +10690,7 @@ mod tests {
             "whale mark should have a relaxed horizontal silhouette: {rendered}"
         );
         assert!(
-            rendered.contains("   ___"),
+            rendered.contains("  ____  _"),
             "brand wordmark missing: {rendered}"
         );
     }
@@ -10817,7 +10817,7 @@ mod tests {
 
         let short = frame_string(&mut state, 90, 16);
         assert!(!short.contains("___"), "{short}");
-        assert!(short.contains("Orca  v"), "{short}");
+        assert!(short.contains("Risso  v"), "{short}");
     }
 
     #[test]
@@ -17343,6 +17343,7 @@ mod tests {
             ("console/review.rs", include_str!("console/review.rs")),
             ("console/details.rs", include_str!("console/details.rs")),
             ("console/overview.rs", include_str!("console/overview.rs")),
+            ("console/terminal.rs", include_str!("console/terminal.rs")),
             ("shortcuts.rs", include_str!("shortcuts.rs")),
             ("recap_view.rs", include_str!("recap_view.rs")),
             ("surface_view.rs", include_str!("surface_view.rs")),
@@ -17400,6 +17401,41 @@ mod tests {
                 "WELCOME_WHALE_ART row {index} is {width} columns wide (max {WELCOME_ART_WIDTH}): {row:?}"
             );
         }
+    }
+
+    #[test]
+    fn welcome_wordmark_spells_risso() {
+        let state = golden_state();
+        let theme = Theme::named(orca_core::config::ThemeName::Dark);
+        let rows = welcome_right_column(&state, &theme, 60, true);
+        let wordmark = rows
+            .iter()
+            .take(6)
+            .map(|row| {
+                row.iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            &wordmark[1..5],
+            &[
+                "  ____  _",
+                " |  _ \\(_)___ ___  ___",
+                " | |_) | / __/ __|/ _ \\",
+                " |  _ <| \\__ \\__ \\ (_) |",
+            ]
+        );
+        assert_eq!(wordmark[5], " |_| \\_\\_|___/___/\\___/  v0.4.32");
+
+        let beside_whale = |width| {
+            build_welcome_lines(&state, &theme, width, 40)
+                .iter()
+                .any(|row| row.to_string().contains('⣿') && row.to_string().contains("____  _"))
+        };
+        // The two tips are 42 columns wide and set the full layout's minimum.
+        assert!(!beside_whale(83));
+        assert!(beside_whale(84));
     }
 
     #[test]

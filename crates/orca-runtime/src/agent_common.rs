@@ -249,7 +249,7 @@ pub fn format_subagent_guidance(delegation: DelegationPolicy) -> String {
 - {context_rule}
 - Keep single-file work, small lookups, coupled edits, and user input local.
 - Continue non-overlapping work. Integrate exact evidence, including missing-file errors; do not repeat searches/reread cited files unless verifying a concrete inconsistency.
-- If only child results remain, end your reply. Orca resumes the turn as results arrive.
+- If only child results remain, end your reply. Risso resumes the turn as results arrive.
 - One launch per named branch. Integrate all results and questions. Replace only for explicit exhaustive completion or a new independently bounded blocking question.
 - Stop when briefing costs exceed remaining work. Capacity is a ceiling, not a target/quota.
 Roles, tool ceilings, reports: see `subagent`."#
@@ -374,7 +374,7 @@ pub fn explicit_skill_context(cwd: &Path, prompt: &str) -> Option<String> {
     match skills::explicit_skill_prompt_block(cwd, prompt) {
         Ok(block) => block,
         Err(error) => {
-            eprintln!("orca: warning: failed to load explicit skills: {error}");
+            eprintln!("risso: warning: failed to load explicit skills: {error}");
             None
         }
     }
@@ -624,7 +624,7 @@ mod tests {
         for policy in [DelegationPolicy::Adaptive, DelegationPolicy::Explicit] {
             let guidance = format_subagent_guidance(policy);
             assert!(guidance.contains("If only child results remain, end your reply"));
-            assert!(guidance.contains("Orca resumes the turn as results arrive"));
+            assert!(guidance.contains("Risso resumes the turn as results arrive"));
         }
     }
 

@@ -2,10 +2,10 @@
 
 Run the same S1–S8 and M1–M7 prompts before and after a change. Python uses only
 the standard library; run it in isolated mode (`python3 -I`). Requires macOS,
-tmux, Xcode command-line tools (`swiftc`), and `target/release/orca`.
+tmux, Xcode command-line tools (`swiftc`), and `target/release/risso`.
 
 ```sh
-env -u NODE_OPTIONS cargo build --release --locked --bin orca
+env -u NODE_OPTIONS cargo build --release --locked --bin risso
 python3 -I -m unittest discover -s scripts/eval/computer_use -p 'test_*.py'
 python3 -I scripts/eval/computer_use/run.py --dry-run --out /tmp/orca-cu-dry-01
 ```
@@ -42,9 +42,10 @@ moved into `archive/<run-id>/` before setup. Per-task outputs are moved to
 `evidence/<task>/previous-outputs/`; draft.txt is reset. The generated uncompressed
 PDF has a correct xref and two page objects; PDFKit independently checks its page
 count. Auto memory is disabled in the temporary home for reproducibility.
-HOME and TMPDIR are preserved. `~/.orca` is never written. Only the live child
-exec wrapper reads `DEEPSEEK_API_KEY` from `~/.orca/auth.json`, keeps it in memory,
-and injects it into Orca; it never appears in tmux command arguments or reports.
+HOME and TMPDIR are preserved. Test home writes stay under `/tmp/orca-cu-baseline/`, outside `~/.orca` and `~/.risso`. The parent process checks `RISSO_API_KEY`, `ORCA_API_KEY`, and `DEEPSEEK_API_KEY` in that order,
+then checks `auth.json` in the [Risso home](../../../README.md#migrating-from-orca). A private one-shot
+socket passes the key to the launcher, which sets it in the TUI environment.
+The key stays out of tmux command arguments and reports.
 
 The Python foreground loop owns task advancement. Each task completes this
 sequence before another starts: reset → preflight → service health → fresh TUI →

@@ -1,15 +1,16 @@
 #!/usr/bin/env node
 
+import { realApiEnv, sourceApiKey, writeRealApiConfig } from "./source-home.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 
-const bin = path.resolve(process.argv[2] ?? "target/debug/orca");
+const bin = path.resolve(process.argv[2] ?? "target/debug/risso");
 const timeoutMs = 180_000;
 const projectionKey = "orca.dev/projection";
 const children = new Set();
@@ -143,11 +144,7 @@ function messages(frames, kind = "agent_message_chunk") {
 
 async function main() {
   assert.notEqual(process.platform, "win32", "local ACP daemon is currently Unix-only");
-  const sourceHome = process.env.ORCA_HOME ?? path.join(os.homedir(), ".orca");
-  let key = process.env.ORCA_API_KEY ?? process.env.DEEPSEEK_API_KEY;
-  if (!key && existsSync(path.join(sourceHome, "auth.json"))) {
-    key = JSON.parse(readFileSync(path.join(sourceHome, "auth.json"), "utf8")).DEEPSEEK_API_KEY;
-  }
+  const key = sourceApiKey();
   assert.ok(key, "DeepSeek credential is required; missing credentials are not a pass");
   root = realpathSync(mkdtempSync("/tmp/orca-acp-acceptance-"));
   const home = path.join(root, "home");
@@ -155,8 +152,8 @@ async function main() {
   mkdirSync(home, { mode: 0o700 });
   mkdirSync(cwd, { mode: 0o700 });
   writeFileSync(path.join(root, "ownership.json"), JSON.stringify({ purpose: "ACP acceptance", root, process: process.pid }), { mode: 0o600 });
-  writeFileSync(path.join(home, "config.toml"), "update_check = false\nauto_memory = false\n", { mode: 0o600 });
-  const env = { ...process.env, ORCA_HOME: home, ORCA_API_KEY: key };
+  writeRealApiConfig(home);
+  const env = realApiEnv(home, key);
   const socket = path.join(root, "daemon.sock");
   const daemonArgs = ["--model", "deepseek-flash", "daemon", "--cwd", cwd, "--socket", socket];
   let daemon = start(daemonArgs, env);

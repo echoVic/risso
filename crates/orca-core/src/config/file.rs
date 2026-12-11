@@ -370,7 +370,14 @@ pub fn auth_path() -> Option<PathBuf> {
 /// Return the project-local configuration path for a workspace. The existing
 /// folder-trust gate remains responsible for deciding whether it is loaded.
 pub fn project_config_path(cwd: &Path) -> PathBuf {
-    cwd.join(".orca").join(USER_CONFIG_FILE)
+    crate::project_dirs::project_state_dirs_for_read(cwd)
+        .into_iter()
+        .map(|dir| dir.join(USER_CONFIG_FILE))
+        .find(|path| path.exists())
+        .unwrap_or_else(|| {
+            cwd.join(crate::brand::PROJECT_DIR_NAME)
+                .join(USER_CONFIG_FILE)
+        })
 }
 
 pub fn load_layered_config(cwd: &Path) -> FileConfig {
@@ -388,26 +395,26 @@ pub fn load_effective_config(cwd: &Path, cli: ConfigOverrides) -> Result<FileCon
 
 pub fn environment_overrides() -> Result<ConfigOverrides, String> {
     Ok(ConfigOverrides {
-        model: std::env::var("ORCA_MODEL")
-            .ok()
-            .or_else(|| std::env::var("DEEPSEEK_MODEL").ok()),
-        mode: std::env::var("ORCA_MODE")
-            .ok()
+        model: product_or_deepseek_env("MODEL"),
+        mode: crate::brand::env_var("MODE")
             .map(|mode| parse_approval_mode_value(&mode))
             .transpose()?,
-        api_key: std::env::var("ORCA_API_KEY")
-            .ok()
-            .or_else(|| std::env::var("DEEPSEEK_API_KEY").ok()),
-        base_url: std::env::var("ORCA_BASE_URL")
-            .ok()
-            .or_else(|| std::env::var("DEEPSEEK_BASE_URL").ok())
+        api_key: environment_api_key(),
+        base_url: product_or_deepseek_env("BASE_URL")
             .and_then(|value| normalize_base_url_override(&value)),
-        reasoning_effort: std::env::var("ORCA_REASONING_EFFORT")
-            .ok()
-            .or_else(|| std::env::var("DEEPSEEK_REASONING_EFFORT").ok())
+        reasoning_effort: product_or_deepseek_env("REASONING_EFFORT")
             .map(|effort| parse_reasoning_effort(&effort))
             .transpose()?,
     })
+}
+
+/// Resolve the provider API key by environment precedence, including empty values.
+pub fn environment_api_key() -> Option<String> {
+    product_or_deepseek_env("API_KEY")
+}
+
+fn product_or_deepseek_env(suffix: &str) -> Option<String> {
+    crate::brand::env_var(suffix).or_else(|| std::env::var(format!("DEEPSEEK_{suffix}")).ok())
 }
 
 pub fn parse_approval_mode_value(mode: &str) -> Result<ApprovalMode, String> {
@@ -454,7 +461,7 @@ fn load_layered_config_from_optional_paths(
     let project_is_trusted = user_path.and_then(Path::parent).is_some_and(|config_dir| {
         super::folder_trust::is_trusted_with_config_dir(project_root, config_dir)
     });
-    let project_path = project_root.join(".orca/config.toml");
+    let project_path = project_config_path(project_root);
     let mut user_layer = None;
     if project_is_trusted && let Some(mut project) = load_toml_value(&project_path) {
         remove_project_denied_fields(&mut project);
@@ -467,13 +474,13 @@ fn load_layered_config_from_optional_paths(
         Err(error) => match user_layer.and_then(|user| file_config_from_value(user).ok()) {
             Some(config) => {
                 eprintln!(
-                    "orca: warning: project config parse error in {}, ignoring it: {error}",
+                    "risso: warning: project config parse error in {}, ignoring it: {error}",
                     project_path.display()
                 );
                 config
             }
             None => {
-                eprintln!("orca: warning: config parse error, using defaults: {error}");
+                eprintln!("risso: warning: config parse error, using defaults: {error}");
                 FileConfig::default()
             }
         },
@@ -499,7 +506,7 @@ fn file_config_from_value(value: Value) -> Result<FileConfig, String> {
 /// cannot be read, or is not TOML, is left out, with a warning.
 fn load_toml_value(path: &Path) -> Option<Value> {
     read_toml_value(path).unwrap_or_else(|warning| {
-        eprintln!("orca: warning: {warning}");
+        eprintln!("risso: warning: {warning}");
         None
     })
 }
@@ -688,7 +695,7 @@ pub fn save_api_key(api_key: &str) {
 
 pub fn save_api_key_checked(api_key: &str) -> io::Result<PathBuf> {
     let dir = config_dir()
-        .ok_or_else(|| io::Error::other("could not resolve the Orca configuration directory"))?;
+        .ok_or_else(|| io::Error::other("could not resolve the Risso configuration directory"))?;
     save_api_key_checked_to_dir(&dir, api_key)
 }
 
@@ -725,7 +732,7 @@ pub fn persist_user_model_settings(
     reasoning_effort: Option<ReasoningEffort>,
 ) -> io::Result<PathBuf> {
     let dir = config_dir()
-        .ok_or_else(|| io::Error::other("could not resolve the Orca configuration directory"))?;
+        .ok_or_else(|| io::Error::other("could not resolve the Risso configuration directory"))?;
     persist_user_model_settings_to_dir(&dir, model, reasoning_effort)
 }
 
@@ -756,6 +763,54 @@ mod tests {
     // Shared with the `home` tests: both change the process-wide `ORCA_HOME`.
     use crate::home::ENV_LOCK as EFFECTIVE_CONFIG_ENV_LOCK;
 
+    struct EffectiveConfigEnvGuard {
+        // Fields drop in declaration order, so restore RISSO_HOME before releasing the lock.
+        _risso_home: crate::home::TestRissoHomeGuard,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    fn lock_effective_config_env() -> EffectiveConfigEnvGuard {
+        // Take the lock before clearing RISSO_HOME and release it after restoring RISSO_HOME.
+        let lock = EFFECTIVE_CONFIG_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let risso_home = crate::home::TestRissoHomeGuard::clear();
+        EffectiveConfigEnvGuard {
+            _risso_home: risso_home,
+            _lock: lock,
+        }
+    }
+
+    #[test]
+    fn effective_config_env_lock_recovers_from_poison() {
+        const CHILD: &str = "RISSO_TEST_POISON_CONFIG_ENV_LOCK";
+        if std::env::var_os(CHILD).is_some() {
+            let panic = std::panic::catch_unwind(|| {
+                let _lock = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+                panic!("poison the config environment mutex");
+            });
+            assert!(panic.is_err());
+            assert!(EFFECTIVE_CONFIG_ENV_LOCK.is_poisoned());
+            let _guard = lock_effective_config_env();
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config::file::tests::effective_config_env_lock_recovers_from_poison",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+    }
+
     /// Runs `test` with `ORCA_BASE_URL` set to `value` and the legacy
     /// `DEEPSEEK_BASE_URL` cleared, restoring both afterwards.
     fn with_base_url_env<T>(value: &str, test: impl FnOnce() -> T) -> T {
@@ -777,7 +832,7 @@ mod tests {
                 }
             }
         }
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let _restore = Restore {
             orca: std::env::var("ORCA_BASE_URL").ok(),
             deepseek: std::env::var("DEEPSEEK_BASE_URL").ok(),
@@ -833,6 +888,41 @@ mod tests {
     }
 
     #[test]
+    fn project_config_prefers_risso_with_orca_fallback() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let user_config = home.path().join("config.toml");
+        let legacy = project.path().join(".orca/config.toml");
+        let current = project.path().join(".risso/config.toml");
+        fs::write(&user_config, "").unwrap();
+        super::super::folder_trust::set_trust_with_config_dir(
+            project.path(),
+            home.path(),
+            super::super::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+        assert_eq!(project_config_path(project.path()), current);
+        fs::create_dir(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, "[rewind]\nmax_checkpoints = 7\n").unwrap();
+        assert_eq!(project_config_path(project.path()), legacy);
+        assert_eq!(
+            load_layered_config_from_paths(&user_config, project.path())
+                .rewind
+                .max_checkpoints,
+            7
+        );
+        fs::create_dir(current.parent().unwrap()).unwrap();
+        fs::write(&current, "[rewind]\nmax_checkpoints = 9\n").unwrap();
+        assert_eq!(project_config_path(project.path()), current);
+        assert_eq!(
+            load_layered_config_from_paths(&user_config, project.path())
+                .rewind
+                .max_checkpoints,
+            9
+        );
+    }
+
+    #[test]
     fn a_project_config_cannot_turn_off_the_foreground_fallback() {
         let dir = tempfile::tempdir().unwrap();
         let user_path = dir.path().join("user.toml");
@@ -881,7 +971,7 @@ mod tests {
 
     #[test]
     fn effective_config_applies_file_environment_and_cli_in_order() {
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let temp = tempfile::tempdir().unwrap();
         fs::write(temp.path().join("config.toml"), "model = 'file-model'\n").unwrap();
         unsafe {
@@ -906,8 +996,71 @@ mod tests {
     }
 
     #[test]
+    fn risso_env_overrides_win_over_orca_and_deepseek() {
+        struct Restore([(&'static str, Option<std::ffi::OsString>); 3]);
+
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (name, value) in &self.0 {
+                    unsafe {
+                        match value {
+                            Some(value) => std::env::set_var(name, value),
+                            None => std::env::remove_var(name),
+                        }
+                    }
+                }
+            }
+        }
+
+        let _guard = lock_effective_config_env();
+        let names = ["RISSO_MODEL", "ORCA_MODEL", "DEEPSEEK_MODEL"];
+        let _restore = Restore(names.map(|name| (name, std::env::var_os(name))));
+        for (name, value) in names.into_iter().zip(["a", "b", "c"]) {
+            unsafe { std::env::set_var(name, value) };
+        }
+
+        assert_eq!(environment_overrides().unwrap().model.as_deref(), Some("a"));
+        unsafe { std::env::remove_var("RISSO_MODEL") };
+        assert_eq!(environment_overrides().unwrap().model.as_deref(), Some("b"));
+        unsafe { std::env::remove_var("ORCA_MODEL") };
+        assert_eq!(environment_overrides().unwrap().model.as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn empty_risso_api_key_still_wins_over_orca_and_deepseek() {
+        struct Restore([(&'static str, Option<std::ffi::OsString>); 3]);
+
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                for (name, value) in &self.0 {
+                    unsafe {
+                        match value {
+                            Some(value) => std::env::set_var(name, value),
+                            None => std::env::remove_var(name),
+                        }
+                    }
+                }
+            }
+        }
+
+        let _guard = lock_effective_config_env();
+        let names = ["RISSO_API_KEY", "ORCA_API_KEY", "DEEPSEEK_API_KEY"];
+        let _restore = Restore(names.map(|name| (name, std::env::var_os(name))));
+        unsafe {
+            std::env::set_var("RISSO_API_KEY", "");
+            std::env::set_var("ORCA_API_KEY", "legacy-key");
+            std::env::set_var("DEEPSEEK_API_KEY", "deepseek-key");
+        }
+
+        assert_eq!(
+            environment_overrides().unwrap().api_key.as_deref(),
+            Some("")
+        );
+    }
+
+    #[test]
     fn effective_config_rejects_invalid_environment_mode() {
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let temp = tempfile::tempdir().unwrap();
         unsafe {
             std::env::set_var("ORCA_HOME", temp.path());
@@ -2722,7 +2875,7 @@ workflowKeywordTriggerEnabled = true
 
     #[test]
     fn persist_user_model_settings_writes_values_preserving_other_keys() {
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let temp = tempfile::tempdir().unwrap();
         unsafe {
             std::env::set_var(ORCA_HOME_ENV, temp.path());
@@ -2751,7 +2904,7 @@ workflowKeywordTriggerEnabled = true
 
     #[test]
     fn persist_user_model_settings_preserves_comments_and_formatting() {
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let temp = tempfile::tempdir().unwrap();
         unsafe {
             std::env::set_var(ORCA_HOME_ENV, temp.path());
@@ -2792,7 +2945,7 @@ workflowKeywordTriggerEnabled = true
 
     #[test]
     fn persist_user_model_settings_creates_config_when_missing() {
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let temp = tempfile::tempdir().unwrap();
         unsafe {
             std::env::set_var(ORCA_HOME_ENV, temp.path());
@@ -2940,7 +3093,7 @@ workflowKeywordTriggerEnabled = true
 
     #[test]
     fn persist_user_model_settings_rejects_unparseable_existing_config() {
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let temp = tempfile::tempdir().unwrap();
         unsafe {
             std::env::set_var(ORCA_HOME_ENV, temp.path());
@@ -2978,7 +3131,7 @@ workflowKeywordTriggerEnabled = true
 
     #[test]
     fn persist_user_model_settings_leaves_fields_untouched_when_none() {
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let temp = tempfile::tempdir().unwrap();
         unsafe {
             std::env::set_var(ORCA_HOME_ENV, temp.path());
@@ -3003,7 +3156,7 @@ workflowKeywordTriggerEnabled = true
 
     #[test]
     fn persist_user_model_settings_does_not_create_a_missing_file_for_noop() {
-        let _guard = EFFECTIVE_CONFIG_ENV_LOCK.lock().unwrap();
+        let _guard = lock_effective_config_env();
         let temp = tempfile::tempdir().unwrap();
         unsafe {
             std::env::set_var(ORCA_HOME_ENV, temp.path());

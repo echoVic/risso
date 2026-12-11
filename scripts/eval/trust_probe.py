@@ -12,7 +12,7 @@ decision model:
   (issue #75)
 
 Usage:
-    python3 scripts/eval/trust_probe.py [--binary target/release/orca]
+    python3 scripts/eval/trust_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -23,11 +23,12 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from source_home import isolated_env
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-trust-probe")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
@@ -36,9 +37,8 @@ def main() -> int:
         return 2
 
     home = tempfile.mkdtemp(prefix="orca-trust-probe-")
-    env = dict(os.environ)
+    env = isolated_env()
     env["ORCA_HOME"] = home
-    env.pop("DEEPSEEK_API_KEY", None)
 
     failures = 0
 

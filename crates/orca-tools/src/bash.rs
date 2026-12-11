@@ -806,10 +806,15 @@ mod tests {
             return;
         }
         let dir = tempfile::TempDir::new().unwrap();
-        let names = ["ORCA_API_KEY", "DEEPSEEK_API_KEY", "BRAVE_SEARCH_API_KEY"];
+        let names = [
+            "ORCA_API_KEY",
+            "RISSO_API_KEY",
+            "DEEPSEEK_API_KEY",
+            "BRAVE_SEARCH_API_KEY",
+        ];
         let script = platform_script(
-            "printf '%s|%s|%s' \"${ORCA_API_KEY-unset}\" \"${DEEPSEEK_API_KEY-unset}\" \"${BRAVE_SEARCH_API_KEY-unset}\"",
-            "[Console]::Out.Write(((@('ORCA_API_KEY','DEEPSEEK_API_KEY','BRAVE_SEARCH_API_KEY') | ForEach-Object { if ([Environment]::GetEnvironmentVariable($_)) { 'set' } else { 'unset' } }) -join '|'))",
+            "printf '%s|%s|%s|%s' \"${ORCA_API_KEY-unset}\" \"${RISSO_API_KEY-unset}\" \"${DEEPSEEK_API_KEY-unset}\" \"${BRAVE_SEARCH_API_KEY-unset}\"",
+            "[Console]::Out.Write(((@('ORCA_API_KEY','RISSO_API_KEY','DEEPSEEK_API_KEY','BRAVE_SEARCH_API_KEY') | ForEach-Object { if ([Environment]::GetEnvironmentVariable($_)) { 'set' } else { 'unset' } }) -join '|'))",
         );
         let request = bash_request(&script);
         let inheriting = || {
@@ -840,8 +845,37 @@ mod tests {
 
         for result in [result, streamed] {
             assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
-            assert_eq!(result.output.as_deref(), Some("unset|unset|unset"));
+            assert_eq!(result.output.as_deref(), Some("unset|unset|unset|unset"));
         }
+    }
+
+    #[test]
+    fn shell_children_do_not_inherit_launch_markers() {
+        if !sandbox_enforcement_available() {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let script = platform_script(
+            "printf '%s|%s|%s|%s' \"${RISSO_INVOKED_AS-unset}\" \"${RISSO_NPM_BRIDGE-unset}\" \"${RISSO_MANAGED_BY_NPM-unset}\" \"${ORCA_MANAGED_BY_NPM-unset}\"",
+            "[Console]::Out.Write((@($env:RISSO_INVOKED_AS, $env:RISSO_NPM_BRIDGE, $env:RISSO_MANAGED_BY_NPM, $env:ORCA_MANAGED_BY_NPM) | ForEach-Object { if ($_) { 'set' } else { 'unset' } }) -join '|')",
+        );
+        let request = bash_request(&script);
+        let mut command = host_test_command(&script, dir.path());
+        command
+            .env("RISSO_INVOKED_AS", "orca")
+            .env("RISSO_NPM_BRIDGE", "1")
+            .env("RISSO_MANAGED_BY_NPM", "1")
+            .env("ORCA_MANAGED_BY_NPM", "1");
+        let result = execute_command_with_policy_or_cancel(
+            &request,
+            command,
+            dir.path(),
+            ToolOutputTruncation::bytes(1024),
+            Duration::from_secs(120),
+            || false,
+        );
+        assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+        assert_eq!(result.output.as_deref(), Some("unset|unset|unset|unset"));
     }
 
     #[test]

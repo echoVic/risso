@@ -33,10 +33,13 @@ import argparse
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+from source_home import api_key, isolated_env, source_home
 
 REPO = Path(__file__).resolve().parents[2]
 WORKTREES = REPO / ".worktrees"
@@ -280,6 +283,8 @@ def agent_invocation(
     tree: Path,
     container: str | None,
     workdir: str,
+    *,
+    binary: str,
     env_passthrough: dict[str, str] | None = None,
 ) -> tuple[list[str], str]:
     """The `orca exec` command and the stdin that carries its prompt.
@@ -288,24 +293,15 @@ def agent_invocation(
     `$(...)` would run on the host, and JSON quoting turned newlines and
     non-ASCII text into escapes. `orca exec` reads the prompt from stdin.
     """
+    executable = "orca" if container else shlex.quote(str(Path(binary).resolve()))
     command = shell_command(
-        "orca exec --mode full-auto --output-format jsonl --no-history",
+        f"{executable} exec --mode full-auto --output-format jsonl --no-history",
         tree,
         container,
         workdir,
         env_passthrough=env_passthrough,
     )
     return command, prompt
-
-
-def api_key() -> str | None:
-    auth = Path.home() / ".orca" / "auth.json"
-    if not auth.exists():
-        return None
-    try:
-        return json.loads(auth.read_text(encoding="utf-8")).get("DEEPSEEK_API_KEY")
-    except (OSError, json.JSONDecodeError):
-        return None
 
 
 def prepare(sha: str, worktree_override: str | None = None) -> dict:
@@ -437,7 +433,7 @@ def gold_reference(
     tree = Path(info["worktree"])
     GOLD_DIR.mkdir(parents=True, exist_ok=True)
 
-    limited_env = dict(os.environ)
+    limited_env = isolated_env()
     limited_env["CARGO_BUILD_JOBS"] = "6"
     if shared := os.environ.get("ORCA_EVAL_TARGET_DIR"):
         limited_env["CARGO_TARGET_DIR"] = shared
@@ -518,7 +514,7 @@ def run(
     (out_dir / "issue.md").write_text(prompt, encoding="utf-8")
 
     # Baseline: the tests the fix touched must fail (or not exist) before the fix.
-    limited_env = dict(os.environ)
+    limited_env = isolated_env()
     limited_env["CARGO_BUILD_JOBS"] = "6"
     # Optional shared target dir (registry dependencies are then compiled once
     # for all worktrees). Local crates still rebuild per worktree because cargo
@@ -582,10 +578,12 @@ def run(
         return summary
 
 
-    env = dict(os.environ)
+    env = isolated_env()
     env["PATH"] = f"{Path(binary).resolve().parent}{os.pathsep}{env.get('PATH','')}"
-    if container and (key := api_key()):
+    if key := api_key():
         env["DEEPSEEK_API_KEY"] = key
+    if not container:
+        env["ORCA_HOME"] = str(source_home())
     started = time.time()
     # Popen + communicate (not subprocess.run) so a timed-out agent still yields its
     # partial trajectory: `run()` discards captured output when it kills the child, and
@@ -595,6 +593,7 @@ def run(
         tree,
         container,
         container_workdir,
+        binary=binary,
         env_passthrough=(
             {"DEEPSEEK_API_KEY": env["DEEPSEEK_API_KEY"]}
             if container and env.get("DEEPSEEK_API_KEY")
@@ -843,7 +842,7 @@ def main() -> int:
                 default=None,
                 help="override the verification command (e.g. cargo test when nextest is unavailable)",
             )
-            sub_parser.add_argument("--binary", default="target/release/orca")
+            sub_parser.add_argument("--binary", default="target/release/risso")
     sub.add_parser("report")
     args = parser.parse_args()
 

@@ -21,12 +21,10 @@ use orca_provider::{ProviderConfig, call};
 use serde_json::json;
 
 fn load_api_key() -> Option<String> {
-    if let Ok(key) = std::env::var("DEEPSEEK_API_KEY")
-        && !key.is_empty()
-    {
+    if let Some(key) = orca_core::config::file::environment_api_key() {
         return Some(key);
     }
-    let path = dirs::home_dir()?.join(".orca").join("auth.json");
+    let path = orca_core::config::file::auth_path()?;
     let content = std::fs::read_to_string(path).ok()?;
     let values: HashMap<String, String> = serde_json::from_str(&content).ok()?;
     values
@@ -105,7 +103,7 @@ fn usage(response: &ProviderResponse) -> Usage {
 
 fn main() {
     let Some(api_key) = load_api_key() else {
-        eprintln!("DEEPSEEK_API_KEY not found (env or ~/.orca/auth.json); skipping.");
+        eprintln!("API key not found (environment or ~/.risso/auth.json); skipping.");
         return;
     };
     let config = ProviderConfig {

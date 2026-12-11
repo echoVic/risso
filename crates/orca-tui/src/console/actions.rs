@@ -24,6 +24,9 @@ pub(crate) fn escape_column(state: &mut AppState) -> bool {
     if !side_has_focus(state) {
         return false;
     }
+    if super::terminal::escape(state) {
+        return true;
+    }
     if back_to_overview(state) {
         return true;
     }
@@ -156,7 +159,6 @@ fn open_threads_result(state: &mut AppState, action_tx: &Sender<UserAction>) -> 
             }
             let console = state.console.as_mut().unwrap();
             console.focus = ConsoleFocus::Center;
-            console.overview.shell_output = None;
             console.threads.search = None;
             console.threads.query.clear();
             console.threads.query_cursor = 0;
@@ -291,6 +293,11 @@ pub(crate) fn handle_console_key(
         review::handle_key(state, key);
         return true;
     }
+    if state.console.as_ref().unwrap().focus == ConsoleFocus::Drawer
+        && !(key.code == KeyCode::Tab && key.modifiers.is_empty())
+    {
+        return super::terminal::handle_key(state, key);
+    }
     if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
         && key.modifiers.is_empty()
         && state.console.as_ref().unwrap().focus != ConsoleFocus::Details
@@ -313,9 +320,11 @@ pub(crate) fn handle_console_key(
             state.console = Some(console);
             return false;
         }
+        let drawer_open = console.terminal_is_open();
         console.focus = match console.focus {
             ConsoleFocus::Threads => ConsoleFocus::Center,
-            ConsoleFocus::Center => ConsoleFocus::Details,
+            ConsoleFocus::Center if drawer_open => ConsoleFocus::Drawer,
+            ConsoleFocus::Center | ConsoleFocus::Drawer => ConsoleFocus::Details,
             ConsoleFocus::Details => ConsoleFocus::Threads,
         };
         state.console = Some(console);
@@ -335,18 +344,6 @@ pub(crate) fn handle_console_key(
         let tab = console.details_tab;
         state.console = Some(console);
         if !focused {
-            if let Some(output) = &mut state.console.as_mut().unwrap().overview.shell_output {
-                if key.modifiers.is_empty() {
-                    match key.code {
-                        KeyCode::Up => output.scroll.scroll(-1),
-                        KeyCode::Down => output.scroll.scroll(1),
-                        KeyCode::PageUp => output.scroll.page(true),
-                        KeyCode::PageDown => output.scroll.page(false),
-                        _ => {}
-                    }
-                }
-                return true;
-            }
             return preview::saved_agent_open(state);
         }
         if !key.modifiers.is_empty() {
@@ -512,7 +509,6 @@ pub(crate) fn handle_console_key(
                     if key.code == KeyCode::Enter =>
                 {
                     console.focus = ConsoleFocus::Center;
-                    console.overview.shell_output = None;
                     return_to_main = state.conversation_target().task_id().is_some();
                 }
                 Some(ThreadRow::Session { current: false, .. })
@@ -570,7 +566,7 @@ pub(crate) fn handle_console_key(
     }
     if new_thread {
         if state.main_can_take_action() {
-            overview::close_shell_output(state);
+            super::terminal::close(state);
             state.console.as_mut().unwrap().focus = ConsoleFocus::Center;
             state.enter_running_for_command(&UserAction::NewSession);
             if state.conversation_target().task_id().is_some() {
@@ -584,7 +580,6 @@ pub(crate) fn handle_console_key(
         }
     }
     if let Some(entry) = entry {
-        overview::close_shell_output(state);
         let console = state.console.as_mut().unwrap();
         console.focus = ConsoleFocus::Center;
         let command = match entry {
@@ -631,7 +626,7 @@ pub(crate) fn paste_into_column(state: &mut AppState, pasted: &str) -> bool {
         return false;
     }
     if !side_has_focus(state) {
-        return preview::saved_agent_open(state) || overview::shell_output_open(state);
+        return preview::saved_agent_open(state);
     }
     let console = state.console.as_ref().unwrap();
     if console.focus == ConsoleFocus::Threads {
@@ -641,7 +636,10 @@ pub(crate) fn paste_into_column(state: &mut AppState, pasted: &str) -> bool {
         query.insert_str(cursor, &text);
         set_threads_query(state, query);
         state.console.as_mut().unwrap().threads.query_cursor = cursor + text.len();
-    } else if console.details_tab == DetailsTab::Review && state.review_write.is_none() {
+    } else if console.focus == ConsoleFocus::Details
+        && console.details_tab == DetailsTab::Review
+        && state.review_write.is_none()
+    {
         state
             .console
             .as_mut()
@@ -689,7 +687,6 @@ pub(crate) fn handle_column_click(
                 .is_some_and(|area| area.contains(position))
         {
             begin_threads_search(state);
-            state.console.as_mut().unwrap().overview.shell_output = None;
             preview::sync_preview(state);
             return true;
         }
@@ -706,7 +703,6 @@ pub(crate) fn handle_column_click(
         let console = state.console.as_mut().unwrap();
         console.focus = ConsoleFocus::Threads;
         if let Some((id, index)) = hit {
-            console.overview.shell_output = None;
             let threads = &mut console.threads;
             if let Some(search) = &mut threads.search {
                 search.preview_requested = true;
@@ -735,6 +731,10 @@ pub(crate) fn handle_column_click(
         }
         return true;
     }
+    if super::terminal::click(state, position) {
+        preview::sync_preview(state);
+        return true;
+    }
     let console = state.console.as_mut().unwrap();
     if let Some(area) = console.details_area.filter(|area| area.contains(position)) {
         console.focus = ConsoleFocus::Details;
@@ -761,19 +761,10 @@ pub(crate) fn scroll_column(state: &mut AppState, position: Position, lines: i32
     if state.console_layout() == ConsoleLayout::Off || state.blocking_layer().is_some() {
         return false;
     }
-    if review::scroll(state, position, lines) {
+    if review::scroll(state, position, lines) || super::terminal::scroll(state, position, lines) {
         return true;
     }
     let console = state.console.as_mut().unwrap();
-    if state
-        .viewport
-        .stack_area
-        .is_some_and(|area| area.contains(position))
-        && let Some(output) = &mut console.overview.shell_output
-    {
-        output.scroll.scroll(lines as isize);
-        return true;
-    }
     if console
         .details_area
         .is_some_and(|area| area.contains(position))

@@ -18,6 +18,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from source_home import isolated_env
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent.parent
 
@@ -35,6 +37,7 @@ class Tmux:
             capture_output=True,
             text=True,
             timeout=20,
+            env=isolated_env(),
         )
         if check and result.returncode:
             raise RuntimeError(f"tmux {args[0]} failed: {result.stderr.strip()}")
@@ -82,11 +85,7 @@ class TuiFixture:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
         subprocess.run(["git", "init", "-q", str(self.ws)], check=True, capture_output=True)
-        self.env = {
-            key: value
-            for key, value in os.environ.items()
-            if not key.startswith(("ORCA_", "DEEPSEEK_", "OPENAI_", "ANTHROPIC_")) and key != "NODE_OPTIONS"
-        }
+        self.env = isolated_env()
         self.env.update(ORCA_HOME=str(self.home), TERM="xterm-256color", DEEPSEEK_API_KEY="mock")
         subprocess.run(
             [str(self.binary), "trust", "add", "--cwd", str(self.ws)],
@@ -103,6 +102,7 @@ class TuiFixture:
             [sys.executable, str(HERE / "mock_provider.py"), "--port", str(self.port), "--log", str(self.request_log)],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            env=self.env,
         )
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
@@ -113,8 +113,10 @@ class TuiFixture:
                 time.sleep(0.1)
         self.launcher = self.base / "launch.py"
         self.launcher.write_text(
-            "import os, shlex\n"
-            f"env = dict(os.environ); env.update(ORCA_HOME={str(self.home)!r}, TERM='xterm-256color', DEEPSEEK_API_KEY='mock')\n"
+            "import os, shlex, sys\n"
+            f"sys.path.insert(0, {str(HERE)!r})\n"
+            "from source_home import isolated_env\n"
+            f"env = isolated_env(); env.update(ORCA_HOME={str(self.home)!r}, TERM='xterm-256color', DEEPSEEK_API_KEY='mock')\n"
             f"os.chdir({str(self.ws)!r})\n"
             f"argv = [{str(self.binary)!r}, '--provider', 'deepseek', '--base-url', 'http://127.0.0.1:{self.port}',"
             " '--api-key', 'mock', '--model', 'auto', '--mode', 'auto-edit',"
@@ -173,7 +175,7 @@ class Tui:
                 self.tmux.call("send-keys", "-t", self.pane, "Enter")
                 time.sleep(1.2)
                 continue
-            if "Message Orca" in pane:
+            if "Message Risso" in pane:
                 return
             time.sleep(0.3)
         raise RuntimeError(f"TUI did not become ready:\n{self.capture()[-1500:]}")

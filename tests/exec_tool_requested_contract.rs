@@ -127,6 +127,7 @@ fn server_deepseek_requested_events_report_canonical_action_and_target() {
     use orca_runtime::server::JsonlSurfaceAdapter;
 
     let home = tempfile::tempdir().unwrap();
+    let _risso_home = orca_core::home::TestRissoHomeGuard::clear();
     let previous_home = std::env::var_os("ORCA_HOME");
     unsafe { std::env::set_var("ORCA_HOME", home.path()) };
     let cwd = tempfile::tempdir().unwrap();
@@ -191,9 +192,12 @@ fn exec_deepseek_requested_events_report_canonical_action_and_target() {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     let mut endpoint = ScriptedEndpoint::start();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(cwd.path())
         .env("ORCA_HOME", home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .env("ORCA_API_KEY", "local-contract-fixture")
         .env("DEEPSEEK_API_KEY", "local-contract-fixture")
         .env("NO_PROXY", "127.0.0.1,localhost")

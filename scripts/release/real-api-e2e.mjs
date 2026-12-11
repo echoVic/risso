@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 
+import { realApiEnv, sourceApiKey, withoutProviderSettings, writeRealApiConfig } from "./source-home.mjs";
 import { execFileSync, spawn } from "node:child_process";
 import {
-  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -25,12 +26,16 @@ const serverThreadSentinel = `ORCA_SERVER_THREAD_MEMORY_OK_${Date.now()}_${proce
 const serverThreadReadySentinel = "READY";
 const serverThreadTitle = `ORCA server thread metadata e2e ${serverThreadSentinel}`;
 const serverResumeSentinel = `ORCA_SERVER_RESUME_OK_${Date.now()}_${process.pid}`;
+// The Goal Mode matrix includes three blocked turns, two cancellable setups,
+// one possible full-scenario retry, and time for build and shutdown.
+const defaultGoalModeTimeoutMs = 960_000;
 
 function parseArgs(argv) {
   const args = {
-    orcaBin: path.join(repoRoot, "target", "debug", "orca"),
+    orcaBin: path.join(repoRoot, "target", "debug", "risso"),
     maxBudget: "0.02",
     timeoutMs: 180000,
+    goalModeTimeoutMs: defaultGoalModeTimeoutMs,
     skipBuild: false,
     skipProviderSummary: false,
     skipProviderVision: false,
@@ -47,6 +52,8 @@ function parseArgs(argv) {
       args.maxBudget = argv[++index];
     } else if (arg === "--timeout-ms") {
       args.timeoutMs = Number.parseInt(argv[++index], 10);
+    } else if (arg === "--goal-mode-timeout-ms") {
+      args.goalModeTimeoutMs = Number.parseInt(argv[++index], 10);
     } else if (arg === "--skip-build") {
       args.skipBuild = true;
     } else if (arg === "--skip-provider-summary") {
@@ -72,6 +79,9 @@ function parseArgs(argv) {
   }
   if (!Number.isInteger(args.timeoutMs) || args.timeoutMs <= 0) {
     throw new Error("--timeout-ms must be a positive integer");
+  }
+  if (!Number.isInteger(args.goalModeTimeoutMs) || args.goalModeTimeoutMs <= 0) {
+    throw new Error("--goal-mode-timeout-ms must be a positive integer");
   }
 
   return args;
@@ -118,7 +128,7 @@ function runBuild(args) {
     return;
   }
 
-  run("cargo", ["build", "--bin", "orca"], { timeoutMs: args.timeoutMs });
+  run("cargo", ["build", "--bin", "risso"], { env: withoutProviderSettings(), timeoutMs: args.timeoutMs });
   console.log("Build verified");
 }
 
@@ -129,6 +139,7 @@ function runProviderSummary(args) {
   }
 
   const output = run("cargo", ["run", "-p", "orca-provider", "--example", "summary_render_realapi"], {
+    env: realApiEnv(args.home, args.key),
     timeoutMs: args.timeoutMs,
   });
   if (!output.includes("ALL TARGETS MET")) {
@@ -144,6 +155,7 @@ function runProviderVision(args) {
   }
 
   const output = run("cargo", ["run", "-p", "orca-provider", "--example", "vision_realapi"], {
+    env: realApiEnv(args.home, args.key),
     timeoutMs: args.timeoutMs,
   });
   if (!output.includes("vision smoke ok:")) {
@@ -184,13 +196,9 @@ function runGoalMode(args) {
   }
 
   const home = mkdtempSync(path.join(os.tmpdir(), "orca-goal-mode-e2e-"));
-  const sourceHome = process.env.ORCA_HOME ?? path.join(os.homedir(), ".orca");
-  const sourceAuthPath = path.join(sourceHome, "auth.json");
-  if (existsSync(sourceAuthPath)) {
-    copyFileSync(sourceAuthPath, path.join(home, "auth.json"));
-  }
-
+  let verified = false;
   try {
+    writeRealApiConfig(home);
     const output = run(
       "cargo",
       [
@@ -203,7 +211,7 @@ function runGoalMode(args) {
         "--max-budget",
         args.maxBudget,
       ],
-      { env: { ...process.env, ORCA_HOME: home }, timeoutMs: args.timeoutMs },
+      { env: realApiEnv(home, args.key), timeoutMs: args.goalModeTimeoutMs },
     );
     const lines = output.split(/\r?\n/);
     const scenarioLines = lines.filter((line) =>
@@ -219,25 +227,29 @@ function runGoalMode(args) {
     }
 
     const expected = {
-      completion: { state: "complete", reason: "verified_complete", verifier: true },
-      rejected_completion: {
+      completion: { state: "complete", reason: "verified_complete", verifier: true, outerTurns: 1 },
+      plan_mode_read_only: {
         state: "paused",
         reason: "paused",
         rejectionCode: "plan_mode",
-        rejected: true,
+        pauseReason: "user",
+        readOnly: true,
+        outerTurns: 1,
       },
-      blocked: { state: "blocked", reason: "verified_blocked", verifier: true },
+      blocked: { state: "blocked", reason: "verified_blocked", verifier: true, outerTurns: 3, continuations: 2 },
       cancellation: {
         state: "paused",
         reason: "paused",
         pauseReason: "user",
         cancelled: true,
+        outerTurns: 1,
       },
       resume: {
         state: "complete",
         reason: "verified_complete",
         verifier: true,
         resumed: true,
+        outerTurns: 2,
       },
     };
     if (
@@ -279,7 +291,8 @@ function runGoalMode(args) {
         metrics.update_goal_requests !== metrics.update_goal_acks ||
         Number(metrics.accepted_acks) + Number(metrics.rejected_acks) !==
           Number(metrics.update_goal_acks) ||
-        metrics.continuations !== "0" ||
+        Number(metrics.outer_turns) !== contract.outerTurns ||
+        Number(metrics.continuations) !== (contract.continuations ?? 0) ||
         metrics.stale_continuations !== "0" ||
         metrics.in_flight_runs !== "0"
       ) {
@@ -298,12 +311,14 @@ function runGoalMode(args) {
         throw new Error(`Goal Mode real API ${scenario} missed verifier audit`);
       }
       if (
-        contract.rejected &&
-        (requireGoalInteger(metrics, "rejected_acks", { positive: true }) < 1 ||
+        contract.readOnly &&
+        (metrics.update_goal_requests !== "0" ||
+          metrics.update_goal_acks !== "0" ||
+          metrics.persisted_intents !== "0" ||
           metrics.verifier_outcomes !== "0" ||
           metrics.verifier_tokens !== "0")
       ) {
-        throw new Error(`Goal Mode real API ${scenario} was not rejected before verification`);
+        throw new Error(`Goal Mode real API ${scenario} invoked a mutation in Plan Mode`);
       }
       if (
         contract.cancelled &&
@@ -315,6 +330,15 @@ function runGoalMode(args) {
       }
       if (contract.resumed && requireGoalInteger(metrics, "resume_turns", { positive: true }) < 1) {
         throw new Error(`Goal Mode real API ${scenario} did not record a resume-origin turn`);
+      }
+    }
+    const retryLines = lines.filter((line) => line.startsWith("Goal Mode verifier retry:"));
+    if (retryLines.length > 1) {
+      throw new Error(`Goal Mode used more than one verifier retry for the whole run: ${retryLines.join(" | ")}`);
+    }
+    for (const retry of retryLines) {
+      if (!/^Goal Mode verifier retry: scenario=(completion|blocked|resume)\b/.test(retry)) {
+        throw new Error(`Goal Mode has an invalid verifier retry: ${retry}`);
       }
     }
 
@@ -331,8 +355,13 @@ function runGoalMode(args) {
       throw new Error(`Goal Mode real API aggregate mismatch: ${summary}`);
     }
     console.log(output.trim());
+    verified = true;
   } finally {
-    rmSync(home, { recursive: true, force: true });
+    if (verified) {
+      rmSync(home, { recursive: true, force: true });
+    } else {
+      console.error(`Goal Mode failure artifacts kept in ${home}`);
+    }
   }
 }
 
@@ -383,7 +412,7 @@ function runCli(args) {
       args.maxBudget,
       `Reply with exactly: ${cliSentinel}`,
     ],
-    { timeoutMs: args.timeoutMs },
+    { env: realApiEnv(args.home, args.key), timeoutMs: args.timeoutMs },
   );
   const events = parseJsonLines(output, "CLI");
   const text = events
@@ -405,64 +434,24 @@ function runHistoryReplay(args) {
   }
 
   const home = mkdtempSync(path.join(os.tmpdir(), "orca-history-replay-e2e-"));
-  const sourceHome = process.env.ORCA_HOME ?? path.join(os.homedir(), ".orca");
-  const sourceAuthPath = path.join(sourceHome, "auth.json");
-  if (existsSync(sourceAuthPath)) {
-    copyFileSync(sourceAuthPath, path.join(home, "auth.json"));
-  }
-  const sessionDir = path.join(home, "sessions", "2026", "07", "11");
-  const sessionPath = path.join(
-    sessionDir,
-    "session-2026-07-11T00-00-00-history-replay-e2e.jsonl",
-  );
-  const sideEffectPath = path.join(home, "legacy-missing-tool-call-reexecuted");
-  mkdirSync(sessionDir, { recursive: true });
-  const records = [
-    {
-      type: "session.meta",
-      schema_version: 1,
-      session_id: "history-replay-e2e",
-      cwd: repoRoot,
-      provider: "deepseek",
-      model: "deepseek-flash",
-      title: "History replay validity e2e",
-      created_at: "2026-07-11T00:00:00Z",
-    },
-    {
-      type: "conversation.message",
-      message: {
-        role: "user",
-        content: "Legacy valid user context.",
-        pinned: false,
-      },
-    },
-    {
-      type: "conversation.message",
-      message: {
-        role: "assistant",
-        content: null,
-        reasoning_content: "synthetic incomplete tool invocation",
-        tool_calls: [
-          {
-            id: historyReplayCallId,
-            function_name: "bash",
-            arguments: JSON.stringify({
-              command: `touch ${JSON.stringify(sideEffectPath)}`,
-            }),
-          },
-        ],
-        pinned: false,
-      },
-    },
-  ];
-  writeFileSync(
-    sessionPath,
-    `${records.map((record) => JSON.stringify(record)).join("\n")}\n`,
-  );
-
   try {
+    const cwd = path.join(home, "workspace");
+    mkdirSync(cwd);
+    const fixture = path.join(repoRoot, "tests", "fixtures", "session-history-replay.jsonl");
+    const records = parseJsonLines(readFileSync(fixture, "utf8"), "legacy history fixture");
+    const meta = records[0];
+    meta.cwd = cwd;
+    const sessionDir = path.join(home, "sessions", "2026", "07", "11");
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(
+      path.join(sessionDir, `session-2026-07-11T00-00-00-${meta.session_id}.jsonl`),
+      `${records.map((record) => JSON.stringify(record)).join("\n")}\n`,
+    );
+    const sideEffectPath = path.join(cwd, "legacy-missing-tool-call-reexecuted");
+    writeRealApiConfig(home);
+    const binary = /[/\\]/.test(args.orcaBin) ? path.resolve(repoRoot, args.orcaBin) : args.orcaBin;
     const output = run(
-      args.orcaBin,
+      binary,
       [
         "exec",
         "--output-format",
@@ -476,7 +465,8 @@ function runHistoryReplay(args) {
         `Do not call tools or retry prior work. Reply with exactly: ${historyReplaySentinel}`,
       ],
       {
-        env: { ...process.env, ORCA_HOME: home },
+        cwd,
+        env: realApiEnv(home, args.key),
         timeoutMs: args.timeoutMs,
       },
     );
@@ -507,12 +497,12 @@ function runHistoryReplay(args) {
       id: "history-replay-items",
       method: "thread/items/list",
       params: {
-        threadId: "history-replay-e2e",
+        threadId: meta.session_id,
         limit: 20,
       },
     });
     const inspectOutput = run(args.orcaBin, ["--mode", "server"], {
-      env: { ...process.env, ORCA_HOME: home },
+      env: realApiEnv(home, args.key),
       input: `${inspectRequest}\n`,
       stdio: ["pipe", "pipe", "pipe"],
       timeoutMs: args.timeoutMs,
@@ -558,7 +548,7 @@ function readStableThreadProjection(args, home, threadId, label) {
     },
   ];
   const output = run(args.orcaBin, ["--mode", "server"], {
-    env: { ...process.env, ORCA_HOME: home },
+    env: realApiEnv(home, args.key),
     input: `${requests.map((request) => JSON.stringify(request)).join("\n")}\n`,
     stdio: ["pipe", "pipe", "pipe"],
     timeoutMs: args.timeoutMs,
@@ -664,14 +654,10 @@ function runStableThreadIdentityResume(args) {
   }
 
   const home = mkdtempSync(path.join(os.tmpdir(), "orca-stable-thread-identity-e2e-"));
-  const sourceHome = process.env.ORCA_HOME ?? path.join(os.homedir(), ".orca");
-  const sourceAuthPath = path.join(sourceHome, "auth.json");
-  if (existsSync(sourceAuthPath)) {
-    copyFileSync(sourceAuthPath, path.join(home, "auth.json"));
-  }
-  const env = { ...process.env, ORCA_HOME: home };
+  const env = realApiEnv(home, args.key);
 
   try {
+    writeRealApiConfig(home);
     const firstOutput = run(
       args.orcaBin,
       [
@@ -817,6 +803,7 @@ function runServerSubmit(args) {
     prompt: `Reply with exactly: ${serverSentinel}`,
   });
   const output = run(args.orcaBin, ["--mode", "server"], {
+    env: realApiEnv(args.home, args.key),
     input: `${request}\n`,
     stdio: ["pipe", "pipe", "pipe"],
     timeoutMs: args.timeoutMs,
@@ -834,11 +821,12 @@ function runServerSubmit(args) {
   console.log(`Server real API e2e verified: ${serverSentinel}`);
 }
 
-async function runServerThread(args) {
+async function runServerThread(args, home) {
   const child = spawn(args.orcaBin, ["--mode", "server"], {
     cwd: repoRoot,
     detached: true,
     stdio: ["pipe", "pipe", "pipe"],
+    env: realApiEnv(home, args.key),
   });
 
   let stderr = "";
@@ -857,6 +845,7 @@ async function runServerThread(args) {
     child.on("error", reject);
     child.on("close", (code, signal) => resolve({ code, signal }));
   });
+  let result;
 
   const stdout = readline.createInterface({ input: child.stdout });
   const iterator = stdout[Symbol.asyncIterator]();
@@ -1724,10 +1713,13 @@ async function runServerThread(args) {
   } finally {
     child.stdin.end();
     stdout.close();
-    clearTimeout(timeout);
+    try {
+      result = await closed;
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 
-  const result = await closed;
   if (timedOut) {
     throw new Error(`Server thread real API e2e timed out after ${args.timeoutMs}ms${stderr ? `\nstderr:\n${stderr}` : ""}`);
   }
@@ -1758,19 +1750,30 @@ async function runServer(args) {
   }
 
   runServerSubmit(args);
-  await runServerThread(args);
+  const home = path.join(args.home, "server-thread");
+  mkdirSync(home);
+  writeRealApiConfig(home);
+  await runServerThread(args, home);
 }
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  runBuild(args);
-  runProviderSummary(args);
-  runProviderVision(args);
-  runGoalMode(args);
-  runCli(args);
-  runHistoryReplay(args);
-  runStableThreadIdentityResume(args);
-  await runServer(args);
+  args.key = sourceApiKey();
+  if (!args.key) throw new Error("Set RISSO_API_KEY, ORCA_API_KEY, or DEEPSEEK_API_KEY, or configure DeepSeek in the Risso home auth.json");
+  args.home = mkdtempSync(path.join(os.tmpdir(), "risso-release-e2e-"));
+  try {
+    writeRealApiConfig(args.home);
+    runBuild(args);
+    runProviderSummary(args);
+    runProviderVision(args);
+    runGoalMode(args);
+    runCli(args);
+    runHistoryReplay(args);
+    runStableThreadIdentityResume(args);
+    await runServer(args);
+  } finally {
+    rmSync(args.home, { recursive: true, force: true });
+  }
 }
 
 try {

@@ -68,8 +68,8 @@ pub(super) fn resolve_workflow_script_for_launch(
     user_directory: Option<&Path>,
     access: ScriptPathAccess<'_>,
 ) -> io::Result<ResolvedWorkflowScript> {
-    let config_dir =
-        orca_core::config::folder_trust::config_dir().unwrap_or_else(|| PathBuf::from(".orca"));
+    let config_dir = orca_core::config::folder_trust::config_dir()
+        .unwrap_or_else(|| orca_core::project_dirs::project_state_dir(Path::new("")));
     let default_user_dir = user_directory
         .is_none()
         .then(crate::command::config::user_workflow_directory)
@@ -211,7 +211,12 @@ fn resolve_workflow_script_with_dirs_to_path(
         .as_deref()
         .filter(|value| !value.trim().is_empty())
     {
-        let path = find_named_workflow(cwd, name, user_workflow_dir, config_dir)?;
+        let command = if matches!(access, ScriptPathAccess::Model) {
+            orca_core::brand::COMMAND_NAME
+        } else {
+            orca_core::brand::launched_command_name()
+        };
+        let path = find_saved_workflow_in(cwd, name, user_workflow_dir, config_dir, command)?;
         let script = read_script(&path, &path.to_string_lossy())?;
         (WorkflowScriptSource::NamedWorkflow, Some(path), script)
     } else {
@@ -256,11 +261,15 @@ fn read_model_script_path(
     }
     if let Some(config_dir) = config_dir {
         for ancestor in workspace.ancestors().skip(1) {
-            let directory = ancestor.join(".orca/workflows");
-            if canonical.starts_with(&directory)
-                && orca_core::config::folder_trust::is_trusted_with_config_dir(ancestor, config_dir)
-            {
-                return read_resolved_workflow_script(&directory, &canonical);
+            for state in orca_core::project_dirs::project_state_dirs_for_read(ancestor) {
+                let directory = state.join("workflows");
+                if canonical.starts_with(&directory)
+                    && orca_core::config::folder_trust::is_trusted_with_config_dir(
+                        ancestor, config_dir,
+                    )
+                {
+                    return read_resolved_workflow_script(&directory, &canonical);
+                }
             }
         }
     }
@@ -298,22 +307,19 @@ fn resolve_path(cwd: &Path, raw_path: &str) -> PathBuf {
     }
 }
 
-fn find_named_workflow(
-    cwd: &Path,
-    name: &str,
-    user_workflow_dir: &Path,
-    config_dir: Option<&Path>,
-) -> io::Result<PathBuf> {
-    find_saved_workflow_in(cwd, name, user_workflow_dir, config_dir)
-}
-
 pub fn find_saved_workflow(
     cwd: &Path,
     name: &str,
     user_workflow_dir: &Path,
 ) -> io::Result<PathBuf> {
     let config_dir = orca_core::config::folder_trust::config_dir();
-    find_saved_workflow_in(cwd, name, user_workflow_dir, config_dir.as_deref())
+    find_saved_workflow_in(
+        cwd,
+        name,
+        user_workflow_dir,
+        config_dir.as_deref(),
+        orca_core::brand::launched_command_name(),
+    )
 }
 
 pub fn find_saved_workflow_with_config_dir(
@@ -322,7 +328,13 @@ pub fn find_saved_workflow_with_config_dir(
     user_workflow_dir: &Path,
     config_dir: &Path,
 ) -> io::Result<PathBuf> {
-    find_saved_workflow_in(cwd, name, user_workflow_dir, Some(config_dir))
+    find_saved_workflow_in(
+        cwd,
+        name,
+        user_workflow_dir,
+        Some(config_dir),
+        orca_core::brand::launched_command_name(),
+    )
 }
 
 fn find_saved_workflow_in(
@@ -330,6 +342,7 @@ fn find_saved_workflow_in(
     name: &str,
     user_workflow_dir: &Path,
     config_dir: Option<&Path>,
+    command: &str,
 ) -> io::Result<PathBuf> {
     if !single_workflow_component(name) {
         return Err(io::Error::new(
@@ -339,13 +352,13 @@ fn find_saved_workflow_in(
     }
     let mut untrusted: Option<PathBuf> = None;
     for ancestor in cwd.ancestors() {
-        let candidate = ancestor
-            .join(".orca")
-            .join("workflows")
-            .join(format!("{name}.js"));
-        if !candidate.exists() {
+        let Some(candidate) = orca_core::project_dirs::project_state_dirs_for_read(ancestor)
+            .into_iter()
+            .map(|dir| dir.join("workflows").join(format!("{name}.js")))
+            .find(|candidate| candidate.exists())
+        else {
             continue;
-        }
+        };
         if config_dir.is_some_and(|config_dir| {
             orca_core::config::folder_trust::is_trusted_with_config_dir(ancestor, config_dir)
         }) {
@@ -365,7 +378,7 @@ fn find_saved_workflow_in(
             io::ErrorKind::NotFound,
             format!(
                 "workflow script `{name}` exists at {} but that workspace is not trusted \
-                 (run `orca trust add --cwd {}`)",
+                 (run `{command} trust add --cwd {}`)",
                 path.display(),
                 path.parent()
                     .and_then(|workflows| workflows.parent())
@@ -1347,7 +1360,7 @@ mod tests {
         assert_eq!(
             prepare().unwrap_err().to_string(),
             format!(
-                "workspace path changed while Orca was running: {}",
+                "workspace path changed while Risso was running: {}",
                 user.display()
             )
         );
@@ -1465,6 +1478,57 @@ mod tests {
     }
 
     #[test]
+    fn project_workflows_prefer_risso_with_orca_fallback() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let legacy = project.path().join(".orca/workflows");
+        let current = project.path().join(".risso/workflows");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::create_dir_all(&current).unwrap();
+        for path in [
+            legacy.join("review.js"),
+            legacy.join("audit.js"),
+            current.join("review.js"),
+        ] {
+            std::fs::write(path, "export const meta = {}; ").unwrap();
+        }
+        orca_core::config::folder_trust::set_trust_with_config_dir(
+            project.path(),
+            home.path(),
+            orca_core::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+        let find = |name| {
+            find_saved_workflow_with_config_dir(
+                project.path(),
+                name,
+                &home.path().join("workflows"),
+                home.path(),
+            )
+            .unwrap()
+        };
+        assert_eq!(find("review"), current.join("review.js"));
+        assert_eq!(find("audit"), legacy.join("audit.js"));
+
+        let nested = project.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        let workspace = nested.canonicalize().unwrap();
+        for path in [current.join("review.js"), legacy.join("audit.js")] {
+            assert_eq!(
+                super::read_model_script_path(
+                    &path,
+                    "fixture",
+                    &workspace,
+                    None,
+                    Some(home.path())
+                )
+                .unwrap(),
+                "export const meta = {}; "
+            );
+        }
+    }
+
+    #[test]
     fn named_project_workflows_require_folder_trust() {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
@@ -1517,11 +1581,12 @@ mod tests {
         // No user-level workflow: the project one is the only candidate and it is gated.
         let user_workflows = home.path().join("workflows");
 
-        let error = find_saved_workflow_with_config_dir(
+        let error = super::find_saved_workflow_in(
             project.path(),
             "audit",
             &user_workflows,
-            home.path(),
+            Some(home.path()),
+            "orca",
         )
         .expect_err("an untrusted project workflow must not resolve");
         let message = error.to_string();

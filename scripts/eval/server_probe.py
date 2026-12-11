@@ -6,7 +6,7 @@ Terminal-Bench suites never touch: thread lifecycle, a full turn driven by a mod
 that calls a tool, direct `command/exec`, unknown methods and malformed input.
 
 Usage:
-    python3 scripts/eval/server_probe.py [--binary target/release/orca]
+    python3 scripts/eval/server_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 
 def free_port() -> int:
@@ -155,7 +156,7 @@ def acp_smoke(binary: str, port: int, env: dict, cwd: str) -> tuple[bool, bool, 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-server-probe")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
@@ -165,9 +166,8 @@ def main() -> int:
 
     port = free_port()
     server = mock_provider.serve(port, f"{args.out}-requests.jsonl")
-    env = dict(os.environ)
+    env = isolated_env()
     env["ORCA_HOME"] = tempfile.mkdtemp()
-    env.pop("DEEPSEEK_API_KEY", None)
     cwd = tempfile.mkdtemp()
     client = Server(binary, port, cwd, env)
     failures = 0

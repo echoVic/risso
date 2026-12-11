@@ -41,7 +41,7 @@ fn foreground_cancel_stops_async_subagent_tree_only() {
 #[test]
 fn synchronous_worker_runs_child_agent_and_emits_events() {
     let _guard = subagent_cli_test_guard();
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -89,9 +89,12 @@ fn async_subagent_launches_without_blocking_parent_tool() {
     let _guard = subagent_cli_test_guard();
     let cwd = tempdir().expect("temp cwd");
     let orca_home = tempdir().expect("temp orca home");
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(cwd.path())
         .env("ORCA_HOME", orca_home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -146,10 +149,12 @@ fn async_subagent_launches_without_blocking_parent_tool() {
     assert_eq!(task_update["payload"]["task"]["status"], "running");
     assert_eq!(events.last().unwrap()["payload"]["status"], "success");
 
-    assert!(
-        !cwd.path().join(".orca/task-sessions").exists(),
-        "task sessions should not be written under project .orca"
-    );
+    for directory in [".risso", ".orca"] {
+        assert!(
+            !cwd.path().join(directory).join("task-sessions").exists(),
+            "task sessions should not be written under project {directory}"
+        );
+    }
     let index_path = orca_home.path().join("task-sessions/task-index.json");
     let index: Value = serde_json::from_str(&std::fs::read_to_string(index_path).unwrap()).unwrap();
     assert!(index.get(agent_id).is_some());
@@ -160,9 +165,12 @@ fn task_read_output_can_read_a_persisted_async_handle() {
     let _guard = subagent_cli_test_guard();
     let cwd = tempdir().expect("temp cwd");
     let orca_home = tempdir().expect("temp orca home");
-    let launched = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let launched = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(cwd.path())
         .env("ORCA_HOME", orca_home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -212,9 +220,12 @@ fn async_subagent_completes_after_launching_exec_process_exits() {
     let cwd = tempdir().expect("temp cwd");
     let orca_home = tempdir().expect("temp orca home");
     write_sleep_hook_config(orca_home.path(), 0.4);
-    let launched = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let launched = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(cwd.path())
         .env("ORCA_HOME", orca_home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -264,7 +275,7 @@ fn async_subagent_completes_after_launching_exec_process_exits() {
 #[test]
 fn subagent_schema_accepts_matching_output() {
     let _guard = subagent_cli_test_guard();
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -292,7 +303,7 @@ fn subagent_schema_accepts_matching_output() {
 #[test]
 fn subagent_schema_failure_returns_to_parent_model() {
     let _guard = subagent_cli_test_guard();
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -323,7 +334,7 @@ fn subagent_schema_failure_returns_to_parent_model() {
 #[test]
 fn subagent_batch_schema_failure_preserves_siblings_and_returns_to_parent_model() {
     let _guard = subagent_cli_test_guard();
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -369,9 +380,12 @@ fn async_subagent_schema_failure_persists_failed_task() {
     let _guard = subagent_cli_test_guard();
     let cwd = tempdir().expect("temp cwd");
     let orca_home = tempdir().expect("temp orca home");
-    let launched = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let launched = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(cwd.path())
         .env("ORCA_HOME", orca_home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -414,8 +428,11 @@ fn nested_subagent_rejection_returns_to_parent_model() {
     )
     .expect("write config");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env("ORCA_HOME", orca_home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",
@@ -450,7 +467,7 @@ fn nested_subagent_rejection_returns_to_parent_model() {
 #[test]
 fn default_subagent_depth_allows_one_nested_child() {
     let _guard = subagent_cli_test_guard();
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -480,7 +497,7 @@ fn worktree_isolated_subagent_writes_outside_parent_worktree() {
     run_git(repo.path(), &["add", "file.txt"]);
     run_git(repo.path(), &["commit", "-m", "seed"]);
 
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(repo.path())
         .args([
             "exec",
@@ -500,7 +517,7 @@ fn worktree_isolated_subagent_writes_outside_parent_worktree() {
         std::fs::read_to_string(repo.path().join("file.txt")).unwrap(),
         "placeholder"
     );
-    let worktrees = repo.path().join(".orca/worktrees");
+    let worktrees = repo.path().join(".risso/worktrees");
     let changed_worktree = std::fs::read_dir(&worktrees)
         .expect("worktree directory")
         .filter_map(Result::ok)
@@ -516,7 +533,7 @@ fn worktree_isolated_subagent_writes_outside_parent_worktree() {
 #[test]
 fn subagent_child_failure_returns_to_parent_model() {
     let _guard = subagent_cli_test_guard();
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -629,9 +646,12 @@ fn read_persisted_task(
     orca_home: &std::path::Path,
     agent_id: &str,
 ) -> Value {
-    let read = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let read = Command::new(env!("CARGO_BIN_EXE_risso"))
         .current_dir(cwd)
         .env("ORCA_HOME", orca_home)
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .args([
             "exec",
             "--output-format",

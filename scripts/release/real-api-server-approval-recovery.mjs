@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 
+import { realApiEnv, sourceApiKey, withoutProviderSettings, writeRealApiConfig } from "./source-home.mjs";
 import { spawn } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
@@ -42,7 +43,7 @@ async function raceWithTimeout(promise, timeoutMs, timeoutValue) {
 }
 
 async function runFake(args) {
-  const child = spawn(args.bin, [], { detached: true, stdio: ["ignore", "pipe", "pipe"], env: process.env });
+  const child = spawn(args.bin, [], { detached: true, stdio: ["ignore", "pipe", "pipe"], env: withoutProviderSettings() });
   let output = "";
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => { output += chunk; });
@@ -58,19 +59,6 @@ async function runFake(args) {
     throw new Error(`server fake trace order or identity mismatch: ${JSON.stringify(actual)}`);
   }
   console.log(fakeSentinel);
-}
-
-function isolatedHome() {
-  const home = mkdtempSync(path.join(os.tmpdir(), "orca-real-server-home-"));
-  const sourceHome = process.env.ORCA_HOME ?? path.join(os.homedir(), ".orca");
-  const sourceAuth = path.join(sourceHome, "auth.json");
-  if (existsSync(sourceAuth)) copyFileSync(sourceAuth, path.join(home, "auth.json"));
-  if (!process.env.ORCA_API_KEY && !existsSync(path.join(home, "auth.json"))) {
-    rmSync(home, { recursive: true, force: true });
-    throw new Error("DeepSeek credentials are required through ORCA_API_KEY or ORCA_HOME/auth.json");
-  }
-  writeFileSync(home + "/config.toml", "mode = \"suggest\"\n[[permissions.rules]]\ntool = \"write_file\"\npattern = \"**\"\ndecision = \"allow\"\n");
-  return home;
 }
 
 function startServer(args, env, cwd) {
@@ -114,24 +102,27 @@ function startServer(args, env, cwd) {
 }
 
 async function runReal(args) {
-  const home = isolatedHome();
-  const cwd = path.join(home, "workspace");
-  mkdirSync(cwd);
-  const env = { ...process.env, ORCA_HOME: home };
-  const token = `ORCA_SERVER_RECOVERY_${Date.now()}_${process.pid}`;
-  const outputFile = path.join(cwd, "approved.txt");
-  let threadId;
+  const apiKey = sourceApiKey();
+  if (!apiKey) throw new Error("Set RISSO_API_KEY, ORCA_API_KEY, or DEEPSEEK_API_KEY, or configure DeepSeek in the Risso home auth.json");
+  let home;
   const activeRuns = new Set();
-  const start = () => {
-    const run = startServer(args, env, cwd);
-    activeRuns.add(run);
-    return run;
-  };
   try {
+    home = mkdtempSync(path.join(os.tmpdir(), "orca-real-server-home-"));
+    const cwd = path.join(home, "workspace");
+    mkdirSync(cwd);
+    const env = realApiEnv(home, apiKey);
+    const token = `ORCA_SERVER_RECOVERY_${Date.now()}_${process.pid}`;
+    const outputFile = path.join(cwd, "approved.txt");
+    const start = () => {
+      const run = startServer(args, env, cwd);
+      activeRuns.add(run);
+      return run;
+    };
+    writeRealApiConfig(home, 'mode = "suggest"\n[[permissions.rules]]\ntool = "write_file"\npattern = "**"\ndecision = "allow"\n');
     const first = start();
     first.send({ id: "thread", method: "thread/start", params: {} });
     const started = await first.readUntil((event) => event.id === "thread" && event.event === "thread_started", args.timeoutMs, "server thread/start");
-    threadId = started.threadId;
+    const threadId = started.threadId;
     first.send({
       id: "turn",
       method: "turn/start",
@@ -295,7 +286,7 @@ async function runReal(args) {
       run.child.stdin.end();
     }
     await Promise.allSettled(remaining.map((run) => run.exited));
-    rmSync(home, { recursive: true, force: true });
+    if (home) rmSync(home, { recursive: true, force: true });
   }
 }
 

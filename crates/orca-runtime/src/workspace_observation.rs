@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Duration;
 
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -8,7 +9,17 @@ const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
 const MAX_ENTRIES: usize = 8192;
-const EXCLUDED_DIRS: &[&str] = &[".git", "target", "node_modules", ".orca"];
+use orca_core::project_dirs::PROJECT_DIR_NAMES;
+
+const CAPTURE_BUDGET: Duration = Duration::from_millis(250);
+
+const EXCLUDED_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    PROJECT_DIR_NAMES[0],
+    PROJECT_DIR_NAMES[1],
+];
 static OBSERVATION_WORKER_BUSY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
@@ -28,7 +39,14 @@ impl Snapshot {
         let _serial = TEST_CAPTURE_MUTEX
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::capture_operation(root, |root| {
+        // Exact-result fixtures allow for scheduler and filesystem delays. The
+        // blocked-worker test exercises the production deadline separately.
+        let budget = if cfg!(test) {
+            Duration::from_secs(10)
+        } else {
+            CAPTURE_BUDGET
+        };
+        Self::capture_operation(root, budget, move |root| {
             let mut snapshot = Self {
                 observed: true,
                 ..Self::default()
@@ -36,7 +54,7 @@ impl Snapshot {
             // All filesystem operations, including root metadata and directory
             // enumeration, may block. Keep them off the operation's thread.
             #[cfg(any(target_vendor = "apple", target_os = "linux", target_os = "android"))]
-            unix_walk::capture(&mut snapshot, &root);
+            unix_walk::capture(&mut snapshot, &root, budget);
             #[cfg(not(any(target_vendor = "apple", target_os = "linux", target_os = "android")))]
             {
                 let _ = root;
@@ -49,6 +67,7 @@ impl Snapshot {
     }
     fn capture_operation(
         root: &Path,
+        budget: Duration,
         operation: impl FnOnce(std::path::PathBuf) -> Self + Send + 'static,
     ) -> Self {
         use std::sync::atomic::Ordering;
@@ -89,9 +108,7 @@ impl Snapshot {
         {
             return unavailable("observation_worker_unavailable");
         }
-        match receiver
-            .recv_timeout(std::time::Duration::from_millis(250).saturating_sub(started.elapsed()))
-        {
+        match receiver.recv_timeout(budget.saturating_sub(started.elapsed())) {
             Ok(snapshot) => snapshot,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => unavailable("observation_budget"),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
@@ -221,10 +238,13 @@ mod unix_walk {
         Ok(unsafe { stat.assume_init() })
     }
     fn same_identity(a: &libc::stat, b: &libc::stat) -> bool {
-        a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_mode == b.st_mode
+        a.st_dev == b.st_dev
+            && a.st_ino == b.st_ino
+            && a.st_mode & libc::S_IFMT == b.st_mode & libc::S_IFMT
     }
     fn unchanged(a: &libc::stat, b: &libc::stat) -> bool {
         same_identity(a, b)
+            && a.st_mode == b.st_mode
             && a.st_size == b.st_size
             && a.st_mtime == b.st_mtime
             && a.st_mtime_nsec == b.st_mtime_nsec
@@ -258,7 +278,16 @@ mod unix_walk {
         Ok(file)
     }
 
-    pub(super) fn capture(snapshot: &mut Snapshot, root: &Path) {
+    pub(super) fn capture(snapshot: &mut Snapshot, root: &Path, budget: Duration) {
+        capture_with(snapshot, root, budget, |_| {});
+    }
+
+    fn capture_with(
+        snapshot: &mut Snapshot,
+        root: &Path,
+        budget: Duration,
+        mut before_open: impl FnMut(&CStr),
+    ) {
         let started = Instant::now();
         let result = (|| -> io::Result<()> {
             let expected = std::fs::symlink_metadata(root)?;
@@ -275,14 +304,22 @@ mod unix_walk {
             let canonical = root.canonicalize()?;
             let mut file = open_at(libc::AT_FDCWD, c"/", true)?;
             for component in canonical.components() {
-                if started.elapsed() > Duration::from_millis(250) {
+                if started.elapsed() > budget {
                     snapshot.limitations.insert("observation_budget");
                     return Ok(());
                 }
                 if let Component::Normal(name) = component {
                     let name = CString::new(name.as_bytes())?;
                     let before = stat_at(file.as_raw_fd(), &name)?;
-                    file = open_checked(file.as_raw_fd(), &name, &before, true)?;
+                    before_open(&name);
+                    file = open_at(file.as_raw_fd(), &name, true)?;
+                    // Ancestors only lead to the workspace handle. Their own
+                    // contents can change while that identity stays pinned.
+                    if !same_identity(&before, &stat_fd(file.as_raw_fd())?) {
+                        return Err(io::Error::other(
+                            "workspace ancestor replaced while opening",
+                        ));
+                    }
                 }
             }
             let before = stat_fd(file.as_raw_fd())?;
@@ -293,6 +330,7 @@ mod unix_walk {
             let mut scan = Scan {
                 snapshot,
                 started,
+                budget,
                 bytes: 0,
                 entries: 0,
             };
@@ -317,6 +355,7 @@ mod unix_walk {
     struct Scan<'a> {
         snapshot: &'a mut Snapshot,
         started: Instant,
+        budget: Duration,
         bytes: u64,
         entries: usize,
     }
@@ -324,7 +363,7 @@ mod unix_walk {
         fn budget_exhausted(&mut self) -> bool {
             let exhausted = self.entries >= MAX_ENTRIES
                 || self.bytes >= MAX_TOTAL_BYTES
-                || self.started.elapsed() > Duration::from_millis(250);
+                || self.started.elapsed() > self.budget;
             if exhausted {
                 self.snapshot.limitations.insert("observation_budget");
             }
@@ -438,6 +477,58 @@ mod unix_walk {
     mod tests {
         use super::*;
         #[test]
+        fn ancestor_sibling_churn_keeps_observation_complete() {
+            let fixture = tempfile::tempdir().unwrap();
+            let ancestor = fixture.path().join("observation-test-ancestor");
+            let root = ancestor.join("workspace");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("file"), "inside").unwrap();
+            let mut snapshot = Snapshot::default();
+            capture_with(&mut snapshot, &root, Duration::from_secs(10), |name| {
+                if name == c"observation-test-ancestor" {
+                    std::fs::create_dir(ancestor.join("sibling")).unwrap();
+                    File::open(&ancestor)
+                        .unwrap()
+                        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                        .unwrap();
+                }
+            });
+            assert!(ancestor.join("sibling").is_dir());
+            assert!(
+                snapshot.limitations.is_empty(),
+                "{:?}",
+                snapshot.limitations
+            );
+            assert!(snapshot.files.contains_key("file"));
+        }
+
+        #[test]
+        fn replaced_ancestor_cannot_redirect_observation() {
+            let fixture = tempfile::tempdir().unwrap();
+            let ancestor = fixture.path().join("observation-test-ancestor");
+            let root = ancestor.join("workspace");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("file"), "inside").unwrap();
+            let mut snapshot = Snapshot::default();
+            capture_with(&mut snapshot, &root, Duration::from_secs(10), |name| {
+                if name == c"observation-test-ancestor" {
+                    let old = fixture.path().join("old");
+                    std::fs::rename(&ancestor, &old).unwrap();
+                    std::fs::create_dir(&ancestor).unwrap();
+                    // Preserve the workspace inode so only the ancestor check
+                    // can detect the replacement.
+                    std::fs::rename(old.join("workspace"), &root).unwrap();
+                }
+            });
+            assert!(snapshot.files.is_empty());
+            assert!(
+                snapshot
+                    .limitations
+                    .contains("read_error_or_concurrent_change")
+            );
+        }
+
+        #[test]
         fn rejects_directory_replacement_between_stat_and_open() {
             let workspace = tempfile::tempdir().unwrap();
             let outside = tempfile::tempdir().unwrap();
@@ -470,6 +561,7 @@ mod unix_walk {
             let mut scan = Scan {
                 snapshot: &mut snapshot,
                 started: Instant::now(),
+                budget: CAPTURE_BUDGET,
                 bytes: 0,
                 entries: 0,
             };
@@ -535,20 +627,21 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(650));
             let _ = release_tx.send(());
         });
-        let snapshot = Snapshot::capture_operation(Path::new("unused"), move |_| {
-            entered_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-            Snapshot {
-                observed: true,
-                ..Snapshot::default()
-            }
-        });
+        let snapshot =
+            Snapshot::capture_operation(Path::new("unused"), CAPTURE_BUDGET, move |_| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                Snapshot {
+                    observed: true,
+                    ..Snapshot::default()
+                }
+            });
         assert!(started.elapsed() < std::time::Duration::from_millis(500));
         let evidence = snapshot.compare(&snapshot);
         assert_eq!(evidence["complete"], false);
         assert_eq!(evidence["changed"], Value::Null);
         assert!(snapshot.limitations.contains("observation_budget"));
-        let other = Snapshot::capture_operation(Path::new("unused"), |_| {
+        let other = Snapshot::capture_operation(Path::new("unused"), CAPTURE_BUDGET, |_| {
             panic!("must not start a second blocked worker")
         });
         assert!(other.limitations.contains("observation_worker_busy"));
@@ -584,13 +677,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("nested/deeper")).unwrap();
         std::fs::write(dir.path().join("nested/deeper/file"), "before").unwrap();
-        for excluded in EXCLUDED_DIRS {
+        for excluded in [".git", "target", "node_modules", ".orca", ".risso"] {
             std::fs::create_dir(dir.path().join(excluded)).unwrap();
             std::fs::write(dir.path().join(excluded).join("ignored"), "before").unwrap();
         }
         let before = Snapshot::capture(dir.path());
         std::fs::write(dir.path().join("nested/deeper/file"), "after").unwrap();
-        for excluded in EXCLUDED_DIRS {
+        for excluded in [".git", "target", "node_modules", ".orca", ".risso"] {
             std::fs::write(dir.path().join(excluded).join("ignored"), "after").unwrap();
         }
         let evidence = before.compare(&Snapshot::capture(dir.path()));
@@ -646,7 +739,7 @@ mod tests {
         std::fs::write(outside.path().join("outside-only"), "outside").unwrap();
         std::os::unix::fs::symlink(outside.path(), &spare).unwrap();
         let before = Snapshot::capture(workspace.path());
-        assert!(before.limitations.is_empty());
+        assert!(before.limitations.is_empty(), "{:?}", before.limitations);
         let nested = std::ffi::CString::new(nested.as_os_str().as_encoded_bytes()).unwrap();
         let spare = std::ffi::CString::new(spare.as_os_str().as_encoded_bytes()).unwrap();
         let stop = Arc::new(AtomicBool::new(false));

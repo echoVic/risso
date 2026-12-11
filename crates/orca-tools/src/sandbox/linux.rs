@@ -488,7 +488,7 @@ fn plain_command(command: &str, cwd: &std::path::Path) -> Command {
 fn fail_closed_command(reason: &str) -> Command {
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
-        .arg("echo \"orca: refusing to run: $ORCA_SANDBOX_ERROR\" >&2; exit 126")
+        .arg("echo \"risso: refusing to run: $ORCA_SANDBOX_ERROR\" >&2; exit 126")
         .env("ORCA_SANDBOX_ERROR", reason);
     cmd
 }

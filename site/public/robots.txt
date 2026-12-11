@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://orcaagent.dev/sitemap.xml
+Sitemap: https://rissoagent.dev/sitemap.xml

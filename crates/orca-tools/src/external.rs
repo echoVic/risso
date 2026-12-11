@@ -38,7 +38,7 @@ pub fn load_external_tools_dir(dir: &Path) -> Vec<ExternalToolConfig> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(error) => {
             eprintln!(
-                "orca: warning: failed to read external tools directory '{}': {error}",
+                "risso: warning: failed to read external tools directory '{}': {error}",
                 dir.display()
             );
             return Vec::new();
@@ -52,7 +52,7 @@ pub fn load_external_tools_dir(dir: &Path) -> Vec<ExternalToolConfig> {
         .filter_map(|path| {
             let content = fs::read_to_string(&path).ok()?;
             read_external_tool(&path, &content)
-                .map_err(|warning| eprintln!("orca: warning: {warning}"))
+                .map_err(|warning| eprintln!("risso: warning: {warning}"))
                 .ok()
         })
         .collect::<Vec<_>>();
@@ -194,17 +194,20 @@ pub(crate) fn execute_in_session(
     let mut command = process::shell_command(&shell, &config.command);
     command
         .current_dir(cwd)
-        .env("ORCA_TOOL_NAME", &config.name)
-        .env(
-            "ORCA_TOOL_TARGET",
-            request.target.as_deref().unwrap_or_default(),
-        )
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if args.len() <= MAX_EXTERNAL_TOOL_ENV_ARGS_BYTES {
-        command.env("ORCA_TOOL_ARGS", args);
-    } else {
-        command.env_remove("ORCA_TOOL_ARGS");
+    for name in orca_core::brand::child_env_names("TOOL_NAME") {
+        command.env(name, &config.name);
+    }
+    for name in orca_core::brand::child_env_names("TOOL_TARGET") {
+        command.env(name, request.target.as_deref().unwrap_or_default());
+    }
+    for name in orca_core::brand::child_env_names("TOOL_ARGS") {
+        if args.len() <= MAX_EXTERNAL_TOOL_ENV_ARGS_BYTES {
+            command.env(name, args);
+        } else {
+            command.env_remove(name);
+        }
     }
     process::prepare_non_interactive_command(&mut command);
     command.stdin(Stdio::piped());
@@ -780,7 +783,7 @@ schema = { env = { type = "string", description = "environment" } }
         std::thread::sleep(Duration::from_millis(700));
         assert!(
             !marker.exists(),
-            "external tool continued running after Orca recorded its terminal result"
+            "external tool continued running after Risso recorded its terminal result"
         );
     }
 }

@@ -110,7 +110,7 @@ fn plan_tab(state: &AppState, theme: &Theme, width: u16) -> Vec<Line<'static>> {
         crate::ui::plan_lines(explanation, plan, failed, theme, width)
     } else {
         vec![Line::styled(
-            "No plan yet. Orca shows one when the model writes a plan.",
+            "No plan yet. Risso shows one when the model writes a plan.",
             theme.muted_style(),
         )]
     }
@@ -162,7 +162,7 @@ fn usage_tab(
     let turns = state.surface_metrics.turns();
     if turns.is_empty() {
         lines.push(Line::styled(
-            "No completed turns since Orca started.",
+            "No completed turns since Risso started.",
             theme.muted_style(),
         ));
     } else {

@@ -66,15 +66,15 @@ arboard = { version = "3", features = ["wayland-data-control"] }
 
 [package]
 name = "orca-agent"
-version = "0.5.34"
+version = "0.6.0-rc.1"
 edition = "2024"
-description = "Orca Agent: a DeepSeek-native terminal coding agent"
+description = "Risso: a DeepSeek-native terminal coding agent"
 license = "MIT"
-repository = "https://github.com/echoVic/orca-agent"
-default-run = "orca"
+repository = "https://github.com/echoVic/risso"
+default-run = "risso"
 
 [[bin]]
-name = "orca"
+name = "risso"
 path = "src/main.rs"
 
 [dependencies]
@@ -101,4 +101,5 @@ uuid = { workspace = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 orca-windows-sandbox = { path = "crates/orca-windows-sandbox" }
-# release v0.5.34
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_System_Pipes"] }
+# release v0.6.0

@@ -4,10 +4,10 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CANDIDATE_BIN="${CANDIDATE_BIN:-$ROOT_DIR/target/debug/orca}"
+CANDIDATE_BIN="${CANDIDATE_BIN:-$ROOT_DIR/target/debug/risso}"
 BASELINE_BIN="${BASELINE_BIN:-/private/tmp/orca-baseline/target/debug/orca}"
 BENCH_CWD="${BENCH_CWD:-/private/tmp/orca-baseline}"
-AUTH_HOME="${AUTH_HOME:-$HOME/.orca}"
+AUTH_HOME="${AUTH_HOME:-$(python3 -I "$ROOT_DIR/scripts/eval/source_home.py")}"
 BENCH_MODEL="${BENCH_MODEL:-deepseek-flash}"
 BENCH_APPROVAL_MODE="${BENCH_APPROVAL_MODE:-full-auto}"
 BENCH_TIMEOUT_SECONDS="${BENCH_TIMEOUT_SECONDS:-600}"
@@ -18,7 +18,13 @@ BENCH_CASES="${BENCH_CASES:-1 2 3 4 5}"
 for path in "$CANDIDATE_BIN" "$BASELINE_BIN"; do
   [[ -x "$path" ]] || { echo "missing executable: $path" >&2; exit 1; }
 done
-[[ -f "$AUTH_HOME/auth.json" ]] || { echo "missing auth: $AUTH_HOME/auth.json" >&2; exit 1; }
+if [[ -n "${RISSO_API_KEY:-}" ]]; then
+  # The baseline predates the Risso environment variable.
+  export ORCA_API_KEY="$RISSO_API_KEY"
+elif [[ -z "${ORCA_API_KEY:-}${DEEPSEEK_API_KEY:-}" && ! -f "$AUTH_HOME/auth.json" ]]; then
+  echo "missing auth: $AUTH_HOME/auth.json" >&2
+  exit 1
+fi
 [[ -d "$BENCH_CWD" ]] || { echo "missing benchmark checkout: $BENCH_CWD" >&2; exit 1; }
 
 mkdir -p "$BENCH_ROOT"
@@ -41,7 +47,9 @@ run_case() {
     mv "$case_dir" "$case_dir.interrupted.$(date +%s)"
   fi
   mkdir -p "$case_dir/home"
-  cp "$AUTH_HOME/auth.json" "$case_dir/home/auth.json"
+  if [[ -f "$AUTH_HOME/auth.json" ]]; then
+    cp "$AUTH_HOME/auth.json" "$case_dir/home/auth.json"
+  fi
   cat > "$case_dir/home/config.toml" <<'EOF'
 update_check = false
 auto_memory = false
@@ -49,7 +57,8 @@ EOF
   local start end status
   start="$(date +%s)"
   set +e
-  ORCA_HOME="$case_dir/home" python3 - \
+  env -u RISSO_HOME -u RISSO_INVOKED_AS -u RISSO_NPM_BRIDGE \
+    ORCA_HOME="$case_dir/home" python3 - \
     "$BENCH_TIMEOUT_SECONDS" \
     "$case_dir/events.jsonl" \
     "$case_dir/stderr.txt" \

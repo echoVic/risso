@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Orca TUI smoke test — driven by tui-test (microsoft/tui-test, stable 0.1.x).
+# Risso TUI smoke test — driven by tui-test (microsoft/tui-test, stable 0.1.x).
 #
 # Usage: ./orca-smoke.sh [workspace-dir]
 #   With no argument a fresh temp workspace is used, so the first-run
-#   Welcome/trust screen always appears (Orca records onboarding per folder).
+#   Welcome/trust screen always appears (Risso records onboarding per folder).
 #   Set SNAPSHOT=1 to also write/compare a local snapshot of the Help surface.
 #
-# Requires: orca and tui-test on PATH. Exits non-zero if any check fails.
+# Requires: risso and tui-test on PATH. Exits non-zero if any check fails.
 set -uo pipefail
 
-ORCA=${ORCA_BIN:-orca}
+ORCA=${ORCA_BIN:-risso}
 command -v tui-test >/dev/null 2>&1 || { echo "tui-test not found; install from https://github.com/microsoft/tui-test" >&2; exit 2; }
-command -v "$ORCA" >/dev/null 2>&1 || { echo "orca not found (set ORCA_BIN or put it on PATH)" >&2; exit 2; }
+command -v "$ORCA" >/dev/null 2>&1 || { echo "risso not found (set ORCA_BIN or put it on PATH)" >&2; exit 2; }
 
 # tui-test changes to --cwd before spawning, so a relative ORCA_BIN would
 # resolve against the workspace. Normalize it to an absolute path.
@@ -19,16 +19,19 @@ case "$ORCA" in
   */*) ORCA=$(cd "$(dirname "$ORCA")" && pwd -P)/$(basename "$ORCA") ;;
 esac
 
-# Isolated Orca state: never touch the developer's (or CI runner's) ~/.orca.
-if [ -z "${ORCA_HOME:-}" ]; then
+# Use an isolated Risso home unless a home is supplied.
+if [[ "${RISSO_HOME-${ORCA_HOME-}}" != *[![:space:]]* ]]; then
+  unset RISSO_HOME
   ORCA_HOME=$(mktemp -d "${TMPDIR:-/tmp}/orca-e2e-home.XXXXXX")
   export ORCA_HOME
   ORCA_E2E_HOME_CREATED=1
 fi
+unset RISSO_INVOKED_AS RISSO_NPM_BRIDGE
 # A placeholder key keeps the first-run Setup screen out of the way; the default
-# suites never call the model. LIVE=1 needs a real ORCA_API_KEY/DEEPSEEK_API_KEY.
-if [ -z "${ORCA_API_KEY:-}" ] && [ -z "${DEEPSEEK_API_KEY:-}" ]; then
-  export ORCA_API_KEY=sk-tui-e2e-placeholder
+# suite never calls the model.
+if [ -z "${RISSO_API_KEY-${ORCA_API_KEY-}}" ] && [ -z "${DEEPSEEK_API_KEY:-}" ]; then
+  export RISSO_API_KEY=sk-tui-e2e-placeholder
+  export ORCA_API_KEY="$RISSO_API_KEY"
 fi
 cleanup_orca_home() {
   [ "${ORCA_E2E_HOME_CREATED:-0}" = 1 ] && rm -rf "$ORCA_HOME"
@@ -62,13 +65,13 @@ tt close --all >/dev/null 2>&1 || true
 echo "workspace: $WSREAL"
 
 # 1. launch: first-run welcome for an untrusted workspace
-tt run --cols 100 --rows 30 --cwd "$WS" "$ORCA" >/dev/null 2>&1 || no "launch orca"
+tt run --cols 100 --rows 30 --cwd "$WS" "$ORCA" >/dev/null 2>&1 || no "launch risso"
 tt wait idle --timeout 15000 >/dev/null 2>&1
 check "welcome screen renders"        expect_within 10 expect text "Welcome"
 check "workspace path shown"          tt expect text "$WSREAL"
 check "untrusted banner"              tt expect text "Folder trust: untrusted"
 check "doctor summary shown"          tt expect text "Local doctor checks"
-check "window title is Orca"          tt expect title "Orca"
+check "window title is Risso"         tt expect title "Risso"
 check "alternate screen enabled"      tt expect mode alternate_screen
 tt screenshot -o "$SHOT/01-welcome.png" >/dev/null 2>&1
 
@@ -79,7 +82,7 @@ tt wait idle --timeout 15000 >/dev/null 2>&1
 check "version in splash"             expect_within 10 expect text "v[0-9]+\.[0-9]+\.[0-9]+" --regex
 check "model in splash"               tt expect text "deepseek-flash"
 check "cwd in splash"                 tt expect text "$WSREAL"
-check "composer visible"              tt expect text "Message Orca"
+check "composer visible"              tt expect text "Message Risso"
 check "composer cursor visible"       tt expect cursor --visible
 tt screenshot -o "$SHOT/02-chat.png" >/dev/null 2>&1
 
@@ -92,7 +95,7 @@ tt screenshot -o "$SHOT/03-help.png" >/dev/null 2>&1
 [ "${SNAPSHOT:-0}" = "1" ] && check "help surface snapshot" tt expect snapshot help-overlay
 tt key press Ctrl+u >/dev/null 2>&1
 tt key press Escape >/dev/null 2>&1
-check "help Esc returns to composer" tt expect text "Message Orca"
+check "help Esc returns to composer" tt expect text "Message Risso"
 
 # 4. command palette (/)
 tt type '/' >/dev/null 2>&1
@@ -122,18 +125,18 @@ check "status shows cwd"              tt expect text "Working directory $WSREAL"
 tt key press Ctrl+u >/dev/null 2>&1
 tt key press Escape >/dev/null 2>&1
 check "Esc closes status"             tt expect text "Usage & status" --not
-check "composer returns after status" tt expect text "Message Orca"
+check "composer returns after status" tt expect text "Message Risso"
 
 # 6. resize down and back
 tt key press Ctrl+t >/dev/null 2>&1
 check "Threads before resize"         tt expect text "Threads"
 tt resize 60 20 >/dev/null 2>&1
 check "narrow layout hides Threads"   tt expect text "Threads" --not
-check "narrow layout renders"         tt expect text "Message Orca"
+check "narrow layout renders"         tt expect text "Message Risso"
 tt resize 100 30 >/dev/null 2>&1
 check "restored layout shows Threads" tt expect text "Threads"
 
-# 7. quit: orca needs two Ctrl+C presses
+# 7. quit: risso needs two Ctrl+C presses
 tt key press Ctrl+c >/dev/null 2>&1
 sleep 0.4
 tt key press Ctrl+c >/dev/null 2>&1

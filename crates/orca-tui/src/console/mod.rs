@@ -4,6 +4,7 @@ pub(crate) mod details;
 pub(crate) mod overview;
 pub(crate) mod preview;
 pub(crate) mod review;
+pub(crate) mod terminal;
 pub(crate) mod threads;
 pub(crate) mod view;
 
@@ -41,6 +42,8 @@ pub(crate) enum ConsoleFocus {
     Threads,
     #[default]
     Center,
+    /// The terminal drawer under the center, while it is open.
+    Drawer,
     Details,
 }
 
@@ -70,6 +73,7 @@ pub(crate) struct ConsoleState {
     pub details_tab: DetailsTab,
     pub overview: overview::OverviewState,
     pub review: review::Review,
+    pub terminal: terminal::TerminalDrawer,
     pub plan_scroll: details::DetailsScroll,
     pub usage_scroll: details::DetailsScroll,
     pub threads: threads::ThreadsState,
@@ -129,6 +133,7 @@ impl AppState {
             console.threads.hits.clear();
             console.overview.clear_hits();
             console.preview.area = None;
+            console.terminal.painted = Default::default();
         }
     }
 

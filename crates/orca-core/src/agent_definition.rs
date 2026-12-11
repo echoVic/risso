@@ -151,13 +151,24 @@ impl AgentCatalog {
                 if folder_trust::is_trusted_with_config_dir(&cwd, home)
                     && folder_trust::is_trusted_with_config_dir(root, home)
                 {
-                    catalog.collect_layer(
-                        root,
-                        &[".orca", "agents"],
-                        known_tools,
-                        known_models,
-                        &mut definitions,
-                    );
+                    // This collector applies each layer over the previous one, including
+                    // removing a lower-precedence definition on an invalid override.
+                    for directory in crate::project_dirs::project_state_dirs_for_read(root)
+                        .into_iter()
+                        .rev()
+                    {
+                        let name = directory
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .expect("project directory names are known UTF-8 components");
+                        catalog.collect_layer(
+                            root,
+                            &[name, "agents"],
+                            known_tools,
+                            known_models,
+                            &mut definitions,
+                        );
+                    }
                 }
             }
         }
@@ -564,6 +575,30 @@ mod tests {
                 &[]
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn project_agents_prefer_risso_with_orca_fallback() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let legacy = project.path().join(".orca/agents");
+        let current = project.path().join(".risso/agents");
+        write_agent(&legacy, "audit.md", "audit", "", "Legacy policy.");
+        write_agent(&legacy, "review.md", "review", "", "Legacy review.");
+        write_agent(&current, "audit.md", "audit", "", "Current policy.");
+        folder_trust::set_trust_with_config_dir(project.path(), home.path(), TrustLevel::Trusted)
+            .unwrap();
+        let catalog = AgentCatalog::discover_in(project.path(), Some(home.path()), &tools(), &[]);
+        assert!(
+            catalog.agents["audit"]
+                .system_prompt
+                .ends_with("Current policy.")
+        );
+        assert!(
+            catalog.agents["review"]
+                .system_prompt
+                .ends_with("Legacy review.")
         );
     }
 

@@ -1,29 +1,28 @@
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::os::windows::ffi::OsStrExt;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
-use orca_platform::process::ProcessJob;
+use orca_platform::process::{
+    ProcessAttributeList, ProcessJob, batch_command_line, is_windows_batch_file,
+    lock_windows_spawn, validate_windows_environment_entry, windows_launch_current_dir,
+};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, HANDLE_FLAGS, INVALID_HANDLE_VALUE,
-    STILL_ACTIVE, SetHandleInformation, WAIT_OBJECT_0,
+    CloseHandle, GetLastError, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    SetHandleInformation, WAIT_OBJECT_0,
 };
-use windows_sys::Win32::Security::{
-    SECURITY_ATTRIBUTES, SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES,
-};
+use windows_sys::Win32::Security::{SECURITY_CAPABILITIES, SID_AND_ATTRIBUTES};
 use windows_sys::Win32::System::Console::{COORD, HPCON};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, CreateProcessAsUserW, CreateProcessW,
-    DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess,
-    InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
-    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
-    UpdateProcThreadAttribute, WaitForSingleObject,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, TerminateProcess,
+    WaitForSingleObject,
 };
 
 use crate::{
@@ -32,7 +31,6 @@ use crate::{
 };
 
 const INFINITE: u32 = 0xffff_ffff;
-const PROC_THREAD_ATTRIBUTE_JOB_LIST: usize = 0x0002_000d;
 
 pub struct SandboxSpawnRequest<'a> {
     pub program: &'a Path,
@@ -78,32 +76,34 @@ impl SandboxedChild {
         detached: bool,
     ) -> Result<Self, WindowsSandboxError> {
         let (restricted, appcontainer) = prepare_spawn_security(&request)?;
-        let mut pipes = PipeSet::new()?;
         let job = if detached {
             ProcessJob::create_unassigned_detached(None)?
         } else {
             ProcessJob::create_unassigned(None)?
         };
+        let pipes = PipeSet::new()?;
+        let spawn = lock_windows_spawn();
+        let [child_stdin, child_stdout, child_stderr] = pipes.inheritable_child_ends()?;
         let mut attributes = ProcessAttributeList::new(2 + u32::from(appcontainer.is_some()))?;
         attributes.set_handle_list(vec![
-            pipes.child_stdin,
-            pipes.child_stdout,
-            pipes.child_stderr,
+            child_stdin.as_raw_handle(),
+            child_stdout.as_raw_handle(),
+            child_stderr.as_raw_handle(),
         ])?;
         attributes.set_job(job.raw_handle())?;
-        if let Some(appcontainer) = appcontainer.as_ref() {
-            attributes.set_security_capabilities(
-                appcontainer.app_sid(),
-                appcontainer.capability_sids(),
-            )?;
+        let security = appcontainer.as_ref().map(SecurityCapabilities::new);
+        // Drop the attribute list before the security storage it references.
+        let mut attributes = attributes;
+        if let Some(security) = security.as_ref() {
+            security.apply(&mut attributes)?;
         }
         let startup = STARTUPINFOEXW {
             StartupInfo: STARTUPINFOW {
                 cb: std::mem::size_of::<STARTUPINFOEXW>() as u32,
                 dwFlags: STARTF_USESTDHANDLES,
-                hStdInput: pipes.child_stdin,
-                hStdOutput: pipes.child_stdout,
-                hStdError: pipes.child_stderr,
+                hStdInput: child_stdin.as_raw_handle(),
+                hStdOutput: child_stdout.as_raw_handle(),
+                hStdError: child_stderr.as_raw_handle(),
                 ..unsafe { std::mem::zeroed() }
             },
             lpAttributeList: attributes.as_mut_ptr(),
@@ -117,12 +117,14 @@ impl SandboxedChild {
             job,
             detached,
         )?;
-        pipes.close_child_ends();
+        drop(attributes);
+        drop((child_stdin, child_stdout, child_stderr));
+        drop(spawn);
         Ok(Self {
             process,
-            stdin: Some(pipes.parent_stdin.take().expect("parent stdin")),
-            stdout: Some(pipes.parent_stdout.take().expect("parent stdout")),
-            stderr: Some(pipes.parent_stderr.take().expect("parent stderr")),
+            stdin: Some(pipes.parent_stdin),
+            stdout: Some(pipes.parent_stdout),
+            stderr: Some(pipes.parent_stderr),
         })
     }
 
@@ -194,13 +196,14 @@ impl SandboxedPty {
             ProcessJob::create_unassigned(None)?
         };
         let mut attributes = ProcessAttributeList::new(2 + u32::from(appcontainer.is_some()))?;
-        attributes.set_pseudo_console(pty.console.raw())?;
+        // SAFETY: pty owns the pseudoconsole past the attribute list's lifetime.
+        unsafe { attributes.set_pseudo_console(pty.console.raw())? };
         attributes.set_job(job.raw_handle())?;
-        if let Some(appcontainer) = appcontainer.as_ref() {
-            attributes.set_security_capabilities(
-                appcontainer.app_sid(),
-                appcontainer.capability_sids(),
-            )?;
+        let security = appcontainer.as_ref().map(SecurityCapabilities::new);
+        // Drop the attribute list before the security storage it references.
+        let mut attributes = attributes;
+        if let Some(security) = security.as_ref() {
+            security.apply(&mut attributes)?;
         }
         let startup = STARTUPINFOEXW {
             StartupInfo: STARTUPINFOW {
@@ -406,8 +409,8 @@ fn spawn_with_security(
 ) -> Result<SandboxedProcess, WindowsSandboxError> {
     let (application, mut command_line) = launch_command(request.program, request.args)?;
     let application_name = wide_path(&application);
-    let mut environment = environment_block(request.env);
-    let cwd = wide_path(request.cwd);
+    let mut environment = environment_block(request.env)?;
+    let cwd = windows_launch_current_dir(request.cwd)?;
     let mut info: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let mut flags = CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT;
     if !use_pseudo_console {
@@ -481,14 +484,6 @@ impl PtyPipeSet {
                 return Err(error);
             }
         };
-        for handle in [parent_input, parent_output] {
-            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT as HANDLE_FLAGS, 0) } == 0
-            {
-                let error = io::Error::last_os_error();
-                close_handles([console_input, parent_input, parent_output, console_output]);
-                return Err(error);
-            }
-        }
         let console_input = OwnedHandle::new(console_input);
         let console_output = OwnedHandle::new(console_output);
         let console = match PseudoConsole::new(console_input, console_output, cols, rows) {
@@ -518,14 +513,9 @@ impl PtyPipeSet {
 }
 
 fn create_pipe_pair() -> io::Result<(HANDLE, HANDLE)> {
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: std::ptr::null_mut(),
-        bInheritHandle: 1,
-    };
     let mut read = std::ptr::null_mut();
     let mut write = std::ptr::null_mut();
-    if unsafe { CreatePipe(&mut read, &mut write, &attributes, 0) } == 0 {
+    if unsafe { CreatePipe(&mut read, &mut write, std::ptr::null(), 0) } == 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok((read, write))
@@ -561,8 +551,10 @@ impl PseudoConsole {
     ) -> io::Result<Self> {
         let api = conpty_api()?;
         let mut raw = 0;
-        let result =
-            unsafe { (api.create)(pty_size(cols, rows), input.raw(), output.raw(), 0, &mut raw) };
+        let result = {
+            let _spawn = lock_windows_spawn();
+            unsafe { (api.create)(pty_size(cols, rows), input.raw(), output.raw(), 0, &mut raw) }
+        };
         if result < 0 {
             return Err(io::Error::other(format!(
                 "CreatePseudoConsole failed with HRESULT {result:#x}"
@@ -674,232 +666,125 @@ fn pty_size(cols: Option<u16>, rows: Option<u16>) -> COORD {
 }
 
 struct PipeSet {
-    child_stdin: HANDLE,
-    child_stdout: HANDLE,
-    child_stderr: HANDLE,
-    parent_stdin: Option<std::fs::File>,
-    parent_stdout: Option<std::fs::File>,
-    parent_stderr: Option<std::fs::File>,
+    child_stdin: std::fs::File,
+    child_stdout: std::fs::File,
+    child_stderr: std::fs::File,
+    parent_stdin: std::fs::File,
+    parent_stdout: std::fs::File,
+    parent_stderr: std::fs::File,
 }
 
-struct ProcessAttributeList {
-    buffer: Vec<u8>,
-    handles: Vec<HANDLE>,
-    jobs: Vec<HANDLE>,
-    capabilities: Vec<SID_AND_ATTRIBUTES>,
-    security_capabilities: Option<Box<SECURITY_CAPABILITIES>>,
+struct SecurityCapabilities {
+    attributes: SECURITY_CAPABILITIES,
+    _sids: Vec<SID_AND_ATTRIBUTES>,
 }
 
-impl ProcessAttributeList {
-    fn new(attribute_count: u32) -> io::Result<Self> {
-        let mut size = 0usize;
-        unsafe {
-            InitializeProcThreadAttributeList(std::ptr::null_mut(), attribute_count, 0, &mut size);
-        }
-        if size == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut buffer = vec![0u8; size];
-        let list = buffer.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
-        if unsafe { InitializeProcThreadAttributeList(list, attribute_count, 0, &mut size) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self {
-            buffer,
-            handles: Vec::new(),
-            jobs: Vec::new(),
-            capabilities: Vec::new(),
-            security_capabilities: None,
-        })
-    }
-
-    fn as_mut_ptr(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
-        self.buffer.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST
-    }
-
-    fn set_handle_list(&mut self, handles: Vec<HANDLE>) -> io::Result<()> {
-        self.handles = handles;
-        let value = self.handles.as_ptr().cast();
-        let size = std::mem::size_of_val(self.handles.as_slice());
-        if unsafe {
-            UpdateProcThreadAttribute(
-                self.as_mut_ptr(),
-                0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
-                value,
-                size,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    fn set_job(&mut self, job: HANDLE) -> io::Result<()> {
-        self.jobs = vec![job];
-        let value = self.jobs.as_ptr().cast();
-        let size = std::mem::size_of_val(self.jobs.as_slice());
-        if unsafe {
-            UpdateProcThreadAttribute(
-                self.as_mut_ptr(),
-                0,
-                PROC_THREAD_ATTRIBUTE_JOB_LIST,
-                value,
-                size,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    fn set_security_capabilities(
-        &mut self,
-        app_sid: *mut std::ffi::c_void,
-        capability_sids: Vec<*mut std::ffi::c_void>,
-    ) -> io::Result<()> {
-        self.capabilities = capability_sids
+impl SecurityCapabilities {
+    fn new(security: &AppContainerSecurity) -> Self {
+        let mut sids: Vec<_> = security
+            .capability_sids()
             .into_iter()
             .map(|sid| SID_AND_ATTRIBUTES {
                 Sid: sid,
                 Attributes: 0,
             })
             .collect();
-        self.security_capabilities = Some(Box::new(SECURITY_CAPABILITIES {
-            AppContainerSid: app_sid,
-            Capabilities: if self.capabilities.is_empty() {
+        let attributes = SECURITY_CAPABILITIES {
+            AppContainerSid: security.app_sid(),
+            Capabilities: if sids.is_empty() {
                 std::ptr::null_mut()
             } else {
-                self.capabilities.as_mut_ptr()
+                sids.as_mut_ptr()
             },
-            CapabilityCount: self.capabilities.len() as u32,
+            CapabilityCount: sids.len() as u32,
             Reserved: 0,
-        }));
-        let value = self
-            .security_capabilities
-            .as_ref()
-            .map(|capabilities| (&**capabilities as *const SECURITY_CAPABILITIES).cast())
-            .expect("security capabilities");
-        let list = self.as_mut_ptr();
-        if unsafe {
-            UpdateProcThreadAttribute(
-                list,
-                0,
-                windows_sys::Win32::System::Threading::PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES
-                    as usize,
-                value,
-                std::mem::size_of::<SECURITY_CAPABILITIES>(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-            )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
+        };
+        Self {
+            attributes,
+            _sids: sids,
         }
-        Ok(())
     }
 
-    fn set_pseudo_console(&mut self, pseudo_console: HPCON) -> io::Result<()> {
-        if unsafe {
-            UpdateProcThreadAttribute(
-                self.as_mut_ptr(),
-                0,
-                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
-                pseudo_console as *const std::ffi::c_void,
-                std::mem::size_of::<HPCON>(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
+    fn apply(&self, list: &mut ProcessAttributeList) -> io::Result<()> {
+        // The startup call borrows both the list and this storage.
+        unsafe {
+            list.update(
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES as usize,
+                (&raw const self.attributes).cast(),
+                size_of::<SECURITY_CAPABILITIES>(),
             )
-        } == 0
-        {
-            return Err(io::Error::last_os_error());
         }
-        Ok(())
-    }
-}
-
-impl Drop for ProcessAttributeList {
-    fn drop(&mut self) {
-        unsafe { DeleteProcThreadAttributeList(self.as_mut_ptr()) };
     }
 }
 
 impl PipeSet {
     fn new() -> io::Result<Self> {
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: std::ptr::null_mut(),
-            bInheritHandle: 1,
-        };
-        let mut child_stdin = std::ptr::null_mut();
-        let mut parent_stdin = std::ptr::null_mut();
-        let mut parent_stdout = std::ptr::null_mut();
-        let mut child_stdout = std::ptr::null_mut();
-        let mut child_stderr = std::ptr::null_mut();
-        let mut parent_stderr = std::ptr::null_mut();
-        for (read, write) in [
-            (&mut child_stdin, &mut parent_stdin),
-            (&mut parent_stdout, &mut child_stdout),
-            (&mut parent_stderr, &mut child_stderr),
-        ] {
-            if unsafe { CreatePipe(read, write, &attributes, 0) } == 0 {
-                return Err(io::Error::last_os_error());
-            }
+        fn file_pair() -> io::Result<(std::fs::File, std::fs::File)> {
+            let (read, write) = create_pipe_pair()?;
+            // SAFETY: CreatePipe returned two owned handles.
+            Ok(unsafe {
+                (
+                    std::fs::File::from_raw_handle(read),
+                    std::fs::File::from_raw_handle(write),
+                )
+            })
         }
-        for handle in [parent_stdin, parent_stdout, parent_stderr] {
-            if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT as HANDLE_FLAGS, 0) } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-        }
+        let (child_stdin, parent_stdin) = file_pair()?;
+        let (parent_stdout, child_stdout) = file_pair()?;
+        let (parent_stderr, child_stderr) = file_pair()?;
         Ok(Self {
             child_stdin,
             child_stdout,
             child_stderr,
-            parent_stdin: Some(unsafe { std::fs::File::from_raw_handle(parent_stdin) }),
-            parent_stdout: Some(unsafe { std::fs::File::from_raw_handle(parent_stdout) }),
-            parent_stderr: Some(unsafe { std::fs::File::from_raw_handle(parent_stderr) }),
+            parent_stdin,
+            parent_stdout,
+            parent_stderr,
         })
     }
 
-    fn close_child_ends(&mut self) {
-        for handle in [self.child_stdin, self.child_stdout, self.child_stderr] {
-            unsafe { CloseHandle(handle) };
+    fn inheritable_child_ends(&self) -> io::Result<[std::fs::File; 3]> {
+        fn inheritable_copy(file: &std::fs::File) -> io::Result<std::fs::File> {
+            let file = file.try_clone()?;
+            if unsafe {
+                SetHandleInformation(
+                    file.as_raw_handle(),
+                    HANDLE_FLAG_INHERIT,
+                    HANDLE_FLAG_INHERIT,
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(file)
         }
-        self.child_stdin = std::ptr::null_mut();
-        self.child_stdout = std::ptr::null_mut();
-        self.child_stderr = std::ptr::null_mut();
+        Ok([
+            inheritable_copy(&self.child_stdin)?,
+            inheritable_copy(&self.child_stdout)?,
+            inheritable_copy(&self.child_stderr)?,
+        ])
     }
 }
 
-impl Drop for PipeSet {
-    fn drop(&mut self) {
-        self.close_child_ends();
-    }
-}
-
-fn environment_block(overrides: &BTreeMap<String, Option<String>>) -> Vec<u16> {
+fn environment_block(overrides: &BTreeMap<String, Option<String>>) -> io::Result<Vec<u16>> {
     environment_block_from(std::env::vars_os(), overrides)
 }
 
 /// `inherited` is the environment the child would otherwise get. Orca's own
-/// credentials never pass to it (#178); an override sets exactly what the
-/// caller asked for.
+/// credentials and launch markers are removed from it. Explicit overrides
+/// are applied afterward.
 fn environment_block_from(
     inherited: impl IntoIterator<Item = (OsString, OsString)>,
     overrides: &BTreeMap<String, Option<String>>,
-) -> Vec<u16> {
+) -> io::Result<Vec<u16>> {
     let mut values = inherited
         .into_iter()
-        .filter(|(key, _)| !orca_platform::process::is_credential_env(key))
+        .filter(|(key, _)| {
+            !orca_platform::process::is_credential_env(key)
+                && !orca_platform::process::is_launch_marker_env(key)
+        })
         .collect::<Vec<_>>();
     for (key, value) in overrides {
+        validate_windows_environment_entry(OsStr::new(key), value.as_deref().map(OsStr::new))?;
         values.retain(|(existing, _)| !existing.to_string_lossy().eq_ignore_ascii_case(key));
         if let Some(value) = value {
             values.push((OsString::from(key), OsString::from(value)));
@@ -918,20 +803,17 @@ fn environment_block_from(
         block.push(0);
     }
     block.push(0);
-    block
+    Ok(block)
 }
 
 fn launch_command(program: &Path, args: &[OsString]) -> io::Result<(PathBuf, Vec<u16>)> {
-    if is_batch_file(program) {
-        return Ok((command_processor(), batch_command_line(program, args)?));
+    // Match the Win32 path interpretation before choosing an argument encoder.
+    let program = std::path::absolute(program)?;
+    if is_windows_batch_file(&program) {
+        return Ok((command_processor(), batch_command_line(&program, args)?));
     }
-    Ok((program.to_path_buf(), command_line(program, args)))
-}
-
-fn is_batch_file(program: &Path) -> bool {
-    program.extension().is_some_and(|extension| {
-        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
-    })
+    let line = command_line(&program, args);
+    Ok((program, line))
 }
 
 fn command_processor() -> PathBuf {
@@ -960,67 +842,6 @@ fn command_line(program: &Path, args: &[OsString]) -> Vec<u16> {
         line.push_str(&orca_platform::shell::quoted_cmd_script(script).to_string_lossy());
     }
     line.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn batch_command_line(program: &Path, args: &[OsString]) -> io::Result<Vec<u16>> {
-    let program = program.to_string_lossy();
-    if program.contains('"') || program.ends_with('\\') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Windows batch paths may not contain quotes or end with a backslash",
-        ));
-    }
-    let mut line = String::from("cmd.exe /E:ON /V:OFF /D /S /C \"\"");
-    line.push_str(&program);
-    line.push('"');
-    for arg in args {
-        line.push(' ');
-        append_batch_arg(&mut line, &arg.to_string_lossy())?;
-    }
-    line.push('"');
-    Ok(line.encode_utf16().chain(std::iter::once(0)).collect())
-}
-
-fn append_batch_arg(line: &mut String, arg: &str) -> io::Result<()> {
-    if arg.chars().any(|ch| matches!(ch, '\r' | '\n')) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Windows batch arguments may not contain newlines",
-        ));
-    }
-    let safe_punctuation = "#$*+-./:?@\\_";
-    let quote = arg.is_empty()
-        || arg.ends_with('\\')
-        || arg.chars().any(|ch| {
-            (ch.is_ascii() && !(ch.is_ascii_alphanumeric() || safe_punctuation.contains(ch)))
-                || ch.is_control()
-        });
-    if quote {
-        line.push('"');
-    }
-    let mut backslashes = 0;
-    for ch in arg.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-            continue;
-        }
-        if ch == '"' {
-            line.push_str(&"\\".repeat(backslashes * 2));
-            line.push('"');
-        } else {
-            line.push_str(&"\\".repeat(backslashes));
-            if ch == '%' {
-                line.push_str("%%cd:~,%");
-            }
-        }
-        line.push(ch);
-        backslashes = 0;
-    }
-    line.push_str(&"\\".repeat(backslashes * if quote { 2 } else { 1 }));
-    if quote {
-        line.push('"');
-    }
-    Ok(())
 }
 
 fn quote_windows_arg(value: &str) -> String {
@@ -1098,7 +919,7 @@ mod tests {
     use crate::{SandboxFilesystemMode, WindowsSandboxPolicyInput};
     use std::path::PathBuf;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     #[test]
@@ -1112,12 +933,48 @@ mod tests {
         .map(|(key, value)| (OsString::from(key), OsString::from(value)));
         let overrides = BTreeMap::from([("EXPLICIT".to_string(), Some("1".to_string()))]);
 
-        let block = String::from_utf16(&environment_block_from(inherited, &overrides))
+        let block = String::from_utf16(&environment_block_from(inherited, &overrides).unwrap())
             .expect("environment block is UTF-16");
 
         assert!(!block.contains("sk-test-credential-178"), "{block:?}");
         assert!(block.contains(r"Path=C:\Windows"), "{block:?}");
         assert!(block.contains("EXPLICIT=1"), "{block:?}");
+    }
+
+    #[test]
+    fn environment_block_keeps_only_explicit_launch_markers() {
+        let inherited = [
+            ("RISSO_INVOKED_AS", "inherited"),
+            ("risso_npm_bridge", "inherited"),
+        ]
+        .map(|(key, value)| (OsString::from(key), OsString::from(value)));
+        let block = String::from_utf16(
+            &environment_block_from(inherited.clone(), &BTreeMap::new()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(block, "\0");
+        let overrides = BTreeMap::from([("RISSO_INVOKED_AS".into(), Some("orca".into()))]);
+        let block =
+            String::from_utf16(&environment_block_from(inherited, &overrides).unwrap()).unwrap();
+        assert_eq!(block, "RISSO_INVOKED_AS=orca\0\0");
+    }
+
+    #[test]
+    fn environment_block_rejects_nul_overrides() {
+        for (key, value) in [
+            ("RISSO_TEST\0TAIL", Some("value")),
+            ("RISSO_TEST\0TAIL", None),
+            ("RISSO_TEST", Some("value\0tail")),
+        ] {
+            let overrides = BTreeMap::from([(key.to_owned(), value.map(str::to_owned))]);
+            let error = environment_block_from([], &overrides)
+                .expect_err("sandbox environment must reject NUL");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error.to_string(),
+                "Windows process environment contains NUL"
+            );
+        }
     }
 
     #[test]
@@ -1202,9 +1059,92 @@ mod tests {
         );
 
         assert!(application.ends_with("cmd.exe"), "{application:?}");
-        assert!(command_line.starts_with("cmd.exe /E:ON /V:OFF /D /S /C \"\"C:\\Tools\\npx.cmd\""));
-        assert!(command_line.contains("\"two words\""));
-        assert!(command_line.contains("100%%cd:~,%%"));
+        assert_eq!(
+            command_line,
+            r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\npx.cmd" plain "two words" "100%%cd:~,%"""#
+        );
+    }
+
+    #[test]
+    fn batch_launch_normalizes_trailing_dots_and_spaces_before_detection() {
+        let args = ["100%", "%PATH%", "a%20b"].map(OsString::from);
+        for script in [r"C:\Tools\x.cmd.", r"C:\Tools\x.cmd "] {
+            let (application, command_line) =
+                launch_command(Path::new(script), &args).expect("batch launch");
+            let command_line = String::from_utf16_lossy(
+                command_line
+                    .strip_suffix(&[0])
+                    .expect("nul-terminated command line"),
+            );
+            assert_eq!(
+                command_line,
+                r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\x.cmd" "100%%cd:~,%" "%%cd:~,%PATH%%cd:~,%" "a%%cd:~,%20b"""#,
+                "{script:?} must use the hardened encoder with the normalized script path"
+            );
+            assert!(
+                application.ends_with("cmd.exe"),
+                "{script:?}: {application:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_launch_uses_suffixes_without_requiring_a_stem() {
+        for (script, expected) in [
+            (
+                r"C:\Tools\.cmd",
+                r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\.cmd" "100%%cd:~,%" "%%cd:~,%PATH%%cd:~,%" "a%%cd:~,%20b"""#,
+            ),
+            (
+                r"C:\Tools\.BAT",
+                r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\.BAT" "100%%cd:~,%" "%%cd:~,%PATH%%cd:~,%" "a%%cd:~,%20b"""#,
+            ),
+            (
+                r"C:\Tools\x.Cmd",
+                r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\x.Cmd" "100%%cd:~,%" "%%cd:~,%PATH%%cd:~,%" "a%%cd:~,%20b"""#,
+            ),
+        ] {
+            let args = ["100%", "%PATH%", "a%20b"].map(OsString::from);
+            let (application, line) =
+                launch_command(Path::new(script), &args).expect("batch launch");
+            assert!(application.ends_with("cmd.exe"), "{application:?}");
+            assert_eq!(
+                String::from_utf16(&line[..line.len() - 1]).unwrap(),
+                expected,
+                "{script:?} must select the hardened encoder"
+            );
+        }
+    }
+
+    #[test]
+    fn batch_command_line_matches_std_quoting_and_rejects_newlines() {
+        let command_line = batch_command_line(
+            Path::new(r"C:\Tools\npx.cmd"),
+            &[
+                OsString::from("plain"),
+                OsString::from("two words"),
+                OsString::from("100%"),
+                OsString::from(r#"a\"b"#),
+                OsString::from(r"C:\"),
+                OsString::new(),
+            ],
+        )
+        .expect("batch command line");
+        let command_line =
+            String::from_utf16(command_line.strip_suffix(&[0]).unwrap()).expect("valid UTF-16");
+        assert_eq!(
+            command_line,
+            r#"cmd.exe /E:ON /V:OFF /D /S /C ""C:\Tools\npx.cmd" plain "two words" "100%%cd:~,%" "a\\""b" "C:\\" """"#
+        );
+        for newline in ["line\rreturn", "line\nfeed"] {
+            assert_eq!(
+                batch_command_line(Path::new(r"C:\Tools\npx.cmd"), &[OsString::from(newline)],)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput,
+                "newline argument {newline:?} must be refused"
+            );
+        }
     }
 
     #[test]
@@ -1242,6 +1182,151 @@ mod tests {
 
         assert!(status.success(), "{error}");
         assert!(output.contains("batch:two words"), "{output:?}");
+    }
+
+    #[test]
+    fn restricted_batch_launch_round_trips_with_trailing_dot() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            temp.path().join("x.cmd"),
+            "@echo off\r\necho \"%~1\" \"%~2\" \"%~3\"\r\n",
+        )
+        .expect("write batch fixture");
+        let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode: SandboxFilesystemMode::WorkspaceWrite,
+            cwd: temp.path().to_path_buf(),
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            denied_roots: Vec::new(),
+            network_access: true,
+        })
+        .expect("sandbox plan");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let args = ["100%", "%PATH%", "a%20b"].map(OsString::from);
+        let mut child = SandboxedChild::spawn(SandboxSpawnRequest {
+            program: &temp.path().join("x.cmd."),
+            args: &args,
+            cwd: temp.path(),
+            env: &BTreeMap::new(),
+            plan: &plan,
+            capabilities: &capabilities,
+        })
+        .expect("launch the normalized script in the restricted sandbox");
+        let (stdin, stdout, stderr) = child.take_stdio().expect("stdio");
+        drop(stdin);
+        let stdout = text_reader(stdout, "stdout");
+        let stderr = text_reader(stderr, "stderr");
+        let status = wait_for_pipe_child(&mut child, "normalized batch child");
+        let stdout = stdout.join().expect("join stdout reader");
+        let stderr = stderr.join().expect("join stderr reader");
+        assert!(status.success(), "normalized batch failed: {stderr}");
+        assert_eq!(
+            stdout, "\"100%\" \"%PATH%\" \"a%20b\"\r\n",
+            "the normalized batch script must receive the arguments literally"
+        );
+    }
+
+    #[test]
+    fn restricted_stemless_batch_arguments_round_trip() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            temp.path().join(".cmd"),
+            "@echo off\r\necho \"%~1\" \"%~2\" \"%~3\"\r\n",
+        )
+        .expect("write batch fixture");
+        let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode: SandboxFilesystemMode::WorkspaceWrite,
+            cwd: temp.path().to_path_buf(),
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            denied_roots: Vec::new(),
+            network_access: true,
+        })
+        .expect("sandbox plan");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        let args = ["100%", "%PATH%", "a%20b"].map(OsString::from);
+        let mut child = SandboxedChild::spawn(SandboxSpawnRequest {
+            program: &temp.path().join(".cmd"),
+            args: &args,
+            cwd: temp.path(),
+            env: &BTreeMap::new(),
+            plan: &plan,
+            capabilities: &capabilities,
+        })
+        .expect("launch the stemless script in the restricted sandbox");
+        let (stdin, stdout, stderr) = child.take_stdio().expect("stdio");
+        drop(stdin);
+        let stdout = text_reader(stdout, "stdout");
+        let stderr = text_reader(stderr, "stderr");
+        let status = wait_for_pipe_child(&mut child, "stemless batch child");
+        let stdout = stdout.join().expect("join stdout reader");
+        let stderr = stderr.join().expect("join stderr reader");
+        assert!(status.success(), "stemless batch failed: {stderr}");
+        assert_eq!(
+            stdout, "\"100%\" \"%PATH%\" \"a%20b\"\r\n",
+            "the stemless batch script must receive the arguments literally"
+        );
+    }
+
+    #[test]
+    fn restricted_batch_arguments_round_trip_without_expansion() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let script = temp.path().join("write-argument.cmd");
+        std::fs::write(
+            &script,
+            "@echo off\r\n>>\"%~dp0arguments.txt\" echo \"%~1\"\r\n",
+        )
+        .expect("write batch fixture");
+        let plan = WindowsSandboxPlan::build(WindowsSandboxPolicyInput {
+            mode: SandboxFilesystemMode::WorkspaceWrite,
+            cwd: temp.path().to_path_buf(),
+            readable_roots: Vec::new(),
+            writable_roots: Vec::new(),
+            denied_roots: Vec::new(),
+            network_access: true,
+        })
+        .expect("sandbox plan");
+        let capabilities = CapabilityStore::new(temp.path().join("capabilities"));
+        // The last argument would close its own quotes if `%CMDCMDLINE:~-1%` expanded
+        // to `"`, which would let `&echo injected` run as a second command.
+        let arguments = ["100%", "%PATH%", "a%20b", "x%CMDCMDLINE:~-1%&echo injected"];
+        let env = BTreeMap::from([("PATH".into(), Some(temp.path().display().to_string()))]);
+
+        for argument in arguments {
+            let args = [OsString::from(argument)];
+            let mut child = SandboxedChild::spawn(SandboxSpawnRequest {
+                program: &script,
+                args: &args,
+                cwd: temp.path(),
+                env: &env,
+                plan: &plan,
+                capabilities: &capabilities,
+            })
+            .expect("restricted batch child");
+            let (stdin, stdout, stderr) = child.take_stdio().expect("stdio");
+            drop(stdin);
+            let output_reader = text_reader(stdout, "stdout");
+            let error_reader = text_reader(stderr, "stderr");
+            let status = wait_for_pipe_child(&mut child, "sandbox batch child");
+            let output = output_reader.join().expect("join stdout reader");
+            let error = error_reader.join().expect("join stderr reader");
+
+            assert!(status.success(), "{error}");
+            assert!(
+                output.is_empty(),
+                "batch argument {argument:?} must not run a second command: {output:?}"
+            );
+        }
+
+        let expected = arguments
+            .iter()
+            .map(|argument| format!("\"{argument}\"\r\n"))
+            .collect::<String>();
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("arguments.txt")).unwrap(),
+            expected,
+            "the batch script must receive each percent-containing argument exactly"
+        );
     }
 
     #[test]
@@ -1283,10 +1368,10 @@ mod tests {
         )
         .expect("restricted ConPTY child");
         let (mut input, output) = child.take_pty().expect("pty transport");
-        let (output_bytes, reader) = output_reader(output);
+        let (expected_output_seen, reader) = output_reader(output, "restricted-conpty-ok");
         input.resize(120, 40).expect("resize live ConPTY");
         let status = wait_for_pty_child(&mut child, "restricted ConPTY child");
-        wait_for_output_quiet(&output_bytes, "restricted ConPTY child");
+        wait_for_output_marker(&expected_output_seen, "restricted ConPTY child");
         input.close_terminal();
         let text = reader.join().expect("join ConPTY output reader");
         assert!(status.success(), "{text}");
@@ -1445,10 +1530,10 @@ mod tests {
         )
         .expect("AppContainer ConPTY child");
         let (mut input, output) = child.take_pty().expect("pty transport");
-        let (output_bytes, reader) = output_reader(output);
+        let (expected_output_seen, reader) = output_reader(output, "appcontainer-conpty-ok");
         input.resize(120, 40).expect("resize live ConPTY");
         let status = wait_for_pty_child(&mut child, "AppContainer ConPTY child");
-        wait_for_output_quiet(&output_bytes, "AppContainer ConPTY child");
+        wait_for_output_marker(&expected_output_seen, "AppContainer ConPTY child");
         input.close_terminal();
         let text = reader.join().expect("join ConPTY output reader");
         assert!(status.success(), "{text}");
@@ -1630,9 +1715,11 @@ mod tests {
 
     fn output_reader(
         mut output: Box<dyn Read + Send>,
-    ) -> (Arc<AtomicUsize>, std::thread::JoinHandle<String>) {
-        let bytes_read = Arc::new(AtomicUsize::new(0));
-        let observed = Arc::clone(&bytes_read);
+        expected: &str,
+    ) -> (Arc<AtomicBool>, std::thread::JoinHandle<String>) {
+        let expected_output_seen = Arc::new(AtomicBool::new(false));
+        let observed = Arc::clone(&expected_output_seen);
+        let expected = expected.as_bytes().to_vec();
         let handle = std::thread::spawn(move || {
             let mut bytes = Vec::new();
             let mut buffer = [0_u8; 1024];
@@ -1641,7 +1728,12 @@ mod tests {
                     Ok(0) => break,
                     Ok(count) => {
                         bytes.extend_from_slice(&buffer[..count]);
-                        observed.fetch_add(count, Ordering::Release);
+                        if bytes
+                            .windows(expected.len())
+                            .any(|window| window == expected)
+                        {
+                            observed.store(true, Ordering::Release);
+                        }
                     }
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                     Err(error) => panic!("read sandbox ConPTY output: {error}"),
@@ -1649,7 +1741,7 @@ mod tests {
             }
             String::from_utf8_lossy(&bytes).into_owned()
         });
-        (bytes_read, handle)
+        (expected_output_seen, handle)
     }
 
     fn text_reader(
@@ -1695,22 +1787,12 @@ mod tests {
         }
     }
 
-    fn wait_for_output_quiet(bytes_read: &AtomicUsize, label: &str) {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut observed = 0;
-        let mut quiet_since = Instant::now();
-        loop {
-            let current = bytes_read.load(Ordering::Acquire);
-            if current != observed {
-                observed = current;
-                quiet_since = Instant::now();
-            }
-            if observed > 0 && quiet_since.elapsed() >= Duration::from_millis(200) {
-                return;
-            }
+    fn wait_for_output_marker(expected_output_seen: &AtomicBool, label: &str) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !expected_output_seen.load(Ordering::Acquire) {
             assert!(
                 Instant::now() < deadline,
-                "{label} produced no ConPTY output before the drain deadline"
+                "{label} did not produce its expected output marker"
             );
             std::thread::sleep(Duration::from_millis(10));
         }

@@ -47,7 +47,7 @@ impl Fixture {
 }
 
 fn spawn_orca(fixture: &Fixture) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_orca"))
+    Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--provider",
@@ -63,6 +63,9 @@ fn spawn_orca(fixture: &Fixture) -> Child {
         .arg("--")
         .arg(fixture.prompt())
         .env("ORCA_HOME", fixture._home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -199,7 +202,7 @@ fn spawn_orca_with_a_slow_mcp_server(
         ),
     )
     .expect("configure the MCP server");
-    Command::new(env!("CARGO_BIN_EXE_orca"))
+    Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--provider",
@@ -213,6 +216,9 @@ fn spawn_orca_with_a_slow_mcp_server(
         .arg("--")
         .arg("hello")
         .env("ORCA_HOME", fixture._home.path())
+        .env_remove("RISSO_HOME")
+        .env_remove("RISSO_INVOKED_AS")
+        .env_remove("RISSO_NPM_BRIDGE")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

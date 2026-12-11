@@ -1,6 +1,6 @@
 # 审批模式
 
-审批模式只是 Orca 生效能力策略的一个输入。它不能覆盖目录信任、权限规则、沙箱执行结果或显式拒绝。多条权限规则匹配时，最严格的结果生效。
+审批模式只是 Risso 生效能力策略的一个输入。它不能覆盖目录信任、权限规则、沙箱执行结果或显式拒绝。多条权限规则匹配时，最严格的结果生效。
 
 ## 公开模式
 
@@ -11,13 +11,13 @@
 | auto-edit | 工作区写入上限；按正常编辑策略执行。 |
 | full-auto | Full Access，使用受信任主机执行；仍受操作系统权限和配置拒绝规则约束。 |
 
-选择能完成任务的最窄模式。Full Access 在 Orca 的工作区沙箱之外执行主机工具；它不能覆盖操作系统权限、工作区信任或显式拒绝。
+选择能完成任务的最窄模式。Full Access 在 Risso 的工作区沙箱之外执行主机工具；它不能覆盖操作系统权限、工作区信任或显式拒绝。
 
-模型连续发出 `web_search`、`web_fetch`、`read_document` 等读取请求时，Orca 可以将它们与相邻的本地只读调用一起并行执行，每批最多 `tools.max_read_parallel` 个调用。只有当前审批策略已允许批内所有调用时才会并行。如果其中有调用需要审批，Orca 会逐个处理这一批请求。设置 `--max-cost-usd` 等费用上限时，网络读取也会逐个执行。对同一份文档的读取按顺序执行。结果按模型发出请求的顺序记录。
+模型连续发出 `web_search`、`web_fetch`、`read_document` 等读取请求时，Risso 可以将它们与相邻的本地只读调用一起并行执行，每批最多 `tools.max_read_parallel` 个调用。只有当前审批策略已允许批内所有调用时才会并行。如果其中有调用需要审批，Risso 会逐个处理这一批请求。设置 `--max-cost-usd` 等费用上限时，网络读取也会逐个执行。对同一份文档的读取按顺序执行。结果按模型发出请求的顺序记录。
 
 ## 选择模式
 
-没有配置模式时，新 TUI 会话默认使用 `full-auto`（yolo），直接运行 `orca` 即开启
+没有配置模式时，新 TUI 会话默认使用 `full-auto`（yolo），直接运行 `risso` 即开启
 Full Access，不再弹出模式确认。显式 CLI、环境变量和用户配置中的模式优先。恢复会话
 沿用会话保存的模式，除非通过 `--yolo` 或 `--mode` 覆盖。无界面的 `exec` 和共享
 daemon 默认使用 `auto-edit`；attach TUI 使用 daemon 的策略。
@@ -25,38 +25,38 @@ daemon 默认使用 `auto-edit`；attach TUI 使用 daemon 的策略。
 无头运行使用 --mode：
 
 ~~~bash
-orca exec --mode plan "检查架构并提出修改建议"
-orca exec --mode suggest "修复失败的单元测试"
-orca exec --mode auto-edit "应用已审查的格式化改动"
-orca exec --mode full-auto "使用主机权限完成任务"
+risso exec --mode plan "检查架构并提出修改建议"
+risso exec --mode suggest "修复失败的单元测试"
+risso exec --mode auto-edit "应用已审查的格式化改动"
+risso exec --mode full-auto "使用主机权限完成任务"
 ~~~
 
 `--yolo` 是 `--mode full-auto` 的简写，用于明确选择在启动或恢复会话时开启 Full Access：
 
 ~~~bash
-orca --yolo
-orca --yolo --continue
-orca --resume SESSION_ID --yolo
-orca exec --yolo "完成任务"
-orca exec resume --last --yolo "继续任务"
+risso --yolo
+risso --yolo --continue
+risso --resume SESSION_ID --yolo
+risso exec --yolo "完成任务"
+risso exec resume --last --yolo "继续任务"
 ~~~
 
-传入 `--yolo` 后直接为当前会话选择模式，不再弹出 Full Access 二次确认。它会覆盖配置中的模式，但不修改配置文件。不要同时传入 `--mode`。也可以把它放在 `exec` 前面（`orca --yolo exec "完成任务"`），或用于启动 daemon（`orca --yolo daemon`）；attach 会话使用 daemon 的设置。
+传入 `--yolo` 后直接为当前会话选择模式，不再弹出 Full Access 二次确认。它会覆盖配置中的模式，但不修改配置文件。不要同时传入 `--mode`。也可以把它放在 `exec` 前面（`risso --yolo exec "完成任务"`），或用于启动 daemon（`risso --yolo daemon`）；attach 会话使用 daemon 的设置。
 
-只读规划可以直接使用 `orca --plan` 或 `orca exec --plan "分析架构"`，覆盖配置
+只读规划可以直接使用 `risso --plan` 或 `risso exec --plan "分析架构"`，覆盖配置
 或恢复的模式。`--plan`、`--yolo`、`--mode` 三者互斥。
 
-根交互命令同样接受 `--mode`。协议客户端使用 `orca app-server` 或 `orca acp`；
+根交互命令同样接受 `--mode`。协议客户端使用 `risso app-server` 或 `risso acp`；
 旧的 `--mode server` 与 `--mode acp` 继续可用。协议启动会拒绝提示词和历史选择参数。
 
-配置文件使用顶层 mode 字段，环境变量使用 ORCA_MODE：
+配置文件使用顶层 mode 字段，环境变量使用 RISSO_MODE：
 
 ~~~toml
 mode = "suggest"
 ~~~
 
 ~~~bash
-export ORCA_MODE="suggest"
+export RISSO_MODE="suggest"
 ~~~
 
 CLI 选项优先于环境变量、受信任项目配置、用户配置和内置默认值。
@@ -87,12 +87,12 @@ CLI 选项优先于环境变量、受信任项目配置、用户配置和内置�
 | `1` Allow once | 执行这一次。 |
 | `2` Allow this exact call | 执行，并且之后同一工具、同一目标的调用不再询问。调用没有具体目标时不提供这一项。 |
 | `3` Allow `<tool>` this session | 执行，并且在退出前不再询问这个工具。`computer` 显示为 **Allow all apps this session**（本会话允许所有应用）。 |
-| `4` Deny | 不执行，本轮停下；普通的已有窗口面板除外，Orca 可以继续新开自己的窗口。Esc 可能直接停止整轮：本轮已经执行过 computer 调用后，即使这个面板还开着，Orca 的 Esc 监听也会停止这一轮。 |
+| `4` Deny | 不执行，本轮停下；普通的已有窗口面板除外，Risso 可以继续新开自己的窗口。Esc 可能直接停止整轮：本轮已经执行过 computer 调用后，即使这个面板还开着，Risso 的 Esc 监听也会停止这一轮。 |
 | `5` Always allow `<tool>` (saved) | MCP 工具和 computer use 提供。执行，本会话内不再询问这个工具，并把一条允许规则保存到用户配置，之后的会话也不再询问。`computer` 显示为 **Always allow all apps (saved)**（总是允许所有应用），保存的是 `pattern = "*"`。 |
 | `6` Always allow the `<server>` server (saved) | 仅 MCP 工具提供。执行，本会话内该服务器上的所有工具都不再询问，改为保存一条覆盖整个服务器的允许规则。 |
 | `7` Always allow this app (saved) | 仅 computer use 提供。执行，本会话允许该应用，并保存一条精确匹配其 bundle id 的 allow 规则。 |
 
-MCP 工具的调用里，选项 `5`、`6` 取代 `2` 的位置：MCP 工具调用的目标就是工具自己的名字，再次允许这一次调用，允许的不会比 `3` 更多。规则保存失败时（比如现有配置解析不了），这次调用仍会执行，本会话也仍然不再询问；界面会说明规则未能保存的原因。规则的形状见[权限规则](#权限规则)。
+MCP 工具的调用里，选项 `5`、`6` 取代 `2` 的位置：MCP 工具调用的目标就是工具自己的名字，再次允许这一次调用，允许的不会比 `3` 更多。规则保存失败时（比如现有配置解析不了），这次调用仍会执行，本会话也仍然不再询问；界面会说明规则未能保存的原因。规则的形状见[权限规则](#approval-modes/权限规则)。
 
 `computer` 调用有应用目标时，选项是 `1` Allow once、`2` Allow this app this session、
 `3` Allow all apps this session、`7` Always allow this app (saved)、`5` Always allow
@@ -101,12 +101,12 @@ all apps (saved) 和 `4` Deny。没有解析出应用目标的 computer 审批
 
 你的已有窗口使用另一组选择：`1` **Allow this window once**（仅这一次）、
 `2` **Allow this window this session**（本会话允许这个窗口）和 `4` **Deny**。
-想保留窗口并让 Orca 继续，请按 `4`（拒绝）。Esc 可能直接停止整轮：本轮已经执行过
-computer 调用后，即使这个面板还开着，Orca 的 Esc 监听也会停止这一轮。
+想保留窗口并让 Risso 继续，请按 `4`（拒绝）。Esc 可能直接停止整轮：本轮已经执行过
+computer 调用后，即使这个面板还开着，Risso 的 Esc 监听也会停止这一轮。
 窗口面板不提供保存或所有应用的选项。
 在 `full-auto` 之外，应用、通配符和整个工具的 allow 规则都不覆盖这些窗口，
 只有精确窗口 allow 才行。`full-auto` 不询问窗口，密码输入的规则见下文。
-归属规则和已知限制见[你的窗口](computer-use.md#你的窗口)。
+归属规则和已知限制见[你的窗口](#computer-use/你的窗口)。
 
 在 `full-auto` 之外，终端和 IDE 需要针对该应用本身的授权：`1`、`2` 或 `7`，
 或者 `pattern` 为精确 bundle id 的 allow 规则。**Allow all apps this session**、
@@ -121,7 +121,7 @@ computer 调用后，即使这个面板还开着，Orca 的 Esc 监听也会停�
 allow 规则预先批准。`full-auto` 中，密码输入使用普通的 `bundle#secure` 目标，
 因此上述整个工具规则可以预先批准不能执行命令的应用的密码输入。
 窗口 deny 和 prompt 规则（`bundle#window:<id>`）此时不适用；应用 deny 和 prompt
-规则仍生效。匹配的 deny 规则仍优先。详见[Computer use](computer-use.md#应用授权)。
+规则仍生效。匹配的 deny 规则仍优先。详见[Computer use](#computer-use/应用授权)。
 
 驱动因坐标操作或过期观察，在投递时才发现密码框时，会拒绝未批准的输入。
 需要重新观察，再以密码框的元素 id 重试并请求审批。
@@ -134,15 +134,15 @@ allow 规则预先批准。`full-auto` 中，密码输入使用普通的 `bundle
 
 ## Plan 模式
 
-在 plan 模式下，Orca 只读地调查，可能会先问几个澄清问题，最后给出计划。随后 **Plan ready** 对话框让你选择：实现计划（切回进入 plan 之前的模式；如果会话一开始就在 plan 模式，则切到 auto-edit），或者留在 plan 模式继续完善。对话进行到一半也可以切到 plan 模式。详见[终端界面](terminal-ui.md)。
+在 plan 模式下，Risso 只读地调查，可能会先问几个澄清问题，最后给出计划。随后 **Plan ready** 对话框让你选择：实现计划（切回进入 plan 之前的模式；如果会话一开始就在 plan 模式，则切到 auto-edit），或者留在 plan 模式继续完善。对话进行到一半也可以切到 plan 模式。详见[终端界面](#terminal-ui)。
 
 对于 `computer`，plan 模式只允许 `list_apps` 和 `observe`。`list_apps` 不需要应用授权；
 `observe` 会请求应用授权，已有适用规则或授权时除外。观察你的已有窗口还需要这个窗口自己的授权。规则不能放开 plan 模式下的其他
-computer 动作。`full-auto` 下的应用调用不再请求应用授权，详见[Computer use](computer-use.md#审批模式)。
+computer 动作。`full-auto` 下的应用调用不再请求应用授权，详见[Computer use](#computer-use/审批模式)。
 
 ## 权限规则
 
-权限规则先于审批模式决定一次工具调用。规则写在用户配置（`~/.orca/config.toml`）里，项目的 `.orca/config.toml` 不能设置。
+权限规则先于审批模式决定一次工具调用。规则写在用户配置（[Risso 主目录](#configuration)中的 `<home>/config.toml`）里，项目的 `.risso/config.toml` 不能设置。
 
 ~~~toml
 [[permissions.rules]]
@@ -163,9 +163,9 @@ decision = "deny"
 
 `decision` 可以是 `allow`、`prompt` 或 `deny`；多条规则同时匹配时，取最严格的一条。规则按工具名和调用目标匹配：`bash` 的目标是命令行，文件工具的目标是路径。在 `bash` 的 pattern 里，`*` 匹配任意文本（包括 `/`），所以 `rm -rf *` 也能拦住 `rm -rf /tmp/build`。在路径 pattern 里，`*` 和 `?` 不跨目录，`**` 可以跨目录。Windows 上匹配不区分 ASCII 大小写。规则不能放宽 plan 模式的限制。
 
-不写 `pattern` 的规则通常覆盖这个工具的所有调用，不论目标是什么：任何路径（包括嵌套路径和绝对路径）、任何命令。`computer` 的 allow 规则仍受前文的窗口和可执行命令应用的限制。这与 `pattern = "*"` 不同，后者在路径里不跨目录。写 allow 规则时要当心：`tool = "bash"`、`decision = "allow"` 而不写 `pattern`，会让 Orca 不经询问执行任何命令。
+不写 `pattern` 的规则通常覆盖这个工具的所有调用，不论目标是什么：任何路径（包括嵌套路径和绝对路径）、任何命令。`computer` 的 allow 规则仍受前文的窗口和可执行命令应用的限制。这与 `pattern = "*"` 不同，后者在路径里不跨目录。写 allow 规则时要当心：`tool = "bash"`、`decision = "allow"` 而不写 `pattern`，会让 Risso 不经询问执行任何命令。
 
-MCP 工具的名字是 `mcp__<server>__<tool>`，规则可以精确匹配某一个；写成 `mcp__<server>__*`（或者只写 `mcp__<server>`）就覆盖该服务器上的所有工具。MCP 规则不要写 `pattern`：MCP 调用的目标就是工具自己的名字，比如 `mcp__github__create_issue`，pattern 只能重复 `tool` 已经写明的内容。规则里 `mcp__` 名字的服务器段和工具段，会按 Orca 给 MCP 工具命名的方式规范化：转成小写，连续的其他字符换成一个 `_`，所以 `mcp__My-Server__deleteRepo` 指的是工具 `mcp__my_server__deleterepo`。`/mcp` 面板里服务器的详情列出了每个工具在规则里的写法。
+MCP 工具的名字是 `mcp__<server>__<tool>`，规则可以精确匹配某一个；写成 `mcp__<server>__*`（或者只写 `mcp__<server>`）就覆盖该服务器上的所有工具。MCP 规则不要写 `pattern`：MCP 调用的目标就是工具自己的名字，比如 `mcp__github__create_issue`，pattern 只能重复 `tool` 已经写明的内容。规则里 `mcp__` 名字的服务器段和工具段，会按 Risso 给 MCP 工具命名的方式规范化：转成小写，连续的其他字符换成一个 `_`，所以 `mcp__My-Server__deleteRepo` 指的是工具 `mcp__my_server__deleterepo`。`/mcp` 面板里服务器的详情列出了每个工具在规则里的写法。
 
 ~~~toml
 [[permissions.rules]]
@@ -182,7 +182,7 @@ decision = "deny"
 ## 审批恢复
 
 轮次仍在运行时，等待中的审批照常可以回答。MCP 工具的定义可能在重连时变化，
-因此 MCP 审批不会在重启后恢复。仅本轮提供的工具，除非 Orca 能还原相同的定义，
+因此 MCP 审批不会在重启后恢复。仅本轮提供的工具，除非 Risso 能还原相同的定义，
 否则也不恢复审批。旧记录缺少这项证明时会拒绝恢复。
 重新打开历史不会批准已变化或已缺失的工具；请先检查状态，再发起新请求。
 
@@ -191,9 +191,9 @@ decision = "deny"
 目录信任决定项目配置能否参与生效。审查工作区后，才使用公开 trust 命令查看或修改它：
 
 ~~~bash
-orca trust show --cwd ./project
-orca trust add --cwd ./project
-orca trust remove --cwd ./project
+risso trust show --cwd ./project
+risso trust add --cwd ./project
+risso trust remove --cwd ./project
 ~~~
 
-优先级和存储位置见[配置说明](configuration.md)。
+优先级和存储位置见[配置说明](#configuration)。

@@ -1,7 +1,11 @@
 use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command as ProcessCommand, Stdio};
+#[cfg(not(windows))]
+use std::process::Child;
+use std::process::Command as ProcessCommand;
+#[cfg(not(windows))]
+use std::process::Stdio;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -13,16 +17,24 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 
 use orca_platform::process::ProcessJob;
+#[cfg(windows)]
+use orca_platform::process::{ProcessStdio, ScopedChild};
+#[cfg(not(windows))]
+type ScopedChild = Child;
 #[cfg(unix)]
 use std::os::unix::process::CommandExt;
 
+#[cfg(any(windows, test))]
+use orca_core::brand::{COMMAND_NAME, LEGACY_COMMAND_NAME};
 use orca_core::cancel::CancelToken;
 use orca_core::capability::CapabilitySet;
 use orca_core::config::RunConfig;
 use orca_core::cost_types::UsageTotals;
 use orca_core::event_schema::{EventFactory, RunStatus};
 use orca_core::event_sink::EventSink;
-use orca_core::execution_broker::{ExecutionBroker, LaunchError};
+use orca_core::execution_broker::ExecutionBroker;
+#[cfg(not(windows))]
+use orca_core::execution_broker::LaunchError;
 use orca_core::subagent_types::SubagentType;
 use orca_core::task_types::BackgroundTaskSummary;
 use orca_core::thread_identity::TurnId;
@@ -31,7 +43,7 @@ use orca_core::tool_types;
 use crate::agent_child::{
     ChildAgentExecutor, ChildAgentRequest, ChildAgentRuntime, ChildAgentRuntimeContext,
 };
-#[cfg(test)]
+#[cfg(all(unix, test))]
 use crate::agent_continuation::compute_continuation_compatibility_hash;
 use crate::agent_continuation::{
     AgentContinuationId, AgentPromptId, AgentTerminal, ChildAgentCoordinator,
@@ -1648,7 +1660,7 @@ fn wait_for_adoption(
 
 fn spawn_async_subagent_worker(
     context: AsyncSubagentWorkerSpawnContext<'_>,
-) -> Result<(Child, ProcessJob), String> {
+) -> Result<(ScopedChild, ProcessJob), String> {
     let AsyncSubagentWorkerSpawnContext {
         config,
         cwd,
@@ -1737,6 +1749,7 @@ fn spawn_async_subagent_worker(
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .args(&worker_args)
+            .env_remove("RISSO_API_KEY")
             .env_remove("ORCA_API_KEY")
             .env_remove("DEEPSEEK_API_KEY");
         let broker = ExecutionBroker::with_backend(
@@ -1760,6 +1773,19 @@ fn spawn_async_subagent_worker(
     }
 }
 
+#[cfg(any(windows, test))]
+fn windows_helper_path(dir: &Path, stem: &str) -> Result<PathBuf, PathBuf> {
+    let [preferred, legacy] =
+        [COMMAND_NAME, LEGACY_COMMAND_NAME].map(|name| dir.join(format!("{name}-{stem}.exe")));
+    if preferred.is_file() {
+        Ok(preferred)
+    } else if legacy.is_file() {
+        Ok(legacy)
+    } else {
+        Err(preferred)
+    }
+}
+
 #[cfg(windows)]
 fn spawn_async_subagent_worker_via_runner(
     current_exe: &Path,
@@ -1768,17 +1794,16 @@ fn spawn_async_subagent_worker_via_runner(
     agent_id: &str,
     api_key: Option<&str>,
     capabilities: CapabilitySet,
-) -> Result<(Child, ProcessJob), String> {
+) -> Result<(ScopedChild, ProcessJob), String> {
     let executable_dir = current_exe
         .parent()
-        .ok_or_else(|| "orca executable has no installation directory".to_string())?;
-    let runner = executable_dir.join("orca-windows-runner.exe");
-    if !runner.is_file() {
-        return Err(format!(
-            "Windows runner is missing beside the installed Orca executable: {}",
-            runner.display()
-        ));
-    }
+        .ok_or_else(|| "risso executable has no installation directory".to_string())?;
+    let runner = windows_helper_path(executable_dir, "windows-runner").map_err(|expected| {
+        format!(
+            "Windows runner is missing beside the installed Risso executable: {}",
+            expected.display()
+        )
+    })?;
     let request = WindowsRunnerLaunchRequest {
         version: WINDOWS_RUNNER_PROTOCOL_VERSION,
         program: current_exe.to_string_lossy().into_owned(),
@@ -1789,12 +1814,9 @@ fn spawn_async_subagent_worker_via_runner(
         forward_stdin: api_key.is_some(),
     };
     let mut command = ProcessCommand::new(runner);
-    prepare_async_subagent_worker_command(&mut command, agent_id);
     command
         .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .env_remove("RISSO_API_KEY")
         .env_remove("ORCA_API_KEY")
         .env_remove("DEEPSEEK_API_KEY");
     let broker = ExecutionBroker::with_backend(
@@ -1802,11 +1824,12 @@ fn spawn_async_subagent_worker_via_runner(
         "subagent-windows-runner",
     );
     let launched = broker
-        .launch_user_trusted_named(
+        .launch_user_trusted_worker(
             command,
             format!("subagent:{agent_id}"),
             cwd,
             capabilities,
+            [ProcessStdio::Pipe, ProcessStdio::Null, ProcessStdio::Null],
             &crate::tasks::async_worker_job_name(agent_id),
         )
         .map_err(|error| format!("failed to spawn Windows runner: {error:?}"))?;
@@ -1829,17 +1852,15 @@ fn spawn_async_subagent_worker_via_runner(
             Ok(())
         });
     if let Err(error) = result {
-        orca_tools::process::kill_child_tree(&mut child);
+        let _ = child.kill();
         let _ = child.wait();
         return Err(error);
     }
     Ok((child, process_job))
 }
 
-fn prepare_async_subagent_worker_command(
-    command: &mut ProcessCommand,
-    #[cfg_attr(windows, allow(unused_variables))] agent_id: &str,
-) {
+#[cfg(not(windows))]
+fn prepare_async_subagent_worker_command(command: &mut ProcessCommand, agent_id: &str) {
     orca_tools::process::prepare_non_interactive_command(command);
     #[cfg(unix)]
     command.arg0(crate::tasks::subagent_worker_process_name(agent_id));
@@ -2014,6 +2035,32 @@ mod adoption_tests {
         );
         assert_eq!(waits, 2);
         assert_eq!(opens, 1);
+    }
+}
+
+#[cfg(test)]
+mod windows_helper_tests {
+    use super::windows_helper_path;
+
+    #[test]
+    fn windows_helpers_prefer_the_risso_name_and_fall_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let preferred = dir.path().join("risso-windows-runner.exe");
+        let legacy = dir.path().join("orca-windows-runner.exe");
+        assert_eq!(
+            windows_helper_path(dir.path(), "windows-runner"),
+            Err(preferred.clone())
+        );
+        std::fs::write(&legacy, b"").unwrap();
+        assert_eq!(
+            windows_helper_path(dir.path(), "windows-runner"),
+            Ok(legacy)
+        );
+        std::fs::write(&preferred, b"").unwrap();
+        assert_eq!(
+            windows_helper_path(dir.path(), "windows-runner"),
+            Ok(preferred)
+        );
     }
 }
 
@@ -2358,6 +2405,10 @@ mod tests {
                 "--nocapture",
             ])
             .env("ORCA_HOME", home.path())
+            .env(crate::test_home_guard::FIXTURE_HOME, home.path())
+            .env_remove("RISSO_HOME")
+            .env_remove("RISSO_INVOKED_AS")
+            .env_remove("RISSO_NPM_BRIDGE")
             .env("ORCA_CUSTOM_AGENT_WORKER_FIXTURE", &fixture)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

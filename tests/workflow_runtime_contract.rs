@@ -1560,7 +1560,7 @@ fn workflow_agent_worktree_isolation_preserves_parent_checkout() {
         fs::read_to_string(repo.path().join("file.txt")).unwrap(),
         "placeholder"
     );
-    let changed_worktree = fs::read_dir(repo.path().join(".orca/worktrees"))
+    let changed_worktree = fs::read_dir(repo.path().join(".risso/worktrees"))
         .expect("worktree directory")
         .filter_map(Result::ok)
         .map(|entry| entry.path())

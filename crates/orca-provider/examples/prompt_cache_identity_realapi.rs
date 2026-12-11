@@ -11,12 +11,10 @@ use orca_core::conversation::{Conversation, Message};
 use orca_provider::{ProviderConfig, call};
 
 fn load_api_key() -> Option<String> {
-    if let Ok(key) = std::env::var("DEEPSEEK_API_KEY")
-        && !key.is_empty()
-    {
+    if let Some(key) = orca_core::config::file::environment_api_key() {
         return Some(key);
     }
-    let path = dirs::home_dir()?.join(".orca").join("auth.json");
+    let path = orca_core::config::file::auth_path()?;
     let content = std::fs::read_to_string(path).ok()?;
     let values: HashMap<String, String> = serde_json::from_str(&content).ok()?;
     values
@@ -28,7 +26,7 @@ fn load_api_key() -> Option<String> {
 fn main() {
     let Some(api_key) = load_api_key() else {
         eprintln!(
-            "DEEPSEEK_API_KEY not found (env or ~/.orca/auth.json); skipping prompt-cache identity verifier."
+            "API key not found (environment or ~/.risso/auth.json); skipping prompt-cache identity verifier."
         );
         return;
     };
@@ -61,7 +59,7 @@ fn main() {
     );
 
     let first = call(ProviderKind::DeepSeek, &conversation, &config);
-    let first_usage = first.usage.clone().unwrap_or_default();
+    let first_usage = first.usage.unwrap_or_default();
     let Some(first_content) = first.assistant_content.clone() else {
         eprintln!("first DeepSeek request did not return assistant content: {first:?}");
         std::process::exit(1);
@@ -76,7 +74,7 @@ fn main() {
     conversation.add_user("Now answer only: cache verification complete.".to_string());
 
     let second = call(ProviderKind::DeepSeek, &conversation, &config);
-    let second_usage = second.usage.clone().unwrap_or_default();
+    let second_usage = second.usage.unwrap_or_default();
     println!(
         "first prompt_tokens={} cache_tokens={}; second prompt_tokens={} cache_tokens={}",
         first_usage.input_tokens,

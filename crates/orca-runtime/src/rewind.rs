@@ -49,10 +49,6 @@ use crate::thread_store::{
 };
 use crate::workspace_observation;
 
-/// Set to a non-empty value other than `0` to disable file checkpointing.
-const DISABLE_ENV: &str = "ORCA_DISABLE_FILE_HISTORY";
-/// Any value (even empty) disables the turn-boundary workspace observation.
-const DISABLE_OBSERVE_ENV: &str = "ORCA_REWIND_DISABLE_OBSERVE";
 /// Characters of the first prompt line kept for the picker.
 const PROMPT_PREVIEW_CHARS: usize = 80;
 const REWIND_SCHEMA_VERSION: u32 = 1;
@@ -98,8 +94,9 @@ impl RewindSettings {
     }
 
     fn from_env(config: RewindFileConfig) -> Self {
-        let disable_file_history = std::env::var_os(DISABLE_ENV);
-        let disable_observe = std::env::var_os(DISABLE_OBSERVE_ENV);
+        let disable_file_history = orca_core::brand::env_var_os("DISABLE_FILE_HISTORY");
+        // Any value (even empty) disables the turn-boundary workspace observation.
+        let disable_observe = orca_core::brand::env_var_os("REWIND_DISABLE_OBSERVE");
         Self::from_parts(
             config,
             env_disables_file_history(disable_file_history.as_deref()),
@@ -856,6 +853,19 @@ fn rewind_cwd(config: &RunConfig) -> PathBuf {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
 }
 
+fn pending_rewind_guidance(command: &str, op_id: &str, restoring_files: bool) -> String {
+    let rollback = format!("`{command} rewind --rollback {op_id}`");
+    if restoring_files {
+        format!(
+            "an unfinished rewind operation ({op_id}) is pending; resolve it with {rollback} before restoring files"
+        )
+    } else {
+        format!(
+            "an unfinished rewind operation ({op_id}) must be resolved first; run {rollback} or remove its journal"
+        )
+    }
+}
+
 /// Validates and (unless `dry_run`) applies a rewind to `target_message_id`.
 ///
 /// Order matters and mirrors the crash story in the design doc: plan, apply
@@ -915,16 +925,15 @@ pub(crate) fn apply_rewind(
     // uncertain: surface it, and refuse a new file restore until it is
     // resolved. Conversation-only rewinds stay available.
     if let Some(op_id) = pending_rewind_journal(writer_session_id.as_deref())? {
+        let command = orca_core::brand::launched_command_name();
         warnings.push(RewindWarning {
             kind: "pending_journal".to_string(),
             paths: Vec::new(),
-            detail: Some(format!(
-                "an unfinished rewind operation ({op_id}) must be resolved first; run                  `orca rewind --rollback {op_id}` or remove its journal"
-            )),
+            detail: Some(pending_rewind_guidance(command, &op_id, false)),
         });
         if !dry_run && mode.includes_files() {
-            return Err(io::Error::other(format!(
-                "an unfinished rewind operation ({op_id}) is pending; resolve it with                  `orca rewind --rollback {op_id}` before restoring files"
+            return Err(io::Error::other(pending_rewind_guidance(
+                command, &op_id, true,
             )));
         }
     }
@@ -1009,7 +1018,7 @@ pub(crate) fn apply_rewind(
             snapshot.session_id.clone()
         };
         let store_dir = orca_core::home::orca_home()
-            .ok_or_else(|| io::Error::other("the Orca home directory is unavailable"))?
+            .ok_or_else(|| io::Error::other("the Risso home directory is unavailable"))?
             .join("rewind")
             .join("sessions")
             .join(&store_session_id);
@@ -1236,7 +1245,7 @@ pub(crate) fn apply_rewind(
 /// Rewind blob store directory for a session.
 fn session_rewind_store_dir(session_id: Option<&str>) -> io::Result<PathBuf> {
     Ok(orca_core::home::orca_home()
-        .ok_or_else(|| io::Error::other("the Orca home directory is unavailable"))?
+        .ok_or_else(|| io::Error::other("the Risso home directory is unavailable"))?
         .join("rewind")
         .join("sessions")
         .join(session_id.unwrap_or_default()))
@@ -1408,6 +1417,16 @@ fn stored_warning(warning: &PlanWarning) -> RewindWarning {
 mod tests {
     use super::*;
     use orca_core::conversation::{ImageDetail, ImageInput, ImageSource};
+
+    #[test]
+    fn pending_rewind_guidance_uses_the_legacy_command() {
+        for restoring_files in [false, true] {
+            assert!(
+                pending_rewind_guidance("orca", "pending", restoring_files)
+                    .contains("`orca rewind --rollback pending`")
+            );
+        }
+    }
 
     #[test]
     fn rewindable_user_includes_pinned_turns_but_not_internal_analysis() {

@@ -6,7 +6,7 @@ workspace scoping, a real prompt through a daemon-owned session, refusal paths
 and socket cleanup across a restart.
 
 Usage:
-    python3 scripts/eval/daemon_probe.py [--binary target/release/orca]
+    python3 scripts/eval/daemon_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -24,6 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 
 def free_port() -> int:
@@ -200,7 +201,7 @@ def acp_permission_round(
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-daemon-probe")
     parser.add_argument("--timeout", type=float, default=90.0)
     args = parser.parse_args()
@@ -213,13 +214,12 @@ def main() -> int:
     server = mock_provider.serve(port, f"{args.out}-requests.jsonl")
     home, work, other = tempfile.mkdtemp(), tempfile.mkdtemp(), tempfile.mkdtemp()
     sock = str(Path(home) / "acp" / "daemon.sock")
-    env = dict(os.environ)
+    env = isolated_env()
     env.update({
         "ORCA_HOME": home,
         "ORCA_API_KEY": "daemon-probe",
         "ORCA_BASE_URL": f"http://127.0.0.1:{port}",
     })
-    env.pop("DEEPSEEK_API_KEY", None)
     failures = 0
 
     def attach(*extra: str) -> subprocess.CompletedProcess:

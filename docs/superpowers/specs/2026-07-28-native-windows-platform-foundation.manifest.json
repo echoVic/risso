@@ -8,6 +8,30 @@
       "(?:std::process::)?(?:Command|ProcessCommand)::new\\(\"(?:sh|bash)\"\\)"
     ],
     [
+      "windows_handle_list",
+      "PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize"
+    ],
+    [
+      "windows_cwd_normalization",
+      "\\bGetFullPathNameW\\("
+    ],
+    [
+      "windows_inheritable_stream",
+      "\\b(?:DuplicateHandle|SetHandleInformation)\\("
+    ],
+    [
+      "windows_pipe_creation",
+      "\\bCreatePipe\\("
+    ],
+    [
+      "windows_std_handle",
+      "\\b(?:GetHandleInformation|SetStdHandle)\\("
+    ],
+    [
+      "windows_console_control",
+      "(?<!\\bfn )\\b(?:AllocConsole|FreeConsole|GenerateConsoleCtrlEvent|GetConsoleProcessList|SetConsoleCtrlHandler)\\("
+    ],
+    [
       "unix_std_api",
       "std::os::unix::"
     ],
@@ -26,9 +50,111 @@
     [
       "direct_temp_rename",
       "(?:std::fs::rename|fs::rename)\\(\\s*&?temp_path\\b"
+    ],
+    [
+      "noreplace_rename_primitive",
+      "(?:SYS_renameat2|renamex_np[\\s\\S]{0,200}(?:RENAME_EXCL|RENAME_SWAP)|MoveFileExW\\()"
+    ]
+  ],
+  "platform_owner_operations": [
+    [
+      "process-handle-list",
+      "crates/orca-platform/src/process/windows_spawn.rs",
+      "windows_handle_list",
+      1
+    ],
+    [
+      "process-cwd-equivalence",
+      "crates/orca-platform/src/process/windows_spawn.rs",
+      "windows_cwd_normalization",
+      1
+    ],
+    [
+      "process-stream-duplication",
+      "crates/orca-platform/src/process/windows_spawn.rs",
+      "windows_inheritable_stream",
+      1
+    ],
+    [
+      "process-pipe-creation",
+      "crates/orca-platform/src/process/windows_spawn.rs",
+      "windows_pipe_creation",
+      1
+    ],
+    [
+      "conpty-pipe-creation",
+      "crates/orca-platform/src/terminal.rs",
+      "windows_pipe_creation",
+      1
+    ],
+    [
+      "process-std-handle-inheritance",
+      "crates/orca-platform/src/process.rs",
+      "windows_inheritable_stream",
+      1
+    ],
+    [
+      "process-std-handle-inspection-and-detachment",
+      "crates/orca-platform/src/process.rs",
+      "windows_std_handle",
+      2
+    ],
+    [
+      "process-contract-inheritable-pipe-fixture",
+      "crates/orca-platform/tests/process_contract.rs",
+      "windows_inheritable_stream",
+      1
+    ],
+    [
+      "process-contract-stale-std-handle-fixture",
+      "crates/orca-platform/tests/process_contract.rs",
+      "windows_std_handle",
+      2
+    ],
+    [
+      "no-replace-rename-native-primitives",
+      "crates/orca-platform/src/fs/rename.rs",
+      "noreplace_rename_primitive",
+      3
     ]
   ],
   "foundation_exceptions": [
+    [
+      "updater-ctrl-c-console-fixture",
+      "crates/orca-runtime/src/update_check.rs",
+      "windows_console_control",
+      6
+    ],
+    [
+      "termination-signal-console-fixture",
+      "crates/orca-runtime/src/termination_signals.rs",
+      "windows_console_control",
+      2
+    ],
+    [
+      "home-migration-tui-permission-fixture",
+      "crates/orca-tui/src/migration_prompt.rs",
+      "unix_std_api",
+      1
+    ],
+    [
+      "home-migration-symlink-and-permission-mode-fixtures",
+      "crates/orca-runtime/src/home_migration.rs",
+      "unix_std_api",
+      6
+    ],
+    [
+      "home-migration-private-index-snapshot",
+      "crates/orca-runtime/src/home_migration/rewrite.rs",
+      "unix_std_api",
+      1
+    ],
+    [
+      "home-migration-link-and-permission-mode-fixtures",
+      "crates/orca-runtime/tests/home_migration.rs",
+      "unix_std_api",
+      5
+    ],
     [
       "review-unix-editor-group-continue",
       "crates/orca-tui/src/input_runtime.rs",
@@ -172,9 +298,36 @@
       "crates/orca-runtime/src/rewind.rs",
       "unix_std_api",
       1
+    ],
+    [
+      "home-migration-directory-mode-and-resume-fix-tests",
+      "crates/orca-runtime/src/home_migration/merge.rs",
+      "unix_std_api",
+      3
     ]
   ],
   "deferred_boundaries": [
+    [
+      "sandbox-native-child-stdio-pipes",
+      "crates/orca-windows-sandbox/src/spawn.rs",
+      "windows_pipe_creation",
+      1,
+      "windows-sandbox-plan"
+    ],
+    [
+      "sandbox-native-child-stream-inheritance",
+      "crates/orca-windows-sandbox/src/spawn.rs",
+      "windows_inheritable_stream",
+      1,
+      "windows-sandbox-plan"
+    ],
+    [
+      "workflow-contract-extra-windows-pipe-writer",
+      "tests/workflow_cli_contract.rs",
+      "windows_inheritable_stream",
+      1,
+      "windows-test-portability"
+    ],
     [
       "skills-user-link-fixture",
       "crates/orca-tools/src/skills.rs",
@@ -274,10 +427,10 @@
       "windows-test-portability"
     ],
     [
-      "test-home-pruning-symlink-fixture",
+      "test-home-pruning-resolver-and-claim-symlink-fixtures",
       "crates/orca-core/src/home.rs",
       "unix_std_api",
-      1,
+      5,
       "windows-test-portability"
     ],
     [
@@ -704,7 +857,7 @@
       "seatbelt-unix-api",
       "crates/orca-tools/src/sandbox/seatbelt.rs",
       "unix_std_api",
-      6,
+      7,
       "windows-sandbox-plan"
     ],
     [
@@ -846,6 +999,13 @@
       "unix_std_api",
       2,
       "windows-sandbox-plan"
+    ],
+    [
+      "workspace-observation-rename-swap",
+      "crates/orca-runtime/src/workspace_observation.rs",
+      "noreplace_rename_primitive",
+      2,
+      "windows-test-portability"
     ]
   ]
 }

@@ -2,21 +2,24 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-ORCA_BIN="${ORCA_BIN:-$ROOT_DIR/target/debug/orca}"
+ORCA_BIN="${ORCA_BIN:-$ROOT_DIR/target/debug/risso}"
 ORCA_MODEL="${ORCA_MODEL:-deepseek-flash}"
 ORCA_EVAL_LIMIT="${ORCA_EVAL_LIMIT:-18000}"
 ORCA_EVAL_ROWS="${ORCA_EVAL_ROWS:-700}"
 ORCA_EVAL_APPROVAL_MODE="${ORCA_EVAL_APPROVAL_MODE:-plan}"
-ORCA_HOME_SOURCE="${ORCA_HOME_SOURCE:-$HOME/.orca}"
 ORCA_EVAL_KEEP_DIR="${ORCA_EVAL_KEEP_DIR:-1}"
 
 if [[ ! -x "$ORCA_BIN" ]]; then
   echo "orca binary not found or not executable: $ORCA_BIN" >&2
-  echo "Run: cargo build --bin orca" >&2
+  echo "Run: cargo build --bin risso" >&2
   exit 1
 fi
 
-if [[ ! -f "$ORCA_HOME_SOURCE/auth.json" ]]; then
+if [[ -z "${ORCA_HOME_SOURCE:-}" ]]; then
+  ORCA_HOME_SOURCE="$(python3 -I "$ROOT_DIR/scripts/eval/source_home.py")"
+fi
+
+if [[ -z "${RISSO_API_KEY:-}${ORCA_API_KEY:-}${DEEPSEEK_API_KEY:-}" && ! -f "$ORCA_HOME_SOURCE/auth.json" ]]; then
   echo "missing auth file: $ORCA_HOME_SOURCE/auth.json" >&2
   exit 1
 fi
@@ -24,7 +27,9 @@ fi
 EVAL_ROOT="$(mktemp -d /tmp/orca-cache-eval.XXXXXX)"
 EMPTY_CWD="$EVAL_ROOT/empty-cwd"
 mkdir -p "$EVAL_ROOT/orca" "$EMPTY_CWD"
-cp "$ORCA_HOME_SOURCE/auth.json" "$EVAL_ROOT/orca/auth.json"
+if [[ -f "$ORCA_HOME_SOURCE/auth.json" ]]; then
+  cp "$ORCA_HOME_SOURCE/auth.json" "$EVAL_ROOT/orca/auth.json"
+fi
 
 cat > "$EVAL_ROOT/orca/config.toml" <<EOF
 update_check = false
@@ -82,7 +87,8 @@ run_orca() {
 
   set +e
   if [[ -n "$input_file" ]]; then
-    ORCA_HOME="$EVAL_ROOT/orca" ORCA_SUMMARY_DEBUG=1 "$ORCA_BIN" exec \
+    env -u RISSO_HOME -u RISSO_INVOKED_AS -u RISSO_NPM_BRIDGE \
+      ORCA_HOME="$EVAL_ROOT/orca" ORCA_SUMMARY_DEBUG=1 "$ORCA_BIN" exec \
       --cwd "$EMPTY_CWD" \
       --output-format jsonl \
       --save-history \
@@ -92,7 +98,8 @@ run_orca() {
       "$prompt" \
       < "$input_file" > "$output_file" 2> "$err_file"
   else
-    ORCA_HOME="$EVAL_ROOT/orca" ORCA_SUMMARY_DEBUG=1 "$ORCA_BIN" exec \
+    env -u RISSO_HOME -u RISSO_INVOKED_AS -u RISSO_NPM_BRIDGE \
+      ORCA_HOME="$EVAL_ROOT/orca" ORCA_SUMMARY_DEBUG=1 "$ORCA_BIN" exec \
       --cwd "$EMPTY_CWD" \
       --output-format jsonl \
       --save-history \

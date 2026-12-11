@@ -9,6 +9,14 @@ use std::time::{Duration, Instant};
 
 const STDIO_TEST_STARTUP_TIMEOUT_MS: u64 = 15_000;
 
+#[test]
+fn registry_error_test_copy_keeps_the_legacy_launch_command() {
+    let registry = McpRegistry::from_inner_with_command(McpRegistryInner::default(), "orca");
+    let copy = registry.with_registry_errors_for_test(vec!["fixture failure".into()]);
+
+    assert_eq!(copy.shared.launch_command, "orca");
+}
+
 /// The registry of `configs` once each server has connected or failed.
 fn connected_registry(
     configs: &[McpServerConfig],
@@ -217,6 +225,7 @@ fn filtered_tools_are_not_registered() {
         None,
         Arc::new(FixedToolsTransport),
         Arc::default(),
+        orca_core::brand::COMMAND_NAME,
     )
     .expect("connect with fixed tools transport");
     let tools = tools.tools;
@@ -352,6 +361,7 @@ fn call_tool_or_cancel_waits_for_transport_cleanup() {
                 },
                 server_name: "slow".to_string(),
                 credentials_path: None,
+                launch_command: orca_core::brand::COMMAND_NAME,
                 capabilities: McpServerCapabilities::resource_capable_for_test(),
                 instructions: Mutex::default(),
                 reconnected_tools: Mutex::default(),
@@ -457,6 +467,7 @@ fn registry_with_call_tool_result(content: Value) -> (McpRegistry, McpToolRef) {
                 },
                 server_name: "screen".to_string(),
                 credentials_path: None,
+                launch_command: orca_core::brand::COMMAND_NAME,
                 capabilities: McpServerCapabilities::default(),
                 instructions: Mutex::default(),
                 reconnected_tools: Mutex::default(),
@@ -1587,6 +1598,7 @@ fn registry_call_tool_routes_elicitation_handler_to_transport() {
                 },
                 server_name: "prompts".to_string(),
                 credentials_path: None,
+                launch_command: orca_core::brand::COMMAND_NAME,
                 capabilities: McpServerCapabilities::default(),
                 instructions: Mutex::default(),
                 reconnected_tools: Mutex::default(),
@@ -2773,11 +2785,11 @@ fn a_server_that_needs_login_reports_needs_login() {
     assert_eq!(
         registry.server_statuses(),
         [McpServerStatus {
-            errors: vec![LOGIN_REQUIRED.to_string()],
+            errors: vec![launched_login_required()],
             ..status("docs", McpServerState::NeedsLogin)
         }]
     );
-    assert_eq!(registry.errors(), [LOGIN_REQUIRED]);
+    assert_eq!(registry.errors(), [launched_login_required()]);
     assert!(registry.tools().is_empty());
 
     // After `orca mcp login`, a reconnect sends the stored token.
@@ -2852,7 +2864,7 @@ fn a_call_that_finds_the_login_gone_marks_the_server_as_needing_login() {
 
     assert_eq!(
         error,
-        "MCP server requires login: run 'orca mcp login docs', or log in from /mcp"
+        "MCP server requires login: run 'risso mcp login docs', or log in from /mcp"
     );
     assert_eq!(
         registry.server_statuses(),
@@ -2863,7 +2875,11 @@ fn a_call_that_finds_the_login_gone_marks_the_server_as_needing_login() {
 /// What a request to the OAuth test server, as "docs", fails with once
 /// its login is gone.
 const LOGIN_REQUIRED: &str =
-    "MCP server requires login: run 'orca mcp login docs', or log in from /mcp";
+    "MCP server requires login: run 'risso mcp login docs', or log in from /mcp";
+
+fn launched_login_required() -> String {
+    crate::auth::login_required_message(orca_core::brand::launched_command_name(), "docs")
+}
 
 /// Stores a login with `access_token`, and no refresh token, for the
 /// OAuth test server as "docs".
@@ -2928,6 +2944,7 @@ fn client_with(config: McpServerConfig, transport: impl McpTransport + 'static) 
         server_name: canonical_mcp_name(&config.name),
         config,
         credentials_path: None,
+        launch_command: orca_core::brand::COMMAND_NAME,
         capabilities: McpServerCapabilities::default(),
         instructions: Mutex::default(),
         reconnected_tools: Mutex::default(),
@@ -3207,16 +3224,51 @@ fn a_prompt_or_resource_request_that_needs_login_marks_the_server() {
         }
         .expect_err("the server turns the token away");
 
+        let hint = launched_login_required();
         let expected = if request.ends_with("with errors") {
-            format!("docs: {LOGIN_REQUIRED}")
+            format!("docs: {hint}")
         } else {
-            LOGIN_REQUIRED.to_string()
+            hint
         };
         assert_eq!(error, expected, "{request}");
         assert_eq!(
             registry.server_statuses(),
             [status("docs", McpServerState::NeedsLogin)],
             "{request}"
+        );
+    }
+}
+
+#[test]
+fn explicit_and_client_reconnects_keep_the_legacy_launch_name() {
+    use crate::client::Reconnected;
+    use crate::oauth::test_server::OAuthTestServer;
+
+    let home = tempfile::tempdir().unwrap();
+    let (server, registry) =
+        OAuthTestServer::registry_with_revoked_login("orca", &home.path().join("creds.json"));
+    let legacy = "MCP server requires login: run 'orca mcp login docs', or log in from /mcp";
+    for client_reconnect in [false, true] {
+        server.accept_token("at-stored");
+        if client_reconnect {
+            let client = registry.client("docs").unwrap();
+            let old_transport = Arc::clone(&client.lock_transport().unwrap());
+            assert!(matches!(
+                client.reconnect(&old_transport, None, &|| false),
+                Ok(Reconnected::Replaced)
+            ));
+        } else {
+            registry.reconnect_server("docs").unwrap();
+        }
+        server.revoke_tokens();
+        let error = registry.read_resource("docs", "memo://readme").unwrap_err();
+        assert_eq!(error, legacy, "client reconnect={client_reconnect}");
+        let echo = registry.resolve_tool("mcp__docs__echo").unwrap();
+        assert_eq!(
+            registry
+                .call_tool(&echo, serde_json::json!({}))
+                .unwrap_err(),
+            LOGIN_REQUIRED
         );
     }
 }
@@ -3445,7 +3497,7 @@ fn the_startup_statuses_stay_as_startup_left_them_when_a_login_follows() {
     let credentials = home.path().join("mcp-credentials.json");
     let registry = connected_registry(&[server.config("docs")], Some(credentials.clone()));
     let at_startup = vec![McpServerStatus {
-        errors: vec![LOGIN_REQUIRED.to_string()],
+        errors: vec![launched_login_required()],
         ..status("docs", McpServerState::NeedsLogin)
     }];
     assert_eq!(registry.startup_statuses(), Some(at_startup.clone()));
@@ -3843,6 +3895,7 @@ fn closing_the_registry_stops_its_servers_whoever_still_holds_it() {
         None,
         Arc::new(EchoTransport),
         Arc::default(),
+        orca_core::brand::COMMAND_NAME,
     );
     assert!(late.is_ok());
     let _ = holder.finish_connecting("ready", FIRST_CONNECTION, late);
@@ -4004,7 +4057,7 @@ fn a_server_that_needs_login_ends_startup_as_needs_login() {
     assert_eq!(
         registry.server_statuses(),
         [McpServerStatus {
-            errors: vec![LOGIN_REQUIRED.to_string()],
+            errors: vec![launched_login_required()],
             ..status("docs", McpServerState::NeedsLogin)
         }]
     );
@@ -4942,6 +4995,7 @@ fn a_snapshot_never_mixes_two_states_of_a_server() {
                     None,
                     Arc::new(PromptingTransport),
                     Arc::default(),
+                    orca_core::brand::COMMAND_NAME,
                 );
                 let _ = registry.finish_connecting("x", FIRST_CONNECTION, connected);
                 let _ = registry.finish_connecting("x", FIRST_CONNECTION, Err("down".to_string()));

@@ -1,6 +1,6 @@
 # Persistent Goal Mode
 
-Orca's TUI supports persistent goals through `/goal`. A Goal is a recoverable,
+Risso's TUI supports persistent goals through `/goal`. A Goal is a recoverable,
 runtime-owned operation attached to a recorded conversation session. The TUI
 submits commands and renders semantic events; it does not schedule continuation
 turns or decide whether a model claim is terminal.
@@ -17,7 +17,7 @@ turns or decide whether a model claim is terminal.
 ```
 
 Persistent goals require recorded history so the runtime has a stable session
-identity. `orca exec` does not expose Goal tools and is not a headless Goal
+identity. `risso exec` does not expose Goal tools and is not a headless Goal
 contract.
 
 ## Runtime Ownership
@@ -50,10 +50,8 @@ this order.
 
 ## Persistence And Recovery
 
-SQLite is authoritative:
-
-- `$ORCA_HOME/goals.sqlite3` when `ORCA_HOME` is set
-- `~/.orca/goals.sqlite3` otherwise
+The SQLite database at `<home>/goals.sqlite3` is authoritative. Risso resolves
+`<home>` as described in [Configuration](harness-contract.md#configuration).
 
 The database uses WAL mode, foreign keys, a busy timeout, schema versioning,
 transactional transitions, and idempotent usage-event ids. It records goals,
@@ -151,6 +149,10 @@ output, and cancellation propagation. Its usage is charged exactly once with a
 ledger. Provider or parse errors produce `Paused(Infrastructure)` rather than an
 unbounded retry.
 
+The owner-only file `<home>/goal-verifier-rejected-reply.json` keeps the latest
+rejected reply with its session, goal and outer-turn IDs, parse error and usage.
+Its short excerpt may contain private goal evidence.
+
 ## Continuation Admission
 
 Every outer turn is classified before continuation:
@@ -234,8 +236,8 @@ goal.completed
 The same events flow through the live observer used by TUI and ACP. Frontends
 project these records; they do not reconstruct a second Goal state machine.
 
-The real DeepSeek release harness runs completion, rejected completion, genuine
-blocked, cancellation, and resume scenarios with an isolated `ORCA_HOME`. Each
+The real DeepSeek release harness runs completion, Plan Mode read-only, genuine
+blocked, cancellation, and resume scenarios with an isolated `RISSO_HOME`. Each
 scenario compares the live event stream, persisted session JSONL, and SQLite
 audit snapshot. It fails on request/ack mismatch, missing verifier usage,
 in-flight runs, or any automatic continuation started after a terminal

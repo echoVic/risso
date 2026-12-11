@@ -86,7 +86,7 @@ pub(crate) fn hangup_takeover(event_tx: TuiEventSender) -> TerminationTakeover {
 /// `TerminalPresentation::write_reset_title` does, then the cursor ratatui
 /// hid shown again.
 fn written_before_a_forced_exit() -> Vec<u8> {
-    let mut written = encode_title("Orca", TerminalPresentationProfile::from_env());
+    let mut written = encode_title("Risso", TerminalPresentationProfile::from_env());
     written.extend_from_slice(b"\x1b[?25h");
     written
 }

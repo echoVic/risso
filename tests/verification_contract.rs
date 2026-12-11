@@ -4,7 +4,7 @@ use serde_json::Value;
 
 #[test]
 fn verifier_success_keeps_success_status() {
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -43,7 +43,7 @@ fn verifier_success_keeps_success_status() {
 
 #[test]
 fn verifier_failure_maps_to_verification_failed() {
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",

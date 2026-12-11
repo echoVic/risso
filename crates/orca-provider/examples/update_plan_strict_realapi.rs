@@ -12,7 +12,7 @@
 //!   4. beta endpoint end-to-end through the provider path (exercises the
 //!      strict wiring and, if the server rejected strict, the fallback retry)
 //!
-//! Requires DEEPSEEK_API_KEY (env var or ~/.orca/auth.json).
+//! Requires a DeepSeek key from the environment or the Risso home's auth.json.
 //! Run: `cargo run -p orca-provider --example update_plan_strict_realapi`
 
 use std::collections::HashMap;
@@ -30,16 +30,14 @@ use serde_json::Value;
 const MODEL: &str = "deepseek-flash";
 const DEFAULT_URL: &str = "https://api.deepseek.com";
 const BETA_URL: &str = "https://api.deepseek.com/beta";
-const SYSTEM_PROMPT: &str = "You are Orca, a terminal coding agent. When given a multi-step task you MUST record the plan by calling the update_plan tool before writing any prose.";
+const SYSTEM_PROMPT: &str = "You are Risso, a terminal coding agent. When given a multi-step task you MUST record the plan by calling the update_plan tool before writing any prose.";
 const USER_PROMPT: &str = "Task: add a /health endpoint to the API server. Record a 3-step plan now via update_plan: 'Design the endpoint contract' (in_progress), 'Implement the handler' (pending), 'Write integration tests' (pending). Call the tool, do not answer in prose.";
 
 fn load_api_key() -> Option<String> {
-    if let Ok(key) = std::env::var("DEEPSEEK_API_KEY")
-        && !key.is_empty()
-    {
+    if let Some(key) = orca_core::config::file::environment_api_key() {
         return Some(key);
     }
-    let path = dirs::home_dir()?.join(".orca").join("auth.json");
+    let path = orca_core::config::file::auth_path()?;
     let content = std::fs::read_to_string(path).ok()?;
     let map: HashMap<String, String> = serde_json::from_str(&content).ok()?;
     map.get("DEEPSEEK_API_KEY")
@@ -244,7 +242,7 @@ fn verdict(name: &str, pass: bool, detail: &str) {
 
 fn main() {
     let Some(api_key) = load_api_key() else {
-        eprintln!("DEEPSEEK_API_KEY not found (env or ~/.orca/auth.json); skipping real-API eval.");
+        eprintln!("API key not found (environment or ~/.risso/auth.json); skipping real-API eval.");
         std::process::exit(1);
     };
 

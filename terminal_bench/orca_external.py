@@ -11,14 +11,14 @@ Usage:
 
 Environment variables:
     ORCA_BIN        Path to orca binary (default: "orca")
-    ORCA_API_KEY    DeepSeek API key
+    RISSO_API_KEY   DeepSeek API key (also accepts ORCA_API_KEY or DEEPSEEK_API_KEY)
     ORCA_BASE_URL   API base URL (default: https://api.deepseek.com)
     ORCA_MODEL      Model name (default: deepseek-flash)
 """
 
-import json
 import os
 import shlex
+import sys
 from pathlib import Path
 
 from harbor.agents.base import BaseAgent
@@ -26,14 +26,13 @@ from harbor.environments.base import BaseEnvironment
 from harbor.models.agent.context import AgentContext
 
 
+# Harbor also loads these adapters directly from terminal_bench/.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts" / "eval"))
+from source_home import api_key
+
+
 def _load_api_key() -> str:
-    """Read DEEPSEEK_API_KEY from ~/.orca/auth.json, fall back to env."""
-    auth_file = Path.home() / ".orca" / "auth.json"
-    if auth_file.exists():
-        data = json.loads(auth_file.read_text())
-        if key := data.get("DEEPSEEK_API_KEY"):
-            return key
-    return os.environ.get("ORCA_API_KEY", "")
+    return api_key() or ""
 
 
 class OrcaExternalAgent(BaseAgent):

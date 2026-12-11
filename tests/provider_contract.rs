@@ -126,7 +126,7 @@ fn definition<'a>(
 
 #[test]
 fn deepseek_fixture_preserves_reasoning_and_replay_state() {
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .args([
             "exec",
             "--output-format",
@@ -178,7 +178,7 @@ fn deepseek_fixture_preserves_reasoning_and_replay_state() {
 
 #[test]
 fn deepseek_provider_without_api_key_emits_error_and_fails() {
-    let output = Command::new(env!("CARGO_BIN_EXE_orca"))
+    let output = Command::new(env!("CARGO_BIN_EXE_risso"))
         .env_remove("DEEPSEEK_API_KEY")
         .env("HOME", "/tmp/orca_test_no_home")
         .args([

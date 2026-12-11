@@ -7,7 +7,7 @@ agent. Both currently fail — see issue: signals kill the process outright, lea
 orphans and an unterminated session.
 
 Usage:
-    python3 scripts/eval/signal_probe.py [--binary target/release/orca]
+    python3 scripts/eval/signal_probe.py [--binary target/release/risso]
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mock_provider  # noqa: E402
+from source_home import isolated_env
 
 MARKER = "sleep 90"
 PROMPT = f"FIMODE=tool_script FITOOL=bash FISLEEP=90"
@@ -43,7 +44,7 @@ def surviving_children() -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--binary", default="target/release/orca")
+    parser.add_argument("--binary", default="target/release/risso")
     parser.add_argument("--out", default="jobs/eval-signal-probe")
     args = parser.parse_args()
     binary = str(Path(args.binary).resolve())
@@ -57,9 +58,8 @@ def main() -> int:
     try:
         for name, sig in (("SIGINT", signal.SIGINT), ("SIGTERM", signal.SIGTERM)):
             home, work = tempfile.mkdtemp(), tempfile.mkdtemp()
-            env = dict(os.environ)
+            env = isolated_env()
             env["ORCA_HOME"] = home
-            env.pop("DEEPSEEK_API_KEY", None)
             process = subprocess.Popen(
                 [
                     binary, "exec", "--mode", "full-auto", "--output-format", "jsonl",
