@@ -33,6 +33,16 @@ test("the alias probe explicitly succeeds after its expected native failure", ()
   assert.match(probe.replace(/\r?\n/g, "\r\n"), success);
 });
 
+test("PowerShell downloads suppress progress only in child scopes", () => {
+  const installer = read("install.ps1");
+  const requests = installer.match(/^[ \t]*Invoke-WebRequest\b/gm) ?? [];
+  const scopedRequests = installer.match(/^[ \t]*& \{\r?\n[ \t]*\$ProgressPreference = "SilentlyContinue"\r?\n[ \t]*Invoke-WebRequest[^\r\n]+\r?\n[ \t]*\}/gm) ?? [];
+  const assignments = installer.match(/^[ \t]*\$(?:\w+:)?ProgressPreference\s*=/gim) ?? [];
+  assert.equal(requests.length, 3, "expected modern archive, legacy archive, and checksum requests");
+  assert.equal(scopedRequests.length, requests.length, "every request must set silent progress in a child scope");
+  assert.equal(assignments.length, scopedRequests.length, "no progress assignment may escape the download scopes");
+});
+
 test("the older Orca notice follows the version resolved from any orca path", () => {
   const installer = read("install.ps1");
   const probe = "$oldOrca = Get-Command orca -CommandType Application";

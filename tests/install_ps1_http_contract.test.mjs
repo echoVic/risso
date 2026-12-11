@@ -138,7 +138,7 @@ if ($PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -n
 function Invoke-WebRequest {
     param([switch]$UseBasicParsing, [uri]$Uri, [string]$OutFile)
     if ($Uri.Scheme -ne 'https' -or $Uri.Host -ne 'github.com') { throw "Unexpected download origin: $Uri" }
-    Write-Timeline "request start $($Uri.PathAndQuery)"
+    Write-Timeline "request start $($Uri.PathAndQuery) progress=$ProgressPreference"
     try {
         Microsoft.PowerShell.Utility\Invoke-WebRequest -UseBasicParsing -Uri ($env:RISSO_TEST_SERVER + $Uri.PathAndQuery) -OutFile $OutFile
     } finally {
@@ -146,14 +146,17 @@ function Invoke-WebRequest {
     }
 }
 try {
+    Write-Timeline "caller progress before $ProgressPreference local=$([bool](Get-Variable ProgressPreference -Scope Local -ErrorAction Ignore))"
     Write-Timeline 'installer start'
-    & $env:RISSO_TEST_INSTALLER -NonInteractive
+    # Dot-source to exercise caller scope, as with the README's Invoke-Expression command.
+    . $env:RISSO_TEST_INSTALLER -NonInteractive
     exit $LASTEXITCODE
 } catch {
     [Console]::Error.WriteLine($_.Exception.Message)
     exit 1
 } finally {
     Write-Timeline 'installer end'
+    Write-Timeline "caller progress after $ProgressPreference local=$([bool](Get-Variable ProgressPreference -Scope Local -ErrorAction Ignore))"
 }
 `;
 
@@ -176,14 +179,15 @@ function runTimedProcess(t, executable, args, options, arrivals = []) {
       const exited = processExit ?? performance.now();
       const lastRequest = arrivals.at(-1);
       const timeline = /^TIMELINE (\d+) ([^\r\n]+)(?:\r?\n|$)/gm;
+      const phases = Array.from(stderr.matchAll(timeline), ([, timestamp, phase]) => ({
+        phase,
+        atMs: Number(timestamp) - startedAt,
+      }));
       t.diagnostic(JSON.stringify({
         elapsedMs: Math.round(exited - started),
         requests: arrivals.map(({ url, status, at }) => ({ url, status, atMs: Math.round(at - started) })),
         afterLastRequestMs: lastRequest ? Math.round(exited - lastRequest.at) : null,
-        phases: Array.from(stderr.matchAll(timeline), ([, timestamp, phase]) => ({
-          phase,
-          atMs: Number(timestamp) - startedAt,
-        })),
+        phases,
         status: error?.code ?? (error ? null : 0),
         signal: error?.signal ?? null,
       }));
@@ -194,7 +198,7 @@ function runTimedProcess(t, executable, args, options, arrivals = []) {
       if (error && typeof error.code !== "number") {
         reject(error);
       } else {
-        resolve({ status: error?.code ?? 0, output: `${stdout}\n${stderr.replace(timeline, "")}` });
+        resolve({ status: error?.code ?? 0, output: `${stdout}\n${stderr.replace(timeline, "")}`, phases });
       }
     });
     child.once("exit", () => { processExit = performance.now(); });
@@ -249,6 +253,17 @@ function powershellFixture(root) {
     powershell: path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
     systemEnv: { SystemRoot: systemRoot, TEMP: root, TMP: root, USERPROFILE: root, LOCALAPPDATA: root },
   };
+}
+
+function assertDownloadProgress(result, release) {
+  const phases = result.phases.map(({ phase }) => phase);
+  const before = phases.find((phase) => phase.startsWith("caller progress before "));
+  const after = phases.find((phase) => phase.startsWith("caller progress after "));
+  assert.match(before, /^caller progress before Continue local=(True|False)$/);
+  assert.equal(after, before.replace("before ", "after "), "installer must preserve the caller's progress preference and scope");
+  assert.deepEqual(phases.filter((phase) => phase.startsWith("request start ")),
+    release.requests.map((url) => `request start ${url} progress=SilentlyContinue`),
+    "every installer request must suppress the progress display");
 }
 
 function assertAlias(result, alias, expected) {
@@ -310,6 +325,7 @@ test("install.ps1 HTTP contract under Windows PowerShell 5.1", { skip: process.p
     const { result, release, alias, risso } = await installCase(t, { modernStatus: 404 });
     assert.equal(result.status, 0, result.output);
     assertRequests(release, release.modernName, release.legacyName, `${release.legacyName}.sha256`);
+    assertDownloadProgress(result, release);
     assert.match(result.output, /orca 0\.5\.34/, "the fallback must run the legacy executable");
     assert.equal(existsSync(alias), true, "404 must install orca.exe from the legacy archive");
     assert.equal(existsSync(risso), false, "the legacy archive must use the legacy executable name");
@@ -334,6 +350,7 @@ test("install.ps1 HTTP contract under Windows PowerShell 5.1", { skip: process.p
       } else {
         assertRequests(release, release.modernName);
       }
+      assertDownloadProgress(result, release);
       if (diagnostic) assert.match(result.output, diagnostic, `${name} must explain the failure`);
     });
   }

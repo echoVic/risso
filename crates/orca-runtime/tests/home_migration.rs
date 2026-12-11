@@ -727,14 +727,54 @@ fn dismiss_marks_and_status_reports_dismissed() {
 fn plan_counts_without_touching_anything() {
     let account = account_home();
     let paths = fixture(account.path());
+    let index = paths.from.join("sessions-index.sqlite3");
+    let index_wal = index.with_extension("sqlite3-wal");
+    let index_shm = index.with_extension("sqlite3-shm");
+    let connection = Connection::open(&index).unwrap();
+    let busy: i64 = connection
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(busy, 0);
+    drop(connection);
+    assert!(!index_wal.exists());
+    assert!(!index_shm.exists());
+
+    let before = home_file_snapshot(&paths.from);
+    let plan = plan(&paths).unwrap();
+    assert_paths_match(&plan.paths, &paths);
+    assert_eq!(
+        (plan.sessions_to_rewrite, plan.task_files_to_rewrite),
+        (1, 1)
+    );
+    assert_eq!(home_file_snapshot(&paths.from), before);
+    assert!(!index_wal.exists());
+    assert!(!index_shm.exists());
+    assert!(!paths.to.exists());
+}
+
+fn home_file_snapshot(home: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files = walkdir::WalkDir::new(home)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| (entry.path().to_path_buf(), fs::read(entry.path()).unwrap()))
+        .collect::<Vec<_>>();
+    files.sort_by(|left, right| left.0.cmp(&right.0));
+    files
+}
+
+#[test]
+fn plan_counts_without_changing_migration_data() {
+    let account = account_home();
+    let paths = fixture(account.path());
+    let index_wal = paths.from.join("sessions-index.sqlite3-wal");
+    let index_shm = paths.from.join("sessions-index.sqlite3-shm");
+    assert!(index_wal.is_file());
+    assert!(index_shm.is_file());
     let snapshot = || {
-        let mut files = walkdir::WalkDir::new(&paths.from)
-            .into_iter()
-            .map(Result::unwrap)
-            .filter(|entry| entry.file_type().is_file())
-            .map(|entry| (entry.path().to_path_buf(), fs::read(entry.path()).unwrap()))
-            .collect::<Vec<_>>();
-        files.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut files = home_file_snapshot(&paths.from);
+        // SQLite can update the transient WAL index while reading a snapshot.
+        files.retain(|(path, _)| path != &index_shm);
         files
     };
     let before = snapshot();
@@ -745,6 +785,7 @@ fn plan_counts_without_touching_anything() {
         (1, 1)
     );
     assert_eq!(snapshot(), before);
+    assert!(index_shm.is_file());
     assert!(!paths.to.exists());
 }
 

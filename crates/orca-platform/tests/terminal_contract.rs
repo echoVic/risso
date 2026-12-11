@@ -102,6 +102,59 @@ mod windows {
         assert_guarded_batch_launch(&cwd);
     }
 
+    #[test]
+    fn parent_path_script_does_not_hide_a_child_path_executable() {
+        const FIXTURE_ROOT: &str = "RISSO_TEST_TERMINAL_CHILD_PATH_ROOT";
+        const TEST_NAME: &str = "windows::parent_path_script_does_not_hide_a_child_path_executable";
+        const PROGRAM: &str = "risso-child-path-fixture";
+        let Some(root) = std::env::var_os(FIXTURE_ROOT) else {
+            let temp = tempfile::tempdir().unwrap();
+            let parent = temp.path().join("parent");
+            let child = temp.path().join("child");
+            std::fs::create_dir(&parent).unwrap();
+            std::fs::create_dir(&child).unwrap();
+            std::fs::create_dir(temp.path().join("workspace")).unwrap();
+            std::fs::write(parent.join(PROGRAM), b"#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::copy(
+                windows_system_program("cmd.exe"),
+                child.join(format!("{PROGRAM}.exe")),
+            )
+            .unwrap();
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST_NAME])
+                .env(FIXTURE_ROOT, temp.path())
+                .env("PATH", &parent)
+                .env("PATHEXT", ".EXE;.CMD")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "isolated child PATH test failed or matched no tests: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        };
+
+        let root = PathBuf::from(root);
+        let workspace = root.join("workspace");
+        let resolved = orca_platform::shell::resolve_program_in(PROGRAM, Some(&workspace));
+        let program = resolved.unwrap_or_else(|| PathBuf::from(PROGRAM));
+        let mut command = Command::new(program);
+        command
+            .current_dir(&workspace)
+            .env("PATH", root.join("child"))
+            .args(["/D", "/C", "exit 0"]);
+        let output = command
+            .output()
+            .expect("std must find the executable in child PATH");
+        assert!(output.status.success(), "{output:?}");
+        let (mut child, _job) = ProcessJob::spawn_scoped_worker(&command, null_streams(), None)
+            .expect("the native launcher must find the executable in child PATH");
+        assert!(child.wait().unwrap().success());
+    }
+
     fn windows_system_program(name: &str) -> PathBuf {
         PathBuf::from(std::env::var_os("SystemRoot").expect("Windows system root"))
             .join("System32")

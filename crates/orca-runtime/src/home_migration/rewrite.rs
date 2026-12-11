@@ -125,13 +125,14 @@ pub(super) fn rewrite_session_index(
     home: &Path,
     from: &Path,
     to: &Path,
+    rebuild: bool,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> io::Result<u64> {
     let db = home.join(DATABASE_FILENAME);
     if !index_paths_are_regular(home)? || !db.is_file() {
         return Ok(0);
     }
-    rewrite_index(&db, from, to, on_progress)
+    rewrite_index(&db, from, to, rebuild, on_progress)
         .map_err(io::Error::other)
         .map_err(at_path(RewriteSessionIndex, &db))
 }
@@ -140,6 +141,7 @@ fn rewrite_index(
     db: &Path,
     from: &Path,
     to: &Path,
+    rebuild: bool,
     on_progress: &mut dyn FnMut(u64, u64),
 ) -> rusqlite::Result<u64> {
     let connection = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
@@ -203,6 +205,11 @@ fn rewrite_index(
         if done.is_multiple_of(100) || done == total {
             on_progress(done, total);
         }
+    }
+    // Imported transcripts may be missing from an otherwise complete index.
+    // Leave the rebuild pending if a pinned WAL defers the migration backfill.
+    if rebuild {
+        transaction.execute("DELETE FROM index_meta WHERE key = 'backfill_complete'", [])?;
     }
     transaction.commit()?;
     Ok(moved)
@@ -416,7 +423,7 @@ mod tests {
         drop(connection);
 
         assert_eq!(
-            rewrite_session_index(&to, &from, &to, &mut |_, _| {}).unwrap(),
+            rewrite_session_index(&to, &from, &to, false, &mut |_, _| {}).unwrap(),
             0
         );
         let upgraded = Connection::open(db).unwrap();
@@ -527,15 +534,31 @@ mod tests {
                 |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)),
             ).unwrap()
         };
+        connection
+            .execute(
+                "INSERT INTO index_meta VALUES('backfill_complete', '1')",
+                [],
+            )
+            .unwrap();
+        let backfill_complete = || {
+            connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM index_meta WHERE key = 'backfill_complete')",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .unwrap()
+        };
         let outside_before = row_at(&connection, &outside);
         let mut progress = Vec::new();
         assert_eq!(
-            rewrite_session_index(&to, &from, &to, &mut |done, total| progress
+            rewrite_session_index(&to, &from, &to, false, &mut |done, total| progress
                 .push((done, total)))
             .unwrap(),
             3
         );
         assert_eq!(progress.last(), Some(&(4, 4)));
+        assert!(backfill_complete());
         assert_eq!(row_at(&connection, &outside), outside_before);
         let new_quarantine_identity = storage_identity_for_path(&to.join("quarantined.jsonl"));
         for (name, expected_session, expected_identity) in [
@@ -562,8 +585,9 @@ mod tests {
             assert_eq!(summary["session_id"], expected_session);
         }
         assert_eq!(
-            rewrite_session_index(&to, &from, &to, &mut |_, _| {}).unwrap(),
+            rewrite_session_index(&to, &from, &to, true, &mut |_, _| {}).unwrap(),
             0
         );
+        assert!(!backfill_complete());
     }
 }

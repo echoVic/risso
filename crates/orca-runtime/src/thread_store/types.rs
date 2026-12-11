@@ -89,7 +89,7 @@ pub struct StoredAgentScope {
     pub task_registry_session_id: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct SessionMeta {
     pub schema_version: u32,
     pub session_id: String,
