@@ -38,10 +38,11 @@ test("release workflows check each built release binary for the migration fixtur
   const directory = path.join(root, ".github", "workflows");
   for (const file of readdirSync(directory).filter((name) => /\.ya?ml$/.test(name))) {
     const errors = scanReleaseBuilds(readFileSync(path.join(directory, file), "utf8"), file);
-    assert.deepEqual(errors, [], `${file}: ${errors.join("; ")}`);
+    assert.deepEqual(errors, [], errors.join("; "));
   }
 });
 
+const workflowStepStart = /^-(?:\s+|$)/;
 const checker = "node scripts/release/check-migration-hook-absent.mjs";
 const checkBinary = /^node\s+scripts\/release\/check-migration-hook-absent\.mjs\s+("[^"]+"|'[^']+'|[^\s"';&|#<>]+)$/;
 const cargoBuild = /(?:^|[\s"'&])cargo(?:\.exe)?\s+(?:(?:\+\S+|-(?:[CZ]|-(?:color|config|manifest-path))\s+(?:"[^"]*"|'[^']*'|\S+)|-\S+)\s+)*(?:build|b)(?=\s|$)/i;
@@ -54,9 +55,10 @@ function unquote(value) {
 
 function readWorkflowStep(lines) {
   const [first, ...rest] = lines;
-  const dash = /^-\s+/.exec(first.text)[0];
-  const indent = first.indent + dash.length;
-  const fields = [{ ...first, indent, text: first.text.slice(dash.length) }, ...rest];
+  const dash = workflowStepStart.exec(first.text)[0];
+  const inlineField = first.text.slice(dash.length);
+  const indent = inlineField ? first.indent + dash.length : rest[0]?.indent;
+  const fields = inlineField ? [{ ...first, indent, text: inlineField }, ...rest] : rest;
   const property = /^(?:"([\w-]+)"|'([\w-]+)'|([\w-]+))\s*:\s*(.*)$/;
   const properties = new Map();
   let runLines = [];
@@ -149,7 +151,7 @@ function scanReleaseBuilds(source, file = "workflow.yml") {
     if (stepIndent === undefined || stepIndent < header.indent) continue;
     const steps = [];
     let cursor = index + 1;
-    while (lines[cursor]?.indent === stepIndent && /^-\s+/.test(lines[cursor].text)) {
+    while (lines[cursor]?.indent === stepIndent && workflowStepStart.test(lines[cursor].text)) {
       let end = cursor + 1;
       while (lines[end]?.indent > stepIndent) end += 1;
       steps.push(readWorkflowStep(lines.slice(cursor, end)));
@@ -225,6 +227,12 @@ for (const [shell, continuation] of [["bash", "\\"], ["pwsh", "`"]]) {
 }
 
 const releaseCommand = "cargo build --release";
+test("workflow scan requires a check for a build step starting with a bare dash", () => {
+  const build = `      -\n        name: Build\n        run: ${releaseCommand}\n`;
+  expectUncoveredBuild(workflowSnippet(build));
+  assert.deepEqual(scanReleaseBuilds(workflowSnippet(build, artifactStep())), []);
+});
+
 for (const suffix of [" || true", " && echo hidden", "; echo hidden"]) {
   test(`workflow scan rejects a check followed by ${suffix.trim()}`, () => {
     const check = fixtureCheck + suffix;
