@@ -193,9 +193,13 @@ $extractDir = Join-Path $tempDir "extract"
 
 New-Item -ItemType Directory -Path $tempDir | Out-Null
 try {
-    Write-Host "Installing Risso for $target"
+    Write-Host "Downloading Risso for $target"
+    # Use child scopes so Invoke-Expression callers keep their progress preference.
     try {
-        Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/$archiveName" -OutFile $archivePath
+        & {
+            $ProgressPreference = "SilentlyContinue"
+            Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/$archiveName" -OutFile $archivePath
+        }
     }
     catch {
         if ($_.Exception.Response.StatusCode -ne 404) { throw }
@@ -205,7 +209,10 @@ try {
         $archivePath = Join-Path $tempDir $archiveName
         Write-Host "Downloading legacy archive $archiveName"
         try {
-            Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/$archiveName" -OutFile $archivePath
+            & {
+                $ProgressPreference = "SilentlyContinue"
+                Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/$archiveName" -OutFile $archivePath
+            }
         }
         catch {
             if ($_.Exception.Response.StatusCode -eq 404) {
@@ -216,7 +223,10 @@ try {
     }
     $checksumName = "$archiveName.sha256"
     $checksumPath = Join-Path $tempDir $checksumName
-    Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/$checksumName" -OutFile $checksumPath
+    & {
+        $ProgressPreference = "SilentlyContinue"
+        Invoke-WebRequest -UseBasicParsing -Uri "$baseUrl/$checksumName" -OutFile $checksumPath
+    }
 
     $expected = ((Get-Content -LiteralPath $checksumPath -Raw).Trim() -split "\s+")[0].ToLowerInvariant()
     if ($expected -notmatch "^[0-9a-f]{64}$") {
