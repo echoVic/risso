@@ -249,7 +249,7 @@ test("a download measurement timeout is diagnostic and the next measurement runs
 function powershellFixture(root, parentEnv = process.env) {
   const systemRoot = parentEnv.SystemRoot;
   const systemEnv = { SystemRoot: systemRoot, TEMP: root, TMP: root, USERPROFILE: root, LOCALAPPDATA: root };
-  // Keep the runner's module search path and analysis cache despite the isolated profile.
+  // Keep the runner's module settings as supplied. The probe verified a warm cache, and a stale cache would show up in CI timings.
   for (const name of ["PSModulePath", "PSModuleAnalysisCachePath"]) {
     if (parentEnv[name] !== undefined) systemEnv[name] = parentEnv[name];
   }
@@ -258,6 +258,14 @@ function powershellFixture(root, parentEnv = process.env) {
     powershell: path.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
     systemEnv,
   };
+}
+
+function assertRunnerModuleSettings(systemEnv, parentEnv = process.env) {
+  for (const name of ["PSModulePath", "PSModuleAnalysisCachePath"]) {
+    if (parentEnv[name] !== undefined) {
+      assert.ok(systemEnv[name] === parentEnv[name], `Windows installer fixture must preserve runner variable ${name}`);
+    }
+  }
 }
 
 test("the reduced PowerShell fixture forwards optional module settings", () => {
@@ -273,7 +281,9 @@ test("the reduced PowerShell fixture forwards optional module settings", () => {
     { PSModuleAnalysisCachePath: cachePath },
     { PSModulePath: modulePath, PSModuleAnalysisCachePath: cachePath },
   ]) {
-    const { systemEnv } = powershellFixture(root, { ...parentEnv, ...settings });
+    const testParentEnv = { ...parentEnv, ...settings };
+    const { systemEnv } = powershellFixture(root, testParentEnv);
+    assertRunnerModuleSettings(systemEnv, testParentEnv);
     assert.deepEqual(systemEnv, { ...isolatedEnv, ...settings });
   }
 });
@@ -309,6 +319,7 @@ test("install.ps1 HTTP contract under Windows PowerShell 5.1", { skip: process.p
   const root = mkdtempSync(path.join(os.tmpdir(), "risso installer "));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const { systemRoot, powershell, systemEnv } = powershellFixture(root);
+  assertRunnerModuleSettings(systemEnv);
   const buildScript = path.join(root, "build-fixtures.ps1");
   const wrapper = path.join(root, "run-fixture.ps1");
   writeFileSync(buildScript, buildFixtures);
@@ -442,6 +453,7 @@ test("PowerShell download progress measurements", { skip: process.platform !== "
   const root = mkdtempSync(path.join(os.tmpdir(), "risso installer progress "));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const { powershell, systemEnv } = powershellFixture(root);
+  assertRunnerModuleSettings(systemEnv);
   const measurement = path.join(root, "measure-download.ps1");
   writeFileSync(measurement, measureDownload);
   const body = Buffer.alloc(26 * 1024 * 1024);
