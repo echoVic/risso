@@ -127,10 +127,6 @@ jobs:
               scripts/release/test-real-api-acp-surface.mjs \
               scripts/release/test-real-api-server-approval-recovery.mjs \
               scripts/release/test-real-api-tui-approval-recovery.mjs scripts/release/test-stage-npm.mjs
-      - name: Run TUI library gate
-        env:
-          RUST_BACKTRACE: "1"
-        run: cargo nextest run -p orca-tui --lib --locked --profile ci-serial --retries 0
       - name: Run TUI PTY contract gate
         env:
           RUST_BACKTRACE: "1"
@@ -139,22 +135,10 @@ jobs:
         env:
           RUST_BACKTRACE: "1"
         run: |
-          cargo clippy --workspace --all-targets --locked -j 1
+          cargo clippy --workspace --all-targets --locked -j 2
           cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0
           cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 --test-threads=1 -E 'test(=runtime_surface::commit::tests::generation_stop_terminal_mapping_preserves_not_started_reasons)'
           cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 --test-threads=1 -E 'test(=runtime_host::tests::surface_goal_terminal_checkpoint_failure_recovers_exact_verified_batch)'
-      - name: Rerun runtime host contracts serially
-        timeout-minutes: 12
-        env:
-          RUST_BACKTRACE: "1"
-        run: cargo test -p orca-runtime --test runtime_host --locked -- --test-threads=1
-      - name: Rerun integration contracts serially
-        env:
-          RUST_BACKTRACE: "1"
-        run: |
-          cargo test -p orca-runtime --test subagent_observability_contract --locked -- --test-threads=1
-          cargo test -p orca-runtime --test runtime_surface_interaction --locked -- --test-threads=1
-          cargo test --test subagent_contract --locked -- --test-threads=1
       - name: Check that tests left both default homes alone
         if: ${{ always() }}
         run: |

@@ -469,19 +469,30 @@ test("Windows CI and release dry-runs fail when a named Rust filter matches no t
   const cargoSubstringFilter = /^\s*cargo test (?:-p [\w-]+ |--test [\w-]+ |--lib |--locked )*[\w:]+(?: |$)/m;
   for (const [name, source] of [["Windows CI", windowsWorkflow], ["Release dry-run", workflow]]) {
     assert.doesNotMatch(source, cargoSubstringFilter, `${name} must use nextest for named filters so empty selections fail`);
+    assert.match(
+      source,
+      /cargo nextest list --workspace --all-targets --locked[\s\S]*?throw "Missing required /,
+      `${name} must run a fail-closed nextest inventory check for required Windows contracts`,
+    );
     const selected = source.split(/\r?\n/).filter((line) => line.includes("cargo nextest run") && line.includes("-E 'test("));
-    assert.ok(selected.length, `${name} must run the named Rust contracts`);
     for (const command of selected) {
       assert.match(command, /--no-tests=fail\b/, `${name} must fail if this filter is empty: ${command.trim()}`);
     }
   }
 });
 
-test("the release dry-run bounds the serial runtime_host rerun", () => {
-  const step = workflow.split(/\r?\n      - name:/).find((block) =>
-    block.includes("cargo test -p orca-runtime --test runtime_host --locked -- --test-threads=1"));
-  assert.ok(step, "the release dry-run must retain the serial runtime_host rerun");
-  assert.match(step, /\n\s+timeout-minutes: [1-9]\d*\b/, "the serial runtime_host rerun must have a step timeout");
+test("nextest CI profile isolates heavy runtime integration suites without workflow reruns", () => {
+  const nextestConfig = readFileSync(path.join(root, ".config", "nextest.toml"), "utf8");
+  for (const marker of [
+    "binary(=runtime_host)",
+    "binary(=subagent_observability_contract)",
+    "binary(=runtime_surface_interaction)",
+    "binary(=subagent_contract)",
+    "threads-required = 2",
+  ]) {
+    assert.ok(nextestConfig.includes(marker), `.config/nextest.toml must serialize heavy runtime contract suites: ${marker}`);
+  }
+  assert.doesNotMatch(workflow, /Rerun runtime host contracts serially/);
 });
 
 test("both Windows jobs check the default homes after the test steps", () => {
@@ -596,13 +607,9 @@ test("runtime contract uses fail-closed nextest filters for its named Rust gates
   }
 });
 
-test("runtime contract bounds the second serial runtime_host test step", () => {
-  const step = runtimeWorkflow.split(/\r?\n      - name:/).find((block) =>
-    block.includes("cargo test -p orca-runtime --test runtime_host --locked -- --test-threads=1")
-  );
-  assert.ok(step, "the second serial runtime_host invocation must remain explicit");
-  assert.match(step, /Rerun runtime host contracts serially/);
-  assert.match(step, /timeout-minutes: 12\b/, "the second runtime_host test step must have a 12-minute timeout");
+test("runtime contract isolates heavy runtime integration suites in nextest instead of rerunning them", () => {
+  assert.doesNotMatch(runtimeWorkflow, /Rerun runtime host contracts serially/);
+  assert.doesNotMatch(runtimeWorkflow, /Rerun integration contracts serially/);
 });
 
 test("site, TUI E2E, Pages, and release verification have no Cargo test name filters", () => {

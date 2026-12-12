@@ -746,16 +746,11 @@ for (const marker of [
   "sudo apt-get install -y ripgrep bubblewrap",
   "python3 -m unittest discover -s terminal_bench -p 'test_*.py' -v",
   "node scripts/test-repository-hygiene.mjs",
-  "cargo nextest run -p orca-tui --lib --locked --profile ci-serial",
   "cargo nextest run --test tui_pty_contract --locked --profile ci-serial",
-  "cargo clippy --workspace --all-targets --locked -j 1",
+  "cargo clippy --workspace --all-targets --locked",
   "cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast",
   "generation_stop_terminal_mapping_preserves_not_started_reasons",
   "surface_goal_terminal_checkpoint_failure_recovers_exact_verified_batch",
-  "cargo test -p orca-runtime --test runtime_host",
-  "cargo test -p orca-runtime --test subagent_observability_contract",
-  "cargo test -p orca-runtime --test runtime_surface_interaction",
-  "cargo test --test subagent_contract",
 ]) {
   assert.ok(
     linuxWorkflow.includes(marker),
@@ -773,8 +768,7 @@ for (const marker of [
   "cargo check --workspace --all-targets --locked",
   "cargo clippy --workspace --all-targets --locked",
   pinnedNextestAction,
-  "cargo nextest run -p orca-tui --lib --locked --profile ci-serial",
-  "cargo nextest run --test tui_pty_contract --locked --profile ci-serial --no-tests=pass",
+  "cargo nextest list --workspace --all-targets --locked",
   "cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast",
   "cargo build --release --locked",
   "target/release/risso.exe",
@@ -832,7 +826,7 @@ const nextestConfig = readFileSync(
 );
 for (const marker of [
   "[profile.ci]",
-  'default-filter = "not (binary(=orca_tui) | binary(=tui_pty_contract))"',
+  'default-filter = "not binary(=tui_pty_contract)"',
   "fail-fast = false",
   "test-threads = 2",
   "retries = 2",
@@ -840,6 +834,10 @@ for (const marker of [
   "[profile.ci-serial]",
   "test-threads = 1",
   "threads-required = 2",
+  "console::review::",
+  "binary(=runtime_host)",
+  "binary(=subagent_observability_contract)",
+  "binary(=runtime_surface_interaction)",
   "capability_mark_rails",
   "older_incomplete_background_completion",
   "external_tool_timeout_",
@@ -1130,14 +1128,13 @@ for (const gate of [releaseWindowsX64Gate[0], releaseWindowsArm64Gate[0]]) {
     "release Windows behavior gates must fail on every native command error",
   );
   for (const marker of [
+    "cargo nextest list --workspace --all-targets --locked",
     "cargo build -p orca-windows-runner --locked",
-    "cargo nextest run -p orca-tui --lib --locked --profile ci-serial --retries 0",
-    "cargo nextest run --test tui_pty_contract --locked --profile ci-serial --no-tests=pass --retries 0",
     "cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0",
   ]) {
     assert.ok(
       gate.includes(marker),
-      `release Windows behavior gates must retain the zero-retry full suite: ${marker}`,
+      `release Windows behavior gates must retain fail-closed inventory and the zero-retry full suite: ${marker}`,
     );
   }
 }
