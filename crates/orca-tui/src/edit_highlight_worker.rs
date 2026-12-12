@@ -1,7 +1,6 @@
 #![cfg_attr(not(test), allow(dead_code))]
 
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -119,9 +118,10 @@ fn read_capped_utf8_from(reader: impl Read, is_file: bool, metadata_len: u64) ->
     content_within_limits(&text).then_some(text)
 }
 
+#[cfg(all(test, unix))]
 fn read_capped_utf8_with(
     path: &Path,
-    open: impl FnOnce(&Path) -> io::Result<File>,
+    open: impl FnOnce(&Path) -> io::Result<std::fs::File>,
 ) -> Option<String> {
     let file = open(path).ok()?;
     let metadata = file.metadata().ok()?;

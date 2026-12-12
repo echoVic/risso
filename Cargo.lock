@@ -2556,7 +2556,6 @@ dependencies = [
 name = "orca-approval"
 version = "0.1.0"
 dependencies = [
- "crossterm",
  "orca-core",
 ]
 

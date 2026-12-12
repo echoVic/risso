@@ -5473,7 +5473,7 @@ impl TaskRegistry {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn adopt_subagent_worker(&self, id: &str, child: Child) -> Result<(), String> {
         let pid = child.id();
         #[cfg(windows)]

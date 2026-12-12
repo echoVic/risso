@@ -771,11 +771,16 @@ fn kill_process_group(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::transport::test_support::*;
+    #[cfg(unix)]
     use std::collections::HashMap;
+    #[cfg(unix)]
     use std::fs;
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
+    #[cfg(unix)]
     const STDIO_TEST_STARTUP_TIMEOUT_MS: u64 = 15_000;
 
     #[test]

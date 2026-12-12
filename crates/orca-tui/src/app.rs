@@ -134,6 +134,7 @@ pub fn run_tui(config: RunConfig) -> i32 {
     run_tui_backend(config, None)
 }
 
+#[cfg(unix)]
 pub(crate) fn run_tui_attached(
     config: RunConfig,
     options: crate::acp_client::AttachOptions,

@@ -27,7 +27,6 @@ libc = { workspace = true }
 similar = { workspace = true }
 sha2 = { workspace = true }
 uuid = { workspace = true }
-tempfile = { workspace = true }
 tiktoken-rs = { workspace = true }
 unicode-normalization = "0.1"
 unicode-casefold = "0.2"
@@ -39,3 +38,4 @@ seccompiler = { workspace = true }
 [dev-dependencies]
 orca-core = { path = "../orca-core", features = ["test-utils"] }
 orca-mcp = { path = "../orca-mcp", features = ["test-utils"] }
+tempfile = { workspace = true }

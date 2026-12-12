@@ -14,5 +14,5 @@ orca-windows-sandbox = { path = "../orca-windows-sandbox" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
-[dev-dependencies]
+[target.'cfg(windows)'.dev-dependencies]
 tempfile = { workspace = true }

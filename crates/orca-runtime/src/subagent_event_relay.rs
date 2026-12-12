@@ -1842,7 +1842,6 @@ mod tests {
 
     #[test]
     fn path_identity_rejects_traversal_and_symlinked_task_directory() {
-        let root = tempfile::tempdir().unwrap();
         let invalid = RelayLease::new(
             "../outside",
             RelayTaskType::Subagent,
@@ -1853,6 +1852,7 @@ mod tests {
         assert!(matches!(invalid, Err(RelayError::InvalidIdentity(_))));
         #[cfg(unix)]
         {
+            let root = tempfile::tempdir().unwrap();
             std::os::unix::fs::symlink(root.path(), root.path().join("task-1")).unwrap();
             let lease =
                 RelayLease::new("task-1", RelayTaskType::Subagent, "owner-a", 1, "attempt-1")

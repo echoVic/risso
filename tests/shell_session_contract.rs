@@ -86,6 +86,7 @@ fn platform_shell_script(unix: &str, windows: &str) -> String {
 fn platform_interactive_command(unix: &str, windows_node: &str) -> (String, Option<Vec<String>>) {
     #[cfg(windows)]
     {
+        let _ = unix;
         (
             windows_node.to_string(),
             Some(vec![

@@ -189,6 +189,7 @@ where
     run_connection_inner(surface_host, config, reader, writer, None, None).await
 }
 
+#[cfg(any(unix, test))]
 pub(super) async fn run_shared_connection<R, W>(
     surface_host: RuntimeSurfaceHostHandle,
     config: RunConfig,

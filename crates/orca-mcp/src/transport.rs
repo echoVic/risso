@@ -21,7 +21,7 @@ pub(crate) use http::{
     resolve_sse_elicitation,
 };
 use http::{SseFallbackTransport, StreamableHttpTransport};
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use stdio::MAX_STDIO_RESPONSE_LINE_BYTES;
 use stdio::StdioTransport;
 

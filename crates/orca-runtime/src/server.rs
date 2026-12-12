@@ -2818,6 +2818,7 @@ mod tests {
 
     const EOF_EVENT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
     /// How long a test server waits for the command under test to connect.
+    #[cfg(not(windows))]
     const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 
     /// Whether a test of what restricted commands do is skipped: where
@@ -2825,6 +2826,7 @@ mod tests {
     /// a default Docker container, every restricted shell is refused (its
     /// policy hides the Orca home from a global read, which Landlock cannot
     /// enforce), and there is nothing to observe.
+    #[cfg(not(windows))]
     fn host_refuses_restricted_shells() -> bool {
         let scratch = tempfile::tempdir().expect("scratch directory");
         let hidden = scratch.path().join("hidden");
@@ -2968,6 +2970,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
     fn test_command_exec_request(id: &str, script: &str, mut params: Value) -> String {
         let params = params
             .as_object_mut()
@@ -9084,6 +9087,7 @@ rl.on("line", (line) => {
             .collect()
     }
 
+    #[cfg(not(windows))]
     fn drain_until_command_exec_permission_request(
         state: &mut ServerState,
         writer: &Arc<Mutex<Vec<u8>>>,
@@ -9163,6 +9167,7 @@ rl.on("line", (line) => {
         }
     }
 
+    #[cfg(not(windows))]
     fn handle_thread_list_until_event(
         config: &ServerConfig,
         state: &mut ServerState,

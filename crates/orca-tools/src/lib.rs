@@ -549,13 +549,16 @@ pub(crate) fn workspace_tempdir() -> std::io::Result<tempfile::TempDir> {
 mod tests {
     use super::*;
     use orca_core::approval_types::ActionKind;
+    #[cfg(unix)]
     use orca_core::mcp_types::{McpServerConfig, McpTransportKind};
     use orca_core::tool_types::{
         InterruptSemantics, ReplaySemantics, ToolControlSemantics, ToolStatus, truncate_output,
     };
     use std::collections::HashMap;
     use std::fs;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(unix)]
     use std::time::{Duration, Instant};
 
     #[test]

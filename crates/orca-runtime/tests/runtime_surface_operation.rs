@@ -13,17 +13,22 @@ use orca_core::config::{
     HistoryMode, ModelRuntimeConfig, OutputFormat, ProviderKind, RunConfig, ThemeName, ToolConfig,
     WorkflowConfig,
 };
+#[cfg(unix)]
 use orca_core::cost_types::UsageTotals as RecordedUsageTotals;
 use orca_core::event_schema::{EventFactory, RunStatus};
 use orca_core::model::ModelSelection;
 use orca_core::subagent_config::SubagentConfig;
 use orca_runtime::runtime_host::{
-    GenerationContext, HostedTurnRequest, RuntimeHost, RuntimeHostError, RuntimeThreadHandle,
+    GenerationContext, HostedTurnRequest, RuntimeHost, RuntimeThreadHandle,
     ThreadOperationExecutor, ThreadOperationOutcome,
 };
+#[cfg(unix)]
+use orca_runtime::runtime_host::RuntimeHostError;
 use orca_runtime::surface::*;
 use orca_runtime::thread::RuntimeThread;
-use orca_runtime::thread_store::{SessionStore, ThreadStore};
+use orca_runtime::thread_store::SessionStore;
+#[cfg(unix)]
+use orca_runtime::thread_store::ThreadStore;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 const RESTART_CHILD_ENV: &str = "ORCA_SURFACE_OPERATION_RESTART_CHILD";

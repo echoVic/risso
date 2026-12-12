@@ -421,6 +421,7 @@ impl ServerTestClient {
         })
     }
 
+    #[cfg(unix)]
     pub fn id(&self) -> u32 {
         self.process_group_id
             .or_else(|| self.child.as_ref().map(Child::id))
