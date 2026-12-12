@@ -32,6 +32,7 @@ tokens, private source code, or sensitive logs.
 ## Change Guidelines
 
 - Follow existing module and contract boundaries.
+- Follow the [Testing Architecture and Principles](docs/architecture/testing-principles.md) when adding, modifying, or structuring tests.
 - Keep pull requests focused on one concern.
 - Add or update tests for behavioral changes.
 - Update contracts and documentation when behavior or interfaces change.
