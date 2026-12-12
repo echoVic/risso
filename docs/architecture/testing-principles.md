@@ -58,3 +58,15 @@ This document establishes the binding engineering standards for tests, contract 
 | **P0 — Immediate Wins** | Memoize `validate-runtime-surface-contract.mjs` scans; inject bounded timings into top wall-clock slow tests (`computer-use` shutdown, `alarm_firing`, `subagent_recovery`); remove duplicate CI reruns and unlock fast `orca-tui` unit-test parallelism | Validator self-test **< 10 s** (from 4–5 min); Top slow tests cut by **> 3 min**; Linux & Windows CI stop running duplicate passes |
 | **P1 — Structural Slimming** | Merge 83 integration binaries into ~10–15 domain-grouped binaries with shared fixtures; shard Linux & Windows CI into parallel jobs | ~65–70 fewer heavy binary links; smaller `target/`; PR CI wall-clock **< 15–20 min** |
 | **P2 — Long-Term Maintainability** | Extract monolithic inline `mod tests` out of oversized source files (`runtime_host.rs`, `ui.rs`, `renderer_input_router.rs`, `hosted_child.rs`, `acp/supervisor.rs`, `server.rs`, `orca-tools/src/registry.rs`); trim redundant cross-layer black-box tests; migrate Rust-expressible checks out of JS scanners | Faster incremental `cargo check`/`test` edits; single-responsibility source files; minimal static-scanner maintenance |
+
+---
+
+## Completed Optimization Results (P0–P2)
+
+| Dimension | Baseline | After P0–P2 |
+|---|---|---|
+| Static contract validator self-test (`test-validate-runtime-surface-contract.mjs`) | ~120 s local (250–317 s CI) | **~6.2 s** local via content-keyed memoization (`validate-runtime-surface-contract.mjs`: **~1.4 s**) |
+| Top slow wall-clock tests | `computer-use` drop **37.1 s**; 2 `alarm_firing` limit tests **82.1 s**; `subagent_recovery` **103.1 s** CPU | **0.19 s** (`computer-use` drop); **26.8 s** (all 18 `alarm_firing` tests); **48.8 s** (`subagent_recovery`) |
+| Integration test binaries | **83** separate binaries | **27** domain-grouped binaries (**-56 binaries / -67%**) with shared fixtures (`parse_jsonl`, `test_home_guard`, `tests/support/`) |
+| CI execution & sharding | Duplicate TUI gate, trailing serial reruns, 18 duplicate Windows filter runs, single-job serial walls (45.9 / 74.4 / 71.6 min) | Single pass per gate via `.config/nextest.toml`, fail-closed `nextest list` inventory checks, concurrent `orca-tui` unit suite, Linux 3-way (`linux-full`) & Windows 2-way (`native-x64` / `native-arm64`) parallel shards |
+| Monolithic inline `#[cfg(test)]` files | Top 12 source files held ~92K inline test LOC (e.g. `runtime_host.rs` 54,009 LOC, `ui.rs` 17,621 LOC) | **92,091 LOC** extracted into sibling `*_tests.rs` / `tests.rs` modules (0 tests changed across all 9,074 nextest cases), plus memoized `git --version` probe in `console::review` |

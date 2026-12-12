@@ -4,6 +4,8 @@ use std::process::Command;
 use serde_json::Value;
 use tempfile::TempDir;
 
+use super::parse_jsonl;
+
 static ORCA_HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 struct ProcessOrcaHomeGuard {
@@ -936,12 +938,6 @@ fn budget_exhausted_session_persists_typed_checkpoint() {
     );
 }
 
-fn parse_jsonl(stdout: &[u8]) -> Vec<Value> {
-    String::from_utf8_lossy(stdout)
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("valid jsonl line"))
-        .collect()
-}
 
 #[test]
 fn turn_budget_exhausted_session_writes_distinct_checkpoint_reason() {

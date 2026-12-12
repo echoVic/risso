@@ -5,6 +5,8 @@ use std::process::Command;
 use serde_json::Value;
 use tempfile::tempdir;
 
+use super::parse_jsonl;
+
 #[test]
 fn agent_loop_fixture_completes_multi_turn() {
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
@@ -375,12 +377,6 @@ fn collect_jsonl_files(path: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-fn parse_jsonl(stdout: &[u8]) -> Vec<Value> {
-    String::from_utf8_lossy(stdout)
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("valid jsonl line"))
-        .collect()
-}
 
 #[test]
 fn headless_budget_stop_skips_verifier_and_keeps_stopped_terminal() {

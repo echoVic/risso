@@ -4,6 +4,8 @@ use std::process::{Command, Stdio};
 use serde_json::Value;
 use tempfile::TempDir;
 
+use super::parse_jsonl;
+
 fn platform_history_truncation_command() -> &'static str {
     #[cfg(windows)]
     {
@@ -1057,12 +1059,6 @@ fn successful_text_mode_does_not_print_resume_hint() {
     );
 }
 
-fn parse_jsonl(stdout: &[u8]) -> Vec<Value> {
-    String::from_utf8_lossy(stdout)
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("valid jsonl line"))
-        .collect()
-}
 
 fn session_documents(home: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<Value>)> {
     fn collect(path: &std::path::Path, files: &mut Vec<std::path::PathBuf>) {

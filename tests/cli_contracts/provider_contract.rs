@@ -11,6 +11,8 @@ use orca_provider::tool_schema::{
 use orca_tools::schema::{ToolPolicy, canonical_tool_definitions};
 use serde_json::Value;
 
+use super::parse_jsonl;
+
 #[test]
 fn tool_schema_preserves_canonical_definitions_across_agent_policies() {
     let mcp = McpRegistry::from_tools_for_test(vec![McpTool {
@@ -212,9 +214,3 @@ fn find_event<'a>(events: &'a [Value], event_type: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {event_type}"))
 }
 
-fn parse_jsonl(stdout: &[u8]) -> Vec<Value> {
-    String::from_utf8_lossy(stdout)
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("valid jsonl line"))
-        .collect()
-}

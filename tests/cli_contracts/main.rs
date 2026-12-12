@@ -21,3 +21,10 @@ mod public_docs_contract;
 #[cfg(unix)]
 mod signal_contract;
 mod verification_contract;
+
+pub(crate) fn parse_jsonl(stdout: &[u8]) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("valid jsonl line"))
+        .collect()
+}

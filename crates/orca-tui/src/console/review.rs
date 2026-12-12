@@ -1014,7 +1014,8 @@ pub(crate) fn with_worker(run: impl FnOnce()) {
 
 #[cfg(test)]
 pub(crate) fn init_test_repository(workspace: &Path) -> bool {
-    if !git(workspace, &["--version"]).is_ok_and(|output| output.success) {
+    static GIT_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*GIT_AVAILABLE.get_or_init(|| git(workspace, &["--version"]).is_ok_and(|output| output.success)) {
         return false;
     }
     assert!(git(workspace, &["init", "-q"]).unwrap().success);

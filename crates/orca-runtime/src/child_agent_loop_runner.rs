@@ -964,44 +964,6 @@ pub(crate) fn child_agent_budget_exhausted_result(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::lifecycle::run_status_from_tool_status;
-    use orca_core::event_schema::RunStatus;
-    use orca_core::tool_types::ToolStatus;
-
-    #[test]
-    fn child_compaction_uses_the_remaining_lease_cost() {
-        use crate::budget_controller::BudgetController;
-        use crate::cost::CostTracker;
-        use orca_core::budget::BudgetSpec;
-        let config = orca_core::config::RunConfig::default();
-        let mut parent = BudgetController::new(BudgetSpec::default());
-        let mut lease = parent
-            .child_lease(BudgetSpec {
-                max_cost_usd_micros: Some(100),
-                ..Default::default()
-            })
-            .unwrap();
-        lease.record_cost_usd_micros(75).unwrap();
-        let tracker = CostTracker::new(None);
-        let compact = super::child_compaction_config(&config, &lease, &tracker);
-        assert_eq!(compact.budget.max_cost_usd_micros, Some(25));
-    }
-
-    #[test]
-    fn child_agent_tool_terminal_status_preserves_cancelled_and_unknown_outcomes() {
-        assert_eq!(
-            run_status_from_tool_status(ToolStatus::Cancelled),
-            RunStatus::Cancelled
-        );
-        assert_eq!(
-            run_status_from_tool_status(ToolStatus::Indeterminate),
-            RunStatus::Failed
-        );
-    }
-}
-
 pub fn run_child_agent_with_tool_executor<F>(
     config: &RunConfig,
     request: &ChildAgentRequest,
@@ -1076,4 +1038,42 @@ where
             },
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::lifecycle::run_status_from_tool_status;
+    use orca_core::event_schema::RunStatus;
+    use orca_core::tool_types::ToolStatus;
+
+    #[test]
+    fn child_compaction_uses_the_remaining_lease_cost() {
+        use crate::budget_controller::BudgetController;
+        use crate::cost::CostTracker;
+        use orca_core::budget::BudgetSpec;
+        let config = orca_core::config::RunConfig::default();
+        let mut parent = BudgetController::new(BudgetSpec::default());
+        let mut lease = parent
+            .child_lease(BudgetSpec {
+                max_cost_usd_micros: Some(100),
+                ..Default::default()
+            })
+            .unwrap();
+        lease.record_cost_usd_micros(75).unwrap();
+        let tracker = CostTracker::new(None);
+        let compact = super::child_compaction_config(&config, &lease, &tracker);
+        assert_eq!(compact.budget.max_cost_usd_micros, Some(25));
+    }
+
+    #[test]
+    fn child_agent_tool_terminal_status_preserves_cancelled_and_unknown_outcomes() {
+        assert_eq!(
+            run_status_from_tool_status(ToolStatus::Cancelled),
+            RunStatus::Cancelled
+        );
+        assert_eq!(
+            run_status_from_tool_status(ToolStatus::Indeterminate),
+            RunStatus::Failed
+        );
+    }
 }

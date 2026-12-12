@@ -2,6 +2,8 @@ use std::process::Command;
 
 use serde_json::Value;
 
+use super::parse_jsonl;
+
 #[test]
 fn verifier_success_keeps_success_status() {
     let output = Command::new(env!("CARGO_BIN_EXE_risso"))
@@ -82,9 +84,3 @@ fn find_event<'a>(events: &'a [Value], event_type: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {event_type}"))
 }
 
-fn parse_jsonl(stdout: &[u8]) -> Vec<Value> {
-    String::from_utf8_lossy(stdout)
-        .lines()
-        .map(|line| serde_json::from_str(line).expect("valid jsonl line"))
-        .collect()
-}

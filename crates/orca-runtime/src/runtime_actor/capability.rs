@@ -760,207 +760,6 @@ impl
     }
 }
 
-#[cfg(test)]
-#[derive(Debug, Eq, PartialEq)]
-struct CapabilityControllerTrace {
-    capability_calls: usize,
-    pending_capability_transitions: usize,
-}
-
-#[cfg(test)]
-impl CapabilityControllerTrace {
-    const fn new(capability_calls: usize, pending_capability_transitions: usize) -> Self {
-        Self {
-            capability_calls,
-            pending_capability_transitions,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::runtime_actor::RuntimeActorEffect;
-    use crate::surface;
-
-    use super::{
-        CAPABILITY_COMMIT_MAX_ATTEMPTS, CapabilityCommitRetry, CapabilityControllerTrace,
-        CapabilityReply, PendingSurfaceCapabilityTransition, ResidentSurfaceCapabilityCall,
-        ResidentSurfaceCapabilityWaiter, RuntimeCapabilityController,
-    };
-
-    #[test]
-    fn capability_commit_retry_backs_off_and_stops() {
-        let mut retry = CapabilityCommitRetry::default();
-
-        let delays = (1..CAPABILITY_COMMIT_MAX_ATTEMPTS)
-            .map(|_| retry.register_failure().expect("retry delay"))
-            .collect::<Vec<_>>();
-
-        assert!(delays.windows(2).all(|pair| pair[0] <= pair[1]));
-        assert_eq!(
-            delays.first().copied(),
-            Some(std::time::Duration::from_millis(100))
-        );
-        assert!(retry.register_failure().is_none());
-    }
-
-    #[test]
-    fn capability_controller_trace_equivalence() {
-        let mut controller = RuntimeCapabilityController::<u8, u8>::new();
-        let call_id =
-            surface::SurfaceCapabilityCallId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
-                .unwrap();
-        let second_call_id =
-            surface::SurfaceCapabilityCallId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
-                .unwrap();
-
-        let mut trace = vec![controller.trace()];
-        controller.capability_calls.insert(call_id.clone(), 1);
-        trace.push(controller.trace());
-        controller
-            .pending_capability_transitions
-            .insert(call_id.clone(), 2);
-        trace.push(controller.trace());
-        controller
-            .capability_calls
-            .insert(second_call_id.clone(), 3);
-        controller.pending_capability_transitions.remove(&call_id);
-        trace.push(controller.trace());
-        controller.capability_calls.remove(&call_id);
-        trace.push(controller.trace());
-
-        assert_eq!(
-            trace,
-            vec![
-                CapabilityControllerTrace::new(0, 0),
-                CapabilityControllerTrace::new(1, 0),
-                CapabilityControllerTrace::new(1, 1),
-                CapabilityControllerTrace::new(2, 0),
-                CapabilityControllerTrace::new(1, 0),
-            ]
-        );
-
-        let attachment_id =
-            surface::SurfaceAttachmentId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
-        let revision = surface::CapabilityRevision::try_new(1).unwrap();
-        let (waiter_tx, waiter_rx) = std::sync::mpsc::sync_channel(1);
-        let mut controller = RuntimeCapabilityController::<
-            ResidentSurfaceCapabilityCall,
-            PendingSurfaceCapabilityTransition,
-        >::new();
-        controller.capability_calls.insert(
-            call_id.clone(),
-            ResidentSurfaceCapabilityCall {
-                attachment_id: attachment_id.clone(),
-                capability_revision: revision,
-                write_claimed: false,
-                terminal_cleanup_lease: None,
-                waiter: Some(ResidentSurfaceCapabilityWaiter::ReadTextFile(waiter_tx)),
-            },
-        );
-        let effect = controller.apply_committed_transition(
-            &call_id,
-            Some(RuntimeCapabilityController::<
-                ResidentSurfaceCapabilityCall,
-                PendingSurfaceCapabilityTransition,
-            >::read_waiter_outcome(Ok("settled".to_string()))),
-            false,
-        );
-        match effect {
-            Some(RuntimeActorEffect::ReplyCapability(CapabilityReply::ReadTextFile {
-                reply,
-                result,
-            })) => reply.send(result).unwrap(),
-            _ => panic!("read settlement must return one actor-applied reply effect"),
-        }
-        assert_eq!(waiter_rx.recv().unwrap().unwrap(), "settled");
-        assert!(!controller.capability_calls.contains_key(&call_id));
-
-        let terminal_call_id =
-            surface::SurfaceCapabilityCallId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
-                .unwrap();
-        let (terminal_tx, terminal_rx) = std::sync::mpsc::sync_channel(1);
-        controller.register_call(
-            terminal_call_id.clone(),
-            ResidentSurfaceCapabilityCall {
-                attachment_id: attachment_id.clone(),
-                capability_revision: surface::CapabilityRevision::try_new(2).unwrap(),
-                write_claimed: false,
-                terminal_cleanup_lease: None,
-                waiter: Some(ResidentSurfaceCapabilityWaiter::TerminalCreate(terminal_tx)),
-            },
-        );
-        let effect = controller.apply_committed_transition(
-            &terminal_call_id,
-            Some(
-                super::PendingSurfaceCapabilityWaiterOutcome::TerminalCreated(
-                    "terminal-1".to_string(),
-                ),
-            ),
-            false,
-        );
-        match effect {
-            Some(RuntimeActorEffect::ReplyCapability(CapabilityReply::TerminalCreate {
-                reply,
-                result,
-            })) => reply.send(result).unwrap(),
-            _ => panic!("terminal creation must return one actor-applied reply effect"),
-        }
-        assert_eq!(terminal_rx.recv().unwrap().unwrap(), "terminal-1");
-
-        let cleanup_call_id =
-            surface::SurfaceCapabilityCallId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
-                .unwrap();
-        let (cleanup_tx, cleanup_rx) = std::sync::mpsc::sync_channel(1);
-        controller.register_call(
-            cleanup_call_id.clone(),
-            ResidentSurfaceCapabilityCall {
-                attachment_id: attachment_id.clone(),
-                capability_revision: surface::CapabilityRevision::try_new(3).unwrap(),
-                write_claimed: false,
-                terminal_cleanup_lease: None,
-                waiter: Some(ResidentSurfaceCapabilityWaiter::TerminalCleanup(cleanup_tx)),
-            },
-        );
-        let effect = controller.apply_committed_transition(
-            &cleanup_call_id,
-            Some(super::PendingSurfaceCapabilityWaiterOutcome::TerminalCleanupCompleted),
-            false,
-        );
-        match effect {
-            Some(RuntimeActorEffect::ReplyCapability(CapabilityReply::TerminalCleanup {
-                reply,
-                result,
-            })) => reply.send(result).unwrap(),
-            _ => panic!("terminal cleanup must return one actor-applied reply effect"),
-        }
-        cleanup_rx.recv().unwrap().unwrap();
-
-        controller.capability_calls.insert(
-            second_call_id.clone(),
-            ResidentSurfaceCapabilityCall {
-                attachment_id,
-                capability_revision: surface::CapabilityRevision::try_new(2).unwrap(),
-                write_claimed: true,
-                terminal_cleanup_lease: None,
-                waiter: None,
-            },
-        );
-        assert!(
-            controller
-                .apply_committed_transition(&second_call_id, None, true)
-                .is_none()
-        );
-        assert!(
-            !controller
-                .capability_calls
-                .get(&second_call_id)
-                .unwrap()
-                .write_claimed
-        );
-    }
-}
-
 /// The concrete controller instantiation for resident surface capability
 /// calls; the one alias shared by the runtime host and this module.
 pub(crate) type ResidentCapabilityController =
@@ -1695,4 +1494,205 @@ pub(crate) fn settle_acp_terminal_create_call(
         waiter_result,
         completed_terminal_id: completed_terminal_id,
     })
+}
+
+#[cfg(test)]
+#[derive(Debug, Eq, PartialEq)]
+struct CapabilityControllerTrace {
+    capability_calls: usize,
+    pending_capability_transitions: usize,
+}
+
+#[cfg(test)]
+impl CapabilityControllerTrace {
+    const fn new(capability_calls: usize, pending_capability_transitions: usize) -> Self {
+        Self {
+            capability_calls,
+            pending_capability_transitions,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::runtime_actor::RuntimeActorEffect;
+    use crate::surface;
+
+    use super::{
+        CAPABILITY_COMMIT_MAX_ATTEMPTS, CapabilityCommitRetry, CapabilityControllerTrace,
+        CapabilityReply, PendingSurfaceCapabilityTransition, ResidentSurfaceCapabilityCall,
+        ResidentSurfaceCapabilityWaiter, RuntimeCapabilityController,
+    };
+
+    #[test]
+    fn capability_commit_retry_backs_off_and_stops() {
+        let mut retry = CapabilityCommitRetry::default();
+
+        let delays = (1..CAPABILITY_COMMIT_MAX_ATTEMPTS)
+            .map(|_| retry.register_failure().expect("retry delay"))
+            .collect::<Vec<_>>();
+
+        assert!(delays.windows(2).all(|pair| pair[0] <= pair[1]));
+        assert_eq!(
+            delays.first().copied(),
+            Some(std::time::Duration::from_millis(100))
+        );
+        assert!(retry.register_failure().is_none());
+    }
+
+    #[test]
+    fn capability_controller_trace_equivalence() {
+        let mut controller = RuntimeCapabilityController::<u8, u8>::new();
+        let call_id =
+            surface::SurfaceCapabilityCallId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .unwrap();
+        let second_call_id =
+            surface::SurfaceCapabilityCallId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .unwrap();
+
+        let mut trace = vec![controller.trace()];
+        controller.capability_calls.insert(call_id.clone(), 1);
+        trace.push(controller.trace());
+        controller
+            .pending_capability_transitions
+            .insert(call_id.clone(), 2);
+        trace.push(controller.trace());
+        controller
+            .capability_calls
+            .insert(second_call_id.clone(), 3);
+        controller.pending_capability_transitions.remove(&call_id);
+        trace.push(controller.trace());
+        controller.capability_calls.remove(&call_id);
+        trace.push(controller.trace());
+
+        assert_eq!(
+            trace,
+            vec![
+                CapabilityControllerTrace::new(0, 0),
+                CapabilityControllerTrace::new(1, 0),
+                CapabilityControllerTrace::new(1, 1),
+                CapabilityControllerTrace::new(2, 0),
+                CapabilityControllerTrace::new(1, 0),
+            ]
+        );
+
+        let attachment_id =
+            surface::SurfaceAttachmentId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+        let revision = surface::CapabilityRevision::try_new(1).unwrap();
+        let (waiter_tx, waiter_rx) = std::sync::mpsc::sync_channel(1);
+        let mut controller = RuntimeCapabilityController::<
+            ResidentSurfaceCapabilityCall,
+            PendingSurfaceCapabilityTransition,
+        >::new();
+        controller.capability_calls.insert(
+            call_id.clone(),
+            ResidentSurfaceCapabilityCall {
+                attachment_id: attachment_id.clone(),
+                capability_revision: revision,
+                write_claimed: false,
+                terminal_cleanup_lease: None,
+                waiter: Some(ResidentSurfaceCapabilityWaiter::ReadTextFile(waiter_tx)),
+            },
+        );
+        let effect = controller.apply_committed_transition(
+            &call_id,
+            Some(RuntimeCapabilityController::<
+                ResidentSurfaceCapabilityCall,
+                PendingSurfaceCapabilityTransition,
+            >::read_waiter_outcome(Ok("settled".to_string()))),
+            false,
+        );
+        match effect {
+            Some(RuntimeActorEffect::ReplyCapability(CapabilityReply::ReadTextFile {
+                reply,
+                result,
+            })) => reply.send(result).unwrap(),
+            _ => panic!("read settlement must return one actor-applied reply effect"),
+        }
+        assert_eq!(waiter_rx.recv().unwrap().unwrap(), "settled");
+        assert!(!controller.capability_calls.contains_key(&call_id));
+
+        let terminal_call_id =
+            surface::SurfaceCapabilityCallId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .unwrap();
+        let (terminal_tx, terminal_rx) = std::sync::mpsc::sync_channel(1);
+        controller.register_call(
+            terminal_call_id.clone(),
+            ResidentSurfaceCapabilityCall {
+                attachment_id: attachment_id.clone(),
+                capability_revision: surface::CapabilityRevision::try_new(2).unwrap(),
+                write_claimed: false,
+                terminal_cleanup_lease: None,
+                waiter: Some(ResidentSurfaceCapabilityWaiter::TerminalCreate(terminal_tx)),
+            },
+        );
+        let effect = controller.apply_committed_transition(
+            &terminal_call_id,
+            Some(
+                super::PendingSurfaceCapabilityWaiterOutcome::TerminalCreated(
+                    "terminal-1".to_string(),
+                ),
+            ),
+            false,
+        );
+        match effect {
+            Some(RuntimeActorEffect::ReplyCapability(CapabilityReply::TerminalCreate {
+                reply,
+                result,
+            })) => reply.send(result).unwrap(),
+            _ => panic!("terminal creation must return one actor-applied reply effect"),
+        }
+        assert_eq!(terminal_rx.recv().unwrap().unwrap(), "terminal-1");
+
+        let cleanup_call_id =
+            surface::SurfaceCapabilityCallId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+                .unwrap();
+        let (cleanup_tx, cleanup_rx) = std::sync::mpsc::sync_channel(1);
+        controller.register_call(
+            cleanup_call_id.clone(),
+            ResidentSurfaceCapabilityCall {
+                attachment_id: attachment_id.clone(),
+                capability_revision: surface::CapabilityRevision::try_new(3).unwrap(),
+                write_claimed: false,
+                terminal_cleanup_lease: None,
+                waiter: Some(ResidentSurfaceCapabilityWaiter::TerminalCleanup(cleanup_tx)),
+            },
+        );
+        let effect = controller.apply_committed_transition(
+            &cleanup_call_id,
+            Some(super::PendingSurfaceCapabilityWaiterOutcome::TerminalCleanupCompleted),
+            false,
+        );
+        match effect {
+            Some(RuntimeActorEffect::ReplyCapability(CapabilityReply::TerminalCleanup {
+                reply,
+                result,
+            })) => reply.send(result).unwrap(),
+            _ => panic!("terminal cleanup must return one actor-applied reply effect"),
+        }
+        cleanup_rx.recv().unwrap().unwrap();
+
+        controller.capability_calls.insert(
+            second_call_id.clone(),
+            ResidentSurfaceCapabilityCall {
+                attachment_id,
+                capability_revision: surface::CapabilityRevision::try_new(2).unwrap(),
+                write_claimed: true,
+                terminal_cleanup_lease: None,
+                waiter: None,
+            },
+        );
+        assert!(
+            controller
+                .apply_committed_transition(&second_call_id, None, true)
+                .is_none()
+        );
+        assert!(
+            !controller
+                .capability_calls
+                .get(&second_call_id)
+                .unwrap()
+                .write_claimed
+        );
+    }
 }
