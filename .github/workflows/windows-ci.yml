@@ -103,11 +103,11 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          $listed = (cargo nextest list --workspace --all-targets --locked) -join "`n"
+          $listed = (cargo nextest list --workspace --all-targets --locked --color never) -join "`n"
           foreach ($required in @(
             'orca-platform ',
-            'orca-windows-runner ',
-            'orca-windows-sandbox-setup ',
+            'orca-windows-runner::bin/risso-windows-runner ',
+            'orca-windows-sandbox-setup::bin/risso-windows-sandbox-setup ',
             'orca-windows-sandbox ',
             'sandbox',
             'tests::windows_resolver_accepts_normal_and_verbatim_paths_with_mixed_separators',
@@ -236,11 +236,11 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          $listed = (cargo nextest list --workspace --all-targets --locked) -join "`n"
+          $listed = (cargo nextest list --workspace --all-targets --locked --color never) -join "`n"
           foreach ($required in @(
             'orca-platform ',
-            'orca-windows-runner ',
-            'orca-windows-sandbox-setup ',
+            'orca-windows-runner::bin/risso-windows-runner ',
+            'orca-windows-sandbox-setup::bin/risso-windows-sandbox-setup ',
             'orca-windows-sandbox ',
             'sandbox',
             'shell_session::tests::restricted_windows_pty_session_keeps_terminal_and_resizes',

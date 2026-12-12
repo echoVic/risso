@@ -203,7 +203,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          $listed = (cargo nextest list --workspace --all-targets --locked) -join "`n"
+          $listed = (cargo nextest list --workspace --all-targets --locked --color never) -join "`n"
           foreach ($required in @(
             'system_prompt::tests::prompt_names_powershell_7_as_the_active_shell_dialect',
             'composer_input_actions::windows_input_tests::altgr_char_is_normalized_to_text_input_on_windows_only',
@@ -224,7 +224,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
-          $listed = (cargo nextest list --workspace --all-targets --locked) -join "`n"
+          $listed = (cargo nextest list --workspace --all-targets --locked --color never) -join "`n"
           foreach ($required in @(
             'orca-platform ',
             'orca-windows-sandbox ',

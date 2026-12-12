@@ -471,7 +471,7 @@ test("Windows CI and release dry-runs fail when a named Rust filter matches no t
     assert.doesNotMatch(source, cargoSubstringFilter, `${name} must use nextest for named filters so empty selections fail`);
     assert.match(
       source,
-      /cargo nextest list --workspace --all-targets --locked[\s\S]*?throw "Missing required /,
+      /cargo nextest list --workspace --all-targets --locked --color never[\s\S]*?throw "Missing required /,
       `${name} must run a fail-closed nextest inventory check for required Windows contracts`,
     );
     const selected = source.split(/\r?\n/).filter((line) => line.includes("cargo nextest run") && line.includes("-E 'test("));

@@ -774,7 +774,7 @@ for (const marker of [
   "cargo check --workspace --all-targets --locked",
   "cargo clippy --workspace --all-targets --locked",
   pinnedNextestAction,
-  "cargo nextest list --workspace --all-targets --locked",
+  "cargo nextest list --workspace --all-targets --locked --color never",
   "cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast",
   "cargo build --release --locked",
   "target/release/risso.exe",
@@ -1158,7 +1158,7 @@ for (const gate of [releaseWindowsX64Gate[0], releaseWindowsArm64Gate[0]]) {
     "release Windows behavior gates must fail on every native command error",
   );
   for (const marker of [
-    "cargo nextest list --workspace --all-targets --locked",
+    "cargo nextest list --workspace --all-targets --locked --color never",
     "cargo build -p orca-windows-runner --locked",
     "cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0",
   ]) {
