@@ -45,6 +45,35 @@ const GENERATED_SOURCE_DIRECTORY_NAMES = new Set(["target", "generated", ".gener
 // mutation fixture. Keep the lexical mask reusable while preserving distinct
 // entries for synthetic source overrides used by the self-tests.
 const rustNonCodeMaskCache = new Map();
+const cfgTestMaskCache = new Map();
+const repoFileListCache = new Map();
+const repoSourceDiskCache = new Map();
+const tuiOwnerImportsCache = new Map();
+const unstableSurfaceRefsCache = new Map();
+const legacyInteractionCache = new Map();
+const cfgTestExternalModsCache = new Map();
+const tuiMutationFileCache = new Map();
+const rustCommentStripCache = new Map();
+const rustEnumParseCache = new Map();
+const sourceLinesCache = new Map();
+const fullRepoScanCache = new Map();
+
+function sourceLines(source) {
+  let cached = sourceLinesCache.get(source);
+  if (cached === undefined) {
+    cached = source.split(/\r?\n/);
+    sourceLinesCache.set(source, cached);
+  }
+  return cached;
+}
+
+function memoByFileContent(cache, key, rawSource, compute) {
+  const cached = cache.get(key);
+  if (cached && cached.rawSource === rawSource) return cached.value;
+  const value = compute();
+  cache.set(key, { rawSource, value });
+  return value;
+}
 
 const TABLES = {
   source_fact_columns: "source_facts",
@@ -3008,6 +3037,8 @@ function rustCharLiteralEnd(source, start) {
 }
 
 function stripRustComments(source) {
+  const cached = rustCommentStripCache.get(source);
+  if (cached !== undefined) return cached;
   let output = "";
   let state = "code";
   let blockDepth = 0;
@@ -3061,6 +3092,7 @@ function stripRustComments(source) {
       }
     }
   }
+  rustCommentStripCache.set(source, output);
   return output;
 }
 
@@ -3100,6 +3132,8 @@ function variantName(chunk) {
 }
 
 export function parseRustEnum(source, declaration) {
+  let byDecl = rustEnumParseCache.get(source);
+  if (byDecl?.has(declaration)) return [...byDecl.get(declaration)];
   const uncommented = stripRustComments(source);
   const declarationIndex = uncommented.indexOf(declaration);
   if (declarationIndex < 0) fail(`missing Rust enum declaration ${declaration}`);
@@ -3165,7 +3199,12 @@ export function parseRustEnum(source, declaration) {
       chunk += character;
     }
   }
-  return variants;
+  if (!byDecl) {
+    byDecl = new Map();
+    rustEnumParseCache.set(source, byDecl);
+  }
+  byDecl.set(declaration, variants);
+  return [...variants];
 }
 
 export function parseRuntimeSurfacePublicExports(source) {
@@ -3239,7 +3278,15 @@ export function assertNoProductionRuntimeSurfaceSiblingGlobs(source, moduleName)
 function readRepoSource(repoRoot, relativePath, sourceOverrides) {
   const normalized = relativePath.split(path.sep).join("/");
   if (sourceOverrides?.has(normalized)) return sourceOverrides.get(normalized);
-  return readFileSync(checkedRepoFile(repoRoot, normalized, `${normalized} source`), "utf8");
+  const cacheKey = `${path.resolve(repoRoot)}\0${normalized}`;
+  const cached = repoSourceDiskCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const content = readFileSync(
+    checkedRepoFile(repoRoot, normalized, `${normalized} source`),
+    "utf8",
+  );
+  repoSourceDiskCache.set(cacheKey, content);
+  return content;
 }
 
 function validateSourceReference(repoRoot, reference, label, sourceOverrides) {
@@ -3247,7 +3294,8 @@ function validateSourceReference(repoRoot, reference, label, sourceOverrides) {
   if (!match) fail(`${label} is not a path:line reference: ${reference}`);
   const relativePath = match[1].split(path.sep).join("/");
   checkedRepoFile(repoRoot, relativePath, label);
-  const lines = readRepoSource(repoRoot, relativePath, sourceOverrides).split(/\r?\n/);
+  const rawSource = readRepoSource(repoRoot, relativePath, sourceOverrides);
+  const lines = sourceLines(rawSource);
   const lineCount = lines.length;
   const first = Number(match[2]);
   const last = Number(match[3] ?? match[2]);
@@ -3257,7 +3305,7 @@ function validateSourceReference(repoRoot, reference, label, sourceOverrides) {
   return {
     relativePath,
     snippet: lines.slice(first - 1, last).join("\n"),
-    source: lines.join("\n"),
+    source: rawSource.includes("\r") ? lines.join("\n") : rawSource,
   };
 }
 
@@ -3266,6 +3314,9 @@ function rustSourcePaths(
   sourceRoots,
   { excludedDirectoryNames = new Set() } = {},
 ) {
+  const cacheKey = `${path.resolve(repoRoot)}\0${sourceRoots.join(",")}\0${[...excludedDirectoryNames].sort().join(",")}`;
+  const cached = repoFileListCache.get(cacheKey);
+  if (cached !== undefined) return cached;
   const paths = [];
   const visit = (directory) => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -3279,7 +3330,9 @@ function rustSourcePaths(
     }
   };
   for (const sourceRoot of sourceRoots) visit(path.join(repoRoot, sourceRoot));
-  return paths.sort();
+  paths.sort();
+  repoFileListCache.set(cacheKey, paths);
+  return paths;
 }
 
 function tuiRustSourcePaths(repoRoot) {
@@ -3306,36 +3359,56 @@ const TUI_OWNER_TYPES = [
   "UserAction",
 ];
 
+const TUI_OWNER_TYPE_REF_REGEX = new RegExp(
+  `\\bcrate::types::(${TUI_OWNER_TYPES.join("|")})\\b`,
+  "g",
+);
+const TUI_OWNER_TYPE_NAME_REGEXES = TUI_OWNER_TYPES.map(
+  (typeName) => [typeName, new RegExp(`\\b${typeName}\\b`)],
+);
+
 export function assertNoTuiOwnerTypeImportsFromTypes({ repoRoot, sourceOverrides }) {
+  const fullKey = !sourceOverrides ? `tuiOwner:${path.resolve(repoRoot)}` : null;
+  if (fullKey && fullRepoScanCache.has(fullKey)) return;
   const violations = [];
   for (const relativePath of tuiRustSourcePaths(repoRoot)) {
-    const source = maskRustNonCode(readRepoSource(repoRoot, relativePath, sourceOverrides));
-    for (const declaration of rustUseDeclarations(source)) {
-      const importPath = declaration.path;
-      if (!/^crate::types(?:::|$)/.test(importPath)) continue;
-      const importedOwners = TUI_OWNER_TYPES.filter((typeName) =>
-        new RegExp(`\\b${typeName}\\b`).test(importPath),
-      );
-      if (importPath.includes("*") || importedOwners.length > 0) {
-        const line = source.slice(0, declaration.start).split("\n").length;
-        const detail = importPath.includes("*")
-          ? "wildcard owner import"
-          : importedOwners.join(", ");
-        violations.push(`${relativePath}:${line} imports ${detail} from crate::types`);
-      }
-    }
-    for (const match of source.matchAll(
-      new RegExp(`\\bcrate::types::(${TUI_OWNER_TYPES.join("|")})\\b`, "g"),
-    )) {
-      const line = source.slice(0, match.index).split("\n").length;
-      violations.push(`${relativePath}:${line} references ${match[0]}`);
-    }
+    const rawSource = readRepoSource(repoRoot, relativePath, sourceOverrides);
+    const fileViolations = memoByFileContent(
+      tuiOwnerImportsCache,
+      relativePath,
+      rawSource,
+      () => {
+        const hits = [];
+        const source = maskRustNonCode(rawSource);
+        for (const declaration of rustUseDeclarations(source)) {
+          const importPath = declaration.path;
+          if (!/^crate::types(?:::|$)/.test(importPath)) continue;
+          const importedOwners = TUI_OWNER_TYPE_NAME_REGEXES
+            .filter(([, pattern]) => pattern.test(importPath))
+            .map(([typeName]) => typeName);
+          if (importPath.includes("*") || importedOwners.length > 0) {
+            const line = source.slice(0, declaration.start).split("\n").length;
+            const detail = importPath.includes("*")
+              ? "wildcard owner import"
+              : importedOwners.join(", ");
+            hits.push(`${relativePath}:${line} imports ${detail} from crate::types`);
+          }
+        }
+        for (const match of source.matchAll(TUI_OWNER_TYPE_REF_REGEX)) {
+          const line = source.slice(0, match.index).split("\n").length;
+          hits.push(`${relativePath}:${line} references ${match[0]}`);
+        }
+        return hits;
+      },
+    );
+    violations.push(...fileViolations);
   }
   if (violations.length > 0) {
     fail(
       `TUI owner types must be imported from their owner modules, not crate::types:\n${violations.join("\n")}`,
     );
   }
+  if (fullKey) fullRepoScanCache.set(fullKey, true);
 }
 
 export function unstableSurfaceReferenceLines(source) {
@@ -3348,17 +3421,25 @@ export function unstableSurfaceReferenceLines(source) {
 }
 
 function validateNoUnstableSurfaceReferences(repoRoot, sourceOverrides) {
+  const fullKey = !sourceOverrides ? `unstable:${path.resolve(repoRoot)}` : null;
+  if (fullKey && fullRepoScanCache.has(fullKey)) return;
   const references = [];
   for (const relativePath of rustSourcePaths(repoRoot, UNSTABLE_SURFACE_SOURCE_ROOTS)) {
-    for (const line of unstableSurfaceReferenceLines(
-      readRepoSource(repoRoot, relativePath, sourceOverrides),
-    )) {
+    const rawSource = readRepoSource(repoRoot, relativePath, sourceOverrides);
+    const lines = memoByFileContent(
+      unstableSurfaceRefsCache,
+      relativePath,
+      rawSource,
+      () => unstableSurfaceReferenceLines(rawSource),
+    );
+    for (const line of lines) {
       references.push(`${relativePath}:${line}`);
     }
   }
   if (references.length > 0) {
     fail(`unstable_surface references must be removed:\n${references.join("\n")}`);
   }
+  if (fullKey) fullRepoScanCache.set(fullKey, true);
 }
 
 function checkedLegacyInteractionSourcePath(relativePath) {
@@ -3380,6 +3461,10 @@ function checkedLegacyInteractionSourcePath(relativePath) {
 // - Input: a repository root plus an explicit checked-in Rust source scope.
 // - Output: returns no violations, or throws with every legacy symbol file/line violation.
 // - Scope: never traverses build/generated directories or Flux design artifacts.
+const LEGACY_INTERACTION_PATTERNS = LEGACY_INTERACTION_SYMBOLS.map(
+  (symbol) => [symbol, new RegExp(`\\b${symbol}\\b`, "g")],
+);
+
 export function validateNoLegacyInteractionSymbols({
   repoRoot,
   sourceRoots = LEGACY_INTERACTION_SOURCE_ROOTS,
@@ -3408,14 +3493,23 @@ export function validateNoLegacyInteractionSymbols({
   ).map(checkedLegacyInteractionSourcePath);
   const violations = [];
   for (const relativePath of paths) {
-    const source = readRepoSource(repoRoot, relativePath, sourceOverrides);
-    for (const symbol of LEGACY_INTERACTION_SYMBOLS) {
-      const pattern = new RegExp(`\\b${symbol}\\b`, "g");
-      for (const match of source.matchAll(pattern)) {
-        const line = source.slice(0, match.index).split("\n").length;
-        violations.push(`${relativePath}:${line}: ${symbol}`);
-      }
-    }
+    const rawSource = readRepoSource(repoRoot, relativePath, sourceOverrides);
+    const fileViolations = memoByFileContent(
+      legacyInteractionCache,
+      relativePath,
+      rawSource,
+      () => {
+        const hits = [];
+        for (const [symbol, pattern] of LEGACY_INTERACTION_PATTERNS) {
+          for (const match of rawSource.matchAll(pattern)) {
+            const line = rawSource.slice(0, match.index).split("\n").length;
+            hits.push(`${relativePath}:${line}: ${symbol}`);
+          }
+        }
+        return hits;
+      },
+    );
+    violations.push(...fileViolations);
   }
   if (violations.length > 0) {
     fail(`legacy interaction symbols must be removed:\n${violations.join("\n")}`);
@@ -3616,45 +3710,58 @@ function cfgTestExternalModulePaths(repoRoot, sourcePaths, sourceOverrides) {
   const excluded = new Set();
   const available = new Set(sourcePaths);
   for (const relativePath of sourcePaths) {
-    const source = stripRustComments(readRepoSource(repoRoot, relativePath, sourceOverrides));
-    const code = maskRustNonCode(source);
-    for (const attribute of cfgAttributes(source)) {
-      if (!cfgPredicateImpliesTest(attribute.predicate)) continue;
-      const declaration = code
-        .slice(attribute.end)
-        .match(
-          /^\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z][A-Za-z0-9_]*)\s*;/,
-        );
-      if (!declaration) continue;
-      const declarationSource = source.slice(
-        attribute.end,
-        attribute.end + declaration.index + declaration[0].length,
-      );
-      const explicitPath = declarationSource.match(/#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]/)?.[1];
-      const moduleName = declaration[1];
-      const inlineDirectory = inlineModuleDirectoryAt(
-        source,
-        code,
-        relativePath,
-        attribute.start,
-      );
-      const implicitDirectory =
-        inlineDirectory ?? rustFileModuleDirectory(relativePath);
-      const explicitDirectory =
-        inlineDirectory ?? path.posix.dirname(relativePath);
-      const fileCandidate = path.posix.normalize(
-        path.posix.join(
-          explicitPath === undefined ? implicitDirectory : explicitDirectory,
-          explicitPath ?? `${moduleName}.rs`,
-        ),
-      );
-      const directoryCandidate = path.posix.join(
-        implicitDirectory,
-        moduleName,
-        "mod.rs",
-      );
+    const rawSource = readRepoSource(repoRoot, relativePath, sourceOverrides);
+    const candidates = memoByFileContent(
+      cfgTestExternalModsCache,
+      relativePath,
+      rawSource,
+      () => {
+        const entries = [];
+        const source = stripRustComments(rawSource);
+        const code = maskRustNonCode(source);
+        for (const attribute of cfgAttributes(source)) {
+          if (!cfgPredicateImpliesTest(attribute.predicate)) continue;
+          const declaration = code
+            .slice(attribute.end)
+            .match(
+              /^\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([A-Za-z][A-Za-z0-9_]*)\s*;/,
+            );
+          if (!declaration) continue;
+          const declarationSource = source.slice(
+            attribute.end,
+            attribute.end + declaration.index + declaration[0].length,
+          );
+          const explicitPath = declarationSource.match(/#\s*\[\s*path\s*=\s*"([^"]+)"\s*\]/)?.[1];
+          const moduleName = declaration[1];
+          const inlineDirectory = inlineModuleDirectoryAt(
+            source,
+            code,
+            relativePath,
+            attribute.start,
+          );
+          const implicitDirectory =
+            inlineDirectory ?? rustFileModuleDirectory(relativePath);
+          const explicitDirectory =
+            inlineDirectory ?? path.posix.dirname(relativePath);
+          const fileCandidate = path.posix.normalize(
+            path.posix.join(
+              explicitPath === undefined ? implicitDirectory : explicitDirectory,
+              explicitPath ?? `${moduleName}.rs`,
+            ),
+          );
+          const directoryCandidate = path.posix.join(
+            implicitDirectory,
+            moduleName,
+            "mod.rs",
+          );
+          entries.push([fileCandidate, explicitPath === undefined ? directoryCandidate : null]);
+        }
+        return entries;
+      },
+    );
+    for (const [fileCandidate, directoryCandidate] of candidates) {
       if (available.has(fileCandidate)) excluded.add(fileCandidate);
-      else if (explicitPath === undefined && available.has(directoryCandidate)) {
+      else if (directoryCandidate !== null && available.has(directoryCandidate)) {
         excluded.add(directoryCandidate);
       }
     }
@@ -3817,6 +3924,8 @@ function skipRustAttributes(source, start) {
 }
 
 function maskCfgTestItems(source) {
+  const cached = cfgTestMaskCache.get(source);
+  if (cached !== undefined) return cached;
   const code = maskRustNonCode(source);
   const ranges = [];
   for (const attribute of cfgAttributes(source)) {
@@ -3830,14 +3939,19 @@ function maskCfgTestItems(source) {
     if (bodyStart === undefined) continue;
     ranges.push([attribute.start, matchingBraceEnd(code, bodyStart)]);
   }
-  if (ranges.length === 0) return code;
+  if (ranges.length === 0) {
+    cfgTestMaskCache.set(source, code);
+    return code;
+  }
   const characters = code.split("");
   for (const [start, end] of ranges) {
     for (let index = start; index < end; index += 1) {
       characters[index] = lineEndingOrBlank(characters[index]);
     }
   }
-  return characters.join("");
+  const result = characters.join("");
+  cfgTestMaskCache.set(source, result);
+  return result;
 }
 
 function rustUseDeclarations(source) {
@@ -4339,129 +4453,117 @@ function isFunctionDeclaration(source, callIndex) {
   return /\bfn\s*$/.test(source.slice(Math.max(0, callIndex - 32), callIndex));
 }
 
-function scanTuiMutationSurface({ repoRoot, sourceOverrides, sourcePaths: suppliedSourcePaths }) {
-  const sites = new Map();
-  const harmlessSameNameSites = new Map();
-  const harmlessSameNameFunctionHashes = new Map();
-  const harmlessAssociatedSites = new Map();
-  const harmlessAssociatedFunctionHashes = new Map();
-  const unresolvedUserActionSendSites = new Map();
-  const unresolvedUserActionSendFunctionHashes = new Map();
-  const sourcePaths = suppliedSourcePaths ?? tuiRustSourcePaths(repoRoot);
-  const cfgTestModules = cfgTestExternalModulePaths(repoRoot, sourcePaths, sourceOverrides);
-  for (const relativePath of sourcePaths) {
-    if (cfgTestModules.has(relativePath)) continue;
-    const source = maskCfgTestItems(
-      readRepoSource(repoRoot, relativePath, sourceOverrides),
-    );
-    const typeAliases = associatedTypeAliases(source);
-    const associatedSource = maskRustUseDeclarations(source);
-    const recordSite = (functionName, api) => {
-      const key = `${relativePath}:${functionName}:${api}`;
-      sites.set(key, (sites.get(key) ?? 0) + 1);
-    };
-    scanAuthorityFunctionAliasFlow(
-      source,
-      authorityFunctionImportAliases(source),
-      recordSite,
-      relativePath,
-    );
-    for (const [api, patterns] of TUI_RUNTIME_MUTATION_APIS) {
-      for (const pattern of patterns) {
-        for (const match of source.matchAll(pattern)) {
-          if (isFunctionDeclaration(source, match.index)) continue;
-          recordSite(containingFunction(source, match.index, relativePath).name, api);
-        }
+const TUI_ASSOCIATED_METHOD_NAMES = [...TUI_RUNTIME_ASSOCIATED_METHODS.keys()]
+  .sort((left, right) => right.length - left.length)
+  .join("|");
+const TUI_ASSOCIATED_ITEM_REGEX = new RegExp(
+  `(?<![A-Za-z0-9_])((?:[A-Za-z][A-Za-z0-9_]*\\s*::\\s*)+|<[^;{}()]+>\\s*::\\s*)(${TUI_ASSOCIATED_METHOD_NAMES})\\b`,
+  "g",
+);
+const TUI_RECEIVER_METHOD_NAMES = [...TUI_RUNTIME_RECEIVER_METHODS.keys()]
+  .sort((left, right) => right.length - left.length)
+  .join("|");
+const TUI_RECEIVER_CALL_REGEX = new RegExp(`\\.\\s*(${TUI_RECEIVER_METHOD_NAMES})\\s*\\(`, "g");
+
+function scanSingleTuiMutationFile(relativePath, rawSource) {
+  const sites = [];
+  const harmlessSameNameSites = [];
+  const harmlessSameNameFunctionHashes = [];
+  const harmlessAssociatedSites = [];
+  const harmlessAssociatedFunctionHashes = [];
+  const unresolvedUserActionSendSites = [];
+  const unresolvedUserActionSendFunctionHashes = [];
+  const source = maskCfgTestItems(rawSource);
+  const typeAliases = associatedTypeAliases(source);
+  const associatedSource = maskRustUseDeclarations(source);
+  const recordSite = (functionName, api) => {
+    sites.push(`${relativePath}:${functionName}:${api}`);
+  };
+  scanAuthorityFunctionAliasFlow(
+    source,
+    authorityFunctionImportAliases(source),
+    recordSite,
+    relativePath,
+  );
+  for (const [api, patterns] of TUI_RUNTIME_MUTATION_APIS) {
+    for (const pattern of patterns) {
+      for (const match of source.matchAll(pattern)) {
+        if (isFunctionDeclaration(source, match.index)) continue;
+        recordSite(containingFunction(source, match.index, relativePath).name, api);
       }
     }
-    const associatedMethodNames = [...TUI_RUNTIME_ASSOCIATED_METHODS.keys()]
-      .sort((left, right) => right.length - left.length)
-      .join("|");
-    const associatedItem = new RegExp(
-      `(?<![A-Za-z0-9_])((?:[A-Za-z][A-Za-z0-9_]*\\s*::\\s*)+|<[^;{}()]+>\\s*::\\s*)(${associatedMethodNames})\\b`,
-      "g",
-    );
-    for (const match of associatedSource.matchAll(associatedItem)) {
-      const qualifier = match[1].replace(/\s*::\s*$/, "").trim();
-      const families = associatedQualifierFamilies(qualifier, typeAliases);
-      const functionInfo = containingFunction(source, match.index, relativePath);
-      let classified = false;
-      for (const [family, api] of TUI_RUNTIME_ASSOCIATED_METHODS.get(match[2])) {
-        if (family === "*" || families.has(family)) {
-          recordSite(functionInfo.name, api);
-          classified = true;
-        }
-      }
-      if (!classified) {
-        const item = `${qualifier.replace(/\s/g, "")}::${match[2]}`;
-        const key = `${relativePath}:${functionInfo.name}:${item}`;
-        harmlessAssociatedSites.set(key, (harmlessAssociatedSites.get(key) ?? 0) + 1);
-        harmlessAssociatedFunctionHashes.set(
-          `${relativePath}:${functionInfo.name}`,
-          canonicalSourceSha256(
-            source.slice(functionInfo.declarationStart, functionInfo.bodyEnd),
-          ),
-        );
-      }
-    }
-    const actionAliases = userActionAliases(source);
-    // `try_send` routes a UserAction just as `send` does. Only a `try_send`
-    // whose argument is plainly a UserAction is recorded; one the scan can't
-    // resolve (a dispatcher forwarding queued actions) stays out, as before.
-    for (const match of source.matchAll(/\.\s*(try_)?send\s*\(/g)) {
-      const receiver = receiverExpressionBefore(source, match.index);
-      const functionInfo = containingFunction(source, match.index, relativePath);
-      const flow = simpleFlowVariables(source, functionInfo, match.index, actionAliases);
-      const openParenthesis = match.index + match[0].lastIndexOf("(");
-      const argument = firstCallArgument(source, openParenthesis);
-      if (userActionExpressionState(argument, flow.variables, actionAliases)) {
-        recordSite(functionInfo.name, "user_action.route");
-      } else if (!match[1] && possibleUserActionSender(receiver, flow.userActionSenders)) {
-        const key = `${relativePath}:${functionInfo.name}:${receiver.replace(/\s/g, "")}.send`;
-        unresolvedUserActionSendSites.set(
-          key,
-          (unresolvedUserActionSendSites.get(key) ?? 0) + 1,
-        );
-        unresolvedUserActionSendFunctionHashes.set(
-          `${relativePath}:${functionInfo.name}`,
-          canonicalSourceSha256(
-            source.slice(functionInfo.declarationStart, functionInfo.bodyEnd),
-          ),
-        );
-      }
-    }
-    const methodNames = [...TUI_RUNTIME_RECEIVER_METHODS.keys()]
-      .sort((left, right) => right.length - left.length)
-      .join("|");
-    const receiverCall = new RegExp(`\\.\\s*(${methodNames})\\s*\\(`, "g");
-    for (const match of source.matchAll(receiverCall)) {
-      const receiver = receiverExpressionBefore(source, match.index);
-      const { families, functionName, functionSha256 } = receiverFamiliesAtCall(
-        source,
-        match.index,
-        receiver,
-        relativePath,
-      );
-      let classified = false;
-      for (const [family, api] of TUI_RUNTIME_RECEIVER_METHODS.get(match[1])) {
-        if (families.has(family)) {
-          recordSite(functionName, api);
-          classified = true;
-        }
-      }
-      const callText = source.slice(match.index, source.indexOf(")", match.index) + 1);
-      if (match[1] === "interrupt" && /\.\s*interrupt\s*\(\s*\)/.test(callText)) {
+  }
+  for (const match of associatedSource.matchAll(TUI_ASSOCIATED_ITEM_REGEX)) {
+    const qualifier = match[1].replace(/\s*::\s*$/, "").trim();
+    const families = associatedQualifierFamilies(qualifier, typeAliases);
+    const functionInfo = containingFunction(source, match.index, relativePath);
+    let classified = false;
+    for (const [family, api] of TUI_RUNTIME_ASSOCIATED_METHODS.get(match[2])) {
+      if (family === "*" || families.has(family)) {
+        recordSite(functionInfo.name, api);
         classified = true;
       }
-      if (!classified) {
-        const receiverMethod = `${receiver.replace(/\s/g, "")}.${match[1]}`;
-        const key = `${relativePath}:${functionName}:${receiverMethod}`;
-        harmlessSameNameSites.set(key, (harmlessSameNameSites.get(key) ?? 0) + 1);
-        harmlessSameNameFunctionHashes.set(
-          `${relativePath}:${functionName}`,
-          functionSha256,
-        );
+    }
+    if (!classified) {
+      const item = `${qualifier.replace(/\s/g, "")}::${match[2]}`;
+      harmlessAssociatedSites.push(`${relativePath}:${functionInfo.name}:${item}`);
+      harmlessAssociatedFunctionHashes.push([
+        `${relativePath}:${functionInfo.name}`,
+        canonicalSourceSha256(
+          source.slice(functionInfo.declarationStart, functionInfo.bodyEnd),
+        ),
+      ]);
+    }
+  }
+  const actionAliases = userActionAliases(source);
+  // `try_send` routes a UserAction just as `send` does. Only a `try_send`
+  // whose argument is plainly a UserAction is recorded; one the scan can't
+  // resolve (a dispatcher forwarding queued actions) stays out, as before.
+  for (const match of source.matchAll(/\.\s*(try_)?send\s*\(/g)) {
+    const receiver = receiverExpressionBefore(source, match.index);
+    const functionInfo = containingFunction(source, match.index, relativePath);
+    const flow = simpleFlowVariables(source, functionInfo, match.index, actionAliases);
+    const openParenthesis = match.index + match[0].lastIndexOf("(");
+    const argument = firstCallArgument(source, openParenthesis);
+    if (userActionExpressionState(argument, flow.variables, actionAliases)) {
+      recordSite(functionInfo.name, "user_action.route");
+    } else if (!match[1] && possibleUserActionSender(receiver, flow.userActionSenders)) {
+      const key = `${relativePath}:${functionInfo.name}:${receiver.replace(/\s/g, "")}.send`;
+      unresolvedUserActionSendSites.push(key);
+      unresolvedUserActionSendFunctionHashes.push([
+        `${relativePath}:${functionInfo.name}`,
+        canonicalSourceSha256(
+          source.slice(functionInfo.declarationStart, functionInfo.bodyEnd),
+        ),
+      ]);
+    }
+  }
+  for (const match of source.matchAll(TUI_RECEIVER_CALL_REGEX)) {
+    const receiver = receiverExpressionBefore(source, match.index);
+    const { families, functionName, functionSha256 } = receiverFamiliesAtCall(
+      source,
+      match.index,
+      receiver,
+      relativePath,
+    );
+    let classified = false;
+    for (const [family, api] of TUI_RUNTIME_RECEIVER_METHODS.get(match[1])) {
+      if (families.has(family)) {
+        recordSite(functionName, api);
+        classified = true;
       }
+    }
+    const callText = source.slice(match.index, source.indexOf(")", match.index) + 1);
+    if (match[1] === "interrupt" && /\.\s*interrupt\s*\(\s*\)/.test(callText)) {
+      classified = true;
+    }
+    if (!classified) {
+      const receiverMethod = `${receiver.replace(/\s/g, "")}.${match[1]}`;
+      harmlessSameNameSites.push(`${relativePath}:${functionName}:${receiverMethod}`);
+      harmlessSameNameFunctionHashes.push([
+        `${relativePath}:${functionName}`,
+        functionSha256,
+      ]);
     }
   }
   return {
@@ -4473,6 +4575,65 @@ function scanTuiMutationSurface({ repoRoot, sourceOverrides, sourcePaths: suppli
     unresolvedUserActionSendSites,
     unresolvedUserActionSendFunctionHashes,
   };
+}
+
+function scanTuiMutationSurface({ repoRoot, sourceOverrides, sourcePaths: suppliedSourcePaths }) {
+  const fullKey =
+    !sourceOverrides && !suppliedSourcePaths
+      ? `tuiMutation:${path.resolve(repoRoot)}`
+      : null;
+  if (fullKey && fullRepoScanCache.has(fullKey)) return fullRepoScanCache.get(fullKey);
+  const sites = new Map();
+  const harmlessSameNameSites = new Map();
+  const harmlessSameNameFunctionHashes = new Map();
+  const harmlessAssociatedSites = new Map();
+  const harmlessAssociatedFunctionHashes = new Map();
+  const unresolvedUserActionSendSites = new Map();
+  const unresolvedUserActionSendFunctionHashes = new Map();
+  const sourcePaths = suppliedSourcePaths ?? tuiRustSourcePaths(repoRoot);
+  const cfgTestModules = cfgTestExternalModulePaths(repoRoot, sourcePaths, sourceOverrides);
+  for (const relativePath of sourcePaths) {
+    if (cfgTestModules.has(relativePath)) continue;
+    const rawSource = readRepoSource(repoRoot, relativePath, sourceOverrides);
+    const fileResult = memoByFileContent(
+      tuiMutationFileCache,
+      relativePath,
+      rawSource,
+      () => scanSingleTuiMutationFile(relativePath, rawSource),
+    );
+    for (const key of fileResult.sites) {
+      sites.set(key, (sites.get(key) ?? 0) + 1);
+    }
+    for (const key of fileResult.harmlessSameNameSites) {
+      harmlessSameNameSites.set(key, (harmlessSameNameSites.get(key) ?? 0) + 1);
+    }
+    for (const [k, v] of fileResult.harmlessSameNameFunctionHashes) {
+      harmlessSameNameFunctionHashes.set(k, v);
+    }
+    for (const key of fileResult.harmlessAssociatedSites) {
+      harmlessAssociatedSites.set(key, (harmlessAssociatedSites.get(key) ?? 0) + 1);
+    }
+    for (const [k, v] of fileResult.harmlessAssociatedFunctionHashes) {
+      harmlessAssociatedFunctionHashes.set(k, v);
+    }
+    for (const key of fileResult.unresolvedUserActionSendSites) {
+      unresolvedUserActionSendSites.set(key, (unresolvedUserActionSendSites.get(key) ?? 0) + 1);
+    }
+    for (const [k, v] of fileResult.unresolvedUserActionSendFunctionHashes) {
+      unresolvedUserActionSendFunctionHashes.set(k, v);
+    }
+  }
+  const result = {
+    sites,
+    harmlessSameNameSites,
+    harmlessSameNameFunctionHashes,
+    harmlessAssociatedSites,
+    harmlessAssociatedFunctionHashes,
+    unresolvedUserActionSendSites,
+    unresolvedUserActionSendFunctionHashes,
+  };
+  if (fullKey) fullRepoScanCache.set(fullKey, result);
+  return result;
 }
 
 export function scanTuiMutationEntrypoints(options) {
@@ -4720,8 +4881,8 @@ export function validateCurrentInventories(manifest, { repoRoot, sourceOverrides
     }
   }
   for (const [id, sourcePath, sourceLine] of manifest.non_event_sources) {
-    const absolute = checkedRepoFile(repoRoot, sourcePath, `${id} source`);
-    const lineCount = readFileSync(absolute, "utf8").split(/\r?\n/).length;
+    const rawSource = readRepoSource(repoRoot, sourcePath, sourceOverrides);
+    const lineCount = rawSource.split(/\r?\n/).length;
     if (!Number.isInteger(sourceLine) || sourceLine < 1 || sourceLine > lineCount) {
       fail(`${id} source line ${sourceLine} has drifted`);
     }
@@ -4730,7 +4891,7 @@ export function validateCurrentInventories(manifest, { repoRoot, sourceOverrides
       if (sourcePath !== reviewed.relativePath) {
         fail(`${id} source path has drifted: ${sourcePath}`);
       }
-      const source = maskCfgTestItems(readRepoSource(repoRoot, sourcePath, sourceOverrides));
+      const source = maskCfgTestItems(rawSource);
       if (!reviewed.anchor.test(source)) {
         fail(`${id} source does not contain its reviewed production anchor: ${sourcePath}`);
       }
