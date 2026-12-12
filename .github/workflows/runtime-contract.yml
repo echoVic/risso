@@ -69,9 +69,9 @@ permissions:
   contents: read
 
 jobs:
-  linux-full:
+  linux-checks:
     runs-on: ubuntu-22.04
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
         with:
@@ -127,16 +127,54 @@ jobs:
               scripts/release/test-real-api-acp-surface.mjs \
               scripts/release/test-real-api-server-approval-recovery.mjs \
               scripts/release/test-real-api-tui-approval-recovery.mjs scripts/release/test-stage-npm.mjs
-      - name: Run TUI PTY contract gate
-        env:
-          RUST_BACKTRACE: "1"
-        run: cargo nextest run --test tui_pty_contract --locked --profile ci-serial --retries 0
-      - name: Run workspace gate
+      - name: Run clippy and leaf crate tests
         env:
           RUST_BACKTRACE: "1"
         run: |
           cargo clippy --workspace --all-targets --locked -j 2
-          cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0
+          cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0 -E 'not (package(=orca-runtime) | package(=orca-tui) | package(=orca-agent))'
+      - name: Check that tests left both default homes alone
+        if: ${{ always() }}
+        run: |
+          marker="$RUNNER_TEMP/orca-home-marker"
+          if [ ! -f "$marker" ]; then
+            echo "Missing test home marker at $marker" >&2
+            exit 1
+          fi
+          leaked=0
+          for dir in "$HOME/.orca" "$HOME/.risso"; do
+            if [ -e "$dir" ] && [ -n "$(find "$dir" -newer "$marker" -print -quit)" ]; then
+              echo "tests wrote to $dir:"
+              find "$dir" -newer "$marker" | sed -n '1,50p'
+              leaked=1
+            fi
+          done
+          if [ "$leaked" -ne 0 ]; then
+            exit 1
+          fi
+
+  linux-runtime:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@4dc1969decfa71b34f25aa7f3dd4656654d9ad1e # nextest
+      - uses: Swatinem/rust-cache@v2
+      - name: Install test runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep bubblewrap
+      - name: Mark the start of the test steps
+        run: touch "$RUNNER_TEMP/orca-home-marker"
+      - name: Run orca-runtime suite
+        env:
+          RUST_BACKTRACE: "1"
+        run: |
+          cargo nextest run -p orca-runtime --all-targets --locked --profile ci --no-fail-fast --retries 0
           cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 --test-threads=1 -E 'test(=runtime_surface::commit::tests::generation_stop_terminal_mapping_preserves_not_started_reasons)'
           cargo nextest run -p orca-runtime --lib --locked --no-tests=fail --retries 0 --test-threads=1 -E 'test(=runtime_host::tests::surface_goal_terminal_checkpoint_failure_recovers_exact_verified_batch)'
       - name: Check that tests left both default homes alone
@@ -158,3 +196,55 @@ jobs:
           if [ "$leaked" -ne 0 ]; then
             exit 1
           fi
+
+  linux-tui-and-root:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@4dc1969decfa71b34f25aa7f3dd4656654d9ad1e # nextest
+      - uses: Swatinem/rust-cache@v2
+      - name: Install test runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep bubblewrap tmux
+      - name: Mark the start of the test steps
+        run: touch "$RUNNER_TEMP/orca-home-marker"
+      - name: Run TUI PTY contract gate
+        env:
+          RUST_BACKTRACE: "1"
+        run: cargo nextest run --test tui_pty_contract --locked --profile ci-serial --retries 0
+      - name: Run orca-tui and root contract suites
+        env:
+          RUST_BACKTRACE: "1"
+        run: cargo nextest run -p orca-tui -p orca-agent --all-targets --locked --profile ci --no-fail-fast --retries 0
+      - name: Check that tests left both default homes alone
+        if: ${{ always() }}
+        run: |
+          marker="$RUNNER_TEMP/orca-home-marker"
+          if [ ! -f "$marker" ]; then
+            echo "Missing test home marker at $marker" >&2
+            exit 1
+          fi
+          leaked=0
+          for dir in "$HOME/.orca" "$HOME/.risso"; do
+            if [ -e "$dir" ] && [ -n "$(find "$dir" -newer "$marker" -print -quit)" ]; then
+              echo "tests wrote to $dir:"
+              find "$dir" -newer "$marker" | sed -n '1,50p'
+              leaked=1
+            fi
+          done
+          if [ "$leaked" -ne 0 ]; then
+            exit 1
+          fi
+
+  linux-full:
+    needs: [linux-checks, linux-runtime, linux-tui-and-root]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: All Linux CI shards passed
+        run: echo "All Linux CI shards passed."

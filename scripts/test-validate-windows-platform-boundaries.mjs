@@ -739,16 +739,22 @@ for (const trigger of [linuxPullRequest[1], linuxPush[1]]) {
 }
 for (const marker of [
   "name: Linux",
+  "  linux-checks:",
+  "  linux-runtime:",
+  "  linux-tui-and-root:",
   "  linux-full:",
+  "needs: [linux-checks, linux-runtime, linux-tui-and-root]",
   "runs-on: ubuntu-22.04",
-  "timeout-minutes: 90",
+  "timeout-minutes: 45",
   pinnedNextestAction,
   "sudo apt-get install -y ripgrep bubblewrap",
   "python3 -m unittest discover -s terminal_bench -p 'test_*.py' -v",
   "node scripts/test-repository-hygiene.mjs",
   "cargo nextest run --test tui_pty_contract --locked --profile ci-serial",
   "cargo clippy --workspace --all-targets --locked",
-  "cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast",
+  "not (package(=orca-runtime) | package(=orca-tui) | package(=orca-agent))",
+  "-p orca-runtime --all-targets --locked --profile ci --no-fail-fast",
+  "-p orca-tui -p orca-agent --all-targets --locked --profile ci --no-fail-fast",
   "generation_stop_terminal_mapping_preserves_not_started_reasons",
   "surface_goal_terminal_checkpoint_failure_recovers_exact_verified_batch",
 ]) {
@@ -783,13 +789,39 @@ for (const marker of [
 ]) {
   assert.ok(workflow.includes(marker), `Windows CI workflow must contain ${marker}`);
 }
-const windowsX64Job = workflow.match(/  native-x64:\n([\s\S]*?)\n  native-arm64:/);
-assert.ok(windowsX64Job, "Windows CI must define a native x64 job");
-const windowsArm64Job = workflow.match(/  native-arm64:\n([\s\S]*)$/);
-assert.ok(windowsArm64Job, "Windows CI must define a native ARM64 job");
-for (const [job, label] of [
-  [windowsX64Job[1], "x64"],
-  [windowsArm64Job[1], "ARM64"],
+const windowsX64ChecksJob = workflow.match(
+  /  native-x64-checks:\n([\s\S]*?)\n  native-x64-suite:/,
+);
+assert.ok(windowsX64ChecksJob, "Windows CI must define a native x64 checks shard");
+const windowsX64SuiteJob = workflow.match(
+  /  native-x64-suite:\n([\s\S]*?)\n  native-x64:/,
+);
+assert.ok(windowsX64SuiteJob, "Windows CI must define a native x64 suite shard");
+const windowsX64Gate = workflow.match(
+  /  native-x64:\n([\s\S]*?)\n  native-arm64-checks:/,
+);
+assert.ok(
+  windowsX64Gate?.[1].includes("needs: [native-x64-checks, native-x64-suite]"),
+  "Windows CI must aggregate x64 shards behind native-x64",
+);
+const windowsArm64ChecksJob = workflow.match(
+  /  native-arm64-checks:\n([\s\S]*?)\n  native-arm64-suite:/,
+);
+assert.ok(windowsArm64ChecksJob, "Windows CI must define a native ARM64 checks shard");
+const windowsArm64SuiteJob = workflow.match(
+  /  native-arm64-suite:\n([\s\S]*?)\n  native-arm64:/,
+);
+assert.ok(windowsArm64SuiteJob, "Windows CI must define a native ARM64 suite shard");
+const windowsArm64Gate = workflow.match(/  native-arm64:\n([\s\S]*)$/);
+assert.ok(
+  windowsArm64Gate?.[1].includes("needs: [native-arm64-checks, native-arm64-suite]"),
+  "Windows CI must aggregate ARM64 shards behind native-arm64",
+);
+const windowsX64Job = [null, `${windowsX64ChecksJob[1]}\n${windowsX64SuiteJob[1]}`];
+const windowsArm64Job = [null, `${windowsArm64ChecksJob[1]}\n${windowsArm64SuiteJob[1]}`];
+for (const [checksJob, suiteJob, label] of [
+  [windowsX64ChecksJob[1], windowsX64SuiteJob[1], "x64"],
+  [windowsArm64ChecksJob[1], windowsArm64SuiteJob[1], "ARM64"],
 ]) {
   const runnerBuild = "cargo build -p orca-windows-runner --locked";
   const fullSuite = "cargo nextest run --workspace --all-targets --locked";
@@ -799,25 +831,23 @@ for (const [job, label] of [
     `cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0 -E '${resourceSensitiveFilter}'`;
   const remainingSuiteGate =
     `cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0 -E 'not (${resourceSensitiveFilter})'`;
+  for (const [shard, shardName] of [[checksJob, `${label} checks`], [suiteJob, `${label} suite`]]) {
+    assert.ok(
+      shard.includes(runnerBuild),
+      `Windows ${shardName} CI must materialize the async-worker runner before integration tests`,
+    );
+    assert.ok(
+      shard.indexOf(runnerBuild) < shard.indexOf(fullSuite),
+      `Windows ${shardName} CI must build the runner before running nextest`,
+    );
+  }
   assert.ok(
-    job.includes(runnerBuild),
-    `Windows ${label} CI must materialize the async-worker runner before integration tests`,
+    checksJob.includes(resourceSensitiveGate),
+    `Windows ${label} checks shard must run process- and persistence-heavy contracts in an isolated gate`,
   );
   assert.ok(
-    job.indexOf(runnerBuild) < job.indexOf(fullSuite),
-    `Windows ${label} CI must build the runner before the full test suite`,
-  );
-  assert.ok(
-    job.includes(resourceSensitiveGate),
-    `Windows ${label} CI must run process- and persistence-heavy contracts in an isolated gate`,
-  );
-  assert.ok(
-    job.includes(remainingSuiteGate),
-    `Windows ${label} CI must exclude the serial contracts from the remaining parallel suite`,
-  );
-  assert.ok(
-    job.indexOf(resourceSensitiveGate) < job.indexOf(remainingSuiteGate),
-    `Windows ${label} CI must settle resource-sensitive contracts before the remaining suite`,
+    suiteJob.includes(remainingSuiteGate),
+    `Windows ${label} suite shard must exclude the resource-sensitive contracts from the remaining parallel suite`,
   );
 }
 const nextestConfig = readFileSync(

@@ -457,11 +457,11 @@ test("the published installer smokes exercise both fresh installs and upgrades",
 });
 
 test("Windows x64 CI runs the HTTP installer contract under Windows PowerShell 5.1", () => {
-  const x64 = windowsWorkflow.split("  native-x64:")[1]?.split("  native-arm64:")[0];
-  assert.ok(x64, "Windows CI must define the native x64 job");
+  const x64 = windowsWorkflow.split("  native-x64-checks:")[1]?.split("  native-x64-suite:")[0];
+  assert.ok(x64, "Windows CI must define the native x64 checks shard");
   assert.match(x64, /Verify installer downloads under Windows PowerShell 5\.1\s+shell: powershell\s+timeout-minutes: 30\s+run: node --test --test-skip-pattern "PowerShell download progress measurements" tests\/install_ps1_http_contract\.test\.mjs/,
     "Windows x64 must exercise the HTTP installer fixture in CI");
-  assert.match(x64, /Run the full Windows test suite[\s\S]+?Measure Windows PowerShell download progress\s+if: \$\{\{ !cancelled\(\) \}\}\s+shell: powershell\s+continue-on-error: true\s+timeout-minutes: 7\s+run: node --test --test-name-pattern "PowerShell download progress measurements" tests\/install_ps1_http_contract\.test\.mjs/,
+  assert.match(x64, /Run resource-sensitive Windows contracts[\s\S]+?Measure Windows PowerShell download progress\s+if: \$\{\{ !cancelled\(\) \}\}\s+shell: powershell\s+continue-on-error: true\s+timeout-minutes: 7\s+run: node --test --test-name-pattern "PowerShell download progress measurements" tests\/install_ps1_http_contract\.test\.mjs/,
     "download timing must run after the Windows contracts even if an earlier step failed");
 });
 
@@ -495,14 +495,26 @@ test("nextest CI profile isolates heavy runtime integration suites without workf
   assert.doesNotMatch(workflow, /Rerun runtime host contracts serially/);
 });
 
-test("both Windows jobs check the default homes after the test steps", () => {
-  const [, x64, arm64] = windowsWorkflow.split(/\r?\n  native-(?:x64|arm64):/);
-  for (const [name, job] of [["x64", x64], ["ARM64", arm64]]) {
-    assert.ok(job, `Windows CI must define the native ${name} job`);
-    const marker = job.indexOf("node scripts/check-ci-test-homes.mjs mark");
-    assert.ok(marker !== -1 && marker < job.indexOf("- name: Validate reviewed platform boundaries"),
+test("all Windows shards check the default homes after the test steps", () => {
+  const shardSections = windowsWorkflow.split(/\r?\n  native-(?:x64|arm64)-(?:checks|suite):/);
+  assert.equal(shardSections.length, 5, "Windows CI must define all 4 x64/ARM64 shard jobs");
+  for (const [name, rawJob] of [
+    ["x64-checks", shardSections[1]],
+    ["x64-suite", shardSections[2].split(/\r?\n  native-x64:/)[0]],
+    ["arm64-checks", shardSections[3]],
+    ["arm64-suite", shardSections[4].split(/\r?\n  native-arm64:/)[0]],
+  ]) {
+    assert.ok(rawJob, `Windows CI must define the ${name} shard`);
+    const marker = rawJob.indexOf("node scripts/check-ci-test-homes.mjs mark");
+    const firstRustOrBoundary = Math.min(
+      ...[
+        rawJob.indexOf("- name: Validate reviewed platform boundaries"),
+        rawJob.indexOf("- name: Build the"),
+      ].filter((idx) => idx !== -1),
+    );
+    assert.ok(marker !== -1 && marker < firstRustOrBoundary,
       `Windows ${name} must mark the default homes before running tests`);
-    assert.match(job, /Check that tests left both default homes alone\s+if: \$\{\{ always\(\) \}\}\s+run: node scripts\/check-ci-test-homes\.mjs check\s*$/,
+    assert.match(rawJob, /Check that tests left both default homes alone\s+if: \$\{\{ always\(\) \}\}\s+run: node scripts\/check-ci-test-homes\.mjs check\s*$/,
       `Windows ${name} must check both homes even after a failed test step`);
   }
 });
@@ -658,16 +670,24 @@ test("runtime contract runs the capability suite with isolated home and temp dir
   ], "the offline fixture step must run capability tests with env -i and scratch paths");
 });
 
-test("runtime contract checks both default homes for test writes", () => {
-  const check = runtimeWorkflow.split("- name: Check that tests left both default homes alone")[1];
-  assert.ok(check, "the runtime contract must check the default homes");
-  assert.match(runtimeWorkflow, /Mark the start of the test steps\r?\n\s+run: touch "\$RUNNER_TEMP\/orca-home-marker"/);
-  assert.match(check, /marker="\$RUNNER_TEMP\/orca-home-marker"/);
-  assert.match(check, /if \[ ! -f "\$marker" \]; then\r?\n[^\n]+\r?\n\s+exit 1/);
-  assert.match(check, /if: \$\{\{ always\(\) \}\}/);
-  assert.match(check, /for dir in "\$HOME\/\.orca" "\$HOME\/\.risso"; do/);
-  assert.match(check, /find "\$dir" -newer "\$marker" -print -quit/);
-  assert.match(check, /exit 1/);
+test("runtime contract checks both default homes for test writes across all shards", () => {
+  const shards = runtimeWorkflow.split(/\r?\n  linux-(?:checks|runtime|tui-and-root):/);
+  assert.equal(shards.length, 4, "runtime contract must define all 3 Linux test shards");
+  for (const [name, rawShard] of [
+    ["linux-checks", shards[1]],
+    ["linux-runtime", shards[2]],
+    ["linux-tui-and-root", shards[3].split(/\r?\n  linux-full:/)[0]],
+  ]) {
+    const check = rawShard.split("- name: Check that tests left both default homes alone")[1];
+    assert.ok(check, `${name} must check the default homes`);
+    assert.match(rawShard, /Mark the start of the test steps\r?\n\s+run: touch "\$RUNNER_TEMP\/orca-home-marker"/);
+    assert.match(check, /marker="\$RUNNER_TEMP\/orca-home-marker"/);
+    assert.match(check, /if \[ ! -f "\$marker" \]; then\r?\n[^\n]+\r?\n\s+exit 1/);
+    assert.match(check, /if: \$\{\{ always\(\) \}\}/);
+    assert.match(check, /for dir in "\$HOME\/\.orca" "\$HOME\/\.risso"; do/);
+    assert.match(check, /find "\$dir" -newer "\$marker" -print -quit/);
+    assert.match(check, /exit 1/);
+  }
 });
 
 test("TUI e2e requires both default home markers before checking for writes", () => {
