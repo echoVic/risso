@@ -337,7 +337,7 @@
     ],
     [
       "skills-preview-link-fixture",
-      "crates/orca-tui/src/renderer_input_router.rs",
+      "crates/orca-tui/src/renderer_input_router/tests.rs",
       "unix_std_api",
       1,
       "windows-test-portability"
@@ -645,21 +645,21 @@
     ],
     [
       "task-test-shells",
-      "crates/orca-runtime/src/tasks.rs",
+      "crates/orca-runtime/src/tasks_tests.rs",
       "unix_shell_spawn",
       9,
       "windows-test-portability"
     ],
     [
       "subagent-execution-test-shells",
-      "crates/orca-runtime/src/subagent_execution.rs",
+      "crates/orca-runtime/src/subagent_execution_tests.rs",
       "unix_shell_spawn",
       1,
       "windows-test-portability"
     ],
     [
       "task-test-unix-process-api",
-      "crates/orca-runtime/src/tasks.rs",
+      "crates/orca-runtime/src/tasks_tests.rs",
       "unix_std_api",
       5,
       "windows-test-portability"
@@ -673,7 +673,7 @@
     ],
     [
       "readonly-turn-test-workspace-alias",
-      "crates/orca-runtime/src/tool_turn.rs",
+      "crates/orca-runtime/src/tool_turn_tests.rs",
       "unix_std_api",
       1,
       "windows-test-portability"
@@ -701,21 +701,21 @@
     ],
     [
       "runtime-host-inline-test-shell",
-      "crates/orca-runtime/src/runtime_host.rs",
+      "crates/orca-runtime/src/runtime_host_tests.rs",
       "unix_shell_spawn",
       1,
       "windows-test-portability"
     ],
     [
       "runtime-host-inline-test-unix-api",
-      "crates/orca-runtime/src/runtime_host.rs",
+      "crates/orca-runtime/src/runtime_host_tests.rs",
       "unix_std_api",
       3,
       "windows-test-portability"
     ],
     [
       "runtime-host-inline-test-unix-process",
-      "crates/orca-runtime/src/runtime_host.rs",
+      "crates/orca-runtime/src/runtime_host_tests.rs",
       "unix_libc_process",
       1,
       "windows-test-portability"
@@ -792,7 +792,7 @@
     ],
     [
       "tools-registry-spill-test-unix-fixture",
-      "crates/orca-tools/src/registry.rs",
+      "crates/orca-tools/src/registry_tests.rs",
       "unix_std_api",
       3,
       "windows-test-portability"
@@ -946,14 +946,14 @@
     ],
     [
       "task-test-unix-libc-process",
-      "crates/orca-runtime/src/tasks.rs",
+      "crates/orca-runtime/src/tasks_tests.rs",
       "unix_libc_process",
       2,
       "windows-test-portability"
     ],
     [
       "controller-signal-test-unix-libc",
-      "crates/orca-runtime/src/controller.rs",
+      "crates/orca-runtime/src/controller_tests.rs",
       "unix_libc_process",
       2,
       "windows-test-portability"

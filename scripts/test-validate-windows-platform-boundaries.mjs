@@ -903,11 +903,11 @@ for (const marker of [
   );
 }
 const acpSupervisorSource = readNormalizedSource(
-  "crates/orca-runtime/src/acp/supervisor.rs",
+  "crates/orca-runtime/src/acp/supervisor/tests.rs",
 );
 assert.ok(
   acpSupervisorSource.includes(
-    "#[cfg(windows)]\n    const TEST_TIMEOUT: Duration = Duration::from_secs(10);",
+    "#[cfg(windows)]\nconst TEST_TIMEOUT: Duration = Duration::from_secs(10);",
   ),
   "Windows ACP protocol tests must allow the ARM64 runner ten seconds per frame",
 );

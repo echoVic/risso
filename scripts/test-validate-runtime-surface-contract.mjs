@@ -2450,6 +2450,10 @@ expectFailure(
 {
   const relativePath = "crates/orca-tui/src/renderer_input_router.rs";
   const source = readFileSync(path.join(repoRoot, relativePath), "utf8");
+  const testSource = readFileSync(
+    path.join(repoRoot, "crates/orca-tui/src/renderer_input_router/tests.rs"),
+    "utf8",
+  );
   for (const [label, pattern, replacement, preserved] of [
     [
       "scroll flush order",
@@ -2531,7 +2535,7 @@ expectFailure(
       `${label} fixture must remove its production owner path`,
     );
     assert.match(
-      withoutProductionPath,
+      `${withoutProductionPath}\n${testSource}`,
       preserved,
       `${label} fixture must preserve a masking import, branch, or owner test`,
     );
