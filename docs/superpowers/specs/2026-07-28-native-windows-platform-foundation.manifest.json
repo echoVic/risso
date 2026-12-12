@@ -151,7 +151,7 @@
     ],
     [
       "home-migration-link-and-permission-mode-fixtures",
-      "crates/orca-runtime/tests/home_migration.rs",
+      "crates/orca-runtime/tests/runtime_contracts/home_migration.rs",
       "unix_std_api",
       5
     ],
@@ -407,14 +407,14 @@
     ],
     [
       "acp-daemon-process-fixture",
-      "tests/acp_daemon.rs",
+      "tests/cli_contracts/acp_daemon.rs",
       "unix_std_api",
       4,
       "windows-test-portability"
     ],
     [
       "acp-daemon-process-termination-fixture",
-      "tests/acp_daemon.rs",
+      "tests/cli_contracts/acp_daemon.rs",
       "unix_libc_process",
       2,
       "windows-test-portability"
@@ -575,7 +575,7 @@
     ],
     [
       "mcp-cli-contract-unix-fixture",
-      "tests/mcp_cli_contract.rs",
+      "tests/cli_contracts/mcp_cli_contract.rs",
       "unix_std_api",
       1,
       "windows-test-portability"
@@ -722,28 +722,28 @@
     ],
     [
       "workflow-cache-resume-link-fixture",
-      "tests/workflow_runtime_contract.rs",
+      "tests/workflow_contracts/workflow_runtime_contract.rs",
       "unix_std_api",
       1,
       "windows-test-portability"
     ],
     [
       "runtime-surface-test-symlink",
-      "crates/orca-runtime/tests/runtime_surface_commit.rs",
+      "crates/orca-runtime/tests/surface_contracts/runtime_surface_commit.rs",
       "unix_std_api",
       1,
       "windows-test-portability"
     ],
     [
       "runtime-surface-host-test-fork-window",
-      "crates/orca-runtime/tests/runtime_surface_host.rs",
+      "crates/orca-runtime/tests/surface_contracts/runtime_surface_host.rs",
       "unix_std_api",
       1,
       "windows-test-portability"
     ],
     [
       "runtime-surface-types-unix-bytes",
-      "crates/orca-runtime/tests/runtime_surface_types.rs",
+      "crates/orca-runtime/tests/surface_contracts/runtime_surface_types.rs",
       "unix_std_api",
       1,
       "windows-test-portability"
@@ -911,14 +911,14 @@
     ],
     [
       "tool-contract-unix-mode",
-      "tests/tool_contract.rs",
+      "tests/runtime_contracts/tool_contract.rs",
       "unix_std_api",
       1,
       "windows-test-portability"
     ],
     [
       "signal-contract-exec-signal-libc",
-      "tests/signal_contract.rs",
+      "tests/cli_contracts/signal_contract.rs",
       "unix_libc_process",
       3,
       "windows-test-portability"
@@ -981,7 +981,7 @@
     ],
     [
       "exec-rewind-test-symlink",
-      "tests/exec_jsonl.rs",
+      "tests/cli_contracts/exec_jsonl.rs",
       "unix_std_api",
       1,
       "windows-test-portability"

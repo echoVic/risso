@@ -485,7 +485,7 @@ test("nextest CI profile isolates heavy runtime integration suites without workf
   const nextestConfig = readFileSync(path.join(root, ".config", "nextest.toml"), "utf8");
   for (const marker of [
     "binary(=runtime_host)",
-    "binary(=subagent_observability_contract)",
+    "test(/^subagent_observability_contract::/)",
     "binary(=runtime_surface_interaction)",
     "binary(=subagent_contract)",
     "threads-required = 2",

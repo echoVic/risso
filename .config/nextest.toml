@@ -62,7 +62,7 @@ threads-required = 2
 slow-timeout = { period = "120s", terminate-after = 2 }
 
 [[profile.ci.overrides]]
-filter = "binary(=exec_jsonl) & test(=exec_post_model_hook_observes_usage_environment)"
+filter = "binary(=cli_contracts) & test(=exec_jsonl::exec_post_model_hook_observes_usage_environment)"
 threads-required = 2
 
 [[profile.ci.overrides]]
@@ -102,13 +102,13 @@ filter = "binary(=session_server_contract)"
 threads-required = 2
 
 [[profile.ci.overrides]]
-filter = "binary(=agent_loop_contract) & test(=headless_max_inner_turns_preserve_trajectory_truth)"
+filter = "binary(=cli_contracts) & test(=agent_loop_contract::headless_max_inner_turns_preserve_trajectory_truth)"
 slow-timeout = { period = "120s", terminate-after = 2 }
 
 # The unlimited 129-turn mock run is a real end-to-end loop exercise; in
 # debug builds it legitimately takes minutes.
 [[profile.ci.overrides]]
-filter = "binary(=agent_loop_contract) & test(=headless_unlimited_run_completes_128_tool_cycles)"
+filter = "binary(=cli_contracts) & test(=agent_loop_contract::headless_unlimited_run_completes_128_tool_cycles)"
 slow-timeout = { period = "300s", terminate-after = 2 }
 
 [[profile.ci.overrides]]
@@ -137,7 +137,11 @@ threads-required = 2
 # Run the heavy runtime integration suites serially once inside profile.ci instead
 # of repeating them in a separate serial rerun step.
 [[profile.ci.overrides]]
-filter = "package(=orca-runtime) & (binary(=runtime_host) | binary(=subagent_observability_contract) | binary(=runtime_surface_interaction))"
+filter = "package(=orca-runtime) & (binary(=runtime_host) | binary(=runtime_surface_interaction))"
+threads-required = 2
+
+[[profile.ci.overrides]]
+filter = "package(=orca-runtime) & binary(=runtime_contracts) & test(/^subagent_observability_contract::/)"
 threads-required = 2
 
 # Both contracts include cold process startup and durable child receipt I/O.

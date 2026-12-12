@@ -836,7 +836,7 @@ for (const marker of [
   "threads-required = 2",
   "console::review::",
   "binary(=runtime_host)",
-  "binary(=subagent_observability_contract)",
+  "test(/^subagent_observability_contract::/)",
   "binary(=runtime_surface_interaction)",
   "capability_mark_rails",
   "older_incomplete_background_completion",

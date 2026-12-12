@@ -285,7 +285,7 @@ for (const [id, relativePath, anchor, replacement] of [
 }
 
 for (const relativePath of [
-  "crates/orca-runtime/tests/runtime_surface_manifest.rs",
+  "crates/orca-runtime/tests/surface_contracts/runtime_surface_manifest.rs",
   "crates/orca-tui/src/surface_boundary_tests.rs",
 ]) {
   assert.doesNotMatch(
