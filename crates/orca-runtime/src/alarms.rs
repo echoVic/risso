@@ -92,6 +92,7 @@ struct AlarmState {
     alarms: Vec<Alarm>,
     hold: Option<AlarmHold>,
     unattended_wakes: u32,
+    unattended_wake_limit: u32,
     read_only: bool,
 }
 
@@ -144,6 +145,7 @@ impl AlarmStore {
             alarms: record.alarms,
             hold: None,
             unattended_wakes: 0,
+            unattended_wake_limit: MAX_UNATTENDED_ALARM_WAKES,
             read_only: record.version != ALARMS_RECORD_VERSION,
         };
         state.order_alarms();
@@ -163,6 +165,11 @@ impl AlarmStore {
 
     pub fn set_clock(&self, clock: AlarmClock) {
         *self.clock.lock().expect("alarm clock lock") = clock;
+    }
+
+    #[doc(hidden)]
+    pub fn set_unattended_wake_limit(&self, limit: u32) {
+        self.state.lock().expect("alarm state lock").unattended_wake_limit = limit;
     }
 
     pub fn set(&self, due_at_ms: i64, note: &str) -> Result<Alarm, AlarmError> {
@@ -265,7 +272,7 @@ impl AlarmStore {
     }
 
     fn hold_if_wake_limit_reached(&self, state: &mut AlarmState) -> bool {
-        if state.unattended_wakes < MAX_UNATTENDED_ALARM_WAKES {
+        if state.unattended_wakes < state.unattended_wake_limit {
             return false;
         }
         self.update_hold(state, Some(AlarmHold::Limit));

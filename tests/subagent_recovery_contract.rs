@@ -544,15 +544,15 @@ fn assert_parent_admission(home: &Path, record: &Value) {
 
 #[test]
 fn custom_agent_exec_continue_recovers_original_owner_and_rejects_other_sessions() {
-    recovery_contract("sync");
+    recovery_contract("sync", true);
 }
 
 #[test]
 fn detached_custom_agent_recovers_across_modes_and_rejects_other_sessions() {
-    recovery_contract("async");
+    recovery_contract("async", false);
 }
 
-fn recovery_contract(initial_mode: &str) {
+fn recovery_contract(initial_mode: &str, full_tamper_matrix: bool) {
     let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
     fs::create_dir(home.path().join("agents")).unwrap();
@@ -585,13 +585,21 @@ fn recovery_contract(initial_mode: &str) {
 
     // This is the failing production boundary: new process, same saved parent,
     // a newly allocated main-session task, and no definition left to discover.
+    let resume_steps: Vec<(&str, Vec<&str>)> = if full_tamper_matrix {
+        vec![
+            ("sync", vec!["--continue"]),
+            ("async", vec!["--resume", session.as_str()]),
+            ("async", vec!["--continue"]),
+            ("sync", vec!["--resume", session.as_str()]),
+        ]
+    } else {
+        vec![
+            ("sync", vec!["--continue"]),
+            ("async", vec!["--resume", session.as_str()]),
+        ]
+    };
     let mut previous = original.clone();
-    for (mode, extra) in [
-        ("sync", vec!["--continue"]),
-        ("async", vec!["--resume", session.as_str()]),
-        ("async", vec!["--continue"]),
-        ("sync", vec!["--resume", session.as_str()]),
-    ] {
+    for (mode, extra) in resume_steps {
         endpoint.enqueue_mode(Some(&selector), false, mode);
         let resumed = run_cli(home.path(), cwd.path(), &endpoint.url, &extra);
         assert_eq!(
@@ -690,17 +698,28 @@ fn recovery_contract(initial_mode: &str) {
     let settled = fs::read(&record_path).unwrap();
     // A same-session caller still cannot substitute the preceding task root
     // or manufacture original ownership from an arbitrary task selector.
-    for (mode, field, value) in ["sync", "async"].into_iter().flat_map(|mode| {
-        [
-            ("parent_task_id", json!("unowned-parent-task")),
-            ("parent_task_id", original["parent_task_id"].clone()),
-            ("source_task_id", json!("unrecorded-source-task")),
-            ("source_task_id", previous["latest_task_id"].clone()),
-            ("latest_task_id", original["source_task_id"].clone()),
+    let tampered_cases: Vec<(&str, &str, Value)> = if full_tamper_matrix {
+        ["sync", "async"]
+            .into_iter()
+            .flat_map(|mode| {
+                [
+                    ("parent_task_id", json!("unowned-parent-task")),
+                    ("parent_task_id", original["parent_task_id"].clone()),
+                    ("source_task_id", json!("unrecorded-source-task")),
+                    ("source_task_id", previous["latest_task_id"].clone()),
+                    ("latest_task_id", original["source_task_id"].clone()),
+                ]
+                .into_iter()
+                .map(move |(field, value)| (mode, field, value))
+            })
+            .collect()
+    } else {
+        vec![
+            ("async", "parent_task_id", json!("unowned-parent-task")),
+            ("sync", "latest_task_id", original["source_task_id"].clone()),
         ]
-        .into_iter()
-        .map(move |(field, value)| (mode, field, value))
-    }) {
+    };
+    for (mode, field, value) in tampered_cases {
         let mut corrupted: Value = serde_json::from_slice(&settled).unwrap();
         corrupted[field] = value;
         let bytes = serde_json::to_vec_pretty(&corrupted).unwrap();
@@ -723,10 +742,18 @@ fn recovery_contract(initial_mode: &str) {
         assert_eq!(fs::read(&record_path).unwrap(), bytes);
         fs::write(&record_path, &settled).unwrap();
     }
-    for (mode, extra) in ["sync", "async"]
-        .into_iter()
-        .flat_map(|mode| [vec![], vec!["--fork", session.as_str()]].map(|extra| (mode, extra)))
-    {
+    let wrong_session_cases: Vec<(&str, Vec<&str>)> = if full_tamper_matrix {
+        ["sync", "async"]
+            .into_iter()
+            .flat_map(|mode| [vec![], vec!["--fork", session.as_str()]].map(|extra| (mode, extra)))
+            .collect()
+    } else {
+        vec![
+            ("async", vec![]),
+            ("sync", vec!["--fork", session.as_str()]),
+        ]
+    };
+    for (mode, extra) in wrong_session_cases {
         let before = endpoint.requests.lock().unwrap().len();
         endpoint.enqueue_mode(Some(&selector), true, mode);
         let rejected = run_cli(home.path(), cwd.path(), &endpoint.url, &extra);

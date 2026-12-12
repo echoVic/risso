@@ -2908,13 +2908,16 @@ mod alarm_firing {
         host.shutdown().unwrap();
     }
 
+    const TEST_UNATTENDED_WAKE_LIMIT: u32 = 2;
+
     fn reach_alarm_limit(
         thread: &RuntimeThreadHandle,
         provider: &Provider,
     ) -> (Arc<AlarmStore>, Arc<Mutex<i64>>, Alarm) {
         let (store, now, mut alarm) = arm(thread);
+        store.set_unattended_wake_limit(TEST_UNATTENDED_WAKE_LIMIT);
         attach_interactive_surface(thread);
-        for index in 0..20 {
+        for index in 0..TEST_UNATTENDED_WAKE_LIMIT {
             *now.lock().unwrap() = alarm.due_at_ms;
             let request = provider.next();
             assert_opening(&request, &alarm, ALARM_WAKE_PROMPT);
@@ -2980,10 +2983,13 @@ mod alarm_firing {
                 .as_str()
                 .is_some_and(|s| s.contains("survey the crate: done"))
         }));
-        assert_eq!(wake.alarm_notices().len(), 20);
+        assert_eq!(wake.alarm_notices().len(), TEST_UNATTENDED_WAKE_LIMIT as usize);
         wake.call("held-in-turn", "alarm", json!({"action": "list"}));
         let boundary = provider.next();
-        assert_eq!(boundary.alarm_notices().len(), 20);
+        assert_eq!(
+            boundary.alarm_notices().len(),
+            TEST_UNATTENDED_WAKE_LIMIT as usize
+        );
         boundary.finish();
         idle(&thread);
         assert_eq!(store.view().hold, Some(AlarmHold::Limit));

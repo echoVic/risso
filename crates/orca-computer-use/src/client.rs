@@ -50,6 +50,7 @@ pub struct DriverClient {
     next_id: AtomicU64,
     reader: Option<JoinHandle<()>>,
     child: Option<Child>,
+    stop_grace: Duration,
 }
 
 impl fmt::Debug for DriverClient {
@@ -117,6 +118,14 @@ impl DriverClient {
         launcher: &dyn DriverLauncher,
         on_event: EventCallback,
     ) -> Result<(Self, HelloInfo), DriverError> {
+        Self::start_with_stop_grace(launcher, on_event, crate::timing::DRIVER_STOP_GRACE)
+    }
+
+    fn start_with_stop_grace(
+        launcher: &dyn DriverLauncher,
+        on_event: EventCallback,
+        stop_grace: Duration,
+    ) -> Result<(Self, HelloInfo), DriverError> {
         let launched = launcher
             .launch()
             .map_err(|error| failed(format!("Could not launch computer-use driver: {error}")))?;
@@ -132,6 +141,7 @@ impl DriverClient {
             next_id: AtomicU64::new(1),
             reader: None,
             child: launched.child,
+            stop_grace,
         };
         let mut input = launched.stdin;
         crate::driver_input::set_nonblocking(&*input)
@@ -337,7 +347,7 @@ impl Drop for DriverClient {
         self.close();
         self.outgoing.take();
         if let Some(child) = &mut self.child {
-            let deadline = Instant::now() + crate::timing::DRIVER_STOP_GRACE;
+            let deadline = Instant::now() + self.stop_grace;
             loop {
                 match child.try_wait() {
                     Ok(Some(_)) => break,
@@ -1219,17 +1229,23 @@ mod tests {
                 })
             }
         }
+        assert!(crate::timing::DRIVER_STOP_GRACE >= Duration::from_secs(37));
         for ignore_eof in [false, true] {
             let launcher = ProcessLauncher {
                 ignore_eof,
                 pid: AtomicUsize::new(0),
             };
-            let (client, _) = DriverClient::start(&launcher, Arc::new(|_| {})).unwrap();
+            let (client, _) = DriverClient::start_with_stop_grace(
+                &launcher,
+                Arc::new(|_| {}),
+                Duration::from_millis(150),
+            )
+            .unwrap();
             let started = Instant::now();
             drop(client);
-            assert!(started.elapsed() < Duration::from_secs(40));
+            assert!(started.elapsed() < Duration::from_secs(5));
             if ignore_eof {
-                assert!(started.elapsed() >= Duration::from_secs(37));
+                assert!(started.elapsed() >= Duration::from_millis(150));
             }
             let pid = launcher.pid.load(Ordering::SeqCst).to_string();
             assert!(
