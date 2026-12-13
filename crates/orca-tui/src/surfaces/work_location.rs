@@ -102,7 +102,9 @@ pub(crate) fn ensure_tab_loaded(state: &mut AppState) {
         return;
     }
     let tab = surface.tab;
-    if let SurfaceData::WorkLocation(data) = &surface.data {
+    surface.form = None;
+    if let SurfaceData::WorkLocation(data) = &mut surface.data {
+        data.form_error = None;
         surface.notice = if tab == 0 {
             data.locations_error.clone().or_else(|| {
                 data.project
@@ -381,22 +383,51 @@ pub(crate) fn apply_worktree_created(
     state.surface_geometry = None;
 }
 
+fn remove_confirm_request(
+    name: String,
+    branch: &str,
+    changed: usize,
+    commits: usize,
+) -> ConfirmRequest {
+    let changed_word = if changed == 1 {
+        "1 changed file in this worktree is deleted.".into()
+    } else {
+        format!("{changed} changed files in this worktree are deleted.")
+    };
+    let mut body = vec![changed_word];
+    if commits > 0 {
+        body.push(format!(
+            "Branch {branch} keeps its {}.",
+            commit_count_label(commits)
+        ));
+    }
+    ConfirmRequest {
+        title: format!("Remove {name}"),
+        body,
+        confirm_label: "Remove".into(),
+        action: ConfirmAction::RemoveWorktree { name },
+    }
+}
+
 pub(crate) fn apply_worktree_removed(
     state: &mut AppState,
     token: u64,
     name: &str,
     result: Result<Removal, String>,
 ) {
-    let Some(surface) = state.command_surface.as_mut() else {
+    let Some(mut surface) = state.command_surface.take() else {
         return;
     };
     let SurfaceData::WorkLocation(data) = &mut surface.data else {
+        state.command_surface = Some(surface);
         return;
     };
     let Some((pending_token, _, branch)) = data.removing_worktree_token.as_ref() else {
+        state.command_surface = Some(surface);
         return;
     };
     if *pending_token != token {
+        state.command_surface = Some(surface);
         return;
     }
     let branch = branch.clone();
@@ -411,7 +442,7 @@ pub(crate) fn apply_worktree_removed(
                     project.taken.retain(|entry| entry != name);
                 }
             }
-            let item_count = worktree_tab_item_count(data);
+            let item_count = location_rows(state, &surface.query, data).len();
             if item_count > 0 && surface.selected >= item_count {
                 surface.selected = item_count - 1;
             }
@@ -424,16 +455,26 @@ pub(crate) fn apply_worktree_removed(
             });
         }
         Ok(Removal::NeedsConfirmation { changed, commits }) => {
-            surface.notice = Some(format!(
-                "Remove {name}: {} still present.",
-                changed_files_label(changed)
+            if let Some(project) = &mut data.project
+                && let Some(wt) = project.worktrees.iter_mut().find(|wt| wt.name == name)
+            {
+                wt.changed = changed;
+                wt.commits = commits;
+            }
+            state.confirm = Some(remove_confirm_request(
+                name.to_owned(),
+                &branch,
+                changed,
+                commits,
             ));
-            let _ = commits;
+            state.confirm_visible = false;
+            state.confirm_body_scroll = 0;
         }
         Err(error) => {
             surface.notice = Some(error);
         }
     }
+    state.command_surface = Some(surface);
     state.surface_geometry = None;
 }
 
@@ -475,6 +516,12 @@ pub(crate) fn apply_branch_switched(
     folder: &Path,
     result: Result<GitIdentity, String>,
 ) {
+    if let Ok(git) = &result
+        && same_folder(Path::new(&state.workspace_path), folder)
+    {
+        state.workspace_git = Some(git.clone());
+        crate::console::review::workspace_changed(state);
+    }
     let Some(surface) = state.command_surface.as_mut() else {
         return;
     };
@@ -489,11 +536,7 @@ pub(crate) fn apply_branch_switched(
     }
     data.switching_branch_token = None;
     match result {
-        Ok(git) => {
-            if same_folder(Path::new(&state.workspace_path), folder) {
-                state.workspace_git = Some(git);
-                crate::console::review::workspace_changed(state);
-            }
+        Ok(_) => {
             state.command_surface = None;
             state.surface_geometry = None;
         }
@@ -508,13 +551,6 @@ pub(crate) fn apply_branch_switched(
             state.surface_geometry = None;
         }
     }
-}
-
-fn worktree_tab_item_count(data: &WorkLocationState) -> usize {
-    1 + data
-        .project
-        .as_ref()
-        .map_or(0, |project| 1 + project.worktrees.len())
 }
 
 fn same_folder(a: &Path, b: &Path) -> bool {
@@ -598,7 +634,7 @@ struct Row {
     detail: Vec<Line<'static>>,
 }
 
-fn location_rows(state: &AppState, surface: &CommandSurface, data: &WorkLocationState) -> Vec<Row> {
+fn location_rows(state: &AppState, query: &str, data: &WorkLocationState) -> Vec<Row> {
     let mut rows = Vec::new();
     let project_display = path_for_display(Path::new(&state.project_path));
     let mut local_meta = vec![MetaField {
@@ -641,7 +677,7 @@ fn location_rows(state: &AppState, surface: &CommandSurface, data: &WorkLocation
     if local_current {
         local_detail.push(Line::from("Current conversation folder"));
     }
-    if matches_query(&surface.query, "Local", &local_meta) {
+    if matches_query(query, "Local", &local_meta) {
         rows.push(Row {
             kind: RowKind::Local,
             item: SurfaceItem {
@@ -690,7 +726,7 @@ fn location_rows(state: &AppState, surface: &CommandSurface, data: &WorkLocation
         Line::from(format!("Base  {head_desc}")),
         Line::from(IGNORED_FILES_DETAIL),
     ];
-    if matches_query(&surface.query, new_title, &new_meta) {
+    if matches_query(query, new_title, &new_meta) {
         rows.push(Row {
             kind: RowKind::NewWorktree,
             item: SurfaceItem {
@@ -760,7 +796,7 @@ fn location_rows(state: &AppState, surface: &CommandSurface, data: &WorkLocation
         } else {
             None
         };
-        if matches_query(&surface.query, &wt.name, &meta) {
+        if matches_query(query, &wt.name, &meta) {
             rows.push(Row {
                 kind: RowKind::Worktree(wt.clone()),
                 item: SurfaceItem {
@@ -777,7 +813,7 @@ fn location_rows(state: &AppState, surface: &CommandSurface, data: &WorkLocation
     rows
 }
 
-fn branch_rows(state: &AppState, surface: &CommandSurface, data: &WorkLocationState) -> Vec<Row> {
+fn branch_rows(state: &AppState, query: &str, data: &WorkLocationState) -> Vec<Row> {
     let mut rows = Vec::new();
     let Some(fb) = &data.branches else {
         return rows;
@@ -799,7 +835,7 @@ fn branch_rows(state: &AppState, surface: &CommandSurface, data: &WorkLocationSt
             "Uncommitted changes follow clean git switch rules.",
         ));
     }
-    if matches_query(&surface.query, "New branch", &new_meta) {
+    if matches_query(query, "New branch", &new_meta) {
         rows.push(Row {
             kind: RowKind::NewBranch,
             item: SurfaceItem {
@@ -864,7 +900,7 @@ fn branch_rows(state: &AppState, surface: &CommandSurface, data: &WorkLocationSt
                 path_for_display(wt_path)
             )));
         }
-        if matches_query(&surface.query, &branch.name, &meta) {
+        if matches_query(query, &branch.name, &meta) {
             rows.push(Row {
                 kind: RowKind::Branch(branch.clone()),
                 item: SurfaceItem {
@@ -881,11 +917,11 @@ fn branch_rows(state: &AppState, surface: &CommandSurface, data: &WorkLocationSt
     rows
 }
 
-fn active_rows(state: &AppState, surface: &CommandSurface, data: &WorkLocationState) -> Vec<Row> {
-    if surface.tab == 0 {
-        location_rows(state, surface, data)
+fn active_rows(state: &AppState, tab: usize, query: &str, data: &WorkLocationState) -> Vec<Row> {
+    if tab == 0 {
+        location_rows(state, query, data)
     } else {
-        branch_rows(state, surface, data)
+        branch_rows(state, query, data)
     }
 }
 
@@ -894,7 +930,7 @@ pub(super) fn view(
     surface: &CommandSurface,
     data: &WorkLocationState,
 ) -> SurfaceView {
-    let rows = active_rows(state, surface, data);
+    let rows = active_rows(state, surface.tab, &surface.query, data);
     let selected = rows.get(surface.selected);
     let detail = selected.map_or_else(Vec::new, |row| row.detail.clone());
     let items: Vec<SurfaceItem> = rows.into_iter().map(|row| row.item).collect();
@@ -942,7 +978,9 @@ pub(super) fn view(
             }
         }
     }
-    hints.push("Tab to switch tabs".into());
+    if surface.form.is_none() {
+        hints.push("Tab to switch tabs".into());
+    }
 
     let empty_text = if surface.tab == 1 {
         if data.read_branches_token.is_some() {
@@ -1059,24 +1097,9 @@ fn handle_worktree_remove(
     }
     if !wt.missing && wt.changed > 0 {
         let branch = wt.branch.unwrap_or_else(|| format!("risso/{}", wt.name));
-        let changed_word = if wt.changed == 1 {
-            "1 changed file in this worktree is deleted.".into()
-        } else {
-            format!("{} changed files in this worktree are deleted.", wt.changed)
-        };
-        let mut body = vec![changed_word];
-        if wt.commits > 0 {
-            body.push(format!(
-                "Branch {branch} keeps its {}.",
-                commit_count_label(wt.commits)
-            ));
-        }
-        return SurfaceOutcome::Confirm(ConfirmRequest {
-            title: format!("Remove {}", wt.name),
-            body,
-            confirm_label: "Remove".into(),
-            action: ConfirmAction::RemoveWorktree { name: wt.name },
-        });
+        return SurfaceOutcome::Confirm(remove_confirm_request(
+            wt.name, &branch, wt.changed, wt.commits,
+        ));
     }
     let root = project.root.clone();
     let name = wt.name.clone();
@@ -1160,7 +1183,7 @@ pub(super) fn on_command(
         let SurfaceData::WorkLocation(data) = &surface.data else {
             return SurfaceOutcome::Stay;
         };
-        active_rows(state, surface, data)
+        active_rows(state, surface.tab, &surface.query, data)
     };
     let Some(row) = rows.get(surface.selected) else {
         return SurfaceOutcome::Stay;
@@ -1807,6 +1830,110 @@ mod tests {
         assert_eq!(
             v.title_note.as_deref(),
             Some("10 worktrees · remove the ones you're done with")
+        );
+    }
+
+    #[test]
+    fn branch_switch_still_updates_workspace_git_after_closing_surface() {
+        let Some(repo) = init() else { return };
+        commit(repo.path(), "first commit", None);
+        repo_git(repo.path(), &["checkout", "-b", "feature/in-flight"]);
+        repo_git(repo.path(), &["checkout", "-"]);
+
+        let (mut state, _action_rx, event_rx, _home) = open_in_repo(repo.path());
+        open_branches(&mut state);
+        drain_branches_loaded(&mut state, &event_rx);
+
+        let target_idx = {
+            let s = state.command_surface.as_ref().unwrap();
+            crate::surfaces::view(&state, s, 120)
+                .items
+                .iter()
+                .position(|i| i.title == "feature/in-flight")
+                .unwrap()
+        };
+        let tx = state.event_tx.clone();
+        state.command_surface.as_mut().unwrap().selected = target_idx;
+        handle_command_surface_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        // Close the surface while git switch runs in the background.
+        handle_command_surface_key(&mut state, key(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(state.command_surface.is_none());
+
+        let switched = wait_for_event(&event_rx, |ev| {
+            matches!(ev, TuiEvent::BranchSwitched { .. })
+        });
+        state.update(switched);
+        assert_eq!(
+            state.workspace_git,
+            Some(GitIdentity::Branch("feature/in-flight".into()))
+        );
+    }
+
+    #[test]
+    fn removal_needs_confirmation_updates_worktree_and_opens_confirm_and_form_omits_tab_hint() {
+        let Some(repo) = init() else { return };
+        commit(repo.path(), "first commit", None);
+        let wt = crate::worktrees::create_worktree(repo.path(), "wt-1207-race").unwrap();
+        let (mut state, _action_rx, event_rx, _home) = open_in_repo(repo.path());
+        open(&mut state);
+        drain_worktrees_loaded(&mut state, &event_rx);
+
+        // Worktree becomes dirty after initial load before Ctrl+D runs.
+        fs::write(wt.path.join("late.txt"), "dirty").unwrap();
+        let idx = {
+            let s = state.command_surface.as_ref().unwrap();
+            crate::surfaces::view(&state, s, 120)
+                .items
+                .iter()
+                .position(|i| i.title == wt.name)
+                .unwrap()
+        };
+        let tx = state.event_tx.clone();
+        state.command_surface.as_mut().unwrap().selected = idx;
+        handle_command_surface_key(
+            &mut state,
+            key(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        let needs_confirm = wait_for_event(&event_rx, |ev| {
+            matches!(ev, TuiEvent::WorktreeRemoved { .. })
+        });
+        state.update(needs_confirm);
+        let confirm = state
+            .confirm
+            .as_ref()
+            .expect("confirmation opened directly");
+        assert_eq!(confirm.title, format!("Remove {}", wt.name));
+        if let SurfaceData::WorkLocation(data) = &state.command_surface.as_ref().unwrap().data {
+            let cached = data
+                .project
+                .as_ref()
+                .unwrap()
+                .worktrees
+                .iter()
+                .find(|entry| entry.name == wt.name)
+                .unwrap();
+            assert!(cached.changed > 0);
+        }
+        state.confirm_visible = true;
+        handle_confirm_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        let removed = wait_for_event(&event_rx, |ev| {
+            matches!(ev, TuiEvent::WorktreeRemoved { .. })
+        });
+        state.update(removed);
+        assert!(!wt.path.exists());
+
+        // Switching to Branches and opening New branch form hides "Tab to switch tabs".
+        open_branches(&mut state);
+        drain_branches_loaded(&mut state, &event_rx);
+        handle_command_surface_key(&mut state, key(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        let s = state.command_surface.as_ref().unwrap();
+        assert!(s.form.is_some());
+        let v = crate::surfaces::view(&state, s, 120);
+        assert!(
+            !v.hints.iter().any(|h| h == "Tab to switch tabs"),
+            "{:?}",
+            v.hints
         );
     }
 }
