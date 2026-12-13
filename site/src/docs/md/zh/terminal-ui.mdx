@@ -323,6 +323,20 @@ Risso 请服务器填好这个 prompt，把返回的内容当作你的消息发�
 
 没有检查点时显示 “No checkpoints yet. They appear after Risso edits files.”。关闭文件历史时显示 “Rewind is off in this session's settings.”。没有文件快照的消息仍可提供对话类操作。检查点只覆盖 `edit`、`write_file` 或 `apply_patch` 记录的改动。命令行等价命令是 `risso rewind`。
 
+## 工作位置
+
+无论控制台是否打开，`/worktree` 都会打开工作位置的 **Locations** 标签页（对话视图中为输入框位置面板，控制台中为中栏页面），`/branch` 会打开 **Branches** 标签页。点击选项行中的位置片段（`local` 或 `worktree <name>`）同样会打开 **Locations**；控制台打开时，点击顶栏分支标签在本地分支上会打开 **Branches**，在 worktree 中会打开 **Locations**。
+
+新建 worktree 会从 `HEAD` 检出到 `<root>/.risso/worktrees/<name>`（目录下带写入 `*` 的 `.gitignore`），并使用分支 `risso/<name>`。既有的 `.orca/worktrees/<name>` 与 `orca/<name>` 分支仍可识别、使用和移除。
+
+- 本地未提交的改动以及 `.env` 等被忽略文件留在 Local，不会复制到新的 worktree。
+- 如果当前是在仓库子目录中启动，目标目录存在时会直接进入 `<worktree>/<prefix>`。
+- 项目设置和 MCP 服务器会沿用，而 `AGENTS.md` 等指令文件会从 worktree 目录重新读取。
+- Worktree 不会自动继承 Local 的目录信任状态；如需信任，请在 worktree 会话中执行 `/trust`。
+- 在 **Locations** 中选中非当前会话使用的 worktree 按 `Ctrl+D` 可移除：丢失检出目录时执行清理，干净的 worktree 直接移除（`git worktree remove` + `git branch -d`），存在未提交改动时需先确认；未合并的 `risso/<name>` / `orca/<name>` 分支会被保留。
+
+在 **Branches** 标签页中，可以选择已有分支执行干净的 `git switch`，或选择 `New branch` 通过 `git switch -c` 新建并切换分支。当前有回复正在运行、存在其他附加客户端、目标分支已在其他 worktree 检出，或未提交改动与切换冲突时，切换会被拒绝。
+
 ## 退出
 
 没有轮次在运行时，连按两次 `Ctrl+C` 退出：Risso 结束所有 stdio MCP 服务器，保存会话，恢复终端，然后打印这个会话的 `risso --resume <SESSION_ID>` 命令，通过旧命令启动时则打印 `orca --resume <SESSION_ID>`。

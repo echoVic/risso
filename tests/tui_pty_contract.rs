@@ -6504,3 +6504,167 @@ fn tui_quitting_from_an_agent_says_mains_alarm_pauses() {
     );
     assert_exit_alarm_pause_notice(&mut process, &mut output, &id);
 }
+
+fn work_location_terminal(
+    extra_branch: Option<&str>,
+) -> Option<(PtyProcess, Vec<u8>, tempfile::TempDir, tempfile::TempDir)> {
+    if !Command::new("git")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        return None;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .current_dir(cwd.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    std::fs::write(cwd.path().join("notes.txt"), "initial\n").unwrap();
+    git(&["add", "notes.txt"]);
+    git(&[
+        "-c",
+        "user.name=Risso Test",
+        "-c",
+        "user.email=risso@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=.git/fixture-hooks",
+        "commit",
+        "-qm",
+        "initial commit",
+    ]);
+    git(&["branch", "-M", "main"]);
+    if let Some(branch) = extra_branch {
+        git(&["checkout", "-qb", branch]);
+        std::fs::write(cwd.path().join("branch.txt"), "branch\n").unwrap();
+        git(&["add", "branch.txt"]);
+        git(&[
+            "-c",
+            "user.name=Risso Test",
+            "-c",
+            "user.email=risso@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "core.hooksPath=.git/fixture-hooks",
+            "commit",
+            "-qm",
+            "branch commit",
+        ]);
+        git(&["checkout", "-q", "main"]);
+    }
+    let mut process = PtyProcess::spawn_without_prompt(home.path(), cwd.path()).unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    assert_screen_shows(&process, &mut output, "Message Risso", "composer ready");
+    resize_console_wide(&mut process, &mut output);
+    Some((process, output, home, cwd))
+}
+
+#[test]
+fn tui_work_location_starts_a_conversation_in_a_new_worktree() {
+    let Some((mut process, mut output, _home, cwd)) = work_location_terminal(None) else {
+        return;
+    };
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "Threads", "console open");
+    process.write(b"/worktree\r").unwrap();
+    assert_screen_has_text(&process, &mut output, "New worktree", "Work location page");
+
+    process.write(b"\x1b[B\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("worktree wt-")
+                && screen.contains("· worktree wt-")
+                && screen.contains("Started a new conversation")
+                && screen.contains("Message Risso")
+        },
+        "new worktree conversation started and status bar updated",
+    );
+    let managed_root = cwd.path().join(".risso").join("worktrees");
+    assert!(
+        std::fs::read_dir(&managed_root)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| entry.file_name().to_string_lossy().starts_with("wt-")),
+        "expected managed worktree under {}",
+        managed_root.display()
+    );
+
+    process.write(b"/worktree\r").unwrap();
+    assert_screen_has_text(&process, &mut output, "Local", "Work location reopened");
+    assert_screen_has_text(&process, &mut output, "New worktree", "worktree list loaded");
+    process.write(b"\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("· local") && screen.contains("git:main"),
+        "Local restored the project folder",
+    );
+
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
+fn tui_branch_switch_updates_top_bar_and_workspace_branch() {
+    let Some((mut process, mut output, _home, _cwd)) =
+        work_location_terminal(Some("feature/pty-branch"))
+    else {
+        return;
+    };
+    process.write(b"\x14").unwrap();
+    assert_screen_has_text(&process, &mut output, "git:main", "console top bar shows main");
+    process.write(b"/branch\r").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "feature/pty-branch",
+        "Branches tab loaded feature/pty-branch",
+    );
+
+    process.write(b"\x1b[B\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("git:feature/pty-branch") && !screen.contains("Search branches"),
+        "top bar updated to switched branch",
+    );
+
+    process.write(b"/branch\r").unwrap();
+    assert_screen_has_text(&process, &mut output, "New branch", "Branches reopened");
+    process.write(b"\r").unwrap();
+    assert_screen_has_text(&process, &mut output, "branch name", "New branch form opened");
+    process.write(b"topic/pty-created\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("git:topic/pty-created") && !screen.contains("New branch"),
+        "top bar updated to newly created branch",
+    );
+
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
