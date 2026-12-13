@@ -12,6 +12,11 @@ mod approval_mode_actions;
 mod attachment_routing;
 mod background_approval_actions;
 mod background_tasks;
+#[allow(
+    dead_code,
+    reason = "The branch surface connects these operations in Task 5"
+)]
+mod branches;
 pub mod bridge;
 mod capability_backend;
 mod channels;

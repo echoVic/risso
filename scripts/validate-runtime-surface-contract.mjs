@@ -1306,6 +1306,7 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ["crates/orca-tui/src/console/review/render.rs:render_diff:diff.hunk_rows.clear", 1],
   ["crates/orca-tui/src/console/review/render.rs:render_diff:line.spans.insert", 1],
   ["crates/orca-tui/src/console/review/git.rs:numstat:stats.insert", 1],
+  ["crates/orca-tui/src/worktrees.rs:taken_names:taken.insert", 1],
   ["crates/orca-tui/src/console/terminal.rs:append:self.raw.clear", 1],
   ["crates/orca-tui/src/runtime_event_actions.rs:restore_conversation_draft:state.conversation_drafts.insert", 1],
   ["crates/orca-tui/src/runtime_event_actions.rs:restore_conversation_draft:state.atomic_skill_tokens.clear", 1],

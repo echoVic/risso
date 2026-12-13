@@ -357,6 +357,13 @@
       "windows-test-portability"
     ],
     [
+      "worktree-checkout-hook-fixture",
+      "crates/orca-tui/src/worktrees.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
       "git-write-terminal-fixture",
       "crates/orca-tui/src/git_command.rs",
       "unix_std_api",

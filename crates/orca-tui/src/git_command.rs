@@ -78,7 +78,29 @@ pub(crate) fn run_git_read(
     )
 }
 
+#[allow(
+    dead_code,
+    reason = "Work location connects the new Git operations in Task 5"
+)]
 pub(crate) enum GitWrite<'a> {
+    AddWorktree {
+        path: &'a str,
+        branch: &'a str,
+    },
+    RemoveWorktree {
+        path: &'a str,
+        force: bool,
+    },
+    PruneWorktrees,
+    DeleteMergedBranch {
+        branch: &'a str,
+    },
+    SwitchBranch {
+        branch: &'a str,
+    },
+    CreateAndSwitchBranch {
+        branch: &'a str,
+    },
     Stage(&'a [&'a str]),
     RestoreStaged(&'a [&'a str]),
     RemoveIndex(&'a [&'a str]),
@@ -149,9 +171,42 @@ fn run_git_write_inner(
         _ => None,
     };
     let pushing = matches!(operation, GitWrite::Push { .. });
+    let checking_worktree_diagnostics = matches!(
+        operation,
+        GitWrite::AddWorktree { .. } | GitWrite::DeleteMergedBranch { .. }
+    );
+    let worktree_path;
     let argument;
     let mirror_config;
     let (args, input) = match operation {
+        GitWrite::AddWorktree { path, branch } => {
+            worktree_path = worktree_path_argument(path)?;
+            (
+                vec![
+                    "worktree",
+                    "add",
+                    "-b",
+                    branch,
+                    "--",
+                    &worktree_path,
+                    "HEAD",
+                ],
+                None,
+            )
+        }
+        GitWrite::RemoveWorktree { path, force } => {
+            worktree_path = worktree_path_argument(path)?;
+            let mut args = vec!["worktree", "remove"];
+            if force {
+                args.push("--force");
+            }
+            args.extend(["--", &worktree_path]);
+            (args, None)
+        }
+        GitWrite::PruneWorktrees => (vec!["worktree", "prune"], None),
+        GitWrite::DeleteMergedBranch { branch } => (vec!["branch", "-d", "--", branch], None),
+        GitWrite::SwitchBranch { branch } => (vec!["switch", "--", branch], None),
+        GitWrite::CreateAndSwitchBranch { branch } => (vec!["switch", "-c", branch, "--"], None),
         GitWrite::Stage(paths) => (
             [&["--literal-pathspecs", "add", "--"][..], paths].concat(),
             None,
@@ -239,6 +294,10 @@ fn run_git_write_inner(
         });
     if let Some(action) = reflog_action {
         command.env("GIT_REFLOG_ACTION", action);
+    }
+    if checking_worktree_diagnostics {
+        // Worktree operations distinguish specific Git refusals from other failures.
+        command.env("LC_ALL", "C");
     }
     if pushing {
         if std::env::var_os("GIT_SSH_COMMAND").is_none() && std::env::var_os("GIT_SSH").is_none() {
@@ -330,6 +389,14 @@ fn run_git_write_inner(
     Ok(output)
 }
 
+fn worktree_path_argument(path: &str) -> io::Result<std::borrow::Cow<'_, str>> {
+    #[cfg(windows)]
+    return orca_platform::fs::ordinary_windows_path(path)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error));
+    #[cfg(not(windows))]
+    Ok(std::borrow::Cow::Borrowed(path))
+}
+
 fn git_command(workspace: &Path, args: &[&str]) -> io::Result<Command> {
     #[cfg(windows)]
     let ordinary = workspace
@@ -406,6 +473,154 @@ fn collect_output(
         stdout,
         stderr: output.stderr,
     })
+}
+
+const LOCATION_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const LOCATION_WRITE_TIMEOUT: Duration = Duration::from_secs(120);
+const LOCATION_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+
+pub(crate) fn read_location_git(cwd: &Path, args: &[&str]) -> Result<GitCommandResult, String> {
+    let output = run_git_read(
+        cwd,
+        args,
+        "tui:git-location",
+        LOCATION_READ_TIMEOUT,
+        LOCATION_OUTPUT_LIMIT,
+        None,
+        || false,
+    )
+    .map_err(|error| location_git_error(args[0], &error.to_string()))?;
+    if output.timed_out || output.cancelled || output.stdout_omitted {
+        return Err(location_git_failure(args[0], &output));
+    }
+    Ok(output)
+}
+
+pub(crate) fn location_git_stdout(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    let output = read_location_git(cwd, args)?;
+    if !output.success {
+        return Err(location_git_failure(args[0], &output));
+    }
+    String::from_utf8(output.stdout)
+        .map_err(|error| location_git_error(args[0], &error.to_string()))
+}
+
+pub(crate) fn write_location_git(
+    cwd: &Path,
+    op: &str,
+    write: GitWrite<'_>,
+) -> Result<GitCommandResult, String> {
+    run_git_write(cwd, write, "tui:git-location", LOCATION_WRITE_TIMEOUT)
+        .map_err(|error| location_git_error(op, &error.to_string()))
+}
+
+pub(crate) fn location_write_succeeded(output: &GitCommandResult) -> bool {
+    output.success && !output.timed_out && !output.cancelled
+}
+
+pub(crate) fn location_git_failure(op: &str, output: &GitCommandResult) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason = if output.timed_out {
+        "timed out"
+    } else if output.cancelled {
+        "cancelled"
+    } else if output.stdout_omitted {
+        "output exceeded the read limit"
+    } else if stderr.is_empty() {
+        "no error details from Git"
+    } else {
+        &stderr
+    };
+    location_git_error(op, reason)
+}
+
+pub(crate) fn location_git_error(op: &str, reason: &str) -> String {
+    format!(
+        "git {op} failed: {}",
+        reason.lines().next().unwrap_or(reason)
+    )
+}
+
+#[cfg(test)]
+pub(crate) mod test_repo {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn git_available(workspace: &Path) -> bool {
+        run_git(
+            workspace,
+            &["--version"],
+            "test:git",
+            Duration::from_secs(10),
+            4096,
+        )
+        .is_ok_and(|output| output.success)
+    }
+
+    pub(crate) fn init() -> Option<TempDir> {
+        let directory = tempfile::Builder::new()
+            .prefix("risso 界 ")
+            .tempdir()
+            .unwrap();
+        if !git_available(directory.path()) {
+            return None;
+        }
+        repo_git(directory.path(), &["init", "-q", "-b", "main"]);
+        // Fixtures use only the hooks they install themselves.
+        repo_git(
+            directory.path(),
+            &[
+                "config",
+                "core.hooksPath",
+                directory.path().join(".git/hooks").to_str().unwrap(),
+            ],
+        );
+        Some(directory)
+    }
+
+    pub(crate) fn repo_git(workspace: &Path, args: &[&str]) -> String {
+        let output = run_git(workspace, args, "test:git", Duration::from_secs(10), 65536).unwrap();
+        assert!(
+            output.success,
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    pub(crate) fn commit(workspace: &Path, subject: &str, date: Option<&str>) {
+        repo_git(workspace, &["add", "-A"]);
+        let mut args = vec![
+            "-c",
+            "user.name=Orca Test",
+            "-c",
+            "user.email=orca@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-qm",
+            subject,
+        ];
+        if let Some(date) = date {
+            args.extend(["--date", date]);
+            let mut command = git_command(workspace, &args).unwrap();
+            command.env("GIT_COMMITTER_DATE", date);
+            let output = command.output().unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        } else {
+            repo_git(workspace, &args);
+        }
+    }
+
+    pub(crate) fn worktree_add(workspace: &Path, args: &[&str]) {
+        let args = [&["worktree", "add"][..], args].concat();
+        repo_git(workspace, &args);
+    }
 }
 
 #[cfg(test)]
