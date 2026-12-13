@@ -1,7 +1,5 @@
 use std::io::{self, Write};
-use std::path::Path;
-#[cfg(test)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -171,14 +169,12 @@ fn run_tui_backend(config: RunConfig, remote: Option<crate::acp_client::AttachOp
     }
 }
 
-fn launch_project_path(workspace_root: &Path) -> String {
-    if let Ok(path) = workspace_root.canonicalize() {
-        let project = crate::worktrees::project_folder_of(&path);
-        if project != path {
-            return project.display().to_string();
-        }
-    }
-    workspace_root.display().to_string()
+pub(crate) fn launch_paths(workspace_root: &Path) -> (PathBuf, PathBuf) {
+    let folder = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let project = crate::worktrees::project_folder_of(&folder);
+    (folder, project)
 }
 
 fn run_tui_inner(
@@ -219,6 +215,7 @@ fn run_tui_inner(
     const MAX_SUPERVISED_TUI_TASKS: usize = 32;
 
     let workspace_root = syntax_workspace_root(&config);
+    let (launch_folder, launch_project) = launch_paths(&workspace_root);
     let (action_tx, action_rx) = user_action_channel();
     let mention_search = MentionSearchManager::new_roots(
         mention_search_roots(&config, &workspace_root),
@@ -252,7 +249,12 @@ fn run_tui_inner(
         workspace_status::display_cwd(&workspace_root),
     );
     state.console_event_tx = Some(event_tx.clone());
-    state.project_path = launch_project_path(&workspace_root);
+    let display_project = if launch_project == launch_folder {
+        &workspace_root
+    } else {
+        &launch_project
+    };
+    state.project_path = display_project.display().to_string();
     state.workspace_path = workspace_root.display().to_string();
     workspace_status::read_on_worker(workspace_root.clone(), event_tx.clone());
     // `cli::run_attached` is the one caller that passes a daemon to attach to.
@@ -289,8 +291,8 @@ fn run_tui_inner(
     let agent_preloaded = Arc::clone(&preloaded_transcript);
     let agent_event_tx = event_tx.clone();
     let agent_workflow_notifications = pending_workflow_notifications.clone();
-    let agent_controller =
-        TuiSurfaceTaskControl::new().with_user_config_dir(orca_core::config::file::config_dir());
+    let agent_controller = TuiSurfaceTaskControl::for_launch(launch_folder, launch_project)
+        .with_user_config_dir(orca_core::config::file::config_dir());
     let alarm_runtime = agent_controller.clone();
     let exit_runtime = agent_controller.clone();
     let schedule_runtime = agent_controller.clone();
@@ -309,7 +311,13 @@ fn run_tui_inner(
 
     let local_runtime = remote.is_none();
     let runtime = if let Some(remote) = remote {
-        TuiAgentRuntime::spawn_acp(remote, workspace_root.clone(), action_rx, event_tx.clone())
+        TuiAgentRuntime::spawn_acp(
+            remote,
+            workspace_root.clone(),
+            action_rx,
+            event_tx.clone(),
+            agent_controller,
+        )
     } else {
         TuiAgentRuntime::spawn_hosted(
             action_rx,
@@ -509,7 +517,8 @@ fn spawn_hosted_tui_test_runtime_with_background_capacity(
 ) -> TuiAgentRuntime {
     let event_tx = spawn_unwrapped_tui_test_event_sender(event_tx);
     let pending = bridge::PendingWorkflowNotifications::new();
-    let controller = TuiSurfaceTaskControl::new();
+    let controller =
+        TuiSurfaceTaskControl::for_folder_for_test(&syntax_workspace_root(&config.lock().unwrap()));
     let agent_config = Arc::clone(&config);
     let agent_preloaded = Arc::clone(&preloaded);
     let agent_events = event_tx.clone();

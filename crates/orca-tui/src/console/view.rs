@@ -307,7 +307,7 @@ mod tests {
 
     fn location_state() -> AppState {
         let mut state = crate::test_support::golden_state();
-        state.project_path = "/dev/orca".into();
+        state.project_path = "/dev/risso".into();
         state.workspace_path = state.project_path.clone();
         state.workspace_git = Some(GitIdentity::Branch("main".into()));
         state.console = Some(Default::default());
@@ -318,17 +318,19 @@ mod tests {
     fn the_option_row_and_top_bar_name_the_location() {
         let mut state = location_state();
         let local = crate::test_support::frame_string(&mut state, 160, 40);
-        assert!(local.starts_with("orca  git:main ▾"), "{local}");
+        assert!(local.starts_with("risso  git:main ▾"), "{local}");
         assert!(local.contains(" · local"), "{local}");
 
-        state.workspace_path = "/dev/orca/.orca/worktrees/wt-1207-abcd".into();
-        state.workspace_git = Some(GitIdentity::Branch("orca/wt-1207-abcd".into()));
-        let worktree = crate::test_support::frame_string(&mut state, 160, 40);
-        assert!(
-            worktree.starts_with("orca  worktree wt-1207-abcd ▾"),
-            "{worktree}"
-        );
-        assert!(worktree.contains(" · worktree wt-1207-abcd"), "{worktree}");
+        state.workspace_git = Some(GitIdentity::Branch("risso/wt-1207-abcd".into()));
+        for directory in [".risso", ".orca"] {
+            state.workspace_path = format!("/dev/risso/{directory}/worktrees/wt-1207-abcd");
+            let worktree = crate::test_support::frame_string(&mut state, 160, 40);
+            assert!(
+                worktree.starts_with("risso  worktree wt-1207-abcd ▾"),
+                "{worktree}"
+            );
+            assert!(worktree.contains(" · worktree wt-1207-abcd"), "{worktree}");
+        }
     }
 
     #[test]
@@ -343,7 +345,8 @@ mod tests {
                 .starts_with("other-project  git:main ▾")
         );
         state.workspace_path =
-            "/elsewhere/other-project/.orca/worktrees/wt-1207-abcd/packages/終端".into();
+            "/elsewhere/other-project/.risso/worktrees/wt-1207-abcd/packages/終端".into();
+        state.workspace_git = Some(GitIdentity::Branch("risso/wt-1207-abcd".into()));
         assert!(
             top_bar(&state, &theme, 160, now)
                 .to_string()
@@ -354,9 +357,10 @@ mod tests {
     #[test]
     fn golden_console_worktree() {
         let mut state = location_state();
-        state.workspace_path = "/dev/orca/.orca/worktrees/wt-1207-abcd".into();
+        state.app_version = "0.6.0-rc.1".into();
+        state.workspace_path = "/dev/risso/.risso/worktrees/wt-1207-abcd".into();
         state.cwd = state.workspace_path.clone();
-        state.workspace_git = Some(GitIdentity::Branch("orca/wt-1207-abcd".into()));
+        state.workspace_git = Some(GitIdentity::Branch("risso/wt-1207-abcd".into()));
         let frame = crate::test_support::frame_string(&mut state, 160, 40);
         crate::test_support::assert_golden("console-worktree-160x40", &frame);
     }

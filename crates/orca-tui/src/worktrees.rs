@@ -1,7 +1,8 @@
 use std::path::{Component, Path, PathBuf};
 
-/// Where a canonical path sits when it is inside an Orca worktree
-/// `<root>/.orca/worktrees/<name>/<rest>`.
+use orca_core::project_dirs::PROJECT_DIR_NAMES;
+
+/// Where a path sits inside a Risso or legacy Orca worktree.
 pub(crate) struct OrcaWorktreePlace {
     pub(crate) root: PathBuf,
     pub(crate) name: String,
@@ -16,7 +17,9 @@ pub(crate) fn orca_worktree_of(path: &Path) -> Option<OrcaWorktreePlace> {
     let mut root = PathBuf::new();
     let mut components = path.components().peekable();
     while let Some(component) = components.next() {
-        if component == Component::Normal(".orca".as_ref())
+        if PROJECT_DIR_NAMES
+            .iter()
+            .any(|name| component == Component::Normal(name.as_ref()))
             && components.peek() == Some(&Component::Normal("worktrees".as_ref()))
         {
             components.next();
@@ -34,7 +37,7 @@ pub(crate) fn orca_worktree_of(path: &Path) -> Option<OrcaWorktreePlace> {
     None
 }
 
-/// The project folder a canonical path belongs to: `<root>/<rest>` inside an Orca worktree, else the path.
+/// The project folder is `<root>/<rest>` inside a managed worktree, or the path itself.
 pub(crate) fn project_folder_of(path: &Path) -> PathBuf {
     orca_worktree_of(path).map_or_else(
         || path.to_path_buf(),
@@ -43,4 +46,32 @@ pub(crate) fn project_folder_of(path: &Path) -> PathBuf {
             root
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn risso_and_legacy_worktrees_belong_to_their_project() {
+        let project = Path::new("projects").join("main");
+        for directory in [".risso", ".orca"] {
+            let worktree = project.join(directory).join("worktrees").join("wt-test");
+            let place = orca_worktree_of(&worktree).unwrap_or_else(|| {
+                panic!("{} should be recognized as a worktree", worktree.display())
+            });
+            assert_eq!(place.root, project);
+            assert_eq!(place.name, "wt-test");
+            assert_eq!(place.rest, Path::new(""));
+            assert_eq!(project_folder_of(&worktree), project);
+
+            let subfolder = Path::new("packages").join("界");
+            let nested = worktree.join(&subfolder);
+            let place = orca_worktree_of(&nested).unwrap();
+            assert_eq!(place.root, project);
+            assert_eq!(place.name, "wt-test");
+            assert_eq!(place.rest, subfolder);
+            assert_eq!(project_folder_of(&nested), project.join(subfolder));
+        }
+    }
 }

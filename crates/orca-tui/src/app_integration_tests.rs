@@ -8,15 +8,22 @@ fn a_project_launched_inside_an_orca_worktree_uses_the_main_folder() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("project");
     let project = root.join("packages/app");
-    let worktree = root.join(".orca/worktrees/wt-1207-aaaa/packages/app");
     std::fs::create_dir_all(&project).unwrap();
-    std::fs::create_dir_all(&worktree).unwrap();
-
-    assert_eq!(
-        launch_project_path(&worktree),
-        project.canonicalize().unwrap().display().to_string()
-    );
-    assert_eq!(launch_project_path(&project), project.display().to_string());
+    for directory in [".risso", ".orca"] {
+        let worktree = root
+            .join(directory)
+            .join("worktrees/wt-1207-aaaa/packages/app");
+        std::fs::create_dir_all(&worktree).unwrap();
+        assert_eq!(
+            launch_paths(&worktree),
+            (
+                worktree.canonicalize().unwrap(),
+                project.canonicalize().unwrap()
+            )
+        );
+    }
+    let canonical = project.canonicalize().unwrap();
+    assert_eq!(launch_paths(&project), (canonical.clone(), canonical));
 }
 
 #[test]
@@ -3154,12 +3161,13 @@ struct AttachedHostedTuiHarness {
 
 impl AttachedHostedTuiHarness {
     fn start(config: RunConfig) -> Self {
+        let controller =
+            TuiSurfaceTaskControl::for_folder_for_test(&syntax_workspace_root(&config));
         let config = Arc::new(Mutex::new(config));
         let preloaded = Arc::new(Mutex::new(None));
         let (event_tx, event_rx) = mpsc::unbounded();
         let (action_tx, action_rx) = mpsc::unbounded();
         let pending = bridge::PendingWorkflowNotifications::new();
-        let controller = TuiSurfaceTaskControl::new();
         let agent_config = Arc::clone(&config);
         let agent_preloaded = Arc::clone(&preloaded);
         let agent_events = event_tx.clone();

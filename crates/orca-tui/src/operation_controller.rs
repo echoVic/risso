@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -29,8 +29,8 @@ pub(crate) struct TuiSurfaceTaskControl {
     process_interrupt: ProcessInterruptHandle,
     user_config_dir: Option<PathBuf>,
     pub(crate) last_valid_mcp: Arc<Mutex<Option<crate::protocol::McpAttachmentConfigs>>>,
-    launch_project_path: Arc<Mutex<Option<PathBuf>>>,
-    launch_folder_path: Arc<Mutex<Option<PathBuf>>>,
+    launch_folder: PathBuf,
+    launch_project: PathBuf,
 }
 
 /// Holds the next background command stop until the test lets it go.
@@ -39,16 +39,27 @@ pub(crate) static TERMINAL_STOP_GATE: std::sync::Mutex<Option<crossbeam_channel:
     std::sync::Mutex::new(None);
 
 impl TuiSurfaceTaskControl {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn for_launch(launch_folder: PathBuf, launch_project: PathBuf) -> Self {
         Self {
             hosted: Arc::new(HostedOperationState::default()),
             surface_ids: Arc::new(OperationIdAllocator::default()),
             process_interrupt: ProcessInterruptHandle::shared_with_runtime(),
             user_config_dir: None,
             last_valid_mcp: Default::default(),
-            launch_project_path: Default::default(),
-            launch_folder_path: Default::default(),
+            launch_folder,
+            launch_project,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::for_folder_for_test(&std::env::current_dir().unwrap_or_default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_folder_for_test(folder: &Path) -> Self {
+        let (launch_folder, launch_project) = crate::app::launch_paths(folder);
+        Self::for_launch(launch_folder, launch_project)
     }
 
     pub(crate) fn with_user_config_dir(mut self, dir: Option<PathBuf>) -> Self {
@@ -60,32 +71,12 @@ impl TuiSurfaceTaskControl {
         self.user_config_dir.as_deref()
     }
 
-    pub(crate) fn launch_project_path(&self, config: &orca_core::config::RunConfig) -> PathBuf {
-        let mut stored = self.launch_project_path.lock().unwrap();
-        if let Some(path) = stored.as_ref() {
-            return path.clone();
-        }
-        let cwd = config
-            .cwd
-            .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let canonical = cwd.canonicalize().unwrap_or(cwd);
-        let project = crate::worktrees::project_folder_of(&canonical);
-        *stored = Some(project.clone());
-        *self.launch_folder_path.lock().unwrap() = Some(canonical);
-        project
+    pub(crate) fn launch_project(&self) -> &Path {
+        &self.launch_project
     }
 
-    pub(crate) fn launch_folder_path(&self, config: &orca_core::config::RunConfig) -> PathBuf {
-        if let Some(path) = self.launch_folder_path.lock().unwrap().as_ref() {
-            return path.clone();
-        }
-        self.launch_project_path(config);
-        self.launch_folder_path
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("launch folder is initialized with launch project")
+    pub(crate) fn launch_folder(&self) -> &Path {
+        &self.launch_folder
     }
 
     #[cfg(test)]

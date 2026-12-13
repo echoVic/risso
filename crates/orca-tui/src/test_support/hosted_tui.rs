@@ -198,7 +198,10 @@ pub(crate) struct Tui {
 
 impl Tui {
     pub(crate) fn start(config: RunConfig) -> Self {
-        Self::start_with_control(config, TuiSurfaceTaskControl::new())
+        let control = TuiSurfaceTaskControl::for_folder_for_test(
+            &crate::workspace_config::syntax_workspace_root(&config),
+        );
+        Self::start_with_control(config, control)
     }
 
     /// `orca` with `config` on a first run, before setup is done: its MCP
@@ -211,7 +214,9 @@ impl Tui {
             !first_run.acknowledged,
             "the workspace was accepted already"
         );
-        let control = TuiSurfaceTaskControl::new();
+        let control = TuiSurfaceTaskControl::for_folder_for_test(
+            &crate::workspace_config::syntax_workspace_root(&config),
+        );
         control.hold_mcp_prestart();
         let mut tui = Self::start_with_control(config, control);
         tui.state.status = crate::types::AppStatus::Setup;

@@ -60,7 +60,6 @@ pub struct SavedCatalogCompletion {
 static NEXT_LOAD_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn open_at_launch(state: &mut AppState) {
-    let _ = wait_for_saved_session_index();
     let Ok(page) = read_page(0, None, false) else {
         return;
     };
@@ -76,16 +75,6 @@ pub(crate) fn open_at_launch(state: &mut AppState) {
     if matches!(&surface.data, SurfaceData::Sessions(data) if !data.catalog.sessions().is_empty()) {
         state.command_surface = Some(surface);
     }
-}
-
-fn wait_for_saved_session_index() -> std::io::Result<()> {
-    #[cfg(test)]
-    {
-        WAIT_FOR_INDEX_CALLS.with(|calls| calls.set(calls.get() + 1));
-        Ok(())
-    }
-    #[cfg(not(test))]
-    RuntimeSurfaceHostHandle::wait_for_saved_session_index()
 }
 
 pub(crate) fn show_session_page(state: &mut AppState, page: SessionSummaryPage) {
@@ -645,75 +634,4 @@ pub(super) fn on_command(
     relocate(state, surface, previous_id.as_deref());
     ensure_matches(state, surface, 0);
     SurfaceOutcome::Stay
-}
-
-#[cfg(test)]
-thread_local! {
-    static WAIT_FOR_INDEX_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::session_catalog::with_pages;
-    use crossbeam_channel::unbounded;
-
-    fn summary(id: &str, cwd: &str) -> SessionSummary {
-        serde_json::from_value(serde_json::json!({
-            "session_id": id,
-            "storage_identity": id,
-            "title": id,
-            "cwd": cwd,
-            "provider": "deepseek",
-            "created_at": "2026-11-29T00:00:00Z",
-            "updated_at": "2026-11-29T00:00:00Z",
-            "path": format!("{id}.jsonl"),
-            "archived": false,
-            "forked": false,
-            "runtime_workspace_roots": [],
-            "permission_rule_count": 0,
-            "additional_working_directories": [],
-            "network_domain_permissions": {},
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn launch_sessions_wait_for_the_saved_index_before_filtering_the_project() {
-        let project = tempfile::tempdir().unwrap();
-        let other = summary("other", "/other-project");
-        let current = summary("current", project.path().to_str().unwrap());
-        let first = SessionSummaryPage {
-            sessions: vec![other],
-            next_offset: Some(1),
-            backfill_complete: true,
-        };
-        let second = SessionSummaryPage {
-            sessions: vec![current],
-            next_offset: None,
-            backfill_complete: true,
-        };
-        let mut state = AppState::new(
-            unbounded().0,
-            "test".into(),
-            "model".into(),
-            project.path().display().to_string(),
-        );
-        state.project_path = project.path().display().to_string();
-        WAIT_FOR_INDEX_CALLS.with(|calls| calls.set(0));
-        with_pages([(0, first), (1, second)], || {
-            open_at_launch(&mut state);
-        });
-        assert_eq!(WAIT_FOR_INDEX_CALLS.with(|calls| calls.get()), 1);
-        let Some(surface) = state.command_surface.as_ref() else {
-            panic!("launch sessions page should remain open");
-        };
-        let SurfaceData::Sessions(data) = &surface.data else {
-            panic!("launch surface should be sessions");
-        };
-        assert!(
-            data.catalog
-                .is_project(&data.catalog.sessions()[1], &state.project_path)
-        );
-    }
 }

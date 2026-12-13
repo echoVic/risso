@@ -45,24 +45,24 @@ fn config_for_saved_folder(
     control: &TuiSurfaceTaskControl,
 ) -> Result<RunConfig, String> {
     let folder = Path::new(cwd);
-    let launch_project = control.launch_project_path(config);
-    let launch_folder = control.launch_folder_path(config);
-    let canonical = match folder.canonicalize() {
-        Ok(path) => path,
+    let launch_project = control.launch_project();
+    let launch_folder = control.launch_folder();
+    let saved_folder = match folder.canonicalize() {
+        Ok(path) => (crate::worktrees::project_folder_of(&path) == launch_project).then_some(path),
         Err(error)
             if matches!(
                 error.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
             ) =>
         {
-            let candidate_project = crate::worktrees::project_folder_of(folder)
+            let candidate_project = crate::worktrees::project_folder_of(folder);
+            let candidate_project = candidate_project
                 .canonicalize()
-                .unwrap_or_else(|_| crate::worktrees::project_folder_of(folder));
+                .unwrap_or(candidate_project);
             if candidate_project == launch_project {
                 return Err(missing_conversation_folder(folder));
             }
-            return Ok(orca_runtime::config_for_folder(config, &launch_folder)
-                .unwrap_or_else(|_| config.clone()));
+            None
         }
         Err(error) => {
             return Err(format!(
@@ -71,16 +71,14 @@ fn config_for_saved_folder(
             ));
         }
     };
-    if crate::worktrees::project_folder_of(&canonical) != launch_project {
-        return Ok(orca_runtime::config_for_folder(config, &launch_folder)
-            .unwrap_or_else(|_| config.clone()));
-    }
-    let caller = config
-        .cwd
-        .clone()
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    if caller.canonicalize().ok().as_deref() == Some(canonical.as_path()) {
+    let target = saved_folder.as_deref().unwrap_or(launch_folder);
+    let caller = crate::workspace_config::syntax_workspace_root(config);
+    if caller.canonicalize().ok().as_deref() == Some(target) {
         return Ok(config.clone());
+    }
+    if saved_folder.is_none() {
+        return Ok(orca_runtime::config_for_folder(config, launch_folder)
+            .unwrap_or_else(|_| config.clone()));
     }
     orca_runtime::config_for_folder(config, folder).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
@@ -956,13 +954,12 @@ mod tests {
     fn a_conversation_from_another_project_resumes_where_it_did_before() {
         let launch = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
-        let config = crate::test_support::test_run_config();
-        let mut config = config;
+        let mut config = crate::test_support::test_run_config();
         config.cwd = Some(launch.path().to_path_buf());
-        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let control = TuiSurfaceTaskControl::for_folder_for_test(launch.path());
         let prepared = config_for_saved_folder(&config, other.path().to_str().unwrap(), &control)
             .expect("other-project resume remains allowed");
-        assert_eq!(prepared.cwd, Some(launch.path().canonicalize().unwrap()));
+        assert_eq!(prepared.cwd, config.cwd);
     }
 
     #[test]
@@ -971,10 +968,10 @@ mod tests {
         let moved = launch.path().join("moved-project/removed");
         let mut config = crate::test_support::test_run_config();
         config.cwd = Some(launch.path().to_path_buf());
-        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let control = TuiSurfaceTaskControl::for_folder_for_test(launch.path());
         let prepared = config_for_saved_folder(&config, moved.to_str().unwrap(), &control)
             .expect("moved project resume remains allowed");
-        assert_eq!(prepared.cwd, Some(launch.path().canonicalize().unwrap()));
+        assert_eq!(prepared.cwd, config.cwd);
     }
 
     #[test]
@@ -983,10 +980,43 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         let mut config = crate::test_support::test_run_config();
         config.cwd = Some(launch.path().to_path_buf());
-        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let control = TuiSurfaceTaskControl::for_folder_for_test(launch.path());
         let prepared = config_for_saved_folder(&config, other.path().to_str().unwrap(), &control)
             .expect("continue remains in the launch folder");
-        assert_eq!(prepared.cwd, Some(launch.path().canonicalize().unwrap()));
+        assert_eq!(prepared.cwd, config.cwd);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn another_projects_conversation_keeps_the_callers_spelling() {
+        #[cfg(unix)]
+        use std::os::unix::fs::symlink;
+        #[cfg(windows)]
+        use std::os::windows::fs::symlink_dir as symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().join("launch");
+        let alias = launch.join("alias");
+        let other = root.path().join("other");
+        std::fs::create_dir(&launch).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        if let Err(error) = symlink(&launch, &alias) {
+            if cfg!(windows) && error.kind() == std::io::ErrorKind::PermissionDenied {
+                return;
+            }
+            panic!("could not create launch folder symlink: {error}");
+        }
+
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(alias);
+        config.runtime_workspace_roots = Some(vec![launch.clone()]);
+        let control = TuiSurfaceTaskControl::for_folder_for_test(&launch);
+        let prepared = config_for_saved_folder(&config, other.to_str().unwrap(), &control).unwrap();
+        assert_eq!(prepared.cwd, config.cwd);
+        assert_eq!(
+            prepared.runtime_workspace_roots,
+            config.runtime_workspace_roots
+        );
     }
 
     #[test]
@@ -997,7 +1027,7 @@ mod tests {
         std::fs::create_dir_all(&worktree).unwrap();
         let mut config = crate::test_support::test_run_config();
         config.cwd = Some(launch.clone());
-        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let control = TuiSurfaceTaskControl::for_folder_for_test(&launch);
         let prepared = config_for_saved_folder(&config, worktree.to_str().unwrap(), &control)
             .expect("same-project worktree resumes");
         assert_eq!(prepared.cwd, Some(worktree.canonicalize().unwrap()));
@@ -1013,12 +1043,28 @@ mod tests {
         std::fs::create_dir_all(&other).unwrap();
         let mut config = crate::test_support::test_run_config();
         config.cwd = Some(launch.clone());
-        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let control = TuiSurfaceTaskControl::for_folder_for_test(&launch);
         let worktree_config =
             config_for_saved_folder(&config, worktree.to_str().unwrap(), &control).unwrap();
         let other_config =
             config_for_saved_folder(&worktree_config, other.to_str().unwrap(), &control).unwrap();
         assert_eq!(other_config.cwd, Some(launch.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn the_launch_folder_stays_put_after_the_caller_moves_into_a_worktree() {
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().join("project");
+        let worktree = launch.join(".orca/worktrees/wt-test");
+        let other = root.path().join("other");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir(&other).unwrap();
+        let control = TuiSurfaceTaskControl::for_folder_for_test(&launch);
+
+        let mut caller = crate::test_support::test_run_config();
+        caller.cwd = Some(worktree);
+        let prepared = config_for_saved_folder(&caller, other.to_str().unwrap(), &control).unwrap();
+        assert_eq!(prepared.cwd, Some(launch.canonicalize().unwrap()));
     }
 
     #[test]
@@ -1028,8 +1074,8 @@ mod tests {
         std::fs::create_dir_all(&launch).unwrap();
         let missing = launch.join(".orca/worktrees/removed");
         let mut config = crate::test_support::test_run_config();
-        config.cwd = Some(launch);
-        let control = TuiSurfaceTaskControl::isolated_for_test();
+        config.cwd = Some(launch.clone());
+        let control = TuiSurfaceTaskControl::for_folder_for_test(&launch);
         let error = config_for_saved_folder(&config, missing.to_str().unwrap(), &control)
             .expect_err("missing same-project worktree");
         assert_eq!(error, missing_conversation_folder(&missing));

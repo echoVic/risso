@@ -454,7 +454,7 @@ mod tests {
     fn sessions_in_orca_worktrees_group_under_their_project() {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
-        let first = project.join(".orca/worktrees/wt-1207-aaaa");
+        let first = project.join(".risso/worktrees/wt-1207-aaaa");
         let second = project.join(".orca/worktrees/wt-1207-bbbb");
         std::fs::create_dir_all(&first).unwrap();
         std::fs::create_dir_all(&second).unwrap();
@@ -467,6 +467,14 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert!(groups[0].current);
         assert_eq!(groups[0].sessions.len(), 3);
+        assert_eq!(
+            catalog.worktree_label(first.to_str().unwrap()).as_deref(),
+            Some("worktree wt-1207-aaaa")
+        );
+        assert_eq!(
+            catalog.worktree_label(second.to_str().unwrap()).as_deref(),
+            Some("worktree wt-1207-bbbb")
+        );
 
         let other_catalog = catalog_for_folders(temp.path(), &[("external", &first)]);
         let groups = other_catalog.projects();
@@ -475,11 +483,13 @@ mod tests {
             project.canonicalize().unwrap().to_str().unwrap()
         );
 
-        std::fs::remove_dir(&second).unwrap();
-        let catalog = catalog_for_folders(&project, &[("removed", &second)]);
-        let groups = catalog.projects();
-        assert!(groups[0].current);
-        assert_eq!(groups[0].sessions[0].session_id, "removed");
+        for worktree in [&first, &second] {
+            std::fs::remove_dir(worktree).unwrap();
+            let catalog = catalog_for_folders(&project, &[("removed", worktree)]);
+            let groups = catalog.projects();
+            assert!(groups[0].current, "{}", worktree.display());
+            assert_eq!(groups[0].sessions[0].session_id, "removed");
+        }
     }
 
     #[test]
@@ -530,16 +540,21 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("project");
         let project = root.join("packages/界");
-        let worktree = root.join(".orca/worktrees/wt-1207-aaaa/packages/界");
         std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(&worktree).unwrap();
+        for directory in [".risso", ".orca"] {
+            let worktree = root
+                .join(directory)
+                .join("worktrees/wt-1207-aaaa/packages/界");
+            std::fs::create_dir_all(&worktree).unwrap();
 
-        let catalog = catalog_for_folders(&project, &[("root", &root), ("subfolder", &worktree)]);
-        let groups = catalog.projects();
-        assert!(groups[0].current);
-        assert_eq!(groups[0].sessions[0].session_id, "subfolder");
-        assert!(!groups[1].current);
-        assert_eq!(groups[1].sessions[0].session_id, "root");
+            let catalog =
+                catalog_for_folders(&project, &[("root", &root), ("subfolder", &worktree)]);
+            let groups = catalog.projects();
+            assert!(groups[0].current, "{}", worktree.display());
+            assert_eq!(groups[0].sessions[0].session_id, "subfolder");
+            assert!(!groups[1].current);
+            assert_eq!(groups[1].sessions[0].session_id, "root");
+        }
     }
 
     fn catalog(sessions: Vec<SessionSummary>) -> SessionCatalog {

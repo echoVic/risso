@@ -25,6 +25,7 @@ impl TuiAgentRuntime {
         cwd: std::path::PathBuf,
         actions: Receiver<UserAction>,
         events: Sender<TuiEvent>,
+        controller: TuiSurfaceTaskControl,
     ) -> io::Result<Self> {
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let remote_stop = stop.clone();
@@ -42,7 +43,7 @@ impl TuiAgentRuntime {
                 }
             })?;
         Ok(Self {
-            controller: TuiSurfaceTaskControl::new(),
+            controller,
             dispatcher: None,
             agent: Some(agent),
             host: None,
