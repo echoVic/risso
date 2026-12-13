@@ -284,6 +284,38 @@ impl AppState {
             TuiEvent::ReviewWriteFinished { token, result } => {
                 crate::console::review::apply_write(self, token, result);
             }
+            TuiEvent::WorktreesLoaded {
+                token,
+                result,
+                root_trusted,
+            } => {
+                crate::surfaces::work_location::apply_worktrees_loaded(
+                    self,
+                    token,
+                    result,
+                    root_trusted,
+                );
+            }
+            TuiEvent::WorktreeCreated { token, result } => {
+                crate::surfaces::work_location::apply_worktree_created(self, token, result);
+            }
+            TuiEvent::WorktreeRemoved {
+                token,
+                name,
+                result,
+            } => {
+                crate::surfaces::work_location::apply_worktree_removed(self, token, &name, result);
+            }
+            TuiEvent::BranchesLoaded { token, result } => {
+                crate::surfaces::work_location::apply_branches_loaded(self, token, result);
+            }
+            TuiEvent::BranchSwitched {
+                token,
+                folder,
+                result,
+            } => {
+                crate::surfaces::work_location::apply_branch_switched(self, token, &folder, result);
+            }
             TuiEvent::ToolImagesLoaded { call_id, result } => {
                 if self.pending_tool_image_call_id.as_deref() != Some(call_id.as_str()) {
                     return;

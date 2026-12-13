@@ -16,11 +16,12 @@ pub(crate) enum SurfaceKind {
     GoalsWorkflows,
     Help,
     Schedule,
+    WorkLocation,
 }
 
 impl SurfaceKind {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Sessions,
         Self::ModelMode,
         Self::Mcp,
@@ -30,6 +31,7 @@ impl SurfaceKind {
         Self::GoalsWorkflows,
         Self::Help,
         Self::Schedule,
+        Self::WorkLocation,
     ];
 
     pub(crate) fn title(self) -> &'static str {
@@ -43,6 +45,7 @@ impl SurfaceKind {
             Self::GoalsWorkflows => "Goals & workflows",
             Self::Help => "Help",
             Self::Schedule => "Schedule",
+            Self::WorkLocation => "Work location",
         }
     }
 }
@@ -103,6 +106,7 @@ pub(crate) enum SurfaceData {
     Mcp(crate::surfaces::mcp::McpSurfaceState),
     ModelMode(crate::surfaces::model_mode::ModelModeState),
     Sessions(crate::surfaces::sessions::SessionsSurfaceState),
+    WorkLocation(crate::surfaces::work_location::WorkLocationState),
     #[cfg(test)]
     Fixture(Vec<SurfaceItem>),
 }
@@ -235,6 +239,9 @@ pub(crate) enum ConfirmAction {
     Dispatch(Box<UserAction>),
     RemoveMcp {
         dir: std::path::PathBuf,
+        name: String,
+    },
+    RemoveWorktree {
         name: String,
     },
 }

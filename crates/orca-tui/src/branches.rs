@@ -11,8 +11,9 @@ use crate::worktrees::{
     registered_worktrees, repository_root, verify_head,
 };
 
+#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct LocalBranch {
+pub struct LocalBranch {
     pub(crate) name: String,
     pub(crate) commit: String,
     pub(crate) subject: String,
@@ -21,8 +22,9 @@ pub(crate) struct LocalBranch {
     pub(crate) worktree_path: Option<PathBuf>,
 }
 
+#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct FolderBranches {
+pub struct FolderBranches {
     pub(crate) folder: PathBuf,
     pub(crate) head: ProjectHead,
     pub(crate) local_changes: bool,

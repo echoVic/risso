@@ -413,6 +413,34 @@ pub enum TuiEvent {
         token: u64,
         result: Result<String, String>,
     },
+    #[doc(hidden)]
+    WorktreesLoaded {
+        token: u64,
+        result: Result<crate::worktrees::ProjectWorktrees, String>,
+        root_trusted: bool,
+    },
+    #[doc(hidden)]
+    WorktreeCreated {
+        token: u64,
+        result: Result<crate::worktrees::OrcaWorktree, String>,
+    },
+    #[doc(hidden)]
+    WorktreeRemoved {
+        token: u64,
+        name: String,
+        result: Result<crate::worktrees::Removal, String>,
+    },
+    #[doc(hidden)]
+    BranchesLoaded {
+        token: u64,
+        result: Result<crate::branches::FolderBranches, String>,
+    },
+    #[doc(hidden)]
+    BranchSwitched {
+        token: u64,
+        folder: PathBuf,
+        result: Result<crate::workspace_status::GitIdentity, String>,
+    },
     ToolImagesLoaded {
         call_id: String,
         result: Result<Vec<orca_core::conversation::ImageInput>, String>,

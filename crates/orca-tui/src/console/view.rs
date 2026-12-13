@@ -34,7 +34,9 @@ pub(crate) fn render_console(
     let now = console.clock.unwrap_or_else(rates::off_peak_instant);
     #[cfg(not(test))]
     let now = Utc::now();
-    frame.render_widget(Paragraph::new(top_bar(state, theme, top.width, now)), top);
+    let (top_line, branch_rect) = top_bar(state, theme, top, now);
+    frame.render_widget(Paragraph::new(top_line), top);
+    state.console.as_mut().unwrap().top_bar_branch_area = branch_rect;
     let threads = Rect {
         width: threads.width.saturating_sub(1),
         ..threads
@@ -144,7 +146,12 @@ pub(crate) fn render_console(
     }
 }
 
-fn top_bar(state: &AppState, theme: &Theme, width: u16, now: DateTime<Utc>) -> Line<'static> {
+fn top_bar(
+    state: &AppState,
+    theme: &Theme,
+    top: Rect,
+    now: DateTime<Utc>,
+) -> (Line<'static>, Option<Rect>) {
     const LABEL_WIDTH: usize = 24;
     let project = crate::worktrees::project_folder_of(Path::new(&state.workspace_path));
     let basename = project.file_name().map_or_else(
@@ -160,6 +167,7 @@ fn top_bar(state: &AppState, theme: &Theme, width: u16, now: DateTime<Utc>) -> L
     )];
     let location = super::current_worktree_label(state)
         .or_else(|| state.workspace_git.as_ref().map(GitIdentity::label));
+    let has_location = location.is_some();
     let first_separator = if let Some(location) = location {
         left.push(Span::styled(
             format!(
@@ -236,22 +244,47 @@ fn top_bar(state: &AppState, theme: &Theme, width: u16, now: DateTime<Utc>) -> L
         Span::styled("Off-peak · half price", Style::default().fg(theme.success))
     };
     right.push((pricing, None));
-    chrome::top_bar_line(theme, left, right, width, first_separator)
+    let (line, left_bounds) =
+        chrome::top_bar_line_with_bounds(theme, left, right, top.width, first_separator);
+    let branch_rect = has_location
+        .then(|| left_bounds.get(1).copied())
+        .flatten()
+        .filter(|(_, span_width)| *span_width > 0)
+        .map(|(offset, span_width)| Rect::new(top.x + offset, top.y, span_width, 1));
+    (line, branch_rect)
 }
 
-pub(crate) fn render_option_row(frame: &mut Frame, area: Rect, state: &AppState, theme: &Theme) {
+pub(crate) fn render_option_row(
+    frame: &mut Frame,
+    area: Rect,
+    state: &mut AppState,
+    theme: &Theme,
+) {
     let mode_key = if crate::key_event_actions::can_cycle_approval_mode(state) {
         "⇧Tab "
     } else {
         ""
     };
     let location = super::current_worktree_label(state).unwrap_or_else(|| "local".into());
-    let options = format!(
-        "{}{HINT_SEPARATOR}{}{HINT_SEPARATOR}{mode_key}{}{HINT_SEPARATOR}{location}",
+    let prefix = format!(
+        "{}{HINT_SEPARATOR}{}{HINT_SEPARATOR}{mode_key}{}{HINT_SEPARATOR}",
         displayed_model_name(&state.model_name),
         state.reasoning_effort.as_str(),
         state.approval_mode.as_str()
     );
+    let prefix_width = chrome::renderer_cell_width(&prefix) as u16;
+    let location_width = chrome::renderer_cell_width(&location) as u16;
+    state.viewport.option_row_location_area = if prefix_width < area.width && location_width > 0 {
+        Some(Rect::new(
+            area.x + prefix_width,
+            area.y,
+            location_width.min(area.width.saturating_sub(prefix_width)),
+            1,
+        ))
+    } else {
+        None
+    };
+    let options = format!("{prefix}{location}");
     frame.render_widget(
         Paragraph::new(Line::styled(options, theme.muted_style())),
         area,
@@ -340,7 +373,8 @@ mod tests {
         let theme = Theme::named(ThemeName::Dark);
         let now = rates::off_peak_instant();
         assert!(
-            top_bar(&state, &theme, 160, now)
+            top_bar(&state, &theme, Rect::new(0, 0, 160, 1), now)
+                .0
                 .to_string()
                 .starts_with("other-project  git:main ▾")
         );
@@ -348,7 +382,8 @@ mod tests {
             "/elsewhere/other-project/.risso/worktrees/wt-1207-abcd/packages/終端".into();
         state.workspace_git = Some(GitIdentity::Branch("risso/wt-1207-abcd".into()));
         assert!(
-            top_bar(&state, &theme, 160, now)
+            top_bar(&state, &theme, Rect::new(0, 0, 160, 1), now)
+                .0
                 .to_string()
                 .starts_with("終端  worktree wt-1207-abcd ▾")
         );

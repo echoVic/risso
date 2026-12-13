@@ -6110,6 +6110,178 @@ fn option_row_click_opens_model_and_mode() {
 }
 
 #[test]
+fn a_click_on_the_option_rows_location_opens_work_location() {
+    let mut fixture = Fixture::new();
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 't');
+    let _frame = draw_surface_fixture(&mut fixture, 160, 40);
+    let loc = fixture
+        .state
+        .viewport
+        .option_row_location_area
+        .expect("option_row_location_area painted");
+    route_surface_event(&mut fixture, mouse_down(loc.x, loc.y));
+    let surface = fixture
+        .state
+        .command_surface
+        .as_ref()
+        .expect("WorkLocation opened");
+    assert_eq!(surface.kind, SurfaceKind::WorkLocation);
+    assert_eq!(surface.tab, 0);
+}
+
+#[test]
+fn the_rest_of_the_option_row_still_opens_model_and_mode() {
+    let mut fixture = Fixture::new();
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 't');
+    let _frame = draw_surface_fixture(&mut fixture, 160, 40);
+    let row = fixture.state.viewport.option_row_area.unwrap();
+    let loc = fixture.state.viewport.option_row_location_area.unwrap();
+    assert!(row.x < loc.x);
+    route_surface_event(&mut fixture, mouse_down(row.x + 1, row.y));
+    assert_eq!(
+        fixture.state.command_surface.as_ref().unwrap().kind,
+        SurfaceKind::ModelMode
+    );
+}
+
+#[test]
+fn a_click_on_the_top_bars_branch_opens_work_location() {
+    let mut fixture = Fixture::new();
+    let root = fixture.state.project_path.clone();
+    fixture.state.workspace_git = Some(crate::workspace_status::GitIdentity::Branch("main".into()));
+    draw_surface_fixture(&mut fixture, 160, 40);
+    console_key(&mut fixture, 't');
+    let _frame = draw_surface_fixture(&mut fixture, 160, 40);
+    let branch_area = fixture
+        .state
+        .console
+        .as_ref()
+        .unwrap()
+        .top_bar_branch_area
+        .expect("top_bar_branch_area painted for branch");
+    route_surface_event(&mut fixture, mouse_down(branch_area.x + 1, branch_area.y));
+    let surface = fixture
+        .state
+        .command_surface
+        .as_ref()
+        .expect("WorkLocation opened");
+    assert_eq!(surface.kind, SurfaceKind::WorkLocation);
+    assert_eq!(surface.tab, 1);
+
+    // Close surface, switch into a Risso worktree path, and click top bar again -> tab 0 (Locations).
+    surface_key(&mut fixture, KeyCode::Esc, KeyModifiers::NONE);
+    fixture.state.workspace_path = format!("{root}/.risso/worktrees/wt-1207-abcd");
+    let _frame = draw_surface_fixture(&mut fixture, 160, 40);
+    let wt_area = fixture
+        .state
+        .console
+        .as_ref()
+        .unwrap()
+        .top_bar_branch_area
+        .expect("top_bar_branch_area painted for worktree");
+    route_surface_event(&mut fixture, mouse_down(wt_area.x + 1, wt_area.y));
+    let surface = fixture
+        .state
+        .command_surface
+        .as_ref()
+        .expect("WorkLocation opened");
+    assert_eq!(surface.kind, SurfaceKind::WorkLocation);
+    assert_eq!(surface.tab, 0);
+}
+
+fn work_location_golden_fixture() -> Fixture {
+    use std::path::PathBuf;
+    let mut fixture = Fixture::new();
+    fixture.state = crate::test_support::golden_state();
+    let root = PathBuf::from("/Users/dev/Documents/GitHub/blade-deepseek");
+    fixture.state.project_path = root.display().to_string();
+    fixture.state.workspace_path = root.display().to_string();
+    fixture.state.workspace_git = Some(crate::workspace_status::GitIdentity::Branch("main".into()));
+    crate::surfaces::work_location::open(&mut fixture.state);
+    crate::surfaces::work_location::set_fixture_worktrees(
+        &mut fixture.state,
+        crate::worktrees::ProjectWorktrees {
+            root: root.clone(),
+            prefix: PathBuf::new(),
+            head: crate::worktrees::ProjectHead {
+                git: crate::workspace_status::GitIdentity::Branch("main".into()),
+                commit: "1234567".into(),
+            },
+            local_changes: true,
+            worktrees: vec![
+                crate::worktrees::OrcaWorktree {
+                    name: "wt-1207-a1b2".into(),
+                    path: root.join(".risso/worktrees/wt-1207-a1b2"),
+                    branch: Some("risso/wt-1207-a1b2".into()),
+                    changed: 2,
+                    commits: 1,
+                    missing: false,
+                },
+                crate::worktrees::OrcaWorktree {
+                    name: "wt-1206-c3d4".into(),
+                    path: root.join(".risso/worktrees/wt-1206-c3d4"),
+                    branch: Some("risso/wt-1206-c3d4".into()),
+                    changed: 0,
+                    commits: 0,
+                    missing: false,
+                },
+            ],
+            taken: vec!["wt-1207-a1b2".into(), "wt-1206-c3d4".into()],
+        },
+        true,
+    );
+    crate::surfaces::work_location::set_fixture_branches(
+        &mut fixture.state,
+        crate::branches::FolderBranches {
+            folder: root,
+            head: crate::worktrees::ProjectHead {
+                git: crate::workspace_status::GitIdentity::Branch("main".into()),
+                commit: "1234567".into(),
+            },
+            local_changes: false,
+            branches: vec![
+                crate::branches::LocalBranch {
+                    name: "main".into(),
+                    commit: "1234567".into(),
+                    subject: "Initial commit".into(),
+                    upstream: Some("origin/main".into()),
+                    current: true,
+                    worktree_path: None,
+                },
+                crate::branches::LocalBranch {
+                    name: "risso/wt-1207-a1b2".into(),
+                    commit: "89abcde".into(),
+                    subject: "Worktree changes".into(),
+                    upstream: None,
+                    current: false,
+                    worktree_path: Some(PathBuf::from(
+                        "/Users/dev/Documents/GitHub/blade-deepseek/.risso/worktrees/wt-1207-a1b2",
+                    )),
+                },
+            ],
+        },
+    );
+    fixture
+}
+
+#[test]
+fn golden_work_location_surface() {
+    let mut fixture = work_location_golden_fixture();
+    assert_surface_goldens(&mut fixture, "work-location");
+
+    surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+    let branches_frame = draw_surface_fixture(&mut fixture, 120, 34);
+    crate::test_support::assert_golden("surface-work-location-branches-120x34", &branches_frame);
+
+    surface_key(&mut fixture, KeyCode::BackTab, KeyModifiers::SHIFT);
+    console_key(&mut fixture, 'o');
+    let console_frame = draw_surface_fixture(&mut fixture, 120, 34);
+    crate::test_support::assert_golden("console-page-work-location-120x34", &console_frame);
+}
+
+#[test]
 fn console_slash_popup_uses_the_painted_center() {
     let mut fixture = Fixture::new();
     draw_surface_fixture(&mut fixture, 160, 40);

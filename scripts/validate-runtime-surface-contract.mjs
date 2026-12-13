@@ -1150,6 +1150,7 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
   ["crates/orca-tui/src/rewind_actions.rs:handle_rewind_key:user_action.route", 1],
   ["crates/orca-tui/src/surfaces/rewind.rs:request_preview:user_action.route", 1],
   ["crates/orca-tui/src/surfaces/rewind.rs:request_list_when_idle:user_action.route", 1],
+  ["crates/orca-tui/src/surfaces/work_location.rs:apply_worktree_created:user_action.route", 1],
   ["crates/orca-tui/src/console/terminal.rs:tick:user_action.route", 1],
   ["crates/orca-tui/src/action_dispatcher.rs:enqueue_action:user_action.route", 1],
   ["crates/orca-tui/src/composer_image_actions.rs:begin_image_paste:user_action.route", 1],
@@ -1320,6 +1321,7 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ["crates/orca-tui/src/full_access_confirmation_actions.rs:request_settings_receipt:state.settings_receipts.insert", 1],
   ["crates/orca-tui/src/surfaces/model_mode.rs:on_command:state.settings_receipts.insert", 1],
   ["crates/orca-tui/src/surfaces/rewind.rs:request_preview:entry.insert", 1],
+  ["crates/orca-tui/src/surfaces/work_location.rs:apply_worktree_created:project.worktrees.insert", 1],
   ["crates/orca-tui/src/types.rs:reset_view_projection:self.settings_receipts.clear", 1],
   ["crates/orca-tui/src/surfaces/skills.rs:open:entry.insert", 1],
   // The route tracks pending display request IDs locally; none of these settles a runtime request.

@@ -10222,6 +10222,10 @@ fn ui_sources_do_not_hardcode_ansi_colors() {
             "surfaces/usage_status.rs",
             include_str!("surfaces/usage_status.rs"),
         ),
+        (
+            "surfaces/work_location.rs",
+            include_str!("surfaces/work_location.rs"),
+        ),
     ] {
         // A Windows checkout has CRLF line endings; the test-module
         // marker must still end the production part.

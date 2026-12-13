@@ -429,6 +429,8 @@ fn dispatch_slash_command(
         }
         SlashCommand::SkillList => crate::surfaces::skills::open(state, config),
         SlashCommand::Schedule => crate::surfaces::schedule::open(state),
+        SlashCommand::Worktree => crate::surfaces::work_location::open(state),
+        SlashCommand::Branch => crate::surfaces::work_location::open_branches(state),
         SlashCommand::WorkflowRun { name, args } => {
             let action = UserAction::RunWorkflow { name, args };
             state.enter_running_for_command(&action);

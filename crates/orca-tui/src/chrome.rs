@@ -119,13 +119,24 @@ pub(crate) fn column_block(theme: &Theme, side: ColumnSide, focused: bool) -> Bl
 /// Joins fields within each side and aligns the right side to the edge.
 /// Optional right fields are dropped in increasing priority order.
 /// Required fields that exceed the width are clipped with an ellipsis.
+#[cfg(test)]
 pub(crate) fn top_bar_line(
+    theme: &Theme,
+    left: Vec<Span<'static>>,
+    right: Vec<(Span<'static>, Option<u8>)>,
+    width: u16,
+    first_left_separator: &str,
+) -> Line<'static> {
+    top_bar_line_with_bounds(theme, left, right, width, first_left_separator).0
+}
+
+pub(crate) fn top_bar_line_with_bounds(
     theme: &Theme,
     left: Vec<Span<'static>>,
     mut right: Vec<(Span<'static>, Option<u8>)>,
     width: u16,
     first_left_separator: &str,
-) -> Line<'static> {
+) -> (Line<'static>, Vec<(u16, u16)>) {
     let width = usize::from(width);
     let left_width = top_bar_fields_width(left.iter(), first_left_separator);
     let gap = if left.is_empty() || right.is_empty() {
@@ -149,7 +160,7 @@ pub(crate) fn top_bar_line(
         right.remove(index);
     }
 
-    let right = fit_top_bar_fields(
+    let (right, _) = fit_top_bar_fields(
         theme,
         right.into_iter().map(|(span, _)| span).collect(),
         width,
@@ -159,7 +170,7 @@ pub(crate) fn top_bar_line(
         .iter()
         .map(|span| renderer_cell_width(&span.content))
         .sum::<usize>();
-    let mut spans = fit_top_bar_fields(
+    let (mut spans, left_bounds) = fit_top_bar_fields(
         theme,
         left,
         width.saturating_sub(right_width + gap),
@@ -173,7 +184,7 @@ pub(crate) fn top_bar_line(
         spans.push(Span::raw(" ".repeat(width - painted_left - right_width)));
         spans.extend(right);
     }
-    Line::from(spans)
+    (Line::from(spans), left_bounds)
 }
 
 fn top_bar_fields_width<'a, 'text: 'a>(
@@ -197,8 +208,10 @@ fn fit_top_bar_fields(
     fields: Vec<Span<'static>>,
     mut budget: usize,
     first_separator: &str,
-) -> Vec<Span<'static>> {
+) -> (Vec<Span<'static>>, Vec<(u16, u16)>) {
     let mut spans = Vec::new();
+    let mut bounds = Vec::new();
+    let mut x = 0usize;
     let mut fields = fields.into_iter().peekable();
     let mut separator = first_separator;
     while let Some(field) = fields.next() {
@@ -206,9 +219,11 @@ fn fit_top_bar_fields(
             break;
         }
         let text = truncate_renderer_width(&field.content, budget);
-        budget -= renderer_cell_width(&text);
+        let text_width = renderer_cell_width(&text);
+        budget -= text_width;
         let separator_width = UnicodeWidthStr::width(separator);
         if fields.peek().is_none() {
+            bounds.push((x as u16, text_width as u16));
             spans.push(Span::styled(text, field.style));
             break;
         }
@@ -216,17 +231,21 @@ fn fit_top_bar_fields(
             let text = if text.ends_with('…') {
                 text
             } else {
-                truncate_renderer_width(&format!("{text}…"), renderer_cell_width(&text) + budget)
+                truncate_renderer_width(&format!("{text}…"), text_width + budget)
             };
+            let truncated_width = renderer_cell_width(&text);
+            bounds.push((x as u16, truncated_width as u16));
             spans.push(Span::styled(text, field.style));
             break;
         }
+        bounds.push((x as u16, text_width as u16));
+        x += text_width + separator_width;
         spans.push(Span::styled(text, field.style));
         spans.push(Span::styled(separator.to_owned(), theme.muted_style()));
         budget -= separator_width;
         separator = HINT_SEPARATOR;
     }
-    spans
+    (spans, bounds)
 }
 
 #[allow(dead_code)] // Used when Threads can preview another conversation.

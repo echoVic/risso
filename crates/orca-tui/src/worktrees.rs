@@ -57,14 +57,16 @@ pub(crate) fn project_folder_of(path: &Path) -> PathBuf {
     )
 }
 
+#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ProjectHead {
+pub struct ProjectHead {
     pub(crate) git: GitIdentity,
     pub(crate) commit: String,
 }
 
+#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct OrcaWorktree {
+pub struct OrcaWorktree {
     pub(crate) name: String,
     pub(crate) path: PathBuf,
     pub(crate) branch: Option<String>,
@@ -73,8 +75,9 @@ pub(crate) struct OrcaWorktree {
     pub(crate) missing: bool,
 }
 
+#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ProjectWorktrees {
+pub struct ProjectWorktrees {
     pub(crate) root: PathBuf,
     pub(crate) prefix: PathBuf,
     pub(crate) head: ProjectHead,
@@ -90,8 +93,9 @@ pub(crate) enum WorktreeError {
     Git(String),
 }
 
+#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum Removal {
+pub enum Removal {
     Removed { kept_branch_commits: Option<usize> },
     NeedsConfirmation { changed: usize, commits: usize },
 }
@@ -335,10 +339,6 @@ fn describe_worktree(
     })
 }
 
-#[allow(
-    dead_code,
-    reason = "The work location surface connects these operations in Task 5"
-)]
 pub(crate) fn read_worktrees(project: &Path) -> Result<ProjectWorktrees, WorktreeError> {
     let top_level = repository_root(project)?;
     let prefix = location_git_stdout(project, &["rev-parse", "--show-prefix"])
@@ -595,11 +595,10 @@ fn delete_managed_branch(root: &Path, branch: &str) -> Result<Option<usize>, Wor
     Err(WorktreeError::Git(location_git_failure(op, &output)))
 }
 
-#[allow(
-    dead_code,
-    reason = "The work location surface connects these operations in Task 5"
-)]
 pub(crate) fn conversation_folder(worktree: &Path, prefix: &Path) -> PathBuf {
+    if prefix.as_os_str().is_empty() {
+        return worktree.to_path_buf();
+    }
     let folder = worktree.join(prefix);
     if folder.is_dir() {
         folder
@@ -867,6 +866,10 @@ mod tests {
         assert_eq!(
             conversation_folder(&worktree.path, Path::new("absent")),
             worktree.path
+        );
+        assert_eq!(
+            conversation_folder(&worktree.path, Path::new("")).as_os_str(),
+            worktree.path.as_os_str()
         );
         assert_eq!(
             conversation_folder(&worktree.path, &prefix.join("tracked")),

@@ -29,6 +29,8 @@ pub enum SlashCommand {
     AgentDashboard,
     TaskWorkspace,
     Schedule,
+    Worktree,
+    Branch,
     TaskFollowUp {
         task_id: String,
         prompt: String,
@@ -218,6 +220,8 @@ fn parse_static(input: &str) -> Option<SlashCommand> {
         "agents" => no_arguments(parts).then_some(SlashCommand::AgentDashboard),
         "tasks" => no_arguments(parts).then_some(SlashCommand::TaskWorkspace),
         "schedule" => no_arguments(parts).then_some(SlashCommand::Schedule),
+        "worktree" => no_arguments(parts).then_some(SlashCommand::Worktree),
+        "branch" => no_arguments(parts).then_some(SlashCommand::Branch),
         "task-follow-up" => {
             let task_id = parts.next()?.to_string();
             let prompt = parts.collect::<Vec<_>>().join(" ");
@@ -247,6 +251,8 @@ fn parse_static(input: &str) -> Option<SlashCommand> {
 pub fn all_commands() -> &'static [(&'static str, &'static str)] {
     &[
         ("/new", "Start a new conversation"),
+        ("/worktree", "Choose where the next conversation works"),
+        ("/branch", "Switch or create a local git branch"),
         ("/model", "Switch model and reasoning effort"),
         ("/base-url", "Show or change the provider base URL"),
         ("/compact", "Compress conversation context"),
@@ -295,9 +301,8 @@ pub(crate) fn stop_available(state: &crate::types::AppState) -> bool {
 
 pub(crate) fn command_group(name: &str) -> &'static str {
     match name.strip_prefix('/').unwrap_or(name) {
-        "new" | "resume" | "fork" | "rename" | "rewind" | "compact" | "recap" | "clear" => {
-            "Session"
-        }
+        "new" | "resume" | "fork" | "rename" | "rewind" | "compact" | "recap" | "clear"
+        | "worktree" | "branch" => "Session",
         "model" | "mode" | "config" | "base-url" | "plan" => "Model",
         "agents" | "stop" | "tasks" | "schedule" | "queue" | "side" | "cancel-operation" => "Tasks",
         "status" | "cost" | "copy" | "remember" | "trust" => "Info",
@@ -716,6 +721,20 @@ mod tests {
             "Show this conversation's alarms and recurring tasks"
         )));
         assert_eq!(command_group("/schedule"), "Tasks");
+    }
+
+    #[test]
+    fn worktree_and_branch_are_slash_menu_commands_under_session() {
+        assert_eq!(parse("/worktree"), Some(SlashCommand::Worktree));
+        assert_eq!(parse("/worktree extra"), None);
+        assert_eq!(parse("/branch"), Some(SlashCommand::Branch));
+        assert_eq!(parse("/branch main"), None);
+        assert!(
+            all_commands().contains(&("/worktree", "Choose where the next conversation works"))
+        );
+        assert!(all_commands().contains(&("/branch", "Switch or create a local git branch")));
+        assert_eq!(command_group("/worktree"), "Session");
+        assert_eq!(command_group("/branch"), "Session");
     }
 
     #[test]

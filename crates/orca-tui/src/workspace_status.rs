@@ -11,8 +11,9 @@ use crate::protocol::TuiEvent;
 const GIT_TIMEOUT: Duration = Duration::from_millis(500);
 const GIT_RETAINED_BYTES_PER_STREAM: usize = 2 * 1024;
 
+#[doc(hidden)]
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum GitIdentity {
+pub enum GitIdentity {
     Branch(String),
     Detached(String),
 }

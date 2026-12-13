@@ -86,6 +86,7 @@ pub(crate) struct ConsoleState {
     pub threads_area: Option<Rect>,
     pub details_area: Option<Rect>,
     pub child_header_area: Option<Rect>,
+    pub top_bar_branch_area: Option<Rect>,
     #[cfg(test)]
     pub(crate) clock: Option<chrono::DateTime<chrono::Utc>>,
 }
@@ -122,6 +123,7 @@ impl AppState {
         self.viewport.input_area = None;
         self.viewport.stack_area = None;
         self.viewport.option_row_area = None;
+        self.viewport.option_row_location_area = None;
         self.surface_geometry = None;
         if let Some(surface) = &mut self.command_surface {
             surface.painted_width = 0;
@@ -135,6 +137,7 @@ impl AppState {
             console.threads_area = None;
             console.details_area = None;
             console.child_header_area = None;
+            console.top_bar_branch_area = None;
             console.threads.hits.clear();
             console.overview.clear_hits();
             console.preview.area = None;

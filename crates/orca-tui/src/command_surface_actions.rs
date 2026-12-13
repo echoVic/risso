@@ -31,6 +31,7 @@ pub(crate) fn handle_command_surface_key(
     }
     let width = surface.input_width(state);
     let previous_query = surface.query.clone();
+    let previous_tab = surface.tab;
     let previous_id = scrolled_item_id(state, &surface, width);
     let command = if key.code == KeyCode::Esc {
         if matches!(
@@ -135,8 +136,12 @@ pub(crate) fn handle_command_surface_key(
         }
         SurfaceOutcome::Notice(notice) => surface.notice = Some(notice),
     }
+    let tab_changed = previous_tab != surface.tab;
     reset_detail_if_selection_changed(state, &mut surface, width, previous_id);
     state.command_surface = Some(surface);
+    if tab_changed {
+        surfaces::work_location::ensure_tab_loaded(state);
+    }
     surfaces::rewind::request_preview(state);
     state.surface_geometry = None;
     None
@@ -412,6 +417,7 @@ pub(crate) fn click_command_surface(state: &mut AppState, column: u16, row: u16)
         surface.reset_selection();
         surface.detail_open = false;
         state.surface_geometry = None;
+        surfaces::work_location::ensure_tab_loaded(state);
         return false;
     }
     let geometry_id = state.surface_geometry.as_ref().and_then(|geometry| {
@@ -471,6 +477,9 @@ pub(crate) fn handle_confirm_key(
                     }
                     ConfirmAction::RemoveMcp { dir, name } => {
                         surfaces::mcp::remove_confirmed(state, &dir, &name)
+                    }
+                    ConfirmAction::RemoveWorktree { name } => {
+                        surfaces::work_location::remove_confirmed(state, &name)
                     }
                 }
             }

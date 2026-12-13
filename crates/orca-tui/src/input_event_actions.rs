@@ -635,14 +635,47 @@ pub(crate) fn handle_mouse_event(
                 return MouseFlow::Handled;
             }
 
-            if layer.is_none()
-                && state.console_layout() != crate::console::ConsoleLayout::Off
-                && state.viewport.option_row_area.is_some_and(|area| {
-                    area.contains(ratatui::layout::Position::new(mouse.column, mouse.row))
-                })
-            {
-                crate::surfaces::model_mode::open(state, 0);
-                return MouseFlow::Handled;
+            if layer.is_none() && state.console_layout() != crate::console::ConsoleLayout::Off {
+                let pos = ratatui::layout::Position::new(mouse.column, mouse.row);
+                if state
+                    .viewport
+                    .option_row_location_area
+                    .is_some_and(|area| area.contains(pos))
+                {
+                    state.viewport.selection = None;
+                    state.viewport.last_left_click = None;
+                    crate::surfaces::work_location::open(state);
+                    return MouseFlow::Handled;
+                }
+                if state
+                    .viewport
+                    .option_row_area
+                    .is_some_and(|area| area.contains(pos))
+                {
+                    state.viewport.selection = None;
+                    state.viewport.last_left_click = None;
+                    crate::surfaces::model_mode::open(state, 0);
+                    return MouseFlow::Handled;
+                }
+                if state
+                    .console
+                    .as_ref()
+                    .and_then(|console| console.top_bar_branch_area)
+                    .is_some_and(|area| area.contains(pos))
+                {
+                    state.viewport.selection = None;
+                    state.viewport.last_left_click = None;
+                    if crate::worktrees::orca_worktree_of(std::path::Path::new(
+                        &state.workspace_path,
+                    ))
+                    .is_some()
+                    {
+                        crate::surfaces::work_location::open(state);
+                    } else {
+                        crate::surfaces::work_location::open_branches(state);
+                    }
+                    return MouseFlow::Handled;
+                }
             }
 
             // A click on the recap strip opens the full text.

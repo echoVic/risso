@@ -1,0 +1,24 @@
+
+  Risso  v0.4.32
+
+  model   deepseek-flash · max · auto-edit
+  cwd     /Users/dev/Documents/GitHub/blade-deepseek · git:main
+
+  › /resume to continue a saved conversation
+  › ? keys · / commands · @ files · $ skills
+
+────────────────────────────────────────────────────────────────────────────────
+Work location  Locations  Branches
+⌕ Search locations
+› Local
+  /Users/dev/Documents/GitHub/blade-deepseek · main · current
+
+  New worktree
+  from main at 1234567 · uncommitted changes stay in Local
+
+  ● wt-1207-a1b2
+  risso/wt-1207-a1b2 · 2 changed · 1 commit
+
+
+Enter to switch · Tab to switch tabs · Space to preview · Esc to close
+ auto-edit           /…/blade-deepseek · git:main           deepseek-flash · max

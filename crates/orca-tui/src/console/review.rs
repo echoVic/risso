@@ -401,6 +401,18 @@ pub(crate) struct PendingWrite {
 }
 
 impl PendingWrite {
+    #[cfg(test)]
+    pub(crate) fn for_test() -> Self {
+        Self {
+            token: 1,
+            instance: 1,
+            conversation: 1,
+            workspace: String::new(),
+            git_dir: None,
+            cancel: None,
+        }
+    }
+
     pub(super) fn status(&self) -> Option<&'static str> {
         self.cancel.as_ref().map(|(_, status)| *status)
     }
@@ -1033,7 +1045,9 @@ pub(crate) fn with_worker(run: impl FnOnce()) {
 #[cfg(test)]
 pub(crate) fn init_test_repository(workspace: &Path) -> bool {
     static GIT_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*GIT_AVAILABLE.get_or_init(|| git(workspace, &["--version"]).is_ok_and(|output| output.success)) {
+    if !*GIT_AVAILABLE
+        .get_or_init(|| git(workspace, &["--version"]).is_ok_and(|output| output.success))
+    {
         return false;
     }
     assert!(git(workspace, &["init", "-q"]).unwrap().success);

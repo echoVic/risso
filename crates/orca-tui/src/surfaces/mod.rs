@@ -7,6 +7,7 @@ pub(crate) mod schedule;
 pub(crate) mod sessions;
 pub(crate) mod skills;
 pub(crate) mod usage_status;
+pub(crate) mod work_location;
 
 use crate::command_surface::{
     CommandSurface, SurfaceData, SurfaceKind, SurfaceOutcome, SurfaceView,
@@ -30,6 +31,7 @@ pub(crate) fn shortcuts(kind: SurfaceKind) -> &'static [(char, &'static str)] {
         SurfaceKind::Rewind => rewind::SHORTCUTS,
         SurfaceKind::Help => help::SHORTCUTS,
         SurfaceKind::Schedule => schedule::SHORTCUTS,
+        SurfaceKind::WorkLocation => work_location::SHORTCUTS,
     }
 }
 
@@ -52,6 +54,7 @@ pub(crate) fn view_with_theme(
         SurfaceData::GoalsWorkflows(data) => goals_workflows::view(state, surface, data),
         SurfaceData::Help => help::view(state, surface),
         SurfaceData::Schedule => schedule::view(state, surface),
+        SurfaceData::WorkLocation(data) => work_location::view(state, surface, data),
         SurfaceData::Rewind(data) => rewind::view(
             state,
             surface,
@@ -86,6 +89,7 @@ pub(crate) fn view_with_theme(
                 | SurfaceKind::Sessions
                 | SurfaceKind::GoalsWorkflows
                 | SurfaceKind::Schedule
+                | SurfaceKind::WorkLocation
         )
     {
         view.hints.extend(
@@ -154,6 +158,7 @@ pub(crate) fn on_command(
         SurfaceData::Rewind(_) => rewind::on_command(state, surface, command),
         SurfaceData::Help => SurfaceOutcome::Stay,
         SurfaceData::Schedule => schedule::on_command(state, surface, command),
+        SurfaceData::WorkLocation(_) => work_location::on_command(state, surface, command),
         #[cfg(test)]
         SurfaceData::Fixture(items) => fixture::on_command(surface, items, command),
     }
