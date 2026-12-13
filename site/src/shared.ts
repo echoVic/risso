@@ -4,22 +4,22 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://rissoagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/orca-social.png`;
 
-export const releaseVersion = "v0.6.0-rc.1";
+export const releaseVersion = "v0.6.0";
 
 export const releases = [
+  {
+    version: "v0.6.0",
+    date: "2026-12-13",
+    title: "Orca is now Risso",
+    body: "Orca is now Risso. On the first interactive launch, choose Migrate now to move the default home into ~/.risso and leave a compatibility link at ~/.orca. If both homes have data, migration merges them, keeps the active home’s version of each clash, and saves the other version under <home>/merge-backups/. Rollback keeps those backups and dismisses future startup offers. To reinstall the 0.5.x npm package, first run orca migrate --rollback or risso migrate --rollback, whichever command you have. Then run npm install -g @blade-ai/orca@0.5. To stop 0.5.x from offering the bridge again, set update_check = false in ~/.orca/config.toml. If a file or unsupported link blocks ~/.risso, close Risso, move the entry to a safe location, and retry. Fix directory permissions if the command cannot read the home. If you still have the npm bridge, run orca migrate. After you choose Migrate now and migration succeeds, the bridge switches npm packages. On Windows, the installer finishes in the same window after Risso exits. Keep the window open until npm prints its result, then run risso. For a manual switch, run npm install -g @blade-ai/risso@0.6, then npm uninstall -g @blade-ai/orca. Existing 0.5.x binaries can still run through the old link. On macOS, their Seatbelt rules leave ~/.risso unprotected. Old binaries can write new session paths under ~/.orca until you rerun migration with the command you have installed. Remove the 0.5.x binary after upgrading. Path-derived storageIdentity values and synthetic IDs for quarantined sessions change once when their paths move. Session UUIDs stay the same. Expect one prompt-cache miss per session after upgrading. ACP agentInfo.name and MCP clientInfo.name now report risso. The orca alias remains available through 0.6.x and GitHub releases still ship the legacy orca archives. The repository moved to echoVic/risso. Old repository URLs redirect. The session.completed resume.command and the text hint “To continue this session, run: …” use the command name you launched. The console has a terminal drawer. Open a command in Overview’s Background tasks to see its live output, switch commands with ← and →, and press x and confirm to stop the selected command. Scroll up to pause following, press End to resume, or press Esc to close the drawer. Work location (/worktree, /branch, option-row location, and console top-bar branch clicks) lets you create worktrees under .risso/worktrees/<name> (keeping legacy .orca/worktrees support), remove clean or confirmed dirty worktrees with Ctrl+D, and run clean git switch or git switch -c. Recorded surface recovery also seeds thread timestamps from session metadata so resuming a renamed conversation no longer fails with StaleRevision.",
+    url: "https://github.com/echoVic/risso/releases/tag/v0.6.0",
+  },
   {
     version: "v0.6.0-rc.1",
     date: "2026-12-11",
     title: "Risso 0.6.0 release candidate",
     body: "Release candidate for Orca → Risso 0.6.0: one-click migration from ~/.orca, the orca alias kept through 0.6.x, and native installs for macOS, Linux and Windows. Publish under the npm next channel and the GitHub prerelease v0.6.0-rc.1.",
     url: "https://github.com/echoVic/risso/releases/tag/v0.6.0-rc.1",
-  },
-  {
-    version: "v0.6.0",
-    date: "2026-12-06",
-    title: "Orca is now Risso",
-    body: "Orca is now Risso. On the first interactive launch, choose Migrate now to move the default home into ~/.risso and leave a compatibility link at ~/.orca. If both homes have data, migration merges them, keeps the active home’s version of each clash, and saves the other version under <home>/merge-backups/. Rollback keeps those backups and dismisses future startup offers. To reinstall the 0.5.x npm package, first run orca migrate --rollback or risso migrate --rollback, whichever command you have. Then run npm install -g @blade-ai/orca@0.5. To stop 0.5.x from offering the bridge again, set update_check = false in ~/.orca/config.toml. If a file or unsupported link blocks ~/.risso, close Risso, move the entry to a safe location, and retry. Fix directory permissions if the command cannot read the home. If you still have the npm bridge, run orca migrate. After you choose Migrate now and migration succeeds, the bridge switches npm packages. On Windows, the installer finishes in the same window after Risso exits. Keep the window open until npm prints its result, then run risso. For a manual switch, run npm install -g @blade-ai/risso@0.6, then npm uninstall -g @blade-ai/orca. Existing 0.5.x binaries can still run through the old link. On macOS, their Seatbelt rules leave ~/.risso unprotected. Old binaries can write new session paths under ~/.orca until you rerun migration with the command you have installed. Remove the 0.5.x binary after upgrading. Path-derived storageIdentity values and synthetic IDs for quarantined sessions change once when their paths move. Session UUIDs stay the same. Expect one prompt-cache miss per session after upgrading. ACP agentInfo.name and MCP clientInfo.name now report risso. The orca alias remains available through 0.6.x and GitHub releases still ship the legacy orca archives. The repository moved to echoVic/risso. Old repository URLs redirect. The session.completed resume.command and the text hint “To continue this session, run: …” use the command name you launched. The console has a terminal drawer. Open a command in Overview’s Background tasks to see its live output, switch commands with ← and →, and press x and confirm to stop the selected command. Scroll up to pause following, press End to resume, or press Esc to close the drawer.",
-    url: "https://github.com/echoVic/risso/releases/tag/v0.6.0",
   },
   {
     version: "v0.5.34",
