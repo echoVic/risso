@@ -1793,11 +1793,23 @@ pub(crate) fn transcript_from_records(
     })
 }
 
-pub(crate) fn read_latest_context_tokens(path: &Path) -> io::Result<Option<u64>> {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct RecordedSurfaceBootstrapState {
+    pub(crate) latest_context_tokens: Option<u64>,
+    pub(crate) created_at_ms: Option<i64>,
+}
+
+pub(crate) fn read_recorded_surface_bootstrap_state(
+    path: &Path,
+) -> io::Result<RecordedSurfaceBootstrapState> {
     let mut previous_input_tokens = 0;
     let mut latest_context_tokens = None;
+    let mut created_at_ms = None;
     for record in iter_records(path, HydrateImages::NotToolMessages)? {
         match record? {
+            SessionRecord::Meta(meta) => {
+                created_at_ms.get_or_insert_with(|| meta.created_at.timestamp_millis());
+            }
             SessionRecord::Usage(usage) => {
                 latest_context_tokens = Some(
                     usage
@@ -1811,7 +1823,15 @@ pub(crate) fn read_latest_context_tokens(path: &Path) -> io::Result<Option<u64>>
             _ => {}
         }
     }
-    Ok(latest_context_tokens)
+    Ok(RecordedSurfaceBootstrapState {
+        latest_context_tokens,
+        created_at_ms,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn read_latest_context_tokens(path: &Path) -> io::Result<Option<u64>> {
+    read_recorded_surface_bootstrap_state(path).map(|state| state.latest_context_tokens)
 }
 
 fn redact_session_record(record: &SessionRecord) -> SessionRecord {

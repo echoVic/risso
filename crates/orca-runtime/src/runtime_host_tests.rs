@@ -27771,3 +27771,99 @@ fn the_startup_warnings_stay_those_startup_left() {
     );
     host.shutdown().expect("shutdown runtime host");
 }
+
+#[test]
+fn recorded_surface_resume_replays_metadata_changed_across_wall_clock_advance() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let caps = BTreeSet::from([
+        surface::SurfaceCapability::ReadSnapshot,
+        surface::SurfaceCapability::ManageThreadSettings,
+        surface::SurfaceCapability::ManageSessionCatalog,
+        surface::SurfaceCapability::ManageSessionLifecycle,
+    ]);
+
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .handle()
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "initial conversation",
+        )
+        .expect("start recorded thread");
+    let session_id = thread.session_id().expect("recorded session id");
+    let attachment = fresh_surface_attachment_with_capabilities(&thread.surface(), caps.clone());
+    committed_surface_value(
+        attachment
+            .client
+            .update_session_metadata(
+                surface_request_id(),
+                surface::SessionMetadataPrecondition::Exact {
+                    revision: attachment.baseline.snapshot.thread.metadata_revision,
+                },
+                surface::SessionMetadataPatch::SetTitle {
+                    title: surface::DisplayText::new("renamed once"),
+                },
+            )
+            .expect("rename conversation once"),
+    );
+    host.shutdown().expect("shutdown initial host");
+
+    std::thread::sleep(Duration::from_millis(20));
+
+    let resumed_host = RuntimeHost::start().expect("start first resume host");
+    let resumed = resumed_host
+        .handle()
+        .start_thread(
+            surface_test_config(
+                cwd.path().to_path_buf(),
+                HistoryMode::Resume(session_id.to_string()),
+            ),
+            "renamed once",
+        )
+        .expect("resume conversation after metadata change");
+    let first_attachment =
+        fresh_surface_attachment_with_capabilities(&resumed.surface(), caps.clone());
+    let first_thread = &first_attachment.baseline.snapshot.thread;
+    assert_eq!(first_thread.title.as_str(), "renamed once");
+    assert_eq!(first_thread.metadata_revision.get(), 2);
+    assert!(first_thread.created_at <= first_thread.updated_at);
+
+    committed_surface_value(
+        first_attachment
+            .client
+            .update_session_metadata(
+                surface_request_id(),
+                surface::SessionMetadataPrecondition::Exact {
+                    revision: first_thread.metadata_revision,
+                },
+                surface::SessionMetadataPatch::SetTitle {
+                    title: surface::DisplayText::new("renamed twice"),
+                },
+            )
+            .expect("rename conversation twice"),
+    );
+    resumed_host.shutdown().expect("shutdown first resume host");
+
+    std::thread::sleep(Duration::from_millis(20));
+
+    let second_host = RuntimeHost::start().expect("start second resume host");
+    let second = second_host
+        .handle()
+        .start_thread(
+            surface_test_config(
+                cwd.path().to_path_buf(),
+                HistoryMode::Resume(session_id.to_string()),
+            ),
+            "renamed twice",
+        )
+        .expect("resume conversation after second metadata change");
+    let second_attachment = fresh_surface_attachment_with_capabilities(&second.surface(), caps);
+    let second_thread = &second_attachment.baseline.snapshot.thread;
+    assert_eq!(second_thread.title.as_str(), "renamed twice");
+    assert_eq!(second_thread.metadata_revision.get(), 3);
+    assert!(second_thread.created_at <= second_thread.updated_at);
+    second_host.shutdown().expect("shutdown second resume host");
+}

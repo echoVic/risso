@@ -11699,11 +11699,9 @@ fn bootstrap_recorded_surface(
     incarnation_bytes[8] = 0x80 | (incarnation_bytes[8] & 0x3f);
     let incarnation = surface::SurfaceIncarnation::try_from_bytes(incarnation_bytes)
         .expect("normalized thread UUID is v7");
-    let restored_context_tokens =
-        crate::thread_store::read_latest_context_tokens(&path).map_err(|error| {
-            RuntimeHostError::ThreadStartFailed {
-                message: format!("failed to restore latest provider context: {error}"),
-            }
+    let bootstrap_state = crate::thread_store::read_recorded_surface_bootstrap_state(&path)
+        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+            message: format!("failed to restore latest provider context: {error}"),
         })?;
 
     let mut owner_lease = surface_owner.owner_lease;
@@ -11714,8 +11712,16 @@ fn bootstrap_recorded_surface(
         surface::ThreadPersistence::RecordedCatalogued,
         config,
         title,
-        restored_context_tokens,
+        bootstrap_state.latest_context_tokens,
     )?;
+    // Seed recovery timestamps from the recorded session metadata so replaying
+    // historical `MetadataChanged` events does not fail with `StaleRevision`
+    // against recovery wall-clock time.
+    if let Some(created_at_ms) = bootstrap_state.created_at_ms {
+        let created_at = surface::UnixMillis::new(created_at_ms);
+        snapshot.thread.created_at = created_at;
+        snapshot.thread.updated_at = created_at;
+    }
     let ledger = surface::JsonlSurfaceCommitLedger::new(path, snapshot.cursor.clone());
     // Archive moves and older compressed resumes can leave the epoch sidecar
     // behind. Keep the acquired lock and fence the epochs in the transcript.
