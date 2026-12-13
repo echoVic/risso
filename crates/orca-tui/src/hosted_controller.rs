@@ -142,6 +142,7 @@ fn supersedes_recap(action: &UserAction) -> bool {
             | UserAction::SubmitWorkflowNotification(_)
             | UserAction::RunWorkflow { .. }
             | UserAction::NewSession
+            | UserAction::NewSessionIn { .. }
             | UserAction::ForkCurrentSession { .. }
             | UserAction::ResumeSavedSession { .. }
             | UserAction::ForkSavedSession { .. }
@@ -558,6 +559,21 @@ pub(crate) fn hosted_tui_controller_loop(
             Ok(UserAction::NewSession) => {
                 handle_hosted_session_action(
                     HostedSessionAction::New,
+                    &mut thread,
+                    &host,
+                    &config,
+                    &preloaded,
+                    &pending_workflow_notifications,
+                    &root_event_tx,
+                    &mut event_tx,
+                    &mut session_attachment,
+                    &attachment_routing,
+                    &control,
+                );
+            }
+            Ok(UserAction::NewSessionIn { cwd }) => {
+                handle_hosted_session_action(
+                    HostedSessionAction::NewIn { cwd },
                     &mut thread,
                     &host,
                     &config,
@@ -1358,6 +1374,7 @@ pub(crate) fn restricted_command(
         || matches!(
             action,
             UserAction::NewSession
+                | UserAction::NewSessionIn { .. }
                 | UserAction::ForkCurrentSession { .. }
                 | UserAction::RenameCurrentSession { .. }
                 | UserAction::ResumeSavedSession { .. }
@@ -1469,6 +1486,9 @@ mod tests {
             Some("this command is unavailable in an agent's conversation; return to main first");
         for action in [
             UserAction::NewSession,
+            UserAction::NewSessionIn {
+                cwd: std::env::temp_dir(),
+            },
             UserAction::Compact,
             UserAction::GoalResume,
             UserAction::SetModel("mock".into()),
@@ -2274,5 +2294,72 @@ mod tests {
 
         action_tx.send(UserAction::Cancel).expect("cancel action");
         runtime.shutdown().expect("hosted controller shutdown");
+    }
+
+    #[test]
+    fn slash_new_keeps_the_current_folder() {
+        let home = crate::test_support::isolate_orca_home();
+        let worktree = home.path().join("project/.risso/worktrees/wt-keep");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let canonical_worktree = worktree.canonicalize().unwrap();
+        let mut tui = crate::test_support::hosted_tui::Tui::start(
+            crate::test_support::hosted_tui::config(home.path(), Vec::new()),
+        );
+        tui.state
+            .event_tx
+            .send(UserAction::NewSessionIn { cwd: worktree })
+            .unwrap();
+        let saw_folder = std::cell::Cell::new(false);
+        let saw_started = std::cell::Cell::new(false);
+        tui.until_event("NewSessionIn to start in worktree", |event| {
+            match event {
+                TuiEvent::WorkspaceFolder { path } if *path == canonical_worktree => {
+                    saw_folder.set(true);
+                }
+                TuiEvent::NewSessionStarted => saw_started.set(true),
+                TuiEvent::OperationRejected(msg) => panic!("unexpected rejection: {msg}"),
+                _ => {}
+            }
+            saw_folder.get() && saw_started.get()
+        });
+        let first_thread = tui.control().runtime_thread().expect("first thread");
+        let first_id = first_thread.thread_id().to_string();
+        assert_eq!(
+            crate::surface_actions::TuiSurfaceActions::new(first_thread.typed_surface())
+                .read_snapshot()
+                .unwrap()
+                .settings
+                .effective
+                .cwd
+                .as_path(),
+            canonical_worktree.as_path()
+        );
+
+        tui.command("/new");
+        let new_folder = std::cell::Cell::new(false);
+        let new_started = std::cell::Cell::new(false);
+        tui.until_event("/new to start in the same worktree", |event| {
+            match event {
+                TuiEvent::WorkspaceFolder { path } if *path == canonical_worktree => {
+                    new_folder.set(true);
+                }
+                TuiEvent::NewSessionStarted => new_started.set(true),
+                TuiEvent::OperationRejected(msg) => panic!("unexpected /new rejection: {msg}"),
+                _ => {}
+            }
+            new_folder.get() && new_started.get()
+        });
+        let second_thread = tui.control().runtime_thread().expect("second thread");
+        assert_ne!(second_thread.thread_id(), first_id);
+        assert_eq!(
+            crate::surface_actions::TuiSurfaceActions::new(second_thread.typed_surface())
+                .read_snapshot()
+                .unwrap()
+                .settings
+                .effective
+                .cwd
+                .as_path(),
+            canonical_worktree.as_path()
+        );
     }
 }

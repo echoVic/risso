@@ -1258,6 +1258,7 @@ fn reject_action(action: UserAction, routing_refusal: bool, message: String) -> 
         | UserAction::PasteImages { .. }
         | UserAction::ImplementApprovedPlan { .. }
         | UserAction::NewSession
+        | UserAction::NewSessionIn { .. }
         | UserAction::ForkCurrentSession { .. }
         | UserAction::RenameCurrentSession { .. }
         | UserAction::ResumeSavedSession { .. }

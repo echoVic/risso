@@ -6,7 +6,7 @@ use crate::protocol::UserAction;
 const MANIFEST: &str = include_str!(
     "../../../docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract.manifest.json"
 );
-const CURRENT_ACTIONS: [(&str, &str); 62] = [
+const CURRENT_ACTIONS: [(&str, &str); 63] = [
     ("OpenToolImages", "authoritative_read"),
     ("StartSideConversation", "host_session_lifecycle_mutation"),
     ("ToggleSideConversation", "host_session_lifecycle_mutation"),
@@ -14,6 +14,7 @@ const CURRENT_ACTIONS: [(&str, &str); 62] = [
     ("FocusChildThread", "thread_attachment_mutation"),
     ("ReturnToParentThread", "thread_attachment_mutation"),
     ("NewSession", "host_session_lifecycle_mutation"),
+    ("NewSessionIn", "host_session_lifecycle_mutation"),
     ("ForkCurrentSession", "host_session_lifecycle_mutation"),
     ("RenameCurrentSession", "host_store_mutation"),
     ("ResumeSavedSession", "host_session_lifecycle_mutation"),
@@ -76,6 +77,7 @@ const FUTURE_ACTIONS: [&str; 0] = [];
 fn current_user_action_name(action: &UserAction) -> &'static str {
     match action {
         UserAction::NewSession => "NewSession",
+        UserAction::NewSessionIn { .. } => "NewSessionIn",
         UserAction::StartSideConversation { .. } => "StartSideConversation",
         UserAction::ToggleSideConversation => "ToggleSideConversation",
         UserAction::CloseSideConversation => "CloseSideConversation",

@@ -1063,6 +1063,9 @@ pub enum UserAction {
     /// Return from a live child attachment to the exact parent attachment.
     ReturnToParentThread,
     NewSession,
+    NewSessionIn {
+        cwd: PathBuf,
+    },
     ForkCurrentSession {
         title: Option<String>,
     },
@@ -1265,7 +1268,7 @@ pub enum OptimisticCommand {
 impl UserAction {
     pub(crate) fn optimistic_command(&self) -> Option<OptimisticCommand> {
         Some(match self {
-            Self::NewSession => OptimisticCommand::NewSession,
+            Self::NewSession | Self::NewSessionIn { .. } => OptimisticCommand::NewSession,
             Self::ResumeSavedSession { .. } => OptimisticCommand::ResumeSavedSession,
             Self::ForkCurrentSession { .. } => OptimisticCommand::ForkCurrentSession,
             Self::ForkSavedSession { .. } => OptimisticCommand::ForkSavedSession,

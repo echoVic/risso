@@ -216,8 +216,58 @@ pub(crate) fn start_new_hosted_session(
     control: &TuiSurfaceTaskControl,
 ) -> Result<(SurfaceProjectionState, usize), String> {
     ensure_current_session_switchable(thread.as_ref())?;
+    let next_config = config_for_attachment(config, control);
+    start_new_hosted_session_with_config(
+        thread,
+        host,
+        config,
+        next_config,
+        preloaded,
+        pending_workflow_notifications,
+        control,
+    )
+}
 
-    let mut next_config = config_for_attachment(config, control);
+pub(crate) fn start_new_hosted_session_in(
+    thread: &mut Option<RuntimeThreadHandle>,
+    host: &RuntimeHostHandle,
+    config: &Arc<Mutex<RunConfig>>,
+    preloaded: &Arc<Mutex<Option<history::SessionTranscript>>>,
+    pending_workflow_notifications: &bridge::PendingWorkflowNotifications,
+    control: &TuiSurfaceTaskControl,
+    cwd: &Path,
+) -> Result<(SurfaceProjectionState, usize), String> {
+    ensure_current_session_switchable(thread.as_ref())?;
+    let next_config = orca_runtime::config_for_folder(&config_for_attachment(config, control), cwd)
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory => {
+                missing_conversation_folder(cwd)
+            }
+            _ => format!(
+                "Could not open this conversation's folder: {} ({error})",
+                crate::display_text::path_for_display(cwd)
+            ),
+        })?;
+    start_new_hosted_session_with_config(
+        thread,
+        host,
+        config,
+        next_config,
+        preloaded,
+        pending_workflow_notifications,
+        control,
+    )
+}
+
+fn start_new_hosted_session_with_config(
+    thread: &mut Option<RuntimeThreadHandle>,
+    host: &RuntimeHostHandle,
+    config: &Arc<Mutex<RunConfig>>,
+    mut next_config: RunConfig,
+    preloaded: &Arc<Mutex<Option<history::SessionTranscript>>>,
+    pending_workflow_notifications: &bridge::PendingWorkflowNotifications,
+    control: &TuiSurfaceTaskControl,
+) -> Result<(SurfaceProjectionState, usize), String> {
     next_config.history_mode = HistoryMode::Record;
     next_config.prompt.clear();
     next_config.show_session_picker = false;
@@ -521,6 +571,7 @@ pub(crate) fn refresh_saved_session_picker(event_tx: &mpsc::Sender<TuiEvent>, no
 
 pub(crate) enum HostedSessionAction {
     New,
+    NewIn { cwd: std::path::PathBuf },
     ForkCurrent { title: Option<String> },
     RenameCurrent { title: String },
     ResumeSaved { session_id: String },
@@ -548,6 +599,7 @@ pub(crate) fn handle_hosted_session_action(
     let leaving_notice = if matches!(
         action,
         HostedSessionAction::New
+            | HostedSessionAction::NewIn { .. }
             | HostedSessionAction::ForkCurrent { .. }
             | HostedSessionAction::ResumeSaved { .. }
             | HostedSessionAction::ForkSaved { .. }
@@ -568,35 +620,50 @@ pub(crate) fn handle_hosted_session_action(
         let _ = event_tx.send(TuiEvent::Notice(notice));
     };
     match action {
-        HostedSessionAction::New => match start_new_hosted_session(
-            thread,
-            host,
-            config,
-            preloaded,
-            pending_workflow_notifications,
-            control,
-        ) {
-            Ok((projection, stopped_runs)) => {
-                rotate_attached_event_sender(
-                    root_event_tx,
-                    session_attachment,
-                    event_tx,
-                    Some(attachment_routing),
-                );
-                let _ = event_tx.send(TuiEvent::SessionProjectionReset(Box::new(projection)));
-                report_workspace_folder(config, event_tx);
-                announce_runtime_ready(
-                    thread.as_ref().expect("new hosted thread"),
-                    event_tx,
+        HostedSessionAction::New | HostedSessionAction::NewIn { .. } => {
+            let result = match action {
+                HostedSessionAction::New => start_new_hosted_session(
+                    thread,
+                    host,
+                    config,
+                    preloaded,
+                    pending_workflow_notifications,
                     control,
-                );
-                let _ = event_tx.send(TuiEvent::NewSessionStarted);
-                announce_leaving(event_tx, stopped_runs);
+                ),
+                HostedSessionAction::NewIn { cwd } => start_new_hosted_session_in(
+                    thread,
+                    host,
+                    config,
+                    preloaded,
+                    pending_workflow_notifications,
+                    control,
+                    &cwd,
+                ),
+                _ => unreachable!(),
+            };
+            match result {
+                Ok((projection, stopped_runs)) => {
+                    rotate_attached_event_sender(
+                        root_event_tx,
+                        session_attachment,
+                        event_tx,
+                        Some(attachment_routing),
+                    );
+                    let _ = event_tx.send(TuiEvent::SessionProjectionReset(Box::new(projection)));
+                    report_workspace_folder(config, event_tx);
+                    announce_runtime_ready(
+                        thread.as_ref().expect("new hosted thread"),
+                        event_tx,
+                        control,
+                    );
+                    let _ = event_tx.send(TuiEvent::NewSessionStarted);
+                    announce_leaving(event_tx, stopped_runs);
+                }
+                Err(error) => {
+                    let _ = event_tx.send(TuiEvent::OperationRejected(error));
+                }
             }
-            Err(error) => {
-                let _ = event_tx.send(TuiEvent::OperationRejected(error));
-            }
-        },
+        }
         HostedSessionAction::ForkCurrent { title } => match start_forked_hosted_session(
             thread,
             host,
@@ -1432,5 +1499,175 @@ mod tests {
             .shutdown()
             .expect("current thread shutdown");
         runtime.shutdown().expect("runtime host shutdown");
+    }
+
+    #[test]
+    fn new_session_in_starts_the_thread_in_that_folder() {
+        let _home = crate::test_support::isolate_orca_home();
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().join("project");
+        let worktree = launch.join(".risso/worktrees/wt-target");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let mut run_config = crate::test_support::test_run_config();
+        run_config.cwd = Some(launch.clone());
+        run_config.history_mode = HistoryMode::Record;
+        let config = Arc::new(Mutex::new(run_config));
+        let preloaded = Arc::new(Mutex::new(None));
+        let pending = crate::bridge::PendingWorkflowNotifications::new();
+        let runtime = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let host = runtime.handle();
+        let mut thread = None;
+        let control = TuiSurfaceTaskControl::for_folder_for_test(&launch);
+
+        let (_projection, stopped) = start_new_hosted_session_in(
+            &mut thread,
+            &host,
+            &config,
+            &preloaded,
+            &pending,
+            &control,
+            &worktree,
+        )
+        .expect("start_new_hosted_session_in succeeds");
+        assert_eq!(stopped, 0);
+
+        let canonical_worktree = worktree.canonicalize().unwrap();
+        let current_cfg = config.lock().unwrap().clone();
+        assert_eq!(
+            current_cfg.cwd.as_deref(),
+            Some(canonical_worktree.as_path())
+        );
+        assert_eq!(
+            current_cfg.tools.workspace_read_root.as_deref(),
+            Some(canonical_worktree.as_path())
+        );
+        let active = thread.take().expect("installed thread");
+        let snapshot = TuiSurfaceActions::new(active.typed_surface())
+            .read_snapshot()
+            .unwrap();
+        assert_eq!(
+            snapshot.settings.effective.cwd.as_path(),
+            canonical_worktree.as_path()
+        );
+        active.shutdown().unwrap();
+        runtime.shutdown().unwrap();
+    }
+
+    #[test]
+    fn new_session_in_is_refused_while_work_is_active() {
+        let _home = crate::test_support::isolate_orca_home();
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().join("project");
+        let other = root.path().join("other");
+        std::fs::create_dir_all(&launch).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let mut run_config = crate::test_support::test_run_config();
+        run_config.cwd = Some(launch.clone());
+        run_config.history_mode = HistoryMode::Record;
+        let config = Arc::new(Mutex::new(run_config.clone()));
+        let preloaded = Arc::new(Mutex::new(None));
+        let pending = crate::bridge::PendingWorkflowNotifications::new();
+        let runtime = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let host = runtime.handle();
+        let active = host
+            .start_thread(run_config.clone(), "busy session")
+            .unwrap();
+        let thread_id = active.thread_id().to_string();
+        let control = TuiSurfaceTaskControl::for_folder_for_test(&launch);
+        let (event_tx, _event_rx) = mpsc::unbounded();
+        let run_thread = active.typed_surface();
+        let run_control = control.clone();
+        let worker = std::thread::spawn(move || {
+            crate::surface_client::run(
+                &run_thread,
+                orca_runtime::runtime_host::HostedTurnRequest::new("mock_stream_delay_ms 5000"),
+                run_config,
+                &run_control,
+                &event_tx,
+            )
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while TuiSurfaceActions::new(active.typed_surface())
+            .read_snapshot()
+            .expect("snapshot")
+            .foreground_operation
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "active turn did not publish foreground_operation in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let mut thread = Some(active);
+
+        let error = start_new_hosted_session_in(
+            &mut thread,
+            &host,
+            &config,
+            &preloaded,
+            &pending,
+            &control,
+            &other,
+        )
+        .expect_err("active work must refuse NewSessionIn");
+        assert_eq!(error, "current conversation has active work");
+        assert_eq!(
+            thread.as_ref().map(RuntimeThreadHandle::thread_id),
+            Some(thread_id.as_str())
+        );
+        assert_eq!(
+            config.lock().unwrap().cwd.as_deref(),
+            Some(launch.as_path())
+        );
+
+        let _ = control.interrupt_current();
+        let _ = worker.join();
+        thread.take().unwrap().shutdown().unwrap();
+        runtime.shutdown().unwrap();
+    }
+
+    #[test]
+    fn new_session_in_a_missing_folder_is_refused() {
+        let _home = crate::test_support::isolate_orca_home();
+        let root = tempfile::tempdir().unwrap();
+        let launch = root.path().join("project");
+        let missing = root.path().join("missing-worktree");
+        std::fs::create_dir_all(&launch).unwrap();
+        let mut run_config = crate::test_support::test_run_config();
+        run_config.cwd = Some(launch.clone());
+        run_config.history_mode = HistoryMode::Record;
+        let config = Arc::new(Mutex::new(run_config.clone()));
+        let preloaded = Arc::new(Mutex::new(None));
+        let pending = crate::bridge::PendingWorkflowNotifications::new();
+        let runtime = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let host = runtime.handle();
+        let active = host.start_thread(run_config, "idle session").unwrap();
+        let thread_id = active.thread_id().to_string();
+        let control = TuiSurfaceTaskControl::for_folder_for_test(&launch);
+        let mut thread = Some(active);
+
+        let error = start_new_hosted_session_in(
+            &mut thread,
+            &host,
+            &config,
+            &preloaded,
+            &pending,
+            &control,
+            &missing,
+        )
+        .expect_err("missing folder must refuse NewSessionIn");
+        assert_eq!(error, super::missing_conversation_folder(&missing));
+        assert_eq!(
+            thread.as_ref().map(RuntimeThreadHandle::thread_id),
+            Some(thread_id.as_str())
+        );
+        assert_eq!(
+            config.lock().unwrap().cwd.as_deref(),
+            Some(launch.as_path())
+        );
+
+        thread.take().unwrap().shutdown().unwrap();
+        runtime.shutdown().unwrap();
     }
 }

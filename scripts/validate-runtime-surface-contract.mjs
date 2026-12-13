@@ -1190,7 +1190,7 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
     1,
   ],
   [
-    "crates/orca-tui/src/hosted_session_lifecycle.rs:start_new_hosted_session:host.start_thread_with_request",
+    "crates/orca-tui/src/hosted_session_lifecycle.rs:start_new_hosted_session_with_config:host.start_thread_with_request",
     1,
   ],
   [
@@ -1381,7 +1381,7 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
     1,
   ],
   [
-    "crates/orca-tui/src/hosted_session_lifecycle.rs:start_new_hosted_session:next_config.prompt.clear",
+    "crates/orca-tui/src/hosted_session_lifecycle.rs:start_new_hosted_session_with_config:next_config.prompt.clear",
     1,
   ],
   [
@@ -2017,11 +2017,11 @@ function invariantRegistry() {
       },
     ],
     [
-      "closed_inventory.current_tui_user_actions has exactly 62 unique variants matching UserAction at baseline",
+      "closed_inventory.current_tui_user_actions has exactly 63 unique variants matching UserAction at baseline",
         (manifest) => {
         assertCondition(
-          manifest.closed_inventory.current_tui_user_actions.length === 62,
-          "current_tui_user_actions must contain 62 variants",
+          manifest.closed_inventory.current_tui_user_actions.length === 63,
+          "current_tui_user_actions must contain 63 variants",
         );
         assertUnique(
           manifest.closed_inventory.current_tui_user_actions,

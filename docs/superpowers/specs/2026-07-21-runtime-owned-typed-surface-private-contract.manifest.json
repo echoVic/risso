@@ -236,6 +236,7 @@
       "FocusChildThread",
       "ReturnToParentThread",
       "NewSession",
+      "NewSessionIn",
       "ForkCurrentSession",
       "RenameCurrentSession",
       "ResumeSavedSession",
@@ -4123,6 +4124,29 @@
       ],
       "TuiEvent::SessionProjectionReset|TuiEvent::NewSessionStarted|OperationRejected",
       "TUI installs the fresh thread and clears conversation state",
+      "move_session_switch_behind_typed_host_command"
+    ],
+    [
+      "NewSessionIn",
+      "current",
+      [
+        "crates/orca-tui/src/protocol.rs:1066",
+        "crates/orca-tui/src/hosted_controller.rs:575",
+        "crates/orca-tui/src/hosted_session_lifecycle.rs:230"
+      ],
+      "host_session_lifecycle_mutation",
+      "UserAction::NewSessionIn{cwd}",
+      "StartThread(HistoryMode::Record)+CloseThread(current)",
+      "StartThread(HistoryMode::Record)+CloseThread(current)",
+      [
+        "ManageSessionLifecycle"
+      ],
+      [
+        "HostIncarnation",
+        "ThreadOwnerEpoch"
+      ],
+      "TuiEvent::SessionProjectionReset|TuiEvent::NewSessionStarted|TuiEvent::WorkspaceFolder|OperationRejected",
+      "TUI installs the fresh thread in the chosen folder and updates location state",
       "move_session_switch_behind_typed_host_command"
     ],
     [
@@ -8068,7 +8092,7 @@
   ],
   "phase_0a_manifest_invariants": [
     "source_facts has exactly 59 unique variants matching EventType source facts",
-    "closed_inventory.current_tui_user_actions has exactly 62 unique variants matching UserAction at baseline",
+    "closed_inventory.current_tui_user_actions has exactly 63 unique variants matching UserAction at baseline",
     "thread_commands has exactly 22 unique names matching closed_inventory.surface_commands",
     "host_commands has exactly 24 unique names matching closed_inventory.surface_host_commands including ControlJsonlTurn",
     "every row length equals its declared column count and every inventory id is unique",

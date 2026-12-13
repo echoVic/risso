@@ -713,8 +713,8 @@ expectReviewedDrift("source ACP dispositions cannot authorize themselves", (mani
   const sessionActionCalls = source.match(/\bhandle_hosted_session_action\s*\(/g) ?? [];
   assert.equal(
     sessionActionCalls.length,
-    8,
-    "session transition mutation fixture must find all eight production dispatch calls",
+    9,
+    "session transition mutation fixture must find all nine production dispatch calls",
   );
   const withoutSessionActionDispatch = source.replace(
     /\bhandle_hosted_session_action\s*\(/g,
