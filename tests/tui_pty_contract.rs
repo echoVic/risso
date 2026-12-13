@@ -6609,7 +6609,12 @@ fn tui_work_location_starts_a_conversation_in_a_new_worktree() {
 
     process.write(b"/worktree\r").unwrap();
     assert_screen_has_text(&process, &mut output, "Local", "Work location reopened");
-    assert_screen_has_text(&process, &mut output, "New worktree", "worktree list loaded");
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "New worktree",
+        "worktree list loaded",
+    );
     process.write(b"\r").unwrap();
     wait_for_screen(
         &process,
@@ -6633,7 +6638,12 @@ fn tui_branch_switch_updates_top_bar_and_workspace_branch() {
         return;
     };
     process.write(b"\x14").unwrap();
-    assert_screen_has_text(&process, &mut output, "git:main", "console top bar shows main");
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "git:main",
+        "console top bar shows main",
+    );
     process.write(b"/branch\r").unwrap();
     assert_screen_has_text(
         &process,
@@ -6642,7 +6652,16 @@ fn tui_branch_switch_updates_top_bar_and_workspace_branch() {
         "Branches tab loaded feature/pty-branch",
     );
 
-    process.write(b"\x1b[B\r").unwrap();
+    process.write(b"feature/pty-branch").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| {
+            screen.contains("› feature/pty-branch") || screen.contains("›  feature/pty-branch")
+        },
+        "filtered branch selected",
+    );
+    process.write(b"\r").unwrap();
     wait_for_screen(
         &process,
         &mut output,
@@ -6653,7 +6672,12 @@ fn tui_branch_switch_updates_top_bar_and_workspace_branch() {
     process.write(b"/branch\r").unwrap();
     assert_screen_has_text(&process, &mut output, "New branch", "Branches reopened");
     process.write(b"\r").unwrap();
-    assert_screen_has_text(&process, &mut output, "branch name", "New branch form opened");
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "branch name",
+        "New branch form opened",
+    );
     process.write(b"topic/pty-created\r").unwrap();
     wait_for_screen(
         &process,

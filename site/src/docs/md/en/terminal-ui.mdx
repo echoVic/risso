@@ -462,12 +462,12 @@ An empty list says “No checkpoints yet. They appear after Risso edits files.�
 
 With the console hidden or open, `/worktree` opens Work location on the **Locations** tab (composer-slot panel or console center page) and `/branch` opens it on the **Branches** tab. Clicking the location segment (`local` or `worktree <name>`) in the option row also opens **Locations**, and when the console is open, clicking the top-bar branch label opens **Branches** (or **Locations** when you are already inside a worktree).
 
-New worktrees are created from `HEAD` under `<root>/.risso/worktrees/<name>` (with a `.gitignore` containing `*`) on branch `risso/<name>`. Existing legacy `.orca/worktrees/<name>` checkouts and `orca/<name>` branches remain recognized and removable.
+New worktrees are created from `HEAD` under `<root>/.risso/worktrees/<name>` (with a `.gitignore` containing `*`) on branch `risso/<name>`. Existing projects that have only `<root>/.orca/` keep writing worktrees under `<root>/.orca/worktrees/<name>` (still on `risso/<name>`), and legacy `.orca/worktrees/<name>` checkouts and `orca/<name>` branches remain recognized and removable.
 
 - Uncommitted local edits and ignored files such as `.env` stay in Local and are not copied into a new worktree.
 - Subfolder projects start the new conversation in `<worktree>/<prefix>` when that subfolder exists.
 - Project settings and MCP servers carry over; instruction files (`AGENTS.md`) are read from the worktree directory.
-- Worktrees do not inherit folder trust from Local — run `/trust` in a worktree conversation if you want to trust it.
+- Folder trust at `<root>` covers worktrees created inside `<root>`; when `<root>` itself isn't trusted (for example, after trusting only a subfolder), worktrees do not inherit trust automatically — run `/trust add` in a worktree conversation to trust it.
 - Press `Ctrl+D` on a managed worktree in **Locations** to prune a missing checkout, remove a clean worktree (`git worktree remove` + `git branch -d`), or confirm removal for a dirty worktree. A worktree in use by the active conversation cannot be removed, and unmerged `risso/<name>` / `orca/<name>` branches are kept.
 
 On the **Branches** tab, choose a branch to run a clean `git switch`, or select `New branch` to create and switch with `git switch -c`. Branch switching is refused while a turn is running, another client is attached, the target branch is checked out in another worktree, or uncommitted changes conflict with the switch.
