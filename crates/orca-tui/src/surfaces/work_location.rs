@@ -563,7 +563,7 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 
 fn untrusted_notice(root: &Path) -> String {
     format!(
-        "{} isn't trusted, so its worktrees aren't either. Run /trust in a worktree conversation to trust it.",
+        "{} isn't trusted, so its worktrees aren't either. Run /trust add in a worktree conversation to trust it.",
         path_for_display(root)
     )
 }
@@ -1619,7 +1619,7 @@ mod tests {
             .as_deref()
             .unwrap();
         assert!(
-            notice.contains("isn't trusted, so its worktrees aren't either. Run /trust in a worktree conversation to trust it."),
+            notice.contains("isn't trusted, so its worktrees aren't either. Run /trust add in a worktree conversation to trust it."),
             "unexpected notice: {notice}"
         );
     }
