@@ -33,19 +33,6 @@ fn macos_ps_arguments(uid: u32) -> Vec<String> {
     ]
 }
 
-#[cfg(any(windows, test))]
-fn windows_tasklist_arguments(username: &std::ffi::OsStr) -> [std::ffi::OsString; 5] {
-    let mut filter = std::ffi::OsString::from("USERNAME eq ");
-    filter.push(username);
-    [
-        "/FI".into(),
-        filter,
-        "/FO".into(),
-        "CSV".into(),
-        "/NH".into(),
-    ]
-}
-
 #[cfg(any(target_os = "linux", test))]
 fn proc_executable_name(path: &std::path::Path) -> Option<&str> {
     let name = path.file_name()?.to_str()?;
@@ -88,11 +75,7 @@ pub fn list_system_processes() -> io::Result<Vec<(u32, String)>> {
 /// List process IDs and executable names using the host's process table.
 #[cfg(windows)]
 pub fn list_system_processes() -> io::Result<Vec<(u32, String)>> {
-    let username = orca_platform::host::windows_account_name()?;
-    let output = std::process::Command::new("tasklist")
-        .args(windows_tasklist_arguments(&username))
-        .output()?;
-    parse_command_output("tasklist", output, parse_tasklist)
+    orca_platform::process::current_user_processes()
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
@@ -103,7 +86,7 @@ pub fn list_system_processes() -> io::Result<Vec<(u32, String)>> {
     ))
 }
 
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(target_os = "macos")]
 fn parse_command_output(
     command: &str,
     output: std::process::Output,
@@ -126,18 +109,6 @@ fn parse_ps(text: &str) -> Vec<(u32, String)> {
         .filter_map(|line| {
             let (pid, command) = line.trim().split_once(char::is_whitespace)?;
             Some((pid.parse().ok()?, command.trim_start().to_owned()))
-        })
-        .collect()
-}
-
-#[cfg(any(windows, test))]
-fn parse_tasklist(text: &str) -> Vec<(u32, String)> {
-    text.lines()
-        .filter_map(|line| {
-            // Executable names can contain commas but Windows filenames cannot contain quotes.
-            let (name, rest) = line.trim().strip_prefix('"')?.split_once("\",\"")?;
-            let (pid, _) = rest.split_once("\",\"")?;
-            Some((pid.parse().ok()?, name.to_owned()))
         })
         .collect()
 }
@@ -175,7 +146,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_ps_and_tasklist_output() {
+    fn parse_ps_output() {
         assert_eq!(
             parse_ps("  10 /usr/local/bin/orca\n 11 risso\n  12 /a path/risso\n"),
             vec![
@@ -184,12 +155,6 @@ mod tests {
                 (12, "/a path/risso".into())
             ]
         );
-        assert_eq!(
-            parse_tasklist(
-                "\"risso.exe\",\"4182\",\"Console\",\"1\",\"52,000 K\"\r\n\"a,b.exe\",\"23\",\"Console\",\"1\",\"5 K\"\r\nINFO: No tasks are running which match the specified criteria.\r\n"
-            ),
-            vec![(4182, "risso.exe".into()), (23, "a,b.exe".into())]
-        );
     }
 
     #[test]
@@ -197,10 +162,6 @@ mod tests {
         assert_eq!(
             macos_ps_arguments(501),
             ["-U", "501", "-o", "pid=", "-o", "comm="]
-        );
-        assert_eq!(
-            windows_tasklist_arguments(std::ffi::OsStr::new(r"CONTOSO\Test User")),
-            ["/FI", r"USERNAME eq CONTOSO\Test User", "/FO", "CSV", "/NH"]
         );
     }
 
