@@ -143,6 +143,7 @@ mod user_input_dialog;
 mod viewport_state;
 pub mod vim;
 mod vim_command;
+mod welcome_art;
 mod workflow_notifications;
 mod workflow_panel;
 mod workflow_panel_actions;

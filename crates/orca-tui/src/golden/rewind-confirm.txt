@@ -1,19 +1,19 @@
 
-               ⢀⣤⣶⣶⣶⣶⣄⢀⣤⣶
-             ⡠⠾⠿⠿⢿⣿⠻⠿⢻⣿⠿⠋                   ____  _
-                   ⣿⣿                      |  _ \(_)___ ___  ___
-                 ⢀⣀⣿⣿⡀    ⢠⡄               | |_) | / __/ __|/ _ \
-      ⣀⣤⣴⣶⣶⣿⣿⣿⣶⣾⣿⣿⣿⣿⠋     ⣿⣿⣶⣤⡀    ⣀⣠⣦     |  _ <| \__ \__ \ (_) |
-    ⣠⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⣄   ⢻⣿⣿⣿⣿⣴⣿⣿⣿⣿⣿⠇     |_| \_\_|___/___/\___/  v0.4.32
-  ⢀⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿╭ Rewind · confirm ──────────────────────────────────────────────────╮
-  ⣼⣿⡏⠉⠉⠉⠉⠙⠛⠻⢿⣿⣿│ #1  fix the parser                                                 │
-  ⣿⣿⣧        ⠈⠙│ Mode  Restore code and conversation                                │eepseek
-  ⢸⣿⣿⣆         │                                                                    │
-   ⠻⣿⣿⣧⡀       │ File plan                                                          │
-    ⠙⢿⣿⣿⣶⣄⡀  ⠘⢿│ 3 to restore · 1 to delete · 5 unchanged                           │
-      ⠉⠻⢿⣿⣿⣷⣶⣶⣾│ +41 −7                                                             │
-         ⠈⠉⠛⠻⠿⠿│ Skip  assets/logo.bin (blob_missing)                               │
-               │ Warnings                                                           │
+
+                       ▄▄▀▀▀▀▀
+                    ▄▀▀▀▀▀▀▀▀
+        ▄▄▄▀▀▀▀▀▀▀▄▀▀▀▀▀▀▀▀
+      ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+     ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄              ____  _
+    ▀▀▀▀▀▀▀▀▀▀▀╭ Rewind · confirm ──────────────────────────────────────────────────╮
+    ▀▀▀▀▀▀▀▀▀▀▀│ #1  fix the parser                                                 │
+    ▀▀▀▀▀▀▀▀▀▀▀│ Mode  Restore code and conversation                                │
+    ▀▀▀▀▀▀▀▀▀▀▀│                                                                    │
+     ▀▀▀▀▀▀▀▀▀▀│ File plan                                                          │
+    ▄▀▀▀▀▀▀▀▀▀▀│ 3 to restore · 1 to delete · 5 unchanged                           │
+   ▀▀▀▀▀▀▀▀▀▀▀▀│ +41 −7                                                             │pseek
+  ▀▀▀▀▀▀     ▀▀│ Skip  assets/logo.bin (blob_missing)                               │
+  ▀▀▀▀         │ Warnings                                                           │
                │ files changed since the snapshot (overwritten): docs/x.md          │
                │ Conversation: truncate · keeps 12 messages                         │
                │                                                                    │
