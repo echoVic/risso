@@ -1,3 +1,5 @@
+<p align="center"><img src="https://rissoagent.dev/risso-mark.svg" alt="Risso, a friendly blue dolphin" width="120" height="120"></p>
+
 # Risso Agent
 
 Antes chamado Orca. As instalações existentes podem ser migradas na primeira execução. Veja [Migrar do Orca](#migrar-do-orca).

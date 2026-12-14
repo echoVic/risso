@@ -188,7 +188,7 @@ export default function Docs() {
     <div className="docs-page">
       <header className="nav">
         <a className="brand" href={links.home} aria-label={t.aria.home}>
-          <img className="brand-mark" src="/orca-icon.svg" alt="" aria-hidden="true" />
+          <img className="brand-mark" src="/risso-mark.svg" alt="" aria-hidden="true" />
           <span>{t.brand}</span>
         </a>
         <div className="nav-actions">

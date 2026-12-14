@@ -1,3 +1,5 @@
+<p align="center"><img src="https://rissoagent.dev/risso-mark.svg" alt="Risso, a friendly blue dolphin" width="120" height="120"></p>
+
 # Risso Agent
 
 旧称は Orca です。既存のインストールは初回起動時に移行できます。[Orca からの移行](#orca-からの移行)を参照してください。

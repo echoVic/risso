@@ -1,3 +1,5 @@
+<p align="center"><img src="https://rissoagent.dev/risso-mark.svg" alt="Risso, a friendly blue dolphin" width="120" height="120"></p>
+
 # Risso Agent
 
 原名 Orca。升级后首次启动时可迁移已有安装，见[从 Orca 迁移](#从-orca-迁移)。

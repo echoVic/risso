@@ -1124,7 +1124,7 @@ function App() {
       <script type="application/ld+json" dangerouslySetInnerHTML={{ __html: faqJsonLd }} />
       <header className="nav">
         <a className="brand" href="#top" aria-label={t.aria.home}>
-          <img className="brand-mark" src="/orca-icon.svg" alt="" aria-hidden="true" />
+          <img className="brand-mark" src="/risso-mark.svg" alt="" aria-hidden="true" />
           <span>Risso Agent</span>
         </a>
         <div className="nav-actions">
@@ -1547,7 +1547,7 @@ function App() {
 
       <footer>
         <a className="foot-brand" href="#top">
-          <img className="brand-mark" src="/orca-icon.svg" alt="" aria-hidden="true" />
+          <img className="brand-mark" src="/risso-mark.svg" alt="" aria-hidden="true" />
           <span>Risso Agent</span>
         </a>
         <div className="links">

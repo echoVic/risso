@@ -32,6 +32,7 @@ export default defineConfig({
         githubWorkflows: resolve(root, "github/index.html"),
         mcp: resolve(root, "mcp/index.html"),
         docs: resolve(root, "docs/index.html"),
+        notFound: resolve(root, "404.html"),
       },
     },
   },

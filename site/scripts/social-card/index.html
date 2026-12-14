@@ -1,7 +1,7 @@
 <!doctype html>
 <!-- From the repository root, set CHROME to the path to your Chrome executable and run
      "$CHROME" --headless --allow-file-access-from-files --virtual-time-budget=1000 --hide-scrollbars --disable-gpu --force-device-scale-factor=1 \
-       --window-size=1200,630 --screenshot="$PWD/site/public/orca-social.png" \
+       --window-size=1200,630 --screenshot="$PWD/site/public/risso-social.png" \
        "file://$PWD/site/scripts/social-card/index.html"
 
      The bundled JetBrains Mono 2.304 webfont is distributed under OFL.txt.
@@ -70,7 +70,8 @@
       background: #10233c;
     }
 
-    .mark img { width: 54px; height: 54px; }
+    .mark img { width: 64px; height: 64px; }
+    .mascot { position: absolute; right: 46px; top: 80px; width: 206px; height: 206px; }
     .brand-copy { margin-top: 4px; }
     .brand-name {
       margin: 0 0 2px;
@@ -140,12 +141,13 @@
 <body>
   <main class="card">
     <div class="brand">
-      <div class="mark"><img src="../../public/orca-icon.svg" alt="Whale icon"></div>
+      <div class="mark"><img src="../../public/risso-icon.svg" alt="Risso icon"></div>
       <div class="brand-copy">
         <h1 class="brand-name">Risso Agent</h1>
         <p class="tagline">DeepSeek-native terminal coding agent</p>
       </div>
     </div>
+    <img class="mascot" src="../../public/risso-mark.svg" alt="">
     <h2 class="headline">Local coding agent<span>workflows for DeepSeek.</span></h2>
     <div class="bottom">
       <div class="command">

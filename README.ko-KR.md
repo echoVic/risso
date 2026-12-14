@@ -1,3 +1,5 @@
+<p align="center"><img src="https://rissoagent.dev/risso-mark.svg" alt="Risso, a friendly blue dolphin" width="120" height="120"></p>
+
 # Risso Agent
 
 이전 이름은 Orca입니다. 기존 설치는 처음 실행할 때 이전할 수 있습니다. [Orca에서 마이그레이션](#orca에서-마이그레이션)을 참고하세요.
