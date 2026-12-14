@@ -32,12 +32,14 @@ use crate::recap_view;
 use crate::selection::{TranscriptSelection, apply_style_to_line_range};
 use crate::surface_view;
 use crate::syntax_highlight::highlight_code;
+use crate::terminal_capabilities::TerminalColorLevel;
 use crate::theme::Theme;
 use crate::transcript_search::TranscriptSearchState;
 use crate::transcript_state::ChatMessage;
 use crate::transcript_view::{TranscriptRenderContext, viewport_paragraph};
 use crate::types::{AppState, AppStatus, ApprovalDialog, ApprovalOption, BlockingLayer, PanelMode};
 use crate::user_input_dialog::{UserInputDialog, UserInputDialogMode};
+use crate::welcome_art::WelcomeArt;
 use crate::workspace_status::{GitIdentity, compact_cwd};
 
 /// What the user sees for the model: an unset/auto selection shows the model
@@ -2549,48 +2551,21 @@ fn current_time_ms() -> i64 {
         .unwrap_or(0)
 }
 
-// The terminal mark is a compact braille rendering of the same spraying whale
-// used by the site icon, so the startup screen keeps the product's actual
-// silhouette instead of a generic whale emoji or blob. None of these rows
-// exceed `WELCOME_ART_WIDTH` display columns, and every glyph here is
-// single-width, so plain character-count padding lines the art up with the
-// right column without pulling in unicode-width machinery.
-const WELCOME_WHALE_ART: [&str; 14] = [
-    r"             ⢀⣤⣶⣶⣶⣶⣄⢀⣤⣶",
-    r"           ⡠⠾⠿⠿⢿⣿⠻⠿⢻⣿⠿⠋",
-    r"                 ⣿⣿",
-    r"               ⢀⣀⣿⣿⡀    ⢠⡄",
-    r"    ⣀⣤⣴⣶⣶⣿⣿⣿⣶⣾⣿⣿⣿⣿⠋     ⣿⣿⣶⣤⡀    ⣀⣠⣦",
-    r"  ⣠⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⣄   ⢻⣿⣿⣿⣿⣴⣿⣿⣿⣿⣿⠇",
-    r"⢀⣾⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣿⣦⡀ ⠙⠻⣿⣿⣿⣿⣿⠿⠟⠁",
-    r"⣼⣿⡏⠉⠉⠉⠉⠙⠛⠻⢿⣿⣿⣿⣿⣿⣿⣿⡿⠛⠻⢿⣿⣿⣷⣦⣼⣿⣿⣿",
-    r"⣿⣿⣧        ⠈⠙⠿⣿⣿⣿⣿⣿⣹⡆ ⠙⢿⣿⣿⣿⣿⣿⠏",
-    r"⢸⣿⣿⣆          ⠈⠻⣿⣿⣿⣿⣿⣦⣤⣴⣿⣿⣿⣿⡟",
-    r" ⠻⣿⣿⣧⡀          ⠙⢿⣿⣿⣿⣿⣿⣿⣿⣿⣿⠋",
-    r"  ⠙⢿⣿⣿⣶⣄⡀  ⠘⢿⣷⣦⣄  ⠙⢿⣿⣿⣿⣿⣿⣟⠁",
-    r"    ⠉⠻⢿⣿⣿⣷⣶⣶⣾⣿⣿⣿⣿⣶⣤⣤⣬⣿⠿⠿⣿⣿⣿⡷⠆",
-    r"       ⠈⠉⠛⠻⠿⠿⠿⠿⠿⠿⠿⠛⠋⠉",
-];
-
-/// Art column width the whale silhouette is padded to in the two-column
-/// layout.
-const WELCOME_ART_WIDTH: usize = 36;
-/// Gap between the padded art column and the right (wordmark/status) column.
+/// Gap between the art and wordmark columns.
 const WELCOME_COLUMN_GAP: usize = 4;
-/// Below this width the whale art is dropped; only the right column renders.
+/// At or below this width the welcome shows only text.
 const WELCOME_TEXT_ONLY_MAX_WIDTH: usize = 44;
+const WELCOME_INDENT: &str = "  ";
 
-/// The wordmark/status/tips column shown beside (or beneath) the whale art. Row `n`
-/// sits beside art row `n` in the two-column layout. `text_width` bounds the cwd, the
-/// one row that shrinks to fit; `wordmark` picks the ASCII-art wordmark over a one-line
-/// title for windows too short for it.
+/// The wordmark, status and tips shown beside or below the dolphin.
+/// `text_width` bounds the cwd. `wordmark` selects a one-line title in short windows.
 fn welcome_right_column(
     state: &AppState,
     theme: &Theme,
     text_width: usize,
     wordmark: bool,
 ) -> Vec<Vec<Span<'static>>> {
-    let whale = theme.accent_style();
+    let accent = theme.accent_style();
     let muted = theme.muted_style();
     let text = Style::default().fg(theme.text);
     let mode = Span::styled(
@@ -2610,13 +2585,13 @@ fn welcome_right_column(
         .is_some_and(|first_run| !first_run.workspace_trusted)
     {
         vec![
-            Span::styled("› ", whale),
+            Span::styled("› ", accent),
             Span::styled("/trust", muted),
             Span::styled(" to let Risso read and edit this directory", text),
         ]
     } else {
         vec![
-            Span::styled("› ", whale),
+            Span::styled("› ", accent),
             Span::styled("/resume", muted),
             Span::styled(" to continue a saved conversation", text),
         ]
@@ -2625,14 +2600,14 @@ fn welcome_right_column(
     let mut rows = vec![vec![]];
     if wordmark {
         rows.extend([
-            vec![Span::styled("  ____  _", whale)],
-            vec![Span::styled(" |  _ \\(_)___ ___  ___", whale)],
-            vec![Span::styled(" | |_) | / __/ __|/ _ \\", whale)],
-            vec![Span::styled(" |  _ <| \\__ \\__ \\ (_) |", whale)],
-            vec![Span::styled(" |_| \\_\\_|___/___/\\___/", whale), version],
+            vec![Span::styled("  ____  _", accent)],
+            vec![Span::styled(" |  _ \\(_)___ ___  ___", accent)],
+            vec![Span::styled(" | |_) | / __/ __|/ _ \\", accent)],
+            vec![Span::styled(" |  _ <| \\__ \\__ \\ (_) |", accent)],
+            vec![Span::styled(" |_| \\_\\_|___/___/\\___/", accent), version],
         ]);
     } else {
-        rows.push(vec![Span::styled("Risso", whale), version]);
+        rows.push(vec![Span::styled("Risso", accent), version]);
     }
     rows.extend([
         vec![],
@@ -2650,7 +2625,7 @@ fn welcome_right_column(
         vec![],
         first_tip,
         vec![
-            Span::styled("› ", whale),
+            Span::styled("› ", accent),
             Span::styled("? ", muted),
             Span::styled("keys · ", text),
             Span::styled("/ ", muted),
@@ -2664,69 +2639,70 @@ fn welcome_right_column(
     rows
 }
 
-/// Builds the welcome screen: the braille whale mark beside the wordmark, current
-/// model/directory status and two contextual tips. The layout is the first that fits
-/// the transcript's `width` x `height`: the text beside the whale, the whale above it,
-/// the text alone, and the text under a one-line title. Nothing wraps beside the whale,
-/// and nothing is cut off the top of a short window.
+/// Fits the dolphin beside the welcome text, above it, or shows the text alone.
+/// Short panes use a one-line title, and monochrome terminals always show text only.
 fn build_welcome_lines<'a>(
     state: &AppState,
     theme: &Theme,
     width: usize,
     height: usize,
 ) -> Vec<Line<'a>> {
-    let art_style = |index: usize| {
-        if index < 2 {
-            Style::default().fg(theme.plan_mode)
-        } else {
-            theme.accent_style()
-        }
-    };
-    let row_width = |row: &[Span]| {
-        row.iter()
-            .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
-            .sum::<usize>()
-    };
-    // A blank row above and below every layout.
-    let art_height = WELCOME_WHALE_ART.len() + 2;
-    let column = 2 + WELCOME_ART_WIDTH + WELCOME_COLUMN_GAP;
-
+    let show_art = theme.color_level != TerminalColorLevel::Monochrome;
+    let frame = state.welcome_art.frame();
     let mut lines = vec![Line::from("")];
-    let beside = welcome_right_column(state, theme, width.saturating_sub(column), true);
-    if height >= art_height && beside.iter().all(|row| column + row_width(row) <= width) {
-        for (index, art_row) in WELCOME_WHALE_ART.iter().enumerate() {
-            let padded = format!("  {art_row:<WELCOME_ART_WIDTH$}");
-            let mut spans = vec![Span::styled(padded, art_style(index))];
-            let art_width = 2 + UnicodeWidthStr::width(art_row.trim_end());
-            spans.push(Span::raw(" ".repeat(
-                column.saturating_sub(art_width.max(2 + WELCOME_ART_WIDTH)),
-            )));
-            spans.extend(beside.get(index).cloned().unwrap_or_default());
-            lines.push(Line::from(spans));
-        }
-    } else {
-        let text_width = width.saturating_sub(2);
-        let mut rows = welcome_right_column(state, theme, text_width, true);
-        let stacked = width > WELCOME_TEXT_ONLY_MAX_WIDTH && height >= art_height + rows.len();
-        if stacked {
-            for (index, art_row) in WELCOME_WHALE_ART.iter().enumerate() {
-                lines.push(Line::from(Span::styled(
-                    format!("  {art_row}"),
-                    art_style(index),
-                )));
+    if show_art {
+        for art in [WelcomeArt::Large, WelcomeArt::Head] {
+            if height < art.rows() + 2 {
+                continue;
             }
-        } else if height < rows.len() + 1 {
-            rows = welcome_right_column(state, theme, text_width, false);
+            let column = WELCOME_INDENT.len() + art.columns() + WELCOME_COLUMN_GAP;
+            let beside = welcome_right_column(state, theme, width.saturating_sub(column), true);
+            if !beside.iter().all(|row| {
+                let row_width: usize = row.iter().map(|span| span.content.width()).sum();
+                column + row_width <= width
+            }) {
+                continue;
+            }
+
+            let text_start = art.rows().saturating_sub(beside.len()) / 2;
+            let gap = " ".repeat(WELCOME_COLUMN_GAP);
+            for (index, art_row) in art.lines(frame).into_iter().enumerate() {
+                let mut spans = vec![Span::raw(WELCOME_INDENT)];
+                spans.extend(art_row);
+                if let Some(row) = index
+                    .checked_sub(text_start)
+                    .and_then(|index| beside.get(index))
+                {
+                    spans.push(Span::raw(gap.clone()));
+                    spans.extend(row.iter().cloned());
+                }
+                lines.push(Line::from(spans));
+            }
+            lines.push(Line::from(""));
+            return lines;
         }
-        // The column's first row is blank to line the wordmark up with the
-        // art; without the art beside it, it only separates the art above.
-        for row in rows.into_iter().skip(usize::from(!stacked)) {
-            let mut spans = vec![Span::raw("  ")];
-            // A tip that overflows would wrap onto a continuation row with no
-            // `›` marker, so cut it at the pane edge instead.
-            spans.extend(fit_welcome_row(row, text_width));
+    }
+
+    let text_width = width.saturating_sub(WELCOME_INDENT.len());
+    let mut rows = welcome_right_column(state, theme, text_width, true);
+    let stacked = show_art
+        && width > WELCOME_TEXT_ONLY_MAX_WIDTH
+        && height >= WelcomeArt::Head.rows() + 2 + rows.len();
+    if stacked {
+        for art_row in WelcomeArt::Head.lines(frame) {
+            let mut spans = vec![Span::raw(WELCOME_INDENT)];
+            spans.extend(art_row);
             lines.push(Line::from(spans));
         }
+    } else if height < rows.len() + 1 {
+        rows = welcome_right_column(state, theme, text_width, false);
+    }
+    // The column's first blank row separates the stacked art from the text.
+    for row in rows.into_iter().skip(usize::from(!stacked)) {
+        let mut spans = vec![Span::raw(WELCOME_INDENT)];
+        // Keep a long tip on one row so it doesn't lose its leading `›` marker.
+        spans.extend(fit_welcome_row(row, text_width));
+        lines.push(Line::from(spans));
     }
     lines.push(Line::from(""));
     lines

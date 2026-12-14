@@ -1,3 +1,5 @@
+<p align="center"><img src="https://rissoagent.dev/risso-mark.svg" alt="Risso, a friendly blue dolphin" width="120" height="120"></p>
+
 # Risso Agent
 
 Antes Orca. Las instalaciones existentes se pueden migrar en el primer inicio. Consulta [Migrar desde Orca](#migrar-desde-orca).

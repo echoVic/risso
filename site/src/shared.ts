@@ -2,7 +2,7 @@ export type Locale = "en" | "zh";
 
 export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://rissoagent.dev";
-export const socialImageUrl = `${canonicalOrigin}/orca-social.png`;
+export const socialImageUrl = `${canonicalOrigin}/risso-social.png`;
 
 export const releaseVersion = "v0.6.0";
 

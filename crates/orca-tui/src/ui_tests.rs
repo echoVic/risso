@@ -3515,42 +3515,26 @@ fn welcome_lines_use_configured_app_version() {
 }
 
 #[test]
-fn welcome_lines_show_a_spraying_whale_mark() {
-    let (tx, _rx) = mpsc::unbounded();
-    let state = AppState::new(
-        tx,
-        "0.0.0".to_string(),
-        "deepseek".to_string(),
-        "/tmp/project".to_string(),
-    );
-    let theme = Theme::named(orca_core::config::ThemeName::Dark);
+fn tall_and_short_welcomes_center_the_wordmark_beside_the_dolphin() {
+    let state = test_state();
+    // The wordmark starts one row and two columns into the right column.
+    for (height, rows, wordmark_row, wordmark_col) in [(40, 23, 6, 42), (18, 16, 3, 33)] {
+        let text = welcome_text_in(&state, 100, height);
+        assert_eq!(text.len(), rows, "{text:?}");
+        assert!(text[0].is_empty() && text[rows - 1].is_empty());
+        assert!(has_dolphin(&text[wordmark_row]));
+        assert_eq!(
+            text[wordmark_row]
+                .find("____  _")
+                .map(|byte| { UnicodeWidthStr::width(&text[wordmark_row][..byte]) }),
+            Some(wordmark_col),
+            "{text:?}"
+        );
+    }
+}
 
-    let rendered = build_welcome_lines(&state, &theme, 100, 40)
-        .into_iter()
-        .map(|line| {
-            line.spans
-                .into_iter()
-                .map(|span| span.content.into_owned())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    assert!(
-        rendered.contains("⣴") && rendered.contains("⣿"),
-        "whale mark missing: {rendered}"
-    );
-    assert!(
-        rendered
-            .lines()
-            .filter(|line| line.contains('⣿'))
-            .any(|line| line.chars().count() >= 30),
-        "whale mark should have a relaxed horizontal silhouette: {rendered}"
-    );
-    assert!(
-        rendered.contains("  ____  _"),
-        "brand wordmark missing: {rendered}"
-    );
+fn has_dolphin(row: &str) -> bool {
+    row.contains(['▀', '▄'])
 }
 
 fn welcome_text(state: &AppState, width: usize) -> Vec<String> {
@@ -3578,14 +3562,13 @@ fn untrusted_welcome_state() -> AppState {
 }
 
 #[test]
-fn text_beside_the_whale_never_wraps() {
-    // From 80 to about 90 columns the status rows and tips beside the
-    // whale were wider than the space left for them and wrapped under it.
+fn text_beside_the_dolphin_never_wraps() {
+    // Status rows and tips used to wrap under the art near the fit threshold.
     let state = untrusted_welcome_state();
     for width in 30..=120 {
         for row in welcome_text_in(&state, width, 60) {
             let row_width = UnicodeWidthStr::width(row.trim_end());
-            if row.contains('⣿') || row.contains("cwd     ") {
+            if has_dolphin(&row) || row.contains("cwd     ") {
                 assert!(row_width <= width, "{width} columns: {row:?}");
             }
         }
@@ -3593,15 +3576,16 @@ fn text_beside_the_whale_never_wraps() {
 }
 
 #[test]
-fn a_short_window_drops_the_whale_instead_of_clipping_the_welcome() {
+fn short_windows_fit_the_welcome_without_clipping() {
     let state = untrusted_welcome_state();
     for (width, height) in [(100, 14), (70, 20), (81, 26), (52, 9)] {
         let text = welcome_text_in(&state, width, height);
         assert!(text.len() <= height, "{width}x{height}: {text:?}");
-        assert!(
-            !text.iter().any(|row| row.contains('⣿')),
-            "{width}x{height}: {text:?}"
-        );
+        let shows_head = (width, height) == (81, 26);
+        assert_eq!(text.iter().any(|row| has_dolphin(row)), shows_head);
+        if shows_head {
+            assert_eq!(text.len(), 16, "{text:?}");
+        }
         for expected in ["model   ", "cwd     ", "› /trust", "› ? keys", "v0.0.0"] {
             assert!(
                 text.iter().any(|row| row.contains(expected)),
@@ -3617,7 +3601,7 @@ fn a_short_window_drops_the_whale_instead_of_clipping_the_welcome() {
 }
 
 #[test]
-fn wide_welcome_puts_the_wordmark_and_status_beside_the_whale() {
+fn wide_welcome_puts_the_wordmark_and_status_beside_the_dolphin() {
     let mut state = test_state();
     state.model_name = "auto".into();
     state.approval_mode = ApprovalMode::Suggest;
@@ -3625,14 +3609,15 @@ fn wide_welcome_puts_the_wordmark_and_status_beside_the_whale() {
     let text = welcome_text(&state, 100);
     assert_eq!(
         text.len(),
-        16,
-        "one blank, 14 art rows, one blank: {text:?}"
+        23,
+        "one blank, 21 art rows, one blank: {text:?}"
     );
     let wordmark_row = text
         .iter()
         .find(|row| row.contains("___"))
         .expect("wordmark");
-    assert!(wordmark_row.find("___").unwrap() >= 42, "{wordmark_row}");
+    let wordmark_col = UnicodeWidthStr::width(&wordmark_row[..wordmark_row.find("___").unwrap()]);
+    assert!(wordmark_col >= 40, "{wordmark_row}");
     assert!(
         text.iter()
             .any(|row| row.contains("model   deepseek-flash · max · suggest")),
@@ -3652,14 +3637,76 @@ fn wide_welcome_puts_the_wordmark_and_status_beside_the_whale() {
 }
 
 #[test]
-fn narrow_welcome_stacks_the_whale_above_the_text_and_tiny_drops_it() {
+fn narrow_welcome_stacks_the_dolphin_above_the_text_and_tiny_drops_it() {
     let state = test_state();
-    let stacked = welcome_text(&state, 70);
-    assert!(stacked.len() > 16, "{stacked:?}");
-    assert!(stacked[1].trim_start().starts_with('⢀'), "{stacked:?}");
-    let tiny = welcome_text(&state, 40);
-    assert!(!tiny.iter().any(|row| row.contains('⣿')), "{tiny:?}");
+    for (width, height) in [(60, 30), (70, 40)] {
+        let stacked = welcome_text_in(&state, width, height);
+        assert_eq!(stacked.len(), 28, "{stacked:?}");
+        assert!(stacked[1..15].iter().any(|row| has_dolphin(row)));
+        assert!(stacked[16].contains("____  _"), "{stacked:?}");
+        assert!(stacked[15..].iter().all(|row| !has_dolphin(row)));
+    }
+    let tiny = welcome_text_in(&state, 40, 30);
+    assert!(tiny.iter().all(|row| !has_dolphin(row)), "{tiny:?}");
     assert!(tiny.iter().any(|row| row.contains("___")), "{tiny:?}");
+}
+
+#[test]
+fn welcome_renders_the_stored_frame_through_the_cache_and_backend() {
+    use crate::capability_backend::CapabilityBackend;
+    use crate::terminal_capabilities::TerminalColorLevel;
+    use ratatui::backend::TestBackend;
+
+    for color_level in [
+        TerminalColorLevel::TrueColor,
+        TerminalColorLevel::Ansi256,
+        TerminalColorLevel::Ansi16,
+    ] {
+        let mut theme = Theme::named(ThemeName::Dark);
+        theme.color_level = color_level;
+        let mut state = test_state();
+        let textarea = TextArea::default();
+        let backend = CapabilityBackend::new(TestBackend::new(100, 40), color_level);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render(frame, &mut state, &textarea, &theme))
+            .unwrap();
+        let still = terminal.backend().inner().buffer();
+        let body = color_level.adapt_color(Color::Rgb(91, 124, 255));
+        assert_eq!(still[(25, 2)].symbol(), "▀");
+        assert_eq!(still[(25, 2)].fg, body);
+        assert_eq!(still[(25, 2)].bg, body);
+        assert_eq!(still[(23, 2)].symbol(), "▄");
+        assert_eq!(still[(23, 2)].fg, body);
+        assert_eq!(still[(23, 2)].bg, Color::Reset);
+        // Frame 0 puts the center drop at canvas (9, 4), above the sprite.
+        let drop_position = (11, 3);
+        assert_eq!(still[drop_position].symbol(), " ");
+
+        let now = Instant::now();
+        state.welcome_art.set_enabled(true);
+        assert!(state.welcome_art.sync(now, true));
+        terminal
+            .draw(|frame| render(frame, &mut state, &textarea, &theme))
+            .unwrap();
+        let spout = &terminal.backend().inner().buffer()[drop_position];
+        assert_eq!(spout.symbol(), "▀");
+        assert_eq!(spout.fg, color_level.adapt_color(Color::Rgb(150, 175, 255)));
+        assert_eq!(spout.bg, Color::Reset);
+
+        assert!(
+            state
+                .welcome_art
+                .sync(now + Duration::from_millis(3840), true)
+        );
+        terminal
+            .draw(|frame| render(frame, &mut state, &textarea, &theme))
+            .unwrap();
+        assert_eq!(
+            terminal.backend().inner().buffer()[drop_position].symbol(),
+            " "
+        );
+    }
 }
 
 #[test]
@@ -10250,19 +10297,15 @@ fn ui_sources_do_not_hardcode_ansi_colors() {
     }
 }
 
-/// Regression guard for the two-column welcome layout (flagged in the
-/// Task 11 review): every row of the whale art must fit within
-/// `WELCOME_ART_WIDTH` display columns, or `welcome_right_column` gets
-/// pushed out of alignment with it.
 #[test]
-fn welcome_whale_art_rows_stay_within_the_art_column_width() {
-    for (index, row) in WELCOME_WHALE_ART.iter().enumerate() {
-        let width = UnicodeWidthStr::width(*row);
-        assert!(
-            width <= WELCOME_ART_WIDTH,
-            "WELCOME_WHALE_ART row {index} is {width} columns wide (max {WELCOME_ART_WIDTH}): {row:?}"
-        );
-    }
+fn monochrome_welcome_keeps_the_wordmark_without_the_dolphin() {
+    let state = test_state();
+    let mut theme = Theme::named(ThemeName::Dark);
+    theme.color_level = crate::terminal_capabilities::TerminalColorLevel::Monochrome;
+    let text = lines_text(&build_welcome_lines(&state, &theme, 100, 40));
+    assert_eq!(text.len(), 13, "{text:?}");
+    assert!(text[1].contains("____  _"), "{text:?}");
+    assert!(text.iter().all(|row| !has_dolphin(row)), "{text:?}");
 }
 
 #[test]
@@ -10290,14 +10333,12 @@ fn welcome_wordmark_spells_risso() {
     );
     assert_eq!(wordmark[5], " |_| \\_\\_|___/___/\\___/  v0.4.32");
 
-    let beside_whale = |width| {
-        build_welcome_lines(&state, &theme, width, 40)
-            .iter()
-            .any(|row| row.to_string().contains('⣿') && row.to_string().contains("____  _"))
-    };
-    // The two tips are 42 columns wide and set the full layout's minimum.
-    assert!(!beside_whale(83));
-    assert!(beside_whale(84));
+    // The 42-column tips fit beside the head at 73 and the full dolphin at 82.
+    for (width, rows, wordmark_row) in [(72, 28, 16), (73, 16, 3), (81, 16, 3), (82, 23, 6)] {
+        let rendered = welcome_text(&state, width);
+        assert_eq!(rendered.len(), rows, "{width} columns: {rendered:?}");
+        assert!(rendered[wordmark_row].contains("____  _"), "{rendered:?}");
+    }
 }
 
 #[test]

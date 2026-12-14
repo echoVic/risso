@@ -1385,7 +1385,7 @@ function Changelog() {
     <main>
       <header className="nav">
         <a className="brand" href={links.home} aria-label={t.aria.home}>
-          <img className="brand-mark" src="/orca-icon.svg" alt="" aria-hidden="true" />
+          <img className="brand-mark" src="/risso-mark.svg" alt="" aria-hidden="true" />
           <span>Risso Agent</span>
         </a>
         <div className="nav-actions">
@@ -1475,7 +1475,7 @@ function Changelog() {
 
       <footer>
         <a className="foot-brand" href={links.home}>
-          <img className="brand-mark" src="/orca-icon.svg" alt="" aria-hidden="true" />
+          <img className="brand-mark" src="/risso-mark.svg" alt="" aria-hidden="true" />
           <span>Risso Agent</span>
         </a>
         <div className="links">

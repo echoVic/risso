@@ -51,6 +51,7 @@ use crate::transcript_view::TranscriptRenderCache;
 use crate::transcript_view::TranscriptRenderContext;
 use crate::user_input_dialog::UserInputDialog;
 use crate::viewport_state::{CopyNotice, ViewportState};
+use crate::welcome_art::WelcomeArtAnimation;
 #[cfg(test)]
 use crate::workflow_panel::sort_workflow_tasks_for_panel;
 use crate::workflow_panel::{WorkflowPanelState, push_pending_workflow_notification_unique};
@@ -558,6 +559,7 @@ impl MentionPopupState {
 pub struct AppState {
     pub(crate) conversation_target: ConversationTarget,
     pub(crate) transcript: TranscriptState,
+    pub(crate) welcome_art: WelcomeArtAnimation,
     pub(crate) image_viewer: Option<ImageViewerState>,
     pub(crate) pending_tool_image_call_id: Option<String>,
     pub(crate) image_renderer: ImageRenderState,
@@ -1174,6 +1176,7 @@ impl AppState {
     ) -> Self {
         Self {
             transcript: TranscriptState::new(),
+            welcome_art: WelcomeArtAnimation::default(),
             image_viewer: None,
             pending_tool_image_call_id: None,
             image_renderer: ImageRenderState::default(),

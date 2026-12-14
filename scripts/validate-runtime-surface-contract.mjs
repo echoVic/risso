@@ -1564,6 +1564,7 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ["crates/orca-tui/src/command_ends.rs:clear:self.seen_running.clear", 1],
   ["crates/orca-tui/src/state_reducer.rs:update:self.command_ends.clear", 1],
   ["crates/orca-tui/src/terminal_output.rs:with_end:fields.insert", 4],
+  ["crates/orca-tui/src/welcome_art.rs:eye_pixels:eye.insert", 2],
 ]);
 
 const BASELINE_HARMLESS_ASSOCIATED_FUNCTION_ITEM_SITES = new Map([

@@ -88,6 +88,11 @@ impl RendererFrameOwner {
                 .response_copies
                 .start(crate::clipboard::write_confirmed_text);
         }
+        let welcome_visible =
+            state.status != AppStatus::Setup && state.transcript.messages.is_empty();
+        if state.welcome_art.sync(now, welcome_visible) {
+            self.scheduler.mark_dirty();
+        }
 
         // Compute demand before clearing an expired notice so this iteration
         // still schedules the final redraw that removes it from the screen.
@@ -103,7 +108,8 @@ impl RendererFrameOwner {
             || state.console.as_ref().is_some_and(|console| console.preview.needs_layout())
             // Keeps the loop waking while a turn hold may need ending.
             || state.awaited_turn.is_some()
-            || presentation.animation_active(state.status);
+            || presentation.animation_active(state.status)
+            || state.welcome_art.is_playing();
         if state.viewport.copy_notice.is_some() && state.copy_notice_at(now).is_none() {
             state.viewport.copy_notice = None;
         }
@@ -241,6 +247,47 @@ mod tests {
                 tmux_passthrough: false,
             },
         )
+    }
+
+    #[test]
+    fn welcome_art_wakes_the_renderer_until_the_final_still_frame() {
+        let started = Instant::now();
+        let frame_interval = Duration::from_millis(120);
+        let animation_interval = Duration::from_millis(80);
+        let mut owner = RendererFrameOwner::new(started, frame_interval, animation_interval);
+        let mut state = state();
+        let mut presentation = presentation();
+        state.welcome_art.set_enabled(true);
+
+        assert_eq!(
+            owner.prepare_iteration(started, &mut state, &mut presentation),
+            animation_interval
+        );
+        assert_eq!(state.welcome_art.frame(), Some(0));
+        let title_before = presentation.title(AppStatus::Running);
+        owner.prepare_iteration(started + animation_interval, &mut state, &mut presentation);
+        assert_eq!(state.welcome_art.frame(), Some(1));
+        assert_ne!(presentation.title(AppStatus::Running), title_before);
+        let draw_at = started + frame_interval;
+        assert!(owner.should_draw_for_test(draw_at));
+        owner.scheduler.did_draw(draw_at);
+        assert_eq!(
+            owner.prepare_iteration(draw_at, &mut state, &mut presentation),
+            Duration::from_millis(40)
+        );
+
+        let end = started + Duration::from_millis(3840);
+        let last_title = presentation.title(AppStatus::Running);
+        owner.prepare_iteration(end, &mut state, &mut presentation);
+        assert_eq!(state.welcome_art.frame(), None);
+        assert_eq!(presentation.title(AppStatus::Running), last_title);
+        assert!(owner.should_draw_for_test(end));
+        owner.scheduler.did_draw(end);
+        assert_eq!(
+            owner.prepare_iteration(end + animation_interval, &mut state, &mut presentation),
+            frame_interval
+        );
+        assert!(!owner.should_draw_for_test(end + frame_interval));
     }
 
     #[test]

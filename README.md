@@ -1,3 +1,5 @@
+<p align="center"><img src="https://rissoagent.dev/risso-mark.svg" alt="Risso, a friendly blue dolphin" width="120" height="120"></p>
+
 # Risso Agent
 
 Formerly Orca. Existing installs move over on first launch; see [Migrating from Orca](#migrating-from-orca).

@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -124,6 +124,7 @@ use crate::types::SideParentStatus;
 use crate::types::{AppState, AppStatus};
 use crate::ui;
 use crate::vim::VimState;
+use crate::welcome_art::WELCOME_ART_FRAME_INTERVAL;
 #[cfg(test)]
 use crate::workspace_config::{configure_and_preload_tui_state, configure_tui_syntax_state};
 use crate::workspace_config::{mention_search_roots, syntax_workspace_root};
@@ -209,7 +210,7 @@ fn run_tui_inner(
     let mut stderr_capture = crate::stderr_capture::StderrCapture::start(event_tx.clone());
 
     const FRAME_INTERVAL: Duration = Duration::from_millis(16);
-    const ANIMATION_INTERVAL: Duration = Duration::from_millis(80);
+    const ANIMATION_INTERVAL: Duration = WELCOME_ART_FRAME_INTERVAL;
     const MAX_INPUT_EVENTS_PER_BATCH: usize = 64;
     const MAX_RUNTIME_EVENTS_PER_BATCH: usize = crate::channels::TUI_EVENT_CAPACITY;
     const MAX_SUPERVISED_TUI_TASKS: usize = 32;
@@ -247,6 +248,9 @@ fn run_tui_inner(
         config.app_version.clone(),
         model_name,
         workspace_status::display_cwd(&workspace_root),
+    );
+    state.welcome_art.set_enabled(
+        io::stdout().is_terminal() && !std::env::var_os("TERM").is_some_and(|term| term == "dumb"),
     );
     state.console_event_tx = Some(event_tx.clone());
     let display_project = if launch_project == launch_folder {

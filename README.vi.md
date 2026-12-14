@@ -1,3 +1,5 @@
+<p align="center"><img src="https://rissoagent.dev/risso-mark.svg" alt="Risso, a friendly blue dolphin" width="120" height="120"></p>
+
 # Risso Agent
 
 Tên cũ là Orca. Bản đã cài có thể chuyển dữ liệu khi khởi chạy lần đầu. Xem [Chuyển từ Orca](#chuyển-từ-orca).

@@ -38,7 +38,7 @@ const styles = readFileSync(new URL("src/styles.css", root), "utf8");
 const readme = readFileSync(new URL("../README.md", root), "utf8");
 const robotsTxt = readFileSync(new URL("public/robots.txt", root), "utf8");
 const sitemapXml = readFileSync(new URL("public/sitemap.xml", root), "utf8");
-const socialPng = readFileSync(new URL("public/orca-social.png", root));
+const socialPng = readFileSync(new URL("public/risso-social.png", root));
 const npmPackage = JSON.parse(readFileSync(new URL("../npm/risso/package.json", root), "utf8"));
 
 const failures = [];
@@ -65,14 +65,14 @@ includes('<meta name="robots" content="index, follow" />', "Missing robots index
 includes('<meta property="og:type" content="website" />', "Missing Open Graph type");
 includes(`<meta property="og:url" content="${canonicalUrl}" />`, "Missing Open Graph URL");
 includes(
-  '<meta property="og:image" content="https://rissoagent.dev/orca-social.png" />',
+  '<meta property="og:image" content="https://rissoagent.dev/risso-social.png" />',
   "Missing Open Graph PNG image",
 );
 includes('<meta property="og:image:width" content="1200" />', "Missing Open Graph image width");
 includes('<meta property="og:image:height" content="630" />', "Missing Open Graph image height");
 includes('<meta name="twitter:card" content="summary_large_image" />', "Missing Twitter card");
 includes(
-  '<meta name="twitter:image" content="https://rissoagent.dev/orca-social.png" />',
+  '<meta name="twitter:image" content="https://rissoagent.dev/risso-social.png" />',
   "Missing Twitter PNG image",
 );
 includes('<script type="application/ld+json">', "Missing JSON-LD block");
@@ -269,8 +269,8 @@ for (const page of intentPages) {
 
 // Custom 404 page must exist so unknown routes do not serve the host's default.
 check(
-  existsSync(new URL("public/404.html", root)),
-  "Missing public/404.html (unknown routes serve a default 404)",
+  existsSync(new URL("404.html", root)),
+  "Missing 404.html (unknown routes serve a default 404)",
 );
 
 const jsonLdBlocks = [
