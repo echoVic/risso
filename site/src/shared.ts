@@ -4,9 +4,16 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://rissoagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/risso-social.png`;
 
-export const releaseVersion = "v0.6.0";
+export const releaseVersion = "v0.6.1";
 
 export const releases = [
+  {
+    version: "v0.6.1",
+    date: "2026-12-14",
+    title: "A dolphin on the welcome screen",
+    body: "The welcome screen draws the new Risso dolphin in colored half blocks: the full body in a tall terminal, the head in a shorter or narrow one, and text only at 44 columns or fewer or with NO_COLOR set. Each time the welcome appears, the dolphin spouts, bobs and blinks for about four seconds, then holds still. It stays still when output is not a terminal or TERM is dumb.",
+    url: "https://github.com/echoVic/risso/releases/tag/v0.6.1",
+  },
   {
     version: "v0.6.0",
     date: "2026-12-14",
