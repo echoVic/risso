@@ -4,9 +4,16 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://rissoagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/orca-social.png`;
 
-export const releaseVersion = "v0.6.0";
+export const releaseVersion = "v0.6.0-rc.2";
 
 export const releases = [
+  {
+    version: "v0.6.0-rc.2",
+    date: "2026-12-14",
+    title: "Risso 0.6.0 release candidate 2",
+    body: "Second release candidate for Risso 0.6.0. On Windows, the migration's running-process check now reads the process table directly instead of running tasklist, which took about 11 minutes on a Windows 11 test machine. Published under the npm next channel and the GitHub prerelease v0.6.0-rc.2.",
+    url: "https://github.com/echoVic/risso/releases/tag/v0.6.0-rc.2",
+  },
   {
     version: "v0.6.0",
     date: "2026-12-13",
