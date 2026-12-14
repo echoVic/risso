@@ -11,6 +11,10 @@ pub use windows_spawn::{
 };
 #[cfg(any(windows, test))]
 mod windows_current_dir;
+#[cfg(windows)]
+mod windows_user_processes;
+#[cfg(windows)]
+pub use windows_user_processes::current_user_processes;
 
 use std::io::{self, Read};
 use std::process::{Child, Command};
