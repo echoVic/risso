@@ -9764,6 +9764,43 @@ fn rewind_surface_preserves_indentation_and_diff_flags() {
 }
 
 #[test]
+fn console_slash_command_shares_shortcut_availability_and_notice() {
+    let mut config = test_config(HistoryMode::Record);
+    let shared_config = Arc::new(Mutex::new(config.clone()));
+    let (mut state, _) = test_state();
+    let action_tx = state.event_tx.clone();
+    let submit = |state: &mut AppState, config: &mut RunConfig| {
+        assert!(
+            handle_slash_command("/console", config, &shared_config, state, &action_tx).is_some()
+        );
+    };
+
+    state.set_frame_area(ratatui::layout::Rect::new(0, 0, 120, 34));
+    state.viewport.total_lines = 100;
+    state.viewport.visible_height = 30;
+    state.scroll_to_top();
+    submit(&mut state, &mut config);
+    assert!(state.console.is_some());
+    assert_eq!(state.viewport.scroll_offset, 0);
+    assert!(!state.viewport.auto_scroll);
+    submit(&mut state, &mut config);
+    assert!(state.console.is_none());
+
+    crate::surfaces::sessions::open(&mut state, "");
+    submit(&mut state, &mut config);
+    assert!(state.console.is_none());
+    state.clear_command_surface();
+
+    state.set_frame_area(ratatui::layout::Rect::new(0, 0, 80, 30));
+    submit(&mut state, &mut config);
+    assert!(state.console.is_none());
+    assert!(matches!(
+        state.transcript.messages.as_slice(),
+        [ChatMessage::System { text, .. }] if text == crate::console::CONSOLE_TOO_SMALL
+    ));
+}
+
+#[test]
 fn a_small_console_notice_preserves_the_pending_restore_notice() {
     use crossterm::event::{KeyEvent, KeyModifiers};
 

@@ -10491,7 +10491,7 @@ fn slash_list_shows_two_line_items_grouped() {
         &mut state,
         &crate::test_support::test_run_config(),
     );
-    let frame = frame_string(&mut state, 100, 40);
+    let frame = frame_string(&mut state, 100, 46);
     let rows: Vec<_> = frame.lines().map(str::trim).collect();
     assert!(rows.contains(&"Session"), "{frame}");
     assert!(rows.contains(&"Model"), "{frame}");

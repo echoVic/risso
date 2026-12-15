@@ -189,6 +189,14 @@ impl AppState {
         }
     }
 
+    pub(crate) fn request_console_toggle(&mut self) {
+        if self.blocking_layer().is_none()
+            && let Err(notice) = self.toggle_console()
+        {
+            self.push_action_receipt(notice);
+        }
+    }
+
     pub(crate) fn toggle_console(&mut self) -> Result<(), &'static str> {
         if self.console.is_none() && self.available_console_layout() == ConsoleLayout::Off {
             return Err(CONSOLE_TOO_SMALL);
