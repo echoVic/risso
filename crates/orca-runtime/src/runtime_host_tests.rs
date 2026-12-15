@@ -12926,6 +12926,74 @@ fn assert_closed_queue(
 }
 
 #[test]
+fn kept_agent_shutdown_persists_its_queued_prompt_before_releasing_the_lease() {
+    use crate::prompt_queue::{PromptQueueAction, QueueCloseReason};
+
+    crate::history::with_redirected_orca_home("close-kept-agent", |home| {
+        let host = RuntimeHost::start().unwrap();
+        host.handle().keep_subagents_in_process();
+        let config = surface_test_config(home.to_path_buf(), HistoryMode::Record);
+        let parent = host.start_thread(config.clone(), "parent").unwrap();
+        let child = host
+            .handle()
+            .start_agent_thread(
+                parent.thread_id(),
+                parent.thread_id(),
+                1,
+                orca_core::subagent_types::SubagentType::General,
+                "kept-agent".into(),
+                parent.task_registry(),
+                config,
+                "kept agent with a queued prompt",
+                None,
+            )
+            .unwrap();
+        let (close, receipt) = mpsc::sync_channel(1);
+        // The launcher registers the gate before admitting the first turn.
+        child
+            .register_task_prompt_queue(
+                close,
+                CancelToken::new(),
+                DelegatedTurnStart {
+                    prompt: String::new(),
+                    headless_root: false,
+                    observer: Arc::new(|_: &orca_core::event_schema::EventEnvelope| Ok(())),
+                    approval: None,
+                    permission: None,
+                },
+            )
+            .unwrap();
+        let prompt = "queued at shutdown";
+        let queued = child
+            .prompt_queue(PromptQueueAction::Add {
+                input: prompt.into(),
+            })
+            .unwrap();
+        assert!(queued.closed.is_none());
+        assert_eq!(queued.items[0].input.text, prompt);
+        let path = crate::thread_store::find_session_path(child.session_id().unwrap(), false)
+            .unwrap()
+            .unwrap();
+        let release_shutdown = hold_after_shutdown_reply_for_test(&child);
+        child.shutdown_with_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+
+        let saved = crate::thread_store::read_prompt_queue_snapshot(&path).unwrap();
+        assert_closed_queue(&saved, QueueCloseReason::Stopped, &[prompt]);
+        assert_eq!(saved.items[0].id, queued.items[0].id);
+        let _owner = orca_platform::fs::ExclusiveFileLock::try_acquire(
+            &path.with_extension("surface-owner.lock"),
+        )
+        .expect("shutdown released the recorded agent's lease");
+        assert_eq!(
+            receipt.try_recv().unwrap().reason,
+            QueueCloseReason::Stopped
+        );
+        drop(release_shutdown);
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
 fn a_kept_agent_outlives_its_parents_failed_turn() {
     let test = KeptQueueTest::after_parent_failure();
     test.first.release();
@@ -19456,6 +19524,45 @@ fn thread_close_append_failure_restores_gate_and_retries_without_joining_waiter(
     }
     host.shutdown().expect("shutdown runtime host");
     assert!(atomic_batch);
+}
+
+#[test]
+fn thread_shutdown_releases_the_owner_lease_before_returning() {
+    use orca_platform::{PlatformError, fs::ExclusiveFileLock};
+
+    crate::history::with_redirected_orca_home("close-recorded-thread", |home| {
+        let host = RuntimeHost::start().unwrap();
+        let thread = host
+            .start_thread(
+                surface_test_config(home.to_path_buf(), HistoryMode::Record),
+                "recorded thread to close",
+            )
+            .unwrap();
+        let path = crate::thread_store::find_session_path(thread.session_id().unwrap(), false)
+            .unwrap()
+            .unwrap();
+        let lease = path.with_extension("surface-owner.lock");
+        assert!(matches!(
+            ExclusiveFileLock::try_acquire(&lease),
+            Err(PlatformError::LockContended { .. })
+        ));
+
+        let release_shutdown = hold_after_shutdown_reply_for_test(&thread);
+        thread.shutdown().unwrap();
+        let _owner = ExclusiveFileLock::try_acquire(&lease)
+            .expect("shutdown released the recorded thread's lease");
+        drop(release_shutdown);
+        host.shutdown().unwrap();
+    });
+}
+
+fn hold_after_shutdown_reply_for_test(thread: &RuntimeThreadHandle) -> SyncSender<()> {
+    let (release, held) = mpsc::sync_channel(0);
+    shutdown_reply_holds()
+        .lock()
+        .unwrap()
+        .insert(thread.thread_id().to_string(), held);
+    release
 }
 
 #[test]

@@ -19378,10 +19378,7 @@ impl ThreadActor {
     }
 
     /// Seal the resident surface hub so no new attachments can observe a live
-    /// pre-close snapshot. Idempotent: calling it again is a no-op. Called both
-    /// before delivering `ThreadShutdownAck::Complete` (so a caller observing
-    /// shutdown completion cannot race a fresh attach) and as a post-loop safety
-    /// net for break paths that never send an ack.
+    /// pre-close snapshot while the actor releases its surface state.
     fn seal_resident_surface(&self, reason: surface::SurfaceSubscriptionSealReason) {
         if let Some(resident) = self.resident_surface.0.as_ref() {
             resident.hub.seal_subscriptions(reason);
@@ -19395,6 +19392,7 @@ impl ThreadActor {
         mut mcp_change_rx: tokio_mpsc::Receiver<()>,
     ) {
         let mut subscription_seal_reason = surface::SurfaceSubscriptionSealReason::ThreadClosed;
+        let mut shutdown_reply = None;
         let mut subagent_relay_poll = subagent_relay_poll_interval();
         // The surface is live: show the session's MCP servers, connected or
         // still connecting. Should the commit fail, the next change to them
@@ -19711,20 +19709,12 @@ impl ThreadActor {
                             let background_shutdown =
                                 self.shutdown_background_tasks(reason, &mut command_rx).await;
                             if let Some(reply) = reply {
-                                let ack = match background_shutdown {
-                                    Ok(()) => ThreadShutdownAck::Complete,
-                                    Err(error) => ThreadShutdownAck::Failed(error),
-                                };
-                                if matches!(ack, ThreadShutdownAck::Complete) {
-                                    // Seal the surface hub *before* delivering the ack so a
-                                    // caller that observes shutdown completion immediately cannot
-                                    // race a fresh attachment that still reads the pre-close
-                                    // snapshot. Without this, `shutdown()` can return while the
-                                    // hub still reports `ready`, and a subsequent `read_snapshot`
-                                    // attaches successfully instead of failing closed.
-                                    self.seal_resident_surface(subscription_seal_reason);
+                                match background_shutdown {
+                                    Ok(()) => shutdown_reply = Some(reply),
+                                    Err(error) => {
+                                        let _ = reply.send(ThreadShutdownAck::Failed(error));
+                                    }
                                 }
-                                let _ = reply.send(ack);
                             }
                             break;
                         }
@@ -19986,14 +19976,12 @@ impl ThreadActor {
                                     .and(background_shutdown)
                                     .and(pause_result);
                                 if let Some(reply) = reply {
-                                    let ack = match shutdown_result {
-                                        Ok(()) => ThreadShutdownAck::Complete,
-                                        Err(error) => ThreadShutdownAck::Failed(error),
-                                    };
-                                    if matches!(ack, ThreadShutdownAck::Complete) {
-                                        self.seal_resident_surface(subscription_seal_reason);
+                                    match shutdown_result {
+                                        Ok(()) => shutdown_reply = Some(reply),
+                                        Err(error) => {
+                                            let _ = reply.send(ThreadShutdownAck::Failed(error));
+                                        }
                                     }
-                                    let _ = reply.send(ack);
                                 }
                                 break;
                             }
@@ -20080,15 +20068,13 @@ impl ThreadActor {
                                 }
                                 std::future::pending::<()>().await;
                             }
-                            if let Some(reply) = reply.as_ref() {
-                                let ack = match pause_result {
-                                    Ok(()) => ThreadShutdownAck::Complete,
-                                    Err(error) => ThreadShutdownAck::Failed(error),
-                                };
-                                if matches!(ack, ThreadShutdownAck::Complete) {
-                                    self.seal_resident_surface(subscription_seal_reason);
+                            if let Some(reply) = reply {
+                                match pause_result {
+                                    Ok(()) => shutdown_reply = Some(reply),
+                                    Err(error) => {
+                                        let _ = reply.send(ThreadShutdownAck::Failed(error));
+                                    }
                                 }
-                                let _ = reply.send(ack);
                             }
                             break;
                         }
@@ -20158,6 +20144,21 @@ impl ThreadActor {
         self.recap_cancellations.clear();
         self.recap_inflight_keys.clear();
         self.seal_resident_surface(subscription_seal_reason);
+        drop(self.resident_surface.0.take());
+        if let Some(reply) = shutdown_reply {
+            // Complete means this conversation's file writes are finished and its owner lease is free.
+            let _ = reply.send(ThreadShutdownAck::Complete);
+        }
+        #[cfg(test)]
+        {
+            let hold = shutdown_reply_holds()
+                .lock()
+                .unwrap()
+                .remove(self.handle.thread_id());
+            if let Some(hold) = hold {
+                let _ = hold.recv_timeout(Duration::from_secs(30));
+            }
+        }
         self.handle
             .prompt_queue_observer
             .lock()
@@ -26235,6 +26236,13 @@ mod relay_poll_tests {
             "the next poll must wait a whole period after a slow drain"
         );
     }
+}
+
+#[cfg(test)]
+fn shutdown_reply_holds() -> &'static Mutex<HashMap<String, mpsc::Receiver<()>>> {
+    static HOLDS: std::sync::OnceLock<Mutex<HashMap<String, mpsc::Receiver<()>>>> =
+        std::sync::OnceLock::new();
+    HOLDS.get_or_init(Default::default)
 }
 
 #[cfg(test)]
