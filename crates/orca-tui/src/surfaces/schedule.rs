@@ -568,9 +568,9 @@ pub(crate) mod tests {
         assert_eq!(request.kind, ScheduleReadKind::Size);
         state.command_surface = Some(surface);
         for (runs, expected) in [
-            (3, "Records: 3 runs · 2.1 KiB"),
-            (1, "Records: 1 run · 2.1 KiB"),
-            (0, "Records: 0 runs · 2.1 KiB"),
+            (3, "Records:   3 runs · 2.1 KiB"),
+            (1, "Records:   1 run · 2.1 KiB"),
+            (0, "Records:   0 runs · 2.1 KiB"),
         ] {
             state.update(TuiEvent::ScheduleRead {
                 request: request.clone(),
@@ -611,16 +611,23 @@ pub(crate) mod tests {
         assert_eq!(request.kind, ScheduleReadKind::Page { before: None });
         let rows = (0..20)
             .rev()
-            .map(|index| ScheduleRunRow {
-                record: serde_json::from_value(serde_json::json!({
-                    "run_id": format!("run-{index}"), "due_at_ms": index * 60000,
-                    "started_at_ms": index * 60000 + 1000, "ended_at_ms": index * 60000 + 3000,
-                    "outcome": "failed", "reason": "Fixture failed", "duration_ms": 2000,
-                    "tokens": 42, "cost": 0.25, "run_session": "gone", "makes_up": true,
-                    "task_revision": 1, "background_stopped": if index == 19 { 2 } else { 0 },
-                }))
-                .unwrap(),
-                conversation_bytes: None,
+            .map(|index| {
+                let (tokens, cost) = match index {
+                    18 => (19_698, 0.0019078799999999998),
+                    17 => (42, 0.001974852),
+                    _ => (42, 0.25),
+                };
+                ScheduleRunRow {
+                    record: serde_json::from_value(serde_json::json!({
+                        "run_id": format!("run-{index}"), "due_at_ms": index * 60000,
+                        "started_at_ms": index * 60000 + 1000, "ended_at_ms": index * 60000 + 3000,
+                        "outcome": "failed", "reason": "Fixture failed", "duration_ms": 2000,
+                        "tokens": tokens, "cost": cost, "run_session": "gone", "makes_up": true,
+                        "task_revision": 1, "background_stopped": if index == 19 { 2 } else { 0 },
+                    }))
+                    .unwrap(),
+                    conversation_bytes: None,
+                }
             })
             .collect();
         state.update(TuiEvent::ScheduleRead {
@@ -670,16 +677,34 @@ pub(crate) mod tests {
             crate::surface_view::surface_geometry(Rect::new(0, 0, 90, 32), None, &view, surface);
         assert!(wide.detail_contains(ratatui::layout::Position::new(90, 5)));
         assert!(narrow.detail_contains(ratatui::layout::Position::new(0, 24)));
+        let detail_text = |state: &AppState| {
+            super::view(state, state.command_surface.as_ref().unwrap())
+                .detail
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         key(&mut state, KeyCode::Down);
-        let surface = state.command_surface.as_ref().unwrap();
-        let second = super::view(&state, surface)
-            .detail
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join("\n");
+        let second = detail_text(&state);
         assert!(second.contains("Made up: Yes"), "{second}");
         assert!(!second.contains("Background commands"), "{second}");
+        key(&mut state, KeyCode::Down);
+        let third = detail_text(&state);
+        let usage = [&second, &third].map(|detail| {
+            detail
+                .lines()
+                .filter(|line| line.starts_with("Tokens:") || line.starts_with("Cost:"))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            usage,
+            [
+                ["Tokens: 19.7k", "Cost: $0.0019"],
+                ["Tokens: 42", "Cost: $0.0020"],
+            ]
+        );
+        key(&mut state, KeyCode::Up);
         key(&mut state, KeyCode::Up);
 
         key(&mut state, KeyCode::End);
@@ -1273,7 +1298,7 @@ where
                 && let Some((id, size)) = &list.size
                 && *id == task.id
             {
-                detail.push_str(&format!("\nRecords: {}", records_label(size)));
+                detail.push_str(&format!("\nRecords:   {}", records_label(size)));
             }
             detail
         }
@@ -1474,8 +1499,8 @@ fn runs_view(
         }
         detail.extend([
             format!("Duration: {}", run_duration(record.duration_ms)),
-            format!("Tokens: {}", record.tokens),
-            format!("Cost: ${}", record.cost),
+            format!("Tokens: {}", crate::ui::format_token_count(record.tokens)),
+            format!("Cost: {}", crate::ui::format_cost(record.cost)),
             format!("Made up: {}", if record.makes_up { "Yes" } else { "No" }),
         ]);
         if record.background_stopped > 0 {

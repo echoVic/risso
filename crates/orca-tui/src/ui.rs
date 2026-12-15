@@ -4772,7 +4772,7 @@ fn status_line(state: &AppState, theme: &Theme, width: usize) -> Line<'static> {
 
 /// Humanize token counts for the status bar: 950 → "950", 8_664 → "8.7k",
 /// 1_250_000 → "1.3M". Full precision lives in `/cost`.
-fn format_token_count(tokens: u64) -> String {
+pub(crate) fn format_token_count(tokens: u64) -> String {
     if tokens < 1_000 {
         tokens.to_string()
     } else if tokens < 1_000_000 {
@@ -4784,7 +4784,7 @@ fn format_token_count(tokens: u64) -> String {
 
 /// Session cost with just enough precision to be meaningful: sub-cent costs
 /// show four decimals, anything larger the familiar two.
-fn format_cost(cost_usd: f64) -> String {
+pub(crate) fn format_cost(cost_usd: f64) -> String {
     if cost_usd < 0.01 {
         format!("${cost_usd:.4}")
     } else {
