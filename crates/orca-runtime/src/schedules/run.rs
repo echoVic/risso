@@ -1,6 +1,7 @@
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
 use orca_core::approval_types::{ApprovalMode, ApprovalRequest, ApprovalResolution};
@@ -149,6 +150,11 @@ pub enum StopCause {
     TimeLimit,
     Person,
     Leaving,
+    Wake {
+        reason: String,
+        ended_at_ms: i64,
+        duration: Duration,
+    },
     Refused {
         tool: String,
         target: Option<String>,
@@ -187,6 +193,7 @@ pub(crate) fn run_end(
         }
         (Some(StopCause::Person), _) => interrupted("Stopped by you"),
         (Some(StopCause::Leaving), _) => interrupted("The conversation was closed during the run"),
+        (Some(StopCause::Wake { reason, .. }), _) => interrupted(reason),
         (Some(StopCause::Refused { tool, target }), _) => {
             failure(refusal_reason(tool, target.as_deref()))
         }

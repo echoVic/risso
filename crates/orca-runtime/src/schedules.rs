@@ -1,5 +1,7 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -441,7 +443,6 @@ impl ScheduleStore {
             .expect("schedule sleep-counting clock lock") = clock;
     }
 
-    #[allow(dead_code)] // The schedule actor will consume this in S3.
     pub(crate) fn clock_readings(&self) -> wake::Readings {
         let clock = Arc::clone(
             &self
@@ -650,17 +651,36 @@ impl ScheduleStore {
     }
 
     pub fn take_due<Tz: TimeZone>(&self, tz: &Tz) -> Vec<DueRun> {
-        let now = self.now_ms();
+        self.take_due_after_wake(tz, self.now_ms(), None, &HashSet::new())
+    }
+
+    pub(crate) fn take_due_after_wake<Tz: TimeZone>(
+        &self,
+        tz: &Tz,
+        now: i64,
+        wake_gap: Option<&RangeInclusive<i64>>,
+        make_up: &HashSet<String>,
+    ) -> Vec<DueRun> {
         let result = self.change(|snapshot, files| {
             let mut due = Vec::new();
             for task in &mut snapshot.tasks {
-                if task_number(&task.id).is_none() {
+                if task_number(&task.id).is_none() || task.state != TaskState::Active {
                     continue;
                 }
-                let Some(mut due_at) = task
-                    .next_due_at_ms
-                    .filter(|&at| at <= now && task.state == TaskState::Active)
-                else {
+                if make_up.contains(&task.id) {
+                    if task.in_flight.is_none() {
+                        let previous_due = task.next_due_at_ms;
+                        task.next_due_at_ms = next_time(&task.rule, now, tz);
+                        if let Some(at) = previous_due.filter(|&at| at <= now) {
+                            task.last_scheduled_due_at_ms =
+                                task.last_scheduled_due_at_ms.max(Some(at));
+                        }
+                        let run_id = format!("{}-{now}-{}", task.id, uuid::Uuid::new_v4());
+                        due.push(task.start(run_id, now, now, true, previous_due));
+                    }
+                    continue;
+                }
+                let Some(mut due_at) = task.next_due_at_ms.filter(|&at| at <= now) else {
                     continue;
                 };
                 // An edit or resume after a wall-clock reversal can revisit a due instant.
@@ -716,7 +736,8 @@ impl ScheduleStore {
                     continue;
                 }
                 let next_after_due = next_time(&task.rule, due_at, tz);
-                let makes_up = next_after_due.is_some_and(|at| at <= now);
+                let makes_up = next_after_due.is_some_and(|at| at <= now)
+                    || wake_gap.is_some_and(|gap| gap.contains(&due_at));
                 let previous_due = task.next_due_at_ms;
                 task.next_due_at_ms = next_time(&task.rule, now, tz);
                 task.last_scheduled_due_at_ms = Some(due_at);
@@ -789,6 +810,16 @@ impl ScheduleStore {
         end: RunEnd,
         tz: &Tz,
     ) -> Result<(Task, RunRecord), ScheduleError> {
+        self.settle_run_with_duration(run_id, end, tz, None)
+    }
+
+    pub(crate) fn settle_run_with_duration<Tz: TimeZone>(
+        &self,
+        run_id: &str,
+        end: RunEnd,
+        tz: &Tz,
+        duration: Option<Duration>,
+    ) -> Result<(Task, RunRecord), ScheduleError> {
         self.change(|snapshot, files| {
             let task = snapshot
                 .tasks
@@ -802,7 +833,10 @@ impl ScheduleStore {
                 })
                 .ok_or_else(|| ScheduleError::NotFound(run_id.to_owned()))?;
             let flight = task.in_flight.take().expect("found in-flight run");
-            let proposed = RunRecord::from_end(task, &flight, end);
+            let mut proposed = RunRecord::from_end(task, &flight, end);
+            if let Some(duration) = duration {
+                proposed.duration_ms = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
+            }
             let (mut records, last_overlap) = files.record_runs(&task.id, vec![proposed])?;
             // The overlap journal may be ahead of the due cursor after a crash.
             task.last_scheduled_due_at_ms = task.last_scheduled_due_at_ms.max(last_overlap);

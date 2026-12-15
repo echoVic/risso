@@ -9,7 +9,6 @@ pub(crate) struct Readings {
 
 const MINUTE: Duration = Duration::from_secs(60);
 
-#[allow(dead_code)] // The schedule actor will consume this in S3.
 pub(crate) fn wake_reason(last: Readings, current: Readings) -> Option<String> {
     let wall_ms = u64::try_from(i128::from(current.wall_ms) - i128::from(last.wall_ms)).ok()?;
     let wall = Duration::from_millis(wall_ms);

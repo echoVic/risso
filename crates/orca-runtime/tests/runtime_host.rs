@@ -5883,6 +5883,224 @@ mod scheduled_runs {
     }
 
     #[test]
+    fn wake_waits_for_the_worker_end_without_recording_overlaps() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let gate = ManualGate::new();
+            let executor = Arc::new(ScriptedExecutor::new([
+                TestBehavior::WaitForReleaseWithoutDrainingSteer {
+                    gate: gate.clone(),
+                    status: RunStatus::Cancelled,
+                },
+                TestBehavior::EmitEvent {
+                    message: "make-up finished".into(),
+                    status: RunStatus::Success,
+                },
+            ]));
+            let host = RuntimeHost::start_with_executor(executor.clone()).unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host
+                .start_thread(config(&cwd), "wake with a slow worker")
+                .unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            let start = Instant::now();
+            let elapsed = Arc::new(AtomicI64::new(0));
+            let clock = elapsed.clone();
+            store.set_monotonic_clock(Arc::new(move || {
+                start + Duration::from_millis(clock.load(Ordering::Acquire) as u64)
+            }));
+            store.set_sleep_counting_clock(Arc::new(|| None));
+            after_pass(&thread, &store, START);
+            attach_interactive_surface(&thread);
+            let agent_id = run_now(&thread, &task);
+            gate.wait_until_entered();
+            let wake = START + 6 * MINUTE;
+            elapsed.store(8_000, Ordering::Release);
+            after_pass(&thread, &store, wake);
+            let cancelled = thread.task_registry().is_cancelled(&agent_id);
+            let at_wake = store.runs(&task.id, 10).unwrap();
+            after_pass(&thread, &store, wake + 500);
+            let while_settling = store.runs(&task.id, 10).unwrap();
+            let live = store.view().live;
+            let calls = executor.calls.load(Ordering::Acquire);
+            gate.release();
+
+            assert!(cancelled, "the wake pass must cancel the original run");
+            assert!(at_wake.is_empty(), "{at_wake:?}");
+            assert!(while_settling.is_empty(), "{while_settling:?}");
+            assert_eq!(calls, 1);
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].agent_task_id, agent_id);
+            assert!(end(&store, &task, 2).makes_up);
+            let records = store.runs(&task.id, 10).unwrap();
+            assert_eq!(records[1].outcome, Outcome::Interrupted);
+            assert_eq!(records[1].ended_at_ms, wake);
+            assert_eq!(records[1].duration_ms, 8_000);
+            assert_eq!(records[0].due_at_ms, wake + 500);
+            assert_eq!(executor.calls.load(Ordering::Acquire), 2);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn wake_restarts_the_interrupted_run_and_makes_up_due_work_once() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.subagents.limits.max_running = 4;
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host
+                .start_thread(config, "wake with simultaneous tasks")
+                .unwrap();
+            let store = thread.schedules().unwrap();
+            let wall = Arc::new(AtomicI64::new(START));
+            let start = Instant::now();
+            let elapsed = Arc::new(AtomicI64::new(0));
+            let set_clocks = || {
+                let wall = wall.clone();
+                let sleep = wall.clone();
+                let mono = elapsed.clone();
+                store.set_clock(Arc::new(move || wall.load(Ordering::Acquire)));
+                store.set_monotonic_clock(Arc::new(move || {
+                    start + Duration::from_millis(mono.load(Ordering::Acquire) as u64)
+                }));
+                store.set_sleep_counting_clock(Arc::new(move || {
+                    Some(Duration::from_millis(
+                        (sleep.load(Ordering::Acquire) - START) as u64,
+                    ))
+                }));
+            };
+            set_clocks();
+            after_pass(&thread, &store, START);
+            set_clocks();
+            let schedule = |name: &str, minutes| {
+                let draft = TaskDraft {
+                    name: name.into(),
+                    rule: Rule::Every {
+                        n: minutes,
+                        unit: Unit::Minutes,
+                    },
+                    prompt: name.into(),
+                    mode: TaskMode::AutoEdit,
+                    model: None,
+                    run_limit_secs: Some(45),
+                    failure_limit: Some(5),
+                };
+                store
+                    .commit(store.normalize(None, draft, &chrono::Local).unwrap())
+                    .unwrap()
+            };
+            let interrupted = schedule("Interrupted task", 30);
+            let due = schedule("Due task", 5);
+            let later = schedule("Later task", 60);
+            let previous = store.run_now(&interrupted.id, &chrono::Local).unwrap();
+            store
+                .settle(
+                    &previous.run_id,
+                    orca_runtime::schedules::RunEnd {
+                        text: None,
+                        outcome: Outcome::Failed,
+                        reason: Some("a prior failure".into()),
+                        ended_at_ms: START,
+                        tokens: 0,
+                        cost: 0.0,
+                        run_session: None,
+                    },
+                    &chrono::Local,
+                )
+                .unwrap();
+            attach_interactive_surface(&thread);
+            let agent_id = run_now(&thread, &interrupted);
+            let held = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(held.last_user().contains("Interrupted task"));
+
+            let wake = START + 15 * MINUTE;
+            elapsed.store(8_000, Ordering::Release);
+            wall.store(wake, Ordering::Release);
+            after_pass(&thread, &store, wake);
+            assert!(thread.task_registry().is_cancelled(&agent_id));
+            set_clocks();
+            for _ in 0..2 {
+                let request = provider.next_with_timeout(AGENT_LIVENESS);
+                assert!(
+                    request
+                        .last_user()
+                        .contains("This run makes up for one or more runs that were missed.")
+                );
+                if request.last_user().contains("Due task") {
+                    request.finish();
+                } else {
+                    assert!(request.last_user().contains("Interrupted task"));
+                    // Hold the make-up so its row and limit can be checked.
+                    let before_limit = wake + 44_000;
+                    elapsed.store(52_000, Ordering::Release);
+                    wall.store(before_limit, Ordering::Release);
+                    after_pass(&thread, &store, before_limit);
+                    let view = store.view();
+                    let live = view
+                        .live
+                        .iter()
+                        .find(|run| run.task_id == interrupted.id)
+                        .unwrap();
+                    assert_eq!(before_limit - live.started_at_ms, 44_000);
+                    assert_eq!(
+                        view.tasks
+                            .iter()
+                            .find(|task| task.id == interrupted.id)
+                            .unwrap()
+                            .failures_in_a_row,
+                        1
+                    );
+                    assert!(!thread.task_registry().is_cancelled(&live.agent_task_id));
+                    elapsed.store(53_000, Ordering::Release);
+                    wall.store(wake + 45_000, Ordering::Release);
+                    after_pass(&thread, &store, wake + 45_000);
+                    assert!(thread.task_registry().is_cancelled(&live.agent_task_id));
+                    drop(request);
+                    set_clocks();
+                }
+            }
+            drop(held);
+            wait_for(|| store.view().live.is_empty(), "wake runs did not settle");
+            let runs = store.runs(&interrupted.id, 10).unwrap();
+            assert_eq!(runs.len(), 3);
+            assert_eq!(runs[1].outcome, Outcome::Interrupted);
+            assert_eq!(
+                runs[1].reason.as_deref(),
+                Some("The machine slept for 15 min")
+            );
+            assert_eq!((runs[1].ended_at_ms, runs[1].duration_ms), (wake, 8_000));
+            assert_eq!(
+                runs[0].reason.as_deref(),
+                Some("The run passed its limit of 45 seconds and was stopped.")
+            );
+            assert_eq!(
+                (runs[0].due_at_ms, runs[0].duration_ms, runs[0].makes_up),
+                (wake, 45_000, true)
+            );
+            let records = store.runs(&due.id, 10).unwrap();
+            assert_eq!(records.len(), 1);
+            assert!(records[0].makes_up);
+            assert_eq!(records[0].outcome, Outcome::Report);
+            assert!(store.runs(&later.id, 10).unwrap().is_empty());
+            assert!(
+                store
+                    .view()
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == later.id)
+                    .unwrap()
+                    .in_flight
+                    .is_none()
+            );
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
     fn timeouts_pause_after_three_and_manual_run_can_stop_a_paused_task() {
         with_orca_home(|_| {
             let cwd = tempfile::tempdir().unwrap();

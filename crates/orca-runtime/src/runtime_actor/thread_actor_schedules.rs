@@ -6,6 +6,7 @@ use crate::schedules::run::{
     LaunchEnd, Refusal, RunApprovalHandler, RunPermissionHandler, ScheduledRunContext, StopCause,
     run_config, run_end, run_prompt,
 };
+use crate::schedules::wake::{Readings, wake_reason};
 use crate::schedules::{
     DueRun, LiveRun, RunEnd, RunNowOutcome, ScheduleError, ScheduleStore, SchedulesView,
 };
@@ -13,7 +14,8 @@ use crate::tasks::TaskRegistry;
 use chrono::{Local, Offset, TimeZone};
 use orca_core::event_schema::RunStatus;
 use orca_core::subagent_types::SubagentType;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -49,6 +51,9 @@ pub(super) struct ScheduleRuns {
     ended_threads: HashMap<String, String>,
     closing_threads: Vec<JoinHandle<()>>,
     local_offset: Option<i32>,
+    last_readings: Option<Readings>,
+    wake_gap: Option<RangeInclusive<i64>>,
+    make_up: HashSet<String>,
     leaving: bool,
 }
 
@@ -62,6 +67,9 @@ impl ScheduleRuns {
             ended_threads: HashMap::new(),
             closing_threads: Vec::new(),
             local_offset: None,
+            last_readings: None,
+            wake_gap: None,
+            make_up: HashSet::new(),
             leaving: false,
         }
     }
@@ -73,7 +81,9 @@ impl ScheduleRuns {
             .values_mut()
             .filter(|run| run.pending_end.is_none())
         {
-            run.cause = Some(StopCause::Leaving);
+            if !matches!(run.cause, Some(StopCause::Wake { .. })) {
+                run.cause = Some(StopCause::Leaving);
+            }
             run.context.cancel();
         }
     }
@@ -94,12 +104,16 @@ impl ScheduleRuns {
                     .insert(run.view.task_id.clone(), thread_id.clone());
             }
             run.observe_refusal();
+            let ended_at_ms = match &run.cause {
+                Some(StopCause::Wake { ended_at_ms, .. }) => *ended_at_ms,
+                _ => store.now_ms(),
+            };
             let end = run_end(
                 launch.clone(),
                 run.cause.as_ref(),
                 run.context.nothing_to_report(),
                 run.run_limit_secs,
-                store.now_ms(),
+                ended_at_ms,
             );
             if let Some(agent) = registry.get(&run.view.agent_task_id) {
                 settle_registry(
@@ -133,7 +147,11 @@ impl ScheduleRuns {
     fn settle_end(&mut self, store: &ScheduleStore, id: &str) -> Result<(), ScheduleError> {
         let run = self.live.get_mut(id).expect("run still live");
         let end = run.pending_end.as_ref().expect("run ended");
-        let outcome = store.settle_run(id, end.clone(), &Local);
+        let duration = match &run.cause {
+            Some(StopCause::Wake { duration, .. }) => Some(*duration),
+            _ => None,
+        };
+        let outcome = store.settle_run_with_duration(id, end.clone(), &Local, duration);
         if let Err(error) = &outcome
             && !matches!(error, ScheduleError::NotFound(_))
         {
@@ -212,7 +230,17 @@ impl ThreadActor {
         let Some(store) = self.handle.schedules() else {
             return;
         };
-        let now = store.monotonic_now();
+        let now = store.clock_readings();
+        let last = self.schedule_runs.last_readings.replace(now);
+        let wake = last.and_then(|last| wake_reason(last, now));
+        if let (Some(last), Some(_)) = (last, &wake) {
+            let start = self
+                .schedule_runs
+                .wake_gap
+                .as_ref()
+                .map_or(last.wall_ms, |gap| *gap.start());
+            self.schedule_runs.wake_gap = Some(start..=now.wall_ms);
+        }
         for run in self.schedule_runs.live.values_mut() {
             if run.view.thread_id.is_none()
                 && let Some(thread_id) = self
@@ -225,11 +253,19 @@ impl ThreadActor {
                 store.set_live(run.view.clone());
             }
             run.observe_refusal();
-            if run.cause.is_none()
-                && run.pending_end.is_none()
-                && now.saturating_duration_since(run.started)
-                    >= Duration::from_secs(run.run_limit_secs)
-            {
+            if run.cause.is_some() || run.pending_end.is_some() {
+                continue;
+            }
+            let elapsed = now.monotonic.saturating_duration_since(run.started);
+            if let Some(reason) = &wake {
+                run.cause = Some(StopCause::Wake {
+                    reason: reason.clone(),
+                    ended_at_ms: now.wall_ms,
+                    duration: elapsed,
+                });
+                self.schedule_runs.make_up.insert(run.view.task_id.clone());
+                run.context.cancel();
+            } else if elapsed >= Duration::from_secs(run.run_limit_secs) {
                 run.cause = Some(StopCause::TimeLimit);
                 run.context.cancel();
             }
@@ -239,7 +275,7 @@ impl ThreadActor {
         if let Some(controller) = &self.agent_controller {
             self.schedule_runs.close_ended_threads(&store, controller);
         }
-        if let Some(now) = Local.timestamp_millis_opt(store.now_ms()).single() {
+        if let Some(now) = Local.timestamp_millis_opt(now.wall_ms).single() {
             let offset = now.offset().fix().local_minus_utc();
             if self
                 .schedule_runs
@@ -252,9 +288,24 @@ impl ThreadActor {
                 eprintln!("risso: could not recompute recurring tasks: {error}");
             }
         }
-        if self.schedule_surface_ready() {
-            for run in store.take_due(&Local) {
+        if last.is_some() && self.schedule_surface_ready() {
+            for run in store.take_due_after_wake(
+                &Local,
+                now.wall_ms,
+                self.schedule_runs.wake_gap.as_ref(),
+                &self.schedule_runs.make_up,
+            ) {
+                self.schedule_runs.make_up.remove(&run.task.id);
                 let _ = self.start_scheduled_run(&store, run);
+            }
+            self.schedule_runs.wake_gap = None;
+            if !self.schedule_runs.make_up.is_empty() {
+                let view = store.view();
+                self.schedule_runs.make_up.retain(|id| {
+                    view.tasks.iter().any(|task| {
+                        task.id == *id && task.state == crate::schedules::TaskState::Active
+                    })
+                });
             }
         }
     }
@@ -549,11 +600,12 @@ fn settle_registry(
         (Some(StopCause::TimeLimit | StopCause::Refused { .. }), _) => {
             registry.fail_with_usage(id, reason.expect("failed run reason").to_owned(), usage)
         }
-        (Some(StopCause::Person | StopCause::Leaving), _) => registry.stop_with_usage(
-            id,
-            reason.expect("interrupted run reason").to_owned(),
-            usage,
-        ),
+        (Some(StopCause::Person | StopCause::Leaving | StopCause::Wake { .. }), _) => registry
+            .stop_with_usage(
+                id,
+                reason.expect("interrupted run reason").to_owned(),
+                usage,
+            ),
         (_, Ok(end)) if end.status == RunStatus::Success => registry.complete_with_usage(
             id,
             end.final_message.clone().unwrap_or_default(),
