@@ -526,7 +526,10 @@ mod tests {
                     ..Default::default()
                 };
                 let kept = retain_sessions(&policy, true).unwrap();
-                assert_eq!(kept.kept_scheduled_runs, [archived.clone()]);
+                assert_eq!(
+                    kept.kept_scheduled_runs.as_slice(),
+                    std::slice::from_ref(&archived)
+                );
                 assert!(archived.exists());
 
                 let policy = SessionRetentionPolicy {
