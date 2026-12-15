@@ -12926,6 +12926,74 @@ fn assert_closed_queue(
 }
 
 #[test]
+fn kept_agent_shutdown_persists_its_queued_prompt_before_releasing_the_lease() {
+    use crate::prompt_queue::{PromptQueueAction, QueueCloseReason};
+
+    crate::history::with_redirected_orca_home("close-kept-agent", |home| {
+        let host = RuntimeHost::start().unwrap();
+        host.handle().keep_subagents_in_process();
+        let config = surface_test_config(home.to_path_buf(), HistoryMode::Record);
+        let parent = host.start_thread(config.clone(), "parent").unwrap();
+        let child = host
+            .handle()
+            .start_agent_thread(
+                parent.thread_id(),
+                parent.thread_id(),
+                1,
+                orca_core::subagent_types::SubagentType::General,
+                "kept-agent".into(),
+                parent.task_registry(),
+                config,
+                "kept agent with a queued prompt",
+                None,
+            )
+            .unwrap();
+        let (close, receipt) = mpsc::sync_channel(1);
+        // The launcher registers the gate before admitting the first turn.
+        child
+            .register_task_prompt_queue(
+                close,
+                CancelToken::new(),
+                DelegatedTurnStart {
+                    prompt: String::new(),
+                    headless_root: false,
+                    observer: Arc::new(|_: &orca_core::event_schema::EventEnvelope| Ok(())),
+                    approval: None,
+                    permission: None,
+                },
+            )
+            .unwrap();
+        let prompt = "queued at shutdown";
+        let queued = child
+            .prompt_queue(PromptQueueAction::Add {
+                input: prompt.into(),
+            })
+            .unwrap();
+        assert!(queued.closed.is_none());
+        assert_eq!(queued.items[0].input.text, prompt);
+        let path = crate::thread_store::find_session_path(child.session_id().unwrap(), false)
+            .unwrap()
+            .unwrap();
+        let release_shutdown = hold_after_shutdown_reply_for_test(&child);
+        child.shutdown_with_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+
+        let saved = crate::thread_store::read_prompt_queue_snapshot(&path).unwrap();
+        assert_closed_queue(&saved, QueueCloseReason::Stopped, &[prompt]);
+        assert_eq!(saved.items[0].id, queued.items[0].id);
+        let _owner = orca_platform::fs::ExclusiveFileLock::try_acquire(
+            &path.with_extension("surface-owner.lock"),
+        )
+        .expect("shutdown released the recorded agent's lease");
+        assert_eq!(
+            receipt.try_recv().unwrap().reason,
+            QueueCloseReason::Stopped
+        );
+        drop(release_shutdown);
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
 fn a_kept_agent_outlives_its_parents_failed_turn() {
     let test = KeptQueueTest::after_parent_failure();
     test.first.release();
@@ -13290,17 +13358,16 @@ fn a_kept_agent_stops_while_main_is_idle() {
     test.assert_child_inputs(&["hold"]);
 
     let session_id = test.main.session_id().unwrap().to_owned();
-    let saved: serde_json::Value = serde_json::from_slice(
-        &fs::read(
-            orca_core::home::orca_home()
-                .unwrap()
-                .join("task-sessions")
-                .join(&session_id)
-                .join("tasks.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let task_session = orca_core::home::orca_home()
+        .unwrap()
+        .join("task-sessions")
+        .join(&session_id);
+    let saved: serde_json::Value = {
+        let _records =
+            orca_platform::fs::ExclusiveFileLock::acquire(&task_session.join("tasks.lock"))
+                .expect("wait for the saved task records");
+        serde_json::from_slice(&fs::read(task_session.join("tasks.json")).unwrap()).unwrap()
+    };
     let saved_child = &saved[test.agent.task_id.as_str()];
     assert_eq!(saved_child["status"], "stopped");
     assert_eq!(
@@ -19456,6 +19523,165 @@ fn thread_close_append_failure_restores_gate_and_retries_without_joining_waiter(
     }
     host.shutdown().expect("shutdown runtime host");
     assert!(atomic_batch);
+}
+
+#[test]
+fn scheduled_task_index_write_failure_settles_and_releases_the_slot() {
+    use crate::prompt_queue::PromptQueueAction;
+    use crate::schedules::{Outcome, PausedBy, Rule, TaskDraft, TaskMode, Unit};
+    use std::sync::atomic::AtomicI64;
+
+    const REASON: &str = "could not write the task index: injected task index write failure";
+    let home = crate::history::isolated_test_orca_home();
+    crate::history::with_test_orca_home(home, |_| {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record);
+        config.alarms.interactive = true;
+        config.subagents.limits.max_running = 1;
+        let limits = config.subagents.limits;
+        let host = RuntimeHost::start().unwrap();
+        host.handle().keep_subagents_in_process();
+        let thread = host
+            .start_thread(config.clone(), "recurring tasks")
+            .unwrap();
+        let session = thread.session_id().unwrap().to_owned();
+        let store = thread.schedules().unwrap();
+        let now = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp_millis()));
+        let clock = Arc::clone(&now);
+        store.set_clock(Arc::new(move || clock.load(Ordering::Acquire)));
+        let make_task = |name: &str, n| {
+            let draft = TaskDraft {
+                name: name.into(),
+                rule: Rule::Every {
+                    n,
+                    unit: Unit::Minutes,
+                },
+                prompt: "mock_usage".into(),
+                mode: TaskMode::AutoEdit,
+                model: None,
+                run_limit_secs: None,
+                failure_limit: None,
+            };
+            store
+                .commit(store.normalize(None, draft, &chrono::Local).unwrap())
+                .unwrap()
+        };
+        let first = make_task("First task", 10);
+        let second = make_task("Second task", 5);
+        store.pause(&first.id, PausedBy::Person).unwrap();
+        let attach = |thread: &RuntimeThreadHandle| {
+            thread.prompt_queue(PromptQueueAction::List).unwrap();
+            thread.set_prompt_queue_event_observer(Arc::new(
+                |_: &orca_core::event_schema::EventEnvelope| Ok(()),
+            ));
+        };
+        attach(&thread);
+        let registry = thread.task_registry();
+        let scope = registry.execution_scope(&limits);
+        TaskRegistry::inject_task_index_write_failure(&session);
+
+        let RunNowOutcome::Failed { run_id, reason } = thread.schedule_run_now(&first.id).unwrap()
+        else {
+            panic!("the index write failure did not settle the run");
+        };
+        let failed = store.runs(&first.id, 1).unwrap().remove(0);
+        assert_eq!((failed.run_id, failed.outcome), (run_id, Outcome::Failed));
+        assert_eq!(
+            (failed.reason.as_deref(), reason.as_str(), scope.running()),
+            (Some(REASON), REASON, 0),
+        );
+        assert!(store.view().live.is_empty());
+
+        let wait_for_report = |store: &ScheduleStore, id: &str, started_at_ms| {
+            let mut updates = store.subscribe();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    tokio::time::timeout(
+                        SURFACE_TEST_TIMEOUT,
+                        updates.wait_for(|view| {
+                            let task = view.tasks.iter().find(|task| task.id == id).unwrap();
+                            task.in_flight.is_none()
+                                && task.last_started_at_ms == Some(started_at_ms)
+                        }),
+                    )
+                    .await
+                    .expect("the scheduled run did not settle")
+                    .unwrap();
+                });
+            let runs = store.runs(id, 10).unwrap();
+            assert_eq!(runs[0].outcome, Outcome::Report, "{runs:?}");
+            runs
+        };
+        let due = second.next_due_at_ms.unwrap();
+        now.store(due, Ordering::Release);
+        let runs = wait_for_report(&store, &second.id, due);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].due_at_ms, second.next_due_at_ms.unwrap());
+        thread.shutdown().unwrap();
+        host.shutdown().unwrap();
+        drop(scope);
+        drop(registry);
+        drop(thread);
+
+        config.history_mode = HistoryMode::Resume(session);
+        let host = RuntimeHost::start().unwrap();
+        host.handle().keep_subagents_in_process();
+        let thread = host
+            .start_thread(config, "reopened recurring tasks")
+            .unwrap();
+        let store = thread.schedules().unwrap();
+        let clock = Arc::clone(&now);
+        store.set_clock(Arc::new(move || clock.load(Ordering::Acquire)));
+        attach(&thread);
+        assert!(matches!(
+            thread.schedule_run_now(&first.id).unwrap(),
+            RunNowOutcome::Started { .. }
+        ));
+        assert_eq!(wait_for_report(&store, &first.id, due).len(), 2);
+        host.shutdown().unwrap();
+    });
+}
+
+#[test]
+fn thread_shutdown_releases_the_owner_lease_before_returning() {
+    use orca_platform::{PlatformError, fs::ExclusiveFileLock};
+
+    crate::history::with_redirected_orca_home("close-recorded-thread", |home| {
+        let host = RuntimeHost::start().unwrap();
+        let thread = host
+            .start_thread(
+                surface_test_config(home.to_path_buf(), HistoryMode::Record),
+                "recorded thread to close",
+            )
+            .unwrap();
+        let path = crate::thread_store::find_session_path(thread.session_id().unwrap(), false)
+            .unwrap()
+            .unwrap();
+        let lease = path.with_extension("surface-owner.lock");
+        assert!(matches!(
+            ExclusiveFileLock::try_acquire(&lease),
+            Err(PlatformError::LockContended { .. })
+        ));
+
+        let release_shutdown = hold_after_shutdown_reply_for_test(&thread);
+        thread.shutdown().unwrap();
+        let _owner = ExclusiveFileLock::try_acquire(&lease)
+            .expect("shutdown released the recorded thread's lease");
+        drop(release_shutdown);
+        host.shutdown().unwrap();
+    });
+}
+
+fn hold_after_shutdown_reply_for_test(thread: &RuntimeThreadHandle) -> SyncSender<()> {
+    let (release, held) = mpsc::sync_channel(0);
+    shutdown_reply_holds()
+        .lock()
+        .unwrap()
+        .insert(thread.thread_id().to_string(), held);
+    release
 }
 
 #[test]
