@@ -688,6 +688,15 @@ impl AppState {
             TuiEvent::ScheduleRead { request, result } => {
                 crate::surfaces::schedule::apply_read(self, request, result);
             }
+            TuiEvent::ScheduleHistoryCleared { request, result } => {
+                crate::surfaces::schedule::apply_clear_result(self, request, result);
+            }
+            TuiEvent::ScheduleRunOpened(request) => {
+                crate::surfaces::schedule::begin_visit(self, request);
+            }
+            TuiEvent::ScheduleRunReturned(request) => {
+                crate::surfaces::schedule::end_visit(self, request);
+            }
             TuiEvent::AlarmLimitReached => {}
             TuiEvent::ChildQueueUpdated {
                 thread_id,

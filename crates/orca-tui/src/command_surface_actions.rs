@@ -487,7 +487,15 @@ pub(crate) fn handle_confirm_key(
                 state.confirm_visible = false;
                 state.confirm_body_scroll = 0;
                 match confirm.action {
-                    ConfirmAction::Dispatch(action) => dispatch_surface_action(action_tx, *action),
+                    ConfirmAction::Dispatch(action) => {
+                        if let UserAction::ScheduleCommand(
+                            crate::protocol::ScheduleCommand::ClearHistory(request),
+                        ) = &*action
+                        {
+                            surfaces::schedule::confirm_clear(state, request);
+                        }
+                        dispatch_surface_action(action_tx, *action);
+                    }
                     ConfirmAction::GitPush(target) => {
                         crate::console::review::push_confirmed(state, target)
                     }

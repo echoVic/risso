@@ -804,6 +804,24 @@ fn route_action(
                 }
             },
         },
+        UserAction::FocusScheduleRun(request) => match controller.view() {
+            Some(view) => view.handle(
+                crate::hosted_child::HostedChildAction::ScheduleRun(request),
+                controller,
+            ),
+            None => match enqueue_action(
+                UserAction::FocusScheduleRun(request),
+                command_tx,
+                &mut pending.commands,
+                backlog_capacity,
+            ) {
+                EnqueueResult::Queued => {}
+                EnqueueResult::Disconnected => return false,
+                EnqueueResult::Overflow(action) => {
+                    return reject_overflowed_action(event_tx, pending, action);
+                }
+            },
+        },
         action @ (UserAction::McpReconnect { .. }
         | UserAction::McpLogin { .. }
         | UserAction::McpLogout { .. }) => {
@@ -908,6 +926,15 @@ pub(crate) fn apply_schedule_command(
         PausedBy, RunNowOutcome, ScheduleError, ScheduleStore, display_schedule_time,
     };
 
+    if let ScheduleCommand::ClearHistory(request) = command {
+        let result = thread
+            .filter(|thread| request.owner.as_deref() == Some(thread.thread_id()))
+            .ok_or(ScheduleError::NotAttached)
+            .and_then(|thread| thread.clear_schedule_history(&request.task_id))
+            .map_err(|error| error.to_string());
+        return TuiEvent::ScheduleHistoryCleared { request, result };
+    }
+
     let apply = || -> Result<String, ScheduleError> {
         let thread = thread.ok_or(ScheduleError::NotAttached)?;
         let store = || thread.schedules().ok_or(ScheduleError::NotAttached);
@@ -937,6 +964,7 @@ pub(crate) fn apply_schedule_command(
                     format!("{id} could not start a run: {reason}. The run is recorded as failed.")
                 }
             }),
+            ScheduleCommand::ClearHistory(_) => unreachable!("clear has a typed result"),
         }
     };
     match apply() {
@@ -961,6 +989,9 @@ pub(crate) fn read_schedule(
             ScheduleReadKind::Size => store
                 .records_size(&request.task_id)
                 .map(ScheduleReadResult::Size),
+            ScheduleReadKind::ClearPreview => store
+                .clear_history_preview(&request.task_id)
+                .map(ScheduleReadResult::ClearPreview),
             ScheduleReadKind::Page { before } => {
                 let records = store.runs_page(
                     &request.task_id,
@@ -1306,6 +1337,12 @@ fn reject_action(action: UserAction, routing_refusal: bool, message: String) -> 
             message,
         },
         UserAction::AlarmControl(_) => TuiEvent::AlarmControlRejected(message),
+        UserAction::ScheduleCommand(crate::protocol::ScheduleCommand::ClearHistory(request)) => {
+            TuiEvent::ScheduleHistoryCleared {
+                request,
+                result: Err(message),
+            }
+        }
         UserAction::ScheduleCommand(_) => TuiEvent::ScheduleCommandRejected(message),
         UserAction::ToggleSideConversation => TuiEvent::SideConversationToggleRejected {
             message,

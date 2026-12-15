@@ -7,8 +7,8 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::chrome;
 use crate::command_surface::{
-    ChoiceLayout, CommandSurface, ConfirmRequest, FormFieldKind, ItemMarker, SurfaceForm,
-    SurfaceItem, SurfaceKind, SurfaceView,
+    ChoiceLayout, CommandSurface, ConfirmRequest, FormFieldKind, ItemMarker, SurfaceData,
+    SurfaceForm, SurfaceItem, SurfaceKind, SurfaceView,
 };
 use crate::display_text::{truncate_to_display_width, wrap_to_display_width};
 use crate::theme::Theme;
@@ -461,10 +461,12 @@ pub(crate) fn render_command_surface(
     for (row, line) in [
         chrome::rule_line(theme, area.width, focused),
         match &view.title_note {
-            Some(note) if tabs.is_empty() => {
+            Some(note)
+                if tabs.is_empty() && !matches!(surface.data, SurfaceData::ScheduleRuns(_)) =>
+            {
                 chrome::surface_title_with_note(theme, &view.title, note, area.width)
             }
-            Some(note) => chrome::surface_tabs_with_note(
+            Some(note) if !tabs.is_empty() => chrome::surface_tabs_with_note(
                 theme,
                 &view.title,
                 &tabs,
@@ -472,9 +474,14 @@ pub(crate) fn render_command_surface(
                 note,
                 area.width,
             ),
-            None => chrome::surface_title_line(theme, &view.title, &tabs, surface.tab, area.width),
+            _ => chrome::surface_title_line(theme, &view.title, &tabs, surface.tab, area.width),
         },
-        if view.search_placeholder.is_empty() {
+        if matches!(surface.data, SurfaceData::ScheduleRuns(_)) {
+            Line::styled(
+                view.title_note.as_deref().unwrap_or_default().to_owned(),
+                theme.muted_style(),
+            )
+        } else if view.search_placeholder.is_empty() {
             Line::default()
         } else {
             chrome::search_line(

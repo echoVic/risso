@@ -508,6 +508,9 @@ pub(crate) fn hosted_tui_controller_loop(
             Ok(UserAction::ReturnToParentThread) => {
                 view.handle(HostedChildAction::Return, &control);
             }
+            Ok(UserAction::FocusScheduleRun(request)) => {
+                view.handle(HostedChildAction::ScheduleRun(request), &control);
+            }
             Ok(UserAction::StartSideConversation { prompt }) => {
                 handle_hosted_side_action(
                     HostedSideAction::Start { prompt },

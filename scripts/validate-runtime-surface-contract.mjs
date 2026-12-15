@@ -1001,6 +1001,7 @@ const TUI_RUNTIME_MUTATION_APIS = new Map([
 const TUI_RUNTIME_RECEIVER_METHODS = new Map([
   ["tool_result_images", [["thread", "thread.tool_result_images"]]],
   ["schedule_control", [["thread", "schedule.mutate"]]],
+  ["clear_schedule_history", [["thread", "schedule.mutate"]]],
   [
     "shutdown",
     [
@@ -1138,7 +1139,7 @@ function tuiRuntimeAssociatedMethods() {
 const TUI_RUNTIME_ASSOCIATED_METHODS = tuiRuntimeAssociatedMethods();
 
 const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
-  ["crates/orca-tui/src/action_dispatcher.rs:apply_schedule_command:schedule.mutate", 2],
+  ["crates/orca-tui/src/action_dispatcher.rs:apply_schedule_command:schedule.mutate", 3],
   ["crates/orca-tui/src/action_dispatcher.rs:stop_scheduled_run:schedule.mutate", 1],
   ["crates/orca-tui/src/hosted_controller.rs:hosted_tui_controller_loop:schedule.mutate", 1],
   ["crates/orca-tui/src/hosted_session_lifecycle.rs:install_hosted_session:schedule.mutate", 1],
@@ -1319,6 +1320,10 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ["crates/orca-tui/src/session_catalog.rs:load_more_with:self.seen.insert", 1],
   // Local surface hints, settings receipts and rewind previews.
   ["crates/orca-tui/src/surfaces/goals_workflows.rs:goal_view:view.hints.insert", 1],
+  ["crates/orca-tui/src/surfaces/schedule.rs:apply_clear_result:page.rows.clear", 1],
+  ["crates/orca-tui/src/surfaces/schedule.rs:end_visit:page.rows.clear", 1],
+  ["crates/orca-tui/src/surfaces/schedule.rs:update_selection:page.rows.clear", 1],
+  ["crates/orca-tui/src/surfaces/schedule.rs:runs_view:items.insert", 1],
   ["crates/orca-tui/src/full_access_confirmation_actions.rs:request_settings_receipt:state.settings_receipts.insert", 1],
   ["crates/orca-tui/src/surfaces/model_mode.rs:on_command:state.settings_receipts.insert", 1],
   ["crates/orca-tui/src/surfaces/rewind.rs:request_preview:entry.insert", 1],
@@ -2021,11 +2026,11 @@ function invariantRegistry() {
       },
     ],
     [
-      "closed_inventory.current_tui_user_actions has exactly 64 unique variants matching UserAction at baseline",
+      "closed_inventory.current_tui_user_actions has exactly 65 unique variants matching UserAction at baseline",
         (manifest) => {
         assertCondition(
-          manifest.closed_inventory.current_tui_user_actions.length === 64,
-          "current_tui_user_actions must contain 64 variants",
+          manifest.closed_inventory.current_tui_user_actions.length === 65,
+          "current_tui_user_actions must contain 65 variants",
         );
         assertUnique(
           manifest.closed_inventory.current_tui_user_actions,

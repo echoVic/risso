@@ -85,13 +85,21 @@ impl TaskFiles {
     }
 
     pub(super) fn visit_runs(&self, id: &str, mut visit: impl FnMut(RunRecord)) -> io::Result<u64> {
+        self.visit_run_lines(id, |record, _| visit(record))
+    }
+
+    pub(super) fn visit_run_lines(
+        &self,
+        id: &str,
+        mut visit: impl FnMut(RunRecord, u64),
+    ) -> io::Result<u64> {
         let Some(root) = &self.root else {
             self.runs
                 .get(id)
                 .into_iter()
                 .flatten()
                 .cloned()
-                .for_each(visit);
+                .for_each(|record| visit(record, 0));
             return Ok(0);
         };
         let file = match File::open(root.join(id).join("runs.jsonl")) {
@@ -141,7 +149,7 @@ impl TaskFiles {
         };
         let file = File::open(root.join(id).join("runs.jsonl"))?;
         let mut found = None;
-        scan_records(&file, |row| {
+        scan_records(&file, |row, _| {
             if found.is_none() && row.run_id == run_id {
                 found = Some(row);
             }
@@ -200,7 +208,7 @@ impl TaskFiles {
                 .read(true)
                 .write(true)
                 .open(dir.join("runs.jsonl"))?;
-            let complete_len = scan_records(&file, keep)?;
+            let complete_len = scan_records(&file, |record, _| keep(record))?;
             if file.metadata()?.len() != complete_len {
                 file.set_len(complete_len)?;
             }
@@ -229,7 +237,7 @@ impl TaskFiles {
     }
 }
 
-fn scan_records(file: &File, mut visit: impl FnMut(RunRecord)) -> io::Result<u64> {
+fn scan_records(file: &File, mut visit: impl FnMut(RunRecord, u64)) -> io::Result<u64> {
     let mut reader = BufReader::new(file);
     let mut line = Vec::new();
     let mut complete_len = 0;
@@ -240,7 +248,7 @@ fn scan_records(file: &File, mut visit: impl FnMut(RunRecord)) -> io::Result<u64
             return Ok(complete_len);
         }
         if let Ok(record) = serde_json::from_slice(&line) {
-            visit(record);
+            visit(record, bytes as u64);
         }
         complete_len += bytes as u64;
     }
@@ -473,6 +481,27 @@ mod tests {
             });
             store.pause("s1", PausedBy::Person).unwrap();
             let before = store.view();
+            let preview = store.clear_history_preview("s1").unwrap();
+            let total = store.records_size("s1").unwrap();
+            let journal = fs::read(home.join("schedules/s1/runs.jsonl")).unwrap();
+            let pending_bytes = journal
+                .split_inclusive(|byte| *byte == b'\n')
+                .find(|line| {
+                    serde_json::from_slice::<RunRecord>(line)
+                        .is_ok_and(|record| record.run_id == pending_id)
+                })
+                .unwrap()
+                .len() as u64;
+            assert_eq!(
+                preview,
+                RecordsSize {
+                    runs: 5,
+                    conversations: 3,
+                    journal_bytes: total.journal_bytes - pending_bytes,
+                    conversation_bytes: total.conversation_bytes
+                        - fs::metadata(&pending_path).unwrap().len(),
+                }
+            );
             let owner = orca_platform::fs::ExclusiveFileLock::acquire(
                 &locked_path.with_extension("surface-owner.lock"),
             )

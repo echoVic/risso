@@ -160,7 +160,12 @@ pub(crate) fn handle_conversation_stop(
         }
         MessageTarget::ReadOnly => {
             state.push_message(ChatMessage::System {
-                text: crate::hosted_child::READ_ONLY.to_owned(),
+                text: if state.schedule_run_visit.is_some() {
+                    crate::hosted_child::RUN_READ_ONLY
+                } else {
+                    crate::hosted_child::READ_ONLY
+                }
+                .to_owned(),
                 expanded: false,
             });
             return Some(SlashOutcome::Continue);

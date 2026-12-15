@@ -2,8 +2,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use orca_runtime::runtime_host::AlarmControl;
 use orca_runtime::schedules::{
-    Outcome, PausedBy, RecordsSize, SchedulesView, Task, TaskState, display_schedule_time,
-    outcome_word, rule_words, task_details,
+    Cleared, LiveRun, Outcome, PausedBy, RecordsSize, SchedulesView, Task, TaskState,
+    display_schedule_time, outcome_word, rule_words, task_details,
 };
 use orca_runtime::{Alarm, AlarmHold, AlarmsView, MAX_UNATTENDED_ALARM_WAKES};
 use ratatui::text::Line;
@@ -14,8 +14,8 @@ use crate::command_surface::{
     SurfaceView, open_surface, single_line,
 };
 use crate::protocol::{
-    ScheduleCommand, ScheduleReadKind, ScheduleReadRequest, ScheduleReadResult, ScheduleRunRow,
-    UserAction,
+    ScheduleCommand, ScheduleReadKind, ScheduleReadRequest, ScheduleReadResult, ScheduleRunRequest,
+    ScheduleRunRow, UserAction,
 };
 use crate::types::AppState;
 
@@ -51,6 +51,15 @@ pub(crate) struct RunsPage {
     size: Option<RecordsSize>,
     requested: Option<ScheduleReadRequest>,
     exhausted: bool,
+    clear_preview: Option<ScheduleReadRequest>,
+    clearing: Option<ScheduleReadRequest>,
+    stayed: usize,
+    restore_run: Option<String>,
+}
+
+pub(crate) struct RunVisit {
+    pub(crate) request: ScheduleRunRequest,
+    parent: Option<CommandSurface>,
 }
 
 fn request(state: &AppState, task_id: String, kind: ScheduleReadKind) -> ScheduleReadRequest {
@@ -88,9 +97,12 @@ fn next_read(state: &AppState, surface: &mut CommandSurface) -> Option<ScheduleR
             Some(read)
         }
         SurfaceData::ScheduleRuns(page)
-            if !page.exhausted
+            if page.clearing.is_none()
+                && !page.exhausted
                 && page.requested.is_none()
-                && surface.selected + 1 >= page.rows.len() =>
+                && surface.selected + 1
+                    >= page.rows.len()
+                        + usize::from(live_row(&state.schedules, page).is_some()) =>
         {
             let before = page.rows.last().map(|row| row.record.run_id.clone());
             let read = request(
@@ -149,6 +161,17 @@ pub(crate) fn apply_read(
                     if size.is_some() {
                         page.size = size;
                     }
+                    if let Some(id) = page.restore_run.take() {
+                        let live = live_for_task(state.schedules.as_ref(), &page.task_id);
+                        let offset = usize::from(live.is_some_and(|live| {
+                            !page.rows.iter().any(|row| row.record.run_id == live.run_id)
+                        }));
+                        surface.selected = page
+                            .rows
+                            .iter()
+                            .position(|row| row.record.run_id == id)
+                            .map_or(0, |index| index + offset);
+                    }
                 }
                 Err(error) => {
                     page.exhausted = true;
@@ -157,9 +180,133 @@ pub(crate) fn apply_read(
                 _ => {}
             }
         }
+        SurfaceData::ScheduleRuns(page) if page.clear_preview.as_ref() == Some(&read) => {
+            page.clear_preview = None;
+            match result {
+                Ok(ScheduleReadResult::ClearPreview(size)) => {
+                    let bytes = size.journal_bytes.saturating_add(size.conversation_bytes);
+                    state.confirm = Some(ConfirmRequest {
+                        title: format!("Clear the history of {}?", page.task_name),
+                        body: vec![format!(
+                            "{} run records and {} conversations, {}. This cannot be undone.",
+                            size.runs,
+                            size.conversations,
+                            shown_size(bytes)
+                        )],
+                        confirm_label: "Clear history".into(),
+                        action: UserAction::ScheduleCommand(ScheduleCommand::ClearHistory(read))
+                            .into(),
+                    });
+                    state.confirm_visible = false;
+                    state.confirm_body_scroll = 0;
+                }
+                Err(error) => {
+                    surface.notice = Some(error);
+                }
+                _ => {}
+            }
+        }
         _ => return,
     }
     state.surface_geometry = None;
+}
+
+pub(crate) fn confirm_clear(state: &mut AppState, request: &ScheduleReadRequest) {
+    if let Some(surface) = state.command_surface.as_mut()
+        && let SurfaceData::ScheduleRuns(page) = &mut surface.data
+        && page.task_id == request.task_id
+    {
+        page.clearing = Some(request.clone());
+    }
+}
+
+pub(crate) fn apply_clear_result(
+    state: &mut AppState,
+    request: ScheduleReadRequest,
+    result: Result<Cleared, String>,
+) {
+    if request.attachment != state.active_session_attachment
+        || request.owner != state.surface_session.thread_id()
+    {
+        return;
+    }
+    let Some(surface) = state.command_surface.as_mut() else {
+        return;
+    };
+    let SurfaceData::ScheduleRuns(page) = &mut surface.data else {
+        return;
+    };
+    if page.clearing.as_ref() != Some(&request) {
+        return;
+    }
+    page.clearing = None;
+    match result {
+        Ok(cleared) => {
+            page.stayed = cleared.stayed;
+            page.rows.clear();
+            page.size = None;
+            page.requested = None;
+            page.exhausted = false;
+            page.restore_run = None;
+            surface.selected = 0;
+            surface.scroll = 0;
+            surface.detail_scroll = 0;
+            surface.notice = None;
+        }
+        Err(error) => surface.notice = Some(error),
+    }
+    state.surface_geometry = None;
+}
+
+pub(crate) fn begin_visit(state: &mut AppState, request: ScheduleRunRequest) {
+    if state.schedule_run_visit.is_some() {
+        return;
+    }
+    let parent = state.command_surface.take_if(|surface| {
+        matches!(&surface.data, SurfaceData::ScheduleRuns(page) if page.task_id == request.task_id)
+    });
+    state.schedule_run_visit = Some(RunVisit { request, parent });
+}
+
+pub(crate) fn end_visit(state: &mut AppState, request: ScheduleRunRequest) {
+    if request.attachment != state.active_session_attachment
+        || request.owner != state.surface_session.thread_id()
+        || state.conversation_target().task_id().is_some()
+    {
+        return;
+    }
+    if let Some(mut visit) = state
+        .schedule_run_visit
+        .take_if(|visit| visit.request == request)
+        && let Some(mut surface) = visit.parent.take()
+        && let SurfaceData::ScheduleRuns(page) = &mut surface.data
+    {
+        let live = live_row(&state.schedules, page);
+        let offset = usize::from(live.is_some());
+        let selected = if live.is_some_and(|live| live.run_id == request.run_id) {
+            Some(0)
+        } else {
+            page.rows
+                .iter()
+                .position(|row| row.record.run_id == request.run_id)
+                .map(|index| index + offset)
+        };
+        if let Some(selected) = selected {
+            surface.selected = selected;
+            surface.scroll = surface.scroll.min(selected);
+        } else {
+            page.restore_run = Some(request.run_id);
+            page.rows.clear();
+            page.size = None;
+            page.exhausted = false;
+            surface.selected = 0;
+            surface.scroll = 0;
+        }
+        page.requested = None;
+        page.clear_preview = None;
+        state.command_surface = Some(surface);
+        state.surface_geometry = None;
+    }
 }
 
 pub(crate) fn back_to_tasks(state: &AppState, surface: &mut CommandSurface) -> bool {
@@ -270,6 +417,34 @@ pub(crate) fn update_selection(
     previous_alarms: Option<Option<&AlarmsView>>,
     previous_schedules: Option<Option<&SchedulesView>>,
 ) {
+    if let Some(surface) = state.command_surface.as_mut()
+        && let SurfaceData::ScheduleRuns(page) = &mut surface.data
+    {
+        if let Some(previous) = previous_schedules {
+            let old_live = live_for_task(previous, &page.task_id);
+            let live = live_row(&state.schedules, page);
+            let old_id = old_live.map(|run| run.run_id.as_str());
+            let live_id = live.map(|run| run.run_id.as_str());
+            if old_id != live_id {
+                if let Some(old_id) = old_id
+                    && live_for_task(state.schedules.as_ref(), &page.task_id).is_none()
+                    && !page.rows.iter().any(|row| row.record.run_id == old_id)
+                {
+                    page.restore_run = (surface.selected == 0).then(|| old_id.to_owned());
+                    page.rows.clear();
+                    page.size = None;
+                    page.requested = None;
+                    page.exhausted = false;
+                    surface.selected = 0;
+                    surface.scroll = 0;
+                } else if old_id.is_none() && !page.rows.is_empty() {
+                    surface.selected += 1;
+                }
+                state.surface_geometry = None;
+            }
+        }
+        return;
+    }
     let Some(surface) = state
         .command_surface
         .as_mut()
@@ -507,6 +682,93 @@ pub(crate) mod tests {
         assert_eq!(
             super::view(&state, surface).items[surface.selected].id,
             task.id
+        );
+    }
+
+    #[test]
+    fn clear_preview_can_be_cancelled_and_reports_records_that_stayed() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let store = ScheduleStore::restore(None, None);
+        let task = create_task(&store, "Commit digest", 10);
+        let mut state = crate::test_support::test_state();
+        state.schedules = Some(store.view());
+        open(&mut state);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let key = |state: &mut AppState, code, modifiers| {
+            crate::command_surface_actions::handle_command_surface_key(
+                state,
+                KeyEvent::new(code, modifiers),
+                &tx,
+            );
+        };
+        key(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        let UserAction::ReadSchedule(request) = rx.try_recv().unwrap() else {
+            panic!("page read")
+        };
+        let preview = RecordsSize {
+            runs: 2,
+            journal_bytes: 1024,
+            conversation_bytes: 1126,
+            conversations: 1,
+        };
+        state.update(TuiEvent::ScheduleRead {
+            request,
+            result: Ok(ScheduleReadResult::Page {
+                rows: vec![],
+                size: Some(preview),
+            }),
+        });
+        for confirm in [false, true] {
+            key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
+            let UserAction::ReadSchedule(request) = rx.try_recv().expect("clear preview read")
+            else {
+                panic!("clear preview read")
+            };
+            assert_eq!(request.kind, ScheduleReadKind::ClearPreview);
+            state.update(TuiEvent::ScheduleRead {
+                request,
+                result: Ok(ScheduleReadResult::ClearPreview(preview)),
+            });
+            let dialog = state.confirm.as_ref().unwrap();
+            assert_eq!(dialog.title, "Clear the history of Commit digest?");
+            assert_eq!(
+                dialog.body,
+                ["2 run records and 1 conversations, 2.1 KiB. This cannot be undone."]
+            );
+            state.confirm_visible = true;
+            let code = if confirm {
+                KeyCode::Enter
+            } else {
+                KeyCode::Esc
+            };
+            crate::command_surface_actions::handle_confirm_key(
+                &mut state,
+                KeyEvent::new(code, KeyModifiers::NONE),
+                &tx,
+            );
+            assert!(state.confirm.is_none());
+            if !confirm {
+                assert!(rx.is_empty());
+            }
+        }
+        let UserAction::ScheduleCommand(ScheduleCommand::ClearHistory(request)) =
+            rx.try_recv().unwrap()
+        else {
+            panic!("clear confirmed")
+        };
+        assert_eq!(request.task_id, task.id);
+        state.update(TuiEvent::ScheduleHistoryCleared {
+            request,
+            result: Ok(orca_runtime::schedules::Cleared {
+                records: 1,
+                conversations: 1,
+                stayed: 1,
+            }),
+        });
+        let current = state.command_surface.as_ref().unwrap();
+        assert_eq!(
+            view(&state, current).title_note.as_deref(),
+            Some("1 runs could not be cleared; try again.")
         );
     }
 
@@ -831,6 +1093,15 @@ fn task_is_running(view: Option<&SchedulesView>, task: &Task) -> bool {
     view.is_some_and(|view| view.live.iter().any(|run| run.task_id == task.id))
 }
 
+fn live_for_task<'a>(view: Option<&'a SchedulesView>, task_id: &str) -> Option<&'a LiveRun> {
+    view?.live.iter().find(|run| run.task_id == task_id)
+}
+
+fn live_row<'a>(view: &'a Option<SchedulesView>, page: &RunsPage) -> Option<&'a LiveRun> {
+    live_for_task(view.as_ref(), &page.task_id)
+        .filter(|run| !page.rows.iter().any(|row| row.record.run_id == run.run_id))
+}
+
 fn schedule_view<Tz: chrono::TimeZone>(
     state: &AppState,
     surface: &CommandSurface,
@@ -840,7 +1111,7 @@ where
     Tz::Offset: std::fmt::Display,
 {
     if let SurfaceData::ScheduleRuns(page) = &surface.data {
-        return runs_view(surface, page, zone);
+        return runs_view(state, surface, page, zone);
     }
     let alarms = state.alarms.as_ref();
     let schedules = state.schedules.as_ref();
@@ -1061,6 +1332,7 @@ fn run_duration(ms: i64) -> String {
 }
 
 fn runs_view(
+    state: &AppState,
     surface: &CommandSurface,
     page: &RunsPage,
     zone: &impl chrono::TimeZone,
@@ -1069,7 +1341,19 @@ fn runs_view(
         || page.task_name.clone(),
         |size| format!("{} · {}", page.task_name, records_label(&size)),
     );
-    let items = page
+    let live = live_row(&state.schedules, page);
+    let active = live.and_then(|run| {
+        state
+            .schedules
+            .as_ref()?
+            .tasks
+            .iter()
+            .find(|task| task.id == page.task_id)?
+            .in_flight
+            .as_ref()
+            .filter(|flight| flight.run_id == run.run_id)
+    });
+    let mut items: Vec<_> = page
         .rows
         .iter()
         .map(|row| {
@@ -1100,40 +1384,88 @@ fn runs_view(
             }
         })
         .collect();
-    let detail = page
-        .rows
-        .get(surface.selected)
-        .map_or_else(Vec::new, |row| {
-            let record = &row.record;
-            let mut detail = vec![
-                format!("Due: {}", display_schedule_time(record.due_at_ms, zone)),
-                format!(
-                    "Start: {}",
-                    display_schedule_time(record.started_at_ms, zone)
-                ),
-                format!("End: {}", display_schedule_time(record.ended_at_ms, zone)),
-                format!("Outcome: {}", outcome_word(record.outcome)),
-            ];
-            if let Some(reason) = &record.reason {
-                detail.push(format!("Reason: {}", single_line(reason)));
-            }
-            detail.extend([
-                format!("Duration: {}", run_duration(record.duration_ms)),
-                format!("Tokens: {}", record.tokens),
-                format!("Cost: ${}", record.cost),
-                format!("Made up: {}", if record.makes_up { "Yes" } else { "No" }),
-            ]);
-            if record.run_session.is_some() {
-                let size = row
-                    .conversation_bytes
-                    .map_or_else(|| "removed by risso storage".into(), shown_size);
-                detail.push(format!("Conversation: {size}"));
-            }
-            detail.into_iter().map(Line::from).collect()
-        });
+    if let Some(run) = live {
+        let due = active.map_or(run.started_at_ms, |flight| flight.due_at_ms);
+        let made_up = if active.is_some_and(|flight| flight.makes_up) {
+            " · made up"
+        } else {
+            ""
+        };
+        items.insert(
+            0,
+            SurfaceItem {
+                id: run.run_id.clone(),
+                title: format!("{} · running{made_up}", display_schedule_time(due, zone)),
+                meta: vec![],
+                marker: None,
+                group: None,
+            },
+        );
+    }
+    let offset = usize::from(live.is_some());
+    let selected = surface
+        .selected
+        .checked_sub(offset)
+        .and_then(|index| page.rows.get(index));
+    let mut detail = selected.map_or_else(Vec::new, |row| {
+        let record = &row.record;
+        let mut detail = vec![
+            format!("Due: {}", display_schedule_time(record.due_at_ms, zone)),
+            format!(
+                "Start: {}",
+                display_schedule_time(record.started_at_ms, zone)
+            ),
+            format!("End: {}", display_schedule_time(record.ended_at_ms, zone)),
+            format!("Outcome: {}", outcome_word(record.outcome)),
+        ];
+        if let Some(reason) = &record.reason {
+            detail.push(format!("Reason: {}", single_line(reason)));
+        }
+        detail.extend([
+            format!("Duration: {}", run_duration(record.duration_ms)),
+            format!("Tokens: {}", record.tokens),
+            format!("Cost: ${}", record.cost),
+            format!("Made up: {}", if record.makes_up { "Yes" } else { "No" }),
+        ]);
+        if record.run_session.is_some() {
+            let size = row
+                .conversation_bytes
+                .map_or_else(|| "removed by risso storage".into(), shown_size);
+            detail.push(format!("Conversation: {size}"));
+        }
+        detail.into_iter().map(Line::from).collect()
+    });
+    if let Some(run) = live.filter(|_| surface.selected == 0) {
+        let due = active.map_or(run.started_at_ms, |flight| flight.due_at_ms);
+        detail = vec![
+            Line::from(format!("Due: {}", display_schedule_time(due, zone))),
+            Line::from(format!(
+                "Start: {}",
+                display_schedule_time(run.started_at_ms, zone)
+            )),
+            Line::from("Outcome: running"),
+            Line::from(format!(
+                "Made up: {}",
+                if active.is_some_and(|flight| flight.makes_up) {
+                    "Yes"
+                } else {
+                    "No"
+                }
+            )),
+        ];
+    }
+    let mut hints = Vec::new();
+    if run_to_open(state, surface, page).is_some() {
+        hints.push("Enter to open conversation".into());
+    }
+    if can_clear(state, page) {
+        hints.push("Ctrl+D to clear history".into());
+    }
+    hints.push("Esc to return".into());
     SurfaceView {
         title,
-        title_note: None,
+        title_note: (page.stayed > 0)
+            .then(|| format!("{} runs could not be cleared; try again.", page.stayed)),
         form_error: None,
         tabs: vec![],
         search_placeholder: String::new(),
@@ -1144,8 +1476,31 @@ fn runs_view(
             String::new()
         },
         detail,
-        hints: vec!["Esc to return".into()],
+        hints,
     }
+}
+
+fn run_to_open<'a>(
+    state: &'a AppState,
+    surface: &CommandSurface,
+    page: &'a RunsPage,
+) -> Option<&'a str> {
+    let live = live_row(&state.schedules, page);
+    if let Some(run) = live.filter(|_| surface.selected == 0) {
+        return run.thread_id.as_ref().map(|_| run.run_id.as_str());
+    }
+    let index = surface.selected.checked_sub(usize::from(live.is_some()))?;
+    let row = page.rows.get(index)?;
+    row.record
+        .run_session
+        .as_ref()
+        .map(|_| row.record.run_id.as_str())
+}
+
+fn can_clear(state: &AppState, page: &RunsPage) -> bool {
+    page.clear_preview.is_none()
+        && page.clearing.is_none()
+        && state.schedules.as_ref().is_some_and(|view| !view.read_only)
 }
 
 pub(super) fn on_command(
@@ -1153,8 +1508,28 @@ pub(super) fn on_command(
     surface: &mut CommandSurface,
     command: SurfaceCommand,
 ) -> SurfaceOutcome {
-    if matches!(surface.data, SurfaceData::ScheduleRuns(_)) {
-        return SurfaceOutcome::Stay;
+    if let SurfaceData::ScheduleRuns(page) = &surface.data {
+        return match command {
+            SurfaceCommand::Primary if page.clearing.is_none() && page.clear_preview.is_none() => {
+                run_to_open(state, surface, page).map_or(SurfaceOutcome::Stay, |run_id| {
+                    SurfaceOutcome::Dispatch(UserAction::FocusScheduleRun(ScheduleRunRequest {
+                        attachment: state.active_session_attachment,
+                        owner: state.surface_session.thread_id(),
+                        task_id: page.task_id.clone(),
+                        run_id: run_id.to_owned(),
+                    }))
+                })
+            }
+            SurfaceCommand::Shortcut('d') if can_clear(state, page) => {
+                let read = request(state, page.task_id.clone(), ScheduleReadKind::ClearPreview);
+                let SurfaceData::ScheduleRuns(page) = &mut surface.data else {
+                    unreachable!()
+                };
+                page.clear_preview = Some(read.clone());
+                SurfaceOutcome::Dispatch(UserAction::ReadSchedule(read))
+            }
+            _ => SurfaceOutcome::Stay,
+        };
     }
     if matches!(command, SurfaceCommand::Primary)
         && !state
@@ -1192,6 +1567,10 @@ pub(super) fn on_command(
             size: None,
             requested: None,
             exhausted: false,
+            clear_preview: None,
+            clearing: None,
+            stayed: 0,
+            restore_run: None,
         });
         return SurfaceOutcome::Stay;
     }

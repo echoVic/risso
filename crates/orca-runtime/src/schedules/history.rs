@@ -23,7 +23,7 @@ pub struct Cleared {
 
 pub(crate) struct HistoryClear {
     task_id: String,
-    records: HashSet<String>,
+    records: HashMap<String, (Option<String>, u64)>,
     sessions: HashSet<String>,
 }
 
@@ -34,6 +34,16 @@ impl HistoryClear {
 }
 
 impl ScheduleStore {
+    pub fn run_record(&self, id: &str, run_id: &str) -> Result<Option<RunRecord>, ScheduleError> {
+        let state = self.state.lock().expect("schedule state lock");
+        state.snapshot.index(id)?;
+        match state.files.run(id, run_id) {
+            Ok(record) => Ok(record),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn runs_page(
         &self,
         id: &str,
@@ -70,6 +80,32 @@ impl ScheduleStore {
         Ok(conversation_bytes(session)?)
     }
 
+    pub fn clear_history_preview(&self, id: &str) -> Result<RecordsSize, ScheduleError> {
+        let (mut size, sessions) = {
+            let state = self.state.lock().expect("schedule state lock");
+            state.ensure_writable()?;
+            let clear = self.history_clear_candidates(&state, id)?;
+            let mut size = RecordsSize::default();
+            for (session, bytes) in clear.records.values() {
+                if session
+                    .as_ref()
+                    .is_none_or(|id| clear.removes_session(id) && uuid::Uuid::parse_str(id).is_ok())
+                {
+                    size.runs += 1;
+                    size.journal_bytes = size.journal_bytes.saturating_add(*bytes);
+                }
+            }
+            (size, clear.sessions)
+        };
+        for session in sessions {
+            if let Some(bytes) = conversation_bytes(&session)? {
+                size.conversations += 1;
+                size.conversation_bytes = size.conversation_bytes.saturating_add(bytes);
+            }
+        }
+        Ok(size)
+    }
+
     pub fn clear_history(&self, id: &str) -> Result<Cleared, ScheduleError> {
         let clear = self.prepare_history_clear(id)?;
         self.finish_history_clear(clear)
@@ -78,10 +114,18 @@ impl ScheduleStore {
     pub(crate) fn prepare_history_clear(&self, id: &str) -> Result<HistoryClear, ScheduleError> {
         let state = self.state.lock().expect("schedule state lock");
         state.ensure_writable()?;
+        self.history_clear_candidates(&state, id)
+    }
+
+    fn history_clear_candidates(
+        &self,
+        state: &super::StoreState,
+        id: &str,
+    ) -> Result<HistoryClear, ScheduleError> {
         let kept = kept_run_ids(&state.snapshot, id)?;
         let live = self.updates.borrow();
         let (mut sessions, mut protected, mut records) =
-            (HashSet::new(), HashSet::new(), HashSet::new());
+            (HashSet::new(), HashSet::new(), HashMap::new());
         protected.extend(live.live.iter().filter_map(|run| run.thread_id.clone()));
         protected.extend(
             state
@@ -90,12 +134,15 @@ impl ScheduleStore {
                 .iter()
                 .filter_map(|pending| pending.run_session.clone()),
         );
-        state.files.visit_runs(id, |record| {
+        state.files.visit_run_lines(id, |record, bytes| {
             if kept.contains(record.run_id.as_str()) {
                 protected.extend(record.run_session);
             } else {
-                records.insert(record.run_id);
-                sessions.extend(record.run_session);
+                sessions.extend(record.run_session.clone());
+                let entry = records
+                    .entry(record.run_id)
+                    .or_insert((record.run_session, 0_u64));
+                entry.1 = entry.1.saturating_add(bytes);
             }
         })?;
         sessions.retain(|session| !protected.contains(session));
@@ -138,7 +185,8 @@ impl ScheduleStore {
         );
         let mut candidates = Vec::new();
         state.files.visit_runs(id, |record| {
-            if !clear.records.contains(&record.run_id) || kept.contains(record.run_id.as_str()) {
+            if !clear.records.contains_key(&record.run_id) || kept.contains(record.run_id.as_str())
+            {
                 protected.extend(record.run_session);
             } else {
                 candidates.push(record);
