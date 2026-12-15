@@ -5308,6 +5308,86 @@ fn tui_schedule_lists_and_cancels_an_alarm() {
 }
 
 #[test]
+fn tui_schedule_opens_a_recorded_run_and_returns_to_its_task() {
+    let (mut process, mut output, _home, _cwd) = surface_terminal(None);
+    resize_console_wide(&mut process, &mut output);
+    process
+        .write(br#"external schedule {"action":"create","name":"Records fixture","prompt":"Review the build.","every":{"n":1,"unit":"days"}}"#)
+        .unwrap();
+    process.write(b"\r").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Approve · schedule",
+        "schedule approval",
+    );
+    process.write(b"\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains("Message Risso") && !screen.contains("Approve · schedule"),
+        "schedule created",
+    );
+    process.write(b"/schedule\r").unwrap();
+    assert_screen_has_text(&process, &mut output, "s1 ·", "task in Schedule");
+    process.write(b"\x12").unwrap();
+    assert_screen_has_text(&process, &mut output, "last report", "mock run settled");
+    process.write(b" ").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Records: 1 runs",
+        "mock run recorded",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Records fixture · 1 runs",
+        "runs page",
+    );
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Outcome: report",
+        "completed run detail",
+    );
+    process.write(b"\r").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "This run has ended.",
+        "read-only conversation",
+    );
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Mock completed after tool execution.",
+        "saved mock reply",
+    );
+    process.write(b"\x1b").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Records fixture · 1 runs",
+        "same runs page",
+    );
+    process.write(b"\x1b").unwrap();
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Search alarms and tasks",
+        "task list restored",
+    );
+    process.write(b"\x1b").unwrap();
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
+#[test]
 fn tui_schedule_lists_a_saved_alarm_after_launch_resume() {
     let (mut process, mut output, home, cwd) = surface_terminal(None);
     set_schedule_fixture_alarm(&mut process, &mut output);

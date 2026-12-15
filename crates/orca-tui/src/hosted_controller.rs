@@ -508,6 +508,9 @@ pub(crate) fn hosted_tui_controller_loop(
             Ok(UserAction::ReturnToParentThread) => {
                 view.handle(HostedChildAction::Return, &control);
             }
+            Ok(UserAction::FocusScheduleRun(request)) => {
+                view.handle(HostedChildAction::ScheduleRun(request), &control);
+            }
             Ok(UserAction::StartSideConversation { prompt }) => {
                 handle_hosted_side_action(
                     HostedSideAction::Start { prompt },
@@ -821,6 +824,12 @@ pub(crate) fn hosted_tui_controller_loop(
                 let _ = event_tx.send(crate::action_dispatcher::apply_schedule_command(
                     thread.as_ref(),
                     command,
+                ));
+            }
+            Ok(UserAction::ReadSchedule(request)) => {
+                let _ = event_tx.send(crate::action_dispatcher::read_schedule(
+                    thread.as_ref(),
+                    request,
                 ));
             }
             Ok(UserAction::SubmitQueued {

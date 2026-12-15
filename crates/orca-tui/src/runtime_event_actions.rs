@@ -239,6 +239,16 @@ fn restore_conversation_draft(
     state.reset_history_navigation();
 }
 
+pub(crate) struct ScheduleParentComposer {
+    text: String,
+    cursor: ratatui_textarea::DataCursor,
+    vim: VimState,
+    mentions: MentionBindings,
+    skill_tokens: MentionBindings,
+    pending_pastes: Vec<(String, String)>,
+    images: crate::composer_images::ComposerImageState,
+}
+
 pub(crate) fn handle_runtime_event(
     tui_event: TuiEvent,
     state: &mut AppState,
@@ -376,7 +386,54 @@ pub(crate) fn handle_runtime_event(
     if let TuiEvent::SideConversationToggleRejected { message, .. } = &tui_event {
         crate::console::review::reject_side_comment(state, message);
     }
+    let schedule_opening =
+        matches!(tui_event, TuiEvent::ScheduleRunOpened(_)) && state.schedule_run_visit.is_none();
+    let schedule_returning = matches!(&tui_event, TuiEvent::ScheduleRunReturned(request)
+        if state.schedule_run_visit.as_ref().is_some_and(|visit| &visit.request == request));
+    let schedules_updated = matches!(
+        tui_event,
+        TuiEvent::SchedulesUpdated(_)
+            | TuiEvent::AlarmsUpdated(_)
+            | TuiEvent::ScheduleHistoryCleared { .. }
+            | TuiEvent::ScheduleRunReturned(_)
+    );
+    if schedule_opening {
+        vim_state.flush_pending_insert_escape(textarea);
+        let mut child_vim = vim_state.clone();
+        let mut child_textarea = crate::composer_textarea::make_textarea(&child_vim, theme);
+        child_vim.reset_insert(&mut child_textarea, theme);
+        state.schedule_parent_composer = Some(ScheduleParentComposer {
+            text: textarea_text(textarea),
+            cursor: textarea.cursor(),
+            vim: std::mem::replace(vim_state, child_vim),
+            mentions: std::mem::take(&mut state.mention_bindings),
+            skill_tokens: std::mem::take(&mut state.atomic_skill_tokens),
+            pending_pastes: std::mem::take(&mut state.pending_pastes),
+            images: std::mem::take(&mut state.composer_images),
+        });
+        *textarea = child_textarea;
+        sync_vim_mode_label(state, vim_state);
+    }
     state.update(tui_event);
+    if schedule_returning
+        && state.schedule_run_visit.is_none()
+        && let Some(parent) = state.schedule_parent_composer.take()
+    {
+        *vim_state = parent.vim;
+        *textarea = make_textarea_with_returned_text(&parent.text, vim_state, theme);
+        textarea.move_cursor(ratatui_textarea::CursorMove::Jump(
+            parent.cursor.0.try_into().unwrap_or(u16::MAX),
+            parent.cursor.1.try_into().unwrap_or(u16::MAX),
+        ));
+        state.mention_bindings = parent.mentions;
+        state.atomic_skill_tokens = parent.skill_tokens;
+        state.pending_pastes = parent.pending_pastes;
+        state.composer_images = parent.images;
+        sync_vim_mode_label(state, vim_state);
+    }
+    if schedules_updated {
+        crate::surfaces::schedule::request_records(state, action_tx);
+    }
     if let Some(previous) = previous_thread {
         state.side_draft_projection = state
             .surface_session

@@ -6655,6 +6655,60 @@ mod scheduled_runs {
     }
 
     #[test]
+    fn clearing_history_closes_the_kept_ended_run_and_preserves_a_live_run() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let handle = host.handle();
+            handle.keep_subagents_in_process();
+            let owner = host
+                .start_thread(config, "clear recurring history")
+                .unwrap();
+            let store = owner.schedules().unwrap();
+            let (task, _) = task(&store);
+            attach_interactive_surface(&owner);
+
+            run_now(&owner, &task);
+            provider.next_with_timeout(AGENT_LIVENESS).finish();
+            let ended = end(&store, &task, 1);
+            let session = ended.run_session.as_deref().unwrap();
+            assert!(handle.resolve_live_thread(session).is_ok());
+            store.delivered(&ended.run_id).unwrap();
+            let cleared = owner.clear_schedule_history(&task.id).unwrap();
+            assert_eq!(
+                (cleared.records, cleared.conversations, cleared.stayed),
+                (1, 1, 0)
+            );
+            assert!(store.runs(&task.id, 10).unwrap().is_empty());
+            assert!(handle.resolve_live_thread(session).is_err());
+            assert!(orca_runtime::thread_store::load_session(session).is_err());
+            assert!(store.view().live.is_empty());
+
+            let agent_id = run_now(&owner, &task);
+            let request = provider.next_with_timeout(AGENT_LIVENESS);
+            let child_id = owner
+                .task_registry()
+                .get(&agent_id)
+                .unwrap()
+                .subagent_child_thread_id
+                .unwrap();
+            let child = handle.resolve_live_thread(&child_id).unwrap();
+            let before = fs::read(transcript(&child).path).unwrap();
+            assert_eq!(owner.clear_schedule_history(&task.id).unwrap().records, 0);
+            assert_eq!(store.view().live[0].agent_task_id, agent_id);
+            assert_eq!(fs::read(transcript(&child).path).unwrap(), before);
+            request.finish();
+            assert_eq!(
+                end(&store, &task, 1).run_session.as_deref(),
+                Some(child_id.as_str())
+            );
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
     fn model_can_inspect_and_stop_a_run_but_cannot_steer_or_continue_it() {
         with_orca_home(|_| {
             let cwd = tempfile::tempdir().unwrap();

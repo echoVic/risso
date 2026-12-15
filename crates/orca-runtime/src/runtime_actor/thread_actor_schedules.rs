@@ -69,7 +69,7 @@ pub(super) struct ScheduleRuns {
     live: HashMap<String, RunningSchedule>,
     ended_tx: mpsc::UnboundedSender<WorkerEnd>,
     ended_rx: mpsc::UnboundedReceiver<WorkerEnd>,
-    ended_threads: HashMap<String, String>,
+    pub(super) ended_threads: HashMap<String, String>,
     closing_threads: Vec<JoinHandle<()>>,
     local_offset: Option<i32>,
     last_readings: Option<Readings>,
@@ -625,7 +625,7 @@ impl ThreadActor {
     }
 }
 
-fn close_ended_thread(controller: &AgentController, thread_id: String) {
+pub(super) fn close_ended_thread(controller: &AgentController, thread_id: String) {
     let result = controller
         .resolve_live_thread_from_worker(thread_id.clone())
         .and_then(|thread| thread.shutdown());

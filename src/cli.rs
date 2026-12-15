@@ -158,9 +158,18 @@ struct StorageArgs {
     /// Remove archived sessions older than this many days.
     #[arg(long)]
     older_than_days: Option<u64>,
+    /// Include the conversations of recurring tasks' runs
+    #[arg(long)]
+    include_scheduled_runs: bool,
     /// Apply the explicit policy. Without this flag, only preview candidates.
     #[arg(long)]
     apply: bool,
+}
+
+fn kept_scheduled_runs_line(count: usize) -> String {
+    format!(
+        "Kept {count} conversations of recurring tasks' runs (--include-scheduled-runs to include them)."
+    )
 }
 
 #[derive(Debug, Parser)]
@@ -1326,6 +1335,7 @@ pub fn run() -> i32 {
             let policy = orca_runtime::thread_store::SessionRetentionPolicy {
                 max_bytes: args.max_bytes,
                 older_than_days: args.older_than_days,
+                include_scheduled_runs: args.include_scheduled_runs,
             };
             match orca_runtime::thread_store::retain_sessions(&policy, args.apply) {
                 Ok(report) => {
@@ -1361,8 +1371,8 @@ pub fn run() -> i32 {
                     }
                     if !report.kept_scheduled_runs.is_empty() {
                         println!(
-                            "Kept {} conversations of recurring tasks' runs.",
-                            report.kept_scheduled_runs.len(),
+                            "{}",
+                            kept_scheduled_runs_line(report.kept_scheduled_runs.len())
                         );
                     }
                     0
@@ -1476,6 +1486,25 @@ mod tests {
     use super::*;
     use clap::CommandFactory;
     use serde_json::Value;
+
+    #[test]
+    fn storage_scheduled_run_flag_and_help_use_the_published_copy() {
+        let help = Cli::try_parse_from(["risso", "storage", "--help"]).unwrap_err();
+        assert!(
+            help.to_string()
+                .contains("Include the conversations of recurring tasks' runs")
+        );
+        let cli = Cli::try_parse_from(["risso", "storage", "--include-scheduled-runs"]).unwrap();
+        let Some(Command::Storage(args)) = cli.command else {
+            panic!("storage command");
+        };
+        assert!(args.include_scheduled_runs);
+        assert!(!args.apply);
+        assert_eq!(
+            kept_scheduled_runs_line(2),
+            "Kept 2 conversations of recurring tasks' runs (--include-scheduled-runs to include them)."
+        );
+    }
 
     #[test]
     fn subagent_worker_accepts_headless_advertisement_signal() {

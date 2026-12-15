@@ -688,6 +688,18 @@ impl AppState {
                 self.refresh_agent_display_tasks();
                 crate::surfaces::schedule::update_selection(self, None, Some(previous.as_ref()));
             }
+            TuiEvent::ScheduleRead { request, result } => {
+                crate::surfaces::schedule::apply_read(self, request, result);
+            }
+            TuiEvent::ScheduleHistoryCleared { request, result } => {
+                crate::surfaces::schedule::apply_clear_result(self, request, result);
+            }
+            TuiEvent::ScheduleRunOpened(request) => {
+                crate::surfaces::schedule::begin_visit(self, request);
+            }
+            TuiEvent::ScheduleRunReturned(request) => {
+                crate::surfaces::schedule::end_visit(self, request);
+            }
             TuiEvent::AlarmLimitReached => {}
             TuiEvent::ChildQueueUpdated {
                 thread_id,

@@ -53,7 +53,7 @@ pub(crate) fn view_with_theme(
         SurfaceData::Sessions(data) => sessions::view(state, surface, data),
         SurfaceData::GoalsWorkflows(data) => goals_workflows::view(state, surface, data),
         SurfaceData::Help => help::view(state, surface),
-        SurfaceData::Schedule => schedule::view(state, surface),
+        SurfaceData::Schedule(_) | SurfaceData::ScheduleRuns(_) => schedule::view(state, surface),
         SurfaceData::WorkLocation(data) => work_location::view(state, surface, data),
         SurfaceData::Rewind(data) => rewind::view(
             state,
@@ -66,6 +66,9 @@ pub(crate) fn view_with_theme(
         #[cfg(test)]
         SurfaceData::Fixture(items) => fixture::view(surface, items),
     };
+    if matches!(surface.data, SurfaceData::ScheduleRuns(_)) {
+        return view;
+    }
     #[cfg(test)]
     let fixture = matches!(surface.data, SurfaceData::Fixture(_));
     #[cfg(not(test))]
@@ -157,7 +160,9 @@ pub(crate) fn on_command(
         SurfaceData::GoalsWorkflows(_) => goals_workflows::on_command(state, surface, command),
         SurfaceData::Rewind(_) => rewind::on_command(state, surface, command),
         SurfaceData::Help => SurfaceOutcome::Stay,
-        SurfaceData::Schedule => schedule::on_command(state, surface, command),
+        SurfaceData::Schedule(_) | SurfaceData::ScheduleRuns(_) => {
+            schedule::on_command(state, surface, command)
+        }
         SurfaceData::WorkLocation(_) => work_location::on_command(state, surface, command),
         #[cfg(test)]
         SurfaceData::Fixture(items) => fixture::on_command(surface, items, command),

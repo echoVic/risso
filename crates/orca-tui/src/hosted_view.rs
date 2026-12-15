@@ -219,11 +219,14 @@ impl HostedView {
                 inner.main.attachment,
             ),
         };
-        if matches!(action, HostedChildAction::Focus { .. }) {
+        if matches!(
+            action,
+            HostedChildAction::Focus { .. } | HostedChildAction::ScheduleRun(_)
+        ) {
             // Direct settings stay unavailable throughout the change; the
             // end of this function sets them to what is then on screen.
             control.restrict_hosted_settings(true);
-            if inner.focus.is_some() {
+            if inner.focus.is_some() && matches!(action, HostedChildAction::Focus { .. }) {
                 handle_hosted_child_action(
                     HostedChildAction::Return,
                     &mut thread,
@@ -428,7 +431,15 @@ impl HostedView {
         action: &UserAction,
     ) -> Result<(), AgentDeliveryError> {
         if matches!(target.destination, MessageTarget::ReadOnly) {
-            return Err(FINISHED_AGENT.to_owned().into());
+            let inner = self.lock();
+            let notice = if inner.focus.as_ref().is_some_and(|focus| {
+                focus.schedule_run.is_some() && target.attachment == Some(focus.child_attachment)
+            }) {
+                crate::hosted_child::RUN_READ_ONLY
+            } else {
+                FINISHED_AGENT
+            };
+            return Err(notice.to_owned().into());
         }
         let MessageTarget::Agent { owner, task_id, .. } = &target.destination else {
             return Err(STALE_MESSAGE.to_owned().into());
@@ -436,7 +447,18 @@ impl HostedView {
         if !self.lock().accepts_agent_owner(owner) {
             return Err(STALE_MESSAGE.to_owned().into());
         }
-        let (thread, label) = self.agent_runtime(target)?;
+        let (thread, label) = self.agent_runtime(target).map_err(|error| {
+            if error == FINISHED_AGENT
+                && self.lock().focus.as_ref().is_some_and(|focus| {
+                    focus.schedule_run.is_some()
+                        && target.attachment == Some(focus.child_attachment)
+                })
+            {
+                crate::hosted_child::RUN_READ_ONLY.to_owned()
+            } else {
+                error
+            }
+        })?;
         if let UserAction::PromptQueueControl(action, _) = action {
             if !self.lock().accepts_agent_owner(owner) {
                 return Err(STALE_MESSAGE.to_owned().into());

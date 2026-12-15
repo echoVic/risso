@@ -79,6 +79,7 @@ impl ViewOnChild {
             child_event_tx: event_tx,
             child_attachment,
             interactive: Some((child.clone(), event_bridge)),
+            schedule_run: None,
         });
         control.bind_view(view.clone());
         Self {

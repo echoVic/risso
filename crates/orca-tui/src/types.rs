@@ -620,6 +620,9 @@ pub struct AppState {
     pub(crate) attached_session: bool,
     pub full_access_confirmation: Option<FullAccessConfirmation>,
     pub(crate) command_surface: Option<CommandSurface>,
+    pub(crate) schedule_run_visit: Option<crate::surfaces::schedule::RunVisit>,
+    pub(crate) schedule_parent_composer:
+        Option<crate::runtime_event_actions::ScheduleParentComposer>,
     pub(crate) console: Option<crate::console::ConsoleState>,
     pub(crate) preview_load: Option<u64>,
     pub(crate) catalog_read: Option<u64>,
@@ -1223,6 +1226,8 @@ impl AppState {
             attached_session: false,
             full_access_confirmation: None,
             command_surface: None,
+            schedule_run_visit: None,
+            schedule_parent_composer: None,
             console: None,
             preview_load: None,
             catalog_read: None,
