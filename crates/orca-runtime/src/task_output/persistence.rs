@@ -977,6 +977,8 @@ fn poisoned<T>(_: std::sync::PoisonError<T>) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn archive(root: &Path, limits: ArchiveLimits) -> OutputArchive {
         OutputArchive::open_exclusive(root, "test-session", limits).unwrap()
@@ -1377,8 +1379,37 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn shell_output_persists_through_a_symlinked_home_path() {
+        use crate::{task_output::TaskOutputStore, tasks::TaskRegistry};
+
+        let fixture = tempfile::tempdir().unwrap();
+        let root = fixture.path().canonicalize().unwrap();
+        let storage = root.join("storage");
+        fs::create_dir(&storage).unwrap();
+        let alias = root.join("linked");
+        symlink(&storage, &alias).unwrap();
+
+        let session = "symlinked-home";
+        let task_id = crate::history::with_test_orca_home(&alias.join("home"), |_| {
+            let tasks = TaskRegistry::new_for_cwd(session.into(), &root);
+            let task = tasks.create_shell("write output".into(), "echo".into());
+            let store = TaskOutputStore::for_tasks(&tasks);
+            store.register_shell("shell", &task.id, false, false).unwrap();
+            store.append_stdout(&task.id, "saved").unwrap();
+            task.id
+        });
+
+        crate::history::with_test_orca_home(&storage.join("home"), |_| {
+            let tasks = TaskRegistry::resume_for_cwd(session.into(), &root);
+            let store = TaskOutputStore::for_tasks(&tasks);
+            assert_eq!(store.archived_shell("shell").unwrap().task_id, task_id);
+            assert_eq!(store.tail(&task_id, 10).unwrap().combined, "saved");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn archive_rejects_links_nonprivate_paths_and_scope_collisions() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
         let temp = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
         let link = temp.path().join("linked");

@@ -2082,14 +2082,21 @@ impl TaskRegistry {
     }
 
     fn for_cwd(session_id: String, cwd: &Path, mode: RegistryOpen) -> Self {
-        let Some(root) = task_sessions_root() else {
+        let Some(home) = orca_core::home::orca_home() else {
             let mut registry = Self::new(session_id);
             registry.artifact_storage = TaskArtifactStorage::recorded();
             return registry;
         };
-        let legacy_root = legacy_project_task_sessions_root(cwd);
-        let _ = migrate_legacy_task_sessions(&legacy_root, &root);
-        Self::open_persistent(session_id.clone(), root, mode).unwrap_or_else(|error| {
+        let open = || {
+            // The configured home can be an alias. Owner and archive paths
+            // still reject links beneath that home.
+            fs::create_dir_all(&home)?;
+            let root = home.canonicalize()?.join("task-sessions");
+            let legacy_root = legacy_project_task_sessions_root(cwd);
+            let _ = migrate_legacy_task_sessions(&legacy_root, &root);
+            Self::open_persistent(session_id.clone(), root, mode)
+        };
+        open().unwrap_or_else(|error| {
             let mut registry = Self::new(session_id);
             registry.persistent_open_error = Some(Arc::from(error.to_string()));
             registry.artifact_storage = TaskArtifactStorage::recorded();
