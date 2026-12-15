@@ -2088,10 +2088,7 @@ impl TaskRegistry {
             return registry;
         };
         let open = || {
-            // The configured home can be an alias. Owner and archive paths
-            // still reject links beneath that home.
-            fs::create_dir_all(&home)?;
-            let root = home.canonicalize()?.join("task-sessions");
+            let root = resolved_home(&home)?.join("task-sessions");
             let legacy_root = legacy_project_task_sessions_root(cwd);
             let _ = migrate_legacy_task_sessions(&legacy_root, &root);
             Self::open_persistent(session_id.clone(), root, mode)
@@ -8031,6 +8028,21 @@ fn read_json_bounded<T: for<'de> Deserialize<'de>>(
     }
     serde_json::from_slice(&content)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// The configured home can be an alias, such as an account home under a
+/// symlinked `/home`. Owner and archive paths still reject links beneath it.
+#[cfg(unix)]
+fn resolved_home(home: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(home)?;
+    home.canonicalize()
+}
+
+/// Windows keeps the configured spelling. A canonical Windows path uses the
+/// verbatim `\\?\` form, which task records and shells should not carry.
+#[cfg(not(unix))]
+fn resolved_home(home: &Path) -> io::Result<PathBuf> {
+    Ok(home.to_path_buf())
 }
 
 fn task_sessions_root() -> Option<PathBuf> {
