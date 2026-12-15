@@ -4387,7 +4387,8 @@ fn schedule_records_replay_a_compressed_run_after_shutdown() {
     let second = start_held_run(&parent, &task);
     assert_ne!(second.run_id, first.run_id);
     wait_for_schedule(|| parent.host.handle().resolve_live_thread(session).is_err());
-    let compressed = after_owner_lease_released(|| compress_session(session)).unwrap();
+    // The host forgets a thread only after its actor has ended and released the lease.
+    let compressed = compress_session(session).unwrap();
     let bytes = std::fs::read(&compressed).unwrap();
 
     let mut visit = AgentVisit::new(&parent);

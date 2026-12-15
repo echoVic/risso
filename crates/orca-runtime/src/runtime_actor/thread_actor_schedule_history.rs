@@ -30,11 +30,10 @@ impl ThreadActor {
         });
 
         tokio::task::spawn_blocking(move || {
-            let closed = kept.map(|(controller, child)| {
-                thread_actor_schedules::close_ended_thread(&controller, child.clone());
-                child
-            });
-            let _ = reply.send(store.finish_history_clear_after_shutdown(clear, closed.as_deref()));
+            if let Some((controller, child)) = kept {
+                thread_actor_schedules::close_ended_thread(&controller, child);
+            }
+            let _ = reply.send(store.finish_history_clear(clear));
         });
     }
 }

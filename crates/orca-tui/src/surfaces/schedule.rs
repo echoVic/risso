@@ -614,7 +614,7 @@ pub(crate) mod tests {
                     "started_at_ms": index * 60000 + 1000, "ended_at_ms": index * 60000 + 3000,
                     "outcome": "failed", "reason": "Fixture failed", "duration_ms": 2000,
                     "tokens": 42, "cost": 0.25, "run_session": "gone", "makes_up": true,
-                    "task_revision": 1,
+                    "task_revision": 1, "background_stopped": if index == 19 { 2 } else { 0 },
                 }))
                 .unwrap(),
                 conversation_bytes: None,
@@ -655,6 +655,7 @@ pub(crate) mod tests {
             "Tokens: 42",
             "Cost: $0.25",
             "Made up: Yes",
+            "Background commands stopped: 2",
             "removed by risso storage",
         ] {
             assert!(detail.contains(text), "{detail}");
@@ -666,6 +667,17 @@ pub(crate) mod tests {
             crate::surface_view::surface_geometry(Rect::new(0, 0, 90, 32), None, &view, surface);
         assert!(wide.detail_contains(ratatui::layout::Position::new(90, 5)));
         assert!(narrow.detail_contains(ratatui::layout::Position::new(0, 24)));
+        key(&mut state, KeyCode::Down);
+        let surface = state.command_surface.as_ref().unwrap();
+        let second = super::view(&state, surface)
+            .detail
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(second.contains("Made up: Yes"), "{second}");
+        assert!(!second.contains("Background commands"), "{second}");
+        key(&mut state, KeyCode::Up);
 
         key(&mut state, KeyCode::End);
         let UserAction::ReadSchedule(request) = rx.try_recv().unwrap() else {
@@ -1427,6 +1439,12 @@ fn runs_view(
             format!("Cost: ${}", record.cost),
             format!("Made up: {}", if record.makes_up { "Yes" } else { "No" }),
         ]);
+        if record.background_stopped > 0 {
+            detail.push(format!(
+                "Background commands stopped: {}",
+                record.background_stopped
+            ));
+        }
         if record.run_session.is_some() {
             let size = row
                 .conversation_bytes

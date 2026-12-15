@@ -1,7 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
-use std::time::{Duration, Instant};
 
 use super::{RunRecord, ScheduleError, ScheduleStore, SchedulesRecord};
 use crate::thread_store::{delete_session, find_session_path};
@@ -153,17 +152,12 @@ impl ScheduleStore {
         })
     }
 
+    /// A kept run conversation must be shut down first: its shutdown answers
+    /// only after its owner lease is free, so a contended lock here means
+    /// another process holds the conversation and the run stays.
     pub(crate) fn finish_history_clear(
         &self,
         clear: HistoryClear,
-    ) -> Result<Cleared, ScheduleError> {
-        self.finish_history_clear_after_shutdown(clear, None)
-    }
-
-    pub(crate) fn finish_history_clear_after_shutdown(
-        &self,
-        clear: HistoryClear,
-        closed_session: Option<&str>,
     ) -> Result<Cleared, ScheduleError> {
         let mut state = self.state.lock().expect("schedule state lock");
         state.ensure_writable()?;
@@ -202,7 +196,7 @@ impl ScheduleStore {
                     if protected.contains(&session) || !clear.removes_session(&session) {
                         return false;
                     }
-                    match remove_conversation(&session, closed_session == Some(session.as_str())) {
+                    match remove_conversation(&session) {
                         Ok(removed) => {
                             result.conversations += usize::from(removed);
                             true
@@ -256,37 +250,19 @@ fn conversation_bytes(session: &str) -> io::Result<Option<u64>> {
     }
 }
 
-fn remove_conversation(session: &str, after_shutdown: bool) -> io::Result<bool> {
+fn remove_conversation(session: &str) -> io::Result<bool> {
     uuid::Uuid::parse_str(session)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut removed = false;
-    loop {
-        match delete_session(session) {
-            Ok(_) => removed = true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                // A move or a competing cleanup can invalidate the path resolved by delete_session.
-                if find_session_path(session, true)?.is_none() {
-                    return Ok(removed);
-                }
-                return Err(error);
+    match delete_session(session) {
+        Ok(_) => Ok(true),
+        // A move or a competing cleanup can invalidate the path resolved by delete_session.
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if find_session_path(session, true)?.is_none() {
+                Ok(false)
+            } else {
+                Err(error)
             }
-            Err(error)
-                if after_shutdown
-                    && error
-                        .get_ref()
-                        .and_then(|source| source.downcast_ref::<orca_platform::PlatformError>())
-                        .is_some_and(|error| {
-                            matches!(error, orca_platform::PlatformError::LockContended { .. })
-                        }) =>
-            {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(error);
-                }
-                std::thread::sleep(remaining.min(Duration::from_millis(10)));
-            }
-            Err(error) => return Err(error),
         }
+        Err(error) => Err(error),
     }
 }
