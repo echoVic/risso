@@ -1099,7 +1099,8 @@ fn check_conversation_stop(main_idle: bool) {
     loop {
         match events.recv_deadline(deadline).expect("stop notice") {
             TuiEvent::Notice(line) if line.starts_with("Stopping ") => break,
-            TuiEvent::Error(message) | TuiEvent::OperationRejected(message)
+            TuiEvent::Error(message)
+            | TuiEvent::OperationRejected(message)
             | TuiEvent::CommandRefused { text: message, .. } => panic!("stop failed: {message}"),
             _ => {}
         }
