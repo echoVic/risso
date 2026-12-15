@@ -2,7 +2,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{
     DateTime, Datelike, LocalResult, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc, Weekday,
@@ -17,6 +17,7 @@ pub mod delivery;
 
 mod files;
 pub mod run;
+pub(crate) mod wake;
 
 pub const MAX_TASKS: usize = 10;
 pub const MIN_INTERVAL_MINUTES: u32 = 5;
@@ -356,9 +357,12 @@ pub struct ScheduleStore {
     state: Mutex<StoreState>,
     clock: Mutex<AlarmClock>,
     monotonic_clock: Mutex<Arc<dyn Fn() -> Instant + Send + Sync>>,
+    sleep_counting_clock: Mutex<SleepCountingClock>,
     session_file: Option<PathBuf>,
     updates: watch::Sender<SchedulesView>,
 }
+
+type SleepCountingClock = Arc<dyn Fn() -> Option<Duration> + Send + Sync>;
 
 impl ScheduleStore {
     /// `task_dir` is the conversation's `schedules` directory.
@@ -396,6 +400,7 @@ impl ScheduleStore {
             }),
             clock: Mutex::new(Arc::new(|| Utc::now().timestamp_millis())),
             monotonic_clock: Mutex::new(Arc::new(Instant::now)),
+            sleep_counting_clock: Mutex::new(Arc::new(wake::sleep_counting_now)),
             session_file: session_file.map(Path::to_path_buf),
             updates,
         })
@@ -426,6 +431,29 @@ impl ScheduleStore {
                 .expect("schedule monotonic clock lock"),
         );
         clock()
+    }
+
+    #[doc(hidden)]
+    pub fn set_sleep_counting_clock(&self, clock: SleepCountingClock) {
+        *self
+            .sleep_counting_clock
+            .lock()
+            .expect("schedule sleep-counting clock lock") = clock;
+    }
+
+    #[allow(dead_code)] // The schedule actor will consume this in S3.
+    pub(crate) fn clock_readings(&self) -> wake::Readings {
+        let clock = Arc::clone(
+            &self
+                .sleep_counting_clock
+                .lock()
+                .expect("schedule sleep-counting clock lock"),
+        );
+        wake::Readings {
+            wall_ms: self.now_ms(),
+            monotonic: self.monotonic_now(),
+            sleep_counting: clock(),
+        }
     }
 
     pub fn normalize<Tz: TimeZone>(
