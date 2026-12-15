@@ -1,11 +1,11 @@
 
-  Risso  vtest
+                                                      Risso  vtest
 
-  model   mock · max · auto-edit
-  cwd     /tmp
+                                                 mock · max · auto-edit
+                                                          /tmp
 
-  › /resume to continue a saved conversation
-  › ? keys · / commands · @ files · $ skills
+                                        /resume to continue a saved conversation
+                                        ? keys   / commands   @ files   $ skills
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Sessions · all projects

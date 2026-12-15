@@ -468,7 +468,8 @@ impl AppState {
                 self.turn_diagnostic_seen = false;
                 self.announced_subagent_batches.clear();
                 self.announced_subagent_terminals.clear();
-                self.push_action_receipt("Started a new conversation.");
+                self.transcript.awaiting_conversation = false;
+                self.welcome_art.restart();
                 crate::console::catalog_loading::refresh(self);
             }
             TuiEvent::SessionProjectionReset(projection) => {
@@ -561,6 +562,7 @@ impl AppState {
                 plan,
                 label,
             } => {
+                self.transcript.awaiting_conversation = false;
                 self.clear_command_surface();
                 self.announced_subagent_batches = agent_lines.batches;
                 self.announced_subagent_terminals = agent_lines.terminals;
@@ -581,6 +583,7 @@ impl AppState {
                 messages,
                 plan,
             } => {
+                self.transcript.awaiting_conversation = false;
                 self.announced_subagent_batches = agent_lines.batches;
                 self.announced_subagent_terminals = agent_lines.terminals;
                 self.replace_messages(messages);
@@ -1336,6 +1339,7 @@ impl AppState {
                 message,
                 ends_operation: true,
             } => {
+                self.transcript.awaiting_conversation = false;
                 self.surface_metrics.discard_turn();
                 self.cancel_latest_queued_edit();
                 self.user_input_dialog = None;
@@ -1413,18 +1417,12 @@ impl AppState {
             TuiEvent::StartupWarning(msg) => {
                 self.finish_assistant_stream();
                 if self.announced_startup_warnings.insert(msg.clone()) {
-                    self.push_message(ChatMessage::System {
-                        text: msg,
-                        expanded: false,
-                    });
+                    self.push_notice(msg);
                 }
             }
             TuiEvent::Notice(msg) => {
                 self.finish_assistant_stream();
-                self.push_message(ChatMessage::System {
-                    text: msg,
-                    expanded: false,
-                });
+                self.push_notice(msg);
             }
             TuiEvent::TurnKeptInForeground(msg) => {
                 self.finish_assistant_stream();
@@ -2010,6 +2008,7 @@ impl AppState {
         } else {
             self.reset_view_projection();
         }
+        self.transcript.awaiting_conversation = true;
         self.invalidate_recap();
         self.task_transcript = None;
         self.lifecycle_cursor = lifecycle;

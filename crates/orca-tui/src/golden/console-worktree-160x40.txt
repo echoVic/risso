@@ -2,34 +2,34 @@ risso  worktree wt-1207-abcd ▾                                                
 Threads                           │                                                                             │Overview
   + New thread                    │                                                                             │  Review · No changes
 ⌕ Search threads                  │                                                                             │  Usage · $0 · cache 0%
-  ▾ /dev/risso                    │                  ▄▀▀▀▄          ____  _                                     │
-  ● Current conversation          │      ▄▄▄▀▀▀▀▀▀▀▄▀▀▀▀▀▀▀▄       |  _ \(_)___ ___  ___                        │
-  auto                            │    ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀       | |_) | / __/ __|/ _ \                       │
-  Goals & workflows               │   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄      |  _ <| \__ \__ \ (_) |                      │
-  Skills                          │  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀      |_| \_\_|___/___/\___/  v0.6.0-rc.1          │
-  MCP                             │  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀                                                   │
-  Settings                        │  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀     model   deepseek-flash · max · auto-edit      │
-  Usage                           │  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀      cwd     wt-1207-abcd · git:risso/wt-1207-abcd │
-                                  │   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀                                                     │
-                                  │    ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀         › /resume to continue a saved conversation    │
-                                  │       ▀▀▀▀▀▀▀▀▀▀▀▀▀           › ? keys · / commands · @ files · $ skills    │
+  ▾ /dev/risso                    │                                         ▄▄▀▀▀▀▀                             │
+  ● Current conversation          │                                      ▄▀▀▀▀▀▀▀▀                              │
+  auto                            │                          ▄▄▄▀▀▀▀▀▀▀▄▀▀▀▀▀▀▀▀                                │
+  Goals & workflows               │                        ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀                                │
+  Skills                          │                       ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄                               │
+  MCP                             │                      ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄                              │
+  Settings                        │                      ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄                            │
+  Usage                           │                      ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀                           │
+                                  │                      ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀                          │
+                                  │                       ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀                         │
+                                  │                      ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀                         │
+                                  │                     ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄                        │
+                                  │                    ▀▀▀▀▀▀     ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀                        │
+                                  │                    ▀▀▀▀                 ▀▀▀▀▀▀▀▀▀▀▀                         │
+                                  │                                           ▀▀▀▀▀▀▀▀▀                         │
+                                  │                                           ▄▄▀▀▀▀▀▀▄                         │
+                                  │                                         ▄▀▀▀▀▀▀▀▀▀▀▀▄                       │
+                                  │                                         ▀▀      ▀▀▀▀▀                       │
+                                  │                                                    ▀▀                       │
                                   │                                                                             │
                                   │                                                                             │
+                                  │                             Risso  v0.6.0-rc.1                              │
                                   │                                                                             │
+                                  │                      deepseek-flash · max · auto-edit                       │
+                                  │      /dev/risso/.risso/worktrees/wt-1207-abcd · git:risso/wt-1207-abcd      │
                                   │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
-                                  │                                                                             │
+                                  │                  /resume to continue a saved conversation                   │
+                                  │                  ? keys   / commands   @ files   $ skills                   │
                                   │                                                                             │
                                   │                                                                             │
                                   │                                                                             │

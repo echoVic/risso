@@ -5948,8 +5948,6 @@ fn action_commands_leave_one_receipt_line() {
                 "/fork Receipt Branch",
                 "Forked conversation as Receipt Branch",
             ),
-            ("/new", "Started a new conversation"),
-            ("/clear", "Started a new conversation"),
         ] {
             let before = harness
                 .state
@@ -5998,7 +5996,7 @@ fn action_commands_leave_one_receipt_line() {
                     "/remember" => matches!(event, TuiEvent::Notice(_)),
                     "/model" | "/mode" => matches!(event, TuiEvent::SettingsReply { result: Ok(()), .. }),
                     "/rename" | "/fork" => matches!(event, TuiEvent::SurfaceProjectionSynced(projection) if projection.session_presentation.is_some()),
-                    _ => matches!(event, TuiEvent::NewSessionStarted),
+                    _ => unreachable!("unexpected command {command}"),
                 });
                 while let Ok(event) = harness.event_rx.recv_timeout(Duration::from_millis(50)) {
                     if let Ok(Some(event)) = accept_attached_tui_event(&mut harness.state, event) {
@@ -6015,9 +6013,7 @@ fn action_commands_leave_one_receipt_line() {
                 .iter()
                 .filter(|message| matches!(message, ChatMessage::System { .. }))
                 .count();
-            if matches!(command, "/new" | "/clear") {
-                assert_eq!(count, 1, "{command}");
-            } else if command.starts_with("/fork") {
+            if command.starts_with("/fork") {
                 assert_eq!(messages.iter().filter(|message| matches!(message, ChatMessage::System { text, .. } if text.contains(expect))).count(), 1);
             } else {
                 assert_eq!(count, before + 1, "{command}");

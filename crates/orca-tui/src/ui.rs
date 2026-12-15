@@ -1287,7 +1287,7 @@ pub(crate) fn render_live_messages(
     // overwrites this with the real rebuild.
     state.collapsible_hit_areas = Vec::new();
 
-    if state.transcript.messages.is_empty() {
+    if state.welcome_visible() {
         state
             .transcript
             .search
@@ -1316,16 +1316,13 @@ pub(crate) fn render_live_messages(
             TranscriptRenderContext::new(theme, width, state.tick, false),
             |_, _, _, _, _, _| lines.clone(),
         );
-        let requested_scroll = if state.viewport.auto_scroll {
-            usize::MAX
-        } else {
-            state.viewport.scroll_offset
-        };
-        let viewport =
-            state
-                .transcript
-                .welcome_render_cache
-                .viewport(0, requested_scroll, visible_height);
+        // Keep the title in view if notices overflow the welcome. The user can
+        // still scroll to the later notices.
+        let viewport = state.transcript.welcome_render_cache.viewport(
+            0,
+            state.viewport.scroll_offset,
+            visible_height,
+        );
         state.viewport.total_lines = viewport.total_height;
         state.viewport.visible_height = visible_height;
         state.viewport.scroll_offset = viewport.scroll_offset;
@@ -2551,192 +2548,152 @@ fn current_time_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Gap between the art and wordmark columns.
-const WELCOME_COLUMN_GAP: usize = 4;
 /// At or below this width the welcome shows only text.
 const WELCOME_TEXT_ONLY_MAX_WIDTH: usize = 44;
-const WELCOME_INDENT: &str = "  ";
+const WELCOME_INDENT: usize = 2;
 
-/// The wordmark, status and tips shown beside or below the dolphin.
-/// `text_width` bounds the cwd. `wordmark` selects a one-line title in short windows.
-fn welcome_right_column(
-    state: &AppState,
-    theme: &Theme,
-    text_width: usize,
-    wordmark: bool,
-) -> Vec<Vec<Span<'static>>> {
+fn welcome_text_rows(state: &AppState, theme: &Theme, width: usize) -> Vec<Vec<Span<'static>>> {
     let accent = theme.accent_style();
     let muted = theme.muted_style();
     let text = Style::default().fg(theme.text);
-    let mode = Span::styled(
-        state.approval_mode.as_str().to_string(),
-        Style::default().fg(approval_mode_color(state.approval_mode, theme)),
-    );
     let branch = state
         .workspace_git
         .as_ref()
-        .map(GitIdentity::label)
-        .map(|git| format!(" · {git}"))
+        .map(|git| format!(" · {}", git.label()))
         .unwrap_or_default();
-    let cwd_width = 48.min(text_width.saturating_sub(8 + UnicodeWidthStr::width(branch.as_str())));
-    let first_tip = if state
+    let cwd_width = 48.min(width.saturating_sub(WELCOME_INDENT + branch.width()));
+    let (tip, description) = if state
         .first_run
         .as_ref()
         .is_some_and(|first_run| !first_run.workspace_trusted)
     {
-        vec![
-            Span::styled("› ", accent),
-            Span::styled("/trust", muted),
-            Span::styled(" to let Risso read and edit this directory", text),
-        ]
+        ("/trust", " to let Risso read and edit this directory")
     } else {
-        vec![
-            Span::styled("› ", accent),
-            Span::styled("/resume", muted),
-            Span::styled(" to continue a saved conversation", text),
-        ]
+        ("/resume", " to continue a saved conversation")
     };
-    let version = Span::styled(format!("  v{}", state.app_version), muted);
-    let mut rows = vec![vec![]];
-    if wordmark {
-        rows.extend([
-            vec![Span::styled("  ____  _", accent)],
-            vec![Span::styled(" |  _ \\(_)___ ___  ___", accent)],
-            vec![Span::styled(" | |_) | / __/ __|/ _ \\", accent)],
-            vec![Span::styled(" |  _ <| \\__ \\__ \\ (_) |", accent)],
-            vec![Span::styled(" |_| \\_\\_|___/___/\\___/", accent), version],
-        ]);
-    } else {
-        rows.push(vec![Span::styled("Risso", accent), version]);
+    let mut keys = Vec::new();
+    for (key, label) in [
+        ("?", " keys"),
+        ("/", " commands"),
+        ("@", " files"),
+        ("$", " skills"),
+    ] {
+        if !keys.is_empty() {
+            keys.push(Span::raw("   "));
+        }
+        keys.extend([Span::styled(key, accent), Span::styled(label, muted)]);
     }
-    rows.extend([
+
+    vec![
+        vec![
+            Span::styled("Risso", accent.add_modifier(Modifier::BOLD)),
+            Span::styled(format!("  v{}", state.app_version), muted),
+        ],
         vec![],
         vec![
-            Span::styled("model   ", muted),
             Span::styled(displayed_model_name(&state.model_name).to_string(), text),
             Span::styled(format!(" · {} · ", state.reasoning_effort.as_str()), muted),
-            mode,
+            Span::styled(
+                state.approval_mode.as_str().to_string(),
+                Style::default().fg(approval_mode_color(state.approval_mode, theme)),
+            ),
         ],
         vec![
-            Span::styled("cwd     ", muted),
             Span::styled(compact_cwd(&state.cwd, cwd_width), text),
             Span::styled(branch, muted),
         ],
         vec![],
-        first_tip,
-        vec![
-            Span::styled("› ", accent),
-            Span::styled("? ", muted),
-            Span::styled("keys · ", text),
-            Span::styled("/ ", muted),
-            Span::styled("commands · ", text),
-            Span::styled("@ ", muted),
-            Span::styled("files · ", text),
-            Span::styled("$ ", muted),
-            Span::styled("skills", text),
-        ],
-    ]);
-    rows
+        vec![Span::styled(tip, accent), Span::styled(description, muted)],
+        keys,
+    ]
 }
 
-/// Fits the dolphin beside the welcome text, above it, or shows the text alone.
-/// Short panes use a one-line title, and monochrome terminals always show text only.
-fn build_welcome_lines<'a>(
+fn build_welcome_lines(
     state: &AppState,
     theme: &Theme,
     width: usize,
     height: usize,
-) -> Vec<Line<'a>> {
-    let show_art = theme.color_level != TerminalColorLevel::Monochrome;
-    let frame = state.welcome_art.frame();
-    let mut lines = vec![Line::from("")];
-    if show_art {
-        for art in [WelcomeArt::Large, WelcomeArt::Head] {
-            if height < art.rows() + 2 {
-                continue;
-            }
-            let column = WELCOME_INDENT.len() + art.columns() + WELCOME_COLUMN_GAP;
-            let beside = welcome_right_column(state, theme, width.saturating_sub(column), true);
-            if !beside.iter().all(|row| {
-                let row_width: usize = row.iter().map(|span| span.content.width()).sum();
-                column + row_width <= width
-            }) {
-                continue;
-            }
-
-            let text_start = art.rows().saturating_sub(beside.len()) / 2;
-            let gap = " ".repeat(WELCOME_COLUMN_GAP);
-            for (index, art_row) in art.lines(frame).into_iter().enumerate() {
-                let mut spans = vec![Span::raw(WELCOME_INDENT)];
-                spans.extend(art_row);
-                if let Some(row) = index
-                    .checked_sub(text_start)
-                    .and_then(|index| beside.get(index))
-                {
-                    spans.push(Span::raw(gap.clone()));
-                    spans.extend(row.iter().cloned());
-                }
-                lines.push(Line::from(spans));
-            }
-            lines.push(Line::from(""));
-            return lines;
+) -> Vec<Line<'static>> {
+    let mut text = welcome_text_rows(state, theme, width);
+    let mut notices = Vec::new();
+    for message in &state.transcript.messages {
+        if let ChatMessage::System { text, .. } = message {
+            notices.extend(system_notice_lines(text, theme.muted_style(), false));
         }
     }
+    let notice_height = notices.len() + usize::from(!notices.is_empty());
+    let art = if width > WELCOME_TEXT_ONLY_MAX_WIDTH
+        && theme.color_level != TerminalColorLevel::Monochrome
+    {
+        [WelcomeArt::Large, WelcomeArt::Head]
+            .into_iter()
+            .find(|art| {
+                width >= art.columns() + 4
+                    && height >= art.rows() + 1 + text.len() + notice_height + 2
+            })
+    } else {
+        None
+    };
 
-    let text_width = width.saturating_sub(WELCOME_INDENT.len());
-    let mut rows = welcome_right_column(state, theme, text_width, true);
-    let stacked = show_art
-        && width > WELCOME_TEXT_ONLY_MAX_WIDTH
-        && height >= WelcomeArt::Head.rows() + 2 + rows.len();
-    if stacked {
-        for art_row in WelcomeArt::Head.lines(frame) {
-            let mut spans = vec![Span::raw(WELCOME_INDENT)];
-            spans.extend(art_row);
+    if height < text.len() + notice_height + 1 {
+        text.truncate(1);
+    }
+    let block_height = text.len() + notice_height + art.map_or(0, |art| art.rows() + 1);
+    let top = (height.saturating_sub(block_height) * 42 / 100).max(usize::from(height > 1));
+    let mut lines = vec![Line::default(); top];
+    if let Some(art) = art {
+        let indent = (width - art.columns()) / 2 - art.left_centre_correction();
+        let padding = Span::raw(" ".repeat(indent));
+        for row in art.lines(state.welcome_art.frame()) {
+            let mut spans = vec![padding.clone()];
+            spans.extend(row);
             lines.push(Line::from(spans));
         }
-    } else if height < rows.len() + 1 {
-        rows = welcome_right_column(state, theme, text_width, false);
+        lines.push(Line::default());
     }
-    // The column's first blank row separates the stacked art from the text.
-    for row in rows.into_iter().skip(usize::from(!stacked)) {
-        let mut spans = vec![Span::raw(WELCOME_INDENT)];
-        // Keep a long tip on one row so it doesn't lose its leading `›` marker.
-        spans.extend(fit_welcome_row(row, text_width));
-        lines.push(Line::from(spans));
+    lines.extend(text.into_iter().map(|row| centre_welcome_row(row, width)));
+    if !notices.is_empty() {
+        lines.push(Line::default());
+        lines.extend(
+            notices
+                .into_iter()
+                .map(|line| centre_welcome_row(line.spans, width)),
+        );
     }
-    lines.push(Line::from(""));
     lines
 }
 
-/// Cuts a welcome row to `width` display cells, ending in an ellipsis when
-/// anything was dropped. The welcome is drawn inside a paragraph that wraps, so
-/// a row wider than the pane would otherwise continue on an unmarked line.
-fn fit_welcome_row(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
-    let total: usize = spans
-        .iter()
-        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
-        .sum();
-    if total <= width {
-        return spans;
+fn centre_welcome_row(mut spans: Vec<Span<'static>>, width: usize) -> Line<'static> {
+    let row_width: usize = spans.iter().map(Span::width).sum();
+    if row_width == 0 {
+        return Line::default();
     }
-    let budget = width.saturating_sub(1);
+    let indent = if row_width <= width {
+        (width - row_width) / 2
+    } else {
+        let indent = WELCOME_INDENT.min(width.saturating_sub(1));
+        spans = fit_welcome_row(spans, width - indent);
+        indent
+    };
+    let mut centred = vec![Span::raw(" ".repeat(indent))];
+    centred.extend(spans);
+    Line::from(centred)
+}
+
+/// Reserve one cell for the ellipsis while keeping the styles of each span.
+fn fit_welcome_row(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
     let mut out = Vec::new();
-    let mut used = 0usize;
+    let mut remaining = width.saturating_sub(1);
     for span in spans {
-        let span_width = UnicodeWidthStr::width(span.content.as_ref());
-        if used + span_width <= budget {
-            used += span_width;
+        let span_width = span.width();
+        if span_width <= remaining {
+            remaining -= span_width;
             out.push(span);
-            continue;
+        } else {
+            let content = truncate_to_display_width(&format!("{}…", span.content), remaining + 1);
+            out.push(Span::styled(content, span.style));
+            break;
         }
-        let room = width - used;
-        if room > 0 {
-            out.push(Span::styled(
-                truncate_to_display_width(span.content.as_ref(), room),
-                span.style,
-            ));
-        }
-        return out;
     }
     out
 }
@@ -3103,7 +3060,11 @@ fn append_message_lines(
             append_diagnostic_lines(lines, diagnostic, theme);
         }
         ChatMessage::Delivery(delivery) => {
-            lines.extend(system_notice_lines(&delivery.label, theme.muted_style()));
+            lines.extend(system_notice_lines(
+                &delivery.label,
+                theme.muted_style(),
+                true,
+            ));
             if let Some(body) = &delivery.body {
                 for mut line in render_markdown(body, width.saturating_sub(6), theme) {
                     line.spans.insert(0, Span::raw("      "));
@@ -3243,7 +3204,7 @@ fn append_system_lines(
     width: usize,
     theme: &Theme,
 ) {
-    let notice = system_notice_lines(text, theme.muted_style());
+    let notice = system_notice_lines(text, theme.muted_style(), true);
     let rows = notice_rows(&notice, width);
     if (rows <= 2 && !text.starts_with(recap_view::TRANSCRIPT_HEADER)) || expanded || force_expand {
         lines.extend(notice);
@@ -3272,14 +3233,15 @@ fn append_system_lines(
 
 /// Every line of a notice as drawn in full: `ℹ` opens the first, the rest
 /// hang six columns in, under its text.
-fn system_notice_lines(text: &str, style: Style) -> Vec<Line<'static>> {
+fn system_notice_lines(text: &str, style: Style, gutter: bool) -> Vec<Line<'static>> {
     let mut rows = text.lines();
     let first = rows.next().unwrap_or_default();
-    let mut lines = vec![Line::from(vec![
-        Span::raw(GUTTER_CONTINUATION),
-        Span::styled(format!("ℹ {first}"), style),
-    ])];
-    lines.extend(rows.map(|row| Line::from(Span::styled(format!("      {row}"), style))));
+    let mut spans = Vec::new();
+    spans.extend(gutter.then(|| Span::raw(GUTTER_CONTINUATION)));
+    spans.push(Span::styled(format!("ℹ {first}"), style));
+    let mut lines = vec![Line::from(spans)];
+    let hanging = if gutter { "      " } else { "" };
+    lines.extend(rows.map(|row| Line::from(Span::styled(format!("{hanging}{row}"), style))));
     lines
 }
 
@@ -3293,7 +3255,7 @@ fn notice_rows(lines: &[Line<'_>], width: usize) -> usize {
 /// Rows a notice takes in full once the transcript wraps it at `width`: what
 /// decides whether it collapses, for the renderer and the hit test alike.
 pub(crate) fn system_notice_rows(text: &str, width: usize) -> usize {
-    notice_rows(&system_notice_lines(text, Style::default()), width)
+    notice_rows(&system_notice_lines(text, Style::default(), true), width)
 }
 
 fn plan_panel_height(state: &AppState) -> u16 {

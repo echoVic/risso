@@ -1,11 +1,11 @@
 
-  Risso  v0.4.32
+                                                                         Risso  v0.4.32
 
-  model   deepseek-flash · max · auto-edit
-  cwd     /work/demo-app
+                                                                deepseek-flash · max · auto-edit
+                                                                         /work/demo-app
 
-  › /resume to continue a saved conversation
-  › ? keys · / commands · @ files · $ skills
+                                                            /resume to continue a saved conversation
+                                                            ? keys   / commands   @ files   $ skills
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Usage & status  usage  status                                                                                                                DeepSeek · Off-peak

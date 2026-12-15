@@ -1,15 +1,15 @@
 
-    ____  _
-   |  _ \(_)___ ___  ___
-   | |_) | / __/ __|/ _ \
-   |  _ <| \__ \__ \ (_) |
-   |_| \_\_|___/___/\___/  v0.4.32
 
-  model   deepseek-flash · max · auto-edit
-  cwd     /work/demo-app
+                                                                         Risso  v0.4.32
 
-  › /resume to continue a saved conversation
-  › ? keys · / commands · @ files · $ skills
+                                                                deepseek-flash · max · auto-edit
+                                                                         /work/demo-app
+
+                                                            /resume to continue a saved conversation
+                                                            ? keys   / commands   @ files   $ skills
+
+
+
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Usage & status  usage  status                                                                                                                DeepSeek · Off-peak

@@ -2315,14 +2315,14 @@ fn welcome_keeps_its_options_and_hint_on_a_short_frame() {
 }
 
 #[test]
-fn narrow_welcome_tips_are_cut_instead_of_wrapping_off_their_marker() {
+fn narrow_welcome_tips_are_cut_instead_of_wrapping() {
     let mut state = test_state();
     state.cwd = "/tmp/project".to_string();
 
-    let frame = frame_string(&mut state, 40, 12);
+    let frame = frame_string(&mut state, 34, 12);
     let tips: Vec<&str> = frame
         .lines()
-        .filter(|line| line.contains("› /resume") || line.contains("› ? keys"))
+        .filter(|line| line.starts_with("  /resume") || line.starts_with("  ? keys"))
         .collect();
     assert_eq!(tips.len(), 2, "{frame}");
     for tip in tips {
@@ -3515,30 +3515,35 @@ fn welcome_lines_use_configured_app_version() {
 }
 
 #[test]
-fn tall_and_short_welcomes_center_the_wordmark_beside_the_dolphin() {
+fn welcome_chooses_the_largest_art_that_fits_above_the_text() {
     let state = test_state();
-    // The wordmark starts one row and two columns into the right column.
-    for (height, rows, wordmark_row, wordmark_col) in [(40, 23, 6, 42), (18, 16, 3, 33)] {
-        let text = welcome_text_in(&state, 100, height);
-        assert_eq!(text.len(), rows, "{text:?}");
-        assert!(text[0].is_empty() && text[rows - 1].is_empty());
-        assert!(has_dolphin(&text[wordmark_row]));
-        assert_eq!(
-            text[wordmark_row]
-                .find("____  _")
-                .map(|byte| { UnicodeWidthStr::width(&text[wordmark_row][..byte]) }),
-            Some(wordmark_col),
-            "{text:?}"
-        );
+    let theme = Theme::named(ThemeName::Dark);
+    for (width, height, art) in [
+        (168, 62, Some(WelcomeArt::Large)),
+        (130, 45, Some(WelcomeArt::Large)),
+        (100, 30, Some(WelcomeArt::Head)),
+        (80, 24, Some(WelcomeArt::Head)),
+        (80, 23, None),
+        (44, 62, None),
+    ] {
+        let lines = build_welcome_lines(&state, &theme, width, height);
+        let rows = lines_text(&lines);
+        let art_height = art.map_or(0, |art| art.rows() + 1);
+        let block_height = art_height + 7;
+        let start = ((height - block_height) * 42 / 100).max(1);
+        assert_eq!(rows.len(), start + block_height, "{width}x{height}");
+        assert!(rows[..start].iter().all(|row| row.is_empty()));
+        if let Some(art) = art {
+            let offset = usize::from(art == WelcomeArt::Large);
+            let indent = " ".repeat((width - art.columns()) / 2 - offset);
+            for (line, art_row) in lines[start..].iter().zip(art.lines(None)) {
+                assert_eq!(line.spans[0].content, indent);
+                assert_eq!(line.spans[1..], art_row);
+            }
+            assert!(rows[start + art.rows()].is_empty());
+        }
+        assert_eq!(rows[start + art_height].trim(), "Risso  v0.0.0");
     }
-}
-
-fn has_dolphin(row: &str) -> bool {
-    row.contains(['▀', '▄'])
-}
-
-fn welcome_text(state: &AppState, width: usize) -> Vec<String> {
-    welcome_text_in(state, width, 40)
 }
 
 fn welcome_text_in(state: &AppState, width: usize, height: usize) -> Vec<String> {
@@ -3562,93 +3567,71 @@ fn untrusted_welcome_state() -> AppState {
 }
 
 #[test]
-fn text_beside_the_dolphin_never_wraps() {
-    // Status rows and tips used to wrap under the art near the fit threshold.
-    let state = untrusted_welcome_state();
-    for width in 30..=120 {
-        for row in welcome_text_in(&state, width, 60) {
-            let row_width = UnicodeWidthStr::width(row.trim_end());
-            if has_dolphin(&row) || row.contains("cwd     ") {
-                assert!(row_width <= width, "{width} columns: {row:?}");
-            }
-        }
-    }
-}
-
-#[test]
-fn short_windows_fit_the_welcome_without_clipping() {
-    let state = untrusted_welcome_state();
-    for (width, height) in [(100, 14), (70, 20), (81, 26), (52, 9)] {
-        let text = welcome_text_in(&state, width, height);
-        assert!(text.len() <= height, "{width}x{height}: {text:?}");
-        let shows_head = (width, height) == (81, 26);
-        assert_eq!(text.iter().any(|row| has_dolphin(row)), shows_head);
-        if shows_head {
-            assert_eq!(text.len(), 16, "{text:?}");
-        }
-        for expected in ["model   ", "cwd     ", "› /trust", "› ? keys", "v0.0.0"] {
-            assert!(
-                text.iter().any(|row| row.contains(expected)),
-                "{width}x{height} lacks {expected:?}: {text:?}"
-            );
-        }
-    }
-    let text_only = welcome_text_in(&state, 70, 20);
-    assert!(
-        text_only.iter().any(|row| row.contains("___")),
-        "{text_only:?}"
-    );
-}
-
-#[test]
-fn wide_welcome_puts_the_wordmark_and_status_beside_the_dolphin() {
-    let mut state = test_state();
+fn welcome_centres_each_text_row_by_display_width() {
+    let mut state = untrusted_welcome_state();
+    state.cwd = "~/工作/risso".into();
     state.model_name = "auto".into();
     state.approval_mode = ApprovalMode::Suggest;
     state.reasoning_effort = orca_core::config::ReasoningEffort::Max;
-    let text = welcome_text(&state, 100);
-    assert_eq!(
-        text.len(),
-        23,
-        "one blank, 21 art rows, one blank: {text:?}"
-    );
-    let wordmark_row = text
-        .iter()
-        .find(|row| row.contains("___"))
-        .expect("wordmark");
-    let wordmark_col = UnicodeWidthStr::width(&wordmark_row[..wordmark_row.find("___").unwrap()]);
-    assert!(wordmark_col >= 40, "{wordmark_row}");
-    assert!(
-        text.iter()
-            .any(|row| row.contains("model   deepseek-flash · max · suggest")),
-        "{text:?}"
-    );
-    assert!(
-        text.iter()
-            .any(|row| row.contains("› /resume to continue a saved conversation")),
-        "{text:?}"
-    );
-    assert!(
-        text.iter()
-            .any(|row| row.contains("› ? keys · / commands · @ files · $ skills")),
-        "{text:?}"
-    );
-    assert!(!text.iter().any(|row| row.contains("Tips")), "{text:?}");
+    let width = 81;
+    let rows = welcome_text_in(&state, width, 20);
+    let start = (20 - 7) * 42 / 100;
+    assert_eq!(rows.len(), start + 7);
+    for (row, expected) in rows[start..].iter().zip([
+        "Risso  v0.0.0",
+        "",
+        "deepseek-flash · max · suggest",
+        "~/工作/risso · git:main",
+        "",
+        "/trust to let Risso read and edit this directory",
+        "? keys   / commands   @ files   $ skills",
+    ]) {
+        let indent = if expected.is_empty() {
+            0
+        } else {
+            (width - UnicodeWidthStr::width(expected)) / 2
+        };
+        assert_eq!(row, &format!("{}{expected}", " ".repeat(indent)));
+    }
 }
 
 #[test]
-fn narrow_welcome_stacks_the_dolphin_above_the_text_and_tiny_drops_it() {
-    let state = test_state();
-    for (width, height) in [(60, 30), (70, 40)] {
-        let stacked = welcome_text_in(&state, width, height);
-        assert_eq!(stacked.len(), 28, "{stacked:?}");
-        assert!(stacked[1..15].iter().any(|row| has_dolphin(row)));
-        assert!(stacked[16].contains("____  _"), "{stacked:?}");
-        assert!(stacked[15..].iter().all(|row| !has_dolphin(row)));
+fn welcome_fits_overlong_rows_and_keeps_the_title_in_a_very_short_window() {
+    let state = untrusted_welcome_state();
+    let one_row = welcome_text_in(&state, 80, 1);
+    assert_eq!(one_row.len(), 1);
+    assert_eq!(one_row[0].trim(), "Risso  v0.0.0");
+    let short = welcome_text_in(&state, 80, 7);
+    assert_eq!(short.len(), 3);
+    assert!(short[2].trim().starts_with("Risso  v"));
+    for width in 1..=60 {
+        let rows = welcome_text_in(&state, width, 20);
+        assert!(
+            rows.iter().all(|row| row.width() <= width),
+            "{width}: {rows:?}"
+        );
     }
-    let tiny = welcome_text_in(&state, 40, 30);
-    assert!(tiny.iter().all(|row| !has_dolphin(row)), "{tiny:?}");
-    assert!(tiny.iter().any(|row| row.contains("___")), "{tiny:?}");
+    let rows = welcome_text_in(&state, 30, 20);
+    assert!(
+        rows.iter()
+            .any(|row| row.starts_with("  /trust") && row.ends_with('…'))
+    );
+}
+
+#[test]
+fn welcome_notices_take_space_from_the_art_before_they_cut_the_text() {
+    let mut state = test_state();
+    state.push_action_receipt("Model changed.");
+    let rows = welcome_text_in(&state, 130, 31);
+    let block_height = 14 + 1 + 7 + 2;
+    let start = (31 - block_height) * 42 / 100;
+    assert_eq!(rows.len(), start + block_height);
+    assert_eq!(rows[start + 15].trim(), "Risso  v0.0.0");
+    let notice = "ℹ Model changed.";
+    assert_eq!(
+        rows.last().unwrap(),
+        &format!("{}{notice}", " ".repeat((130 - notice.width()) / 2))
+    );
 }
 
 #[test]
@@ -3671,16 +3654,19 @@ fn welcome_renders_the_stored_frame_through_the_cache_and_backend() {
         terminal
             .draw(|frame| render(frame, &mut state, &textarea, &theme))
             .unwrap();
+        let area = state.viewport.transcript_area.unwrap();
+        let x = area.x + (area.width - 34) / 2 - 1;
+        let y = area.y + ((area.height - 29) * 42 / 100).max(1);
         let still = terminal.backend().inner().buffer();
         let body = color_level.adapt_color(Color::Rgb(91, 124, 255));
-        assert_eq!(still[(25, 2)].symbol(), "▀");
-        assert_eq!(still[(25, 2)].fg, body);
-        assert_eq!(still[(25, 2)].bg, body);
-        assert_eq!(still[(23, 2)].symbol(), "▄");
-        assert_eq!(still[(23, 2)].fg, body);
-        assert_eq!(still[(23, 2)].bg, Color::Reset);
-        // Frame 0 puts the center drop at canvas (9, 4), above the sprite.
-        let drop_position = (11, 3);
+        assert_eq!(still[(x + 23, y + 1)].symbol(), "▀");
+        assert_eq!(still[(x + 23, y + 1)].fg, body);
+        assert_eq!(still[(x + 23, y + 1)].bg, body);
+        assert_eq!(still[(x + 21, y + 1)].symbol(), "▄");
+        assert_eq!(still[(x + 21, y + 1)].fg, body);
+        assert_eq!(still[(x + 21, y + 1)].bg, Color::Reset);
+        // Frame 0 puts the centre drop at canvas (9, 4), above the sprite.
+        let drop_position = (x + 9, y + 2);
         assert_eq!(still[drop_position].symbol(), " ");
 
         let now = Instant::now();
@@ -3719,9 +3705,10 @@ fn the_welcome_redraws_when_its_content_or_height_changes() {
     state.approval_mode = ApprovalMode::FullAuto;
     let screen = frame_string(&mut state, 90, 30);
     assert!(screen.contains("max · full-auto"), "{screen}");
+    assert!(screen.contains(['▀', '▄']), "{screen}");
 
     let short = frame_string(&mut state, 90, 16);
-    assert!(!short.contains("___"), "{short}");
+    assert!(!short.contains(['▀', '▄']), "{short}");
     assert!(short.contains("Risso  v"), "{short}");
 }
 
@@ -3732,8 +3719,12 @@ fn untrusted_workspace_welcome_points_at_trust() {
         workspace_trusted: false,
         ..first_run_fixture()
     });
-    let text = welcome_text(&state, 100);
-    assert!(text.iter().any(|row| row.contains("› /trust")), "{text:?}");
+    let text = welcome_text_in(&state, 100, 40);
+    assert!(
+        text.iter()
+            .any(|row| row.trim_start().starts_with("/trust ")),
+        "{text:?}"
+    );
 }
 
 #[test]
@@ -5743,13 +5734,97 @@ fn copy_notice_overlays_input_border_and_expires() {
 }
 
 #[test]
+fn welcome_notices_move_into_the_transcript_in_order() {
+    let mut state = test_state();
+    state.push_action_receipt("Model changed.");
+    state.update(TuiEvent::Notice(
+        "Stopped 1 run of a recurring task.".into(),
+    ));
+    let welcome = frame_string(&mut state, 100, 40);
+    let rows: Vec<_> = welcome.lines().map(str::trim).collect();
+    let keys = rows
+        .iter()
+        .position(|row| row.starts_with("? keys"))
+        .unwrap();
+    assert_eq!(rows[keys + 1], "");
+    assert_eq!(rows[keys + 2], "ℹ Model changed.");
+    assert_eq!(rows[keys + 3], "ℹ Stopped 1 run of a recurring task.");
+
+    state.push_message(ChatMessage::User("First prompt".into()));
+    let transcript = frame_string(&mut state, 100, 40);
+    assert!(!transcript.contains("Risso  v"), "{transcript}");
+    let first = transcript.find("ℹ Model changed.").unwrap();
+    let second = transcript.find("ℹ Stopped 1 run").unwrap();
+    assert!(first < second && second < transcript.find("First prompt").unwrap());
+}
+
+#[test]
+fn overflowing_welcome_notices_keep_the_title_in_view_and_can_be_scrolled() {
+    let mut state = test_state();
+    for n in 1..=12 {
+        state.push_action_receipt(&format!("Early notice {n}"));
+    }
+
+    let frame = frame_string(&mut state, 80, 12);
+    assert!(frame.contains("Risso  v0.0.0"), "{frame}");
+    assert!(frame.contains("ℹ Early notice 1"), "{frame}");
+    assert!(!frame.contains("ℹ Early notice 12"), "{frame}");
+
+    state.scroll_to_bottom();
+    let frame = frame_string(&mut state, 80, 12);
+    assert!(frame.contains("ℹ Early notice 12"), "{frame}");
+}
+
+#[test]
+fn restored_history_is_rendered_after_early_notices_without_the_welcome() {
+    let mut state = test_state();
+    state.push_action_receipt("Early notice.");
+    state.startup_history_pending = true;
+    let loading = frame_string(&mut state, 100, 40);
+    assert!(!loading.contains("Risso  v"), "{loading}");
+    state.update(TuiEvent::HistoryLoaded {
+        agent_lines: Default::default(),
+        messages: vec![ChatMessage::Assistant("Restored reply".into())],
+        plan: None,
+        label: "Resumed saved conversation.".into(),
+    });
+    let frame = frame_string(&mut state, 100, 40);
+    assert!(!frame.contains("Risso  v"), "{frame}");
+    assert!(
+        frame.find("ℹ Early notice.").unwrap() < frame.find("Restored reply").unwrap(),
+        "{frame}"
+    );
+}
+
+#[test]
+fn a_fresh_welcome_does_not_inherit_the_previous_transcripts_scroll_height() {
+    let mut state = test_state();
+    for n in 1..=24 {
+        state.push_message(ChatMessage::User(format!("Previous prompt {n}")));
+    }
+    frame_string(&mut state, 80, 12);
+    assert!(state.viewport.scroll_offset > 0);
+
+    state.reset_session_projection();
+    state.update(TuiEvent::NewSessionStarted);
+    // Runtime events can request the bottom before the next draw.
+    state.scroll_to_bottom();
+    for n in 1..=12 {
+        state.push_action_receipt(&format!("Early notice {n}"));
+    }
+    let frame = frame_string(&mut state, 80, 12);
+    assert!(frame.contains("Risso  v0.0.0"), "{frame}");
+    assert!(frame.contains("ℹ Early notice 1"), "{frame}");
+}
+
+#[test]
 fn welcome_screen_text_is_selectable_and_copyable() {
     let theme = Theme::named(orca_core::config::ThemeName::Dark);
     let textarea = TextArea::default();
     let mut state = test_state();
-    assert!(state.transcript.messages.is_empty());
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24))
-        .expect("test backend");
+    state.push_action_receipt("Model changed.");
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(92, 24)).expect("test backend");
     terminal
         .draw(|frame| render(frame, &mut state, &textarea, &theme))
         .expect("draw");
@@ -5758,6 +5833,14 @@ fn welcome_screen_text_is_selectable_and_copyable() {
         .transcript_area
         .expect("transcript area recorded");
 
+    let notice_row = (area.y..area.bottom())
+        .find(|&row| {
+            (area.x..area.right())
+                .map(|col| terminal.backend().buffer()[(col, row)].symbol())
+                .collect::<String>()
+                .contains("ℹ Model changed.")
+        })
+        .expect("notice below the welcome");
     let mut scratch = TextArea::default();
     let now = std::time::Instant::now();
     let event_at = |kind, column, row| {
@@ -5782,7 +5865,7 @@ fn welcome_screen_text_is_selectable_and_copyable() {
         &event_at(
             crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
             area.x + area.width - 1,
-            area.y + 6,
+            notice_row,
         ),
         &mut state,
         &mut scratch,
@@ -5792,7 +5875,7 @@ fn welcome_screen_text_is_selectable_and_copyable() {
         &event_at(
             crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
             area.x + area.width - 1,
-            area.y + 6,
+            notice_row,
         ),
         &mut state,
         &mut scratch,
@@ -5804,7 +5887,8 @@ fn welcome_screen_text_is_selectable_and_copyable() {
         .pending_clipboard_copy
         .as_deref()
         .expect("welcome text should be copyable");
-    assert!(!copied.trim().is_empty());
+    assert!(copied.contains("Risso  v0.0.0"), "{copied}");
+    assert!(copied.contains("ℹ Model changed."), "{copied}");
 }
 
 #[test]
@@ -10298,47 +10382,15 @@ fn ui_sources_do_not_hardcode_ansi_colors() {
 }
 
 #[test]
-fn monochrome_welcome_keeps_the_wordmark_without_the_dolphin() {
+fn monochrome_welcome_keeps_the_centred_text() {
     let state = test_state();
     let mut theme = Theme::named(ThemeName::Dark);
     theme.color_level = crate::terminal_capabilities::TerminalColorLevel::Monochrome;
     let text = lines_text(&build_welcome_lines(&state, &theme, 100, 40));
-    assert_eq!(text.len(), 13, "{text:?}");
-    assert!(text[1].contains("____  _"), "{text:?}");
-    assert!(text.iter().all(|row| !has_dolphin(row)), "{text:?}");
-}
-
-#[test]
-fn welcome_wordmark_spells_risso() {
-    let state = golden_state();
-    let theme = Theme::named(orca_core::config::ThemeName::Dark);
-    let rows = welcome_right_column(&state, &theme, 60, true);
-    let wordmark = rows
-        .iter()
-        .take(6)
-        .map(|row| {
-            row.iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        &wordmark[1..5],
-        &[
-            "  ____  _",
-            " |  _ \\(_)___ ___  ___",
-            " | |_) | / __/ __|/ _ \\",
-            " |  _ <| \\__ \\__ \\ (_) |",
-        ]
-    );
-    assert_eq!(wordmark[5], " |_| \\_\\_|___/___/\\___/  v0.4.32");
-
-    // The 42-column tips fit beside the head at 73 and the full dolphin at 82.
-    for (width, rows, wordmark_row) in [(72, 28, 16), (73, 16, 3), (81, 16, 3), (82, 23, 6)] {
-        let rendered = welcome_text(&state, width);
-        assert_eq!(rendered.len(), rows, "{width} columns: {rendered:?}");
-        assert!(rendered[wordmark_row].contains("____  _"), "{rendered:?}");
-    }
+    let start = (40 - 7) * 42 / 100;
+    assert_eq!(text.len(), start + 7, "{text:?}");
+    assert_eq!(text[start], format!("{}Risso  v0.0.0", " ".repeat(43)));
+    assert!(text.iter().all(|row| !row.contains(['▀', '▄'])), "{text:?}");
 }
 
 #[test]

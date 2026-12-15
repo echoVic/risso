@@ -1,7 +1,7 @@
-  cwd     /tmp
 
-  › /resume to continue a saved conversation
-  › ? keys · / commands · @ files · $ skills
+                               Risso  v0.0.0-test
+
+
 
 ────────────────────────────────────────────────────────────────────────────────
 Rewind

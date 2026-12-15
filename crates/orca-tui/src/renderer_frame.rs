@@ -88,8 +88,7 @@ impl RendererFrameOwner {
                 .response_copies
                 .start(crate::clipboard::write_confirmed_text);
         }
-        let welcome_visible =
-            state.status != AppStatus::Setup && state.transcript.messages.is_empty();
+        let welcome_visible = state.welcome_visible();
         if state.welcome_art.sync(now, welcome_visible) {
             self.scheduler.mark_dirty();
         }

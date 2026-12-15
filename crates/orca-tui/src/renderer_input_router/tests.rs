@@ -2879,6 +2879,67 @@ fn only_the_pending_console_command_can_restore_its_previous_status() {
 }
 
 #[test]
+fn new_conversation_entry_points_replay_the_welcome() {
+    use crate::renderer_frame::RendererFrameOwner;
+    use crate::transcript_state::ChatMessage;
+
+    for entry in ["/new", "+ New thread", "/clear"] {
+        let mut fixture = if entry == "+ New thread" {
+            console_threads_fixture()
+        } else {
+            Fixture::new()
+        };
+        let now = Instant::now();
+        let interval = Duration::from_millis(80);
+        let mut owner = RendererFrameOwner::new(now, interval, interval);
+        fixture.state.clear_messages();
+        fixture.state.welcome_art.set_enabled(true);
+        fixture.state.push_action_receipt("Model changed.");
+        owner.prepare_iteration(now, &mut fixture.state, &mut fixture.presentation);
+        assert_eq!(fixture.state.welcome_art.frame(), Some(0), "{entry}");
+        owner.prepare_iteration(
+            now + interval,
+            &mut fixture.state,
+            &mut fixture.presentation,
+        );
+        assert_eq!(fixture.state.welcome_art.frame(), Some(1), "{entry}");
+        fixture
+            .state
+            .push_message(ChatMessage::User("Previous prompt".into()));
+
+        if entry == "+ New thread" {
+            click_console_row(&mut fixture, entry, 2);
+        } else {
+            submit_slash(&mut fixture, entry);
+        }
+        assert!(
+            matches!(fixture.action_rx.try_recv(), Ok(UserAction::NewSession)),
+            "{entry}"
+        );
+        // The controller sends the new projection before acknowledging the switch.
+        fixture.state.reset_session_projection();
+        fixture.state.update(TuiEvent::NewSessionStarted);
+        owner.prepare_iteration(
+            now + 2 * interval,
+            &mut fixture.state,
+            &mut fixture.presentation,
+        );
+        assert_eq!(fixture.state.welcome_art.frame(), Some(0), "{entry}");
+        let frame = draw_surface_fixture(&mut fixture, 160, 40);
+        let title = format!("Risso  v{}", fixture.state.app_version);
+        assert!(frame.contains(&title), "{entry}: {frame}");
+        assert!(
+            !frame.contains("Started a new conversation."),
+            "{entry}: {frame}"
+        );
+        assert!(
+            !frame.contains("Previous prompt") && !frame.contains("Model changed."),
+            "{frame}"
+        );
+    }
+}
+
+#[test]
 fn threads_default_new_thread_works_with_enter_and_click() {
     for click in [false, true] {
         let mut fixture = console_threads_fixture();
