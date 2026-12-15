@@ -167,8 +167,9 @@ struct StorageArgs {
 }
 
 fn kept_scheduled_runs_line(count: usize) -> String {
+    let suffix = if count == 1 { "" } else { "s" };
     format!(
-        "Kept {count} conversations of recurring tasks' runs (--include-scheduled-runs to include them)."
+        "Kept {count} conversation{suffix} of recurring tasks' runs (--include-scheduled-runs to include them)."
     )
 }
 
@@ -1501,8 +1502,16 @@ mod tests {
         assert!(args.include_scheduled_runs);
         assert!(!args.apply);
         assert_eq!(
+            kept_scheduled_runs_line(1),
+            "Kept 1 conversation of recurring tasks' runs (--include-scheduled-runs to include them)."
+        );
+        assert_eq!(
             kept_scheduled_runs_line(2),
             "Kept 2 conversations of recurring tasks' runs (--include-scheduled-runs to include them)."
+        );
+        assert_eq!(
+            kept_scheduled_runs_line(0),
+            "Kept 0 conversations of recurring tasks' runs (--include-scheduled-runs to include them)."
         );
     }
 

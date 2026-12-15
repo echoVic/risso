@@ -188,9 +188,9 @@ pub(crate) fn apply_read(
                     state.confirm = Some(ConfirmRequest {
                         title: format!("Clear the history of {}?", page.task_name),
                         body: vec![format!(
-                            "{} run records and {} conversations, {}. This cannot be undone.",
-                            size.runs,
-                            size.conversations,
+                            "{} and {}, {}. This cannot be undone.",
+                            counted(size.runs, "run record"),
+                            counted(size.conversations, "conversation"),
                             shown_size(bytes)
                         )],
                         confirm_label: "Clear history".into(),
@@ -567,20 +567,23 @@ pub(crate) mod tests {
         assert_eq!(request.task_id, task.id);
         assert_eq!(request.kind, ScheduleReadKind::Size);
         state.command_surface = Some(surface);
-        state.update(TuiEvent::ScheduleRead {
-            request,
-            result: Ok(ScheduleReadResult::Size(RecordsSize {
-                runs: 3,
-                journal_bytes: 1024,
-                conversation_bytes: 1126,
-                conversations: 2,
-            })),
-        });
-        let view = view(&state, state.command_surface.as_ref().unwrap());
-        assert_eq!(
-            view.detail.last().unwrap().to_string(),
-            "Records: 3 runs · 2.1 KiB"
-        );
+        for (runs, expected) in [
+            (3, "Records: 3 runs · 2.1 KiB"),
+            (1, "Records: 1 run · 2.1 KiB"),
+            (0, "Records: 0 runs · 2.1 KiB"),
+        ] {
+            state.update(TuiEvent::ScheduleRead {
+                request: request.clone(),
+                result: Ok(ScheduleReadResult::Size(RecordsSize {
+                    runs,
+                    journal_bytes: if runs == 0 { 2150 } else { 1024 },
+                    conversation_bytes: if runs == 0 { 0 } else { 1126 },
+                    conversations: runs.min(2),
+                })),
+            });
+            let view = view(&state, state.command_surface.as_ref().unwrap());
+            assert_eq!(view.detail.last().unwrap().to_string(), expected);
+        }
     }
 
     #[test]
@@ -689,6 +692,18 @@ pub(crate) mod tests {
                 before: Some("run-0".into())
             }
         );
+        for (runs, expected) in [
+            (1, "Commit digest · 1 run · 2.1 KiB"),
+            (0, "Commit digest · 0 runs · 2.1 KiB"),
+        ] {
+            let surface = state.command_surface.as_mut().unwrap();
+            let SurfaceData::ScheduleRuns(page) = &mut surface.data else {
+                panic!("runs page")
+            };
+            page.size.as_mut().unwrap().runs = runs;
+            let surface = state.command_surface.as_ref().unwrap();
+            assert_eq!(super::view(&state, surface).title, expected);
+        }
         key(&mut state, KeyCode::Esc);
         let surface = state.command_surface.as_ref().unwrap();
         assert_eq!(
@@ -730,7 +745,23 @@ pub(crate) mod tests {
                 size: Some(preview),
             }),
         });
-        for confirm in [false, true] {
+        for (confirm, preview, expected) in [
+            (
+                false,
+                RecordsSize { runs: 1, ..preview },
+                "1 run record and 1 conversation, 2.1 KiB. This cannot be undone.",
+            ),
+            (
+                true,
+                RecordsSize {
+                    journal_bytes: 2150,
+                    conversation_bytes: 0,
+                    conversations: 0,
+                    ..preview
+                },
+                "2 run records and 0 conversations, 2.1 KiB. This cannot be undone.",
+            ),
+        ] {
             key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
             let UserAction::ReadSchedule(request) = rx.try_recv().expect("clear preview read")
             else {
@@ -743,10 +774,7 @@ pub(crate) mod tests {
             });
             let dialog = state.confirm.as_ref().unwrap();
             assert_eq!(dialog.title, "Clear the history of Commit digest?");
-            assert_eq!(
-                dialog.body,
-                ["2 run records and 1 conversations, 2.1 KiB. This cannot be undone."]
-            );
+            assert_eq!(dialog.body, [expected]);
             state.confirm_visible = true;
             let code = if confirm {
                 KeyCode::Enter
@@ -769,19 +797,25 @@ pub(crate) mod tests {
             panic!("clear confirmed")
         };
         assert_eq!(request.task_id, task.id);
-        state.update(TuiEvent::ScheduleHistoryCleared {
-            request,
-            result: Ok(orca_runtime::schedules::Cleared {
-                records: 1,
-                conversations: 1,
-                stayed: 1,
-            }),
-        });
-        let current = state.command_surface.as_ref().unwrap();
-        assert_eq!(
-            view(&state, current).title_note.as_deref(),
-            Some("1 runs could not be cleared; try again.")
-        );
+        for (stayed, expected) in [
+            (1, Some("1 run could not be cleared; try again.")),
+            (2, Some("2 runs could not be cleared; try again.")),
+            (0, None),
+        ] {
+            if stayed != 1 {
+                confirm_clear(&mut state, &request);
+            }
+            state.update(TuiEvent::ScheduleHistoryCleared {
+                request: request.clone(),
+                result: Ok(orca_runtime::schedules::Cleared {
+                    records: 1,
+                    conversations: 1,
+                    stayed,
+                }),
+            });
+            let current = state.command_surface.as_ref().unwrap();
+            assert_eq!(view(&state, current).title_note.as_deref(), expected);
+        }
     }
 
     #[test]
@@ -1329,9 +1363,14 @@ fn shown_size(bytes: u64) -> String {
     orca_runtime::script::shown_size(usize::try_from(bytes).unwrap_or(usize::MAX))
 }
 
+fn counted(count: usize, noun: &str) -> String {
+    let suffix = if count == 1 { "" } else { "s" };
+    format!("{count} {noun}{suffix}")
+}
+
 fn records_label(size: &RecordsSize) -> String {
     let bytes = size.journal_bytes.saturating_add(size.conversation_bytes);
-    format!("{} runs · {}", size.runs, shown_size(bytes))
+    format!("{} · {}", counted(size.runs, "run"), shown_size(bytes))
 }
 
 fn run_duration(ms: i64) -> String {
@@ -1482,8 +1521,12 @@ fn runs_view(
     hints.push("Esc to return".into());
     SurfaceView {
         title,
-        title_note: (page.stayed > 0)
-            .then(|| format!("{} runs could not be cleared; try again.", page.stayed)),
+        title_note: (page.stayed > 0).then(|| {
+            format!(
+                "{} could not be cleared; try again.",
+                counted(page.stayed, "run")
+            )
+        }),
         form_error: None,
         tabs: vec![],
         search_placeholder: String::new(),
