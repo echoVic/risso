@@ -16,7 +16,10 @@ use crate::thread_store::SessionWriter;
 pub mod delivery;
 
 mod files;
+mod history;
 pub mod run;
+
+pub use history::{Cleared, RecordsSize};
 
 pub const MAX_TASKS: usize = 10;
 pub const MIN_INTERVAL_MINUTES: u32 = 5;

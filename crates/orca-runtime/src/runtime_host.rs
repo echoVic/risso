@@ -97,7 +97,7 @@ use crate::runtime_actor::operation_recovery::{
 use crate::runtime_execution_policy::RuntimeExecutionPolicyHandle;
 use crate::runtime_surface as surface;
 use crate::schedules::delivery::{DeliveryFeed, PresentedDelivery};
-use crate::schedules::{RunNowOutcome, ScheduleError, ScheduleStore, SchedulesView};
+use crate::schedules::{Cleared, RunNowOutcome, ScheduleError, ScheduleStore, SchedulesView};
 use crate::tasks::{
     DetachedPermissionRequest, DurableTypedProviderOutcome, MainSessionTerminalUpdate,
     TaskRegistry, detached_permission_interaction_id,
@@ -118,6 +118,8 @@ mod thread_actor_goal;
 mod thread_actor_interaction;
 #[path = "runtime_actor/thread_actor_operation.rs"]
 mod thread_actor_operation;
+#[path = "runtime_actor/thread_actor_schedule_history.rs"]
+mod thread_actor_schedule_history;
 #[path = "runtime_actor/thread_actor_schedules.rs"]
 mod thread_actor_schedules;
 #[path = "runtime_actor/thread_actor_shell_tasks.rs"]
@@ -4544,6 +4546,16 @@ impl RuntimeThreadHandle {
         ScheduleRunNow(self.command_tx.clone()).run(id)
     }
 
+    pub fn clear_schedule_history(&self, id: &str) -> Result<Cleared, ScheduleError> {
+        let (reply, receive) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::ClearScheduleHistory {
+            id: id.to_owned(),
+            reply,
+        })
+        .map_err(|_| ScheduleError::NotAttached)?;
+        receive.recv().unwrap_or(Err(ScheduleError::NotAttached))
+    }
+
     /// Subscribe to authoritative queue revisions. Receivers can always read
     /// the latest full snapshot, so missed wakeups do not lose state.
     pub fn subscribe_prompt_queue(
@@ -5556,6 +5568,10 @@ enum ThreadCommand {
     ScheduleControl {
         action: ScheduleControl,
         reply: SyncSender<Result<SchedulesView, ScheduleError>>,
+    },
+    ClearScheduleHistory {
+        id: String,
+        reply: SyncSender<Result<Cleared, ScheduleError>>,
     },
     AlarmControl {
         action: AlarmControl,
@@ -20186,6 +20202,9 @@ impl ThreadActor {
                 ThreadCommand::ScheduleControl { reply, .. } => {
                     let _ = reply.send(Err(ScheduleError::NotAttached));
                 }
+                ThreadCommand::ClearScheduleHistory { reply, .. } => {
+                    let _ = reply.send(Err(ScheduleError::NotAttached));
+                }
                 ThreadCommand::AlarmControl { reply, .. } => {
                     let _ = reply.send(Err(AlarmError::RuntimeUnavailable));
                 }
@@ -20699,6 +20718,9 @@ impl ThreadActor {
             }
             ThreadCommand::ScheduleControl { action, reply } => {
                 let _ = reply.send(self.apply_schedule_control(action));
+            }
+            ThreadCommand::ClearScheduleHistory { id, reply } => {
+                self.dispatch_clear_schedule_history(&id, reply);
             }
             ThreadCommand::AlarmControl { action, reply } => {
                 let _ = reply.send(self.apply_alarm_control(action));
@@ -21876,6 +21898,9 @@ impl ThreadActor {
             }
             ThreadCommand::ScheduleControl { action, reply } => {
                 let _ = reply.send(self.apply_schedule_control(action));
+            }
+            ThreadCommand::ClearScheduleHistory { id, reply } => {
+                self.dispatch_clear_schedule_history(&id, reply);
             }
             ThreadCommand::AlarmControl { action, reply } => {
                 let _ = reply.send(self.apply_alarm_control(action));
