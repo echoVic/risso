@@ -5336,14 +5336,14 @@ fn tui_schedule_opens_a_recorded_run_and_returns_to_its_task() {
     assert_screen_has_text(
         &process,
         &mut output,
-        "Records: 1 runs",
+        "Records:   1 run ·",
         "mock run recorded",
     );
     process.write(b"\r").unwrap();
     assert_screen_has_text(
         &process,
         &mut output,
-        "Records fixture · 1 runs",
+        "Records fixture · 1 run ·",
         "runs page",
     );
     assert_screen_has_text(
@@ -5369,7 +5369,7 @@ fn tui_schedule_opens_a_recorded_run_and_returns_to_its_task() {
     assert_screen_has_text(
         &process,
         &mut output,
-        "Records fixture · 1 runs",
+        "Records fixture · 1 run ·",
         "same runs page",
     );
     process.write(b"\x1b").unwrap();
