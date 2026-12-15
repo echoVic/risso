@@ -4025,8 +4025,13 @@ fn a_uuid_sync_batch_has_no_launch_item_live_or_rebuilt() {
     }
 }
 
-fn attach_schedule_controls(parent: &ChildThread) {
+fn attach_schedule_controls(parent: &ChildThread, now_ms: i64) {
     use orca_runtime::prompt_queue::PromptQueueAction;
+    parent
+        .thread
+        .schedules()
+        .unwrap()
+        .set_clock(super::Arc::new(move || now_ms));
     parent.host.handle().keep_subagents_in_process();
     parent.thread.prompt_queue(PromptQueueAction::List).unwrap();
     parent
@@ -4034,11 +4039,6 @@ fn attach_schedule_controls(parent: &ChildThread) {
         .set_prompt_queue_event_observer(super::Arc::new(
             |_: &orca_core::event_schema::EventEnvelope| Ok(()),
         ));
-    parent
-        .thread
-        .schedules()
-        .unwrap()
-        .set_clock(super::Arc::new(|| 0));
 }
 
 struct HoldRun {
@@ -4064,10 +4064,11 @@ impl orca_runtime::runtime_host::ThreadOperationExecutor for HoldRun {
 }
 
 fn held_schedule_parent() -> (ChildThread, crossbeam_channel::Sender<()>) {
-    held_schedule_parent_with(|_| {})
+    held_schedule_parent_with(0, |_| {})
 }
 
 fn held_schedule_parent_with(
+    now_ms: i64,
     configure: impl FnOnce(&mut orca_core::config::RunConfig),
 ) -> (ChildThread, crossbeam_channel::Sender<()>) {
     use orca_runtime::runtime_host::RuntimeHost;
@@ -4082,7 +4083,7 @@ fn held_schedule_parent_with(
             configure(config);
         },
     );
-    attach_schedule_controls(&parent);
+    attach_schedule_controls(&parent, now_ms);
     (parent, release)
 }
 
@@ -4658,7 +4659,8 @@ fn leaving_runs_stops_them_on_new_fork_and_resume_and_keeps_the_timetable() {
     use crate::hosted_session_lifecycle::HostedSessionAction;
     use orca_runtime::schedules::{Days, Outcome, Rule, TaskDraft, TaskMode};
     for switch in ["new", "fork", "resume"] {
-        let (parent, release) = held_schedule_parent();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (parent, release) = held_schedule_parent_with(now_ms, |_| {});
         let saved = parent
             .host
             .start_thread(parent.config.clone(), "another conversation")
@@ -4666,8 +4668,6 @@ fn leaving_runs_stops_them_on_new_fork_and_resume_and_keeps_the_timetable() {
         let saved_id = saved.session_id().unwrap().to_owned();
         saved.shutdown().unwrap();
         let store = parent.thread.schedules().unwrap();
-        let now = chrono::Utc::now().timestamp_millis();
-        store.set_clock(super::Arc::new(move || now));
         let task = store
             .commit(
                 store
@@ -4865,10 +4865,9 @@ fn leaving_runs_does_nothing_when_the_switch_is_refused() {
 #[test]
 fn leaving_runs_reopen_recovers_a_run_that_outlived_the_owner() {
     use crate::hosted_session_lifecycle::HostedSessionAction;
-    let (parent, release) = held_schedule_parent();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let (parent, release) = held_schedule_parent_with(now_ms, |_| {});
     let store = parent.thread.schedules().unwrap();
-    let now = chrono::Utc::now().timestamp_millis();
-    store.set_clock(super::Arc::new(move || now));
     let task = crate::surfaces::schedule::tests::create_task(&store, "Slow digest", 10);
     let owner = parent.thread.session_id().unwrap().to_owned();
     let run = start_held_run(&parent, &task);
@@ -5016,7 +5015,7 @@ fn recurring_run_conversations_stay_out_of_tui_lists_and_latest() {
         archive_session, compress_session, list_session_page, load_session,
     };
 
-    let (parent, release) = held_schedule_parent_with(|config| {
+    let (parent, release) = held_schedule_parent_with(0, |config| {
         config.approval_mode = orca_core::approval_types::ApprovalMode::FullAuto;
     });
     let (sender, _) = crossbeam_channel::unbounded();
