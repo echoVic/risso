@@ -4547,9 +4547,9 @@ fn schedule_records_replay_a_compressed_run_after_shutdown() {
         .update(super::TuiEvent::SchedulesUpdated(Some(store.view())));
     visit.state.show_agents();
     let frame = crate::test_support::frame_string(&mut visit.state, 145, 40);
-    assert_eq!(
-        frame.matches("Commit digest · scheduled").count(),
-        1,
+    assert!(frame.contains("1 task · 1 active"), "{frame}");
+    assert!(
+        frame.contains("Commit digest · scheduled · running"),
         "{frame}"
     );
     assert!(
