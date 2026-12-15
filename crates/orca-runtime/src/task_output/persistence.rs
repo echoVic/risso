@@ -1394,7 +1394,9 @@ mod tests {
             let tasks = TaskRegistry::new_for_cwd(session.into(), &root);
             let task = tasks.create_shell("write output".into(), "echo".into());
             let store = TaskOutputStore::for_tasks(&tasks);
-            store.register_shell("shell", &task.id, false, false).unwrap();
+            store
+                .register_shell("shell", &task.id, false, false)
+                .unwrap();
             store.append_stdout(&task.id, "saved").unwrap();
             task.id
         });
