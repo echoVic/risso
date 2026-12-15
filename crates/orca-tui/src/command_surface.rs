@@ -98,7 +98,8 @@ impl CommandSurface {
 
 pub(crate) enum SurfaceData {
     Help,
-    Schedule,
+    Schedule(crate::surfaces::schedule::ScheduleList),
+    ScheduleRuns(crate::surfaces::schedule::RunsPage),
     GoalsWorkflows(crate::surfaces::goals_workflows::GoalsWorkflowsState),
     Rewind(crate::surfaces::rewind::RewindSurfaceState),
     UsageStatus(crate::surfaces::usage_status::UsageStatusState),

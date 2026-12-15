@@ -656,7 +656,7 @@ const TUI_ENTRYPOINT_SOURCE_ANCHORS = new Map([
       ],
       [
         "crates/orca-tui/src/renderer_input_router.rs",
-        /pub\(crate\)\s+struct\s+RendererInputRouter[\s\S]*?pub\(crate\)\s+fn\s+new\s*\([\s\S]*?fn\s+route_scroll\s*\([\s\S]*?flush_pending_insert_escape_before_non_key\([\s\S]*?self\.vim_state\.cancel_pending_command\(\);[\s\S]*?handle_scroll_lines\(self\.state,\s*lines,\s*now\);[\s\S]*?pub\(crate\)\s+fn\s+route\s*\([\s\S]*?match\s+input\s*\{[\s\S]*?BatchedInputEvent::ScrollLines\(lines\)\s*=>\s*\{\s*self\.route_scroll\(lines,\s*None,\s*now\);[\s\S]*?BatchedInputEvent::ScrollAt\s*\{\s*lines,\s*column,\s*row\s*\}\s*=>\s*\{\s*self\.route_scroll\(\s*lines,\s*Some\(ratatui::layout::Position::new\(column,\s*row\)\),\s*now,?\s*\);[\s\S]*?BatchedInputEvent::Event\(event\)\s*=>\s*\{[\s\S]*?consume_focus_event\(&event,\s*self\.presentation\)[\s\S]*?return\s+Ok\(None\);[\s\S]*?resolve_pending_insert_escape_before_routing\([\s\S]*?==\s*PendingInsertEscapeRouting::Consumed[\s\S]*?return\s+Ok\(None\);[\s\S]*?matches!\(event,\s*Event::Paste\(_\)\)[\s\S]*?flush_pending_insert_escape_before_non_key\([\s\S]*?handle_paste_event\([\s\S]*?self\.vim_state\.cancel_pending_command\(\);[\s\S]*?return\s+Ok\(None\);[\s\S]*?handle_resize_event\(&event,\s*self\.state\)[\s\S]*?return\s+Ok\(None\);[\s\S]*?matches!\(event,\s*Event::Mouse\(_\)\)[\s\S]*?flush_pending_insert_escape_before_non_key\([\s\S]*?match\s+handle_mouse_event\([\s\S]*?MouseFlow::Handled\s*=>\s*\{\s*self\.vim_state\.cancel_pending_command\(\);\s*return\s+Ok\(None\);[\s\S]*?MouseFlow::SyntheticEnter\s*=>\s*\{\s*self\.vim_state\.cancel_pending_command\(\);\s*let\s+key\s*=\s*KeyEvent::new\(KeyCode::Enter,\s*KeyModifiers::NONE\);\s*let\s+event\s*=\s*Event::Key\(key\);\s*return\s+self\.route_status_key\(&event,\s*&key,\s*&mut\s+clear_terminal\);[\s\S]*?let\s+Event::Key\(key\)\s*=\s*&event\s+else[\s\S]*?match\s+handle_key_event_preflight\([\s\S]*?KeyEventFlow::Continue\s*=>\s*return\s+Ok\(None\),\s*KeyEventFlow::Exit\(code\)\s*=>\s*return\s+Ok\(Some\(code\)\),\s*KeyEventFlow::Unhandled\s*=>\s*\{\}[\s\S]*?self\.route_status_key\(&event,\s*key,\s*&mut\s+clear_terminal\)[\s\S]*?fn\s+route_status_key\s*\([\s\S]*?match\s+handle_status_key\([\s\S]*?StatusKeyFlow::Continue\s*=>\s*Ok\(None\),\s*StatusKeyFlow::Exit\(code\)\s*=>\s*Ok\(Some\(code\)\),[\s\S]*?#\[cfg\(test\)\]\s*mod\s+tests/,
+        /pub\(crate\)\s+struct\s+RendererInputRouter[\s\S]*?pub\(crate\)\s+fn\s+new\s*\([\s\S]*?fn\s+route_scroll\s*\([\s\S]*?flush_pending_insert_escape_before_non_key\([\s\S]*?self\.vim_state\.cancel_pending_command\(\);[\s\S]*?handle_scroll_lines\(self\.state,\s*lines,\s*now\);[\s\S]*?pub\(crate\)\s+fn\s+route\s*\([\s\S]*?match\s+input\s*\{[\s\S]*?BatchedInputEvent::ScrollLines\(lines\)\s*=>\s*\{\s*self\.route_scroll\(lines,\s*None,\s*now\);[\s\S]*?BatchedInputEvent::ScrollAt\s*\{\s*lines,\s*column,\s*row\s*\}\s*=>\s*\{\s*self\.route_scroll\(\s*lines,\s*Some\(ratatui::layout::Position::new\(column,\s*row\)\),\s*now,?\s*\);[\s\S]*?BatchedInputEvent::Event\(event\)\s*=>\s*\{[\s\S]*?consume_focus_event\(&event,\s*self\.presentation\)[\s\S]*?return\s+Ok\(None\);[\s\S]*?resolve_pending_insert_escape_before_routing\([\s\S]*?==\s*PendingInsertEscapeRouting::Consumed[\s\S]*?return\s+Ok\(None\);[\s\S]*?matches!\(event,\s*Event::Paste\(_\)\)[\s\S]*?flush_pending_insert_escape_before_non_key\([\s\S]*?handle_paste_event\([\s\S]*?self\.vim_state\.cancel_pending_command\(\);[\s\S]*?return\s+Ok\(None\);[\s\S]*?handle_resize_event\(&event,\s*self\.state\)[\s\S]*?return\s+Ok\(None\);[\s\S]*?matches!\(event,\s*Event::Mouse\(_\)\)[\s\S]*?flush_pending_insert_escape_before_non_key\([\s\S]*?match\s+handle_mouse_event\([\s\S]*?MouseFlow::Handled\s*=>\s*\{\s*crate::surfaces::schedule::request_records\(self\.state,\s*self\.action_tx\);\s*self\.vim_state\.cancel_pending_command\(\);\s*return\s+Ok\(None\);[\s\S]*?MouseFlow::SyntheticEnter\s*=>\s*\{\s*self\.vim_state\.cancel_pending_command\(\);\s*let\s+key\s*=\s*KeyEvent::new\(KeyCode::Enter,\s*KeyModifiers::NONE\);\s*let\s+event\s*=\s*Event::Key\(key\);\s*return\s+self\.route_status_key\(&event,\s*&key,\s*&mut\s+clear_terminal\);[\s\S]*?let\s+Event::Key\(key\)\s*=\s*&event\s+else[\s\S]*?match\s+handle_key_event_preflight\([\s\S]*?KeyEventFlow::Continue\s*=>\s*return\s+Ok\(None\),\s*KeyEventFlow::Exit\(code\)\s*=>\s*return\s+Ok\(Some\(code\)\),\s*KeyEventFlow::Unhandled\s*=>\s*\{\}[\s\S]*?self\.route_status_key\(&event,\s*key,\s*&mut\s+clear_terminal\)[\s\S]*?fn\s+route_status_key\s*\([\s\S]*?match\s+handle_status_key\([\s\S]*?StatusKeyFlow::Continue\s*=>\s*Ok\(None\),\s*StatusKeyFlow::Exit\(code\)\s*=>\s*Ok\(Some\(code\)\),[\s\S]*?#\[cfg\(test\)\]\s*mod\s+tests/,
       ],
     ]),
   ],
@@ -1147,6 +1147,7 @@ const BASELINE_DIRECT_TUI_MUTATION_SITES = new Map([
   ["crates/orca-tui/src/console/preview.rs:resume_selected:user_action.route", 3],
   ["crates/orca-tui/src/input_event_actions.rs:handle_mouse_event:user_action.route", 1],
   ["crates/orca-tui/src/command_surface_actions.rs:dispatch_surface_action:user_action.route", 1],
+  ["crates/orca-tui/src/surfaces/schedule.rs:request_records:user_action.route", 1],
   ["crates/orca-tui/src/rewind_actions.rs:handle_rewind_key:user_action.route", 1],
   ["crates/orca-tui/src/surfaces/rewind.rs:request_preview:user_action.route", 1],
   ["crates/orca-tui/src/surfaces/rewind.rs:request_list_when_idle:user_action.route", 1],
@@ -2020,11 +2021,11 @@ function invariantRegistry() {
       },
     ],
     [
-      "closed_inventory.current_tui_user_actions has exactly 63 unique variants matching UserAction at baseline",
+      "closed_inventory.current_tui_user_actions has exactly 64 unique variants matching UserAction at baseline",
         (manifest) => {
         assertCondition(
-          manifest.closed_inventory.current_tui_user_actions.length === 63,
-          "current_tui_user_actions must contain 63 variants",
+          manifest.closed_inventory.current_tui_user_actions.length === 64,
+          "current_tui_user_actions must contain 64 variants",
         );
         assertUnique(
           manifest.closed_inventory.current_tui_user_actions,

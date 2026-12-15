@@ -823,6 +823,12 @@ pub(crate) fn hosted_tui_controller_loop(
                     command,
                 ));
             }
+            Ok(UserAction::ReadSchedule(request)) => {
+                let _ = event_tx.send(crate::action_dispatcher::read_schedule(
+                    thread.as_ref(),
+                    request,
+                ));
+            }
             Ok(UserAction::SubmitQueued {
                 id,
                 prompt,

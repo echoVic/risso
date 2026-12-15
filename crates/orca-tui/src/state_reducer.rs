@@ -685,6 +685,9 @@ impl AppState {
                 self.refresh_agent_display_tasks();
                 crate::surfaces::schedule::update_selection(self, None, Some(previous.as_ref()));
             }
+            TuiEvent::ScheduleRead { request, result } => {
+                crate::surfaces::schedule::apply_read(self, request, result);
+            }
             TuiEvent::AlarmLimitReached => {}
             TuiEvent::ChildQueueUpdated {
                 thread_id,

@@ -376,7 +376,14 @@ pub(crate) fn handle_runtime_event(
     if let TuiEvent::SideConversationToggleRejected { message, .. } = &tui_event {
         crate::console::review::reject_side_comment(state, message);
     }
+    let schedules_updated = matches!(
+        tui_event,
+        TuiEvent::SchedulesUpdated(_) | TuiEvent::AlarmsUpdated(_)
+    );
     state.update(tui_event);
+    if schedules_updated {
+        crate::surfaces::schedule::request_records(state, action_tx);
+    }
     if let Some(previous) = previous_thread {
         state.side_draft_projection = state
             .surface_session

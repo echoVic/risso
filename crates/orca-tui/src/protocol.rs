@@ -751,6 +751,10 @@ pub enum TuiEvent {
     AlarmControlRejected(String),
     ScheduleCommandDone(String),
     ScheduleCommandRejected(String),
+    ScheduleRead {
+        request: ScheduleReadRequest,
+        result: Result<ScheduleReadResult, String>,
+    },
     CommandAccepted(OptimisticCommand),
     CommandRefused {
         text: String,
@@ -1071,6 +1075,36 @@ pub enum ScheduleCommand {
     RunNow { id: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleReadRequest {
+    pub(crate) token: u64,
+    pub(crate) attachment: Option<SessionAttachmentId>,
+    pub(crate) owner: Option<String>,
+    pub(crate) task_id: String,
+    pub(crate) kind: ScheduleReadKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScheduleReadKind {
+    Size,
+    Page { before: Option<String> },
+}
+
+#[derive(Debug, Clone)]
+pub struct ScheduleRunRow {
+    pub(crate) record: orca_runtime::schedules::RunRecord,
+    pub(crate) conversation_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ScheduleReadResult {
+    Size(orca_runtime::schedules::RecordsSize),
+    Page {
+        rows: Vec<ScheduleRunRow>,
+        size: Option<orca_runtime::schedules::RecordsSize>,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub enum UserAction {
     OpenToolImages {
@@ -1151,6 +1185,8 @@ pub enum UserAction {
     ),
     AlarmControl(orca_runtime::runtime_host::AlarmControl),
     ScheduleCommand(ScheduleCommand),
+    #[doc(hidden)]
+    ReadSchedule(ScheduleReadRequest),
     SubmitQueued {
         target: SubmissionTarget,
         id: u64,

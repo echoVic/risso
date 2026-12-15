@@ -70,6 +70,11 @@ impl SurfaceGeometry {
     pub(crate) fn has_detail(&self) -> bool {
         !self.detail.is_empty()
     }
+
+    #[cfg(test)]
+    pub(crate) fn detail_contains(&self, position: Position) -> bool {
+        self.detail.contains(position)
+    }
 }
 
 fn full_list_height(items: &[SurfaceItem], compact: bool) -> usize {
@@ -168,7 +173,10 @@ pub(crate) fn can_open_narrow_detail(
     view: &SurfaceView,
     surface: &CommandSurface,
 ) -> bool {
-    narrow_detail_placement(width, external, surface.kind)
+    !matches!(
+        surface.data,
+        crate::command_surface::SurfaceData::ScheduleRuns(_)
+    ) && narrow_detail_placement(width, external, surface.kind)
         && surface.form.is_none()
         && has_selected_detail(view, surface)
 }
@@ -264,7 +272,15 @@ pub(crate) fn surface_height(
 ) -> u16 {
     let hints = chrome::wrap_hint_sentences(width, &hint_texts(view)).len();
     let list_height = full_list_height(&view.items, surface.kind == SurfaceKind::Schedule).max(1);
-    let narrow = narrow_detail_placement(width, false, surface.kind);
+    let runs = matches!(
+        surface.data,
+        crate::command_surface::SurfaceData::ScheduleRuns(_)
+    );
+    let narrow = if runs {
+        width < DETAIL_MIN_WIDTH
+    } else {
+        narrow_detail_placement(width, false, surface.kind)
+    };
     let detail_width = if scheduled_task_detail(view, surface) {
         width
     } else if narrow {
@@ -296,6 +312,8 @@ pub(crate) fn surface_height(
             }
     } else if preview_replaces_list(width, false, view, surface) {
         detail_rows
+    } else if runs && narrow {
+        list_height + detail_rows
     } else if !narrow {
         list_height.max(detail_rows)
     } else {
@@ -332,6 +350,10 @@ pub(crate) fn surface_geometry(
         area.width,
         notice.y.saturating_sub(area.y + header_rows),
     );
+    let runs = matches!(
+        surface.data,
+        crate::command_surface::SurfaceData::ScheduleRuns(_)
+    );
     let (list, detail) = if surface.form.is_some() {
         (Rect::default(), detail_area.unwrap_or_default())
     } else if let Some(detail) = detail_area {
@@ -345,7 +367,20 @@ pub(crate) fn surface_geometry(
         )
     } else if preview_replaces_list(area.width, detail_area.is_some(), view, surface) {
         (Rect::default(), content)
-    } else if !narrow_detail_placement(area.width, false, surface.kind)
+    } else if runs && area.width < DETAIL_MIN_WIDTH && has_selected_detail(view, surface) {
+        let detail_height =
+            (content.height * 2 / 3).min(detail_row_count(view, surface, content.width) as u16);
+        let list_height = content.height - detail_height;
+        (
+            Rect::new(content.x, content.y, content.width, list_height),
+            Rect::new(
+                content.x,
+                content.y + list_height,
+                content.width,
+                detail_height,
+            ),
+        )
+    } else if (runs || !narrow_detail_placement(area.width, false, surface.kind))
         && has_selected_detail(view, surface)
     {
         let split = (u32::from(content.width) * 55 / 100) as u16;

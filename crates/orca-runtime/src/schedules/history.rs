@@ -66,6 +66,10 @@ impl ScheduleStore {
         Ok(size)
     }
 
+    pub fn run_conversation_bytes(session: &str) -> Result<Option<u64>, ScheduleError> {
+        Ok(conversation_bytes(session)?)
+    }
+
     pub fn clear_history(&self, id: &str) -> Result<Cleared, ScheduleError> {
         let clear = self.prepare_history_clear(id)?;
         self.finish_history_clear(clear)
