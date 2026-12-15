@@ -762,24 +762,29 @@ filter that lists deleted tasks' history is dropped for now.
 **B2. Noticing a wake.** The schedule pass runs every 50 ms while a TUI is
 attached. When, between two passes, the wall clock moved more than 60
 seconds further than the monotonic clock, the machine is taken to have
-slept; a jump of the system time forward is treated the same (S20). The
-plan's first task finds whether the monotonic clock stands still during
-sleep on macOS, Linux and Windows; on a platform where it does not, a wake
-is noticed instead by two passes more than 60 seconds apart on both clocks.
+slept; a jump of the system time forward is treated the same (S20). A
+wake is also noticed when two passes are more than 60 seconds apart on both
+clocks. Both rules hold on every platform, so none needs a probe of its own:
+the second covers a monotonic clock that runs through sleep. (Settled while
+planning, the plan's C2.)
 
 **B3. A run under way at a wake is stopped**, and recorded `interrupted`
 with the reason `The machine slept for N min` (or `The system time jumped
-forward N min`). `interrupted` is not a failure, as before. The owner was
+forward N min`; on Windows, where the two cannot be told apart,
+`The machine slept or the system time jumped forward N min`; the plan's C3).
+`interrupted` is not a failure, as before. The owner was
 offered three answers: count only waking time and let the run go on; count
 the wall clock and fail the run; stop it as interrupted and make up one.
 They chose the third: a sleep is treated like the TUI being away, and the
 make-up run starts with a fresh context instead of one from before the
 sleep.
 
-**B4. Making up after a wake.** In the same pass, the runs B3 stopped are
-settled before due tasks are taken, so each task whose due time passed
-during the sleep, the stopped one included, runs once, marked as making up
-a missed run. The occurrences inside the sleep are not each recorded
+**B4. Making up after a wake.** The runs B3 stopped are settled before
+their tasks are taken again, and nothing is recorded `skipped` for them
+while their ends are on the way, so each task whose due time passed during
+the sleep, the stopped one included, runs once, marked as making up a missed
+run. (A stopped run's end reaches the actor from its worker a few passes
+later; the plan's C5 says how the passes wait for it.) The occurrences inside the sleep are not each recorded
 `skipped`. A run's time limit still counts waking time; as no run outlives
 a sleep, the row's running time and the limit agree. What this replaces,
 seen in a real terminal on 2026-12-04: the limit's monotonic clock stood
