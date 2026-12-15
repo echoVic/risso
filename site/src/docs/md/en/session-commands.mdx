@@ -91,3 +91,9 @@ Age and quota policies consider archived sessions for deletion, oldest first,
 and account for their image assets. Active sessions and archived sessions
 held by a runtime owner are protected. A quota is a cleanup target, not a
 write or resume gate; the report says whether it could be satisfied.
+
+The conversations of recurring tasks' runs are kept unless you add
+`--include-scheduled-runs`. With it, a run's conversation is a candidate under
+the same age and quota policy, whether or not it was archived. A run under way
+is protected, and nothing is removed without `--apply`. A run whose
+conversation was removed keeps its line in the task's history.

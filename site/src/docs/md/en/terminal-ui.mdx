@@ -299,7 +299,8 @@ its shell commands have no network access. A `full-auto` run has full access,
 which the card calls out. Each run starts a fresh agent with the task's prompt
 and without inheriting the main conversation's history. The agent cannot ask
 for input or approval. An operation that needs approval ends the run as failed.
-A run cannot start a command with `lifetime: "workspace"`.
+A run cannot start a command with `lifetime: "workspace"`, and anything it
+starts in the background is stopped when the run ends.
 When there is a report, it appears as a note in the main conversation. The main
 agent reads it with its next request, and the note itself starts no turn.
 
@@ -310,9 +311,27 @@ and the console's Overview. You can open its conversation, send it a message,
 or stop it like any other agent. By default, a task pauses after three failed
 runs in a row, and Risso stops any run that reaches 30 minutes.
 
+A task's detail ends with `Records: <n> runs · <size>`, the size of its
+history and its runs' conversations. Press `Enter` on a task to list its runs,
+newest first, twenty at a time; the next twenty load when the selection reaches
+the end. The selected run's detail shows its due, start, and end times, its
+outcome and reason, duration, tokens, and cost, whether it made up a missed
+run, how many background commands were stopped when it ended, and the size of
+its conversation. Press `Enter` on a run to open its conversation and `Esc` to
+come back. A run under way can be written to as in `/agents`; an ended run's
+conversation is read-only.
+
+On the runs page, `Ctrl+D` clears the task's history after you confirm. It
+removes the run records and their conversations, keeps a run under way and any
+report not yet delivered, and leaves the task, its notes, and its state as
+they were.
+
 Tasks run only while their conversation is open in the terminal UI. Reopening
-the conversation makes up at most one missed run per active task. Switching
-conversations or quitting stops runs under way. Recurring tasks are unavailable
+the conversation makes up at most one missed run per active task. If the
+computer sleeps, a run under way is stopped as interrupted when it wakes, with
+the reason `The machine slept for N min`, and each task whose time came during
+the sleep runs once to make up for it. A run's time limit counts only waking
+time. Switching conversations or quitting stops runs under way. Recurring tasks are unavailable
 in `risso exec`, the app server, ACP, and the daemon.
 
 ## Plan mode
