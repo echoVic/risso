@@ -758,9 +758,16 @@ impl ScheduleStore {
     pub(crate) fn settle_run<Tz: TimeZone>(
         &self,
         run_id: &str,
-        end: RunEnd,
+        mut end: RunEnd,
         tz: &Tz,
     ) -> Result<(Task, RunRecord), ScheduleError> {
+        if end.outcome == Outcome::Failed
+            && let Some(reason) = end.reason.as_deref()
+            && let Some(index_failure) = reason.strip_prefix("The run could not start: ")
+            && index_failure.starts_with(crate::tasks::TASK_INDEX_WRITE_FAILURE_PREFIX)
+        {
+            end.reason = Some(index_failure.to_owned());
+        }
         self.change(|snapshot, files| {
             let task = snapshot
                 .tasks

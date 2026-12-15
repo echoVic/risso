@@ -64,6 +64,10 @@ static TYPED_PROVIDER_OUTCOME_WRITE_FAILURES: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, usize>>,
 > = std::sync::OnceLock::new();
 
+#[cfg(test)]
+static TASK_INDEX_WRITE_FAILURES: std::sync::OnceLock<Mutex<HashSet<String>>> =
+    std::sync::OnceLock::new();
+
 pub(crate) const TASK_LEASE_DURATION_MS: i64 = 30_000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1848,6 +1852,15 @@ enum PersistedProviderError {
 }
 
 impl TaskRegistry {
+    #[cfg(test)]
+    pub(crate) fn inject_task_index_write_failure(session_id: &str) {
+        TASK_INDEX_WRITE_FAILURES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned());
+    }
+
     /// Injects `count` typed-provider-outcome persistence failures for
     /// `session_id` only, so parallel tests never consume each other's
     /// injection budget.
@@ -6617,16 +6630,36 @@ impl TaskPersistence {
         let _session_lock = ExclusiveFileLock::acquire(&self.session_lock_path(&session_id))
             .map_err(io::Error::other)?;
         let (mut records, _) = self.read_session_records(&session_id)?;
-        records.insert(record.id.clone(), record.clone());
+        let admitting_scheduled_run =
+            !already_indexed && record.is_scheduled_run() && record.status == TaskStatus::Running;
+        let mut saved = record.clone();
+        if admitting_scheduled_run {
+            // A scheduled child holds capacity only after its index entry exists.
+            // A failed index write can leave this terminal record on disk safely.
+            saved.status = TaskStatus::Failed;
+            saved.completed_at_ms = saved.started_at_ms;
+        }
+        records.insert(record.id.clone(), saved);
         self.write_session_records_unlocked(&session_id, &records)?;
         if already_indexed {
             return Ok(());
         }
-        let _index_lock =
-            ExclusiveFileLock::acquire(&self.index_lock_path()).map_err(io::Error::other)?;
-        let mut index = self.load_index()?;
-        index.insert(record.id.clone(), session_id);
-        self.write_index(&index)
+        let index_result = (|| {
+            let _index_lock =
+                ExclusiveFileLock::acquire(&self.index_lock_path()).map_err(io::Error::other)?;
+            let mut index = self.load_index()?;
+            index.insert(record.id.clone(), session_id.clone());
+            self.write_index(&index)
+        })();
+        if admitting_scheduled_run {
+            index_result.map_err(|error| {
+                io::Error::other(format!("{TASK_INDEX_WRITE_FAILURE_PREFIX}{error}"))
+            })?;
+            records.insert(record.id.clone(), record.clone());
+            self.write_session_records_unlocked(&session_id, &records)
+        } else {
+            index_result
+        }
     }
 
     fn mutate_current_task<R, F>(
@@ -6828,6 +6861,15 @@ impl TaskPersistence {
     }
 
     fn write_index(&self, index: &HashMap<String, String>) -> io::Result<()> {
+        #[cfg(test)]
+        if TASK_INDEX_WRITE_FAILURES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .remove(&self.session_id)
+        {
+            return Err(io::Error::other("injected task index write failure"));
+        }
         write_json_pretty(&self.index_path(), index)
     }
 
@@ -7091,6 +7133,7 @@ impl PersistedTaskRecord {
 }
 
 pub(crate) const SCHEDULED_RUN_REFUSAL: &str = "This is a run of a recurring task. It takes no messages from this conversation; change the task with the schedule tool.";
+pub(crate) const TASK_INDEX_WRITE_FAILURE_PREFIX: &str = "could not write the task index: ";
 const SCHEDULED_TASK_PREFIX: &str = "task-scheduled-";
 
 impl TaskRecord {
