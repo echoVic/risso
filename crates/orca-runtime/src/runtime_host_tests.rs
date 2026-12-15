@@ -19577,7 +19577,6 @@ fn scheduled_task_index_write_failure_settles_and_releases_the_slot() {
         };
         attach(&thread);
         let registry = thread.task_registry();
-        let scope = registry.execution_scope(&limits);
         TaskRegistry::inject_task_index_write_failure(&session);
 
         let RunNowOutcome::Failed { run_id, reason } = thread.schedule_run_now(&first.id).unwrap()
@@ -19587,7 +19586,11 @@ fn scheduled_task_index_write_failure_settles_and_releases_the_slot() {
         let failed = store.runs(&first.id, 1).unwrap().remove(0);
         assert_eq!((failed.run_id, failed.outcome), (run_id, Outcome::Failed));
         assert_eq!(
-            (failed.reason.as_deref(), reason.as_str(), scope.running()),
+            (
+                failed.reason.as_deref(),
+                reason.as_str(),
+                registry.execution_scope(&limits).running(),
+            ),
             (Some(REASON), REASON, 0),
         );
         assert!(store.view().live.is_empty());
@@ -19622,7 +19625,6 @@ fn scheduled_task_index_write_failure_settles_and_releases_the_slot() {
         assert_eq!(runs[0].due_at_ms, second.next_due_at_ms.unwrap());
         thread.shutdown().unwrap();
         host.shutdown().unwrap();
-        drop(scope);
         drop(registry);
         drop(thread);
 
