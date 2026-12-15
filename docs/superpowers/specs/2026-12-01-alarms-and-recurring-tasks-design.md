@@ -6,9 +6,12 @@
   same day after the stage 1 research: see "Amendments after the stage 1
   research", which wins over the earlier text where they differ. A13 was
   added on 2026-12-02 after the console merged, and A14 the same day after
-  stage 1's probes
+  stage 1's probes. Stage 3 was re-scoped with the owner on 2026-12-15: see
+  "Stage 3, decided with the owner (2026-12-15)", which wins over the text
+  above it
 - Baseline: `main` at `38cfcd2e` (v0.5.30)
-- Depends on: PR #208 (the console) for stage 3's edit form only
+- Depends on: PR #208 (the console) for the edit form, which moved to step 4
+  of "Where this sits" on 2026-12-15
 - Evidence: two read-only readings of the code at the baseline (what exists
   for a personal agent to build on; which mechanisms a scheduler can reuse),
   and readings of the scheduling documentation of OpenClaw, Hermes Agent,
@@ -421,10 +424,12 @@ Each stage ships alone.
    `schedule` tool and the confirmation card, a run's mode and tools, notes,
    outcomes, the report item, history, missed runs, the pause after
    failures. `/schedule` lists tasks with pause, resume, run now and delete.
-3. **The whole `/schedule` page.** The edit form (after PR #208 merges),
-   paging through history, opening a run's conversation, clearing history,
-   disk use, notifications, `orca storage --include-scheduled-runs`, and the
-   documentation.
+3. **The machine's sleep, a task's records, cleanup.** As decided on
+   2026-12-15 (B1–B12 below): a wake stops runs under way and makes up one,
+   a run's background commands end with it, the runs page with history,
+   opening a run's conversation, disk use and clearing history,
+   `risso storage --include-scheduled-runs`, the leftovers of v0.5.34, and
+   the documentation. The edit form and notifications moved to step 4.
 
 ### Run record (stage 1)
 
@@ -736,6 +741,119 @@ conversations of runs are left out of `orca storage` deletion as soon as
 stage 2 writes them; the flag that includes them stays in stage 3. Deleting
 the conversation that owns a task does not delete the task's notes or
 history.
+
+## Stage 3, decided with the owner (2026-12-15)
+
+Stage 2 shipped in v0.5.34. On 2026-12-15 the owner re-scoped stage 3 in
+conversation, question by question; B3, B5 and B6–B10 are the owner's
+choices among options put to them, B11 is the controller's ruling on what a
+person does not see. Where this section and the text above differ, this
+section wins. Stage 3 ships in v0.6.2 together with a change to the welcome
+screen that is not part of this design.
+
+**B1. What stage 3 holds.** The machine's sleep (B2–B4); a run's background
+commands (B5); a task's records in `/schedule` (B6–B9);
+`risso storage --include-scheduled-runs` (B10); the leftovers of v0.5.34
+(B11); compatibility (B12); the documentation. The edit form, editing notes
+in `/schedule` and the notifications move to step 4 of "Where this sits"
+(an inbox of requests with notifications), whose interface they share. A
+filter that lists deleted tasks' history is dropped for now.
+
+**B2. Noticing a wake.** The schedule pass runs every 50 ms while a TUI is
+attached. When, between two passes, the wall clock moved more than 60
+seconds further than the monotonic clock, the machine is taken to have
+slept; a jump of the system time forward is treated the same (S20). The
+plan's first task finds whether the monotonic clock stands still during
+sleep on macOS, Linux and Windows; on a platform where it does not, a wake
+is noticed instead by two passes more than 60 seconds apart on both clocks.
+
+**B3. A run under way at a wake is stopped**, and recorded `interrupted`
+with the reason `The machine slept for N min` (or `The system time jumped
+forward N min`). `interrupted` is not a failure, as before. The owner was
+offered three answers: count only waking time and let the run go on; count
+the wall clock and fail the run; stop it as interrupted and make up one.
+They chose the third: a sleep is treated like the TUI being away, and the
+make-up run starts with a fresh context instead of one from before the
+sleep.
+
+**B4. Making up after a wake.** In the same pass, the runs B3 stopped are
+settled before due tasks are taken, so each task whose due time passed
+during the sleep, the stopped one included, runs once, marked as making up
+a missed run. The occurrences inside the sleep are not each recorded
+`skipped`. A run's time limit still counts waking time; as no run outlives
+a sleep, the row's running time and the limit agree. What this replaces,
+seen in a real terminal on 2026-12-04: the limit's monotonic clock stood
+still through a sleep of about 30 minutes while the row counted the wall
+clock (`27 min` against a limit of 5), and the run was still in flight when
+due tasks were taken, so occurrences were recorded `skipped`.
+
+**B5. A run's background commands end with it.** When a run ends, whatever
+its outcome, every command it started that is still running (a `bash` with
+the task lifetime that yielded, and any other background task the run's
+agent owns) is stopped. The standing instructions gain one sentence:
+anything you start in the background is stopped when you end, so wait for
+what you need. The run's record counts the commands stopped. The owner chose
+this over keeping them until the task's next run (stage 2's behaviour,
+through S23), which nothing was designed to rely on. S84 (a run cannot ask
+for `lifetime: "workspace"`) stands.
+
+**B6. Records in a task's detail.** The detail ends with
+`Records: <n> runs · <size>`: the size of the task's history file and its
+runs' conversations, compressed or not.
+
+**B7. The runs page.** Enter on a task opens its runs. The heading is
+`<name> · <n> runs · <size>`. Runs are listed newest first, one row each:
+the due time as `/schedule` writes times, the outcome and the duration,
+then ` · made up` when the run made up a missed one, and the reason for
+`failed`, `skipped` and `interrupted`. Twenty rows come at a time; the next
+twenty load when the selection reaches the end. The selected run's detail
+is shown beside the list (below it in a narrow pane): due, start, end,
+outcome, reason, duration, tokens and cost, whether it made up a missed
+run, the background commands B5 stopped, and the size of its conversation.
+Esc returns to the task list.
+
+**B8. Opening a run's conversation.** Enter on a run opens its conversation
+in the view the Agents panel uses for an agent's conversation, and Esc
+returns. The main conversation is not left. A run that has ended is
+read-only; a run under way opens as it does from `/agents`, where it can be
+written to. A conversation `risso storage` removed (B10) shows one line
+that says so.
+
+**B9. Clearing a task's history.** `Ctrl+D` on the runs page asks
+`Clear the history of <name>?` and says what goes:
+`<n> run records and <m> conversations, <size>. This cannot be undone.`
+Enter clears. A run under way is kept. The task, its notes, its state and
+its count of failures in a row are unchanged. It is still the only action
+that removes run records.
+
+**B10. `risso storage --include-scheduled-runs`.** With the flag, runs'
+conversations are candidates under the same `--max-bytes` and
+`--older-than-days` policy as other archived conversations, and are removed
+only with `--apply`. Without it nothing changes, except that the line which
+says how many were kept names the flag. A run whose conversation was
+removed keeps its history line.
+
+**B11. The leftovers of v0.5.34 (the controller's ruling).**
+
+- A thread's `shutdown()` answers only after its owner lease is released.
+  Today the answer comes first, so an archive or compression right after a
+  shutdown can meet `LockContended`. If anything is written after the
+  answer, the plan stops for a ruling.
+- When the task index cannot be written after a run's record was, the run
+  is settled `failed` at once, with a reason that names the write, and its
+  slot is freed; today it counts against the task's one run at a time until
+  Risso restarts.
+- The tests seen to fail under load during stage 2 (listed in the plan) are
+  each fixed at their cause: they wait for a state they can observe, not
+  for a longer timeout.
+- `run now` moves an interval task's next run to one interval after the
+  manual run. That is the design ("counted from the start of the last") and
+  is not changed.
+
+**B12. Compatibility.** Whatever stage 3 adds to run records or saved state
+is read without harm by 0.5.34 to 0.6.1: ignored as an unknown field, or in
+a record they skip. The plan proves it with the released binaries before
+the merge, as stage 2 did.
 
 ## Facts the plan must confirm first
 
