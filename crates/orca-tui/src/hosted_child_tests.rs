@@ -1079,7 +1079,7 @@ fn check_conversation_stop(main_idle: bool) {
     visit.state.agent_dock_selected_task_id = sibling.map(|row| row.id.clone());
     let (accepted, source) = crossbeam_channel::unbounded();
     let (send, events) = crossbeam_channel::unbounded();
-    let (mut dispatcher, commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
+    let (mut dispatcher, _commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
         source,
         send,
         visit.control.clone(),
@@ -1095,22 +1095,15 @@ fn check_conversation_stop(main_idle: bool) {
     assert!(matches!(&stop, UserAction::StopTask { .. }), "{stop:?}");
     assert!(key_rx.try_recv().is_err());
     accepted.send(stop).unwrap();
-    accepted
-        .send(UserAction::OpenToolImages {
-            call_id: "barrier".into(),
-        })
-        .unwrap();
-    assert!(matches!(
-        commands
-            .recv_timeout(super::Duration::from_secs(5))
-            .unwrap(),
-        UserAction::OpenToolImages { .. }
-    ));
-    assert!(
-        events.try_iter().any(
-            |event| matches!(event, TuiEvent::Notice(line) if line.starts_with("Stopping "))
-        )
-    );
+    let deadline = std::time::Instant::now() + super::Duration::from_secs(30);
+    loop {
+        match events.recv_deadline(deadline).expect("stop notice") {
+            TuiEvent::Notice(line) if line.starts_with("Stopping ") => break,
+            TuiEvent::Error(message) | TuiEvent::OperationRejected(message)
+            | TuiEvent::CommandRefused { text: message, .. } => panic!("stop failed: {message}"),
+            _ => {}
+        }
+    }
 
     let closed = wait_for_queue(&child, |snapshot| snapshot.closed.is_some());
     assert_eq!(

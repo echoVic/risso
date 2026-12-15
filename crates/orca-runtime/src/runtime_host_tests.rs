@@ -13358,17 +13358,15 @@ fn a_kept_agent_stops_while_main_is_idle() {
     test.assert_child_inputs(&["hold"]);
 
     let session_id = test.main.session_id().unwrap().to_owned();
-    let saved: serde_json::Value = serde_json::from_slice(
-        &fs::read(
-            orca_core::home::orca_home()
-                .unwrap()
-                .join("task-sessions")
-                .join(&session_id)
-                .join("tasks.json"),
-        )
-        .unwrap(),
-    )
-    .unwrap();
+    let task_session = orca_core::home::orca_home()
+        .unwrap()
+        .join("task-sessions")
+        .join(&session_id);
+    let saved: serde_json::Value = {
+        let _records = orca_platform::fs::ExclusiveFileLock::acquire(&task_session.join("tasks.lock"))
+            .expect("wait for the saved task records");
+        serde_json::from_slice(&fs::read(task_session.join("tasks.json")).unwrap()).unwrap()
+    };
     let saved_child = &saved[test.agent.task_id.as_str()];
     assert_eq!(saved_child["status"], "stopped");
     assert_eq!(
