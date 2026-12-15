@@ -567,17 +567,19 @@ pub(crate) mod tests {
         assert_eq!(request.task_id, task.id);
         assert_eq!(request.kind, ScheduleReadKind::Size);
         state.command_surface = Some(surface);
-        for (runs, expected) in [
-            (3, "Records:   3 runs · 2.1 KiB"),
-            (1, "Records:   1 run · 2.1 KiB"),
-            (0, "Records:   0 runs · 2.1 KiB"),
+        for (runs, journal_bytes, conversation_bytes, expected) in [
+            (3, 1024, 1126, "Records:   3 runs · 2.1 KiB"),
+            (1, 1024, 1126, "Records:   1 run · 2.1 KiB"),
+            (0, 2150, 0, "Records:   0 runs · 2.1 KiB"),
+            (0, 312, 0, "Records:   0 runs · 312 B"),
+            (2, 1024, 1_483_264, "Records:   2 runs · 1.4 MiB"),
         ] {
             state.update(TuiEvent::ScheduleRead {
                 request: request.clone(),
                 result: Ok(ScheduleReadResult::Size(RecordsSize {
                     runs,
-                    journal_bytes: if runs == 0 { 2150 } else { 1024 },
-                    conversation_bytes: if runs == 0 { 0 } else { 1126 },
+                    journal_bytes,
+                    conversation_bytes,
                     conversations: runs.min(2),
                 })),
             });
@@ -626,7 +628,7 @@ pub(crate) mod tests {
                         "task_revision": 1, "background_stopped": if index == 19 { 2 } else { 0 },
                     }))
                     .unwrap(),
-                    conversation_bytes: None,
+                    conversation_bytes: (index == 18).then_some(1_484_288),
                 }
             })
             .collect();
@@ -636,14 +638,14 @@ pub(crate) mod tests {
                 rows,
                 size: Some(RecordsSize {
                     runs: 45,
-                    journal_bytes: 2150,
+                    journal_bytes: 1_288_490_189,
                     ..Default::default()
                 }),
             }),
         });
         let surface = state.command_surface.as_ref().unwrap();
         let view = view(&state, surface);
-        assert_eq!(view.title, "Commit digest · 45 runs · 2.1 KiB");
+        assert_eq!(view.title, "Commit digest · 45 runs · 1.2 GiB");
         assert_eq!(view.items.len(), 20);
         assert_eq!(
             view.items[0].title,
@@ -689,6 +691,10 @@ pub(crate) mod tests {
         let second = detail_text(&state);
         assert!(second.contains("Made up: Yes"), "{second}");
         assert!(!second.contains("Background commands"), "{second}");
+        assert!(
+            second.lines().any(|line| line == "Conversation: 1.4 MiB"),
+            "{second}"
+        );
         key(&mut state, KeyCode::Down);
         let third = detail_text(&state);
         let usage = [&second, &third].map(|detail| {
@@ -718,8 +724,8 @@ pub(crate) mod tests {
             }
         );
         for (runs, expected) in [
-            (1, "Commit digest · 1 run · 2.1 KiB"),
-            (0, "Commit digest · 0 runs · 2.1 KiB"),
+            (1, "Commit digest · 1 run · 1.2 GiB"),
+            (0, "Commit digest · 0 runs · 1.2 GiB"),
         ] {
             let surface = state.command_surface.as_mut().unwrap();
             let SurfaceData::ScheduleRuns(page) = &mut surface.data else {
@@ -779,12 +785,12 @@ pub(crate) mod tests {
             (
                 true,
                 RecordsSize {
-                    journal_bytes: 2150,
+                    journal_bytes: 1 << 30,
                     conversation_bytes: 0,
                     conversations: 0,
                     ..preview
                 },
-                "2 run records and 0 conversations, 2.1 KiB. This cannot be undone.",
+                "2 run records and 0 conversations, 1.0 GiB. This cannot be undone.",
             ),
         ] {
             key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
@@ -1385,7 +1391,17 @@ fn task_command(
 }
 
 fn shown_size(bytes: u64) -> String {
-    orca_runtime::script::shown_size(usize::try_from(bytes).unwrap_or(usize::MAX))
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+
+    let (divisor, unit) = match bytes {
+        ..KIB => return format!("{bytes} B"),
+        KIB..MIB => (KIB, "KiB"),
+        MIB..GIB => (MIB, "MiB"),
+        _ => (GIB, "GiB"),
+    };
+    format!("{:.1} {unit}", bytes as f64 / divisor as f64)
 }
 
 fn counted(count: usize, noun: &str) -> String {
