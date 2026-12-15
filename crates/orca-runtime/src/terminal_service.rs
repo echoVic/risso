@@ -397,16 +397,33 @@ impl TerminalService {
         }
     }
 
-    /// Starts one command and observes it for at most `yield_time`.
-    ///
-    /// `on_output` receives output as it is observed, before this call
-    /// returns, so a client can render progress while the command is still
-    /// running. It never changes the command.
+    #[cfg(test)]
     pub(crate) fn exec(
         &self,
         request: TerminalExecRequest<'_>,
         yield_time: Duration,
         max_output_bytes: usize,
+        should_cancel: impl Fn() -> bool,
+        on_output: &mut dyn FnMut(&str),
+    ) -> io::Result<TerminalServiceOutput> {
+        self.exec_with_start_hook(
+            request,
+            yield_time,
+            max_output_bytes,
+            None,
+            should_cancel,
+            on_output,
+        )
+    }
+
+    /// Starts one command, reports its task ID, and observes it for at most
+    /// `yield_time`. `on_output` receives output incrementally.
+    pub(crate) fn exec_with_start_hook(
+        &self,
+        request: TerminalExecRequest<'_>,
+        yield_time: Duration,
+        max_output_bytes: usize,
+        on_task_started: Option<&(dyn Fn(&str) + Send + Sync)>,
         should_cancel: impl Fn() -> bool,
         on_output: &mut dyn FnMut(&str),
     ) -> io::Result<TerminalServiceOutput> {
@@ -429,6 +446,9 @@ impl TerminalService {
             response,
         })?;
         let handle = receive_response(receiver, "terminal start")??;
+        if let Some(on_task_started) = on_task_started {
+            on_task_started(&handle.task_id);
+        }
         let output = self.poll_until_with_output(
             &handle.id,
             yield_time,

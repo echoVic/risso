@@ -531,6 +531,9 @@ impl<'a> RuntimeToolRouter<'a> {
                 // Every command tool shares one runtime-owned terminal service:
                 // the starter and the tools that observe it must reach the same
                 // supervisor.
+                let thread_store = extension_stores
+                    .map(|stores| stores.thread_store())
+                    .unwrap_or(&self.runtime.thread_extensions);
                 let terminal_service = matches!(
                     execution_request.name,
                     tool_types::ToolName::Bash
@@ -539,9 +542,6 @@ impl<'a> RuntimeToolRouter<'a> {
                         | tool_types::ToolName::TaskWait
                 )
                 .then(|| {
-                    let thread_store = extension_stores
-                        .map(|stores| stores.thread_store())
-                        .unwrap_or(&self.runtime.thread_extensions);
                     // Taken before `get_or_init`, which holds the store's lock
                     // while it starts the service.
                     let end_sink = thread_store.get::<crate::terminal_service::ShellTaskEndSink>();
@@ -556,9 +556,7 @@ impl<'a> RuntimeToolRouter<'a> {
                 // asking. It lives with the thread, like the terminal service.
                 let git_metadata_write_session =
                     (execution_request.name == tool_types::ToolName::Bash).then(|| {
-                        extension_stores
-                            .map(|stores| stores.thread_store())
-                            .unwrap_or(&self.runtime.thread_extensions)
+                        thread_store
                             .get_or_init(crate::git_write_command::GitMetadataWriteSession::default)
                     });
                 let mut invocation = RuntimeNormalToolInvocation::snapshot(
@@ -578,13 +576,18 @@ impl<'a> RuntimeToolRouter<'a> {
                 .with_owner(root_task_id);
                 invocation.prepared_patch = prepared_patch;
                 invocation.steer_handle = steer_handle.cloned();
+                if config.alarms.scheduled_run
+                    && execution_request.name == tool_types::ToolName::Bash
+                    && let Some(run) =
+                        thread_store.get::<Arc<crate::schedules::run::ScheduledRunContext>>()
+                {
+                    invocation.on_task_started = Some(Arc::new(move |id| run.note_background(id)));
+                }
                 if execution_request.name == tool_types::ToolName::TaskWait
                     && task_id.is_none()
                     && subagent_depth == 0
                 {
-                    invocation.alarms = extension_stores
-                        .map(|stores| stores.thread_store())
-                        .unwrap_or(&self.runtime.thread_extensions)
+                    invocation.alarms = thread_store
                         .get::<Arc<crate::alarms::AlarmStore>>()
                         .map(|store| Arc::clone(store.as_ref()));
                 }

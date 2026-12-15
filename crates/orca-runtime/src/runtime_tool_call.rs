@@ -51,6 +51,8 @@ pub(crate) struct RuntimeReadonlyToolInvocation {
     pub(crate) network_read: Option<Box<RuntimeNormalToolInvocation>>,
 }
 
+pub(crate) type TaskStartedHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 pub(crate) struct RuntimeNormalToolInvocation {
     pub(crate) request: ToolRequest,
     pub(crate) prepared_patch: Option<Arc<orca_tools::apply_patch::PreparedPatch>>,
@@ -65,6 +67,7 @@ pub(crate) struct RuntimeNormalToolInvocation {
     /// terminal service does not own (child agents and other task kinds).
     pub(crate) task_registry: Option<TaskRegistry>,
     pub(crate) terminal_service: Option<Arc<TerminalService>>,
+    pub(crate) on_task_started: Option<TaskStartedHook>,
     /// Whether this session lets git writes run without asking (bash only).
     pub(crate) git_metadata_write_session:
         Option<Arc<crate::git_write_command::GitMetadataWriteSession>>,
@@ -113,6 +116,7 @@ impl RuntimeNormalToolInvocation {
             shell_timeout_secs,
             task_registry: task_registry.cloned(),
             terminal_service: None,
+            on_task_started: None,
             git_metadata_write_session: None,
             owner_task_id: None,
             steer_handle: None,
@@ -137,6 +141,7 @@ impl RuntimeNormalToolInvocation {
             shell_timeout_secs: self.shell_timeout_secs,
             task_registry: self.task_registry.clone(),
             terminal_service: self.terminal_service.clone(),
+            on_task_started: self.on_task_started.clone(),
             git_metadata_write_session: self.git_metadata_write_session.clone(),
             owner_task_id: self.owner_task_id.clone(),
             steer_handle: self.steer_handle.clone(),
@@ -1299,6 +1304,7 @@ pub(crate) mod tests {
             shell_timeout_secs: 120,
             task_registry: None,
             terminal_service: None,
+            on_task_started: None,
             git_metadata_write_session: None,
             owner_task_id: None,
             steer_handle: None,

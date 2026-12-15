@@ -297,7 +297,7 @@ fn execute_bash(
     }
     let wait = yield_time(args.yield_time_ms, default_yield_time_ms);
     let max_output_bytes = max_command_output_bytes(invocation, args.max_output_tokens);
-    let mut next_output = service.exec(
+    let mut next_output = service.exec_with_start_hook(
         TerminalExecRequest {
             lifetime,
             command,
@@ -313,6 +313,7 @@ fn execute_bash(
         },
         wait,
         max_output_bytes,
+        invocation.on_task_started.as_deref(),
         || context.cancel.is_cancelled(),
         &mut |chunk: &str| {
             if let Some(handler) = context.output_handler.as_deref_mut() {

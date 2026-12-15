@@ -3585,6 +3585,340 @@ mod scheduled_runs {
             .unwrap()
     }
 
+    fn background_command() -> &'static str {
+        use orca_platform::shell::{ShellKind, ShellResolver};
+        match ShellResolver::for_current_host()
+            .resolve_from_environment()
+            .unwrap()
+            .kind()
+        {
+            ShellKind::Posix | ShellKind::GitBash => "read -r release",
+            ShellKind::PowerShell(_) => "$null = [Console]::ReadLine()",
+            ShellKind::Cmd => "set /p release=",
+        }
+    }
+
+    #[cfg(unix)]
+    fn platform_process_exists(pid: u32) -> bool {
+        std::process::Command::new("ps")
+            .args(["-p", &pid.to_string()])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    }
+
+    #[cfg(windows)]
+    fn platform_process_exists(pid: u32) -> bool {
+        let output = std::process::Command::new("tasklist.exe")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8_lossy(&output.stdout).lines().any(|line| {
+            line.split(',')
+                .nth(1)
+                .is_some_and(|field| field.trim_matches('"').parse::<u32>() == Ok(pid))
+        })
+    }
+
+    fn launch_background(
+        provider: &Provider,
+        request: super::alarm_firing::Request,
+    ) -> (super::alarm_firing::Request, String) {
+        request.call(
+            "background",
+            "bash",
+            json!({"command": background_command(), "lifetime": "task", "yield_time_ms": 10}),
+        );
+        let next = provider.next_with_timeout(DURABLE_RUN_WAIT);
+        let result: serde_json::Value = serde_json::from_str(next.last_tool())
+            .unwrap_or_else(|error| panic!("bash result: {error}: {}", next.last_tool()));
+        assert_eq!(result["state"], "running", "{result}");
+        assert_eq!(result["return_reason"], "yield_elapsed", "{result}");
+        let task_id = result["task_id"].as_str().unwrap().to_owned();
+        (next, task_id)
+    }
+
+    fn saved_run(thread: &RuntimeThreadHandle, task: &Task, run_id: &str) -> serde_json::Value {
+        let dir = orca_runtime::tasks::scheduled_task_dir(thread.session_id().unwrap(), &task.id)
+            .unwrap();
+        fs::read_to_string(dir.join("runs.jsonl"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .find(|line| line["run_id"] == run_id)
+            .expect("saved run line")
+    }
+
+    #[derive(Clone, Copy)]
+    enum BackgroundRunEnd {
+        Finish,
+        Fail,
+        TimeLimit,
+        Person,
+        Refusal,
+        Wake,
+        Leave,
+    }
+
+    fn assert_scheduled_background_stops(ending: BackgroundRunEnd) {
+        use orca_core::approval_rules::PermissionRule;
+        use orca_core::approval_types::Decision;
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config
+                .permission_rules
+                .rules
+                .push(PermissionRule::whole_tool("write_file", Decision::Prompt));
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let owner = host
+                .start_thread(config, "scheduled background commands")
+                .unwrap();
+            let store = owner.schedules().unwrap();
+            let (task, _) = task(&store);
+            let task = set_mode(&store, task, TaskMode::FullAuto);
+            let start = Instant::now();
+            let elapsed = Arc::new(AtomicI64::new(0));
+            let clock = elapsed.clone();
+            store.set_monotonic_clock(Arc::new(move || {
+                start + Duration::from_millis(clock.load(Ordering::Acquire) as u64)
+            }));
+            store.set_sleep_counting_clock(Arc::new(|| None));
+            after_pass(&owner, &store, START);
+            attach_interactive_surface(&owner);
+            run_now(&owner, &task);
+            let request = provider.next_with_timeout(AGENT_LIVENESS);
+            let has_instructions = request.has_context("Anything you start in the background is stopped when you end, so wait for what you need.");
+            let (request, task_id) = launch_background(&provider, request);
+            let registry = owner.task_registry();
+            let shell = registry.get(&task_id).unwrap();
+            let pid = shell.worker_pid.expect("shell PID");
+            assert_eq!(shell.status, TaskStatus::Running);
+            assert!(platform_process_exists(pid));
+            // Hold the provider socket open while a control or a clock stops the run.
+            let held = match ending {
+                BackgroundRunEnd::Finish => {
+                    request.finish();
+                    None
+                }
+                BackgroundRunEnd::Fail => {
+                    request.reject("provider failed after starting a command");
+                    None
+                }
+                BackgroundRunEnd::Refusal => {
+                    request.call(
+                        "refused",
+                        "write_file",
+                        json!({"path": "refused", "content": "refused"}),
+                    );
+                    None
+                }
+                BackgroundRunEnd::TimeLimit => {
+                    elapsed.store(45_000, Ordering::Release);
+                    after_pass(&owner, &store, START + 45_000);
+                    Some(request)
+                }
+                BackgroundRunEnd::Person => {
+                    let run_id = store.view().live[0].run_id.clone();
+                    owner
+                        .schedule_control(ScheduleControl::StopRun { run_id })
+                        .unwrap();
+                    Some(request)
+                }
+                BackgroundRunEnd::Wake => {
+                    owner.detach_prompt_queue_surface();
+                    after_pass(&owner, &store, START + 2 * MINUTE);
+                    Some(request)
+                }
+                BackgroundRunEnd::Leave => {
+                    owner.schedule_control(ScheduleControl::Leave).unwrap();
+                    Some(request)
+                }
+            };
+            let record = end(&store, &task, 1);
+            drop(held);
+            assert_background_stopped(&owner, &task, &record, &task_id, pid);
+            match ending {
+                BackgroundRunEnd::Finish => assert_eq!(record.outcome, Outcome::Report),
+                BackgroundRunEnd::Fail => assert!(
+                    record
+                        .reason
+                        .as_deref()
+                        .unwrap()
+                        .contains("provider failed after starting a command")
+                ),
+                BackgroundRunEnd::Refusal => assert!(
+                    record
+                        .reason
+                        .as_deref()
+                        .unwrap()
+                        .contains("The run stopped at a call that needs approval")
+                ),
+                BackgroundRunEnd::TimeLimit => assert_eq!(
+                    record.reason.as_deref(),
+                    Some("The run passed its limit of 45 seconds and was stopped.")
+                ),
+                BackgroundRunEnd::Person => {
+                    assert_eq!(record.reason.as_deref(), Some("Stopped by you"))
+                }
+                BackgroundRunEnd::Wake => assert_eq!(
+                    record.reason.as_deref(),
+                    Some("The machine slept or the system time jumped forward 2 min")
+                ),
+                BackgroundRunEnd::Leave => assert_eq!(
+                    record.reason.as_deref(),
+                    Some("The conversation was closed during the run")
+                ),
+            }
+            assert!(has_instructions);
+            host.shutdown().unwrap();
+        });
+    }
+
+    fn assert_background_stopped(
+        owner: &RuntimeThreadHandle,
+        task: &Task,
+        record: &RunRecord,
+        task_id: &str,
+        pid: u32,
+    ) {
+        assert_eq!(
+            saved_run(owner, task, &record.run_id)["background_stopped"],
+            1
+        );
+        assert_eq!(
+            owner.task_registry().get(task_id).unwrap().status,
+            TaskStatus::Stopped
+        );
+        assert!(!platform_process_exists(pid));
+    }
+
+    #[test]
+    fn scheduled_background_stops_after_success() {
+        assert_scheduled_background_stops(BackgroundRunEnd::Finish);
+    }
+
+    #[test]
+    fn scheduled_background_stops_after_provider_failure() {
+        assert_scheduled_background_stops(BackgroundRunEnd::Fail);
+    }
+
+    #[test]
+    fn scheduled_background_stops_at_time_limit() {
+        assert_scheduled_background_stops(BackgroundRunEnd::TimeLimit);
+    }
+
+    #[test]
+    fn scheduled_background_stops_on_person_stop() {
+        assert_scheduled_background_stops(BackgroundRunEnd::Person);
+    }
+
+    #[test]
+    fn scheduled_background_stops_on_refusal() {
+        assert_scheduled_background_stops(BackgroundRunEnd::Refusal);
+    }
+
+    #[test]
+    fn scheduled_background_stops_on_wake() {
+        assert_scheduled_background_stops(BackgroundRunEnd::Wake);
+    }
+
+    #[test]
+    fn scheduled_background_stops_on_leaving() {
+        assert_scheduled_background_stops(BackgroundRunEnd::Leave);
+    }
+
+    #[test]
+    fn scheduled_background_count_is_absent_when_there_is_nothing_to_stop() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let owner = host
+                .start_thread(config, "no scheduled background commands")
+                .unwrap();
+            let store = owner.schedules().unwrap();
+            let (task, _) = task(&store);
+            let task = set_mode(&store, task, TaskMode::FullAuto);
+            attach_interactive_surface(&owner);
+            run_now(&owner, &task);
+            provider.next_with_timeout(AGENT_LIVENESS).finish();
+            let record = end(&store, &task, 1);
+            assert!(
+                saved_run(&owner, &task, &record.run_id)
+                    .get("background_stopped")
+                    .is_none()
+            );
+
+            run_now(&owner, &task);
+            provider.next_with_timeout(AGENT_LIVENESS).call(
+                "completed",
+                "bash",
+                json!({"command": "exit 0", "lifetime": "task"}),
+            );
+            let next = provider.next_with_timeout(DURABLE_RUN_WAIT);
+            let result: serde_json::Value = serde_json::from_str(next.last_tool()).unwrap();
+            assert_eq!(result["state"], "completed", "{result}");
+            next.finish();
+            let record = end(&store, &task, 2);
+            assert!(
+                saved_run(&owner, &task, &record.run_id)
+                    .get("background_stopped")
+                    .is_none()
+            );
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn scheduled_background_cleanup_leaves_ordinary_agents_commands_running() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.approval_mode = ApprovalMode::FullAuto;
+            config.execution_profile = orca_core::capability::ExecutionProfile::TrustedHost;
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let owner = host
+                .start_thread(config, "ordinary background commands")
+                .unwrap();
+            let turn = owner
+                .start_turn(
+                    HostedTurnRequest::new("Start an ordinary agent"),
+                    io::sink(),
+                )
+                .unwrap();
+            provider.next().call("ordinary", "subagent", json!({
+                "description": "ordinary child", "prompt": "Start a background command", "mode": "sync"
+            }));
+            let (request, task_id) =
+                launch_background(&provider, provider.next_with_timeout(AGENT_LIVENESS));
+            let registry = owner.task_registry();
+            let pid = registry.get(&task_id).unwrap().worker_pid.unwrap();
+            request.finish();
+            provider.next_with_timeout(AGENT_LIVENESS).finish();
+            assert_eq!(
+                turn.wait_timeout(LIVENESS).unwrap().outcome(),
+                &OperationOutcome::Completed(RunStatus::Success)
+            );
+            assert_eq!(registry.get(&task_id).unwrap().status, TaskStatus::Running);
+            assert!(platform_process_exists(pid));
+            registry.request_stop(&task_id).unwrap();
+            wait_for(
+                || registry.get(&task_id).unwrap().status == TaskStatus::Stopped,
+                "ordinary background command did not stop during teardown",
+            );
+            host.shutdown().unwrap();
+        });
+    }
+
     #[test]
     fn scheduled_run_rejects_workspace_lifetime_before_starting_bash() {
         with_orca_home(|_| {
@@ -5879,6 +6213,224 @@ mod scheduled_runs {
             assert!(in_flight);
             assert!(pending_deliveries.is_empty());
             assert!(matches!(result, Err(ScheduleError::Io(_))), "{result:?}");
+        });
+    }
+
+    #[test]
+    fn wake_waits_for_the_worker_end_without_recording_overlaps() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let gate = ManualGate::new();
+            let executor = Arc::new(ScriptedExecutor::new([
+                TestBehavior::WaitForReleaseWithoutDrainingSteer {
+                    gate: gate.clone(),
+                    status: RunStatus::Cancelled,
+                },
+                TestBehavior::EmitEvent {
+                    message: "make-up finished".into(),
+                    status: RunStatus::Success,
+                },
+            ]));
+            let host = RuntimeHost::start_with_executor(executor.clone()).unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host
+                .start_thread(config(&cwd), "wake with a slow worker")
+                .unwrap();
+            let store = thread.schedules().unwrap();
+            let (task, _) = task(&store);
+            let start = Instant::now();
+            let elapsed = Arc::new(AtomicI64::new(0));
+            let clock = elapsed.clone();
+            store.set_monotonic_clock(Arc::new(move || {
+                start + Duration::from_millis(clock.load(Ordering::Acquire) as u64)
+            }));
+            store.set_sleep_counting_clock(Arc::new(|| None));
+            after_pass(&thread, &store, START);
+            attach_interactive_surface(&thread);
+            let agent_id = run_now(&thread, &task);
+            gate.wait_until_entered();
+            let wake = START + 6 * MINUTE;
+            elapsed.store(8_000, Ordering::Release);
+            after_pass(&thread, &store, wake);
+            let cancelled = thread.task_registry().is_cancelled(&agent_id);
+            let at_wake = store.runs(&task.id, 10).unwrap();
+            after_pass(&thread, &store, wake + 500);
+            let while_settling = store.runs(&task.id, 10).unwrap();
+            let live = store.view().live;
+            let calls = executor.calls.load(Ordering::Acquire);
+            gate.release();
+
+            assert!(cancelled, "the wake pass must cancel the original run");
+            assert!(at_wake.is_empty(), "{at_wake:?}");
+            assert!(while_settling.is_empty(), "{while_settling:?}");
+            assert_eq!(calls, 1);
+            assert_eq!(live.len(), 1);
+            assert_eq!(live[0].agent_task_id, agent_id);
+            assert!(end(&store, &task, 2).makes_up);
+            let records = store.runs(&task.id, 10).unwrap();
+            assert_eq!(records[1].outcome, Outcome::Interrupted);
+            assert_eq!(records[1].ended_at_ms, wake);
+            assert_eq!(records[1].duration_ms, 8_000);
+            assert_eq!(records[0].due_at_ms, wake + 500);
+            assert_eq!(executor.calls.load(Ordering::Acquire), 2);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
+    fn wake_restarts_the_interrupted_run_and_makes_up_due_work_once() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.subagents.limits.max_running = 4;
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host
+                .start_thread(config, "wake with simultaneous tasks")
+                .unwrap();
+            let store = thread.schedules().unwrap();
+            let wall = Arc::new(AtomicI64::new(START));
+            let start = Instant::now();
+            let elapsed = Arc::new(AtomicI64::new(0));
+            let set_clocks = || {
+                let wall = wall.clone();
+                let sleep = wall.clone();
+                let mono = elapsed.clone();
+                store.set_clock(Arc::new(move || wall.load(Ordering::Acquire)));
+                store.set_monotonic_clock(Arc::new(move || {
+                    start + Duration::from_millis(mono.load(Ordering::Acquire) as u64)
+                }));
+                store.set_sleep_counting_clock(Arc::new(move || {
+                    Some(Duration::from_millis(
+                        (sleep.load(Ordering::Acquire) - START) as u64,
+                    ))
+                }));
+            };
+            set_clocks();
+            after_pass(&thread, &store, START);
+            set_clocks();
+            let schedule = |name: &str, minutes| {
+                let draft = TaskDraft {
+                    name: name.into(),
+                    rule: Rule::Every {
+                        n: minutes,
+                        unit: Unit::Minutes,
+                    },
+                    prompt: name.into(),
+                    mode: TaskMode::AutoEdit,
+                    model: None,
+                    run_limit_secs: Some(45),
+                    failure_limit: Some(5),
+                };
+                store
+                    .commit(store.normalize(None, draft, &chrono::Local).unwrap())
+                    .unwrap()
+            };
+            let interrupted = schedule("Interrupted task", 30);
+            let due = schedule("Due task", 5);
+            let later = schedule("Later task", 60);
+            let previous = store.run_now(&interrupted.id, &chrono::Local).unwrap();
+            store
+                .settle(
+                    &previous.run_id,
+                    orca_runtime::schedules::RunEnd {
+                        text: None,
+                        outcome: Outcome::Failed,
+                        reason: Some("a prior failure".into()),
+                        ended_at_ms: START,
+                        tokens: 0,
+                        cost: 0.0,
+                        run_session: None,
+                    },
+                    &chrono::Local,
+                )
+                .unwrap();
+            attach_interactive_surface(&thread);
+            let agent_id = run_now(&thread, &interrupted);
+            let held = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(held.last_user().contains("Interrupted task"));
+
+            let wake = START + 15 * MINUTE;
+            elapsed.store(8_000, Ordering::Release);
+            wall.store(wake, Ordering::Release);
+            after_pass(&thread, &store, wake);
+            assert!(thread.task_registry().is_cancelled(&agent_id));
+            set_clocks();
+            for _ in 0..2 {
+                let request = provider.next_with_timeout(AGENT_LIVENESS);
+                assert!(
+                    request
+                        .last_user()
+                        .contains("This run makes up for one or more runs that were missed.")
+                );
+                if request.last_user().contains("Due task") {
+                    request.finish();
+                } else {
+                    assert!(request.last_user().contains("Interrupted task"));
+                    // Hold the make-up so its row and limit can be checked.
+                    let before_limit = wake + 44_000;
+                    elapsed.store(52_000, Ordering::Release);
+                    wall.store(before_limit, Ordering::Release);
+                    after_pass(&thread, &store, before_limit);
+                    let view = store.view();
+                    let live = view
+                        .live
+                        .iter()
+                        .find(|run| run.task_id == interrupted.id)
+                        .unwrap();
+                    assert_eq!(before_limit - live.started_at_ms, 44_000);
+                    assert_eq!(
+                        view.tasks
+                            .iter()
+                            .find(|task| task.id == interrupted.id)
+                            .unwrap()
+                            .failures_in_a_row,
+                        1
+                    );
+                    assert!(!thread.task_registry().is_cancelled(&live.agent_task_id));
+                    elapsed.store(53_000, Ordering::Release);
+                    wall.store(wake + 45_000, Ordering::Release);
+                    after_pass(&thread, &store, wake + 45_000);
+                    assert!(thread.task_registry().is_cancelled(&live.agent_task_id));
+                    drop(request);
+                    set_clocks();
+                }
+            }
+            drop(held);
+            wait_for(|| store.view().live.is_empty(), "wake runs did not settle");
+            let runs = store.runs(&interrupted.id, 10).unwrap();
+            assert_eq!(runs.len(), 3);
+            assert_eq!(runs[1].outcome, Outcome::Interrupted);
+            assert_eq!(
+                runs[1].reason.as_deref(),
+                Some("The machine slept for 15 min")
+            );
+            assert_eq!((runs[1].ended_at_ms, runs[1].duration_ms), (wake, 8_000));
+            assert_eq!(
+                runs[0].reason.as_deref(),
+                Some("The run passed its limit of 45 seconds and was stopped.")
+            );
+            assert_eq!(
+                (runs[0].due_at_ms, runs[0].duration_ms, runs[0].makes_up),
+                (wake, 45_000, true)
+            );
+            let records = store.runs(&due.id, 10).unwrap();
+            assert_eq!(records.len(), 1);
+            assert!(records[0].makes_up);
+            assert_eq!(records[0].outcome, Outcome::Report);
+            assert!(store.runs(&later.id, 10).unwrap().is_empty());
+            assert!(
+                store
+                    .view()
+                    .tasks
+                    .iter()
+                    .find(|task| task.id == later.id)
+                    .unwrap()
+                    .in_flight
+                    .is_none()
+            );
+            host.shutdown().unwrap();
         });
     }
 
