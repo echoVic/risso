@@ -20,7 +20,7 @@
                                                                               /tmp
 
                                                             /resume to continue a saved conversation
-                                                            ? keys   / commands   @ files   $ skills
+                                                   ? keys   / commands   @ files   $ skills   Ctrl+T console
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Skills
@@ -31,4 +31,4 @@ Skills
   fixture-tests
   Run the smallest check first · user
 Enter to use · Esc to close · Ctrl+O to expand
- auto-edit                                                                    /tmp                                                                    mock · max
+ auto-edit  Console · Ctrl+T                                                           /tmp                                                           mock · max

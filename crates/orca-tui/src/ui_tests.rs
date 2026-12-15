@@ -3635,6 +3635,73 @@ fn welcome_notices_take_space_from_the_art_before_they_cut_the_text() {
 }
 
 #[test]
+fn welcome_and_status_advertise_the_console_only_when_it_can_open() {
+    let mut state = test_state();
+    let theme = Theme::named(ThemeName::Dark);
+    for (width, height, open, expected) in [
+        (160, 40, false, true),
+        (160, 40, true, false),
+        (99, 40, false, false),
+        (160, 23, false, false),
+    ] {
+        state.set_frame_area(Rect::new(0, 0, width, height));
+        state.console = open.then(Default::default);
+        let welcome = welcome_text_in(&state, usize::from(width), usize::from(height));
+        assert_eq!(
+            welcome.iter().any(|row| row.contains("Ctrl+T console")),
+            expected
+        );
+        let status = lines_text(&[status_line(&state, &theme, usize::from(width))]);
+        assert_eq!(status[0].contains("Console · Ctrl+T"), expected);
+    }
+
+    state.set_frame_area(Rect::new(0, 0, 160, 40));
+    state.update(TuiEvent::SideConversationChanged {
+        active: false,
+        available: true,
+        parent_thread_id: "parent".into(),
+        parent_title: "Parent".into(),
+        parent_status: crate::types::SideParentStatus::Idle,
+    });
+    let wide = status_line(&state, &theme, 160);
+    let side = wide
+        .spans
+        .iter()
+        .position(|span| span.content.contains("Side · Ctrl+/"))
+        .unwrap();
+    assert_eq!(wide.spans[side + 1].content, "  Console · Ctrl+T");
+    assert_eq!(wide.spans[side + 1].style, wide.spans[side].style);
+
+    // A row with room for the Side hint and the existing right zone drops only Console.
+    let narrow = lines_text(&[status_line(&state, &theme, 60)]);
+    assert!(!narrow[0].contains("Console"));
+    assert!(narrow[0].contains("Side · Ctrl+/"), "{narrow:?}");
+    assert!(narrow[0].contains("deepseek · max · ? help"), "{narrow:?}");
+}
+
+#[test]
+fn console_is_searchable_in_the_slash_menu_and_help() {
+    let mut state = test_state();
+    let config = crate::test_support::test_run_config();
+    let textarea = TextArea::new(vec!["/cons".into()]);
+    crate::slash_menu_actions::update_slash_menu(&textarea, &mut state, &config);
+    let menu = state.slash_menu.take().expect("filtered slash menu");
+    assert_eq!(menu.items[menu.selected].command, "/console");
+    assert_eq!(
+        menu.items[menu.selected].description,
+        "Open or close the console"
+    );
+
+    crate::surfaces::help::open(&mut state);
+    let help = state.command_surface.as_mut().unwrap();
+    help.tab = 1;
+    help.query = "console".into();
+    let frame = frame_string(&mut state, 120, 34);
+    assert!(frame.contains("/console"), "{frame}");
+    assert!(frame.contains("Open or close the console"), "{frame}");
+}
+
+#[test]
 fn welcome_renders_the_stored_frame_through_the_cache_and_backend() {
     use crate::capability_backend::CapabilityBackend;
     use crate::terminal_capabilities::TerminalColorLevel;

@@ -31,4 +31,4 @@ Rewind to #1 · pro│   1 + new();                                             
   Summarize up to here
   Summarize the conversation up to this point
 ↑↓ to choose an action · Enter to continue · Esc to close
- ⇧Tab auto-edit                                   /tmp                                    deepseek-flash · max · ? help
+ ⇧Tab auto-edit  Console · Ctrl+T                          /tmp                           deepseek-flash · max · ? help

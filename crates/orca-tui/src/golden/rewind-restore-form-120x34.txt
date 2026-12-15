@@ -8,7 +8,7 @@
                                                           /tmp
 
                                         /resume to continue a saved conversation
-                                        ? keys   / commands   @ files   $ skills
+                               ? keys   / commands   @ files   $ skills   Ctrl+T console
 
 
 
@@ -31,4 +31,4 @@ Rewind to #1 · prompt 0
   Summarize up to here
   Summarize the conversation up to this point
 ↑↓ to choose an action · Enter to continue · Esc to close · Ctrl+O to expand
- auto-edit                                           /tmp                                           deepseek-flash · max
+ auto-edit  Console · Ctrl+T                                  /tmp                                  deepseek-flash · max

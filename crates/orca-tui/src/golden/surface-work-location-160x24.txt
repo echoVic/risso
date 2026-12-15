@@ -5,7 +5,7 @@
                                                      /Users/dev/Documents/GitHub/blade-deepseek · git:main
 
                                                             /resume to continue a saved conversation
-                                                            ? keys   / commands   @ files   $ skills
+                                                   ? keys   / commands   @ files   $ skills   Ctrl+T console
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Work location  Locations  Branches
@@ -21,4 +21,4 @@ Work location  Locations  Branches
 
 
 Enter to switch · Tab to switch tabs · Esc to close · Ctrl+O to expand
- auto-edit                                      /Users/dev/Documents/GitHub/blade-deepseek · git:main                                       deepseek-flash · max
+ auto-edit  Console · Ctrl+T                             /Users/dev/Documents/GitHub/blade-deepseek · git:main                              deepseek-flash · max

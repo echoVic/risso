@@ -5,7 +5,7 @@
                                                                          /work/demo-app
 
                                                             /resume to continue a saved conversation
-                                                            ? keys   / commands   @ files   $ skills
+                                                   ? keys   / commands   @ files   $ skills   Ctrl+T console
 
 ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 Usage & status  usage  status                                                                                                                DeepSeek · Off-peak
@@ -21,4 +21,4 @@ Session usage                                                                   
   25.0%
 
 Tab to switch tabs · Ctrl+Y to copy the value · Esc to close · Ctrl+O to expand
- auto-edit                                             /work/demo-app                                             deepseek-flash · max · ctx ◔ 25% · 150 · $0.13
+ auto-edit  Console · Ctrl+T                                    /work/demo-app                                    deepseek-flash · max · ctx ◔ 25% · 150 · $0.13

@@ -2583,6 +2583,13 @@ fn welcome_text_rows(state: &AppState, theme: &Theme, width: usize) -> Vec<Vec<S
         }
         keys.extend([Span::styled(key, accent), Span::styled(label, muted)]);
     }
+    if state.advertise_console() {
+        keys.extend([
+            Span::raw("   "),
+            Span::styled("Ctrl+T", accent),
+            Span::styled(" console", muted),
+        ]);
+    }
 
     vec![
         vec![
@@ -4619,12 +4626,9 @@ fn status_line(state: &AppState, theme: &Theme, width: usize) -> Line<'static> {
             ));
         }
     }
-    if let Some(label) = state.vim_mode_label {
-        left.push(Span::styled(
-            format!("  {label}"),
-            Style::default().fg(theme.warning),
-        ));
-    }
+    let vim_mode = state
+        .vim_mode_label
+        .map(|label| Span::styled(format!("  {label}"), Style::default().fg(theme.warning)));
 
     // Right zone, shrunk in this order: tokens · cost first, then the model ·
     // effort cell (down to an 8-cell floor), then `ctx ◔ N%`, then the
@@ -4668,7 +4672,7 @@ fn status_line(state: &AppState, theme: &Theme, width: usize) -> Line<'static> {
             .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
             .sum()
     };
-    let left_width = span_width(&left);
+    let left_width = span_width(&left) + vim_mode.as_ref().map_or(0, Span::width);
 
     // Total right-zone width for a given state of the shrinkable cells.
     let total = |model_width: usize, has_context: bool, has_usage: bool, has_help: bool| {
@@ -4686,6 +4690,11 @@ fn status_line(state: &AppState, theme: &Theme, width: usize) -> Line<'static> {
     let mut has_help = !shortcuts_owned;
     let mut has_model = true;
     let mut model_width = UnicodeWidthStr::width(model_text.as_str());
+
+    const CONSOLE_HINT: &str = "  Console · Ctrl+T";
+    let console_hint_width = CONSOLE_HINT.width();
+    let hint_fits = state.advertise_console()
+        && total(model_width, has_context, has_usage, has_help) + console_hint_width <= width;
 
     // 1. Drop tokens/cost first.
     if has_usage && total(model_width, has_context, has_usage, has_help) > width {
@@ -4733,11 +4742,23 @@ fn status_line(state: &AppState, theme: &Theme, width: usize) -> Line<'static> {
     let right_width = span_width(&right);
 
     // Middle zone: cwd · branch, only when there is room for at least 12 cells.
-    let mut spans = left;
-    let available = width.saturating_sub(left_width + right_width);
+    let mut available = width.saturating_sub(left_width + right_width);
     let middle = workspace_status_spans(state, theme, available.saturating_sub(4));
     let middle_width = span_width(&middle);
-    if middle_width > 0 && available >= middle_width + 4 {
+    let show_middle = middle_width > 0 && available >= middle_width + 4;
+    // Keep the workspace text and right zone that would fit without the hint.
+    let reserved = if show_middle { middle_width + 4 } else { 0 };
+    if hint_fits && available >= reserved + console_hint_width {
+        left.push(Span::styled(
+            CONSOLE_HINT,
+            Style::default().fg(theme.plan_mode),
+        ));
+        available -= console_hint_width;
+    }
+    left.extend(vim_mode);
+
+    let mut spans = left;
+    if show_middle {
         let gap = (available - middle_width) / 2;
         spans.push(Span::raw(" ".repeat(gap)));
         spans.extend(middle);

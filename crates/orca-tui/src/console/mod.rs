@@ -98,6 +98,10 @@ impl AppState {
         })
     }
 
+    pub(crate) fn advertise_console(&self) -> bool {
+        self.console.is_none() && self.available_console_layout() != ConsoleLayout::Off
+    }
+
     pub(crate) fn console_layout(&self) -> ConsoleLayout {
         if self.console.is_some() {
             self.available_console_layout()

@@ -21,7 +21,7 @@
                                                           /tmp
 
                                         /resume to continue a saved conversation
-                                        ? keys   / commands   @ files   $ skills
+                               ? keys   / commands   @ files   $ skills   Ctrl+T console
 
 
 
@@ -31,4 +31,4 @@ Rewind
 ⌕ Search checkpoints
 No checkpoints yet. They appear after Risso edits files.
 Esc to close · Ctrl+O to expand
- auto-edit                                           /tmp                                           deepseek-flash · max
+ auto-edit  Console · Ctrl+T                                  /tmp                                  deepseek-flash · max

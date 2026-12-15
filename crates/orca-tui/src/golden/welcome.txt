@@ -22,7 +22,7 @@
                              /Users/dev/Documents/GitHub/blade-deepseek
 
                               /resume to continue a saved conversation
-                              ? keys   / commands   @ files   $ skills
+                     ? keys   / commands   @ files   $ skills   Ctrl+T console
 
 
 

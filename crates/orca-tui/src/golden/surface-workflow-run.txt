@@ -20,7 +20,7 @@
                                                           /tmp
 
                                         /resume to continue a saved conversation
-                                        ? keys   / commands   @ files   $ skills
+                               ? keys   / commands   @ files   $ skills   Ctrl+T console
 
 
  ● 1 background task running
@@ -31,4 +31,4 @@ Runs                                                              backgrounded �
 › Audit the parser                                                run run-run
   running · session · backgrounded • elapsed 12s
 Ctrl+S to stop the run · Ctrl+F to bring the run to the foreground · Tab to switch tabs · Esc to close
- auto-edit                                           /tmp                                           deepseek-flash · max
+ auto-edit  Console · Ctrl+T                                  /tmp                                  deepseek-flash · max

@@ -10,7 +10,7 @@
                                                           /tmp
 
                                         /resume to continue a saved conversation
-                                        ? keys   / commands   @ files   $ skills
+                               ? keys   / commands   @ files   $ skills   Ctrl+T console
 
 
 
@@ -31,4 +31,4 @@ Add a server
   Tools  on demand
 Takes effect in new sessions.
 Tab to move between fields · Enter to save · Esc to close · Ctrl+O to expand
- auto-edit                                                /tmp                                                mock · max
+ auto-edit  Console · Ctrl+T                                       /tmp                                       mock · max
