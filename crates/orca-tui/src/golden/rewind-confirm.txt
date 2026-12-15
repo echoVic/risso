@@ -1,19 +1,19 @@
 
 
-                       ▄▄▀▀▀▀▀
-                    ▄▀▀▀▀▀▀▀▀
-        ▄▄▄▀▀▀▀▀▀▀▄▀▀▀▀▀▀▀▀
-      ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
-     ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄              ____  _
-    ▀▀▀▀▀▀▀▀▀▀▀╭ Rewind · confirm ──────────────────────────────────────────────────╮
-    ▀▀▀▀▀▀▀▀▀▀▀│ #1  fix the parser                                                 │
-    ▀▀▀▀▀▀▀▀▀▀▀│ Mode  Restore code and conversation                                │
-    ▀▀▀▀▀▀▀▀▀▀▀│                                                                    │
-     ▀▀▀▀▀▀▀▀▀▀│ File plan                                                          │
-    ▄▀▀▀▀▀▀▀▀▀▀│ 3 to restore · 1 to delete · 5 unchanged                           │
-   ▀▀▀▀▀▀▀▀▀▀▀▀│ +41 −7                                                             │pseek
-  ▀▀▀▀▀▀     ▀▀│ Skip  assets/logo.bin (blob_missing)                               │
-  ▀▀▀▀         │ Warnings                                                           │
+
+                                                     ▄▀▀▀▄
+                                         ▄▄▄▀▀▀▀▀▀▀▄▀▀▀▀▀▀▀▄
+                                       ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+                                      ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄
+               ╭ Rewind · confirm ──────────────────────────────────────────────────╮
+               │ #1  fix the parser                                                 │
+               │ Mode  Restore code and conversation                                │
+               │                                                                    │
+               │ File plan                                                          │
+               │ 3 to restore · 1 to delete · 5 unchanged                           │
+               │ +41 −7                                                             │
+               │ Skip  assets/logo.bin (blob_missing)                               │
+               │ Warnings                                                           │
                │ files changed since the snapshot (overwritten): docs/x.md          │
                │ Conversation: truncate · keeps 12 messages                         │
                │                                                                    │

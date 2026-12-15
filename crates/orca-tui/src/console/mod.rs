@@ -98,6 +98,10 @@ impl AppState {
         })
     }
 
+    pub(crate) fn advertise_console(&self) -> bool {
+        self.console.is_none() && self.available_console_layout() != ConsoleLayout::Off
+    }
+
     pub(crate) fn console_layout(&self) -> ConsoleLayout {
         if self.console.is_some() {
             self.available_console_layout()
@@ -186,6 +190,14 @@ impl AppState {
     fn clear_selection_if_width_changed(&mut self, previous_width: Option<u16>) {
         if self.effective_transcript_width() != previous_width {
             self.invalidate_selection();
+        }
+    }
+
+    pub(crate) fn request_console_toggle(&mut self) {
+        if self.blocking_layer().is_none()
+            && let Err(notice) = self.toggle_console()
+        {
+            self.push_action_receipt(notice);
         }
     }
 

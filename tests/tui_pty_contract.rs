@@ -4113,6 +4113,69 @@ fn resize_console_wide(process: &mut PtyProcess, output: &mut Vec<u8>) {
     );
 }
 
+#[test]
+fn tui_new_conversation_shows_the_centred_welcome_again() {
+    const TITLE: &str = "Risso  v";
+    const TIP: &str = "/resume to continue a saved conversation";
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    command
+        .args(["--provider", "mock", "--cwd"])
+        .arg(cwd.path())
+        .env_remove("NO_COLOR")
+        .env("FORCE_COLOR", "1");
+    let mut process = PtyProcess::spawn_command(command, home.path()).unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    resize_console_wide(&mut process, &mut output);
+    let assert_welcome = |screen: &str| {
+        let title = screen
+            .lines()
+            .find(|line| line.trim_start().starts_with(TITLE))
+            .unwrap();
+        let title_text = title.trim();
+        let indent = title.len() - title.trim_start().len();
+        assert_eq!(indent, (160 - title_text.len()) / 2, "{screen}");
+        assert!(
+            screen
+                .lines()
+                .take_while(|line| *line != title)
+                .any(|line| line.contains(['▀', '▄'])),
+            "{screen}"
+        );
+        assert!(!screen.contains("Started a new conversation."), "{screen}");
+    };
+    let startup = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains(TIP),
+        "welcome at startup",
+    );
+    assert_welcome(&startup);
+
+    process.write(b"welcome lifecycle prompt\r").unwrap();
+    wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains(ASSISTANT_SENTINEL) && !screen.contains("Esc interrupt"),
+        "the first turn replaces the welcome",
+    );
+    process.write(b"/new\r").unwrap();
+    let fresh = wait_for_screen(
+        &process,
+        &mut output,
+        |screen| screen.contains(TIP) && screen.contains("Message Risso"),
+        "welcome after /new",
+    );
+    assert_welcome(&fresh);
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+}
+
 /// A command the model left running shows its output in the console's
 /// terminal drawer as it prints, and the drawer can stop it.
 #[test]
@@ -4283,7 +4346,7 @@ fn tui_console_overview_click_opens_a_running_agents_conversation() {
         &mut output,
         |screen| {
             !screen.contains("← Main ·")
-                && screen.contains("Started a new conversation.")
+                && screen.contains("/resume to continue a saved conversation")
                 && screen.contains("Idle")
         },
         "new thread from agent did not start a conversation and return to idle",
@@ -5493,7 +5556,7 @@ done
         &process,
         &mut output,
         |screen| {
-            screen.contains("Started a new conversation.")
+            screen.contains("/resume to continue a saved conversation")
                 && screen.contains("Message Risso")
                 && !screen.contains("mock_offered_tools")
         },
@@ -6361,7 +6424,7 @@ fn tui_leaving_a_conversation_says_its_alarms_pause() {
     let (mut process, mut output, _home, _cwd) = surface_terminal(None);
     leave_fixture_alarm_pending(&mut process, &mut output);
     process.write(b"/new\r").unwrap();
-    assert_leaving_alarm_pause_notice(&process, &mut output, "Started a new conversation.");
+    assert_leaving_alarm_pause_notice(&process, &mut output, "? keys");
     arm_idle_exit(&mut process, &mut output);
     assert_eq!(
         process.wait_for_exit(Duration::from_secs(5)).code(),
@@ -6590,7 +6653,7 @@ fn tui_work_location_starts_a_conversation_in_a_new_worktree() {
         |screen| {
             screen.contains("worktree wt-")
                 && screen.contains("· worktree wt-")
-                && screen.contains("Started a new conversation")
+                && screen.contains("Risso  v")
                 && screen.contains("Message Risso")
         },
         "new worktree conversation started and status bar updated",

@@ -12,7 +12,7 @@ In Help, `Tab` switches between `keys` and `commands`. For example, search for `
 
 ## Console
 
-Press `Ctrl+T` from the conversation to open the console. Press it again to return. From a command panel such as `/mcp`, press `Ctrl+O` to expand it into a console page, then `Ctrl+O` again to shrink it back into the panel. Slash commands opened in the console use a page in the center.
+Press `Ctrl+T` or enter `/console` from the conversation to open the console. Use either again to return. When the console is closed, the welcome and status bar show the shortcut if there is room. From a command panel such as `/mcp`, press `Ctrl+O` to expand it into a console page, then `Ctrl+O` again to shrink it back into the panel. Slash commands opened in the console use a page in the center.
 
 | Terminal size | Layout |
 | --- | --- |
@@ -32,7 +32,7 @@ In Overview, expand **Subagents** to see the agents for the conversation. Openin
 
 Opening a shell command from **Background tasks** opens the terminal drawer under the conversation. It shows the command's output as it prints, while it runs and after it ends, with a tab for each of the main conversation's background commands and how the selected one stands: `running · 12s`, `exit 2`, `stopped` or `timed out`. The output follows new lines until you scroll up; `End` follows again. `←` and `→` switch commands, `x` stops the selected command after you confirm, and `Esc` closes the drawer. Click a tab to switch to it, or click `▾ Terminal` to close the drawer. Colours are not shown, and a progress line that redraws itself shows its last state. The drawer keeps the last 256 KiB of each command and opens a long one near its end. If Risso no longer has a command's output, for example after you resume the conversation, the drawer shows what the conversation recorded.
 
-`←` or `Esc` goes back one level in a detail view. `Esc` from Overview moves focus to the conversation. In Threads search, `Esc` closes search and restores the previous selection. Press it again to move focus to the conversation. In command pages, `Esc` closes the innermost form, search, or preview first. Use `Ctrl+T` to close the console.
+`←` or `Esc` goes back one level in a detail view. `Esc` from Overview moves focus to the conversation. In Threads search, `Esc` closes search and restores the previous selection. Press it again to move focus to the conversation. In command pages, `Esc` closes the innermost form, search, or preview first. Use `Ctrl+T` or `/console` to close the console.
 
 ### Review changes
 
@@ -80,6 +80,8 @@ sending the prompt, opening the conversation, or starting any server.
 
 ## The screen
 
+The welcome appears when a fresh conversation starts at launch or with `/new`, `/clear`, or **+ New thread**. It centres the model, reasoning effort, approval mode, working directory, and shortcut tips beneath an animated dolphin. The full dolphin gives way to its head when space is limited, then to text alone. Terminals at most 44 columns wide and monochrome terminals always show text alone. Early notices appear below the tips and stay in the conversation when its first message arrives.
+
 A conversation reads top to bottom, with the input and the status bar at the
 bottom:
 
@@ -112,8 +114,8 @@ expand the latest one, `Ctrl+Shift+O` to expand all of them, or click a row.
 The status bar shows the approval mode on the left (`⇧Tab` cycles it). On the
 right are the model and reasoning effort, how much of the context window is
 left, the tokens and cost so far, and the help hint. A wide terminal also shows
-the folder and git branch in the middle; as the terminal narrows, the tokens
-and cost drop out first, then the context, then the model.
+the folder and git branch in the middle. As the terminal narrows, the console
+shortcut drops out first, followed by tokens and cost, context, then model.
 
 ## Writing a message
 

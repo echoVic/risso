@@ -1,12 +1,12 @@
 
-  Risso  v0.0.0-test
 
-  model   deepseek-flash · max · auto-edit
-  cwd     /tmp
+                                                                       Risso  v0.0.0-test
 
-  › /resume to continue a saved conversation
-  › ? keys · / commands · @ files · $ skills
+                                                                deepseek-flash · max · auto-edit
+                                                                              /tmp
 
+                                                            /resume to continue a saved conversation
+                                                   ? keys   / commands   @ files   $ skills   Ctrl+T console
 
 
 
@@ -21,4 +21,4 @@ Rewind
                                                                                         1   - old();
                                                                                           1 + new();
 Enter to choose a restore action · Esc to close · Ctrl+O to expand
- auto-edit                                                               /tmp                                                               deepseek-flash · max
+ auto-edit  Console · Ctrl+T                                                      /tmp                                                      deepseek-flash · max

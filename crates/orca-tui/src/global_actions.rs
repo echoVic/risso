@@ -62,13 +62,7 @@ where
             });
             state.scroll_to_bottom();
         }
-        GlobalShortcut::ToggleConsole => {
-            if state.blocking_layer().is_none()
-                && let Err(notice) = state.toggle_console()
-            {
-                state.push_action_receipt(notice);
-            }
-        }
+        GlobalShortcut::ToggleConsole => state.request_console_toggle(),
         GlobalShortcut::ToggleSideConversation => {
             let _ = action_tx.send(UserAction::ToggleSideConversation);
         }

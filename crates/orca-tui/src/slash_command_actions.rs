@@ -265,6 +265,10 @@ fn dispatch_slash_command(
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let mut pending_settings_action = None;
     match command {
+        SlashCommand::Console => {
+            state.request_console_toggle();
+            return Some(SlashOutcome::Continue);
+        }
         SlashCommand::New => {
             if state.status == AppStatus::Idle {
                 state.enter_running_for_command(&UserAction::NewSession);

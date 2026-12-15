@@ -1,11 +1,11 @@
 
-  Risso  vtest
+                                                                          Risso  vtest
 
-  model   deepseek-flash · max · auto-edit
-  cwd     /tmp
+                                                                deepseek-flash · max · auto-edit
+                                                                              /tmp
 
-  › /resume to continue a saved conversation
-  › ? keys · / commands · @ files · $ skills
+                                                            /resume to continue a saved conversation
+                                                   ? keys   / commands   @ files   $ skills   Ctrl+T console
 
 
 
@@ -21,4 +21,4 @@ Model & mode                                                                    
   effort  ○ low  ○ high  ● max
   mode  ○ suggest  ● auto-edit  ○ full-auto  ○ plan
 ↑↓ to choose model · ←→ to change effort or mode · Tab to move between fields · Enter to apply · Esc to close · Ctrl+O to expand
- auto-edit                                                               /tmp                                                               deepseek-flash · max
+ auto-edit  Console · Ctrl+T                                                      /tmp                                                      deepseek-flash · max

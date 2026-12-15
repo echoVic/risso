@@ -1,6 +1,7 @@
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SlashCommand {
     New,
+    Console,
     Model(Option<String>),
     BaseUrl(Option<String>),
     Compact,
@@ -171,6 +172,7 @@ fn parse_static(input: &str) -> Option<SlashCommand> {
     let command = parts.next()?;
     match command {
         "new" | "clear" => no_arguments(parts).then_some(SlashCommand::New),
+        "console" => no_arguments(parts).then_some(SlashCommand::Console),
         "model" => optional_single_argument(parts)
             .map(|model| SlashCommand::Model(model.map(str::to_string))),
         "base-url" => optional_single_argument(parts)
@@ -258,6 +260,7 @@ pub fn all_commands() -> &'static [(&'static str, &'static str)] {
         ("/compact", "Compress conversation context"),
         ("/recap", "Recap what this conversation has done so far"),
         ("/resume", "Resume a saved conversation"),
+        ("/console", "Open or close the console"),
         ("/rewind", "List checkpoints and restore code/conversation"),
         ("/fork", "Fork this conversation"),
         ("/side", "Ask without disrupting the main conversation"),
@@ -301,8 +304,8 @@ pub(crate) fn stop_available(state: &crate::types::AppState) -> bool {
 
 pub(crate) fn command_group(name: &str) -> &'static str {
     match name.strip_prefix('/').unwrap_or(name) {
-        "new" | "resume" | "fork" | "rename" | "rewind" | "compact" | "recap" | "clear"
-        | "worktree" | "branch" => "Session",
+        "new" | "resume" | "console" | "fork" | "rename" | "rewind" | "compact" | "recap"
+        | "clear" | "worktree" | "branch" => "Session",
         "model" | "mode" | "config" | "base-url" | "plan" => "Model",
         "agents" | "stop" | "tasks" | "schedule" | "queue" | "side" | "cancel-operation" => "Tasks",
         "status" | "cost" | "copy" | "remember" | "trust" => "Info",
@@ -812,6 +815,13 @@ mod tests {
             parse("/copy 2"),
             Some(SlashCommand::Copy(Some("2".to_string())))
         );
+    }
+
+    #[test]
+    fn console_is_a_discoverable_command_without_arguments() {
+        assert!(parse("/console").is_some());
+        assert!(parse("/console now").is_none());
+        assert!(all_commands().contains(&("/console", "Open or close the console")));
     }
 
     #[test]

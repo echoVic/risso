@@ -1,17 +1,17 @@
 
 
 
-                  ▄▀▀▀▄          ____  _
-      ▄▄▄▀▀▀▀▀▀▀▄▀▀▀▀▀▀▀▄       |  _ \(_)___ ___  ___
-    ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀       | |_) | / __/ __|/ _ \
-   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄      |  _ <| \__ \__ \ (_) |
-  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀╭ Rewind · confirm ────────────────────────────────────────────────────────────────╮
-  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│ #1  prompt 0                                                                     │
-  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│ Mode  Restore code and conversation                                              │
-  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│                                                                                  │
-   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀│ File plan                                                                        │
-    ▀▀▀▀▀▀▀▀▀▀▀▀▀▀│ 2 to restore · 1 to delete · 4 unchanged                                         │
-       ▀▀▀▀▀▀▀▀▀▀▀│ +10 −3                                                                           │
+
+                                                   Risso  v0.0.0-test
+
+                                            deepseek-flash · max · auto-edit
+                  ╭ Rewind · confirm ────────────────────────────────────────────────────────────────╮
+                  │ #1  prompt 0                                                                     │
+                  │ Mode  Restore code and conversation                                              │
+                  │                                                                                  │
+                  │ File plan                                                                        │
+                  │ 2 to restore · 1 to delete · 4 unchanged                                         │
+                  │ +10 −3                                                                           │
                   │ Conversation: truncate · keeps 0 messages                                        │
                   │ Diff preview                                                                     │
                   │ src/main.rs  +1 −1                                                               │
@@ -31,4 +31,4 @@ Rewind to #1 · pro│   1 + new();                                             
   Summarize up to here
   Summarize the conversation up to this point
 ↑↓ to choose an action · Enter to continue · Esc to close
- ⇧Tab auto-edit                                   /tmp                                    deepseek-flash · max · ? help
+ ⇧Tab auto-edit  Console · Ctrl+T                          /tmp                           deepseek-flash · max · ? help

@@ -66,6 +66,10 @@ impl ChatMessage {
 #[derive(Default)]
 pub(crate) struct TranscriptState {
     pub(crate) messages: Vec<ChatMessage>,
+    /// Leading notices received before the conversation had any content.
+    pub(crate) welcome_notice_count: usize,
+    /// A reset may be followed by history or a fresh-session acknowledgement.
+    pub(crate) awaiting_conversation: bool,
     pub(crate) message_revisions: Vec<u64>,
     pub(crate) tool_call_indices: HashMap<String, usize>,
     /// The parts of each `run_script` row, by tool call id. The row's
@@ -93,6 +97,10 @@ pub(crate) struct TranscriptState {
 }
 
 impl TranscriptState {
+    pub(crate) fn has_only_welcome_notices(&self) -> bool {
+        self.messages.len() == self.welcome_notice_count
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             next_message_revision: 1,

@@ -1,11 +1,11 @@
 
-  Risso  vtest
+                                  Risso  vtest
 
-  model   deepseek-flash · max · auto-edit
-  cwd     /tmp
+                        deepseek-flash · max · auto-edit
+                                      /tmp
 
-  › /resume to continue a saved conversation
-  › ? keys · / commands · @ files · $ skills
+                    /resume to continue a saved conversation
+                    ? keys   / commands   @ files   $ skills
 
 
 ────────────────────────────────────────────────────────────────────────────────

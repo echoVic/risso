@@ -1,17 +1,17 @@
 
 
 
-                  ▄▀▀▀▄          ____  _
-      ▄▄▄▀▀▀▀▀▀▀▄▀▀▀▀▀▀▀▄       |  _ \(_)___ ___  ___
-    ▄▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀       | |_) | / __/ __|/ _ \
-   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▄      |  _ <| \__ \__ \ (_) |
-  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀      |_| \_\_|___/___/\___/  v0.4.32
-  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
-  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀     model   deepseek-flash · max · auto-edit
-  ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀      cwd     /Users/dev/Documents/GitHub/blade-deepseek · git:main
-   ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
-    ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀         › /resume to continue a saved conversation
-       ▀▀▀▀▀▀▀▀▀▀▀▀▀           › ? keys · / commands · @ files · $ skills
+
+                                                     Risso  v0.4.32
+
+                                            deepseek-flash · max · auto-edit
+                                 /Users/dev/Documents/GitHub/blade-deepseek · git:main
+
+                                        /resume to continue a saved conversation
+                               ? keys   / commands   @ files   $ skills   Ctrl+T console
+
+
+
 
 
 
@@ -31,4 +31,4 @@ Work location  Locations  Branches
   wt-1206-c3d4
   risso/wt-1206-c3d4
 Enter to switch · Tab to switch tabs · Esc to close · Ctrl+O to expand
- auto-edit                  /Users/dev/Documents/GitHub/blade-deepseek · git:main                   deepseek-flash · max
+ auto-edit  Console · Ctrl+T         /Users/dev/Documents/GitHub/blade-deepseek · git:main          deepseek-flash · max

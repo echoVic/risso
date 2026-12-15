@@ -387,6 +387,10 @@ fn startup_warnings_are_announced_once_per_session() {
     state.update(TuiEvent::StartupWarning(warning.clone()));
     state.update(TuiEvent::StartupWarning(warning.clone()));
 
+    let frame = crate::test_support::frame_string(&mut state, 100, 40);
+    assert!(frame.contains("Risso  v"), "{frame}");
+    assert!(frame.contains(&format!("ℹ {warning}")), "{frame}");
+
     assert_eq!(
         state
             .transcript
@@ -674,9 +678,7 @@ fn new_session_started_resets_conversation_state_and_preserves_runtime_settings(
     )));
     state.update(TuiEvent::NewSessionStarted);
 
-    assert!(
-        matches!(state.transcript.messages.as_slice(), [ChatMessage::System { text, expanded: false }] if text == "Started a new conversation.")
-    );
+    assert!(state.transcript.messages.is_empty());
     assert!(state.current_plan().is_none());
     assert_eq!(state.usage(), &UsageTotals::default());
     assert_eq!(state.context_used_tokens(), 0);
@@ -4375,6 +4377,18 @@ fn surface_session_projection_fences_stale_and_cross_thread_identity() {
     assert_eq!(state.current_session_id(), Some("session-2"));
     assert_eq!(state.current_session_title(), Some("Different thread"));
     assert_eq!(state.usage().input_tokens, 99);
+    assert!(
+        !state.welcome_visible(),
+        "the new view is waiting for history"
+    );
+
+    state.update(TuiEvent::HistoryLoaded {
+        agent_lines: Default::default(),
+        messages: vec![ChatMessage::User("Saved prompt".into())],
+        plan: None,
+        label: "Resumed saved conversation.".into(),
+    });
+    assert!(!state.welcome_visible());
 }
 
 #[test]
