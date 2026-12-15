@@ -288,10 +288,16 @@ pub struct RunRecord {
     pub run_session: Option<String>,
     pub makes_up: bool,
     pub task_revision: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub background_stopped: u32,
     // A coalesced skip is labelled with its first due time. Crash recovery
     // also needs the last due time, even if the local zone has since changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_overlap_at_ms: Option<i64>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl RunEnd {
@@ -327,6 +333,7 @@ impl RunRecord {
             run_session: end.run_session,
             makes_up: flight.makes_up,
             task_revision: flight.task_revision.unwrap_or(task.revision),
+            background_stopped: 0,
             last_overlap_at_ms: None,
         }
     }
@@ -810,15 +817,16 @@ impl ScheduleStore {
         end: RunEnd,
         tz: &Tz,
     ) -> Result<(Task, RunRecord), ScheduleError> {
-        self.settle_run_with_duration(run_id, end, tz, None)
+        self.settle_run_with_details(run_id, end, tz, None, 0)
     }
 
-    pub(crate) fn settle_run_with_duration<Tz: TimeZone>(
+    pub(crate) fn settle_run_with_details<Tz: TimeZone>(
         &self,
         run_id: &str,
         end: RunEnd,
         tz: &Tz,
         duration: Option<Duration>,
+        background_stopped: u32,
     ) -> Result<(Task, RunRecord), ScheduleError> {
         self.change(|snapshot, files| {
             let task = snapshot
@@ -834,6 +842,7 @@ impl ScheduleStore {
                 .ok_or_else(|| ScheduleError::NotFound(run_id.to_owned()))?;
             let flight = task.in_flight.take().expect("found in-flight run");
             let mut proposed = RunRecord::from_end(task, &flight, end);
+            proposed.background_stopped = background_stopped;
             if let Some(duration) = duration {
                 proposed.duration_ms = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
             }
