@@ -108,6 +108,7 @@ pub struct SessionRetentionPolicy {
     /// Only archived sessions are eligible; a quota may remain unmet.
     pub max_bytes: Option<u64>,
     pub older_than_days: Option<u64>,
+    pub include_scheduled_runs: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -278,8 +279,8 @@ pub fn retain_sessions(
         let bytes = pending_bytes(&path);
         bytes_before = bytes_before.saturating_add(bytes);
         match has_scheduled_run_marker(&pending_path(&path)) {
-            Ok(false) => {}
-            Ok(true) => {
+            Ok(marked) if !marked || policy.include_scheduled_runs => {}
+            Ok(_) => {
                 kept_scheduled_runs.push(path);
                 continue;
             }
@@ -325,8 +326,8 @@ pub fn retain_sessions(
                 .is_some_and(|limit| projected_bytes > limit)
         {
             match has_scheduled_run_marker(&entry.path) {
-                Ok(false) => {}
-                Ok(true) => {
+                Ok(marked) if !marked || policy.include_scheduled_runs => {}
+                Ok(_) => {
                     kept_scheduled_runs.push(entry.path);
                     continue;
                 }
@@ -376,8 +377,8 @@ pub fn retain_sessions(
             // again under both locks in case another cleanup replaced it after selection.
             if resuming {
                 match has_scheduled_run_marker(&pending_path(&candidate.path)) {
-                    Ok(false) => {}
-                    Ok(true) => {
+                    Ok(marked) if !marked || policy.include_scheduled_runs => {}
+                    Ok(_) => {
                         report.kept_scheduled_runs.push(candidate.path.clone());
                         continue;
                     }
@@ -436,7 +437,7 @@ mod tests {
                 let store = JsonlThreadStore::new();
                 let age = SessionRetentionPolicy {
                     older_than_days: Some(0),
-                    max_bytes: None,
+                    ..Default::default()
                 };
                 let healthy = store.archive_session(&saved_session(home, false)).unwrap();
                 let marked = store.archive_session(&saved_session(home, true)).unwrap();
@@ -471,6 +472,88 @@ mod tests {
     }
 
     #[test]
+    fn include_scheduled_runs_applies_age_and_quota_to_archived_conversations() {
+        use crate::schedules::{Outcome, Rule, RunEnd, ScheduleStore, TaskDraft, TaskMode, Unit};
+        use std::sync::Arc;
+
+        for (older_than_days, max_bytes) in [(Some(0), None), (None, Some(0))] {
+            crate::history::with_redirected_orca_home("include-scheduled-runs", |home| {
+                let store = JsonlThreadStore::new();
+                let owner = saved_session(home, false);
+                let session = saved_session(home, true);
+                let archived = store.archive_session(&session).unwrap();
+                let active = saved_session(home, true);
+                let run_dir = crate::tasks::scheduled_task_dir(&owner, "s1").unwrap();
+                let schedules = ScheduleStore::restore(None, run_dir.parent().map(Path::to_owned));
+                schedules.set_clock(Arc::new(|| 0));
+                let draft = TaskDraft {
+                    name: "Record review".into(),
+                    rule: Rule::Every {
+                        n: 5,
+                        unit: Unit::Minutes,
+                    },
+                    prompt: "Review".into(),
+                    mode: TaskMode::AutoEdit,
+                    model: None,
+                    run_limit_secs: None,
+                    failure_limit: None,
+                };
+                let task = schedules
+                    .commit(schedules.normalize(None, draft, &Utc).unwrap())
+                    .unwrap();
+                let run = schedules.run_now(&task.id, &Utc).unwrap();
+                schedules
+                    .settle(
+                        &run.run_id,
+                        RunEnd {
+                            text: None,
+                            outcome: Outcome::Nothing,
+                            reason: None,
+                            ended_at_ms: 1000,
+                            tokens: 0,
+                            cost: 0.0,
+                            run_session: Some(session.clone()),
+                        },
+                        &Utc,
+                    )
+                    .unwrap();
+                let journal = run_dir.join("runs.jsonl");
+                let before = fs::read(&journal).unwrap();
+
+                let policy = SessionRetentionPolicy {
+                    older_than_days,
+                    max_bytes,
+                    ..Default::default()
+                };
+                let kept = retain_sessions(&policy, true).unwrap();
+                assert_eq!(kept.kept_scheduled_runs, [archived.clone()]);
+                assert!(archived.exists());
+
+                let policy = SessionRetentionPolicy {
+                    include_scheduled_runs: true,
+                    ..policy
+                };
+                let preview = retain_sessions(&policy, false).unwrap();
+                assert_eq!(preview.candidates.len(), 1);
+                assert_eq!(preview.candidates[0].path, archived);
+                assert!(preview.deleted.is_empty() && preview.kept_scheduled_runs.is_empty());
+                assert!(archived.exists());
+
+                let applied = retain_sessions(&policy, true).unwrap();
+                assert_eq!(applied.deleted, [archived]);
+                assert!(store.load_session(&session).is_err());
+                assert!(store.load_session(&active).is_ok());
+                assert_eq!(fs::read(journal).unwrap(), before);
+                assert_eq!(
+                    schedules.runs_page(&task.id, None, 20).unwrap()[0].run_id,
+                    run.run_id
+                );
+                assert_eq!(schedules.records_size(&task.id).unwrap().conversations, 0);
+            });
+        }
+    }
+
+    #[test]
     fn retention_keeps_marked_conversations_and_the_owners_schedule_directory() {
         crate::history::with_redirected_orca_home("scheduled-retention", |home| {
             let store = JsonlThreadStore::new();
@@ -495,7 +578,7 @@ mod tests {
             assert_eq!(no_policy.kept_scheduled_runs, [pending.clone()]);
             let age = SessionRetentionPolicy {
                 older_than_days: Some(0),
-                max_bytes: None,
+                ..Default::default()
             };
             let dry_run = retain_sessions(&age, false).unwrap();
             assert_eq!(dry_run.candidates.len(), 1);
@@ -507,7 +590,7 @@ mod tests {
             }
             let quota = SessionRetentionPolicy {
                 max_bytes: Some(0),
-                older_than_days: None,
+                ..Default::default()
             };
             let projected = retain_sessions(&quota, false).unwrap();
             assert_eq!(projected.candidates.len(), 1);
