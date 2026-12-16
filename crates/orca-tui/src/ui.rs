@@ -2928,6 +2928,7 @@ fn append_message_lines(
         ChatMessage::ToolCall {
             name,
             target,
+            memory_heading,
             status,
             output,
             diff,
@@ -2963,6 +2964,10 @@ fn append_message_lines(
                 "indeterminate" => Some("state unknown"),
                 other => Some(other),
             };
+            let memory_heading = memory_heading.as_deref().filter(|_| {
+                name == "memory_read" || (name == "memory_write" && status == "completed")
+            });
+            let label = memory_heading.unwrap_or_else(|| tool_display_name(name));
             // A shell result is the runtime's JSON envelope around the
             // command's output; show the output, and the envelope only where
             // it changes what the output means.
@@ -2973,12 +2978,12 @@ fn append_message_lines(
                 Span::raw(GUTTER_CONTINUATION),
                 Span::styled(format!("{icon} "), Style::default().fg(color)),
                 Span::styled(
-                    tool_display_name(name).to_string(),
+                    crate::terminal_output::printable_output(label).into_owned(),
                     Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
                 ),
             ];
-            let used = GUTTER_WIDTH + 2 + UnicodeWidthStr::width(tool_display_name(name));
-            if let Some(target) = target {
+            if let Some(target) = target.as_ref().filter(|_| memory_heading.is_none()) {
+                let used = GUTTER_WIDTH + 2 + UnicodeWidthStr::width(label);
                 let budget = width.saturating_sub(used + 2 + 24).max(8);
                 let target = crate::terminal_output::printable_output(target);
                 spans.push(Span::styled(
@@ -3013,6 +3018,9 @@ fn append_message_lines(
                 ));
             }
             lines.push(Line::from(spans));
+            if name == "memory_write" && memory_heading.is_some() {
+                return;
+            }
             if let Some(terminal) = terminal.as_ref() {
                 append_tool_output_lines(
                     lines,

@@ -173,6 +173,70 @@ impl AppState {
         self.user_input_dialog = None;
     }
 
+    fn tool_requested(
+        &mut self,
+        id: String,
+        name: String,
+        target: Option<String>,
+        memory_heading: Option<String>,
+    ) {
+        if self.suppress_background_main_session_output {
+            return;
+        }
+        // A surface completion can repeat the request when attaching mid-call.
+        if memory_heading.is_some()
+            && self.transcript.messages.iter().rev().any(|message| {
+                matches!(message, ChatMessage::ToolCall { id: row_id, name: row_name, status, .. }
+                if row_id == &id && row_name == &name && status == "running")
+            })
+        {
+            return;
+        }
+        // A tool call ends the model call that made it; what streams
+        // next comes from the following call.
+        if is_panel_owned_tool_progress_name(&name) {
+            self.transcript.call_start = self.transcript.messages.len();
+            return;
+        }
+        // A request starts its run: a call id used again must not
+        // show the earlier run's calls and result. The script and
+        // the calls follow the request.
+        if name == SCRIPT_TOOL {
+            self.transcript.script_runs.remove(&id);
+        }
+        if let Some(index) = self.receiving_tool_call_message_index(&id) {
+            self.mutate_message(index, |message| {
+                let ChatMessage::ToolCall {
+                    name: existing_name,
+                    target: existing_target,
+                    memory_heading: existing_heading,
+                    status,
+                    ..
+                } = message
+                else {
+                    unreachable!();
+                };
+                *existing_name = name;
+                *existing_target = target;
+                *existing_heading = memory_heading;
+                *status = "running".to_string();
+            });
+            return;
+        }
+        self.finish_assistant_stream();
+        self.push_message(ChatMessage::ToolCall {
+            id,
+            name,
+            target,
+            memory_heading,
+            status: "running".to_string(),
+            output: None,
+            diff: None,
+            kind: None,
+            expanded: false,
+        });
+    }
+
     /// Adds output a tool wrote to its row: to a script's calls, or to any
     /// other tool's output.
     fn take_tool_output(&mut self, id: String, offset: Option<usize>, chunk: &str) {
@@ -871,49 +935,15 @@ impl AppState {
                 self.transcript.call_start = self.transcript.messages.len();
             }
             TuiEvent::ToolRequested { id, name, target } => {
-                if self.suppress_background_main_session_output {
-                    return;
-                }
-                // A tool call ends the model call that made it; what streams
-                // next comes from the following call.
-                if is_panel_owned_tool_progress_name(&name) {
-                    self.transcript.call_start = self.transcript.messages.len();
-                    return;
-                }
-                // A request starts its run: a call id used again must not
-                // show the earlier run's calls and result. The script and
-                // the calls follow the request.
-                if name == SCRIPT_TOOL {
-                    self.transcript.script_runs.remove(&id);
-                }
-                if let Some(index) = self.receiving_tool_call_message_index(&id) {
-                    self.mutate_message(index, |message| {
-                        let ChatMessage::ToolCall {
-                            name: existing_name,
-                            target: existing_target,
-                            status,
-                            ..
-                        } = message
-                        else {
-                            unreachable!();
-                        };
-                        *existing_name = name;
-                        *existing_target = target;
-                        *status = "running".to_string();
-                    });
-                    return;
-                }
-                self.finish_assistant_stream();
-                self.push_message(ChatMessage::ToolCall {
-                    id,
-                    name,
-                    target,
-                    status: "running".to_string(),
-                    output: None,
-                    diff: None,
-                    kind: None,
-                    expanded: false,
-                });
+                self.tool_requested(id, name, target, None);
+            }
+            TuiEvent::MemoryToolRequested {
+                id,
+                name,
+                target,
+                heading,
+            } => {
+                self.tool_requested(id, name, target, Some(heading));
             }
             TuiEvent::ToolScript { id, script } => {
                 if self.suppress_background_main_session_output {
@@ -971,6 +1001,7 @@ impl AppState {
                         output: progress_output,
                         diff: None,
                         kind: None,
+                        memory_heading: None,
                         expanded: false,
                     });
                 }
@@ -1053,6 +1084,7 @@ impl AppState {
                         id: id.clone(),
                         name: name.clone(),
                         target: None,
+                        memory_heading: None,
                         status: status.clone(),
                         output: if output.is_empty() {
                             None

@@ -267,6 +267,7 @@ impl Projection {
                 output: None,
                 diff: None,
                 kind: None,
+                memory_heading: None,
                 expanded: false,
             });
             self.messages.len() - 1

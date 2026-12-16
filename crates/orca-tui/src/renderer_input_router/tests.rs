@@ -1146,6 +1146,7 @@ fn console_conversation_fixture() -> Fixture {
         output: Some("def test_complete():\n    assert complete(todo).done".into()),
         diff: None,
         kind: None,
+        memory_heading: None,
         expanded: true,
     });
     fixture.state.push_message(ChatMessage::Assistant(
@@ -6391,6 +6392,7 @@ fn ctrl_o_in_the_console_center_still_expands_tool_output() {
             output: Some("one\ntwo\nthree\nfour".into()),
             diff: None,
             kind: None,
+            memory_heading: None,
             expanded: false,
         });
     surface_key(&mut fixture, KeyCode::Char('o'), KeyModifiers::CONTROL);

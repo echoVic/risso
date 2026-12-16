@@ -123,6 +123,7 @@ mod tests {
             output: Some("done".into()),
             diff: None,
             kind: None,
+            memory_heading: None,
             expanded: false,
         }
     }

@@ -1284,6 +1284,7 @@ mod tests {
             name: "bash".into(),
             status: "completed".into(),
             target: None,
+            memory_heading: None,
             output: Some(
                 serde_json::json!({
                     "task_id": "a", "state": "running", "return_reason": "yielded",
