@@ -495,7 +495,10 @@ mod tests {
                 let archived = store.archive_session(&session).unwrap();
                 let active = saved_session(home, true);
                 let active_path = local::find_session_path(&active, false).unwrap().unwrap();
-                fs::File::open(&active_path)
+                // Windows needs write access to change a file's times.
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&active_path)
                     .unwrap()
                     .set_modified(std::time::SystemTime::UNIX_EPOCH)
                     .unwrap();
