@@ -167,10 +167,15 @@ plan to settle:
 > Remember what will help in later conversations: the person's preferences
 > (`user`), guidance they gave on how to work (`feedback`), project decisions
 > that the code and history do not show (`project`), and stable outside
-> references (`reference`). Do not save what the repository or its history
-> records, the state of the current task, or secrets. Before writing, search
+> references (`reference`). Save without being asked, as soon as you learn
+> it: when the person corrects you or confirms an approach that was not
+> obvious, or when you spent effort finding something a later conversation
+> would otherwise look for again, such as where code moved or which approach
+> was dropped. Do not save what the repository or its history records, the
+> state of the current task, or secrets. Before writing, search
 > for an entry that already covers it and update that instead. When an entry
-> turns out wrong, correct or delete it.
+> turns out wrong, correct or delete it. After a change, say in one short
+> sentence of your reply what you remembered and how it helps next time.
 
 The second paragraph and the mention of writing appear only where
 `memory_write` is registered.
@@ -221,6 +226,10 @@ Remembered release-process · Release only after main CI is green on the tagged 
 Updated reply-in-chinese · Reply in Chinese; code comments in English
 Forgot old-deploy-host
 ```
+
+The agent is also told to say in one sentence of its reply what it
+remembered and how that helps next time, so the person learns it from the
+answer and not only from a row that may have scrolled past.
 
 A failed write shows as any failed tool call. `memory_read` shows as an
 ordinary tool row, such as `Read memory release-process` or
