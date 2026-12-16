@@ -48,7 +48,113 @@ fn map_goal_error(error: crate::goal_actor::GoalActorError) -> RuntimeHostError 
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct MemoryPageEntry {
+    pub name: String,
+    pub description: String,
+    pub kind: &'static str,
+    pub author: &'static str,
+    pub updated: chrono::DateTime<chrono::FixedOffset>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MemoryImportFailure {
+    pub source: PathBuf,
+    pub reason: String,
+    pub item: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MemoryPage {
+    pub enabled: bool,
+    pub entries_dir: PathBuf,
+    pub this_project: Vec<MemoryPageEntry>,
+    pub general: Vec<MemoryPageEntry>,
+    pub other_projects: Vec<MemoryPageEntry>,
+    pub broken: Vec<(String, String)>,
+    pub failures: Vec<MemoryImportFailure>,
+}
+
+fn default_memory() -> Result<crate::memory::agent::AgentMemory, String> {
+    crate::memory::agent::AgentMemory::open_default()
+        .ok_or_else(|| crate::memory::agent::MemoryError::NoHome.to_string())
+}
+
 impl RuntimeSurfaceHostHandle {
+    pub fn list_memory(cwd: &Path, enabled: bool) -> Result<MemoryPage, String> {
+        use crate::memory::agent::Listed;
+        let store = default_memory()?;
+        let failures = store
+            .import_legacy()
+            .into_iter()
+            .map(|failure| MemoryImportFailure {
+                source: failure.source,
+                item: failure.item,
+                reason: failure.reason,
+            })
+            .collect();
+        let mut page = MemoryPage {
+            enabled,
+            entries_dir: store.entries_dir(),
+            failures,
+            this_project: Vec::new(),
+            general: Vec::new(),
+            other_projects: Vec::new(),
+            broken: Vec::new(),
+        };
+        let project = crate::memory::project_identity(cwd);
+        for item in store.list().map_err(|e| e.to_string())? {
+            match item {
+                Listed::Entry { entry, .. } => {
+                    let group = match entry.project.as_deref() {
+                        Some(id) if id == project => &mut page.this_project,
+                        None => &mut page.general,
+                        Some(_) => &mut page.other_projects,
+                    };
+                    group.push(MemoryPageEntry {
+                        name: entry.name,
+                        description: entry.description,
+                        kind: entry.kind.as_str(),
+                        author: entry.author.as_str(),
+                        updated: entry.updated,
+                    });
+                }
+                Listed::Broken { name, reason, .. } => page.broken.push((name, reason)),
+            }
+        }
+        Ok(page)
+    }
+
+    pub fn read_memory(name: &str) -> Result<String, String> {
+        use crate::memory::agent::Listed;
+        use std::io::Read;
+        let store = default_memory()?;
+        match store.read(name).map_err(|e| e.to_string())? {
+            Listed::Broken { raw, .. } => Ok(raw),
+            Listed::Entry { entry, .. } => {
+                // Keep hand-edited YAML fields, spelling and line endings. Open the
+                // regular file without following links, including if it was replaced.
+                let path = store.entries_dir().join(format!("{}.md", entry.name));
+                let file = orca_platform::fs::open_nofollow_nonblocking(&path)
+                    .map_err(|e| e.to_string())?;
+                if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+                    return Ok(String::new());
+                }
+                let mut text = String::new();
+                file.take(64 * 1024)
+                    .read_to_string(&mut text)
+                    .map_err(|e| e.to_string())?;
+                Ok(text)
+            }
+        }
+    }
+
+    pub fn delete_memory(name: &str) -> Result<(), String> {
+        default_memory()?
+            .delete(name, None)
+            .map_err(|e| e.to_string())
+    }
+
     /// Read saved thread projections without acquiring an owner lease. Opening
     /// a selected session still happens inside `RuntimeHost::start_thread`.
     pub fn list_saved_sessions(
@@ -681,5 +787,94 @@ fn task_status_label(status: TaskStatus) -> &'static str {
         TaskStatus::Failed => "failed",
         TaskStatus::Cancelled => "cancelled",
         TaskStatus::Stopped => "stopped",
+    }
+}
+
+#[cfg(test)]
+mod memory_page_tests {
+    use super::*;
+    use crate::memory::agent::AgentMemory;
+    use std::fs;
+
+    #[test]
+    fn memory_page_surface_groups_entries_in_store_order_and_returns_original_text() {
+        let home = tempfile::tempdir().unwrap();
+        let _redirect = crate::history::redirect_test_orca_home(home.path());
+        let store = AgentMemory::open_default().unwrap();
+        let dir = store.entries_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let identity = crate::memory::project_identity(home.path());
+        for (name, day, project) in [
+            ("z", 10, None),
+            ("b", 12, None),
+            ("a", 12, None),
+            ("here", 11, Some(identity.as_str())),
+            ("there", 14, Some("path:elsewhere")),
+        ] {
+            let project = project.map_or(String::new(), |p| format!("project: {p}\n"));
+            let text = format!("---\nname: {name}\ndescription: Original\ntype: feedback\n{project}author: agent\ncreated: 2026-12-01T00:00:00+00:00\nupdated: 2026-12-{day}T00:00:00+00:00\nextra: hand-edited\n---\nFirst line\n\nSecond line\n").replace('\n', "\r\n");
+            fs::write(dir.join(format!("{name}.md")), text).unwrap();
+        }
+        let page = RuntimeSurfaceHostHandle::list_memory(home.path(), false).unwrap();
+        let names =
+            |rows: &[MemoryPageEntry]| rows.iter().map(|row| row.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&page.this_project), ["here"]);
+        assert_eq!(names(&page.general), ["a", "b", "z"]);
+        assert_eq!(names(&page.other_projects), ["there"]);
+        assert_eq!(page.entries_dir, dir);
+        assert!(!page.enabled);
+        let text = RuntimeSurfaceHostHandle::read_memory("a").unwrap();
+        assert_eq!(text, fs::read_to_string(dir.join("a.md")).unwrap());
+        assert!(RuntimeSurfaceHostHandle::read_memory("../a").is_err());
+    }
+
+    #[test]
+    fn memory_page_surface_lists_both_import_failures_and_deletes_broken_entries() {
+        let home = tempfile::tempdir().unwrap();
+        let _redirect = crate::history::redirect_test_orca_home(home.path());
+        let memory = home.path().join("memory");
+        let dir = AgentMemory::open_default().unwrap().entries_dir();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Broken.md"), "raw note").unwrap();
+        let old = memory.join("projects/legacy");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("memory.md"), "- old").unwrap();
+        fs::write(old.join("project.json"), "invalid").unwrap();
+        fs::write(
+            memory.join("user.md"),
+            format!("- {}\n", ["sk", "fixture"].join("-")),
+        )
+        .unwrap();
+        let page = RuntimeSurfaceHostHandle::list_memory(home.path(), true).unwrap();
+        assert!(page.enabled);
+        assert_eq!(
+            page.broken,
+            [(
+                "Broken".into(),
+                "the file name is not a valid memory name".into()
+            )]
+        );
+        let [failed, skipped] = page.failures.as_slice() else {
+            panic!("{:?}", page.failures)
+        };
+        assert_eq!(failed.source, old.join("memory.md"));
+        assert!(!failed.item);
+        assert_eq!(failed.reason, "invalid project memory metadata");
+        assert_eq!(skipped.source, memory.join("user.md"));
+        assert!(skipped.item);
+        assert_eq!(
+            skipped.reason,
+            "This looks like it contains a secret; memory does not keep secrets."
+        );
+        assert_eq!(
+            RuntimeSurfaceHostHandle::read_memory("Broken").unwrap(),
+            "raw note"
+        );
+        RuntimeSurfaceHostHandle::delete_memory("Broken").unwrap();
+        assert!(!dir.join("Broken.md").exists());
+        assert_eq!(
+            RuntimeSurfaceHostHandle::delete_memory("absent").unwrap_err(),
+            "There is no memory named absent."
+        );
     }
 }
