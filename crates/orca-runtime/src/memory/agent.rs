@@ -113,6 +113,12 @@ pub(crate) enum Remembered {
     Already { name: String, path: PathBuf },
 }
 
+#[derive(Debug)]
+pub(crate) struct ImportFailure {
+    pub source: PathBuf,
+    pub reason: String,
+}
+
 pub(crate) struct MemoryIndex {
     pub lines: String,
     pub listed: usize,
@@ -198,7 +204,7 @@ fn validate(name: &str, draft: &EntryDraft, limit_body: bool) -> Result<(), Memo
 }
 
 pub(crate) struct AgentMemory {
-    root: PathBuf,
+    pub(super) root: PathBuf,
     agent: String,
     clock: Arc<dyn Fn() -> DateTime<FixedOffset> + Send + Sync>,
 }
@@ -213,7 +219,7 @@ impl AgentMemory {
     pub(crate) fn open_default() -> Option<Self> {
         super::memory_root().map(|p| Self::open(&p, DEFAULT_AGENT))
     }
-    fn directory(&self) -> PathBuf {
+    pub(super) fn directory(&self) -> PathBuf {
         self.root.join("agents").join(&self.agent)
     }
     pub(crate) fn entries_dir(&self) -> PathBuf {
@@ -228,7 +234,7 @@ impl AgentMemory {
     ) {
         self.clock = clock;
     }
-    fn lock(&self) -> io::Result<ExclusiveFileLock> {
+    pub(super) fn lock(&self) -> io::Result<ExclusiveFileLock> {
         ExclusiveFileLock::acquire(&self.directory().join(".lock")).map_err(platform_io)
     }
 
@@ -438,7 +444,7 @@ impl AgentMemory {
         let lock = self.lock()?;
         self.remember_locked(&lock, text, project, (self.clock)(), true)
     }
-    fn remember_locked(
+    pub(super) fn remember_locked(
         &self,
         _lock: &ExclusiveFileLock,
         text: &str,

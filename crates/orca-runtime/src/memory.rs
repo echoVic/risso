@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
 pub(crate) mod agent;
+mod agent_import;
 mod auto;
 mod index;
 mod jobs;
