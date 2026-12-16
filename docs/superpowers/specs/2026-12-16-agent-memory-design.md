@@ -125,8 +125,9 @@ Writes take the agent's lock, write a temporary file and rename it, with
 `AtomicWritePolicy::NoFollow`. Text that `redact_sensitive_text` would change
 is refused, as automatic memory refuses it.
 
-**Broken entries.** A file whose front matter does not parse, lacks a field,
-has an unknown type or a `name` that differs from its file name is broken.
+**Broken entries.** A file whose name is not a valid entry name (such as
+`Note.md`), or whose front matter does not parse, lacks a field, has an
+unknown type or a `name` that differs from its file name, is broken.
 It is left out of the index and search, `memory_write` refuses to change it,
 and the memory page lists it with the reason. Nothing rewrites it; the person
 fixes or deletes it. Files in `entries/` that do not end in `.md`, and hidden
@@ -192,7 +193,7 @@ terminal UI, with the check alarms and recurring tasks use
 definition). It has three actions:
 
 - `create` with `name`, `description`, `type`, `project` (`current` or
-  absent) and `body`. It fails when the name exists.
+  `none`) and `body`. It fails when the name exists.
 - `update` with `name` and the same fields; it replaces the entry and sets
   `updated`. Renaming is a delete and a create.
 - `delete` with `name`.
@@ -235,7 +236,8 @@ transcript, so the run history shows which turn wrote what.
 - The name is `note-` and the first 8 hexadecimal digits of the SHA-256 of
   the text; a different text with the same name gets `-2`, `-3`. The same
   text again changes nothing and says it is already remembered. The
-  description is the first 120 characters of the text.
+  description is the first non-empty line of the text, cut to 120
+  characters; the whole text is the body.
 - No turn is taken. The row in the transcript is the one `/remember` shows
   today.
 
