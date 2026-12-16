@@ -15,6 +15,7 @@ pub mod event_schema;
 pub mod event_sink;
 pub mod execution_broker;
 pub mod external_config;
+pub mod frontmatter;
 pub mod goal_runtime;
 pub mod goal_types;
 pub mod hex;

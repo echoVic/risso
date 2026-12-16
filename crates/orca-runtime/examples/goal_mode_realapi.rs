@@ -242,6 +242,7 @@ fn real_api_config(api_key: String, max_cost_usd_micros: u64) -> Result<RunConfi
         desktop_notifications: false,
         terminal_notifications: false,
         auto_memory: false,
+        agent_memory: false,
     })
 }
 

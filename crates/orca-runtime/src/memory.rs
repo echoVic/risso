@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tempfile::NamedTempFile;
 
+pub(crate) mod agent;
+mod agent_import;
 mod auto;
 mod index;
 mod jobs;
@@ -635,7 +637,7 @@ fn read_project_metadata(path: &Path) -> Result<Option<ProjectMemoryMetadata>, S
     Ok(Some(metadata))
 }
 
-fn project_identity(cwd: &Path) -> String {
+pub(crate) fn project_identity(cwd: &Path) -> String {
     let canonical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let Some(repository) = find_repository(&canonical) else {
         return format!("path:{}", canonical.display());
@@ -1007,6 +1009,7 @@ mod tests {
             desktop_notifications: false,
             terminal_notifications: false,
             auto_memory: false,
+            agent_memory: false,
         }
     }
 
