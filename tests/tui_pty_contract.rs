@@ -4452,6 +4452,58 @@ fn open_editor_review(process: &mut PtyProcess, output: &mut Vec<u8>) {
 }
 
 #[test]
+fn tui_memory_page_editor_refreshes_a_valid_edit_and_keeps_a_malformed_file() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let program = workspace.path().join("memory-editor");
+    fs::write(&program, "#!/bin/sh\necho 'MEMORY EDITOR READY'\nIFS= read -r action\nif [ \"$action\" = break ]; then printf 'broken by editor\\n' > \"$1\"; else sed 's/^description: .*/description: Edited in terminal/' \"$1\" > \"$1.next\" && mv \"$1.next\" \"$1\"; fi\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    command
+        .args(["--provider", "mock", "--cwd"])
+        .arg(workspace.path())
+        .env_remove("VISUAL")
+        .env("EDITOR", program);
+    let mut process = PtyProcess::spawn_command(command, home.path()).unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    assert_screen_shows(&process, &mut output, "Message Risso", "composer ready");
+    process.write(b"/remember x\r").unwrap();
+    assert_screen_has_text(&process, &mut output, "note-2d711642.md", "entry saved");
+    process.write(b"/memory\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "o to open in editor",
+        "memory page open",
+    );
+    for (action, expected) in [
+        (b"edit\r".as_slice(), "Edited in terminal"),
+        (b"break\r".as_slice(), "the file is kept as you left it."),
+    ] {
+        process.write(b"o").unwrap();
+        assert_screen_shows(
+            &process,
+            &mut output,
+            "MEMORY EDITOR READY",
+            "editor owns the terminal",
+        );
+        process.write(action).unwrap();
+        assert_screen_shows(&process, &mut output, expected, "memory page refreshed");
+    }
+    assert_eq!(
+        fs::read_to_string(
+            home.path()
+                .join("memory/agents/default/entries/note-2d711642.md")
+        )
+        .unwrap(),
+        "broken by editor\n"
+    );
+}
+
+#[test]
 fn tui_review_o_opens_the_editor_and_returns() {
     let script = "#!/bin/sh\necho 'EDITOR READY'\nIFS= read -r message\nprintf '%s' \"$message\" > .git/editor-marker\n";
     let Some((mut process, mut output, _home, cwd)) =

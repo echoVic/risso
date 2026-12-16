@@ -30,6 +30,7 @@ pub enum SlashCommand {
     AgentDashboard,
     TaskWorkspace,
     Schedule,
+    Memory,
     Worktree,
     Branch,
     TaskFollowUp {
@@ -221,6 +222,7 @@ fn parse_static(input: &str) -> Option<SlashCommand> {
         "workflows" => no_arguments(parts).then_some(SlashCommand::WorkflowList),
         "agents" => no_arguments(parts).then_some(SlashCommand::AgentDashboard),
         "tasks" => no_arguments(parts).then_some(SlashCommand::TaskWorkspace),
+        "memory" => no_arguments(parts).then_some(SlashCommand::Memory),
         "schedule" => no_arguments(parts).then_some(SlashCommand::Schedule),
         "worktree" => no_arguments(parts).then_some(SlashCommand::Worktree),
         "branch" => no_arguments(parts).then_some(SlashCommand::Branch),
@@ -288,6 +290,7 @@ pub fn all_commands() -> &'static [(&'static str, &'static str)] {
             "Show this conversation's alarms and recurring tasks",
         ),
         ("/skills", "Browse and insert a skill"),
+        ("/memory", "Open the agent's memory"),
         ("/remember", "Save a note to memory"),
         ("/trust", "Manage folder trust for the OS sandbox"),
     ]
@@ -308,7 +311,7 @@ pub(crate) fn command_group(name: &str) -> &'static str {
         | "clear" | "worktree" | "branch" => "Session",
         "model" | "mode" | "config" | "base-url" | "plan" => "Model",
         "agents" | "stop" | "tasks" | "schedule" | "queue" | "side" | "cancel-operation" => "Tasks",
-        "status" | "cost" | "copy" | "remember" | "trust" => "Info",
+        "status" | "cost" | "copy" | "memory" | "remember" | "trust" => "Info",
         _ => "Tools",
     }
 }
@@ -713,6 +716,13 @@ mod tests {
             Some("Start a new conversation")
         );
         assert!(!commands.iter().any(|(command, _)| *command == "/clear"));
+    }
+
+    #[test]
+    fn memory_page_command_opens_the_agents_memory() {
+        assert!(parse("/memory").is_some());
+        assert!(parse("/memory extra").is_none());
+        assert!(all_commands().contains(&("/memory", "Open the agent's memory")));
     }
 
     #[test]
