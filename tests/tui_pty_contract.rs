@@ -4381,12 +4381,16 @@ fn review_editor_terminal(
     Some((process, output, home, cwd))
 }
 
+fn write_editor_script(program: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(program, script).unwrap();
+    std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 fn review_editor_command(
     editor: Option<&str>,
     script: Option<&str>,
 ) -> Option<(Command, tempfile::TempDir)> {
-    use std::os::unix::fs::PermissionsExt;
-
     if !Command::new("git")
         .arg("--version")
         .output()
@@ -4433,8 +4437,7 @@ fn review_editor_command(
     if let Some(editor) = editor {
         let program = cwd.path().join(".git").join(editor);
         if let Some(script) = script {
-            std::fs::write(&program, script).unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+            write_editor_script(&program, script);
         }
         command.env("EDITOR", program);
     }
@@ -4454,12 +4457,21 @@ fn open_editor_review(process: &mut PtyProcess, output: &mut Vec<u8>) {
 #[test]
 fn tui_memory_page_editor_refreshes_a_valid_edit_and_keeps_a_malformed_file() {
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let program = workspace.path().join("memory-editor");
-    fs::write(&program, "#!/bin/sh\necho 'MEMORY EDITOR READY'\nIFS= read -r action\nif [ \"$action\" = break ]; then printf 'broken by editor\\n' > \"$1\"; else sed 's/^description: .*/description: Edited in terminal/' \"$1\" > \"$1.next\" && mv \"$1.next\" \"$1\"; fi\n").unwrap();
-    fs::set_permissions(&program, fs::Permissions::from_mode(0o700)).unwrap();
+    write_editor_script(
+        &program,
+        r#"#!/bin/sh
+echo 'MEMORY EDITOR READY'
+IFS= read -r action
+if [ "$action" = break ]; then
+    printf 'broken by editor\n' > "$1"
+else
+    sed 's/^description: .*/description: Edited in terminal/' "$1" > "$1.next" && mv "$1.next" "$1"
+fi
+"#,
+    );
     let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
     command
         .args(["--provider", "mock", "--cwd"])
@@ -4481,7 +4493,10 @@ fn tui_memory_page_editor_refreshes_a_valid_edit_and_keeps_a_malformed_file() {
     );
     for (action, expected) in [
         (b"edit\r".as_slice(), "Edited in terminal"),
-        (b"break\r".as_slice(), "the file is kept as you left it."),
+        (
+            b"break\r".as_slice(),
+            "note-2d711642 is malformed (missing front matter); the file is kept as you left it.",
+        ),
     ] {
         process.write(b"o").unwrap();
         assert_screen_shows(
