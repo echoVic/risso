@@ -521,7 +521,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
         Some(cancel.clone()),
     );
     let instructions = instructions::load_for_cwd_or_default(&cwd);
-    let memory = memory::load_for_cwd(&cwd);
+    let memory = memory::load_for_cwd(&cwd, config.agent_memory);
     let hooks = HookRunner::new_with_capabilities(
         config.hooks.clone(),
         CapabilitySet::for_approval_mode(config.approval_mode),

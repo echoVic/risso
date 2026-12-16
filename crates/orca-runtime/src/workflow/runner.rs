@@ -2400,7 +2400,7 @@ impl WorkflowRunner {
         let event_buffer = SharedEventBuffer::default();
         let mut sink = EventSink::new(event_buffer.clone(), OutputFormat::Jsonl);
         let instructions = instructions::load_for_cwd_or_default(cwd);
-        let memory = memory::load_for_cwd(cwd);
+        let memory = memory::load_for_cwd(cwd, self.config.agent_memory);
         let hooks = HookRunner::new_with_capabilities(
             self.config.hooks.clone(),
             orca_core::capability::CapabilitySet::for_approval_mode(self.config.approval_mode),
@@ -4184,6 +4184,13 @@ mod tests {
     fn workflow_child_agent_call_uses_injected_child_executor() {
         let temp = tempdir().unwrap();
         let mut config = test_run_config();
+        let home = tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        memory::agent::AgentMemory::open_default()
+            .unwrap()
+            .remember("Workflow memory", None)
+            .unwrap();
+        config.agent_memory = true;
         config.cwd = Some(temp.path().to_path_buf());
         let runner = WorkflowRunner::new(
             config,
@@ -4883,11 +4890,22 @@ mod tests {
     }
 
     fn fake_workflow_child_executor(
-        _config: &RunConfig,
+        config: &RunConfig,
         request: &ChildAgentRequest,
-        _runtime: &mut ChildAgentRuntime<'_, SharedEventBuffer>,
+        runtime: &mut ChildAgentRuntime<'_, SharedEventBuffer>,
         _cost_tracker: &mut CostTracker,
     ) -> io::Result<ChildAgentResult> {
+        let setup = crate::child_agent_loop_setup::try_prepare_child_agent_conversation(
+            config,
+            request,
+            runtime.cwd,
+            runtime.instructions,
+            runtime.memory,
+        )
+        .unwrap();
+        let system = setup.conversation.messages[0].content_str().unwrap();
+        assert!(system.contains("<memory>\nThese are your memories from earlier conversations:"));
+        assert!(system.contains(" (user, by person): Workflow memory\n</memory>"));
         assert_eq!(request.prompt, "inspect injected runner");
         assert_eq!(
             request.allowed_tools.as_ref().map(|tools| tools.as_slice()),

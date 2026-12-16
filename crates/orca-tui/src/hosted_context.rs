@@ -410,15 +410,15 @@ mod tests {
             "{events:?}"
         );
         assert!(
-            orca_runtime::memory::load_for_cwd(&saved_root)
-                .project
+            orca_runtime::memory::load_for_cwd(&saved_root, true)
+                .index
                 .as_deref()
                 .is_some_and(|memory| memory.contains("persist in the recovered project")),
             "the remembered note belongs to the recovered workspace"
         );
         assert!(
-            orca_runtime::memory::load_for_cwd(launch_root.path())
-                .project
+            orca_runtime::memory::load_for_cwd(launch_root.path(), true)
+                .index
                 .is_none()
         );
     }
@@ -469,8 +469,8 @@ mod tests {
                 .all(|event| !matches!(event, TuiEvent::Error(_)))
         );
         assert!(
-            orca_runtime::memory::load_for_cwd(home.path())
-                .user
+            orca_runtime::memory::load_for_cwd(home.path(), true)
+                .index
                 .as_deref()
                 .is_some_and(|memory| memory.contains("prefer durable runtime ownership"))
         );
