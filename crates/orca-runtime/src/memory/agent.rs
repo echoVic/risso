@@ -113,10 +113,13 @@ pub(crate) enum Remembered {
     Already { name: String, path: PathBuf },
 }
 
+/// The memory page lists both kinds of import failure. Only file failures
+/// (item is false) keep the legacy source in the prompt.
 #[derive(Debug)]
 pub(crate) struct ImportFailure {
     pub source: PathBuf,
     pub reason: String,
+    pub item: bool,
 }
 
 pub(crate) struct MemoryIndex {

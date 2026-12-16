@@ -9,13 +9,15 @@ use chrono::{DateTime, Local};
 use orca_platform::fs::{AtomicWritePolicy, ExclusiveFileLock, atomic_write};
 use serde::{Deserialize, Serialize};
 
-use super::agent::{AgentMemory, ImportFailure};
+use super::agent::{AgentMemory, ImportFailure, MemoryError};
 use super::sha256_hex;
 
 #[derive(Deserialize, Serialize)]
 struct Checkpoint {
     schema_version: u32,
     imports: BTreeMap<String, Progress>,
+    #[serde(default)]
+    skipped: Vec<SkippedItem>,
 }
 #[derive(Deserialize, Serialize, PartialEq)]
 struct Progress {
@@ -23,11 +25,19 @@ struct Progress {
     sha256: String,
 }
 
+#[derive(Deserialize, Serialize)]
+struct SkippedItem {
+    source: String,
+    sha256: String,
+    reason: String,
+}
+
 impl Checkpoint {
     fn read(path: &Path) -> Result<Self, ImportFailure> {
         let unreadable = || ImportFailure {
             source: path.into(),
             reason: "agent.json is not readable".into(),
+            item: false,
         };
         let data = match fs::read(path) {
             Ok(data) => data,
@@ -35,6 +45,7 @@ impl Checkpoint {
                 return Ok(Self {
                     schema_version: 1,
                     imports: BTreeMap::new(),
+                    skipped: Vec::new(),
                 });
             }
             Err(_) => return Err(unreadable()),
@@ -44,6 +55,21 @@ impl Checkpoint {
             return Err(unreadable());
         }
         Ok(checkpoint)
+    }
+
+    fn record_skip(&mut self, source: &str, text: &str, error: MemoryError) {
+        let sha256 = sha256_hex(text.as_bytes());
+        if !self
+            .skipped
+            .iter()
+            .any(|s| s.source == source && s.sha256 == sha256)
+        {
+            self.skipped.push(SkippedItem {
+                source: source.into(),
+                sha256,
+                reason: error.to_string(),
+            });
+        }
     }
 }
 impl AgentMemory {
@@ -61,6 +87,7 @@ impl AgentMemory {
         };
         let mut failures = Vec::new();
         let mut changed = false;
+        let previous_skip_count = checkpoint.skipped.len();
         let mut import = |source: &Path, project: Option<&Path>| match self.import_source(
             &lock,
             source,
@@ -75,7 +102,7 @@ impl AgentMemory {
         let directory_errors =
             for_project_sources(&projects, |source, project| import(source, Some(project)));
         failures.extend(directory_errors);
-        if changed {
+        if changed || checkpoint.skipped.len() != previous_skip_count {
             let result = serde_json::to_vec(&checkpoint)
                 .map_err(io::Error::other)
                 .and_then(|bytes| {
@@ -86,6 +113,11 @@ impl AgentMemory {
                 failures.push(failure(&state, e));
             }
         }
+        failures.extend(checkpoint.skipped.into_iter().map(|skipped| ImportFailure {
+            source: self.root.join(skipped.source),
+            reason: format!("one item was not imported: {}", skipped.reason),
+            item: true,
+        }));
         failures
     }
     fn import_source(
@@ -130,14 +162,26 @@ impl AgentMemory {
         let start = matched.map_or(0, |p| p.bytes);
         let text = std::str::from_utf8(&bytes[start..]).map_err(io::Error::other)?;
         let mut lines = Vec::new();
-        let save = |lines: &mut Vec<&str>| -> io::Result<()> {
+        let mut save = |lines: &mut Vec<&str>| -> io::Result<()> {
             let item = lines.join("\n");
             lines.clear();
-            if !item.trim().is_empty() {
-                self.remember_locked(lock, &item, project.clone(), modified, false)
-                    .map_err(io::Error::other)?;
+            let text = item.trim();
+            if text.is_empty() {
+                return Ok(());
             }
-            Ok(())
+            match self.remember_locked(lock, text, project.clone(), modified, false) {
+                Ok(_) => Ok(()),
+                Err(
+                    error @ (MemoryError::Secret
+                    | MemoryError::Description
+                    | MemoryError::Body
+                    | MemoryError::InvalidName),
+                ) => {
+                    checkpoint.record_skip(&relative, text, error);
+                    Ok(())
+                }
+                Err(error) => Err(io::Error::other(error)),
+            }
         };
         for line in text.lines() {
             if let Some(first) = line.strip_prefix("- ") {
@@ -196,6 +240,7 @@ fn failure(source: &Path, error: io::Error) -> ImportFailure {
     ImportFailure {
         source: source.into(),
         reason: error.to_string(),
+        item: false,
     }
 }
 
@@ -342,6 +387,7 @@ mod import_tests {
             assert_eq!(failures.len(), 1);
             assert_eq!(failures[0].source, source);
             assert!(!failures[0].reason.is_empty());
+            assert!(!failures[0].item);
             assert_eq!(store.list().unwrap().len(), 1);
         }
         legacy(
@@ -363,6 +409,7 @@ mod import_tests {
             assert_eq!(failures.len(), 1);
             assert_eq!(failures[0].source, p);
             assert_eq!(failures[0].reason, "agent.json is not readable");
+            assert!(!failures[0].item);
             assert_eq!(fs::read_to_string(p).unwrap(), bad);
             assert!(store.list().unwrap().is_empty());
         }
@@ -372,14 +419,109 @@ mod import_tests {
         let root = tempdir().unwrap();
         let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
         let long = "x".repeat(5000);
-        let marker = ["sk", "fixture"].join("-");
-        let path = legacy(root.path(), "user.md", &format!("- {long}\n- {marker}\n"));
+        let path = legacy(root.path(), "user.md", &format!("- {long}\n"));
+        assert!(store.import_legacy().is_empty());
+        let checkpoint = fs::read(state(&store)).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"- \xff\n")
+            .unwrap();
         let failures = store.import_legacy();
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].source, path);
+        assert!(!failures[0].item);
+        assert_eq!(fs::read(state(&store)).unwrap(), checkpoint);
         assert_eq!(note(&store, &long).body, long);
         fs::write(path, format!("- {long}\n- fixed\n")).unwrap();
         assert!(store.import_legacy().is_empty());
         assert_eq!(store.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn skipped_item_is_reported_across_reloads_and_whole_file_reimports() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let rejected = ["sk", "fixture"].join("-");
+        let original = format!("- first\n-  {rejected}  \n- last\n");
+        let source = legacy(root.path(), "user.md", &original);
+        legacy(
+            root.path(),
+            "agents/default/agent.json",
+            r#"{"schema_version":1,"imports":{}}"#,
+        );
+
+        let reason = "This looks like it contains a secret; memory does not keep secrets.";
+        let check = |store: &AgentMemory, contents: &str| {
+            let failures = store.import_legacy();
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].source, source);
+            assert_eq!(
+                failures[0].reason,
+                format!("one item was not imported: {reason}")
+            );
+            assert!(failures[0].item);
+            let checkpoint = fs::read(state(store)).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&checkpoint).unwrap(),
+                serde_json::json!({
+                    "schema_version": 1,
+                    "imports": {"user.md": {"bytes": contents.len(), "sha256": sha256_hex(contents.as_bytes())}},
+                    "skipped": [{"source": "user.md", "sha256": sha256_hex(rejected.as_bytes()), "reason": reason}]
+                })
+            );
+        };
+        check(&store, &original);
+        assert_eq!(store.list().unwrap().len(), 2);
+        let mut files = vec![state(&store)];
+        for text in ["first", "last"] {
+            let entry = note(&store, text);
+            assert_eq!(entry.body, text);
+            files.push(store.entries_dir().join(format!("{}.md", entry.name)));
+        }
+        let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for file in &files {
+            fs::File::options()
+                .write(true)
+                .open(file)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        let reopened = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        check(&reopened, &original);
+        for file in files {
+            assert_eq!(mtime(&file), when);
+        }
+
+        let edited = original.replace("first", "edited");
+        fs::write(&source, &edited).unwrap();
+        check(&reopened, &edited);
+        assert_eq!(note(&reopened, "edited").body, "edited");
+    }
+
+    #[test]
+    fn identical_skipped_text_is_recorded_separately_for_each_source() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let text = format!("- {}\n", ["sk", "fixture"].join("-"));
+        let user = legacy(root.path(), "user.md", &text);
+        let project = legacy(root.path(), "projects/one/memory.md", &text);
+        legacy(
+            root.path(),
+            "projects/one/project.json",
+            r#"{"project_identity":"repo"}"#,
+        );
+        assert_eq!(store.import_legacy().len(), 2);
+        fs::remove_file(&user).unwrap();
+        fs::remove_file(&project).unwrap();
+        let mut sources: Vec<_> = store
+            .import_legacy()
+            .into_iter()
+            .map(|f| f.source)
+            .collect();
+        sources.sort();
+        assert_eq!(sources, [project, user]);
     }
 }
