@@ -273,6 +273,10 @@ from memory.
 The files are never changed or deleted. When a file cannot be imported (it
 cannot be read, or its `project.json` is missing or broken), that file keeps
 its old place in the prompt, whole, as today, and the memory page shows why.
+A single item the store refuses for its content (a secret, a description or
+name it cannot make) is skipped, not the file: the rest is imported, and
+`agent.json` keeps the skip (file, SHA-256 of the item, reason) so the memory
+page keeps showing it until the item is gone from the file.
 
 ## The memory page
 
@@ -280,8 +284,8 @@ its old place in the prompt, whole, as today, and the memory page shows why.
 
 - Three groups: this project, general, other projects. A row is
   `release-process · feedback · agent · Dec 16 · Release only after main CI…`.
-  Broken entries are listed with their reason. Failed imports are listed at
-  the top.
+  Broken entries are listed with their reason. Failed imports and skipped
+  notes are listed at the top.
 - Enter shows the entry in full.
 - `o` opens the file in `$VISUAL` or `$EDITOR`, as Review does, and reads it
   again when the editor exits. When the edit broke the entry, the page says
