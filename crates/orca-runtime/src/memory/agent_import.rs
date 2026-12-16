@@ -76,11 +76,17 @@ impl AgentMemory {
     // Phase two calls this when loading the conversation's memory.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn import_legacy(&self) -> Vec<ImportFailure> {
+        let state = self.directory().join("agent.json");
+        let user = self.root.join("user.md");
+        let projects = self.root.join("projects");
+        if !needs_import(&state, &user, &projects) {
+            return Vec::new();
+        }
+
         let lock = match self.lock() {
             Ok(lock) => lock,
             Err(e) => return vec![failure(&self.directory().join(".lock"), e)],
         };
-        let state = self.directory().join("agent.json");
         let mut checkpoint = match Checkpoint::read(&state) {
             Ok(c) => c,
             Err(e) => return vec![e],
@@ -96,8 +102,7 @@ impl AgentMemory {
             Ok(wrote) => changed |= wrote,
             Err(e) => failures.push(failure(source, e)),
         };
-        import(&self.root.join("user.md"), None);
-        let projects = self.root.join("projects");
+        import(&user, None);
         let directory_errors =
             for_project_sources(&projects, |source, project| import(source, Some(project)));
         failures.extend(directory_errors);
@@ -220,6 +225,23 @@ impl AgentMemory {
         Ok(true)
     }
 }
+
+fn needs_import(state: &Path, user: &Path, projects: &Path) -> bool {
+    if !is_missing(state) || !is_missing(user) {
+        return true;
+    }
+    let mut has_source = false;
+    let errors = for_project_sources(projects, |source, _| {
+        has_source = has_source || !is_missing(source);
+    });
+    has_source || !errors.is_empty()
+}
+
+fn is_missing(path: &Path) -> bool {
+    // A dangling link or any error other than absence needs normal import handling.
+    matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
 fn import_identity(dir: &Path) -> io::Result<String> {
     #[derive(Deserialize)]
     struct Metadata {
@@ -290,6 +312,50 @@ mod import_tests {
     fn mtime(path: &Path) -> std::time::SystemTime {
         fs::metadata(path).unwrap().modified().unwrap()
     }
+
+    #[test]
+    fn import_legacy_without_sources_leaves_missing_root_absent() {
+        let home = tempdir().unwrap();
+        let root = home.path().join("memory");
+        let store = AgentMemory::open(&root, DEFAULT_AGENT);
+
+        assert!(store.import_legacy().is_empty());
+        assert!(matches!(
+            fs::symlink_metadata(&root),
+            Err(error) if error.kind() == io::ErrorKind::NotFound
+        ));
+    }
+
+    #[test]
+    fn import_legacy_without_sources_leaves_empty_root_empty() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+
+        assert!(store.import_legacy().is_empty());
+        assert!(fs::read_dir(root.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn import_legacy_reports_dangling_links() {
+        for relative in [
+            "agents/default/agent.json",
+            "user.md",
+            "projects/one/memory.md",
+        ] {
+            let root = tempdir().unwrap();
+            let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+            let path = root.path().join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(root.path().join("missing"), &path).unwrap();
+
+            let failures = store.import_legacy();
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].source, path);
+            assert!(!failures[0].item);
+        }
+    }
+
     #[test]
     fn imports_items_projects_and_source_times_without_changing_legacy_files() {
         let root = tempdir().unwrap();

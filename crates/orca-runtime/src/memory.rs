@@ -2021,6 +2021,16 @@ mod tests {
     }
 
     #[test]
+    fn load_for_cwd_from_fresh_root_does_not_write() {
+        let home = TempDir::new().unwrap();
+        let root = home.path().join("memory");
+        let cwd = TempDir::new().unwrap();
+
+        assert!(load_for_cwd_from_root(&root, cwd.path()).is_empty());
+        assert!(fs::read_dir(home.path()).unwrap().next().is_none());
+    }
+
+    #[test]
     fn agent_memory_prompt_falls_back_only_for_failed_visible_files() {
         let root = TempDir::new().unwrap();
         let cwd = TempDir::new().unwrap();
