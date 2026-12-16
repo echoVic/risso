@@ -751,6 +751,16 @@ pub enum TuiEvent {
     AlarmControlRejected(String),
     ScheduleCommandDone(String),
     ScheduleCommandRejected(String),
+    ScheduleRead {
+        request: ScheduleReadRequest,
+        result: Result<ScheduleReadResult, String>,
+    },
+    ScheduleHistoryCleared {
+        request: ScheduleReadRequest,
+        result: Result<orca_runtime::schedules::Cleared, String>,
+    },
+    ScheduleRunOpened(ScheduleRunRequest),
+    ScheduleRunReturned(ScheduleRunRequest),
     CommandAccepted(OptimisticCommand),
     CommandRefused {
         text: String,
@@ -1069,6 +1079,47 @@ pub enum ScheduleCommand {
     Resume { id: String },
     Delete { id: String },
     RunNow { id: String },
+    ClearHistory(ScheduleReadRequest),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleReadRequest {
+    pub(crate) token: u64,
+    pub(crate) attachment: Option<SessionAttachmentId>,
+    pub(crate) owner: Option<String>,
+    pub(crate) task_id: String,
+    pub(crate) kind: ScheduleReadKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ScheduleReadKind {
+    Size,
+    Page { before: Option<String> },
+    ClearPreview,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScheduleRunRow {
+    pub(crate) record: orca_runtime::schedules::RunRecord,
+    pub(crate) conversation_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ScheduleReadResult {
+    Size(orca_runtime::schedules::RecordsSize),
+    ClearPreview(orca_runtime::schedules::RecordsSize),
+    Page {
+        rows: Vec<ScheduleRunRow>,
+        size: Option<orca_runtime::schedules::RecordsSize>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleRunRequest {
+    pub(crate) attachment: Option<SessionAttachmentId>,
+    pub(crate) owner: Option<String>,
+    pub(crate) task_id: String,
+    pub(crate) run_id: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1151,6 +1202,9 @@ pub enum UserAction {
     ),
     AlarmControl(orca_runtime::runtime_host::AlarmControl),
     ScheduleCommand(ScheduleCommand),
+    #[doc(hidden)]
+    ReadSchedule(ScheduleReadRequest),
+    FocusScheduleRun(ScheduleRunRequest),
     SubmitQueued {
         target: SubmissionTarget,
         id: u64,

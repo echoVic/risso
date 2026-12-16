@@ -105,9 +105,11 @@ fn pending_bytes(path: &Path) -> u64 {
 #[derive(Clone, Debug, Default)]
 pub struct SessionRetentionPolicy {
     /// Target disk usage across active and archived transcripts plus images.
-    /// Only archived sessions are eligible; a quota may remain unmet.
+    /// Archived sessions and opted-in scheduled-run conversations in either
+    /// directory are eligible. A quota may remain unmet.
     pub max_bytes: Option<u64>,
     pub older_than_days: Option<u64>,
+    pub include_scheduled_runs: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -248,13 +250,15 @@ pub(super) fn acquire_idle_owner(
     Ok((plain_owner, compressed_owner))
 }
 
-/// Dry-run by default at the call site. Applying a policy never invalidates a
-/// live session: only explicitly archived, unlocked, unchanged files are removed.
+/// Dry-run by default at the call site. Archived sessions and opted-in
+/// scheduled-run conversations in either directory are eligible. New deletions
+/// require an idle owner and an unchanged transcript.
 pub fn retain_sessions(
     policy: &SessionRetentionPolicy,
     apply: bool,
 ) -> io::Result<SessionRetentionReport> {
-    if apply && policy.max_bytes.is_none() && policy.older_than_days.is_none() {
+    let has_policy = policy.max_bytes.is_some() || policy.older_than_days.is_some();
+    if apply && !has_policy {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "retention requires an explicit age or quota policy",
@@ -262,7 +266,8 @@ pub fn retain_sessions(
     }
     let mut entries = Vec::new();
     let mut pending = Vec::new();
-    for root in [local::sessions_dir(), local::archive_dir()] {
+    let archive_dir = local::archive_dir();
+    for root in [local::sessions_dir(), archive_dir.clone()] {
         if root.exists() {
             local::collect_session_files(&root, &mut |path| entries.push(path.to_path_buf()))?;
             local::collect_pending_deletions(&root, &mut |path| {
@@ -278,8 +283,8 @@ pub fn retain_sessions(
         let bytes = pending_bytes(&path);
         bytes_before = bytes_before.saturating_add(bytes);
         match has_scheduled_run_marker(&pending_path(&path)) {
-            Ok(false) => {}
-            Ok(true) => {
+            Ok(marked) if !marked || policy.include_scheduled_runs => {}
+            Ok(_) => {
                 kept_scheduled_runs.push(path);
                 continue;
             }
@@ -295,24 +300,24 @@ pub fn retain_sessions(
         });
     }
     let pending_count = candidates.len();
-    let mut archived = Vec::new();
+    let mut sessions = Vec::new();
     for path in entries {
         let bytes = session_bytes(&path)?;
         bytes_before = bytes_before.saturating_add(bytes);
-        if path.starts_with(local::archive_dir()) {
-            archived.push(SessionRetentionCandidate {
+        if has_policy {
+            sessions.push(SessionRetentionCandidate {
                 modified_at: fs::metadata(&path)?.modified()?.into(),
                 path,
                 bytes,
             });
         }
     }
-    archived.sort_by(|a, b| a.modified_at.cmp(&b.modified_at).then(a.path.cmp(&b.path)));
+    sessions.sort_by(|a, b| a.modified_at.cmp(&b.modified_at).then(a.path.cmp(&b.path)));
     let now = Utc::now();
     let mut projected_bytes = candidates
         .iter()
         .fold(bytes_before, |total, item| total.saturating_sub(item.bytes));
-    for entry in archived {
+    for entry in sessions {
         let expired = policy.older_than_days.is_some_and(|days| {
             now.signed_duration_since(entry.modified_at)
                 .num_seconds()
@@ -324,9 +329,16 @@ pub fn retain_sessions(
                 .max_bytes
                 .is_some_and(|limit| projected_bytes > limit)
         {
-            match has_scheduled_run_marker(&entry.path) {
-                Ok(false) => {}
-                Ok(true) => {
+            let archived = entry.path.starts_with(&archive_dir);
+            let scheduled_run = if archived {
+                has_scheduled_run_marker(&entry.path)
+            } else {
+                writer::open_history_reader(&entry.path).and_then(writer::catalog_scheduled_run)
+            };
+            match scheduled_run {
+                Ok(false) | Err(_) if !archived => continue,
+                Ok(marked) if !marked || policy.include_scheduled_runs => {}
+                Ok(_) => {
                     kept_scheduled_runs.push(entry.path);
                     continue;
                 }
@@ -376,8 +388,8 @@ pub fn retain_sessions(
             // again under both locks in case another cleanup replaced it after selection.
             if resuming {
                 match has_scheduled_run_marker(&pending_path(&candidate.path)) {
-                    Ok(false) => {}
-                    Ok(true) => {
+                    Ok(marked) if !marked || policy.include_scheduled_runs => {}
+                    Ok(_) => {
                         report.kept_scheduled_runs.push(candidate.path.clone());
                         continue;
                     }
@@ -436,7 +448,7 @@ mod tests {
                 let store = JsonlThreadStore::new();
                 let age = SessionRetentionPolicy {
                     older_than_days: Some(0),
-                    max_bytes: None,
+                    ..Default::default()
                 };
                 let healthy = store.archive_session(&saved_session(home, false)).unwrap();
                 let marked = store.archive_session(&saved_session(home, true)).unwrap();
@@ -471,6 +483,209 @@ mod tests {
     }
 
     #[test]
+    fn include_scheduled_runs_applies_age_and_quota_to_archived_conversations() {
+        use crate::schedules::{Outcome, Rule, RunEnd, ScheduleStore, TaskDraft, TaskMode, Unit};
+        use std::sync::Arc;
+
+        for (older_than_days, max_bytes) in [(Some(0), None), (None, Some(0))] {
+            crate::history::with_redirected_orca_home("include-scheduled-runs", |home| {
+                let store = JsonlThreadStore::new();
+                let owner = saved_session(home, false);
+                let session = saved_session(home, true);
+                let archived = store.archive_session(&session).unwrap();
+                let active = saved_session(home, true);
+                let active_path = local::find_session_path(&active, false).unwrap().unwrap();
+                // Windows needs write access to change a file's times.
+                fs::OpenOptions::new()
+                    .write(true)
+                    .open(&active_path)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                    .unwrap();
+                let run_dir = crate::tasks::scheduled_task_dir(&owner, "s1").unwrap();
+                let schedules = ScheduleStore::restore(None, run_dir.parent().map(Path::to_owned));
+                schedules.set_clock(Arc::new(|| 0));
+                let draft = TaskDraft {
+                    name: "Record review".into(),
+                    rule: Rule::Every {
+                        n: 5,
+                        unit: Unit::Minutes,
+                    },
+                    prompt: "Review".into(),
+                    mode: TaskMode::AutoEdit,
+                    model: None,
+                    run_limit_secs: None,
+                    failure_limit: None,
+                };
+                let task = schedules
+                    .commit(schedules.normalize(None, draft, &Utc).unwrap())
+                    .unwrap();
+                let run = schedules.run_now(&task.id, &Utc).unwrap();
+                schedules
+                    .settle(
+                        &run.run_id,
+                        RunEnd {
+                            text: None,
+                            outcome: Outcome::Nothing,
+                            reason: None,
+                            ended_at_ms: 1000,
+                            tokens: 0,
+                            cost: 0.0,
+                            run_session: Some(session.clone()),
+                        },
+                        &Utc,
+                    )
+                    .unwrap();
+                let journal = run_dir.join("runs.jsonl");
+                let before = fs::read(&journal).unwrap();
+
+                let policy = SessionRetentionPolicy {
+                    older_than_days,
+                    max_bytes,
+                    ..Default::default()
+                };
+                let kept = retain_sessions(&policy, true).unwrap();
+                assert_eq!(
+                    kept.kept_scheduled_runs,
+                    [active_path.clone(), archived.clone()]
+                );
+                assert!(archived.exists());
+
+                let policy = SessionRetentionPolicy {
+                    include_scheduled_runs: true,
+                    ..policy
+                };
+                let preview = retain_sessions(&policy, false).unwrap();
+                assert_eq!(preview.candidates.len(), 2);
+                assert_eq!(preview.candidates[0].path, active_path);
+                assert_eq!(preview.candidates[1].path, archived);
+                assert!(preview.deleted.is_empty() && preview.kept_scheduled_runs.is_empty());
+                assert!(archived.exists());
+
+                let applied = retain_sessions(&policy, true).unwrap();
+                assert_eq!(applied.deleted, [active_path, archived]);
+                assert!(store.load_session(&session).is_err());
+                assert!(store.load_session(&active).is_err());
+                assert_eq!(fs::read(journal).unwrap(), before);
+                assert_eq!(
+                    schedules.runs_page(&task.id, None, 20).unwrap()[0].run_id,
+                    run.run_id
+                );
+                assert_eq!(schedules.records_size(&task.id).unwrap().conversations, 0);
+            });
+        }
+    }
+
+    #[test]
+    fn include_scheduled_runs_applies_age_and_quota_to_active_conversations() {
+        use crate::schedules::{Outcome, Rule, RunEnd, ScheduleStore, TaskDraft, TaskMode, Unit};
+        use std::sync::Arc;
+
+        for use_age in [true, false] {
+            crate::history::with_redirected_orca_home("active-scheduled-retention", |home| {
+                let owner = SessionWriter::start(home, "mock", None, "owner").unwrap();
+                let owner_id = owner.session_id().unwrap();
+                let owner_bytes = session_bytes(owner.path()).unwrap();
+                let run_dir = crate::tasks::scheduled_task_dir(&owner_id, "s1").unwrap();
+                let schedules = ScheduleStore::restore(None, run_dir.parent().map(Path::to_owned));
+                schedules.set_clock(Arc::new(|| 0));
+                let draft = TaskDraft {
+                    name: "Record review".into(),
+                    rule: Rule::Every {
+                        n: 5,
+                        unit: Unit::Minutes,
+                    },
+                    prompt: "Review".into(),
+                    mode: TaskMode::AutoEdit,
+                    model: None,
+                    run_limit_secs: None,
+                    failure_limit: None,
+                };
+                let task = schedules
+                    .commit(schedules.normalize(None, draft, &Utc).unwrap())
+                    .unwrap();
+                let run = schedules.run_now(&task.id, &Utc).unwrap();
+                let conversation = SessionWriter::start(home, "mock", None, "run").unwrap();
+                let path = conversation.path();
+                let session_id = conversation.session_id().unwrap();
+                writer::write_record(
+                    path,
+                    &SessionRecord::ScheduledRunMarker {
+                        ignorable: true,
+                        version: 1,
+                        owner_session: owner_id,
+                        task_id: task.id.clone(),
+                        run_id: run.run_id.clone(),
+                        due_at_ms: run.due_at_ms,
+                    },
+                )
+                .unwrap();
+                schedules
+                    .settle(
+                        &run.run_id,
+                        RunEnd {
+                            text: None,
+                            outcome: Outcome::Nothing,
+                            reason: None,
+                            ended_at_ms: 1000,
+                            tokens: 0,
+                            cost: 0.0,
+                            run_session: Some(session_id.clone()),
+                        },
+                        &Utc,
+                    )
+                    .unwrap();
+                let journal = run_dir.join("runs.jsonl");
+                let before = fs::read(&journal).unwrap();
+                assert_eq!(schedules.records_size(&task.id).unwrap().conversations, 1);
+
+                let policy = SessionRetentionPolicy {
+                    older_than_days: use_age.then_some(0),
+                    max_bytes: (!use_age).then_some(owner_bytes),
+                    ..Default::default()
+                };
+                let kept = retain_sessions(&policy, true).unwrap();
+                assert_eq!(kept.kept_scheduled_runs, [path]);
+                assert!(kept.deleted.is_empty());
+                assert!(path.exists());
+                assert!(owner.path().exists());
+
+                let policy = SessionRetentionPolicy {
+                    include_scheduled_runs: true,
+                    ..policy
+                };
+                let preview = retain_sessions(&policy, false).unwrap();
+                assert_eq!(preview.candidates.len(), 1);
+                assert_eq!(preview.candidates[0].path, path);
+                assert!(preview.deleted.is_empty());
+                assert_eq!(preview.bytes_after, owner_bytes);
+                assert!(preview.quota_satisfied);
+                assert!(path.exists());
+
+                let lease = acquire_idle_owner(path).unwrap();
+                let locked = retain_sessions(&policy, true).unwrap();
+                assert_eq!(locked.skipped, [path]);
+                assert!(locked.deleted.is_empty());
+                assert!(path.exists());
+                drop(lease);
+
+                let applied = retain_sessions(&policy, true).unwrap();
+                assert_eq!(applied.deleted, [path]);
+                assert_eq!(applied.bytes_after, preview.bytes_after);
+                assert!(applied.quota_satisfied);
+                assert!(!path.exists());
+                assert!(owner.path().exists());
+                assert_eq!(fs::read(journal).unwrap(), before);
+                let runs = schedules.runs_page(&task.id, None, 20).unwrap();
+                assert_eq!(runs.len(), 1);
+                assert_eq!(runs[0].run_id, run.run_id);
+                assert_eq!(runs[0].run_session.as_deref(), Some(session_id.as_str()));
+                assert_eq!(schedules.records_size(&task.id).unwrap().conversations, 0);
+            });
+        }
+    }
+
+    #[test]
     fn retention_keeps_marked_conversations_and_the_owners_schedule_directory() {
         crate::history::with_redirected_orca_home("scheduled-retention", |home| {
             let store = JsonlThreadStore::new();
@@ -495,7 +710,7 @@ mod tests {
             assert_eq!(no_policy.kept_scheduled_runs, [pending.clone()]);
             let age = SessionRetentionPolicy {
                 older_than_days: Some(0),
-                max_bytes: None,
+                ..Default::default()
             };
             let dry_run = retain_sessions(&age, false).unwrap();
             assert_eq!(dry_run.candidates.len(), 1);
@@ -507,7 +722,7 @@ mod tests {
             }
             let quota = SessionRetentionPolicy {
                 max_bytes: Some(0),
-                older_than_days: None,
+                ..Default::default()
             };
             let projected = retain_sessions(&quota, false).unwrap();
             assert_eq!(projected.candidates.len(), 1);

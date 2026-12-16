@@ -22,6 +22,7 @@ const REVIEWED_OPERATION_PATTERNS = new Map([
     String.raw`(?<!\bfn )\b(?:AllocConsole|FreeConsole|GenerateConsoleCtrlEvent|GetConsoleProcessList|SetConsoleCtrlHandler)\(`,
   ],
   ["unix_std_api", String.raw`std::os::unix::`],
+  ["unix_clock_gettime", String.raw`\blibc::clock_gettime\(`],
   [
     "unix_libc_process",
     String.raw`libc::(?:flock|kill|killpg|setsid|setpgid|fcntl|SIGTERM|SIGKILL|LOCK_EX|LOCK_NB|LOCK_UN|O_NONBLOCK|O_CLOEXEC|O_NOFOLLOW)`,

@@ -160,7 +160,12 @@ pub(crate) fn handle_conversation_stop(
         }
         MessageTarget::ReadOnly => {
             state.push_message(ChatMessage::System {
-                text: crate::hosted_child::READ_ONLY.to_owned(),
+                text: if state.schedule_run_visit.is_some() {
+                    crate::hosted_child::RUN_READ_ONLY
+                } else {
+                    crate::hosted_child::READ_ONLY
+                }
+                .to_owned(),
                 expanded: false,
             });
             return Some(SlashOutcome::Continue);
@@ -265,6 +270,10 @@ fn dispatch_slash_command(
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
     let mut pending_settings_action = None;
     match command {
+        SlashCommand::Console => {
+            state.request_console_toggle();
+            return Some(SlashOutcome::Continue);
+        }
         SlashCommand::New => {
             if state.status == AppStatus::Idle {
                 state.enter_running_for_command(&UserAction::NewSession);
@@ -428,7 +437,10 @@ fn dispatch_slash_command(
             open(state, config, &cwd, WORKFLOWS);
         }
         SlashCommand::SkillList => crate::surfaces::skills::open(state, config),
-        SlashCommand::Schedule => crate::surfaces::schedule::open(state),
+        SlashCommand::Schedule => {
+            crate::surfaces::schedule::open(state);
+            crate::surfaces::schedule::request_records(state, action_tx);
+        }
         SlashCommand::Worktree => crate::surfaces::work_location::open(state),
         SlashCommand::Branch => crate::surfaces::work_location::open_branches(state),
         SlashCommand::WorkflowRun { name, args } => {

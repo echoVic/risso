@@ -1,6 +1,6 @@
 
-  › /resume ╭ Rewind · confirm ────────────────────────────────────╮
-  › ? keys ·│ #1  prompt 0                                         │
+            ╭ Rewind · confirm ────────────────────────────────────╮
+            │ #1  prompt 0                                         │
             │ Mode  Restore code and conversation                  │
 ────────────│ File plan                                            │────────────
 Rewind      │ 2 to restore · 1 to delete · 4 unchanged             │

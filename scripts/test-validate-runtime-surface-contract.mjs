@@ -2499,8 +2499,8 @@ expectFailure(
     ],
     [
       "handled mouse cancellation",
-      /MouseFlow::Handled\s*=>\s*\{\s*self\.vim_state\.cancel_pending_command\(\);/,
-      "MouseFlow::Handled => { removed_mouse_cancel();",
+      /(MouseFlow::Handled\s*=>\s*\{\s*crate::surfaces::schedule::request_records\(self\.state,\s*self\.action_tx\);\s*)self\.vim_state\.cancel_pending_command\(\);/,
+      "$1removed_mouse_cancel();",
       /MouseFlow::Handled/,
     ],
     [

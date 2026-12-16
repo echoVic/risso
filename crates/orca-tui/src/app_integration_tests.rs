@@ -5948,8 +5948,6 @@ fn action_commands_leave_one_receipt_line() {
                 "/fork Receipt Branch",
                 "Forked conversation as Receipt Branch",
             ),
-            ("/new", "Started a new conversation"),
-            ("/clear", "Started a new conversation"),
         ] {
             let before = harness
                 .state
@@ -5998,7 +5996,7 @@ fn action_commands_leave_one_receipt_line() {
                     "/remember" => matches!(event, TuiEvent::Notice(_)),
                     "/model" | "/mode" => matches!(event, TuiEvent::SettingsReply { result: Ok(()), .. }),
                     "/rename" | "/fork" => matches!(event, TuiEvent::SurfaceProjectionSynced(projection) if projection.session_presentation.is_some()),
-                    _ => matches!(event, TuiEvent::NewSessionStarted),
+                    _ => unreachable!("unexpected command {command}"),
                 });
                 while let Ok(event) = harness.event_rx.recv_timeout(Duration::from_millis(50)) {
                     if let Ok(Some(event)) = accept_attached_tui_event(&mut harness.state, event) {
@@ -6015,9 +6013,7 @@ fn action_commands_leave_one_receipt_line() {
                 .iter()
                 .filter(|message| matches!(message, ChatMessage::System { .. }))
                 .count();
-            if matches!(command, "/new" | "/clear") {
-                assert_eq!(count, 1, "{command}");
-            } else if command.starts_with("/fork") {
+            if command.starts_with("/fork") {
                 assert_eq!(messages.iter().filter(|message| matches!(message, ChatMessage::System { text, .. } if text.contains(expect))).count(), 1);
             } else {
                 assert_eq!(count, before + 1, "{command}");
@@ -9761,6 +9757,43 @@ fn rewind_surface_preserves_indentation_and_diff_flags() {
     for text in ["-     run()", "+         run()", "truncated", "binary file"] {
         assert!(frame.contains(text), "missing {text} in {frame}");
     }
+}
+
+#[test]
+fn console_slash_command_shares_shortcut_availability_and_notice() {
+    let mut config = test_config(HistoryMode::Record);
+    let shared_config = Arc::new(Mutex::new(config.clone()));
+    let (mut state, _) = test_state();
+    let action_tx = state.event_tx.clone();
+    let submit = |state: &mut AppState, config: &mut RunConfig| {
+        assert!(
+            handle_slash_command("/console", config, &shared_config, state, &action_tx).is_some()
+        );
+    };
+
+    state.set_frame_area(ratatui::layout::Rect::new(0, 0, 120, 34));
+    state.viewport.total_lines = 100;
+    state.viewport.visible_height = 30;
+    state.scroll_to_top();
+    submit(&mut state, &mut config);
+    assert!(state.console.is_some());
+    assert_eq!(state.viewport.scroll_offset, 0);
+    assert!(!state.viewport.auto_scroll);
+    submit(&mut state, &mut config);
+    assert!(state.console.is_none());
+
+    crate::surfaces::sessions::open(&mut state, "");
+    submit(&mut state, &mut config);
+    assert!(state.console.is_none());
+    state.clear_command_surface();
+
+    state.set_frame_area(ratatui::layout::Rect::new(0, 0, 80, 30));
+    submit(&mut state, &mut config);
+    assert!(state.console.is_none());
+    assert!(matches!(
+        state.transcript.messages.as_slice(),
+        [ChatMessage::System { text, .. }] if text == crate::console::CONSOLE_TOO_SMALL
+    ));
 }
 
 #[test]

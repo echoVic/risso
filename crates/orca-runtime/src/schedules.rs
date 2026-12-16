@@ -1,8 +1,10 @@
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{
     DateTime, Datelike, LocalResult, NaiveDateTime, NaiveTime, TimeDelta, TimeZone, Utc, Weekday,
@@ -16,7 +18,11 @@ use crate::thread_store::SessionWriter;
 pub mod delivery;
 
 mod files;
+mod history;
 pub mod run;
+pub(crate) mod wake;
+
+pub use history::{Cleared, RecordsSize};
 
 pub const MAX_TASKS: usize = 10;
 pub const MIN_INTERVAL_MINUTES: u32 = 5;
@@ -285,10 +291,16 @@ pub struct RunRecord {
     pub run_session: Option<String>,
     pub makes_up: bool,
     pub task_revision: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub background_stopped: u32,
     // A coalesced skip is labelled with its first due time. Crash recovery
     // also needs the last due time, even if the local zone has since changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_overlap_at_ms: Option<i64>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 impl RunEnd {
@@ -324,6 +336,7 @@ impl RunRecord {
             run_session: end.run_session,
             makes_up: flight.makes_up,
             task_revision: flight.task_revision.unwrap_or(task.revision),
+            background_stopped: 0,
             last_overlap_at_ms: None,
         }
     }
@@ -356,9 +369,12 @@ pub struct ScheduleStore {
     state: Mutex<StoreState>,
     clock: Mutex<AlarmClock>,
     monotonic_clock: Mutex<Arc<dyn Fn() -> Instant + Send + Sync>>,
+    sleep_counting_clock: Mutex<SleepCountingClock>,
     session_file: Option<PathBuf>,
     updates: watch::Sender<SchedulesView>,
 }
+
+type SleepCountingClock = Arc<dyn Fn() -> Option<Duration> + Send + Sync>;
 
 impl ScheduleStore {
     /// `task_dir` is the conversation's `schedules` directory.
@@ -396,6 +412,7 @@ impl ScheduleStore {
             }),
             clock: Mutex::new(Arc::new(|| Utc::now().timestamp_millis())),
             monotonic_clock: Mutex::new(Arc::new(Instant::now)),
+            sleep_counting_clock: Mutex::new(Arc::new(wake::sleep_counting_now)),
             session_file: session_file.map(Path::to_path_buf),
             updates,
         })
@@ -426,6 +443,28 @@ impl ScheduleStore {
                 .expect("schedule monotonic clock lock"),
         );
         clock()
+    }
+
+    #[doc(hidden)]
+    pub fn set_sleep_counting_clock(&self, clock: SleepCountingClock) {
+        *self
+            .sleep_counting_clock
+            .lock()
+            .expect("schedule sleep-counting clock lock") = clock;
+    }
+
+    pub(crate) fn clock_readings(&self) -> wake::Readings {
+        let clock = Arc::clone(
+            &self
+                .sleep_counting_clock
+                .lock()
+                .expect("schedule sleep-counting clock lock"),
+        );
+        wake::Readings {
+            wall_ms: self.now_ms(),
+            monotonic: self.monotonic_now(),
+            sleep_counting: clock(),
+        }
     }
 
     pub fn normalize<Tz: TimeZone>(
@@ -622,17 +661,36 @@ impl ScheduleStore {
     }
 
     pub fn take_due<Tz: TimeZone>(&self, tz: &Tz) -> Vec<DueRun> {
-        let now = self.now_ms();
+        self.take_due_after_wake(tz, self.now_ms(), None, &HashSet::new())
+    }
+
+    pub(crate) fn take_due_after_wake<Tz: TimeZone>(
+        &self,
+        tz: &Tz,
+        now: i64,
+        wake_gap: Option<&RangeInclusive<i64>>,
+        make_up: &HashSet<String>,
+    ) -> Vec<DueRun> {
         let result = self.change(|snapshot, files| {
             let mut due = Vec::new();
             for task in &mut snapshot.tasks {
-                if task_number(&task.id).is_none() {
+                if task_number(&task.id).is_none() || task.state != TaskState::Active {
                     continue;
                 }
-                let Some(mut due_at) = task
-                    .next_due_at_ms
-                    .filter(|&at| at <= now && task.state == TaskState::Active)
-                else {
+                if make_up.contains(&task.id) {
+                    if task.in_flight.is_none() {
+                        let previous_due = task.next_due_at_ms;
+                        task.next_due_at_ms = next_time(&task.rule, now, tz);
+                        if let Some(at) = previous_due.filter(|&at| at <= now) {
+                            task.last_scheduled_due_at_ms =
+                                task.last_scheduled_due_at_ms.max(Some(at));
+                        }
+                        let run_id = format!("{}-{now}-{}", task.id, uuid::Uuid::new_v4());
+                        due.push(task.start(run_id, now, now, true, previous_due));
+                    }
+                    continue;
+                }
+                let Some(mut due_at) = task.next_due_at_ms.filter(|&at| at <= now) else {
                     continue;
                 };
                 // An edit or resume after a wall-clock reversal can revisit a due instant.
@@ -688,7 +746,8 @@ impl ScheduleStore {
                     continue;
                 }
                 let next_after_due = next_time(&task.rule, due_at, tz);
-                let makes_up = next_after_due.is_some_and(|at| at <= now);
+                let makes_up = next_after_due.is_some_and(|at| at <= now)
+                    || wake_gap.is_some_and(|gap| gap.contains(&due_at));
                 let previous_due = task.next_due_at_ms;
                 task.next_due_at_ms = next_time(&task.rule, now, tz);
                 task.last_scheduled_due_at_ms = Some(due_at);
@@ -761,6 +820,24 @@ impl ScheduleStore {
         end: RunEnd,
         tz: &Tz,
     ) -> Result<(Task, RunRecord), ScheduleError> {
+        self.settle_run_with_details(run_id, end, tz, None, 0)
+    }
+
+    pub(crate) fn settle_run_with_details<Tz: TimeZone>(
+        &self,
+        run_id: &str,
+        mut end: RunEnd,
+        tz: &Tz,
+        duration: Option<Duration>,
+        background_stopped: u32,
+    ) -> Result<(Task, RunRecord), ScheduleError> {
+        if end.outcome == Outcome::Failed
+            && let Some(reason) = end.reason.as_deref()
+            && let Some(index_failure) = reason.strip_prefix("The run could not start: ")
+            && index_failure.starts_with(crate::tasks::TASK_INDEX_WRITE_FAILURE_PREFIX)
+        {
+            end.reason = Some(index_failure.to_owned());
+        }
         self.change(|snapshot, files| {
             let task = snapshot
                 .tasks
@@ -774,7 +851,11 @@ impl ScheduleStore {
                 })
                 .ok_or_else(|| ScheduleError::NotFound(run_id.to_owned()))?;
             let flight = task.in_flight.take().expect("found in-flight run");
-            let proposed = RunRecord::from_end(task, &flight, end);
+            let mut proposed = RunRecord::from_end(task, &flight, end);
+            proposed.background_stopped = background_stopped;
+            if let Some(duration) = duration {
+                proposed.duration_ms = i64::try_from(duration.as_millis()).unwrap_or(i64::MAX);
+            }
             let (mut records, last_overlap) = files.record_runs(&task.id, vec![proposed])?;
             // The overlap journal may be ahead of the due cursor after a crash.
             task.last_scheduled_due_at_ms = task.last_scheduled_due_at_ms.max(last_overlap);

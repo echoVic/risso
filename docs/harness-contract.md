@@ -31,7 +31,7 @@ Options:
 
 ## Interactive command surfaces
 
-`/resume` searches saved conversations. In Sessions, `Ctrl+E` asks before archiving. `Ctrl+G` switches to archived conversations, where `Ctrl+E` restores the selection immediately. `/config` opens model, reasoning effort, and approval mode. `/mode` starts on the approval mode field. `/mcp` shows servers, tools, and prompts. Choose **Add a server** to save stdio or HTTP settings to the user configuration. Saved settings take effect the next time Risso attaches a runtime to a new, resumed, forked, or side conversation.
+`/console` or `Ctrl+T` opens and closes the console. `/resume` searches saved conversations. In Sessions, `Ctrl+E` asks before archiving. `Ctrl+G` switches to archived conversations, where `Ctrl+E` restores the selection immediately. `/config` opens model, reasoning effort, and approval mode. `/mode` starts on the approval mode field. `/mcp` shows servers, tools, and prompts. Choose **Add a server** to save stdio or HTTP settings to the user configuration. Saved settings take effect the next time Risso attaches a runtime to a new, resumed, forked, or side conversation.
 
 Type to search a surface, use arrows to select, and use `Tab` to switch tabs or fields. Press `Space` with an empty search to toggle a preview on narrow terminals. `Esc` backs out of the form, search, narrow preview, and surface in order. Open Help with `?`, `F1`, or `Ctrl+K` and search its `keys` and `commands` tabs.
 

@@ -1,11 +1,11 @@
 
-  Risso  v0.4.32
+                                 Risso  v0.4.32
 
-  model   deepseek-flash · max · auto-edit
-  cwd     /Users/dev/Documents/GitHub/blade-deepseek · git:main
+                        deepseek-flash · max · auto-edit
+             /Users/dev/Documents/GitHub/blade-deepseek · git:main
 
-  › /resume to continue a saved conversation
-  › ? keys · / commands · @ files · $ skills
+                    /resume to continue a saved conversation
+                    ? keys   / commands   @ files   $ skills
 
 ────────────────────────────────────────────────────────────────────────────────
 Work location  Locations  Branches

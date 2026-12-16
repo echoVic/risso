@@ -143,6 +143,7 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
             crate::input_event_actions::scroll_conversation(self.state, lines, now);
         } else {
             handle_scroll_lines(self.state, lines, now);
+            crate::surfaces::schedule::request_records(self.state, self.action_tx);
         }
     }
 
@@ -249,6 +250,7 @@ impl<'a, 'text> RendererInputRouter<'a, 'text> {
                 match handle_mouse_event(&event, self.state, self.textarea, now) {
                     MouseFlow::NotMouse => {}
                     MouseFlow::Handled => {
+                        crate::surfaces::schedule::request_records(self.state, self.action_tx);
                         self.vim_state.cancel_pending_command();
                         return Ok(None);
                     }

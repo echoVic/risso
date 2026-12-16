@@ -620,6 +620,9 @@ pub struct AppState {
     pub(crate) attached_session: bool,
     pub full_access_confirmation: Option<FullAccessConfirmation>,
     pub(crate) command_surface: Option<CommandSurface>,
+    pub(crate) schedule_run_visit: Option<crate::surfaces::schedule::RunVisit>,
+    pub(crate) schedule_parent_composer:
+        Option<crate::runtime_event_actions::ScheduleParentComposer>,
     pub(crate) console: Option<crate::console::ConsoleState>,
     pub(crate) preview_load: Option<u64>,
     pub(crate) catalog_read: Option<u64>,
@@ -998,10 +1001,18 @@ impl AppState {
     }
 
     pub(crate) fn push_action_receipt(&mut self, text: &str) {
+        self.push_notice(crate::command_surface::single_line(text));
+    }
+
+    pub(crate) fn push_notice(&mut self, text: String) {
+        let before_content = self.transcript.has_only_welcome_notices();
         self.push_message(ChatMessage::System {
-            text: crate::command_surface::single_line(text),
+            text,
             expanded: false,
         });
+        if before_content {
+            self.transcript.welcome_notice_count += 1;
+        }
     }
 
     pub(crate) fn begin_recap(
@@ -1215,6 +1226,8 @@ impl AppState {
             attached_session: false,
             full_access_confirmation: None,
             command_surface: None,
+            schedule_run_visit: None,
+            schedule_parent_composer: None,
             console: None,
             preview_load: None,
             catalog_read: None,
@@ -1342,10 +1355,16 @@ impl AppState {
         )
     }
 
-    /// The transcript cache mouse interaction should read from: the welcome
-    /// cache while no messages exist, the live transcript cache afterwards.
+    pub(crate) fn welcome_visible(&self) -> bool {
+        self.status != AppStatus::Setup
+            && !self.startup_history_pending
+            && !self.transcript.awaiting_conversation
+            && self.transcript.has_only_welcome_notices()
+    }
+
+    /// Mouse interaction reads from the same cache as the renderer.
     pub(crate) fn active_transcript_cache(&self) -> &TranscriptRenderCache {
-        if self.transcript.messages.is_empty() {
+        if self.welcome_visible() {
             &self.transcript.welcome_render_cache
         } else {
             &self.transcript.render_cache
@@ -1558,6 +1577,9 @@ impl AppState {
 
     pub(crate) fn push_message(&mut self, message: ChatMessage) {
         self.reconcile_message_tracking();
+        if self.welcome_visible() {
+            self.invalidate_selection();
+        }
         if matches!(&message, ChatMessage::Diagnostic(_)) {
             self.turn_diagnostic_seen = true;
         }
@@ -1610,7 +1632,11 @@ impl AppState {
         self.reset_assistant_stream();
         self.transcript.pending_deliveries.clear();
         self.reset_queued_user_messages();
-        self.transcript.messages = messages.into_iter().collect();
+        // Local welcome notices are absent from authoritative history snapshots.
+        self.transcript
+            .messages
+            .truncate(self.transcript.welcome_notice_count);
+        self.transcript.messages.extend(messages);
         self.turn_diagnostic_seen = self
             .transcript
             .messages
@@ -1634,6 +1660,8 @@ impl AppState {
         self.reset_queued_user_messages();
         self.transcript.search.reset();
         self.transcript.messages.clear();
+        self.transcript.welcome_notice_count = 0;
+        self.transcript.awaiting_conversation = false;
         self.turn_diagnostic_seen = false;
         self.transcript.message_revisions.clear();
         self.transcript.tool_call_indices.clear();
@@ -1645,6 +1673,7 @@ impl AppState {
         self.transcript.finalized_count = 0;
         self.transcript.flushed_count = 0;
         self.transcript.call_start = 0;
+        self.viewport.total_lines = 0;
         self.viewport.unseen_messages = 0;
         self.invalidate_selection();
     }
@@ -1737,6 +1766,7 @@ impl AppState {
             self.clear_pending_edit_highlights();
         }
         self.transcript.messages.truncate(len);
+        self.transcript.welcome_notice_count = self.transcript.welcome_notice_count.min(len);
         self.transcript.message_revisions.truncate(len);
         self.transcript.render_cache.truncate(len);
         self.transcript.finalized_count = self.transcript.finalized_count.min(len);
@@ -1810,6 +1840,11 @@ impl AppState {
         if index >= self.transcript.message_revisions.len() {
             return false;
         }
+        if index < self.transcript.welcome_notice_count
+            && !matches!(self.transcript.messages[index], ChatMessage::System { .. })
+        {
+            self.transcript.welcome_notice_count = index;
+        }
         let old_revision = self.transcript.message_revisions[index];
         self.cancel_pending_edit_highlight_for_message(index, old_revision);
         self.remove_applied_highlight_for_message(index);
@@ -1837,6 +1872,7 @@ impl AppState {
         let mut retained_finalized = 0;
         let mut retained_flushed = 0;
         let mut retained_before_call = 0;
+        let mut retained_welcome_notices = 0;
         let mut retained_mask = Vec::with_capacity(messages.len());
         let mut removed_tool_revisions = Vec::new();
         for (index, (message, revision)) in messages.into_iter().zip(revisions).enumerate() {
@@ -1849,6 +1885,8 @@ impl AppState {
                 retained_finalized += usize::from(index < finalized_count);
                 retained_flushed += usize::from(index < flushed_count);
                 retained_before_call += usize::from(index < call_start);
+                retained_welcome_notices +=
+                    usize::from(index < self.transcript.welcome_notice_count);
                 self.transcript.messages.push(message);
                 self.transcript.message_revisions.push(revision);
             } else if matches!(message, ChatMessage::ToolCall { .. }) {
@@ -1867,6 +1905,7 @@ impl AppState {
         self.transcript.finalized_count = retained_finalized;
         self.transcript.flushed_count = retained_flushed;
         self.transcript.call_start = retained_before_call;
+        self.transcript.welcome_notice_count = retained_welcome_notices;
         if retained_mask.iter().any(|retain| !retain) {
             for revision in removed_tool_revisions {
                 self.remove_applied_highlight_revision(revision);
@@ -2244,6 +2283,9 @@ impl AppState {
     /// themselves settled — flushing them now would print them out of order.
     pub fn flushable_prefix_end(&self, turn_ended: bool) -> usize {
         let mut end = self.transcript.flushed_count;
+        if self.transcript.has_only_welcome_notices() {
+            return end;
+        }
         while end < self.transcript.messages.len() && self.message_is_settled(end, turn_ended) {
             end += 1;
         }

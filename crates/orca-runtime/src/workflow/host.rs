@@ -1474,6 +1474,8 @@ mod tests {
 
     #[test]
     fn workflow_bootstrap_retries_stdin_and_delivers_agent_results() {
+        // Keep Node discovery and launch in the same environment scope.
+        let _guard = crate::history::lock_test_env();
         if !WorkflowHost::node_available() {
             return;
         }

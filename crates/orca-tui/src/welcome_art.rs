@@ -86,6 +86,16 @@ pub(crate) enum WelcomeArt {
 }
 
 impl WelcomeArt {
+    // The large dolphin's pixel mass sits about one column right of its box centre.
+    const LARGE_LEFT_CORRECTION: usize = 1;
+
+    pub(crate) const fn left_centre_correction(self) -> usize {
+        match self {
+            Self::Large => Self::LARGE_LEFT_CORRECTION,
+            Self::Head => 0,
+        }
+    }
+
     pub(crate) const fn columns(self) -> usize {
         self.sprite()[0].len()
     }
@@ -246,9 +256,13 @@ impl WelcomeArtAnimation {
     pub(crate) fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
-            self.started_at = None;
-            self.frame = None;
+            self.restart();
         }
+    }
+
+    pub(crate) fn restart(&mut self) {
+        self.started_at = None;
+        self.frame = None;
     }
 
     /// Keeps the start time after the last frame so a visible welcome plays only once.
@@ -516,6 +530,11 @@ mod tests {
         assert!(animation.sync(now + Duration::from_secs(8), false));
         assert!(!animation.is_playing());
         assert!(animation.sync(now + Duration::from_secs(9), true));
+        assert_eq!(animation.frame(), Some(0));
+
+        // A fresh conversation can replace an empty one between renderer iterations.
+        animation.restart();
+        assert!(animation.sync(now + Duration::from_secs(10), true));
         assert_eq!(animation.frame(), Some(0));
     }
 }

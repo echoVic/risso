@@ -1,6 +1,7 @@
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
 use orca_core::approval_types::{ApprovalMode, ApprovalRequest, ApprovalResolution};
@@ -20,7 +21,7 @@ use crate::runtime_permission::{
 };
 use crate::surface::SurfacePermissionOrigin;
 
-pub(crate) const PINNED_CONTEXT: &str = " You are running a recurring task with nobody watching. Your permissions were fixed when the person confirmed the task. A call that needs an approval ends the run, so do not attempt what the task's mode does not allow; say in your final message what you left undone.";
+pub(crate) const PINNED_CONTEXT: &str = " You are running a recurring task with nobody watching. Your permissions were fixed when the person confirmed the task. A call that needs an approval ends the run, so do not attempt what the task's mode does not allow; say in your final message what you left undone. Anything you start in the background is stopped when you end, so wait for what you need.";
 
 #[derive(Clone)]
 pub(crate) struct Refusal {
@@ -35,6 +36,7 @@ pub(crate) struct ScheduledRunContext {
     cancel: CancelToken,
     nothing_to_report: AtomicBool,
     refusal: Mutex<Option<Refusal>>,
+    background_tasks: Mutex<Vec<String>>,
 }
 
 impl ScheduledRunContext {
@@ -51,6 +53,7 @@ impl ScheduledRunContext {
             cancel,
             nothing_to_report: AtomicBool::new(false),
             refusal: Mutex::new(None),
+            background_tasks: Mutex::new(Vec::new()),
         }
     }
 
@@ -79,6 +82,22 @@ impl ScheduledRunContext {
 
     pub(crate) fn nothing_to_report(&self) -> bool {
         self.nothing_to_report.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn note_background(&self, id: &str) {
+        self.background_tasks
+            .lock()
+            .expect("scheduled background tasks lock")
+            .push(id.to_owned());
+    }
+
+    pub(crate) fn take_background_tasks(&self) -> Vec<String> {
+        std::mem::take(
+            &mut *self
+                .background_tasks
+                .lock()
+                .expect("scheduled background tasks lock"),
+        )
     }
 }
 
@@ -149,6 +168,11 @@ pub enum StopCause {
     TimeLimit,
     Person,
     Leaving,
+    Wake {
+        reason: String,
+        ended_at_ms: i64,
+        duration: Duration,
+    },
     Refused {
         tool: String,
         target: Option<String>,
@@ -187,6 +211,7 @@ pub(crate) fn run_end(
         }
         (Some(StopCause::Person), _) => interrupted("Stopped by you"),
         (Some(StopCause::Leaving), _) => interrupted("The conversation was closed during the run"),
+        (Some(StopCause::Wake { reason, .. }), _) => interrupted(reason),
         (Some(StopCause::Refused { tool, target }), _) => {
             failure(refusal_reason(tool, target.as_deref()))
         }

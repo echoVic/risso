@@ -28,7 +28,7 @@ use crate::hosted_session::{
     HistoryTarget, HostedConversation, hosted_projection_batch_from_snapshot,
 };
 use crate::operation_controller::TuiSurfaceTaskControl;
-use crate::protocol::{SessionAttachmentId, TuiEvent};
+use crate::protocol::{ScheduleRunRequest, SessionAttachmentId, TuiEvent};
 use crate::surface_projection::{SurfaceProjectionState, TuiSurfaceProjection};
 use crate::types::SideParentStatus;
 
@@ -71,6 +71,7 @@ pub(crate) struct HostedChildFocus {
     bound_thread_id: String,
     pub(crate) child_event_tx: mpsc::Sender<TuiEvent>,
     pub(crate) child_attachment: SessionAttachmentId,
+    pub(crate) schedule_run: Option<ScheduleRunRequest>,
 }
 
 impl HostedChildFocus {
@@ -739,6 +740,7 @@ pub(crate) enum HostedChildAction {
         task_id: String,
         expected_revision: u64,
     },
+    ScheduleRun(ScheduleRunRequest),
     Return,
 }
 
@@ -802,6 +804,7 @@ pub(crate) fn handle_hosted_child_action(
         } => focus_child(
             task_id,
             expected_revision,
+            None,
             thread,
             focus,
             side_active,
@@ -812,6 +815,103 @@ pub(crate) fn handle_hosted_child_action(
             attachment_routing,
             control,
         ),
+        HostedChildAction::ScheduleRun(request) => {
+            let Some(parent) = thread.as_ref().cloned().filter(|parent| {
+                !side_active
+                    && focus.is_none()
+                    && request.attachment == Some(*session_attachment)
+                    && request.owner.as_deref() == Some(parent.thread_id())
+            }) else {
+                return;
+            };
+            let Some(store) = parent.schedules() else {
+                return;
+            };
+            let live = store
+                .view()
+                .live
+                .into_iter()
+                .find(|run| run.task_id == request.task_id && run.run_id == request.run_id);
+            if let Some(run) = live
+                && parent
+                    .task_registry()
+                    .get_cached(&run.agent_task_id)
+                    .is_some_and(|row| !ended(row.status))
+            {
+                focus_child(
+                    run.agent_task_id,
+                    0,
+                    Some(request),
+                    thread,
+                    focus,
+                    side_active,
+                    host,
+                    root_event_tx,
+                    event_tx,
+                    session_attachment,
+                    attachment_routing,
+                    control,
+                );
+                return;
+            }
+            let session = match store.run_record(&request.task_id, &request.run_id) {
+                Ok(Some(record)) => record.run_session,
+                Ok(None) => None,
+                Err(error) => {
+                    reject(event_tx, &error.to_string());
+                    return;
+                }
+            };
+            let Some(session) = session.filter(|id| uuid::Uuid::parse_str(id).is_ok()) else {
+                return;
+            };
+            let Ok(snapshot) = read_parent_snapshot(&parent) else {
+                return;
+            };
+            let saved = crate::hosted_session::load_saved_history_fallback(&session)
+                .ok()
+                .filter(|saved| {
+                    saved.meta.session_id == session
+                        && saved.meta.parent_id.as_deref() == Some(parent.thread_id())
+                });
+            let conversation = if saved.is_some() {
+                let mut conversation =
+                    cold_conversation(parent.thread_id(), &session, saved, Vec::new);
+                finish_conversation(&mut conversation, RUN_READ_ONLY);
+                conversation
+            } else {
+                HostedConversation {
+                    messages: vec![crate::transcript_state::ChatMessage::System {
+                        text: "This run's conversation was removed by risso storage.".into(),
+                        expanded: false,
+                    }],
+                    agent_lines: Default::default(),
+                    plan: None,
+                }
+            };
+            let mut finished = HostedChildFocus {
+                parent_thread: parent,
+                parent_event_tx: event_tx.clone(),
+                parent_attachment: *session_attachment,
+                interactive: None,
+                task_id: request.run_id.clone(),
+                bound_thread_id: session,
+                child_event_tx: event_tx.clone(),
+                child_attachment: *session_attachment,
+                schedule_run: Some(request),
+            };
+            present_finished_child(
+                &mut finished,
+                &snapshot,
+                None,
+                conversation,
+                None,
+                attachment_routing,
+                root_event_tx,
+                control,
+            );
+            *focus = Some(finished);
+        }
         HostedChildAction::Return => return_to_parent(
             thread,
             focus,
@@ -828,6 +928,7 @@ pub(crate) fn handle_hosted_child_action(
 fn focus_child(
     task_id: String,
     expected_revision: u64,
+    schedule_run: Option<ScheduleRunRequest>,
     thread: &mut Option<RuntimeThreadHandle>,
     focus: &mut Option<HostedChildFocus>,
     side_active: bool,
@@ -942,6 +1043,7 @@ fn focus_child(
             bound_thread_id: binding.child_thread_id,
             child_event_tx: event_tx.clone(),
             child_attachment: parent_attachment,
+            schedule_run: None,
         };
         show_finished_child(
             &mut finished,
@@ -1001,6 +1103,13 @@ fn focus_child(
         Some(parent_attachment),
         false,
     );
+    if let Some(request) = &schedule_run {
+        let _ = send_attached_event(
+            root_event_tx,
+            child_attachment,
+            TuiEvent::ScheduleRunOpened(request.clone()),
+        );
+    }
     *thread = Some(child_thread.clone());
     *event_tx = child_event_tx.clone();
     *session_attachment = child_attachment;
@@ -1063,6 +1172,7 @@ fn focus_child(
         child_event_tx,
         child_attachment,
         interactive: Some((child_thread, child_bridge)),
+        schedule_run,
     });
     // Start the relay only after the child reset is queued so hydration and
     // live child events cannot race ahead of the visible focus transition.
@@ -1093,6 +1203,7 @@ fn focus_child(
 }
 
 pub(crate) const READ_ONLY: &str = "This agent has finished. Its conversation is read-only.";
+pub(crate) const RUN_READ_ONLY: &str = "This run has ended. Its conversation is read-only.";
 const CHECKPOINT: &str =
     "This agent's conversation could not be loaded. Showing its last checkpoint.";
 
@@ -1158,6 +1269,25 @@ fn show_finished_child(
             None,
         ),
     };
+    let notice = if focus.schedule_run.is_some() {
+        RUN_READ_ONLY
+    } else {
+        READ_ONLY
+    };
+    finish_conversation(&mut conversation, notice);
+    present_finished_child(
+        focus,
+        parent,
+        projection,
+        conversation,
+        closed_queue,
+        routing,
+        root,
+        control,
+    );
+}
+
+fn finish_conversation(conversation: &mut HostedConversation, notice: &str) {
     for message in &mut conversation.messages {
         if let crate::transcript_state::ChatMessage::Diagnostic(diagnostic) = message {
             diagnostic.for_read_only_child();
@@ -1166,9 +1296,22 @@ fn show_finished_child(
     conversation
         .messages
         .push(crate::transcript_state::ChatMessage::System {
-            text: READ_ONLY.to_string(),
+            text: notice.to_owned(),
             expanded: false,
         });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_finished_child(
+    focus: &mut HostedChildFocus,
+    parent: &SurfaceSnapshot,
+    projection: Option<Box<SurfaceProjectionState>>,
+    conversation: HostedConversation,
+    closed_queue: Option<orca_runtime::prompt_queue::PromptQueueSnapshot>,
+    routing: &Arc<Mutex<AttachmentRouting>>,
+    root: &mpsc::Sender<TuiEvent>,
+    control: &TuiSurfaceTaskControl,
+) {
     let attachment = AttachmentRouting::allocate_next(routing);
     focus.child_attachment = attachment;
     focus.child_event_tx =
@@ -1180,6 +1323,13 @@ fn show_finished_child(
         Some(focus.parent_attachment),
         false,
     );
+    if let Some(request) = &focus.schedule_run {
+        let _ = send_attached_event(
+            root,
+            attachment,
+            TuiEvent::ScheduleRunOpened(request.clone()),
+        );
+    }
     // Keep parent events ordered with the reset. Main may have finished while
     // we were loading the child's transcript from the earlier snapshot.
     {
@@ -1457,6 +1607,13 @@ fn return_to_parent(
         child_focus.parent_attachment,
         TuiEvent::ChildFocusChanged { task_id: None },
     );
+    if let Some(request) = child_focus.schedule_run {
+        let _ = send_attached_event(
+            root_event_tx,
+            child_focus.parent_attachment,
+            TuiEvent::ScheduleRunReturned(request),
+        );
+    }
 }
 
 fn reject(event_tx: &mpsc::Sender<TuiEvent>, message: &str) {

@@ -36,6 +36,10 @@
       "std::os::unix::"
     ],
     [
+      "unix_clock_gettime",
+      "\\blibc::clock_gettime\\("
+    ],
+    [
       "unix_libc_process",
       "libc::(?:flock|kill|killpg|setsid|setpgid|fcntl|SIGTERM|SIGKILL|LOCK_EX|LOCK_NB|LOCK_UN|O_NONBLOCK|O_CLOEXEC|O_NOFOLLOW)"
     ],
@@ -119,6 +123,18 @@
     ]
   ],
   "foundation_exceptions": [
+    [
+      "scheduled-run-sleep-counting-clock",
+      "crates/orca-runtime/src/schedules/wake.rs",
+      "unix_clock_gettime",
+      1
+    ],
+    [
+      "termination-signals-test-monotonic-clock",
+      "crates/orca-runtime/src/termination_signals.rs",
+      "unix_clock_gettime",
+      1
+    ],
     [
       "updater-ctrl-c-console-fixture",
       "crates/orca-runtime/src/update_check.rs",

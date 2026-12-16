@@ -13,7 +13,7 @@
       "subcommands": []
     },
     "storage": {
-      "options": ["--max-bytes", "--older-than-days", "--apply"],
+      "options": ["--max-bytes", "--older-than-days", "--include-scheduled-runs", "--apply"],
       "subcommands": []
     },
     "rewind": {

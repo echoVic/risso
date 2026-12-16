@@ -97,7 +97,7 @@ use crate::runtime_actor::operation_recovery::{
 use crate::runtime_execution_policy::RuntimeExecutionPolicyHandle;
 use crate::runtime_surface as surface;
 use crate::schedules::delivery::{DeliveryFeed, PresentedDelivery};
-use crate::schedules::{RunNowOutcome, ScheduleError, ScheduleStore, SchedulesView};
+use crate::schedules::{Cleared, RunNowOutcome, ScheduleError, ScheduleStore, SchedulesView};
 use crate::tasks::{
     DetachedPermissionRequest, DurableTypedProviderOutcome, MainSessionTerminalUpdate,
     TaskRegistry, detached_permission_interaction_id,
@@ -118,6 +118,8 @@ mod thread_actor_goal;
 mod thread_actor_interaction;
 #[path = "runtime_actor/thread_actor_operation.rs"]
 mod thread_actor_operation;
+#[path = "runtime_actor/thread_actor_schedule_history.rs"]
+mod thread_actor_schedule_history;
 #[path = "runtime_actor/thread_actor_schedules.rs"]
 mod thread_actor_schedules;
 #[path = "runtime_actor/thread_actor_shell_tasks.rs"]
@@ -4544,6 +4546,16 @@ impl RuntimeThreadHandle {
         ScheduleRunNow(self.command_tx.clone()).run(id)
     }
 
+    pub fn clear_schedule_history(&self, id: &str) -> Result<Cleared, ScheduleError> {
+        let (reply, receive) = mpsc::sync_channel(1);
+        self.try_send(ThreadCommand::ClearScheduleHistory {
+            id: id.to_owned(),
+            reply,
+        })
+        .map_err(|_| ScheduleError::NotAttached)?;
+        receive.recv().unwrap_or(Err(ScheduleError::NotAttached))
+    }
+
     /// Subscribe to authoritative queue revisions. Receivers can always read
     /// the latest full snapshot, so missed wakeups do not lose state.
     pub fn subscribe_prompt_queue(
@@ -5556,6 +5568,10 @@ enum ThreadCommand {
     ScheduleControl {
         action: ScheduleControl,
         reply: SyncSender<Result<SchedulesView, ScheduleError>>,
+    },
+    ClearScheduleHistory {
+        id: String,
+        reply: SyncSender<Result<Cleared, ScheduleError>>,
     },
     AlarmControl {
         action: AlarmControl,
@@ -19378,10 +19394,7 @@ impl ThreadActor {
     }
 
     /// Seal the resident surface hub so no new attachments can observe a live
-    /// pre-close snapshot. Idempotent: calling it again is a no-op. Called both
-    /// before delivering `ThreadShutdownAck::Complete` (so a caller observing
-    /// shutdown completion cannot race a fresh attach) and as a post-loop safety
-    /// net for break paths that never send an ack.
+    /// pre-close snapshot while the actor releases its surface state.
     fn seal_resident_surface(&self, reason: surface::SurfaceSubscriptionSealReason) {
         if let Some(resident) = self.resident_surface.0.as_ref() {
             resident.hub.seal_subscriptions(reason);
@@ -19395,6 +19408,7 @@ impl ThreadActor {
         mut mcp_change_rx: tokio_mpsc::Receiver<()>,
     ) {
         let mut subscription_seal_reason = surface::SurfaceSubscriptionSealReason::ThreadClosed;
+        let mut shutdown_reply = None;
         let mut subagent_relay_poll = subagent_relay_poll_interval();
         // The surface is live: show the session's MCP servers, connected or
         // still connecting. Should the commit fail, the next change to them
@@ -19711,20 +19725,12 @@ impl ThreadActor {
                             let background_shutdown =
                                 self.shutdown_background_tasks(reason, &mut command_rx).await;
                             if let Some(reply) = reply {
-                                let ack = match background_shutdown {
-                                    Ok(()) => ThreadShutdownAck::Complete,
-                                    Err(error) => ThreadShutdownAck::Failed(error),
-                                };
-                                if matches!(ack, ThreadShutdownAck::Complete) {
-                                    // Seal the surface hub *before* delivering the ack so a
-                                    // caller that observes shutdown completion immediately cannot
-                                    // race a fresh attachment that still reads the pre-close
-                                    // snapshot. Without this, `shutdown()` can return while the
-                                    // hub still reports `ready`, and a subsequent `read_snapshot`
-                                    // attaches successfully instead of failing closed.
-                                    self.seal_resident_surface(subscription_seal_reason);
+                                match background_shutdown {
+                                    Ok(()) => shutdown_reply = Some(reply),
+                                    Err(error) => {
+                                        let _ = reply.send(ThreadShutdownAck::Failed(error));
+                                    }
                                 }
-                                let _ = reply.send(ack);
                             }
                             break;
                         }
@@ -19986,14 +19992,12 @@ impl ThreadActor {
                                     .and(background_shutdown)
                                     .and(pause_result);
                                 if let Some(reply) = reply {
-                                    let ack = match shutdown_result {
-                                        Ok(()) => ThreadShutdownAck::Complete,
-                                        Err(error) => ThreadShutdownAck::Failed(error),
-                                    };
-                                    if matches!(ack, ThreadShutdownAck::Complete) {
-                                        self.seal_resident_surface(subscription_seal_reason);
+                                    match shutdown_result {
+                                        Ok(()) => shutdown_reply = Some(reply),
+                                        Err(error) => {
+                                            let _ = reply.send(ThreadShutdownAck::Failed(error));
+                                        }
                                     }
-                                    let _ = reply.send(ack);
                                 }
                                 break;
                             }
@@ -20080,15 +20084,13 @@ impl ThreadActor {
                                 }
                                 std::future::pending::<()>().await;
                             }
-                            if let Some(reply) = reply.as_ref() {
-                                let ack = match pause_result {
-                                    Ok(()) => ThreadShutdownAck::Complete,
-                                    Err(error) => ThreadShutdownAck::Failed(error),
-                                };
-                                if matches!(ack, ThreadShutdownAck::Complete) {
-                                    self.seal_resident_surface(subscription_seal_reason);
+                            if let Some(reply) = reply {
+                                match pause_result {
+                                    Ok(()) => shutdown_reply = Some(reply),
+                                    Err(error) => {
+                                        let _ = reply.send(ThreadShutdownAck::Failed(error));
+                                    }
                                 }
-                                let _ = reply.send(ack);
                             }
                             break;
                         }
@@ -20158,6 +20160,21 @@ impl ThreadActor {
         self.recap_cancellations.clear();
         self.recap_inflight_keys.clear();
         self.seal_resident_surface(subscription_seal_reason);
+        drop(self.resident_surface.0.take());
+        if let Some(reply) = shutdown_reply {
+            // Complete means this conversation's file writes are finished and its owner lease is free.
+            let _ = reply.send(ThreadShutdownAck::Complete);
+        }
+        #[cfg(test)]
+        {
+            let hold = shutdown_reply_holds()
+                .lock()
+                .unwrap()
+                .remove(self.handle.thread_id());
+            if let Some(hold) = hold {
+                let _ = hold.recv_timeout(Duration::from_secs(30));
+            }
+        }
         self.handle
             .prompt_queue_observer
             .lock()
@@ -20184,6 +20201,9 @@ impl ThreadActor {
                     let _ = reply.send(Err(ScheduleError::NotAttached));
                 }
                 ThreadCommand::ScheduleControl { reply, .. } => {
+                    let _ = reply.send(Err(ScheduleError::NotAttached));
+                }
+                ThreadCommand::ClearScheduleHistory { reply, .. } => {
                     let _ = reply.send(Err(ScheduleError::NotAttached));
                 }
                 ThreadCommand::AlarmControl { reply, .. } => {
@@ -20699,6 +20719,9 @@ impl ThreadActor {
             }
             ThreadCommand::ScheduleControl { action, reply } => {
                 let _ = reply.send(self.apply_schedule_control(action));
+            }
+            ThreadCommand::ClearScheduleHistory { id, reply } => {
+                self.dispatch_clear_schedule_history(&id, reply);
             }
             ThreadCommand::AlarmControl { action, reply } => {
                 let _ = reply.send(self.apply_alarm_control(action));
@@ -21876,6 +21899,9 @@ impl ThreadActor {
             }
             ThreadCommand::ScheduleControl { action, reply } => {
                 let _ = reply.send(self.apply_schedule_control(action));
+            }
+            ThreadCommand::ClearScheduleHistory { id, reply } => {
+                self.dispatch_clear_schedule_history(&id, reply);
             }
             ThreadCommand::AlarmControl { action, reply } => {
                 let _ = reply.send(self.apply_alarm_control(action));
@@ -26235,6 +26261,13 @@ mod relay_poll_tests {
             "the next poll must wait a whole period after a slow drain"
         );
     }
+}
+
+#[cfg(test)]
+fn shutdown_reply_holds() -> &'static Mutex<HashMap<String, mpsc::Receiver<()>>> {
+    static HOLDS: std::sync::OnceLock<Mutex<HashMap<String, mpsc::Receiver<()>>>> =
+        std::sync::OnceLock::new();
+    HOLDS.get_or_init(Default::default)
 }
 
 #[cfg(test)]

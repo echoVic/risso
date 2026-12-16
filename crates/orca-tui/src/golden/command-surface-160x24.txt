@@ -21,4 +21,4 @@ Workspace                                                                       
   Today
 
 Enter to select · Esc to close · Ctrl+O to expand
- auto-edit                                            /Users/dev/Documents/GitHub/blade-deepseek                                            deepseek-flash · max
+ auto-edit  Console · Ctrl+T                                   /Users/dev/Documents/GitHub/blade-deepseek                                   deepseek-flash · max

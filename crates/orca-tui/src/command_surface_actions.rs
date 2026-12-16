@@ -34,7 +34,9 @@ pub(crate) fn handle_command_surface_key(
     let previous_tab = surface.tab;
     let previous_id = scrolled_item_id(state, &surface, width);
     let command = if key.code == KeyCode::Esc {
-        if matches!(
+        if surfaces::schedule::back_to_tasks(state, &mut surface) {
+            None
+        } else if matches!(
             surface.kind,
             crate::command_surface::SurfaceKind::ModelMode
                 | crate::command_surface::SurfaceKind::Schedule
@@ -139,6 +141,7 @@ pub(crate) fn handle_command_surface_key(
     let tab_changed = previous_tab != surface.tab;
     reset_detail_if_selection_changed(state, &mut surface, width, previous_id);
     state.command_surface = Some(surface);
+    surfaces::schedule::request_records(state, action_tx);
     if tab_changed {
         surfaces::work_location::ensure_tab_loaded(state);
     }
@@ -172,6 +175,16 @@ fn handle_list_key(
     if let Some(step) = step {
         let _ = navigate(state, surface, width, step);
         return None;
+    }
+    if matches!(
+        surface.data,
+        crate::command_surface::SurfaceData::ScheduleRuns(_)
+    ) {
+        return match (key.code, ctrl) {
+            (KeyCode::Enter, false) => Some(SurfaceCommand::Primary),
+            (KeyCode::Char('d'), true) => Some(SurfaceCommand::Shortcut('d')),
+            _ => None,
+        };
     }
     match (key.code, ctrl) {
         (KeyCode::Enter, false) => return Some(SurfaceCommand::Primary),
@@ -348,7 +361,10 @@ pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
             {
                 value.push_str(&pasted);
             }
-        } else {
+        } else if !matches!(
+            surface.data,
+            crate::command_surface::SurfaceData::ScheduleRuns(_)
+        ) {
             surface.insert_query(&pasted);
             surfaces::sessions::reload(&mut surface);
             let width = surface.input_width(state);
@@ -471,7 +487,15 @@ pub(crate) fn handle_confirm_key(
                 state.confirm_visible = false;
                 state.confirm_body_scroll = 0;
                 match confirm.action {
-                    ConfirmAction::Dispatch(action) => dispatch_surface_action(action_tx, *action),
+                    ConfirmAction::Dispatch(action) => {
+                        if let UserAction::ScheduleCommand(
+                            crate::protocol::ScheduleCommand::ClearHistory(request),
+                        ) = &*action
+                        {
+                            surfaces::schedule::confirm_clear(state, request);
+                        }
+                        dispatch_surface_action(action_tx, *action);
+                    }
                     ConfirmAction::GitPush(target) => {
                         crate::console::review::push_confirmed(state, target)
                     }

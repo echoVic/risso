@@ -64,6 +64,10 @@ static TYPED_PROVIDER_OUTCOME_WRITE_FAILURES: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<String, usize>>,
 > = std::sync::OnceLock::new();
 
+#[cfg(test)]
+static TASK_INDEX_WRITE_FAILURES: std::sync::OnceLock<Mutex<HashSet<String>>> =
+    std::sync::OnceLock::new();
+
 pub(crate) const TASK_LEASE_DURATION_MS: i64 = 30_000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1848,6 +1852,15 @@ enum PersistedProviderError {
 }
 
 impl TaskRegistry {
+    #[cfg(test)]
+    pub(crate) fn inject_task_index_write_failure(session_id: &str) {
+        TASK_INDEX_WRITE_FAILURES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned());
+    }
+
     /// Injects `count` typed-provider-outcome persistence failures for
     /// `session_id` only, so parallel tests never consume each other's
     /// injection budget.
@@ -2069,14 +2082,18 @@ impl TaskRegistry {
     }
 
     fn for_cwd(session_id: String, cwd: &Path, mode: RegistryOpen) -> Self {
-        let Some(root) = task_sessions_root() else {
+        let Some(home) = orca_core::home::orca_home() else {
             let mut registry = Self::new(session_id);
             registry.artifact_storage = TaskArtifactStorage::recorded();
             return registry;
         };
-        let legacy_root = legacy_project_task_sessions_root(cwd);
-        let _ = migrate_legacy_task_sessions(&legacy_root, &root);
-        Self::open_persistent(session_id.clone(), root, mode).unwrap_or_else(|error| {
+        let open = || {
+            let root = resolved_home(&home)?.join("task-sessions");
+            let legacy_root = legacy_project_task_sessions_root(cwd);
+            let _ = migrate_legacy_task_sessions(&legacy_root, &root);
+            Self::open_persistent(session_id.clone(), root, mode)
+        };
+        open().unwrap_or_else(|error| {
             let mut registry = Self::new(session_id);
             registry.persistent_open_error = Some(Arc::from(error.to_string()));
             registry.artifact_storage = TaskArtifactStorage::recorded();
@@ -6617,16 +6634,36 @@ impl TaskPersistence {
         let _session_lock = ExclusiveFileLock::acquire(&self.session_lock_path(&session_id))
             .map_err(io::Error::other)?;
         let (mut records, _) = self.read_session_records(&session_id)?;
-        records.insert(record.id.clone(), record.clone());
+        let admitting_scheduled_run =
+            !already_indexed && record.is_scheduled_run() && record.status == TaskStatus::Running;
+        let mut saved = record.clone();
+        if admitting_scheduled_run {
+            // A scheduled child holds capacity only after its index entry exists.
+            // A failed index write can leave this terminal record on disk safely.
+            saved.status = TaskStatus::Failed;
+            saved.completed_at_ms = saved.started_at_ms;
+        }
+        records.insert(record.id.clone(), saved);
         self.write_session_records_unlocked(&session_id, &records)?;
         if already_indexed {
             return Ok(());
         }
-        let _index_lock =
-            ExclusiveFileLock::acquire(&self.index_lock_path()).map_err(io::Error::other)?;
-        let mut index = self.load_index()?;
-        index.insert(record.id.clone(), session_id);
-        self.write_index(&index)
+        let index_result = (|| {
+            let _index_lock =
+                ExclusiveFileLock::acquire(&self.index_lock_path()).map_err(io::Error::other)?;
+            let mut index = self.load_index()?;
+            index.insert(record.id.clone(), session_id.clone());
+            self.write_index(&index)
+        })();
+        if admitting_scheduled_run {
+            index_result.map_err(|error| {
+                io::Error::other(format!("{TASK_INDEX_WRITE_FAILURE_PREFIX}{error}"))
+            })?;
+            records.insert(record.id.clone(), record.clone());
+            self.write_session_records_unlocked(&session_id, &records)
+        } else {
+            index_result
+        }
     }
 
     fn mutate_current_task<R, F>(
@@ -6828,6 +6865,15 @@ impl TaskPersistence {
     }
 
     fn write_index(&self, index: &HashMap<String, String>) -> io::Result<()> {
+        #[cfg(test)]
+        if TASK_INDEX_WRITE_FAILURES
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .remove(&self.session_id)
+        {
+            return Err(io::Error::other("injected task index write failure"));
+        }
         write_json_pretty(&self.index_path(), index)
     }
 
@@ -7091,6 +7137,7 @@ impl PersistedTaskRecord {
 }
 
 pub(crate) const SCHEDULED_RUN_REFUSAL: &str = "This is a run of a recurring task. It takes no messages from this conversation; change the task with the schedule tool.";
+pub(crate) const TASK_INDEX_WRITE_FAILURE_PREFIX: &str = "could not write the task index: ";
 const SCHEDULED_TASK_PREFIX: &str = "task-scheduled-";
 
 impl TaskRecord {
@@ -7981,6 +8028,21 @@ fn read_json_bounded<T: for<'de> Deserialize<'de>>(
     }
     serde_json::from_slice(&content)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// The configured home can be an alias, such as an account home under a
+/// symlinked `/home`. Owner and archive paths still reject links beneath it.
+#[cfg(unix)]
+fn resolved_home(home: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(home)?;
+    home.canonicalize()
+}
+
+/// Windows keeps the configured spelling. A canonical Windows path uses the
+/// verbatim `\\?\` form, which task records and shells should not carry.
+#[cfg(not(unix))]
+fn resolved_home(home: &Path) -> io::Result<PathBuf> {
+    Ok(home.to_path_buf())
 }
 
 fn task_sessions_root() -> Option<PathBuf> {

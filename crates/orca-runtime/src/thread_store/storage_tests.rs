@@ -801,7 +801,7 @@ fn retention_preserves_spill_when_the_pending_move_fails() {
 
         let policy = SessionRetentionPolicy {
             max_bytes: Some(0),
-            older_than_days: None,
+            ..Default::default()
         };
         let error = retain_sessions(&policy, true).unwrap_err();
         let error = error
@@ -960,7 +960,7 @@ fn retention_is_opt_in_archived_only_and_accounts_for_images() {
         let archived_path = store.archive_session(&id).unwrap();
         let policy = SessionRetentionPolicy {
             max_bytes: Some(0),
-            older_than_days: None,
+            ..Default::default()
         };
         let preview = retain_sessions(&policy, false).unwrap();
         assert_eq!(preview.candidates.len(), 1);
@@ -973,7 +973,7 @@ fn retention_is_opt_in_archived_only_and_accounts_for_images() {
         let feasible = retain_sessions(
             &SessionRetentionPolicy {
                 max_bytes: Some(preview.bytes_after),
-                older_than_days: None,
+                ..Default::default()
             },
             false,
         )

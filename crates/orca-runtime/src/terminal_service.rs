@@ -397,16 +397,33 @@ impl TerminalService {
         }
     }
 
-    /// Starts one command and observes it for at most `yield_time`.
-    ///
-    /// `on_output` receives output as it is observed, before this call
-    /// returns, so a client can render progress while the command is still
-    /// running. It never changes the command.
+    #[cfg(test)]
     pub(crate) fn exec(
         &self,
         request: TerminalExecRequest<'_>,
         yield_time: Duration,
         max_output_bytes: usize,
+        should_cancel: impl Fn() -> bool,
+        on_output: &mut dyn FnMut(&str),
+    ) -> io::Result<TerminalServiceOutput> {
+        self.exec_with_start_hook(
+            request,
+            yield_time,
+            max_output_bytes,
+            None,
+            should_cancel,
+            on_output,
+        )
+    }
+
+    /// Starts one command, reports its task ID, and observes it for at most
+    /// `yield_time`. `on_output` receives output incrementally.
+    pub(crate) fn exec_with_start_hook(
+        &self,
+        request: TerminalExecRequest<'_>,
+        yield_time: Duration,
+        max_output_bytes: usize,
+        on_task_started: Option<&(dyn Fn(&str) + Send + Sync)>,
         should_cancel: impl Fn() -> bool,
         on_output: &mut dyn FnMut(&str),
     ) -> io::Result<TerminalServiceOutput> {
@@ -429,6 +446,9 @@ impl TerminalService {
             response,
         })?;
         let handle = receive_response(receiver, "terminal start")??;
+        if let Some(on_task_started) = on_task_started {
+            on_task_started(&handle.task_id);
+        }
         let output = self.poll_until_with_output(
             &handle.id,
             yield_time,
@@ -2701,32 +2721,19 @@ mod tests {
     #[test]
     fn a_command_its_deadline_stopped_reports_the_deadline() {
         let temp = tempfile::tempdir().expect("tempdir");
-        let (service, _, inbox) = service_with_end_sink(temp.path());
-        let overlay = TurnPermissionOverlay::default();
-        let command = if cfg!(windows) {
-            "Start-Sleep -Seconds 60"
-        } else {
-            "sleep 60"
-        };
-        // Long enough that process startup cannot consume it (PowerShell on a
-        // Windows runner can take longer than half a second to start), so the
-        // call still returns with the command running.
-        let deadline = ExecutionDeadline {
-            after: Duration::from_millis(1_500),
-            source: "caller timeout_ms",
-        };
-        let started = start(
-            &service,
-            request_with_deadline(command, temp.path(), &overlay, Some(deadline)),
-            Duration::ZERO,
-            8 * 1024,
-            || false,
-        )
-        .expect("started");
-        assert_eq!(started.status, "running", "{started:?}");
+        let (sink, inbox) = ShellTaskEndSink::channel();
+        let mut state =
+            TerminalServiceState::new(TaskRegistry::new("background-deadline".into()), Some(sink));
+        let handle = start_gated_command(&mut state, temp.path());
+        let session = state.sessions.get_mut(&handle.id).unwrap();
+        assert!(session.background_notifiable && session.terminal.is_none());
+        session.deadline = Some((Instant::now(), "caller timeout_ms"));
 
-        let ends = wait_for_ends(&inbox, 1);
-        assert_eq!(ends[0].task_id, started.task_id);
+        state.enforce_deadlines().unwrap();
+
+        let ends = inbox.take();
+        assert_eq!(ends.len(), 1, "{ends:?}");
+        assert_eq!(ends[0].task_id, handle.task_id);
         assert_eq!(ends[0].status, TaskStatus::Failed);
         assert!(ends[0].deadline_reached, "{:?}", ends[0]);
     }

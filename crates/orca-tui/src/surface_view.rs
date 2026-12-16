@@ -7,8 +7,8 @@ use unicode_width::UnicodeWidthStr;
 
 use crate::chrome;
 use crate::command_surface::{
-    ChoiceLayout, CommandSurface, ConfirmRequest, FormFieldKind, ItemMarker, SurfaceForm,
-    SurfaceItem, SurfaceKind, SurfaceView,
+    ChoiceLayout, CommandSurface, ConfirmRequest, FormFieldKind, ItemMarker, SurfaceData,
+    SurfaceForm, SurfaceItem, SurfaceKind, SurfaceView,
 };
 use crate::display_text::{truncate_to_display_width, wrap_to_display_width};
 use crate::theme::Theme;
@@ -69,6 +69,11 @@ impl SurfaceGeometry {
 
     pub(crate) fn has_detail(&self) -> bool {
         !self.detail.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn detail_contains(&self, position: Position) -> bool {
+        self.detail.contains(position)
     }
 }
 
@@ -168,7 +173,10 @@ pub(crate) fn can_open_narrow_detail(
     view: &SurfaceView,
     surface: &CommandSurface,
 ) -> bool {
-    narrow_detail_placement(width, external, surface.kind)
+    !matches!(
+        surface.data,
+        crate::command_surface::SurfaceData::ScheduleRuns(_)
+    ) && narrow_detail_placement(width, external, surface.kind)
         && surface.form.is_none()
         && has_selected_detail(view, surface)
 }
@@ -264,7 +272,15 @@ pub(crate) fn surface_height(
 ) -> u16 {
     let hints = chrome::wrap_hint_sentences(width, &hint_texts(view)).len();
     let list_height = full_list_height(&view.items, surface.kind == SurfaceKind::Schedule).max(1);
-    let narrow = narrow_detail_placement(width, false, surface.kind);
+    let runs = matches!(
+        surface.data,
+        crate::command_surface::SurfaceData::ScheduleRuns(_)
+    );
+    let narrow = if runs {
+        width < DETAIL_MIN_WIDTH
+    } else {
+        narrow_detail_placement(width, false, surface.kind)
+    };
     let detail_width = if scheduled_task_detail(view, surface) {
         width
     } else if narrow {
@@ -296,6 +312,8 @@ pub(crate) fn surface_height(
             }
     } else if preview_replaces_list(width, false, view, surface) {
         detail_rows
+    } else if runs && narrow {
+        list_height + detail_rows
     } else if !narrow {
         list_height.max(detail_rows)
     } else {
@@ -332,6 +350,10 @@ pub(crate) fn surface_geometry(
         area.width,
         notice.y.saturating_sub(area.y + header_rows),
     );
+    let runs = matches!(
+        surface.data,
+        crate::command_surface::SurfaceData::ScheduleRuns(_)
+    );
     let (list, detail) = if surface.form.is_some() {
         (Rect::default(), detail_area.unwrap_or_default())
     } else if let Some(detail) = detail_area {
@@ -345,7 +367,20 @@ pub(crate) fn surface_geometry(
         )
     } else if preview_replaces_list(area.width, detail_area.is_some(), view, surface) {
         (Rect::default(), content)
-    } else if !narrow_detail_placement(area.width, false, surface.kind)
+    } else if runs && area.width < DETAIL_MIN_WIDTH && has_selected_detail(view, surface) {
+        let detail_height =
+            (content.height * 2 / 3).min(detail_row_count(view, surface, content.width) as u16);
+        let list_height = content.height - detail_height;
+        (
+            Rect::new(content.x, content.y, content.width, list_height),
+            Rect::new(
+                content.x,
+                content.y + list_height,
+                content.width,
+                detail_height,
+            ),
+        )
+    } else if (runs || !narrow_detail_placement(area.width, false, surface.kind))
         && has_selected_detail(view, surface)
     {
         let split = (u32::from(content.width) * 55 / 100) as u16;
@@ -426,10 +461,12 @@ pub(crate) fn render_command_surface(
     for (row, line) in [
         chrome::rule_line(theme, area.width, focused),
         match &view.title_note {
-            Some(note) if tabs.is_empty() => {
+            Some(note)
+                if tabs.is_empty() && !matches!(surface.data, SurfaceData::ScheduleRuns(_)) =>
+            {
                 chrome::surface_title_with_note(theme, &view.title, note, area.width)
             }
-            Some(note) => chrome::surface_tabs_with_note(
+            Some(note) if !tabs.is_empty() => chrome::surface_tabs_with_note(
                 theme,
                 &view.title,
                 &tabs,
@@ -437,9 +474,14 @@ pub(crate) fn render_command_surface(
                 note,
                 area.width,
             ),
-            None => chrome::surface_title_line(theme, &view.title, &tabs, surface.tab, area.width),
+            _ => chrome::surface_title_line(theme, &view.title, &tabs, surface.tab, area.width),
         },
-        if view.search_placeholder.is_empty() {
+        if matches!(surface.data, SurfaceData::ScheduleRuns(_)) {
+            Line::styled(
+                view.title_note.as_deref().unwrap_or_default().to_owned(),
+                theme.muted_style(),
+            )
+        } else if view.search_placeholder.is_empty() {
             Line::default()
         } else {
             chrome::search_line(

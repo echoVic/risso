@@ -135,7 +135,7 @@ Risso 还提供可选的[共享 ACP 会话](docs/acp-daemon.md)（Unix 上的 `r
 - **MCP 服务器。** TUI 一打开，配置里的服务器就在后台开始连接。`/mcp` 显示每个服务器的状态、工具和 prompts，可以重新连接、登录或退出登录；每个 MCP prompt 都是一条斜杠命令：`/mcp__<server>__<prompt>`。
 - **macOS 上的 computer use。** 在 macOS 14 及以上，TUI 主会话可以观察和操作其他应用，用来检查界面、在没有命令行接口的应用里做事，或在你指定的应用里完成工作。应用可授权一次、本会话或保存为规则；在 `full-auto` 之外，你原先开着的窗口另行询问，应用授权不覆盖它们。按 `4` 保留窗口并让 Risso 继续（Esc 可能直接停止整轮）。密码输入单独询问，适用的整个工具规则预先批准时除外。只显示本会话用过的应用的窗口标题。系统权限和前台切换见 [Computer Use](https://rissoagent.dev/docs/#computer-use)。
 - **计划、目标与回顾。** `/plan` 只读调查，最后给出待你批准的计划；`/goal` 设置持久目标；`/recap` 总结当前会话，你离开一段时间再回来时 Risso 也会自动写一份；`/side` 打开侧边对话，适合临时问个问题。
-- **会话。** `/new` 开始新会话。按 `Ctrl+S` 搜索会话，控制台可见时在 Threads 中搜索，隐藏时在 Sessions 中搜索；如果打开的命令页自己使用 `Ctrl+S`（例如 Goals & workflows 用它停止运行），则由该页处理。在控制台中，`/resume` 也会打开 Threads 搜索。控制台隐藏时，`/resume` 在 Sessions 中显示当前项目的会话，可分叉、重命名、归档、删除和复制会话 ID。按 `Ctrl+A` 查看所有项目。其他命令包括 `/fork [名称]`、`/rename [名称]`、`/model`、`/config` 和 `/copy [N]`。模型和推理强度的选择会保存到用户 `config.toml`，新会话也会沿用。`/status` 显示实际的 execution profile、shell sandbox 和 permission profile。`Ctrl+L` 只清屏，不清除会话；退出时 Risso 会输出 `risso --resume <SESSION_ID>` 恢复命令，通过旧命令启动时则输出 `orca --resume <SESSION_ID>`。
+- **会话。** `/new` 和 `/clear` 开始新会话并显示居中的欢迎界面。用 `Ctrl+T` 或 `/console` 打开或关闭控制台。按 `Ctrl+S` 搜索会话，控制台可见时在 Threads 中搜索，隐藏时在 Sessions 中搜索；如果打开的命令页自己使用 `Ctrl+S`（例如 Goals & workflows 用它停止运行），则由该页处理。在控制台中，`/resume` 也会打开 Threads 搜索。控制台隐藏时，`/resume` 在 Sessions 中显示当前项目的会话，可分叉、重命名、归档、删除和复制会话 ID。按 `Ctrl+A` 查看所有项目。其他命令包括 `/fork [名称]`、`/rename [名称]`、`/model`、`/config` 和 `/copy [N]`。模型和推理强度的选择会保存到用户 `config.toml`，新会话也会沿用。`/status` 显示实际的 execution profile、shell sandbox 和 permission profile。`Ctrl+L` 只清屏，不清除会话；退出时 Risso 会输出 `risso --resume <SESSION_ID>` 恢复命令，通过旧命令启动时则输出 `orca --resume <SESSION_ID>`。
 
 [终端界面指南](https://rissoagent.dev/docs/#terminal-ui)介绍了屏幕上的各个部分和全部按键。
 
@@ -178,7 +178,8 @@ Risso 会请代理先说明是哪个闹钟响了。
 任务可选择 `auto-edit` 或 `full-auto`。`auto-edit` 可以在受信任的项目内修改文件，
 Shell 命令不能联网。`full-auto` 有完整访问权限，卡片上会单独注明。每次都启动一个新代理，
 按任务提示词做事，不继承主会话的对话历史。它不能向你提问或申请审批，遇到需要审批的操作
-就会以失败结束。它也不能用 `lifetime: "workspace"` 启动命令。
+就会以失败结束。它也不能用 `lifetime: "workspace"` 启动命令；它在后台启动的命令，
+会在这次运行结束时一并停止。
 有报告时，主会话会显示一条备注，主代理在下次请求时读到它。报告本身不会
 启动新轮次。
 
@@ -187,8 +188,19 @@ Shell 命令不能联网。`full-auto` 有完整访问权限，卡片上会单�
 和控制台的 Overview 中，可以像操作其他代理一样打开对话、发消息或停止它。默认连续失败三次
 就会暂停任务，单次运行满 30 分钟会被停止。
 
+任务详情的最后一行是 `Records: <n> runs · <size>`，即历史记录和各次运行对话的总大小。
+在任务上按 `Enter` 打开运行列表，最新的在前，每次显示二十条，选中项到达末尾时再载入二十条。
+选中运行的详情包括到期、开始和结束时间，结果和原因，耗时、tokens 和费用，是否为补跑，
+结束时停掉了几个后台命令，以及对话大小。在某次运行上按 `Enter` 打开它的对话，按 `Esc`
+返回。正在进行的运行可以像在 `/agents` 中一样发消息，已结束运行的对话是只读的。
+
+在运行列表按 `Ctrl+D` 并确认，可以清空这个任务的历史：删除运行记录和对应的对话，但保留
+正在进行的运行和还没送达的报告，任务本身、备注和状态都不变。
+
 只有在终端界面中打开任务所属的会话时，任务才会运行。重新打开会话时，每个仍启用的任务最多
-补跑一次。切换会话或退出时，正在运行的任务会停止。`risso exec`、app server、ACP 和 daemon
+补跑一次。电脑睡眠后醒来时，正在进行的运行会以 interrupted 结束，原因写作
+`The machine slept for N min`，睡眠期间到点的任务各补跑一次。单次运行的时间上限只计算醒着的
+时间。切换会话或退出时，正在运行的任务会停止。`risso exec`、app server、ACP 和 daemon
 均不提供定期任务。
 
 ### 在 Pilion Browser 中使用 Risso

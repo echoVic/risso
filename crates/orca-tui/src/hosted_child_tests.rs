@@ -1079,7 +1079,7 @@ fn check_conversation_stop(main_idle: bool) {
     visit.state.agent_dock_selected_task_id = sibling.map(|row| row.id.clone());
     let (accepted, source) = crossbeam_channel::unbounded();
     let (send, events) = crossbeam_channel::unbounded();
-    let (mut dispatcher, commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
+    let (mut dispatcher, _commands) = crate::action_dispatcher::TuiActionDispatcher::spawn(
         source,
         send,
         visit.control.clone(),
@@ -1095,22 +1095,16 @@ fn check_conversation_stop(main_idle: bool) {
     assert!(matches!(&stop, UserAction::StopTask { .. }), "{stop:?}");
     assert!(key_rx.try_recv().is_err());
     accepted.send(stop).unwrap();
-    accepted
-        .send(UserAction::OpenToolImages {
-            call_id: "barrier".into(),
-        })
-        .unwrap();
-    assert!(matches!(
-        commands
-            .recv_timeout(super::Duration::from_secs(5))
-            .unwrap(),
-        UserAction::OpenToolImages { .. }
-    ));
-    assert!(
-        events.try_iter().any(
-            |event| matches!(event, TuiEvent::Notice(line) if line.starts_with("Stopping "))
-        )
-    );
+    let deadline = std::time::Instant::now() + super::Duration::from_secs(30);
+    loop {
+        match events.recv_deadline(deadline).expect("stop notice") {
+            TuiEvent::Notice(line) if line.starts_with("Stopping ") => break,
+            TuiEvent::Error(message)
+            | TuiEvent::OperationRejected(message)
+            | TuiEvent::CommandRefused { text: message, .. } => panic!("stop failed: {message}"),
+            _ => {}
+        }
+    }
 
     let closed = wait_for_queue(&child, |snapshot| snapshot.closed.is_some());
     assert_eq!(
@@ -4031,8 +4025,13 @@ fn a_uuid_sync_batch_has_no_launch_item_live_or_rebuilt() {
     }
 }
 
-fn attach_schedule_controls(parent: &ChildThread) {
+fn attach_schedule_controls(parent: &ChildThread, now_ms: i64) {
     use orca_runtime::prompt_queue::PromptQueueAction;
+    parent
+        .thread
+        .schedules()
+        .unwrap()
+        .set_clock(super::Arc::new(move || now_ms));
     parent.host.handle().keep_subagents_in_process();
     parent.thread.prompt_queue(PromptQueueAction::List).unwrap();
     parent
@@ -4040,11 +4039,6 @@ fn attach_schedule_controls(parent: &ChildThread) {
         .set_prompt_queue_event_observer(super::Arc::new(
             |_: &orca_core::event_schema::EventEnvelope| Ok(()),
         ));
-    parent
-        .thread
-        .schedules()
-        .unwrap()
-        .set_clock(super::Arc::new(|| 0));
 }
 
 struct HoldRun {
@@ -4070,10 +4064,11 @@ impl orca_runtime::runtime_host::ThreadOperationExecutor for HoldRun {
 }
 
 fn held_schedule_parent() -> (ChildThread, crossbeam_channel::Sender<()>) {
-    held_schedule_parent_with(|_| {})
+    held_schedule_parent_with(0, |_| {})
 }
 
 fn held_schedule_parent_with(
+    now_ms: i64,
     configure: impl FnOnce(&mut orca_core::config::RunConfig),
 ) -> (ChildThread, crossbeam_channel::Sender<()>) {
     use orca_runtime::runtime_host::RuntimeHost;
@@ -4088,7 +4083,7 @@ fn held_schedule_parent_with(
             configure(config);
         },
     );
-    attach_schedule_controls(&parent);
+    attach_schedule_controls(&parent, now_ms);
     (parent, release)
 }
 
@@ -4376,6 +4371,202 @@ fn recurring_run_workspace_opens_queues_and_stops_a_deleted_tasks_run() {
     parent.shutdown();
 }
 
+#[test]
+fn schedule_records_replay_a_compressed_run_after_shutdown() {
+    use crate::protocol::UserAction;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use orca_runtime::thread_store::{compress_session, delete_session};
+
+    let (parent, release) = held_schedule_parent();
+    let store = parent.thread.schedules().unwrap();
+    let task = crate::surfaces::schedule::tests::create_task(&store, "Commit digest", 10);
+    let first = start_held_run(&parent, &task);
+    let session = first.thread_id.as_deref().unwrap();
+    release.send(()).unwrap();
+    wait_for_schedule(|| store.view().live.is_empty());
+    store.delivered(&first.run_id).unwrap();
+    let second = start_held_run(&parent, &task);
+    assert_ne!(second.run_id, first.run_id);
+    wait_for_schedule(|| parent.host.handle().resolve_live_thread(session).is_err());
+    // The host forgets a thread only after its actor has ended and released the lease.
+    let compressed = compress_session(session).unwrap();
+    let bytes = std::fs::read(&compressed).unwrap();
+
+    let mut visit = AgentVisit::new(&parent);
+    publish_main_schedule(&mut visit, &parent);
+    let (actions, sent) = crossbeam_channel::unbounded();
+    let key = |state: &mut AppState, code| {
+        crate::command_surface_actions::handle_command_surface_key(
+            state,
+            KeyEvent::new(code, KeyModifiers::NONE),
+            &actions,
+        );
+    };
+    let theme = crate::theme::Theme::named(orca_core::config::ThemeName::Dark);
+    let mut vim = crate::vim::VimState::new(false);
+    let mut textarea = crate::composer_textarea::make_textarea_with_text_at_cursor(
+        "keep this main draft",
+        4,
+        &vim,
+        &theme,
+    );
+    let mut presentation = crate::terminal_presentation::TerminalPresentation::new(
+        false,
+        crate::terminal_presentation::TerminalPresentationProfile {
+            osc9_supported: false,
+            tmux_passthrough: false,
+        },
+    );
+    let pending = crate::bridge::PendingWorkflowNotifications::new();
+    let mut apply = |visit: &mut AgentVisit, textarea: &mut ratatui_textarea::TextArea| {
+        for event in visit.events.try_iter() {
+            if let Ok(Some(payload)) = accept_attached_tui_event(&mut visit.state, event) {
+                crate::runtime_event_actions::handle_runtime_event(
+                    payload,
+                    &mut visit.state,
+                    &actions,
+                    &pending,
+                    textarea,
+                    &mut vim,
+                    &theme,
+                    &mut presentation,
+                );
+            }
+        }
+    };
+    crate::surfaces::schedule::open(&mut visit.state);
+    key(&mut visit.state, KeyCode::Enter);
+    let UserAction::ReadSchedule(read) = sent.try_recv().unwrap() else {
+        panic!("runs page read");
+    };
+    visit.state.update(crate::action_dispatcher::read_schedule(
+        Some(&parent.thread),
+        read,
+    ));
+    key(&mut visit.state, KeyCode::Enter);
+    let UserAction::FocusScheduleRun(request) = sent.try_recv().expect("live run focus") else {
+        panic!("live run focus");
+    };
+    visit.view.handle(
+        super::HostedChildAction::ScheduleRun(request),
+        &visit.control,
+    );
+    apply(&mut visit, &mut textarea);
+    assert!(textarea.is_empty());
+    textarea.insert_str("unsent run draft");
+    assert_eq!(
+        visit.state.conversation_target().task_id(),
+        Some(second.agent_task_id.as_str())
+    );
+    let target = visit.state.submission_target(false);
+    let message = |target| UserAction::QueuePrompt {
+        target,
+        prompt: "Only for the run".into(),
+        bindings: Default::default(),
+        images: Vec::new(),
+    };
+    visit
+        .view
+        .send_to_agent(&target, message(target.clone()))
+        .unwrap_or_else(|error| panic!("{}", error.message));
+
+    visit
+        .view
+        .handle(super::HostedChildAction::Return, &visit.control);
+    apply(&mut visit, &mut textarea);
+    assert_eq!(
+        crate::composer_textarea::textarea_text(&textarea),
+        "keep this main draft"
+    );
+    assert_eq!(textarea.cursor(), (0, 4));
+    key(&mut visit.state, KeyCode::Down);
+    assert_eq!(visit.state.command_surface.as_ref().unwrap().selected, 1);
+    let open_ended = |visit: &mut AgentVisit| {
+        key(&mut visit.state, KeyCode::Enter);
+        let UserAction::FocusScheduleRun(request) = sent.try_recv().expect("ended run focus")
+        else {
+            panic!("ended run focus");
+        };
+        visit.view.handle(
+            super::HostedChildAction::ScheduleRun(request),
+            &visit.control,
+        );
+        visit.apply();
+        assert!(visit.state.finished_child);
+    };
+    open_ended(&mut visit);
+    let frame = crate::test_support::frame_string(&mut visit.state, 145, 40);
+    assert!(
+        frame.contains("Mock completed after tool execution."),
+        "{frame}"
+    );
+    let target = visit.state.submission_target(false);
+    let refusal = visit
+        .view
+        .send_to_agent(&target, message(target.clone()))
+        .unwrap_err();
+    assert!(
+        refusal.message.contains("This run has ended"),
+        "{}",
+        refusal.message
+    );
+    visit
+        .view
+        .handle(super::HostedChildAction::Return, &visit.control);
+    visit.apply();
+    assert_eq!(visit.state.command_surface.as_ref().unwrap().selected, 1);
+    assert_eq!(
+        visit.state.surface_session.thread_id().as_deref(),
+        Some(parent.thread.thread_id())
+    );
+    assert_eq!(std::fs::read(&compressed).unwrap(), bytes);
+    assert!(parent.host.handle().resolve_live_thread(session).is_err());
+
+    delete_session(session).unwrap();
+    open_ended(&mut visit);
+    assert!(matches!(visit.state.transcript.messages.as_slice(),
+        [crate::transcript_state::ChatMessage::System { text, .. }]
+        if text == "This run's conversation was removed by risso storage."));
+    visit
+        .view
+        .handle(super::HostedChildAction::Return, &visit.control);
+    visit.apply();
+    let cleared = parent.thread.clear_schedule_history(&task.id).unwrap();
+    assert_eq!(
+        (cleared.records, cleared.conversations, cleared.stayed),
+        (1, 0, 0)
+    );
+    assert!(store.runs_page(&task.id, None, 20).unwrap().is_empty());
+    visit.state.clear_command_surface();
+    visit
+        .state
+        .update(super::TuiEvent::SchedulesUpdated(Some(store.view())));
+    visit.state.show_agents();
+    let frame = crate::test_support::frame_string(&mut visit.state, 145, 40);
+    assert!(frame.contains("1 task · 1 active"), "{frame}");
+    assert!(
+        frame.contains("Commit digest · scheduled · running"),
+        "{frame}"
+    );
+    assert!(
+        visit
+            .state
+            .agent_display_tasks()
+            .iter()
+            .all(|row| row.id != first.agent_task_id)
+    );
+    assert!(
+        visit
+            .state
+            .agent_display_tasks()
+            .iter()
+            .any(|row| row.id == second.agent_task_id)
+    );
+    release.send(()).unwrap();
+    drop(visit);
+    parent.shutdown();
+}
+
 fn load_schedule_catalog(state: &mut AppState, parent: &ChildThread) -> Vec<String> {
     let page = orca_runtime::thread_store::list_session_page(0, 100, false, None).unwrap();
     let owner = parent.thread.session_id().unwrap();
@@ -4468,7 +4659,8 @@ fn leaving_runs_stops_them_on_new_fork_and_resume_and_keeps_the_timetable() {
     use crate::hosted_session_lifecycle::HostedSessionAction;
     use orca_runtime::schedules::{Days, Outcome, Rule, TaskDraft, TaskMode};
     for switch in ["new", "fork", "resume"] {
-        let (parent, release) = held_schedule_parent();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let (parent, release) = held_schedule_parent_with(now_ms, |_| {});
         let saved = parent
             .host
             .start_thread(parent.config.clone(), "another conversation")
@@ -4476,8 +4668,6 @@ fn leaving_runs_stops_them_on_new_fork_and_resume_and_keeps_the_timetable() {
         let saved_id = saved.session_id().unwrap().to_owned();
         saved.shutdown().unwrap();
         let store = parent.thread.schedules().unwrap();
-        let now = chrono::Utc::now().timestamp_millis();
-        store.set_clock(super::Arc::new(move || now));
         let task = store
             .commit(
                 store
@@ -4675,10 +4865,9 @@ fn leaving_runs_does_nothing_when_the_switch_is_refused() {
 #[test]
 fn leaving_runs_reopen_recovers_a_run_that_outlived_the_owner() {
     use crate::hosted_session_lifecycle::HostedSessionAction;
-    let (parent, release) = held_schedule_parent();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let (parent, release) = held_schedule_parent_with(now_ms, |_| {});
     let store = parent.thread.schedules().unwrap();
-    let now = chrono::Utc::now().timestamp_millis();
-    store.set_clock(super::Arc::new(move || now));
     let task = crate::surfaces::schedule::tests::create_task(&store, "Slow digest", 10);
     let owner = parent.thread.session_id().unwrap().to_owned();
     let run = start_held_run(&parent, &task);
@@ -4723,33 +4912,6 @@ fn leaving_runs_reopen_recovers_a_run_that_outlived_the_owner() {
     reopened.shutdown().unwrap();
     drop(visit);
     parent.host.shutdown().unwrap();
-}
-
-fn after_owner_lease_released<T>(
-    mut operation: impl FnMut() -> std::io::Result<T>,
-) -> std::io::Result<T> {
-    // Thread shutdown acknowledges before the actor drops its owner lease.
-    let deadline = std::time::Instant::now() + super::Duration::from_secs(10);
-    loop {
-        let error = match operation() {
-            Err(error)
-                if matches!(
-                    error.get_ref().and_then(
-                        |source| source.downcast_ref::<orca_platform::PlatformError>()
-                    ),
-                    Some(orca_platform::PlatformError::LockContended { .. })
-                ) =>
-            {
-                error
-            }
-            result => return result,
-        };
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return Err(error);
-        }
-        std::thread::sleep(remaining.min(super::Duration::from_millis(10)));
-    }
 }
 
 #[test]
@@ -4803,7 +4965,7 @@ fn compressed_main_and_agent_resume_with_their_hosted_rows() {
                 "{expected:?}"
             );
             active.shutdown().unwrap();
-            let archived = after_owner_lease_released(|| archive_session(&id)).unwrap();
+            let archived = archive_session(&id).unwrap();
             let plain = host
                 .start_thread(config.clone(), "plain archive")
                 .unwrap_or_else(|error| panic!("plain archive {id}: {error}"));
@@ -4812,7 +4974,7 @@ fn compressed_main_and_agent_resume_with_their_hosted_rows() {
                 format!("{expected:?}")
             );
             plain.shutdown().unwrap();
-            let compressed = after_owner_lease_released(|| compress_session(&id)).unwrap();
+            let compressed = compress_session(&id).unwrap();
             let resumed = host.start_thread(config, "compressed archive");
             (id, archived, compressed, expected, resumed)
         });
@@ -4853,7 +5015,7 @@ fn recurring_run_conversations_stay_out_of_tui_lists_and_latest() {
         archive_session, compress_session, list_session_page, load_session,
     };
 
-    let (parent, release) = held_schedule_parent_with(|config| {
+    let (parent, release) = held_schedule_parent_with(0, |config| {
         config.approval_mode = orca_core::approval_types::ApprovalMode::FullAuto;
     });
     let (sender, _) = crossbeam_channel::unbounded();
@@ -4876,7 +5038,7 @@ fn recurring_run_conversations_stay_out_of_tui_lists_and_latest() {
         .unwrap();
     let archived_main_id = archived_main.session_id().unwrap().to_owned();
     archived_main.shutdown().unwrap();
-    after_owner_lease_released(|| archive_session(&archived_main_id)).unwrap();
+    archive_session(&archived_main_id).unwrap();
     let task = crate::surfaces::schedule::tests::create_task(
         &parent.thread.schedules().unwrap(),
         "Recurring catalog digest",
@@ -5037,9 +5199,9 @@ fn recurring_run_conversations_stay_out_of_tui_lists_and_latest() {
                 assert_eq!(explicit.session_id(), Some(run_id.as_str()));
                 explicit.shutdown().unwrap();
                 if phase == "ended" {
-                    after_owner_lease_released(|| archive_session(&run_id)).unwrap();
+                    archive_session(&run_id).unwrap();
                 } else if phase == "archived" {
-                    after_owner_lease_released(|| compress_session(&run_id)).unwrap();
+                    compress_session(&run_id).unwrap();
                 }
             }
             _ => unreachable!("unknown catalog phase"),
