@@ -15,6 +15,8 @@ const READ_FORM: &str = "Give exactly one of names or query.";
 const WRITE_FIELDS: &str = "create and update need description, type, project and body.";
 pub(crate) const WRITE_VALUES: &str =
     "type must be user, feedback, project or reference; project must be current or none.";
+pub(crate) const MAIN_CONVERSATION_ONLY: &str =
+    "Memory can be changed only in the main conversation of the terminal UI.";
 const CUT: &str = "\n[cut at 32 KiB]";
 
 #[derive(Default)]
@@ -55,11 +57,7 @@ pub(crate) fn execute(
     main: bool,
 ) -> ToolResult {
     if request.name == ToolName::MemoryWrite && !main {
-        return ToolResult::failed(
-            request,
-            "Memory can be changed only in the main conversation of the terminal UI.",
-            None,
-        );
+        return ToolResult::failed(request, MAIN_CONVERSATION_ONLY, None);
     }
     if !enabled {
         return ToolResult::invalid_input(

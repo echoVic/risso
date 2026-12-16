@@ -2451,7 +2451,13 @@ fn run_recorded_fork_with(
         parent.add_user("in-flight steering".into());
         parent.note_provider_turn_steer();
     }
-    let registry = orca_tools::registry::default_tool_registry();
+    let registry = orca_tools::registry::tool_registry_with_memory(
+        None,
+        &[],
+        false,
+        config.alarms,
+        config.agent_memory,
+    );
     let parent_config = orca_provider::ProviderConfig {
         api_key: config.api_key.clone(),
         base_url: config.base_url.clone(),
@@ -2459,6 +2465,8 @@ fn run_recorded_fork_with(
         reasoning_effort: orca_core::config::ReasoningEffort::High,
         tools_override: Some(
             ["write_file", "read_file"]
+                .into_iter()
+                .chain(config.agent_memory.then_some("memory_write"))
                 .map(|name| {
                     let spec = registry.get(name).unwrap().spec();
                     ProviderToolDefinition {
@@ -2468,7 +2476,7 @@ fn run_recorded_fork_with(
                         strict_capable: false,
                     }
                 })
-                .to_vec(),
+                .collect(),
         ),
         mcp_registry: None,
         external_tools: vec![],
@@ -2528,6 +2536,7 @@ fn run_recorded_fork_with(
     runtime.cwd = cwd.path();
     let (result, _) = run_child_agent(&config, &child, &mut runtime);
     assert!(!cwd.path().join("fork-write.txt").exists());
+    assert!(!orca_home.path().join("memory").exists());
     (server.join().unwrap(), result)
 }
 
@@ -3355,6 +3364,55 @@ fn a_fork_childs_role_limits_are_enforced_at_execution() {
     );
     assert_eq!(continued["tools"], first["tools"]);
     assert_eq!(result.final_message.as_deref(), Some("child report"));
+}
+
+#[test]
+fn a_replayed_fork_child_returns_the_memory_write_refusal_to_the_model() {
+    let (bodies, result) = run_recorded_fork_with(
+        Some("fork"),
+        RecordedHistory::Ordinary,
+        vec![
+            serde_json::json!({"reasoning_content": "save a note", "tool_calls": [{
+                "index": 0,
+                "id": "child-remember",
+                "function": {
+                    "name": "memory_write",
+                    "arguments": serde_json::json!({
+                        "action": "create",
+                        "name": "unexpected",
+                        "description": "Test",
+                        "type": "user",
+                        "project": "none",
+                        "body": "Test"
+                    }).to_string()
+                }
+            }]}),
+        ],
+        |_, config| {
+            config.agent_memory = true;
+            config.alarms.interactive = true;
+        },
+    );
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    let first: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+    assert!(
+        first["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| { tool["function"]["name"] == "memory_write" })
+    );
+    let continued: serde_json::Value = serde_json::from_slice(&bodies[2]).unwrap();
+    let reply = continued["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == "child-remember")
+        .unwrap();
+    assert_eq!(
+        reply["content"],
+        "ERROR: Memory can be changed only in the main conversation of the terminal UI."
+    );
 }
 
 #[test]

@@ -455,6 +455,12 @@ fn child_tool_policy_failure(
         return None;
     }
 
+    if tool_request.name == ToolName::MemoryWrite {
+        return Some(ToolResult::invalid_input(
+            tool_request,
+            crate::memory::agent_tools::MAIN_CONVERSATION_ONLY,
+        ));
+    }
     let label = policy_label.unwrap_or("child agent tool policy");
     Some(ToolResult::invalid_input(
         tool_request,
