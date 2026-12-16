@@ -1154,13 +1154,14 @@ mod tests {
         // Includes byte paging for saved read_file results and background command notices.
         // A new digest means the serialized provider prefix changed, costing one prompt-cache
         // miss per session. For intended prompt or tool changes, update the digests below.
+        // The subagent tool description includes memory_read in the built-in role catalog.
         assert_eq!(
             patch_prefix_digests(),
             [
-                "ade84992822f3fd1c90adfc6c04370c7cb04e723373084842942ecc86bf23c77",
-                "53a16cc263fa10cfa93071b751b8acb396da87942bd2e97157afb70beaa32040",
+                "7440a35747adc45afdd4b05789a66411dd5c51b470b18da38c80ea0626e4254f",
+                "2d87496c3e668c4dae2a6a5572243ee063a88cd496efbd77d4484dd70bdbe7a3",
                 "720e84229acd2ce54ec5c51b1a211a39ebb09ce53b7a67ecd5a95d33cd5fc832",
-                "326b758f59042e197c1fd984450f49c9372698888262de91540aec81b0ebacf8",
+                "7a438ef58d538183af12867dd88d923160d9911f3ff00c702a11274931d44f5d",
             ]
         );
     }
