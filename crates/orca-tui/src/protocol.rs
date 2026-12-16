@@ -243,6 +243,23 @@ pub struct LifecycleDelivery {
 }
 
 impl TuiEvent {
+    pub(crate) fn tool_requested(
+        id: String,
+        name: String,
+        target: Option<String>,
+        arguments: Option<&str>,
+    ) -> Self {
+        match arguments.and_then(|args| orca_core::memory_display::memory_row(&name, args, true)) {
+            Some(heading) => Self::MemoryToolRequested {
+                id,
+                name,
+                target,
+                heading,
+            },
+            None => Self::ToolRequested { id, name, target },
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn into_test_payload(self) -> Self {
         match self {
@@ -535,6 +552,13 @@ pub enum TuiEvent {
         id: String,
         name: String,
         target: Option<String>,
+    },
+    /// A memory request retains its ordinary target until its outcome is known.
+    MemoryToolRequested {
+        id: String,
+        name: String,
+        target: Option<String>,
+        heading: String,
     },
     /// The script a `run_script` request was made with. Follows the
     /// request's `ToolRequested`.

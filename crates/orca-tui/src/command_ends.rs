@@ -360,6 +360,7 @@ mod tests {
             output: Some(output),
             diff: None,
             kind: None,
+            memory_heading: None,
             expanded: false,
         }
     }

@@ -137,6 +137,7 @@ fn tool_call(
         output: output.map(str::to_string),
         diff: None,
         kind: None,
+        memory_heading: None,
         expanded,
     }
 }
@@ -4928,6 +4929,7 @@ fn tool_call_index_matches_canonical_scan_after_mutations() {
             output: None,
             diff: None,
             kind: None,
+            memory_heading: None,
             expanded: false,
         }
     }
@@ -5163,6 +5165,7 @@ fn recorded_output_leaves_a_row_rebuilt_from_the_record_as_it_is() {
         output: Some(rebuilt.to_string()),
         diff: None,
         kind: None,
+        memory_heading: None,
         expanded: false,
     }]);
 
@@ -5544,6 +5547,7 @@ fn clearing_receiving_progress_preserves_finalized_prefix_boundaries() {
         output: Some("receiving arguments... 1 KB".to_string()),
         diff: None,
         kind: None,
+        memory_heading: None,
         expanded: false,
     });
     state.transcript.finalized_count = 1;
@@ -7603,6 +7607,7 @@ fn replayed_history_messages_never_submit_jobs() {
         output: None,
         diff: Some(EDIT_DIFF.to_string()),
         kind: None,
+        memory_heading: None,
         expanded: false,
     };
 
@@ -8489,6 +8494,7 @@ fn completion_with_only_settled_reused_id_pushes_targetless_row() {
             output: Some("old output".to_string()),
             diff: Some(EDIT_DIFF.to_string()),
             kind: None,
+            memory_heading: None,
             expanded: false,
         });
 
@@ -9230,6 +9236,7 @@ fn removed_message_result_and_reused_identity_never_inherit_styles() {
         output: None,
         diff: Some(EDIT_DIFF.to_string()),
         kind: None,
+        memory_heading: None,
         expanded: false,
     });
 
@@ -9250,6 +9257,7 @@ fn direct_push_with_reused_tool_id_does_not_inherit_applied_styles() {
         output: None,
         diff: None,
         kind: None,
+        memory_heading: None,
         expanded: false,
     });
 
@@ -9268,6 +9276,7 @@ fn duplicate_tool_id_map_is_bound_to_exact_message_revision() {
         output: Some("older".to_string()),
         diff: Some(EDIT_DIFF.to_string()),
         kind: None,
+        memory_heading: None,
         expanded: false,
     });
     submit_live_edit(&mut state, "duplicate", "src/item.py", EDIT_DIFF);

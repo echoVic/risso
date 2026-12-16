@@ -34,6 +34,8 @@ pub enum ChatMessage {
         id: String,
         name: String,
         target: Option<String>,
+        /// An argument-derived heading for a memory tool. Writes show it only on success.
+        memory_heading: Option<String>,
         status: String,
         output: Option<String>,
         diff: Option<String>,

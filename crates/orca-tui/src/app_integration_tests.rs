@@ -935,6 +935,7 @@ fn startup_configures_exact_workspace_before_replay_without_starting_runtime() {
         output: None,
         diff: Some("--- a/src/item.py\n+++ b/src/item.py\n@@ -1 +1 @@\n-old\n+new\n".to_string()),
         kind: None,
+        memory_heading: None,
         expanded: false,
     };
 

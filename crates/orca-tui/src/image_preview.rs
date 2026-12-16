@@ -972,6 +972,7 @@ mod tests {
                 )),
                 diff: None,
                 kind: None,
+                memory_heading: None,
                 expanded,
             });
             let theme = Theme::named(orca_core::config::ThemeName::Dark);

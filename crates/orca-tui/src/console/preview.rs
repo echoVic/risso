@@ -86,6 +86,7 @@ fn message_text_bytes(message: &ChatMessage) -> usize {
             name,
             status,
             target,
+            memory_heading,
             output,
             diff,
             kind,
@@ -95,6 +96,7 @@ fn message_text_bytes(message: &ChatMessage) -> usize {
                 + name.len()
                 + status.len()
                 + optional(target)
+                + optional(memory_heading)
                 + optional(output)
                 + optional(diff)
                 + optional(kind)

@@ -361,11 +361,12 @@ fn runtime_event_to_tui(event: &EventEnvelope) -> Option<TuiEvent> {
             let target = string("raw_arguments")
                 .and_then(|arguments| alarm_or_schedule_row_target(name, arguments))
                 .or_else(|| string("target").map(str::to_string));
-            Some(TuiEvent::ToolRequested {
-                id: string("id")?.to_string(),
-                name: name.to_string(),
+            Some(TuiEvent::tool_requested(
+                string("id")?.to_string(),
+                name.to_string(),
                 target,
-            })
+                string("raw_arguments"),
+            ))
         }
         EventType::ToolCallCompleted => Some(TuiEvent::ToolCompleted {
             id: string("id")?.to_string(),
@@ -1333,6 +1334,7 @@ fn chat_messages_from_history(
                 output: (!output.is_empty()).then_some(output),
                 diff: None,
                 kind,
+                memory_heading: None,
                 expanded: false,
             }]
         }
@@ -1344,11 +1346,17 @@ fn chat_messages_from_history(
 /// so the name and target have to be remembered across messages.
 #[derive(Default)]
 pub(crate) struct HistoryReplay {
-    tool_names: HashMap<String, (String, Option<String>)>,
+    tool_names: HashMap<String, HistoryToolCall>,
     saved_diffs: HashMap<String, history::SavedToolDiff>,
     /// The script of each `run_script` call not yet answered, if its
     /// arguments held one.
     scripts: HashMap<String, Option<String>>,
+}
+
+struct HistoryToolCall {
+    name: String,
+    target: Option<String>,
+    memory_heading: Option<String>,
 }
 
 pub(crate) fn alarm_or_schedule_row_target(name: &str, arguments: &str) -> Option<String> {
@@ -1509,10 +1517,15 @@ impl HistoryReplay {
                 }
                 self.tool_names.insert(
                     call.id.clone(),
-                    (
-                        call.function_name.clone(),
-                        tool_target_from_arguments(&call.function_name, &call.arguments),
-                    ),
+                    HistoryToolCall {
+                        name: call.function_name.clone(),
+                        target: tool_target_from_arguments(&call.function_name, &call.arguments),
+                        memory_heading: orca_core::memory_display::memory_row(
+                            &call.function_name,
+                            &call.arguments,
+                            true,
+                        ),
+                    },
                 );
             }
         }
@@ -1522,10 +1535,11 @@ impl HistoryReplay {
         };
         let mut messages = chat_messages_from_history(message, has_later_result);
         if let Some(id) = tool_call_id.clone()
-            && let Some((name, target)) = self.tool_names.remove(&id)
+            && let Some(call) = self.tool_names.remove(&id)
             && let Some(ChatMessage::ToolCall {
                 name: slot,
                 target: target_slot,
+                memory_heading,
                 status,
                 diff,
                 kind,
@@ -1533,14 +1547,15 @@ impl HistoryReplay {
             }) = messages.first_mut()
         {
             if let Some(saved) = self.saved_diffs.remove(&id)
-                && saved.tool_name == name
+                && saved.tool_name == call.name
                 && status == "completed"
             {
                 *diff = Some(saved.text);
                 *kind = Some("file_change".to_owned());
             }
-            *slot = name;
-            *target_slot = target;
+            *slot = call.name;
+            *target_slot = call.target;
+            *memory_heading = call.memory_heading;
         }
         if let Some(id) = tool_call_id
             && let Some(source) = self.scripts.remove(&id)
@@ -2185,6 +2200,53 @@ mod tests {
                 "{arguments} {projected:?}"
             );
         }
+    }
+
+    #[test]
+    fn memory_rows_replay_saved_calls_with_their_own_results() {
+        use orca_core::conversation::RawToolCall;
+
+        let args = r#"{"action":"create","name":"release","description":"Check CI"}"#;
+        let call = |id: &str| RawToolCall {
+            id: id.into(),
+            function_name: "memory_write".into(),
+            arguments: args.into(),
+        };
+        let result = |id: &str, status: &str, content: &str| Message::Tool {
+            tool_call_id: id.into(),
+            content: content.into(),
+            images: Vec::new(),
+            terminal: Some(
+                serde_json::from_value(serde_json::json!({
+                    "status": status, "truncated": false
+                }))
+                .unwrap(),
+            ),
+            pinned: false,
+        };
+        let rows = HistoryReplay::default().convert_all(vec![
+            Message::Assistant {
+                cut_short: None,
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![call("success"), call("failure")],
+                pinned: false,
+            },
+            result("failure", "failed", "Already exists"),
+            result("success", "completed", "Remembered release."),
+        ]);
+        assert_eq!(rows.len(), 2);
+        let theme = crate::theme::Theme::named(orca_core::config::ThemeName::Dark);
+        let render = |row| crate::ui::build_lines_for_message(row, &theme, 100, 0, false, None);
+        let failed = render(&rows[0]);
+        assert_eq!(failed[0].to_string().trim(), "✗ memory_write · failed");
+        assert!(failed[1].to_string().contains("Already exists"));
+        let succeeded = render(&rows[1]);
+        assert_eq!(
+            succeeded[0].to_string().trim(),
+            "✓ Remembered release · Check CI"
+        );
+        assert_eq!(succeeded.len(), 1);
     }
 
     #[test]
