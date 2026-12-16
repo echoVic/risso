@@ -22,6 +22,7 @@ pub mod history_redaction;
 pub mod home;
 pub mod hook_types;
 pub mod mcp_types;
+pub mod memory_display;
 pub mod model;
 pub mod plan_types;
 pub mod project_dirs;
