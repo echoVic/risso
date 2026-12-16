@@ -107,6 +107,12 @@ impl Listed {
         }
     }
 }
+#[derive(Debug)]
+pub(crate) enum Remembered {
+    Saved { name: String, path: PathBuf },
+    Already { name: String, path: PathBuf },
+}
+
 pub(crate) struct MemoryIndex {
     pub lines: String,
     pub listed: usize,
@@ -364,23 +370,120 @@ impl AgentMemory {
         }))
     }
     pub(crate) fn index(&self, project: Option<&str>) -> io::Result<Option<MemoryIndex>> {
-        let lines: Vec<_> = self
+        let mut lines = Vec::new();
+        let mut bytes = 0;
+        let mut total = 0;
+        for entry in self
             .entries()?
-            .filter(|entry| entry.project.is_none() || entry.project.as_deref() == project)
-            .map(|entry| {
-                format!(
-                    "- {} ({}): {}",
-                    entry.name,
-                    entry.kind.as_str(),
-                    entry.description
-                )
-            })
-            .collect();
-        Ok((!lines.is_empty()).then(|| MemoryIndex {
-            listed: lines.len(),
-            omitted: 0,
+            .filter(|e| e.project.is_none() || e.project.as_deref() == project)
+        {
+            total += 1;
+            if total != lines.len() + 1 {
+                continue;
+            }
+            let scope = if entry.project.is_some() {
+                ", this project"
+            } else {
+                ""
+            };
+            let author = if entry.author == Author::Person {
+                ", by person"
+            } else {
+                ""
+            };
+            let line = format!(
+                "- {} ({}{scope}{author}): {}",
+                entry.name,
+                entry.kind.as_str(),
+                entry.description
+            );
+            if bytes + line.len() < INDEX_MAX_BYTES {
+                bytes += line.len() + 1;
+                lines.push(line);
+            }
+        }
+        if lines.is_empty() {
+            return Ok(None);
+        }
+        let mut omitted = total - lines.len();
+        let listed = loop {
+            if omitted == 0 {
+                break lines.len();
+            }
+            let last =
+                format!("{omitted} more entries are not listed; search them with memory_read.");
+            if bytes + last.len() < INDEX_MAX_BYTES {
+                let listed = lines.len();
+                lines.push(last);
+                break listed;
+            }
+            bytes -= lines
+                .pop()
+                .expect("the omission line fits on its own")
+                .len()
+                + 1;
+            omitted += 1;
+        };
+        Ok(Some(MemoryIndex {
             lines: lines.join("\n"),
+            listed,
+            omitted,
         }))
+    }
+    pub(crate) fn remember(
+        &self,
+        text: &str,
+        project: Option<String>,
+    ) -> Result<Remembered, MemoryError> {
+        let lock = self.lock()?;
+        self.remember_locked(&lock, text, project, (self.clock)(), true)
+    }
+    fn remember_locked(
+        &self,
+        _lock: &ExclusiveFileLock,
+        text: &str,
+        project: Option<String>,
+        time: DateTime<FixedOffset>,
+        limit_body: bool,
+    ) -> Result<Remembered, MemoryError> {
+        let trimmed = text.trim();
+        let base = format!("note-{}", &super::sha256_hex(trimmed.as_bytes())[..8]);
+        let body = trimmed.replace("\r\n", "\n");
+        let draft = EntryDraft {
+            description: body
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .chars()
+                .take(DESCRIPTION_LIMIT)
+                .collect(),
+            kind: if project.is_some() {
+                MemoryCategory::Project
+            } else {
+                MemoryCategory::User
+            },
+            project,
+            body,
+        };
+        validate(&base, &draft, limit_body)?;
+        let entries = self.list()?;
+        for suffix in 1..=99 {
+            let name = if suffix == 1 {
+                base.clone()
+            } else {
+                format!("{base}-{suffix}")
+            };
+            let path = self.path(&name);
+            if entries.iter().any(|e|matches!(e,Listed::Entry{entry,..} if entry.name==name && entry.body==draft.body)) {return Ok(Remembered::Already{name,path});}
+            if entries.iter().any(|e| e.name().eq_ignore_ascii_case(&name)) {
+                continue;
+            }
+            check_capacity(&entries)?;
+            self.save(&name, draft, Author::Person, time, time)?;
+            return Ok(Remembered::Saved { name, path });
+        }
+        Err(io::Error::other("too many notes share a name").into())
     }
     pub(crate) fn search(&self, query: &str) -> io::Result<Vec<Entry>> {
         let query = query.to_lowercase();
@@ -864,5 +967,147 @@ mod tests {
         assert!(store.update("note", draft(), digest).is_err());
         assert_eq!(fs::read_to_string(target).unwrap(), FILE);
         assert!(path.is_symlink());
+    }
+    #[test]
+    fn index_selects_scopes_marks_authorship_and_orders_by_time() {
+        let (_root, mut store) = setup();
+        store
+            .create(
+                "elsewhere",
+                EntryDraft {
+                    project: Some("other".into()),
+                    ..draft()
+                },
+                Author::Agent,
+            )
+            .unwrap();
+        assert!(store.index(None).unwrap().is_none());
+        store
+            .create(
+                "general",
+                EntryDraft {
+                    project: None,
+                    ..draft()
+                },
+                Author::Person,
+            )
+            .unwrap();
+        clock(&mut store, LATER);
+        store.create("here", draft(), Author::Person).unwrap();
+        let index = store.index(Some("git-root:repo")).unwrap().unwrap();
+        assert_eq!((index.listed, index.omitted), (2, 0));
+        assert_eq!(
+            index.lines,
+            "- here (feedback, this project, by person): Note: x\n- general (feedback, by person): Note: x"
+        );
+        assert_eq!(store.index(None).unwrap().unwrap().listed, 1);
+    }
+    #[test]
+    fn omission_line_counts_toward_the_index_budget() {
+        let (_root, store) = setup();
+        fs::create_dir_all(store.entries_dir()).unwrap();
+        let desc = "界".repeat(120);
+        for i in 0..140 {
+            let name = format!("n-{i:03}");
+            fs::write(
+                store.path(&name),
+                FILE.replace("name: note", &format!("name: {name}"))
+                    .replace("'Note: x'", &desc),
+            )
+            .unwrap();
+        }
+        let index = store.index(Some("git-root:repo")).unwrap().unwrap();
+        assert!(index.omitted > 0);
+        assert_eq!(index.listed + index.omitted, 140);
+        let prefix = (0..index.listed)
+            .map(|i| format!("- n-{i:03} (feedback, this project, by person): {desc}\n"))
+            .collect::<String>();
+        let suffix = format!(
+            "{} more entries are not listed; search them with memory_read.",
+            index.omitted
+        );
+        assert_eq!(index.lines, format!("{prefix}{suffix}"));
+        assert!(index.lines.len() < INDEX_MAX_BYTES);
+        let next = format!(
+            "{prefix}- n-{:03} (feedback, this project, by person): {desc}\n{} more entries are not listed; search them with memory_read.\n",
+            index.listed,
+            index.omitted - 1
+        );
+        assert!(next.len() > INDEX_MAX_BYTES);
+    }
+    #[test]
+    fn search_checks_all_scopes_and_fields_with_a_sorted_limit() {
+        let (_root, mut store) = setup();
+        for i in 0..21 {
+            store
+                .create(
+                    &format!("topic-{i:02}"),
+                    EntryDraft {
+                        description: "中文 TOPIC".into(),
+                        project: Some("other".into()),
+                        ..draft()
+                    },
+                    Author::Agent,
+                )
+                .unwrap();
+        }
+        clock(&mut store, LATER);
+        store
+            .create(
+                "newest",
+                EntryDraft {
+                    description: "elsewhere".into(),
+                    body: "ToPiC 详情".into(),
+                    project: None,
+                    ..draft()
+                },
+                Author::Person,
+            )
+            .unwrap();
+        fs::write(store.path("topic-broken"), "topic").unwrap();
+        let results = store.search("TOPIC").unwrap();
+        assert_eq!(results.len(), 20);
+        assert_eq!(results[0].name, "newest");
+        assert_eq!(results[19].name, "topic-18");
+        assert_eq!(store.search("TOPIC-02").unwrap()[0].name, "topic-02");
+        assert_eq!(store.search("中文").unwrap().len(), 20);
+        assert_eq!(store.search("详情").unwrap()[0].name, "newest");
+    }
+    #[test]
+    fn remember_trims_and_deduplicates_the_whole_body() {
+        let (_root, store) = setup();
+        let text = "Alpha  \nBeta";
+        let expected = format!("note-{}", &super::super::sha256_hex(text.as_bytes())[..8]);
+        let saved = store.remember(&format!("\n  {text}\n"), None).unwrap();
+        assert!(
+            matches!(saved,Remembered::Saved{name,path} if name==expected && path==store.path(&expected))
+        );
+        let (entry, digest) = read_entry(&store, &expected);
+        assert_eq!(entry.body, text);
+        assert_eq!(entry.description, "Alpha");
+        assert_eq!(entry.kind, MemoryCategory::User);
+        assert_eq!(entry.author, Author::Person);
+        assert_eq!(entry.project, None);
+        assert!(
+            matches!(store.remember(text,None).unwrap(),Remembered::Already{name,path} if name==expected && path==store.path(&expected))
+        );
+        assert_eq!(read_entry(&store, &expected).1, digest);
+    }
+    #[test]
+    fn colliding_note_gets_a_suffix_and_unicode_project_description() {
+        let (_root, store) = setup();
+        let text = format!("{}\nrest", "界".repeat(123));
+        let base = format!("note-{}", &super::super::sha256_hex(text.as_bytes())[..8]);
+        store.create(&base, draft(), Author::Agent).unwrap();
+        let note = store.remember(&text, Some("repo".into())).unwrap();
+        let Remembered::Saved { name, .. } = note else {
+            panic!("new note")
+        };
+        assert_eq!(name, format!("{base}-2"));
+        let (entry, _) = read_entry(&store, &name);
+        assert_eq!(entry.description, "界".repeat(120));
+        assert_eq!(entry.project.as_deref(), Some("repo"));
+        assert_eq!(entry.kind, MemoryCategory::Project);
+        assert_eq!(entry.body, text);
     }
 }
