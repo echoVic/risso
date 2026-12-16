@@ -1685,9 +1685,10 @@ mod tests {
             )
             .unwrap();
         let result = read(vec!["broken", "unreturned"]);
-        let text = result.output.as_deref().unwrap();
-        assert!(result.truncated);
-        assert!(text.len() <= 32 * 1024 && text.ends_with("\n[cut at 32 KiB]"));
+        let text = crate::agent_common::format_tool_result_for_model(&result);
+        assert!(text.len() <= 32 * 1024, "returned {} bytes", text.len());
+        assert_eq!(text.matches("[cut at 32 KiB]").count(), 1);
+        assert!(text.ends_with("\n[cut at 32 KiB]"));
         assert!(!text.contains("private body"));
         let mut main = config.clone();
         main.alarms.interactive = true;

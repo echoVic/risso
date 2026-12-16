@@ -76,12 +76,11 @@ pub(crate) fn execute(
             .and_then(|args| read(&store, &seen, args)),
         ToolName::MemoryWrite => serde_json::from_str(raw)
             .map_err(|e| e.to_string())
-            .and_then(|args| write(&store, &seen, cwd, args))
-            .map(|text| (text, false)),
+            .and_then(|args| write(&store, &seen, cwd, args)),
         _ => unreachable!("memory tool dispatch"),
     };
     match result {
-        Ok((output, cut)) => ToolResult::completed(request, output, cut),
+        Ok(output) => ToolResult::completed(request, output, false),
         Err(error) => ToolResult::failed(request, error, None),
     }
 }
@@ -99,7 +98,7 @@ fn valid_tool_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn read(store: &AgentMemory, seen: &Seen, args: ReadArgs) -> Result<(String, bool), String> {
+fn read(store: &AgentMemory, seen: &Seen, args: ReadArgs) -> Result<String, String> {
     let mut returned = Vec::new();
     let mut output = String::new();
     match (args.names, args.query) {
@@ -160,7 +159,7 @@ fn read(store: &AgentMemory, seen: &Seen, args: ReadArgs) -> Result<(String, boo
     if cut {
         output.push_str(CUT);
     }
-    Ok((output, cut))
+    Ok(output)
 }
 
 fn store_error(error: MemoryError) -> String {
