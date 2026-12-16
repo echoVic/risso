@@ -208,6 +208,27 @@ impl<'a> RuntimeToolRouter<'a> {
             child_budget,
         } = context;
 
+        let main_conversation = config.alarms.interactive
+            && subagent_depth == 0
+            && task_id.is_none()
+            && config.subagents.inherited_tools.is_none()
+            && config.subagents.effective_definition.is_none();
+        if matches!(
+            execution_request.name,
+            tool_types::ToolName::MemoryRead | tool_types::ToolName::MemoryWrite
+        ) {
+            let thread = extension_stores
+                .map(|stores| stores.thread_store())
+                .unwrap_or(&self.runtime.thread_extensions);
+            let result = crate::memory::agent_tools::execute(
+                execution_request,
+                cwd,
+                thread,
+                config.agent_memory,
+                main_conversation,
+            );
+            return Ok(RuntimeToolDispatchOutput::continue_model(result));
+        }
         let mut dispatch_child_budget_usage = None;
         let result = match self.runtime.classify_dispatch(execution_request, goal_mode) {
             RuntimeSpecialToolDispatch::Computer => {
@@ -236,11 +257,6 @@ impl<'a> RuntimeToolRouter<'a> {
                 let thread_store = extension_stores
                     .map(|stores| stores.thread_store())
                     .unwrap_or(&self.runtime.thread_extensions);
-                let main_conversation = config.alarms.interactive
-                    && subagent_depth == 0
-                    && task_id.is_none()
-                    && config.subagents.inherited_tools.is_none()
-                    && config.subagents.effective_definition.is_none();
                 let store = main_conversation
                     .then(|| thread_store.get::<Arc<crate::schedules::ScheduleStore>>())
                     .flatten();
@@ -275,11 +291,6 @@ impl<'a> RuntimeToolRouter<'a> {
                 let thread_store = extension_stores
                     .map(|stores| stores.thread_store())
                     .unwrap_or(&self.runtime.thread_extensions);
-                let main_conversation = config.alarms.interactive
-                    && subagent_depth == 0
-                    && task_id.is_none()
-                    && config.subagents.inherited_tools.is_none()
-                    && config.subagents.effective_definition.is_none();
                 let store = main_conversation
                     .then(|| thread_store.get::<Arc<crate::alarms::AlarmStore>>())
                     .flatten();
@@ -1415,7 +1426,7 @@ mod tests {
             }
         }
     }
-    fn dispatch_alarm(
+    fn dispatch_thread_tool(
         cwd: &Path,
         config: &RunConfig,
         thread_store: &ExtensionData,
@@ -1501,14 +1512,256 @@ mod tests {
                 raw_arguments: Some("{}".into()),
             };
             for (depth, task_id) in [(0, None), (1, Some("ordinary-child"))] {
-                let result =
-                    dispatch_alarm(cwd.path(), &config, &extensions, &request, depth, task_id);
+                let result = dispatch_thread_tool(
+                    cwd.path(),
+                    &config,
+                    &extensions,
+                    &request,
+                    depth,
+                    task_id,
+                );
                 assert_eq!(result.status, ToolStatus::Failed);
                 assert_eq!(
                     result.error.as_deref(),
                     Some("This tool is only available inside a run of a recurring task.")
                 );
             }
+        }
+    }
+
+    fn memory_tool_request(name: &str, args: serde_json::Value) -> tool_types::ToolRequest {
+        tool_types::ToolRequest {
+            id: "call-memory".into(),
+            name: ToolName::plain(name),
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(args.to_string()),
+        }
+    }
+
+    #[test]
+    fn agent_memory_tools_read_write_and_compare_the_digest_seen_by_each_thread() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let mut config = RunConfig::default();
+        config.alarms.interactive = true;
+        config.agent_memory = true;
+        let first = ExtensionData::new("first");
+        let second = ExtensionData::new("second");
+        let call = |thread, tool, args| {
+            let result = dispatch_thread_tool(
+                home.path(),
+                &config,
+                thread,
+                &memory_tool_request(tool, args),
+                0,
+                None,
+            );
+            result
+                .output
+                .clone()
+                .ok_or_else(|| result.error.clone().unwrap())
+        };
+        let draft = |action| json!({"action":action,"name":"language","type":"user","project":"none","description":"Preferred language","body":"Use Chinese"});
+        let read = json!({"names":["language"]});
+        let changed = "language changed since you last read it, or you have not read it; read it again before changing it.";
+        let path = home
+            .path()
+            .join("memory/agents/default/entries/language.md");
+        assert_eq!(
+            call(&first, "memory_write", draft("create")).unwrap(),
+            "Remembered language."
+        );
+        let original = std::fs::read(&path).unwrap();
+        assert_eq!(
+            call(&second, "memory_read", json!({"query":"cHiNeSe"})).unwrap(),
+            "- language (user, general): Preferred language"
+        );
+        assert_eq!(
+            call(&second, "memory_write", draft("update")).unwrap_err(),
+            changed
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        let stored = crate::memory::agent::AgentMemory::open_default().unwrap();
+        let crate::memory::agent::Listed::Entry { entry, .. } = stored.read("language").unwrap()
+        else {
+            panic!("entry")
+        };
+        assert_eq!(
+            call(
+                &second,
+                "memory_read",
+                json!({"names":["language","missing"]})
+            )
+            .unwrap(),
+            format!(
+                "## language\ntype: user · project: general · author: agent · updated: {}\ndescription: Preferred language\n\nUse Chinese\n\n## missing\nThere is no memory named missing.",
+                entry.updated.format("%Y-%m-%d %H:%M")
+            )
+        );
+        assert_eq!(
+            call(&second, "memory_write", draft("update")).unwrap(),
+            "Updated language."
+        );
+        call(&first, "memory_read", read.clone()).unwrap();
+        let edited = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("Use Chinese", "Use German");
+        std::fs::write(&path, &edited).unwrap();
+        assert_eq!(
+            call(&first, "memory_write", draft("update")).unwrap_err(),
+            changed
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        call(&first, "memory_read", read).unwrap();
+        let delete = json!({"action":"delete","name":"language"});
+        assert_eq!(
+            call(&first, "memory_write", delete.clone()).unwrap(),
+            "Forgot language."
+        );
+        assert_eq!(call(&first, "memory_write", delete).unwrap_err(), changed);
+        assert_eq!(
+            call(&first, "memory_read", json!({"query":"x"})).unwrap(),
+            "No memory matches \"x\"."
+        );
+        for args in [json!({}), json!({"names":["x"],"query":"x"})] {
+            assert_eq!(
+                call(&first, "memory_read", args).unwrap_err(),
+                "Give exactly one of names or query."
+            );
+        }
+        assert_eq!(
+            call(
+                &first,
+                "memory_write",
+                json!({"action":"create","name":"x"})
+            )
+            .unwrap_err(),
+            "create and update need description, type, project and body."
+        );
+    }
+
+    #[test]
+    fn memory_read_bounds_utf8_output_and_marks_only_fully_returned_entries_seen() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let config = RunConfig {
+            agent_memory: true,
+            ..Default::default()
+        };
+        let store = crate::memory::agent::AgentMemory::open_default().unwrap();
+        let thread = ExtensionData::new("read limits");
+        let read = |names| {
+            dispatch_thread_tool(
+                home.path(),
+                &config,
+                &thread,
+                &memory_tool_request("memory_read", json!({"names":names})),
+                0,
+                None,
+            )
+        };
+        let entry_dir = store.entries_dir();
+        std::fs::create_dir_all(&entry_dir).unwrap();
+        std::fs::write(entry_dir.join("broken.md"), "malformed text").unwrap();
+        let result = read(vec!["broken"]);
+        assert_eq!(
+            result.output.as_deref(),
+            Some("## broken (malformed: missing front matter)\nmalformed text")
+        );
+        std::fs::write(entry_dir.join("broken.md"), "界".repeat(18000)).unwrap();
+        store
+            .create(
+                "unreturned",
+                crate::memory::agent::EntryDraft {
+                    description: "test".into(),
+                    kind: crate::memory::agent::MemoryCategory::User,
+                    project: None,
+                    body: "private body".into(),
+                },
+                crate::memory::agent::Author::Agent,
+            )
+            .unwrap();
+        let result = read(vec!["broken", "unreturned"]);
+        let text = crate::agent_common::format_tool_result_for_model(&result);
+        assert!(text.len() <= 32 * 1024, "returned {} bytes", text.len());
+        assert_eq!(text.matches("[cut at 32 KiB]").count(), 1);
+        assert!(text.ends_with("\n[cut at 32 KiB]"));
+        assert!(!text.contains("private body"));
+        let mut main = config.clone();
+        main.alarms.interactive = true;
+        let deletion = dispatch_thread_tool(
+            home.path(),
+            &main,
+            &thread,
+            &memory_tool_request(
+                "memory_write",
+                json!({"action":"delete","name":"unreturned"}),
+            ),
+            0,
+            None,
+        );
+        assert_eq!(
+            deletion.error.as_deref(),
+            Some(
+                "unreturned changed since you last read it, or you have not read it; read it again before changing it."
+            )
+        );
+        for names in [vec![], vec!["unreturned"; 11]] {
+            assert_eq!(read(names).status, ToolStatus::Failed);
+        }
+    }
+
+    #[test]
+    fn agent_memory_tools_refuse_writes_from_a_replayable_fork_before_opening_the_store() {
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let mut config = RunConfig::default();
+        config.alarms.interactive = true;
+        config.agent_memory = true;
+        let prefix = orca_core::conversation::ProviderForkPrefix {
+            model: "deepseek-flash".into(),
+            endpoint: "https://api.deepseek.com".into(),
+            reasoning_effort: config.reasoning_effort,
+            messages: vec![json!({"role":"system","content":"parent prompt"}).to_string()],
+            tools: vec![json!({"type":"function","function":{"name":"memory_write"}})],
+            estimated_tokens: 3,
+            system_messages: vec![],
+            redacted: false,
+        };
+        let mut child = crate::child_agent_types::ChildAgentRequest::new(
+            "child".into(),
+            orca_core::subagent_types::SubagentType::General,
+            None,
+            1,
+            false,
+        );
+        child.fork_prefix = Some(Arc::new(prefix));
+        let setup = crate::child_agent_loop_setup::try_prepare_child_agent_conversation(
+            &config,
+            &child,
+            home.path(),
+            &ProjectInstructions::default(),
+            &MemoryBlock::default(),
+        )
+        .unwrap();
+        let replay = setup.conversation.fork_prefix.unwrap();
+        let name = replay.tools[0]["function"]["name"].as_str().unwrap();
+        let create = memory_tool_request(
+            name,
+            json!({"action":"create","name":"unexpected","description":"Test","type":"user","project":"none","body":"Test"}),
+        );
+        let thread = ExtensionData::new("fork-child");
+        for (depth, task) in [(child.depth, Some("fork")), (0, Some("task"))] {
+            let result = dispatch_thread_tool(home.path(), &config, &thread, &create, depth, task);
+            assert_eq!(
+                result.error.as_deref(),
+                Some("Memory can be changed only in the main conversation of the terminal UI.")
+            );
+            assert!(!home.path().join("memory").exists());
         }
     }
 
@@ -1536,7 +1789,7 @@ mod tests {
                 target: None,
                 raw_arguments: Some(args.to_string()),
             };
-            dispatch_alarm(cwd.path(), &config, &thread_store, &request, depth, task_id)
+            dispatch_thread_tool(cwd.path(), &config, &thread_store, &request, depth, task_id)
         };
         let failed = |result: tool_types::ToolResult, expected: &str| {
             assert_eq!(result.status, ToolStatus::Failed);
@@ -1555,7 +1808,7 @@ mod tests {
         let mut restricted_config = config.clone();
         restricted_config.subagents.inherited_tools = Some(vec!["alarm".into()]);
         failed(
-            dispatch_alarm(
+            dispatch_thread_tool(
                 cwd.path(),
                 &restricted_config,
                 &thread_store,

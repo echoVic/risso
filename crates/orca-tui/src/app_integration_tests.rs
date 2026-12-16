@@ -6136,7 +6136,7 @@ fn remember_slash_command_dispatches_scope_without_writing_memory() {
             }) if note == "prefer runtime ownership"
         ));
         assert!(
-            orca_runtime::memory::load_for_cwd(home).is_empty(),
+            orca_runtime::memory::load_for_cwd(home, true).is_empty(),
             "the renderer-side slash action must not persist memory"
         );
     });
