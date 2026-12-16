@@ -2967,7 +2967,14 @@ fn append_message_lines(
             let memory_heading = memory_heading.as_deref().filter(|_| {
                 name == "memory_read" || (name == "memory_write" && status == "completed")
             });
-            let label = memory_heading.unwrap_or_else(|| tool_display_name(name));
+            let label = if let Some(heading) = memory_heading {
+                let suffix_width = status_suffix.map_or(0, |suffix| 3 + suffix.width());
+                let width = width.saturating_sub(GUTTER_WIDTH + icon.width() + 1 + suffix_width);
+                fit_memory_heading(name, heading, width)
+            } else {
+                crate::terminal_output::printable_output(tool_display_name(name)).into_owned()
+            };
+            let label_width = label.width();
             // A shell result is the runtime's JSON envelope around the
             // command's output; show the output, and the envelope only where
             // it changes what the output means.
@@ -2978,12 +2985,12 @@ fn append_message_lines(
                 Span::raw(GUTTER_CONTINUATION),
                 Span::styled(format!("{icon} "), Style::default().fg(color)),
                 Span::styled(
-                    crate::terminal_output::printable_output(label).into_owned(),
+                    label,
                     Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
                 ),
             ];
             if let Some(target) = target.as_ref().filter(|_| memory_heading.is_none()) {
-                let used = GUTTER_WIDTH + 2 + UnicodeWidthStr::width(label);
+                let used = GUTTER_WIDTH + 2 + label_width;
                 let budget = width.saturating_sub(used + 2 + 24).max(8);
                 let target = crate::terminal_output::printable_output(target);
                 spans.push(Span::styled(
@@ -3432,6 +3439,35 @@ fn line_count(count: usize) -> String {
 /// "1 needs", "2 need".
 fn counted(count: usize, one: &str, many: &str) -> String {
     format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// Fit the description first, keeping the complete write verb and name together
+/// whenever they fit. Read arguments can use all the space after their label.
+fn fit_memory_heading(tool: &str, heading: &str, width: usize) -> String {
+    use crate::chrome::HINT_SEPARATOR;
+
+    let heading = crate::terminal_output::printable_output(heading).replace('\n', " ");
+    let (title, description) = if tool == "memory_write" {
+        heading.split_once(HINT_SEPARATOR).unwrap_or((&heading, ""))
+    } else {
+        (heading.as_str(), "")
+    };
+    if title.width() > width {
+        let (verb, rest) = title.split_once(' ').unwrap_or((title, ""));
+        let rest = truncate_to_display_width(rest, width.saturating_sub(verb.width() + 1));
+        return if rest.is_empty() {
+            verb.to_owned()
+        } else {
+            format!("{verb} {rest}")
+        };
+    }
+    let budget = width.saturating_sub(title.width() + HINT_SEPARATOR.width());
+    let shown = truncate_to_display_width(description, budget);
+    if shown.is_empty() || (shown == "…" && shown != description) {
+        title.to_owned()
+    } else {
+        format!("{title}{HINT_SEPARATOR}{shown}")
+    }
 }
 
 /// Short, human tool names for transcript rows. Unknown names pass through;

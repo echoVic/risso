@@ -6020,6 +6020,82 @@ fn long_plan_steps_and_tool_targets_stay_on_single_rows() {
     assert!(!rendered[0].to_string().contains("(completed)"));
 }
 
+fn rendered_memory_heading(
+    tool: &str,
+    args: serde_json::Value,
+    status: &str,
+    width: usize,
+) -> String {
+    let theme = Theme::named(ThemeName::Dark);
+    let row = ChatMessage::ToolCall {
+        id: "call-1".into(),
+        name: tool.into(),
+        target: None,
+        memory_heading: orca_core::memory_display::memory_row(
+            tool,
+            &args.to_string(),
+            status == "completed",
+        ),
+        status: status.into(),
+        output: None,
+        diff: None,
+        kind: None,
+        expanded: false,
+    };
+    let lines = build_lines_for_message(&row, &theme, width, 0, false, None);
+    let [line] = lines.as_slice() else {
+        panic!("expected one row: {lines:?}");
+    };
+    assert!(
+        line.width() <= width,
+        "{} columns used at width {width}",
+        line.width()
+    );
+    line.to_string()
+}
+
+#[test]
+fn memory_write_heading_fits_the_description_before_shortening_the_name() {
+    let name = "a".repeat(64);
+    let args =
+        serde_json::json!({"action": "create", "name": name, "description": "汉".repeat(120)});
+    for (width, expected) in [
+        (
+            120,
+            format!("    ✓ Remembered {name} · {}…", "汉".repeat(17)),
+        ),
+        (86, format!("    ✓ Remembered {name}")),
+        (81, format!("    ✓ Remembered {name}")),
+        (60, format!("    ✓ Remembered {}…", "a".repeat(42))),
+    ] {
+        assert_eq!(
+            rendered_memory_heading("memory_write", args.clone(), "completed", width),
+            expected
+        );
+    }
+    let delete = serde_json::json!({"action": "delete", "name": name});
+    assert_eq!(
+        rendered_memory_heading("memory_write", delete, "completed", 60),
+        format!("    ✓ Forgot {}…", "a".repeat(46))
+    );
+}
+
+#[test]
+fn memory_read_heading_fits_the_names_or_query_and_status_on_one_line() {
+    let names = serde_json::json!({"names": ["release", "a".repeat(64)]});
+    assert_eq!(
+        rendered_memory_heading("memory_read", names, "completed", 60),
+        format!("    ✓ Read memory release, {}…", "a".repeat(32))
+    );
+    let query = serde_json::json!({"query": format!("CI · {}", "汉".repeat(40))});
+    let text = rendered_memory_heading("memory_read", query, "failed", 60);
+    assert!(
+        text.starts_with(r#"    ✗ Searched memory "CI · 汉"#),
+        "{text}"
+    );
+    assert!(text.contains('…') && text.ends_with(" · failed"), "{text}");
+}
+
 #[test]
 fn running_activity_line_names_the_current_tool_and_how_to_interrupt() {
     let mut state = test_state();
