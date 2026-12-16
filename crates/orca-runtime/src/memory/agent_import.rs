@@ -57,19 +57,19 @@ impl Checkpoint {
         Ok(checkpoint)
     }
 
-    fn record_skip(&mut self, source: &str, text: &str, error: MemoryError) {
-        let sha256 = sha256_hex(text.as_bytes());
-        if !self
-            .skipped
-            .iter()
-            .any(|s| s.source == source && s.sha256 == sha256)
-        {
-            self.skipped.push(SkippedItem {
-                source: source.into(),
-                sha256,
-                reason: error.to_string(),
-            });
-        }
+    fn prune_missing_skips(&mut self, root: &Path) -> bool {
+        let before = self.skipped.len();
+        self.skipped.retain(|skip| {
+            if let Err(e) = fs::symlink_metadata(root.join(&skip.source))
+                && e.kind() == io::ErrorKind::NotFound
+            {
+                // If the file returns, even identical bytes need their skips rebuilt.
+                self.imports.remove(&skip.source);
+                return false;
+            }
+            true
+        });
+        self.skipped.len() != before
     }
 }
 impl AgentMemory {
@@ -87,7 +87,6 @@ impl AgentMemory {
         };
         let mut failures = Vec::new();
         let mut changed = false;
-        let previous_skip_count = checkpoint.skipped.len();
         let mut import = |source: &Path, project: Option<&Path>| match self.import_source(
             &lock,
             source,
@@ -102,7 +101,8 @@ impl AgentMemory {
         let directory_errors =
             for_project_sources(&projects, |source, project| import(source, Some(project)));
         failures.extend(directory_errors);
-        if changed || checkpoint.skipped.len() != previous_skip_count {
+        changed |= checkpoint.prune_missing_skips(&self.root);
+        if changed {
             let result = serde_json::to_vec(&checkpoint)
                 .map_err(io::Error::other)
                 .and_then(|bytes| {
@@ -161,6 +161,8 @@ impl AgentMemory {
         }
         let start = matched.map_or(0, |p| p.bytes);
         let text = std::str::from_utf8(&bytes[start..]).map_err(io::Error::other)?;
+        // Stage skips until the entire source succeeds, just like its byte checkpoint.
+        let mut skipped = Vec::new();
         let mut lines = Vec::new();
         let mut save = |lines: &mut Vec<&str>| -> io::Result<()> {
             let item = lines.join("\n");
@@ -177,7 +179,11 @@ impl AgentMemory {
                     | MemoryError::Body
                     | MemoryError::InvalidName),
                 ) => {
-                    checkpoint.record_skip(&relative, text, error);
+                    skipped.push(SkippedItem {
+                        source: relative.clone(),
+                        sha256: sha256_hex(text.as_bytes()),
+                        reason: error.to_string(),
+                    });
                     Ok(())
                 }
                 Err(error) => Err(io::Error::other(error)),
@@ -192,6 +198,18 @@ impl AgentMemory {
             }
         }
         save(&mut lines)?;
+        if start == 0 {
+            checkpoint.skipped.retain(|s| s.source != relative);
+        }
+        for skip in skipped {
+            if !checkpoint
+                .skipped
+                .iter()
+                .any(|s| s.source == relative && s.sha256 == skip.sha256)
+            {
+                checkpoint.skipped.push(skip);
+            }
+        }
         checkpoint.imports.insert(
             relative,
             Progress {
@@ -511,14 +529,81 @@ mod import_tests {
             r#"{"project_identity":"repo"}"#,
         );
         assert_eq!(store.import_legacy().len(), 2);
-        fs::remove_file(&user).unwrap();
-        fs::remove_file(&project).unwrap();
         let mut sources: Vec<_> = store
             .import_legacy()
             .into_iter()
             .map(|f| f.source)
             .collect();
         sources.sort();
-        assert_eq!(sources, [project, user]);
+        assert_eq!(sources, [project.clone(), user.clone()]);
+
+        fs::remove_dir_all(project.parent().unwrap()).unwrap();
+        let failures = store.import_legacy();
+        assert_eq!(failures.len(), 1);
+        assert!(failures[0].item);
+        assert_eq!(failures[0].source, user);
+        let checkpoint = Checkpoint::read(&state(&store)).unwrap();
+        assert_eq!(checkpoint.skipped.len(), 1);
+        assert_eq!(checkpoint.skipped[0].source, "user.md");
+
+        fs::remove_file(&user).unwrap();
+        assert!(store.import_legacy().is_empty());
+        assert!(Checkpoint::read(&state(&store)).unwrap().skipped.is_empty());
+
+        fs::write(user, text).unwrap();
+        assert!(matches!(&store.import_legacy()[..], [failure] if failure.item));
+    }
+
+    fn import_with_skipped_note(root: &Path) -> (AgentMemory, PathBuf) {
+        let store = AgentMemory::open(root, DEFAULT_AGENT);
+        let source = legacy(
+            root,
+            "user.md",
+            &format!("- {}\n", ["sk", "fixture"].join("-")),
+        );
+        assert!(matches!(&store.import_legacy()[..], [failure] if failure.item));
+        (store, source)
+    }
+
+    #[test]
+    fn replacing_a_skipped_note_clears_its_record() {
+        let root = tempdir().unwrap();
+        let (store, source) = import_with_skipped_note(root.path());
+        fs::write(source, "- corrected\n").unwrap();
+        assert!(store.import_legacy().is_empty());
+        assert!(Checkpoint::read(&state(&store)).unwrap().skipped.is_empty());
+        assert_eq!(note(&store, "corrected").body, "corrected");
+    }
+
+    #[test]
+    fn appending_a_note_keeps_an_earlier_skip_and_imports_the_tail() {
+        let root = tempdir().unwrap();
+        let (store, source) = import_with_skipped_note(root.path());
+        let before = Checkpoint::read(&state(&store)).unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(source)
+            .unwrap()
+            .write_all(b"- appended\n")
+            .unwrap();
+        assert!(matches!(&store.import_legacy()[..], [failure] if failure.item));
+        let after = Checkpoint::read(&state(&store)).unwrap();
+        assert_eq!(after.skipped.len(), 1);
+        assert_eq!(after.skipped[0].sha256, before.skipped[0].sha256);
+        assert_eq!(note(&store, "appended").body, "appended");
+    }
+
+    #[test]
+    fn invalid_utf8_during_reimport_preserves_the_previous_skip() {
+        let root = tempdir().unwrap();
+        let (store, source) = import_with_skipped_note(root.path());
+        let before = fs::read(state(&store)).unwrap();
+        fs::write(&source, [0xff]).unwrap();
+        let failures = store.import_legacy();
+        assert_eq!(failures.len(), 2);
+        assert!(failures.iter().all(|f| f.source == source));
+        assert!(failures.iter().any(|f| !f.item));
+        assert!(failures.iter().any(|f| f.item));
+        assert_eq!(fs::read(state(&store)).unwrap(), before);
     }
 }
