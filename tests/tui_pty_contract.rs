@@ -4482,8 +4482,20 @@ fi
     let mut output = Vec::new();
     accept_new_workspace(&mut process, &mut output);
     assert_screen_shows(&process, &mut output, "Message Risso", "composer ready");
+    let entry = home
+        .path()
+        .join("memory/agents/default/entries/note-2d711642.md");
     process.write(b"/remember x\r").unwrap();
-    assert_screen_has_text(&process, &mut output, "note-2d711642.md", "entry saved");
+    assert_screen_has_text(&process, &mut output, "Remembered in", "entry saved notice");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !entry.is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "memory entry was not saved at {}",
+            entry.display()
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
     process.write(b"/memory\r").unwrap();
     assert_screen_shows(
         &process,
@@ -4508,14 +4520,7 @@ fi
         process.write(action).unwrap();
         assert_screen_shows(&process, &mut output, expected, "memory page refreshed");
     }
-    assert_eq!(
-        fs::read_to_string(
-            home.path()
-                .join("memory/agents/default/entries/note-2d711642.md")
-        )
-        .unwrap(),
-        "broken by editor\n"
-    );
+    assert_eq!(fs::read_to_string(entry).unwrap(), "broken by editor\n");
 }
 
 #[test]
