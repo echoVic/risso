@@ -158,10 +158,7 @@ fn provider_tool_definitions(
     let mut policy = if let Some(allowed_tools) = tool_policy.allowed_tools() {
         ToolPolicy::allowed(allowed_tools)
     } else if subagent_depth > 0 {
-        let mut names = subagent_type.allowed_tools();
-        names.retain(|name| *name != "subagent");
-        names.push("memory_read");
-        ToolPolicy::allowed(&names)
+        ToolPolicy::for_subagent(subagent_type)
     } else if tool_policy.is_goal_mode() {
         ToolPolicy::goal()
     } else {
