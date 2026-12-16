@@ -266,9 +266,9 @@ impl AgentCatalog {
                     }
                     if let Ok(content) = content {
                         let normalized = content.replace("\r\n", "\n");
-                        if let Ok((header, _)) = split_frontmatter(&normalized)
+                        if let Ok((header, _)) = crate::frontmatter::split(&normalized)
                             && let Ok(value) =
-                                serde_yaml_ng::from_str::<serde_yaml_ng::Value>(header)
+                                crate::frontmatter::parse::<serde_yaml_ng::Value>(header)
                             && let Some(name) = value.get("name").and_then(|value| value.as_str())
                             && validate_name(name).is_ok()
                         {
@@ -323,9 +323,9 @@ fn parse_definition(
         return Err("agent definition must be at most 128 KiB".into());
     }
     let normalized = content.replace("\r\n", "\n");
-    let (yaml, body) = split_frontmatter(&normalized)?;
+    let (yaml, body) = crate::frontmatter::split(&normalized)?;
     let mut header: Frontmatter =
-        serde_yaml_ng::from_str(yaml).map_err(|error| format!("invalid agent YAML: {error}"))?;
+        crate::frontmatter::parse(yaml).map_err(|error| format!("invalid agent YAML: {error}"))?;
     validate_name(&header.name)?;
     validate_description(header.description.trim())?;
     if let Some(parent) = &header.extends
@@ -364,23 +364,6 @@ fn parse_definition(
         body,
         source: path.to_path_buf(),
     })
-}
-
-fn split_frontmatter(content: &str) -> Result<(&str, &str), String> {
-    let rest = content
-        .strip_prefix("---\n")
-        .ok_or("agent definition must start with a YAML frontmatter delimiter")?;
-    // Only delimiters are scanned as lines. All frontmatter syntax is parsed by YAML.
-    let end = rest
-        .split_inclusive('\n')
-        .scan(0, |offset, line| {
-            let current = *offset;
-            *offset += line.len();
-            Some((current, line))
-        })
-        .find(|(_, line)| line.trim_end_matches('\n') == "---")
-        .ok_or("agent definition is missing its closing frontmatter delimiter")?;
-    Ok((&rest[..end.0], &rest[end.0 + end.1.len()..]))
 }
 
 pub fn validate_name(name: &str) -> Result<(), String> {
