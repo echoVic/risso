@@ -76,11 +76,19 @@ pub(crate) fn handle_hosted_context_action(
                     .clone()
                     .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
                 match actions.remember(scope, &cwd, &note) {
-                    Ok(path) => {
-                        let _ =
-                            event_tx.send(TuiEvent::Notice(crate::command_surface::single_line(
-                                &format!("Remembered in {}.", path.display()),
-                            )));
+                    Ok(result) => {
+                        use orca_runtime::surface::RememberedNote;
+                        let (verb, path) = match result {
+                            RememberedNote::Saved(path) => ("Remembered", path),
+                            RememberedNote::Already(path) => ("Already remembered", path),
+                        };
+                        let mut notice = format!("{verb} in {}.", path.display());
+                        if !cfg.agent_memory {
+                            notice.push_str(" Agent memory is off; conversations will not see this until agent_memory is on.");
+                        }
+                        let _ = event_tx.send(TuiEvent::Notice(
+                            crate::command_surface::single_line(&notice),
+                        ));
                         if let Err(error) = actions.add_pinned_context(&context) {
                             let _ = event_tx.send(TuiEvent::Error(format!(
                                 "memory was saved but could not be pinned: {error}"
@@ -349,10 +357,13 @@ mod tests {
 
     #[test]
     fn first_project_remember_uses_recovered_workspace() {
-        let _home = crate::test_support::isolate_orca_home();
+        let home = crate::test_support::isolate_orca_home();
         let saved_root = tempfile::tempdir().unwrap();
         let saved_root = saved_root.path().canonicalize().unwrap();
         let launch_root = tempfile::tempdir().unwrap();
+        // Give both workspaces their own identity even inside a parent Git repository.
+        std::fs::create_dir(saved_root.join(".git")).unwrap();
+        std::fs::create_dir(launch_root.path().join(".git")).unwrap();
         let mut cfg = crate::test_support::test_run_config();
         cfg.history_mode = HistoryMode::Record;
         cfg.cwd = Some(saved_root.clone());
@@ -409,18 +420,19 @@ mod tests {
                 .any(|event| matches!(event, TuiEvent::Error(_))),
             "{events:?}"
         );
-        assert!(
-            orca_runtime::memory::load_for_cwd(&saved_root)
-                .project
-                .as_deref()
-                .is_some_and(|memory| memory.contains("persist in the recovered project")),
-            "the remembered note belongs to the recovered workspace"
+        let path = home
+            .path()
+            .join("memory/agents/default/entries/note-9331ba37.md");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let (header, body) = orca_core::frontmatter::split(&text).unwrap();
+        let fields: serde_json::Value = orca_core::frontmatter::parse(header).unwrap();
+        assert_eq!(fields["type"], "project");
+        assert_eq!(fields["author"], "person");
+        assert_eq!(
+            fields["project"],
+            format!("git-root:{}", saved_root.display())
         );
-        assert!(
-            orca_runtime::memory::load_for_cwd(launch_root.path())
-                .project
-                .is_none()
-        );
+        assert_eq!(body, "persist in the recovered project\n");
     }
 
     #[test]
@@ -428,6 +440,7 @@ mod tests {
         let home = crate::test_support::isolate_orca_home();
         let mut run_config = crate::test_support::test_run_config();
         run_config.history_mode = HistoryMode::Record;
+        run_config.agent_memory = true;
         run_config.cwd = Some(home.path().to_path_buf());
         let config = Arc::new(Mutex::new(run_config));
         let preloaded = Arc::new(Mutex::new(None));
@@ -468,12 +481,18 @@ mod tests {
                 .iter()
                 .all(|event| !matches!(event, TuiEvent::Error(_)))
         );
-        assert!(
-            orca_runtime::memory::load_for_cwd(home.path())
-                .user
-                .as_deref()
-                .is_some_and(|memory| memory.contains("prefer durable runtime ownership"))
-        );
+        let path = home
+            .path()
+            .join("memory/agents/default/entries/note-a1cfd4b9.md");
+        assert!(matches!(&events[notice_index], TuiEvent::Notice(message)
+            if message == &format!("Remembered in {}.", path.display())));
+        let text = std::fs::read_to_string(path).unwrap();
+        let (header, body) = orca_core::frontmatter::split(&text).unwrap();
+        let fields: serde_json::Value = orca_core::frontmatter::parse(header).unwrap();
+        assert_eq!(fields["type"], "user");
+        assert_eq!(fields["author"], "person");
+        assert!(fields.get("project").is_none());
+        assert_eq!(body, "prefer durable runtime ownership\n");
 
         let runtime_thread = thread.as_ref().expect("thread is initialized");
         let typed_thread = runtime_thread.typed_surface();
@@ -498,7 +517,8 @@ mod tests {
                 .pinned_context
                 .entries
                 .iter()
-                .any(|entry| entry.content.as_str().contains("durable runtime ownership"))
+                .any(|entry| entry.content.as_str()
+                    == "[Pinned remembered note]\nprefer durable runtime ownership")
         );
         typed_thread.surface().detach(
             &attachment.client,
@@ -507,6 +527,71 @@ mod tests {
             },
         );
 
+        thread.unwrap().shutdown().unwrap();
+        runtime.shutdown().unwrap();
+    }
+    #[test]
+    fn remember_reports_saved_and_already_with_the_effective_switch_and_rejects_empty_notes() {
+        let home = crate::test_support::isolate_orca_home();
+        let mut cfg = crate::test_support::test_run_config();
+        cfg.history_mode = HistoryMode::Record;
+        cfg.cwd = Some(home.path().to_owned());
+        cfg.agent_memory = false;
+        let config = Arc::new(Mutex::new(cfg));
+        let runtime = orca_runtime::runtime_host::RuntimeHost::start().unwrap();
+        let host = runtime.handle();
+        let preloaded = Arc::new(Mutex::new(None));
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+        let mut thread = None;
+        let path = home
+            .path()
+            .join("memory/agents/default/entries/note-2d711642.md");
+        let off = " Agent memory is off; conversations will not see this until agent_memory is on.";
+        for (note, enabled, expected) in [
+            (
+                "x",
+                false,
+                format!("Remembered in {}.{off}", path.display()),
+            ),
+            (
+                "x",
+                false,
+                format!("Already remembered in {}.{off}", path.display()),
+            ),
+            (
+                "x",
+                true,
+                format!("Already remembered in {}.", path.display()),
+            ),
+            (
+                "  ",
+                true,
+                "failed to remember: memory note cannot be empty".into(),
+            ),
+        ] {
+            config.lock().unwrap().agent_memory = enabled;
+            handle_hosted_context_action(
+                HostedContextAction::Remember {
+                    scope: TuiMemoryScope::User,
+                    note: note.into(),
+                },
+                &mut thread,
+                &host,
+                &config,
+                &preloaded,
+                &event_tx,
+                &control,
+            );
+            let messages: Vec<_> = event_rx
+                .try_iter()
+                .filter_map(|event| match event {
+                    TuiEvent::Notice(message) | TuiEvent::Error(message) => Some(message),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(messages, [expected]);
+        }
         thread.unwrap().shutdown().unwrap();
         runtime.shutdown().unwrap();
     }

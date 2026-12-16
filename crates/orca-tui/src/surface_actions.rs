@@ -446,7 +446,7 @@ impl TuiSurfaceActions {
         scope: TuiMemoryScope,
         cwd: &Path,
         note: &str,
-    ) -> Result<PathBuf, String> {
+    ) -> Result<orca_runtime::surface::RememberedNote, String> {
         match scope {
             TuiMemoryScope::User => self.thread.remember_user(note),
             TuiMemoryScope::Project => self.thread.remember_project(cwd, note),

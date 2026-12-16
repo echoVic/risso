@@ -1,6 +1,8 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+pub use crate::memory::RememberedNote;
+
 use crate::goal_actor::GoalRuntimeHandle;
 use crate::runtime_host::{
     HostedWorkflowRequest, RuntimeHost, RuntimeHostError, RuntimeHostHandle, RuntimeThreadHandle,
@@ -640,11 +642,11 @@ impl RuntimeSurfaceThreadHandle {
         self.runtime.launch_workflow(request).map(|_| ())
     }
 
-    pub fn remember_user(&self, note: &str) -> Result<PathBuf, String> {
+    pub fn remember_user(&self, note: &str) -> Result<RememberedNote, String> {
         crate::memory::remember_user(note)
     }
 
-    pub fn remember_project(&self, root: &Path, note: &str) -> Result<PathBuf, String> {
+    pub fn remember_project(&self, root: &Path, note: &str) -> Result<RememberedNote, String> {
         crate::memory::remember_project(root, note)
     }
 }
