@@ -2,7 +2,8 @@
 
 - Date: 2026-12-16
 - Status: the three sections were approved in conversation with the owner on
-  2026-12-16. The written document waits for the owner's review
+  2026-12-16, and the written document the same day. Decision 7 (the switch)
+  was added the same day at the owner's word
 - Baseline: `main` at `cd9f702a` (v0.6.2)
 - Evidence: a reading of the memory code and documentation at the baseline
   (`crates/orca-runtime/src/memory.rs`, `memory/`, `docs/memory.md`), of the
@@ -58,6 +59,8 @@ deleted from the terminal UI.
    tokens for every entry on every turn) and over a ledger with recall by
    relevance (the agent cannot see what it knows, and SQLite FTS5's default
    tokenizer finds little in Chinese).
+7. **On by default.** `agent_memory = true` unless the person sets it to
+   `false` (see "The switch").
 
 ## What the person sees
 
@@ -313,8 +316,24 @@ All are constants. None is a setting.
 - A conversation saved by the new version holds `memory_read` and
   `memory_write` calls. Versions 0.6.0, 0.6.1 and 0.6.2 must open it and
   show those calls as ordinary tool rows.
-- `auto_memory = false` turns off automatic memory only. Agent memory has no
-  switch in this change.
+- `auto_memory = false` still turns off automatic memory only.
+
+## The switch
+
+`agent_memory` sits beside `auto_memory` in the user's or a trusted
+project's `config.toml`, and defaults to `true`:
+
+```toml
+agent_memory = false
+```
+
+When it is `false`, conversations started afterwards get neither the index
+nor the two tools, and the old files are not put in the prompt either: the
+agent has no agent memory. `/remember` and `/memory` keep working, so the
+person can still write, read and delete entries; `/remember` then adds
+`Agent memory is off; conversations will not see this until agent_memory is
+on.` Nothing is deleted. Conversations already running keep what they
+started with.
 
 ## Not in this change
 
