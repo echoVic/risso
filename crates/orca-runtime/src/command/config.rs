@@ -225,6 +225,7 @@ pub fn assemble_run_config(
         desktop_notifications,
         terminal_notifications: file.terminal_notifications,
         auto_memory: file.auto_memory,
+        agent_memory: file.agent_memory,
     })
 }
 
@@ -364,6 +365,7 @@ output = 2.0
             update_check: false,
             desktop_notifications: true,
             auto_memory: true,
+            agent_memory: false,
             ..FileConfig::default()
         };
         let request = RunConfigRequest {
@@ -415,6 +417,7 @@ output = 2.0
         );
         assert!(config.desktop_notifications);
         assert!(config.auto_memory);
+        assert!(!config.agent_memory);
     }
 
     #[test]

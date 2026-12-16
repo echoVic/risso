@@ -982,6 +982,7 @@ fn config_with_external(external_tools: Vec<ExternalToolConfig>) -> RunConfig {
         desktop_notifications: false,
         terminal_notifications: false,
         auto_memory: false,
+        agent_memory: false,
     }
 }
 

@@ -599,6 +599,7 @@ pub struct RunConfig {
     pub desktop_notifications: bool,
     pub terminal_notifications: bool,
     pub auto_memory: bool,
+    pub agent_memory: bool,
 }
 
 /// A config that does only what it is told to: the mock provider, no
@@ -649,6 +650,7 @@ impl Default for RunConfig {
             desktop_notifications: false,
             terminal_notifications: false,
             auto_memory: false,
+            agent_memory: false,
         }
     }
 }
@@ -974,6 +976,7 @@ pub fn format_config_show(config: &RunConfig) -> String {
             "desktop_notifications = {}\n",
             "terminal_notifications = {}\n",
             "auto_memory = {}\n",
+            "agent_memory = {}\n",
             "\n",
             "[budget]\n",
             "max_turns = {}\n",
@@ -1046,6 +1049,7 @@ pub fn format_config_show(config: &RunConfig) -> String {
         config.desktop_notifications,
         config.terminal_notifications,
         config.auto_memory,
+        config.agent_memory,
         budget.max_turns,
         budget.max_tool_calls,
         budget.max_cost_usd_micros,
@@ -1289,6 +1293,7 @@ mod tests {
             desktop_notifications: true,
             terminal_notifications: false,
             auto_memory: true,
+            agent_memory: true,
         };
 
         let shown = format_config_show(&config);
@@ -1320,6 +1325,7 @@ mod tests {
         );
         assert!(shown.contains("desktop_notifications = true"));
         assert!(shown.contains("terminal_notifications = false"));
+        assert!(shown.contains("agent_memory = true\n"));
         assert!(shown.contains("api_key = \"<redacted>\""));
         assert!(!shown.contains("sk-secret"));
         // The delegation policy and the scope limits are first-class
@@ -1383,6 +1389,7 @@ mod tests {
             desktop_notifications: false,
             terminal_notifications: false,
             auto_memory: false,
+            agent_memory: false,
         };
 
         let encoded = serde_json::to_string(&DelegationSnapshot::from_config(&parent)).unwrap();
@@ -1472,6 +1479,7 @@ mod tests {
             desktop_notifications: false,
             terminal_notifications: false,
             auto_memory: false,
+            agent_memory: false,
         };
 
         let snapshot = DelegationSnapshot::from_config(&parent);

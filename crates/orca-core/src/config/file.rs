@@ -107,6 +107,8 @@ pub struct FileConfig {
     pub terminal_notifications: bool,
     #[serde(default = "default_true")]
     pub auto_memory: bool,
+    #[serde(default = "default_true")]
+    pub agent_memory: bool,
     #[serde(default)]
     pub rewind: RewindFileConfig,
 }
@@ -163,6 +165,8 @@ struct RawFileConfig {
     pub terminal_notifications: bool,
     #[serde(default = "default_true")]
     pub auto_memory: bool,
+    #[serde(default = "default_true")]
+    pub agent_memory: bool,
     #[serde(default)]
     pub rewind: RewindFileConfig,
 }
@@ -194,6 +198,7 @@ impl Default for FileConfig {
             desktop_notifications: false,
             terminal_notifications: true,
             auto_memory: true,
+            agent_memory: true,
             rewind: RewindFileConfig::default(),
         }
     }
@@ -233,6 +238,7 @@ impl From<RawFileConfig> for FileConfig {
             desktop_notifications: raw.desktop_notifications,
             terminal_notifications: raw.terminal_notifications,
             auto_memory: raw.auto_memory,
+            agent_memory: raw.agent_memory,
             rewind: raw.rewind,
         }
     }
@@ -1468,6 +1474,7 @@ update_check = false
 desktop_notifications = true
 terminal_notifications = false
 auto_memory = true
+agent_memory = false
 
 [budget]
 max_turns = 20
@@ -1624,6 +1631,7 @@ rules = [{ tool = "bash", decision = "deny" }, { tool = "read_file", pattern = "
         assert!(config.desktop_notifications);
         assert!(!config.terminal_notifications);
         assert!(config.auto_memory);
+        assert!(!config.agent_memory);
         assert_eq!(
             config.budget,
             BudgetConfig {
@@ -2284,6 +2292,7 @@ vim_mode = true
 update_check = false
 desktop_notifications = true
 auto_memory = true
+agent_memory = false
 "#;
         let config: FileConfig = toml::from_str(toml).unwrap();
         assert_eq!(config.theme, ThemeName::Solarized);
@@ -2291,6 +2300,7 @@ auto_memory = true
         assert!(!config.update_check);
         assert!(config.desktop_notifications);
         assert!(config.auto_memory);
+        assert!(!config.agent_memory);
     }
 
     #[test]
@@ -2299,6 +2309,46 @@ auto_memory = true
 
         assert!(parsed.auto_memory);
         assert!(FileConfig::default().auto_memory);
+    }
+
+    #[test]
+    fn agent_memory_defaults_to_enabled() {
+        let parsed: FileConfig = toml::from_str("").unwrap();
+
+        assert!(parsed.agent_memory);
+        assert!(FileConfig::default().agent_memory);
+    }
+
+    #[test]
+    fn agent_memory_can_be_disabled_independently() {
+        let parsed: FileConfig = toml::from_str("agent_memory = false").unwrap();
+
+        assert!(!parsed.agent_memory);
+        assert!(parsed.auto_memory);
+    }
+
+    #[test]
+    fn trusted_project_can_disable_agent_memory() {
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let user_path = home.path().join("config.toml");
+        fs::create_dir(project.path().join(".risso")).unwrap();
+        fs::write(
+            project.path().join(".risso/config.toml"),
+            "agent_memory = false",
+        )
+        .unwrap();
+        assert!(load_layered_config_from_paths(&user_path, project.path()).agent_memory);
+
+        crate::config::folder_trust::set_trust_with_config_dir(
+            project.path(),
+            home.path(),
+            crate::config::folder_trust::TrustLevel::Trusted,
+        )
+        .unwrap();
+        let config = load_layered_config_from_paths(&user_path, project.path());
+        assert!(!config.agent_memory);
+        assert!(config.auto_memory);
     }
 
     #[test]
