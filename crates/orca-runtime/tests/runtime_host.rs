@@ -4806,6 +4806,89 @@ mod scheduled_runs {
     }
 
     #[test]
+    fn agent_memory_tools_write_without_requesting_approval_in_plan_and_suggest() {
+        for mode in [ApprovalMode::Plan, ApprovalMode::Suggest] {
+            with_orca_home(|home| {
+                let cwd = tempfile::tempdir().unwrap();
+                let mut config = config(&cwd);
+                config.agent_memory = true;
+                config.approval_mode = mode;
+                config.startup_approval_mode = Some(mode);
+                let name = format!("language-{}", uuid::Uuid::now_v7());
+                let provider = Provider::new(&mut config);
+                let host = RuntimeHost::start().unwrap();
+                let main = host.start_thread(config, "memory permissions").unwrap();
+                let turn = main
+                    .start_turn(HostedTurnRequest::new("remember"), io::sink())
+                    .unwrap();
+                provider.next().call("create","memory_write",serde_json::json!({"action":"create","name":name,"description":"Language","type":"user","project":"none","body":"Use Chinese"}));
+                let next = provider.next();
+                assert!(
+                    next.last_tool().contains(&format!("Remembered {name}.")),
+                    "{}",
+                    next.last_tool()
+                );
+                assert!(
+                    home.join(format!("memory/agents/default/entries/{name}.md"))
+                        .is_file()
+                );
+                next.finish();
+                assert_eq!(
+                    turn.wait_timeout(LIVENESS).unwrap().outcome(),
+                    &OperationOutcome::Completed(RunStatus::Success)
+                );
+                host.shutdown().unwrap();
+            });
+        }
+    }
+
+    #[test]
+    fn agent_memory_tools_in_side_use_the_parent_prompt_and_offer_only_reads() {
+        with_orca_home(|home| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.agent_memory = true;
+            let legacy = home.join("memory/user.md");
+            std::fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+            std::fs::write(&legacy, "- Parent memory\n").unwrap();
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let main = host.start_thread(config.clone(), "main").unwrap();
+            std::fs::write(&legacy, "- Parent memory\n- Newer side memory\n").unwrap();
+            let side = host
+                .handle()
+                .start_side_thread(&main, config, "side")
+                .unwrap();
+            let turn = side
+                .start_turn(HostedTurnRequest::new("side request"), io::sink())
+                .unwrap();
+            let request = provider.next();
+            let body = request.body();
+            let prompt = body["messages"][0]["content"].as_str().unwrap();
+            assert!(prompt.contains("<memory>\nThese are your memories"));
+            assert!(prompt.contains(" (user, by person): Parent memory"));
+            assert!(!prompt.contains("Newer side memory"));
+            let tools = body["tools"].as_array().unwrap();
+            assert!(tools.iter().any(|t| t["function"]["name"] == "memory_read"));
+            assert!(
+                !tools
+                    .iter()
+                    .any(|t| t["function"]["name"] == "memory_write")
+            );
+            request.call(
+                "read",
+                "memory_read",
+                serde_json::json!({"query":"Newer side"}),
+            );
+            let next = provider.next();
+            assert!(next.last_tool().contains("Newer side memory"));
+            next.finish();
+            turn.wait_timeout(LIVENESS).unwrap();
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
     fn schedule_is_omitted_from_a_hosted_side_conversation() {
         with_orca_home(|_| {
             let cwd = tempfile::tempdir().unwrap();

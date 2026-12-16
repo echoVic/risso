@@ -21,6 +21,7 @@ use tempfile::NamedTempFile;
 
 pub(crate) mod agent;
 mod agent_import;
+pub(crate) mod agent_tools;
 mod auto;
 mod index;
 mod jobs;
