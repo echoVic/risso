@@ -4,9 +4,16 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://rissoagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/risso-social.png`;
 
-export const releaseVersion = "v0.6.1";
+export const releaseVersion = "v0.6.2";
 
 export const releases = [
+  {
+    version: "v0.6.2",
+    date: "2026-12-16",
+    title: "Recurring tasks through sleep, with their history",
+    body: "When the computer wakes, a recurring task's run under way is stopped as interrupted with the reason The machine slept for N min, and each task whose time came during the sleep runs once to make up for it. A run's background commands are stopped when it ends. In /schedule, Enter on a task lists its runs with outcome, duration, tokens and cost, Enter on a run opens its conversation read-only, and Ctrl+D clears the history. risso storage --include-scheduled-runs lets ended runs' conversations count under the age and quota policy. The welcome is centred, also appears for new conversations, and names Ctrl+T for the console; /console opens it too. Shell commands run again when the Risso home's path goes through a symlink.",
+    url: "https://github.com/echoVic/risso/releases/tag/v0.6.2",
+  },
   {
     version: "v0.6.1",
     date: "2026-12-15",
