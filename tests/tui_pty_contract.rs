@@ -4381,12 +4381,16 @@ fn review_editor_terminal(
     Some((process, output, home, cwd))
 }
 
+fn write_editor_script(program: &std::path::Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(program, script).unwrap();
+    std::fs::set_permissions(program, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
 fn review_editor_command(
     editor: Option<&str>,
     script: Option<&str>,
 ) -> Option<(Command, tempfile::TempDir)> {
-    use std::os::unix::fs::PermissionsExt;
-
     if !Command::new("git")
         .arg("--version")
         .output()
@@ -4433,8 +4437,7 @@ fn review_editor_command(
     if let Some(editor) = editor {
         let program = cwd.path().join(".git").join(editor);
         if let Some(script) = script {
-            std::fs::write(&program, script).unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700)).unwrap();
+            write_editor_script(&program, script);
         }
         command.env("EDITOR", program);
     }
@@ -4449,6 +4452,70 @@ fn open_editor_review(process: &mut PtyProcess, output: &mut Vec<u8>) {
     assert_screen_shows(process, output, "Overview", "open the console");
     process.write(b"\t\r").unwrap();
     assert_screen_shows(process, output, "notes.txt", "Review lists the file");
+}
+
+#[test]
+fn tui_memory_page_editor_refreshes_a_valid_edit_and_keeps_a_malformed_file() {
+    use std::fs;
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let program = workspace.path().join("memory-editor");
+    write_editor_script(
+        &program,
+        r#"#!/bin/sh
+echo 'MEMORY EDITOR READY'
+IFS= read -r action
+if [ "$action" = break ]; then
+    printf 'broken by editor\n' > "$1"
+else
+    sed 's/^description: .*/description: Edited in terminal/' "$1" > "$1.next" && mv "$1.next" "$1"
+fi
+"#,
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+    command
+        .args(["--provider", "mock", "--cwd"])
+        .arg(workspace.path())
+        .env_remove("VISUAL")
+        .env("EDITOR", program);
+    let mut process = PtyProcess::spawn_command(command, home.path()).unwrap();
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    assert_screen_shows(&process, &mut output, "Message Risso", "composer ready");
+    process.write(b"/remember x\r").unwrap();
+    assert_screen_has_text(&process, &mut output, "note-2d711642.md", "entry saved");
+    process.write(b"/memory\r").unwrap();
+    assert_screen_shows(
+        &process,
+        &mut output,
+        "o to open in editor",
+        "memory page open",
+    );
+    for (action, expected) in [
+        (b"edit\r".as_slice(), "Edited in terminal"),
+        (
+            b"break\r".as_slice(),
+            "note-2d711642 is malformed (missing front matter); the file is kept as you left it.",
+        ),
+    ] {
+        process.write(b"o").unwrap();
+        assert_screen_shows(
+            &process,
+            &mut output,
+            "MEMORY EDITOR READY",
+            "editor owns the terminal",
+        );
+        process.write(action).unwrap();
+        assert_screen_shows(&process, &mut output, expected, "memory page refreshed");
+    }
+    assert_eq!(
+        fs::read_to_string(
+            home.path()
+                .join("memory/agents/default/entries/note-2d711642.md")
+        )
+        .unwrap(),
+        "broken by editor\n"
+    );
 }
 
 #[test]

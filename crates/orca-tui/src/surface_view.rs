@@ -78,11 +78,12 @@ impl SurfaceGeometry {
 }
 
 fn full_list_height(items: &[SurfaceItem], compact: bool) -> usize {
-    if compact {
-        return items.len();
-    }
     let mut group = None;
-    let mut height = items.len().saturating_mul(3).saturating_sub(1);
+    let mut height = if compact {
+        items.len()
+    } else {
+        items.len().saturating_mul(3).saturating_sub(1)
+    };
     for item in items {
         if item.group.as_deref() != group {
             group = item.group.as_deref();
@@ -187,6 +188,9 @@ pub(crate) fn preview_replaces_list(
     view: &SurfaceView,
     surface: &CommandSurface,
 ) -> bool {
+    if surface.kind == SurfaceKind::Memory {
+        return surface.detail_open;
+    }
     surface.detail_open
         && (surface.query.is_empty()
             || matches!(surface.kind, SurfaceKind::Mcp | SurfaceKind::Schedule))
@@ -234,6 +238,10 @@ fn scheduled_detail_lines(view: &SurfaceView, width: u16) -> Vec<String> {
 fn detail_row_count(view: &SurfaceView, surface: &CommandSurface, width: u16) -> usize {
     if !has_selected_detail(view, surface) {
         0
+    } else if surface.kind == SurfaceKind::Memory {
+        Paragraph::new(view.detail.clone())
+            .wrap(Wrap { trim: false })
+            .line_count(width)
     } else if surface.kind == SurfaceKind::Rewind {
         view.detail.len()
     } else if scheduled_task_detail(view, surface) {
@@ -251,6 +259,9 @@ fn notice_lines(surface: &CommandSurface, width: u16) -> Vec<String> {
         return Vec::new();
     };
     let width = usize::from(width);
+    if surface.kind == SurfaceKind::Memory {
+        return wrap_to_display_width(notice, width);
+    }
     let size = crate::console::CONSOLE_TOO_SMALL;
     if notice.width() > width
         && let Some(operation) = notice.strip_suffix(size)
@@ -271,7 +282,11 @@ pub(crate) fn surface_height(
     width: u16,
 ) -> u16 {
     let hints = chrome::wrap_hint_sentences(width, &hint_texts(view)).len();
-    let list_height = full_list_height(&view.items, surface.kind == SurfaceKind::Schedule).max(1);
+    let list_height = full_list_height(
+        &view.items,
+        matches!(surface.kind, SurfaceKind::Schedule | SurfaceKind::Memory),
+    )
+    .max(1);
     let runs = matches!(
         surface.data,
         crate::command_surface::SurfaceData::ScheduleRuns(_)
@@ -281,13 +296,14 @@ pub(crate) fn surface_height(
     } else {
         narrow_detail_placement(width, false, surface.kind)
     };
-    let detail_width = if scheduled_task_detail(view, surface) {
-        width
-    } else if narrow {
-        width.saturating_sub(4)
-    } else {
-        width.saturating_sub(width * 55 / 100)
-    };
+    let detail_width =
+        if scheduled_task_detail(view, surface) || surface.kind == SurfaceKind::Memory {
+            width
+        } else if narrow {
+            width.saturating_sub(4)
+        } else {
+            width.saturating_sub(width * 55 / 100)
+        };
     let detail_rows = detail_row_count(view, surface, detail_width);
     let body_height = if let Some(form) = &surface.form {
         let item_options = form.fields.first().is_some_and(|field| {
@@ -319,8 +335,11 @@ pub(crate) fn surface_height(
     } else {
         list_height
     };
-    let desired =
-        usize::from(HEADER_ROWS) + body_height + notice_lines(surface, width).len() + hints;
+    let desired = usize::from(HEADER_ROWS)
+        + body_height
+        + notice_lines(surface, width).len()
+        + hints
+        + usize::from(surface.kind == SurfaceKind::Memory);
     let minimum = HEADER_ROWS + minimum_body_rows(width, false, view, surface);
     let maximum = ((u32::from(frame_height) * 3 / 5) as u16)
         .max(minimum)
@@ -356,6 +375,8 @@ pub(crate) fn surface_geometry(
     );
     let (list, detail) = if surface.form.is_some() {
         (Rect::default(), detail_area.unwrap_or_default())
+    } else if surface.kind == SurfaceKind::Memory && surface.detail_open {
+        (Rect::default(), content)
     } else if let Some(detail) = detail_area {
         (
             content,
@@ -410,7 +431,7 @@ pub(crate) fn surface_geometry(
             surface.scroll,
             list.height,
             usize::MAX,
-            surface.kind == SurfaceKind::Schedule,
+            matches!(surface.kind, SurfaceKind::Schedule | SurfaceKind::Memory),
         )
     };
     SurfaceGeometry {
@@ -454,6 +475,17 @@ pub(crate) fn render_command_surface(
     theme: &Theme,
     focused: bool,
 ) -> SurfaceGeometry {
+    let mut area = area;
+    if let SurfaceData::Memory(data) = &surface.data
+        && let Some(dir) = &data.directory
+        && area.height > 0
+    {
+        area.height -= 1;
+        frame.render_widget(
+            Line::styled(format!("Files: {}", dir.display()), theme.muted_style()),
+            Rect::new(area.x, area.bottom(), area.width, 1),
+        );
+    }
     let mut geometry = surface_geometry(area, detail_area, view, surface);
     let tabs: Vec<_> = view.tabs.iter().map(String::as_str).collect();
     geometry.tabs = tab_hit_areas(area, view, u16::from(!surface.painted_page));
@@ -544,7 +576,14 @@ pub(crate) fn render_command_surface(
                 }
             }
         }
-        if !geometry.detail.is_empty() && surface.kind == SurfaceKind::Rewind {
+        if !geometry.detail.is_empty() && surface.kind == SurfaceKind::Memory {
+            frame.render_widget(
+                Paragraph::new(view.detail.clone())
+                    .wrap(Wrap { trim: false })
+                    .scroll((surface.detail_scroll, 0)),
+                geometry.detail,
+            );
+        } else if !geometry.detail.is_empty() && surface.kind == SurfaceKind::Rewind {
             frame.render_widget(
                 Paragraph::new(view.detail.clone()).scroll((surface.detail_scroll, 0)),
                 geometry.detail,

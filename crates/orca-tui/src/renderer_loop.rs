@@ -248,10 +248,17 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                     });
                 }
             }
-            if let Some(editor) = state.review_editor.take() {
+            if let Some((editor, origin)) = state.review_editor.take() {
                 deferred_input.clear();
                 let result = input_wake.run_editor(editor);
-                crate::console::review::editor_finished(state, result);
+                match origin {
+                    crate::types::EditorOrigin::Review => {
+                        crate::console::review::editor_finished(state, result)
+                    }
+                    crate::types::EditorOrigin::Memory(name) => {
+                        crate::surfaces::memory::editor_finished(state, &name, result)
+                    }
+                }
                 frame.resume(terminal, presentation)?;
             }
             runtime.sync_composer(

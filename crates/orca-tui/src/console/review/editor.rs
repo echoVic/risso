@@ -11,13 +11,26 @@ pub(crate) struct EditorCommand {
 
 impl EditorCommand {
     pub(super) fn new(workspace: &Path, path: &str, line: Option<usize>) -> Result<Self, String> {
-        let path = workspace.join(path);
+        Self::for_file(
+            workspace,
+            workspace.join(path),
+            line,
+            "Set $EDITOR to open files from Review.",
+        )
+    }
+
+    pub(crate) fn for_file(
+        workspace: &Path,
+        path: PathBuf,
+        line: Option<usize>,
+        missing: &str,
+    ) -> Result<Self, String> {
         ensure_exists(&path)?;
         let setting = ["VISUAL", "EDITOR"]
             .into_iter()
             .filter_map(std::env::var_os)
             .find(|value| !value.to_string_lossy().trim().is_empty())
-            .ok_or("Set $EDITOR to open files from Review.")?;
+            .ok_or(missing)?;
         Self::from_setting(workspace, path, line, setting)
     }
 

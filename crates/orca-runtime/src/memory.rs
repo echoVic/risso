@@ -1,4 +1,7 @@
-use std::fs::{self, OpenOptions};
+use std::fs;
+#[cfg(test)]
+use std::fs::OpenOptions;
+#[cfg(test)]
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -17,6 +20,7 @@ use orca_platform::fs::{AtomicWritePolicy, ExclusiveFileLock, atomic_write};
 use orca_provider::{self, ProviderConfig, ProviderStreamEvent};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use tempfile::NamedTempFile;
 
 pub(crate) mod agent;
@@ -543,24 +547,33 @@ fn refresh_project_memory_context_from_root(
     conversation.replace_memory_context((!recalled.is_empty()).then_some(recalled));
 }
 
-pub fn remember_user(note: &str) -> Result<PathBuf, String> {
-    let Some(root) = memory_root() else {
-        return Err("cannot determine RISSO_HOME (or ORCA_HOME) or home directory".to_string());
-    };
-    let path = root.join("user.md");
-    append_note(&path, note)?;
-    Ok(path)
+#[derive(Debug, Eq, PartialEq)]
+pub enum RememberedNote {
+    Saved(PathBuf),
+    Already(PathBuf),
 }
 
-pub fn remember_project(cwd: &Path, note: &str) -> Result<PathBuf, String> {
-    let Some(root) = memory_root() else {
-        return Err("cannot determine RISSO_HOME (or ORCA_HOME) or home directory".to_string());
-    };
-    let project_root = project_memory_dir(&root, cwd);
-    ensure_project_metadata(&project_root, cwd, &CancelToken::new())?;
-    let path = project_root.join("memory.md");
-    append_note(&path, note)?;
-    Ok(path)
+pub fn remember_user(note: &str) -> Result<RememberedNote, String> {
+    remember_note(note, None)
+}
+
+pub fn remember_project(cwd: &Path, note: &str) -> Result<RememberedNote, String> {
+    remember_note(note, Some(project_identity(cwd)))
+}
+
+fn remember_note(note: &str, project: Option<String>) -> Result<RememberedNote, String> {
+    let store =
+        agent::AgentMemory::open_default().ok_or_else(|| agent::MemoryError::NoHome.to_string())?;
+    if note.trim().is_empty() {
+        return Err("memory note cannot be empty".into());
+    }
+    match store
+        .remember(note, project)
+        .map_err(|error| error.to_string())?
+    {
+        agent::Remembered::Saved { path, .. } => Ok(RememberedNote::Saved(path)),
+        agent::Remembered::Already { path, .. } => Ok(RememberedNote::Already(path)),
+    }
 }
 
 #[cfg(test)]
@@ -831,14 +844,17 @@ fn suffix_utf8(content: &str, max_bytes: usize) -> &str {
     &content[start..]
 }
 
+#[cfg(test)]
 fn append_note(path: &Path, note: &str) -> Result<(), String> {
     append_note_with_cancel(path, note, &CancelToken::new()).map(|_| ())
 }
 
+#[cfg(test)]
 fn append_note_with_cancel(path: &Path, note: &str, cancel: &CancelToken) -> Result<bool, String> {
     append_note_with_cancel_before_write(path, note, cancel, || {})
 }
 
+#[cfg(test)]
 fn append_note_with_cancel_before_write(
     path: &Path,
     note: &str,
