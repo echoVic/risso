@@ -16,6 +16,7 @@ The Risso 0.6.0 migration, terminal drawer, work location and branch switching c
 
 - A conversation's shutdown now answers only after its owner lease is released, so archiving or compressing it right afterwards no longer meets a held lock.
 - When the task index cannot be written as a run starts, the run ends at once as failed with the reason `could not write the task index: <error>` and its slot is free; before, it held the task's one run at a time until Risso restarted.
+- On Linux and macOS, shell commands run again when the Risso home's path goes through a symlink, for example an account home under a symlinked `/home` or a `RISSO_HOME` that names a link. Since 0.4.27 such a command failed before it started, lately with `shell archiving requires a registry owner`. Links beneath the home are still refused.
 - Tests that failed under load now wait for a state they can observe.
 
 ## Compatibility
