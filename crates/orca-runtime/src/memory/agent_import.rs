@@ -47,6 +47,8 @@ impl Checkpoint {
     }
 }
 impl AgentMemory {
+    // Phase two calls this when loading the conversation's memory.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn import_legacy(&self) -> Vec<ImportFailure> {
         let lock = match self.lock() {
             Ok(lock) => lock,
