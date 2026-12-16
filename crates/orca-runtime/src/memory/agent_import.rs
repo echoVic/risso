@@ -115,7 +115,7 @@ impl AgentMemory {
         }
         failures.extend(checkpoint.skipped.into_iter().map(|skipped| ImportFailure {
             source: self.root.join(skipped.source),
-            reason: format!("one item was not imported: {}", skipped.reason),
+            reason: skipped.reason,
             item: true,
         }));
         failures
@@ -457,10 +457,7 @@ mod import_tests {
             let failures = store.import_legacy();
             assert_eq!(failures.len(), 1);
             assert_eq!(failures[0].source, source);
-            assert_eq!(
-                failures[0].reason,
-                format!("one item was not imported: {reason}")
-            );
+            assert_eq!(failures[0].reason, reason);
             assert!(failures[0].item);
             let checkpoint = fs::read(state(store)).unwrap();
             assert_eq!(
