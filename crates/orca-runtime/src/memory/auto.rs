@@ -18,7 +18,7 @@ pub(crate) const AUTO_MEMORY_RECALL_MAX_BYTES: usize = 3_072;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum MemoryCategory {
+pub(crate) enum MemoryCategory {
     User,
     Feedback,
     Project,
@@ -26,7 +26,7 @@ enum MemoryCategory {
 }
 
 impl MemoryCategory {
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "user" => Some(Self::User),
             "feedback" => Some(Self::Feedback),
@@ -36,7 +36,7 @@ impl MemoryCategory {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
             Self::Feedback => "feedback",

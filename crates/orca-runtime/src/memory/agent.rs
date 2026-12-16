@@ -1,0 +1,868 @@
+//! File-backed memory for one agent. Readers use atomic entry snapshots and writers
+//! compare and publish under the same agent-wide lock.
+
+// The prompt, tools and memory page consume this crate-private API in phase two.
+#![allow(dead_code)]
+
+use std::cmp::Ordering;
+use std::fmt;
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use chrono::{DateTime, FixedOffset, Local, SecondsFormat};
+use orca_core::frontmatter;
+use orca_platform::PlatformError;
+use orca_platform::fs::{
+    AtomicWritePolicy, ExclusiveFileLock, atomic_write, open_nofollow_nonblocking,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+
+pub(crate) use super::auto::MemoryCategory;
+pub(crate) const DEFAULT_AGENT: &str = "default";
+pub(crate) const INDEX_MAX_BYTES: usize = 12 * 1024;
+pub(crate) const READ_NAMES_MAX: usize = 10;
+pub(crate) const SEARCH_RESULTS_MAX: usize = 20;
+pub(crate) const READ_OUTPUT_MAX_BYTES: usize = 32 * 1024;
+const FILE_LIMIT: usize = 64 * 1024;
+const BODY_LIMIT: usize = 4 * 1024;
+const NAME_LIMIT: usize = 64;
+const DESCRIPTION_LIMIT: usize = 120;
+const ENTRY_LIMIT: usize = 200;
+pub(crate) type Digest = [u8; 32];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Author {
+    Agent,
+    Person,
+}
+impl Author {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Agent => "agent",
+            Self::Person => "person",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct Entry {
+    pub name: String,
+    pub description: String,
+    #[serde(rename = "type")]
+    pub kind: MemoryCategory,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub author: Author,
+    #[serde(serialize_with = "seconds")]
+    pub created: DateTime<FixedOffset>,
+    #[serde(serialize_with = "seconds")]
+    pub updated: DateTime<FixedOffset>,
+    #[serde(skip)]
+    pub body: String,
+}
+fn seconds<S: serde::Serializer>(
+    time: &DateTime<FixedOffset>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(&time.to_rfc3339_opts(SecondsFormat::Secs, false))
+}
+
+pub(crate) struct EntryDraft {
+    pub description: String,
+    pub kind: MemoryCategory,
+    pub project: Option<String>,
+    pub body: String,
+}
+#[derive(Debug)]
+pub(crate) enum Listed {
+    Entry {
+        entry: Entry,
+        digest: Digest,
+    },
+    Broken {
+        name: String,
+        reason: String,
+        raw: String,
+    },
+}
+impl Listed {
+    fn name(&self) -> &str {
+        match self {
+            Self::Entry { entry, .. } => &entry.name,
+            Self::Broken { name, .. } => name,
+        }
+    }
+    fn order(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Entry { entry: a, .. }, Self::Entry { entry: b, .. }) => {
+                b.updated.cmp(&a.updated).then_with(|| a.name.cmp(&b.name))
+            }
+            (Self::Entry { .. }, Self::Broken { .. }) => Ordering::Less,
+            (Self::Broken { .. }, Self::Entry { .. }) => Ordering::Greater,
+            (Self::Broken { name: a, .. }, Self::Broken { name: b, .. }) => a.cmp(b),
+        }
+    }
+}
+pub(crate) struct MemoryIndex {
+    pub lines: String,
+    pub listed: usize,
+    pub omitted: usize,
+}
+#[derive(Debug)]
+pub(crate) enum MemoryError {
+    InvalidName,
+    Description,
+    Body,
+    Secret,
+    Full,
+    Exists(String),
+    Missing(String),
+    Broken(String, String),
+    Changed(String),
+    NoHome,
+    Io(io::Error),
+}
+impl fmt::Display for MemoryError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+        Self::InvalidName=>f.write_str("Memory names use lowercase letters, digits and hyphens, start with a letter or digit, and have at most 64 characters."),
+        Self::Description=>f.write_str("The description must be one non-empty line of at most 120 characters."),
+        Self::Body=>f.write_str("The body must be at most 4 KiB."),
+        Self::Secret=>f.write_str("This looks like it contains a secret; memory does not keep secrets."),
+        Self::Full=>f.write_str("Memory holds 200 entries already; merge or delete some first."),
+        Self::Exists(name)=>write!(f,"{name} exists already; read it and update it instead."),
+        Self::Missing(name)=>write!(f,"There is no memory named {name}."),
+        Self::Broken(name,reason)=>write!(f,"{name} is malformed ({reason}); the person can fix or delete it in /memory."),
+        Self::Changed(name)=>write!(f,"{name} changed since you last read it, or you have not read it; read it again before changing it."),
+        Self::NoHome=>f.write_str("cannot determine RISSO_HOME (or ORCA_HOME) or home directory"),
+        Self::Io(e)=>write!(f,"memory could not be saved: {e}"),
+    }
+    }
+}
+impl std::error::Error for MemoryError {}
+impl From<io::Error> for MemoryError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+fn platform_io(e: PlatformError) -> io::Error {
+    match e {
+        PlatformError::Io { kind, .. } => io::Error::new(kind, e),
+        _ => io::Error::other(e),
+    }
+}
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= NAME_LIMIT
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+fn safe_stem(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\', '\0'])
+        && Path::new(name).file_name().is_some_and(|n| n == name)
+}
+fn validate(name: &str, draft: &EntryDraft, limit_body: bool) -> Result<(), MemoryError> {
+    if !valid_name(name) {
+        return Err(MemoryError::InvalidName);
+    }
+    if draft.description.trim().is_empty()
+        || draft.description.contains(['\r', '\n'])
+        || draft.description.chars().count() > DESCRIPTION_LIMIT
+    {
+        return Err(MemoryError::Description);
+    }
+    if limit_body && draft.body.len() > BODY_LIMIT {
+        return Err(MemoryError::Body);
+    }
+    if [name, &draft.description, &draft.body]
+        .iter()
+        .any(|s| crate::thread_store::redact_sensitive_text(s) != *s)
+    {
+        return Err(MemoryError::Secret);
+    }
+    Ok(())
+}
+
+pub(crate) struct AgentMemory {
+    root: PathBuf,
+    agent: String,
+    clock: Arc<dyn Fn() -> DateTime<FixedOffset> + Send + Sync>,
+}
+impl AgentMemory {
+    pub(crate) fn open(memory_root: &Path, agent: &str) -> Self {
+        Self {
+            root: memory_root.into(),
+            agent: agent.into(),
+            clock: Arc::new(|| Local::now().fixed_offset()),
+        }
+    }
+    pub(crate) fn open_default() -> Option<Self> {
+        super::memory_root().map(|p| Self::open(&p, DEFAULT_AGENT))
+    }
+    fn directory(&self) -> PathBuf {
+        self.root.join("agents").join(&self.agent)
+    }
+    pub(crate) fn entries_dir(&self) -> PathBuf {
+        self.directory().join("entries")
+    }
+    fn path(&self, name: &str) -> PathBuf {
+        self.entries_dir().join(format!("{name}.md"))
+    }
+    pub(crate) fn set_clock(
+        &mut self,
+        clock: Arc<dyn Fn() -> DateTime<FixedOffset> + Send + Sync>,
+    ) {
+        self.clock = clock;
+    }
+    fn lock(&self) -> io::Result<ExclusiveFileLock> {
+        ExclusiveFileLock::acquire(&self.directory().join(".lock")).map_err(platform_io)
+    }
+
+    pub(crate) fn list(&self) -> io::Result<Vec<Listed>> {
+        let files = match fs::read_dir(self.entries_dir()) {
+            Ok(files) => files,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(e),
+        };
+        let mut items = Vec::new();
+        for file in files {
+            let file = file?;
+            let filename = file.file_name();
+            let Some(name) = filename.to_str().and_then(|s| s.strip_suffix(".md")) else {
+                continue;
+            };
+            if name.is_empty() || name.starts_with('.') || file.file_type()?.is_dir() {
+                continue;
+            }
+            match load(&file.path(), name, false) {
+                Ok(item) => items.push(item),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        items.sort_by(Listed::order);
+        Ok(items)
+    }
+    pub(crate) fn read(&self, name: &str) -> Result<Listed, MemoryError> {
+        if !safe_stem(name) {
+            return Err(MemoryError::InvalidName);
+        }
+        load(&self.path(name), name, true).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                if valid_name(name) {
+                    MemoryError::Missing(name.into())
+                } else {
+                    MemoryError::InvalidName
+                }
+            } else {
+                e.into()
+            }
+        })
+    }
+    fn checked(&self, name: &str, expected: Digest) -> Result<Entry, MemoryError> {
+        match self.read(name)? {
+            Listed::Broken { reason, .. } => Err(MemoryError::Broken(name.into(), reason)),
+            Listed::Entry { digest, .. } if digest != expected => {
+                Err(MemoryError::Changed(name.into()))
+            }
+            Listed::Entry { entry, .. } => Ok(entry),
+        }
+    }
+    pub(crate) fn create(
+        &self,
+        name: &str,
+        draft: EntryDraft,
+        author: Author,
+    ) -> Result<Digest, MemoryError> {
+        validate(name, &draft, true)?;
+        let _lock = self.lock()?;
+        let entries = self.list()?;
+        if entries.iter().any(|e| e.name().eq_ignore_ascii_case(name)) {
+            return Err(MemoryError::Exists(name.into()));
+        }
+        check_capacity(&entries)?;
+        let now = (self.clock)();
+        self.save(name, draft, author, now, now)
+    }
+    pub(crate) fn update(
+        &self,
+        name: &str,
+        draft: EntryDraft,
+        expected: Digest,
+    ) -> Result<Digest, MemoryError> {
+        validate(name, &draft, true)?;
+        let _lock = self.lock()?;
+        let previous = self.checked(name, expected)?;
+        self.save(
+            name,
+            draft,
+            previous.author,
+            previous.created,
+            (self.clock)(),
+        )
+    }
+    pub(crate) fn delete(&self, name: &str, expected: Option<Digest>) -> Result<(), MemoryError> {
+        if !valid_name(name) && (expected.is_some() || !safe_stem(name)) {
+            return Err(MemoryError::InvalidName);
+        }
+        let _lock = self.lock()?;
+        if let Some(expected) = expected {
+            self.checked(name, expected)?;
+        }
+        fs::remove_file(self.path(name)).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound {
+                if valid_name(name) {
+                    MemoryError::Missing(name.into())
+                } else {
+                    MemoryError::InvalidName
+                }
+            } else {
+                e.into()
+            }
+        })
+    }
+    fn save(
+        &self,
+        name: &str,
+        draft: EntryDraft,
+        author: Author,
+        created: DateTime<FixedOffset>,
+        updated: DateTime<FixedOffset>,
+    ) -> Result<Digest, MemoryError> {
+        let entry = Entry {
+            name: name.into(),
+            description: draft.description,
+            kind: draft.kind,
+            project: draft.project,
+            author,
+            created,
+            updated,
+            body: draft.body,
+        };
+        let text = frontmatter::render(&entry, &entry.body).map_err(io::Error::other)?;
+        fs::create_dir_all(self.entries_dir())?;
+        atomic_write(
+            &self.path(name),
+            text.as_bytes(),
+            AtomicWritePolicy::NoFollow,
+        )
+        .map_err(platform_io)?;
+        Ok(Sha256::digest(text.as_bytes()).into())
+    }
+    fn entries(&self) -> io::Result<impl Iterator<Item = Entry>> {
+        Ok(self.list()?.into_iter().filter_map(|item| match item {
+            Listed::Entry { entry, .. } => Some(entry),
+            Listed::Broken { .. } => None,
+        }))
+    }
+    pub(crate) fn index(&self, project: Option<&str>) -> io::Result<Option<MemoryIndex>> {
+        let lines: Vec<_> = self
+            .entries()?
+            .filter(|entry| entry.project.is_none() || entry.project.as_deref() == project)
+            .map(|entry| {
+                format!(
+                    "- {} ({}): {}",
+                    entry.name,
+                    entry.kind.as_str(),
+                    entry.description
+                )
+            })
+            .collect();
+        Ok((!lines.is_empty()).then(|| MemoryIndex {
+            listed: lines.len(),
+            omitted: 0,
+            lines: lines.join("\n"),
+        }))
+    }
+    pub(crate) fn search(&self, query: &str) -> io::Result<Vec<Entry>> {
+        let query = query.to_lowercase();
+        Ok(self
+            .entries()?
+            .filter(|entry| {
+                [&entry.name, &entry.description, &entry.body]
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(&query))
+            })
+            .take(SEARCH_RESULTS_MAX)
+            .collect())
+    }
+}
+fn check_capacity(entries: &[Listed]) -> Result<(), MemoryError> {
+    if entries
+        .iter()
+        .filter(|e| matches!(e, Listed::Entry { .. }))
+        .count()
+        >= ENTRY_LIMIT
+    {
+        Err(MemoryError::Full)
+    } else {
+        Ok(())
+    }
+}
+
+fn load(path: &Path, name: &str, include_raw: bool) -> io::Result<Listed> {
+    let broken = |reason: &str, raw: String| Listed::Broken {
+        name: name.into(),
+        reason: reason.into(),
+        raw,
+    };
+    let file = match open_nofollow_nonblocking(path) {
+        Ok(file) => file,
+        Err(PlatformError::ReparsePointRejected { .. }) => {
+            return Ok(broken("not a regular file", String::new()));
+        }
+        Err(e) => return Err(platform_io(e)),
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Ok(broken("not a regular file", String::new()));
+    }
+    let oversize = meta.len() > FILE_LIMIT as u64;
+    let known_reason = if !valid_name(name) {
+        Some("the file name is not a valid memory name")
+    } else if oversize {
+        Some("larger than 64 KiB")
+    } else {
+        None
+    };
+    if !include_raw && let Some(reason) = known_reason {
+        return Ok(broken(reason, String::new()));
+    }
+    let mut bytes = Vec::new();
+    file.take((FILE_LIMIT + 1) as u64).read_to_end(&mut bytes)?;
+    if let Some(reason) =
+        known_reason.or_else(|| (bytes.len() > FILE_LIMIT).then_some("larger than 64 KiB"))
+    {
+        bytes.truncate(FILE_LIMIT);
+        return Ok(broken(reason, bounded_text(&bytes)));
+    }
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
+        return Ok(broken("invalid utf-8", bounded_text(&bytes)));
+    };
+    match parse(name, raw) {
+        Ok(entry) => Ok(Listed::Entry {
+            entry,
+            digest: Sha256::digest(&bytes).into(),
+        }),
+        Err(reason) => Ok(broken(reason, raw.into())),
+    }
+}
+fn bounded_text(bytes: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(bytes).into_owned();
+    text.truncate(text.floor_char_boundary(FILE_LIMIT));
+    text
+}
+fn parse(name: &str, raw: &str) -> Result<Entry, &'static str> {
+    let (yaml, body) = frontmatter::split(raw).map_err(|_| "missing front matter")?;
+    // Decode into the typed entry. The YAML parser's diagnostics identify missing
+    // fields, enum values and timestamp errors without exposing file contents.
+    let mut entry: Entry = frontmatter::parse(yaml).map_err(|e| {
+        if e.starts_with("missing field") {
+            "missing field"
+        } else if e.starts_with("type: unknown variant") {
+            "unknown type"
+        } else if e.starts_with("author: unknown variant") {
+            "unknown author"
+        } else if e.starts_with("created:") || e.starts_with("updated:") {
+            "invalid timestamp"
+        } else {
+            "invalid front matter"
+        }
+    })?;
+    if entry.name != name {
+        return Err("name does not match the file name");
+    }
+    entry.body = body
+        .strip_suffix("\r\n")
+        .or_else(|| body.strip_suffix('\n'))
+        .unwrap_or(body)
+        .replace("\r\n", "\n");
+    Ok(entry)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::{TempDir, tempdir};
+    const NOW: &str = "2026-12-16T10:02:00+08:00";
+    const LATER: &str = "2026-12-16T11:02:00+08:00";
+    const FILE: &str = "---\nname: note\ndescription: 'Note: x'\ntype: feedback\nproject: git-root:repo\nauthor: person\ncreated: 2026-12-16T10:02:00+08:00\nupdated: 2026-12-16T10:02:00+08:00\n---\nfirst\nsecond\n";
+    fn clock(store: &mut AgentMemory, time: &'static str) {
+        store.set_clock(Arc::new(move || {
+            DateTime::parse_from_rfc3339(time).unwrap()
+        }));
+    }
+    fn setup() -> (TempDir, AgentMemory) {
+        let root = tempdir().unwrap();
+        let mut store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        clock(&mut store, NOW);
+        (root, store)
+    }
+    fn draft() -> EntryDraft {
+        EntryDraft {
+            description: "Note: x".into(),
+            kind: MemoryCategory::Feedback,
+            project: Some("git-root:repo".into()),
+            body: "first\nsecond".into(),
+        }
+    }
+    fn read_entry(store: &AgentMemory, name: &str) -> (Entry, Digest) {
+        let Listed::Entry { entry, digest } = store.read(name).unwrap() else {
+            panic!("expected well-formed {name}")
+        };
+        (entry, digest)
+    }
+    #[test]
+    fn created_bytes_and_read_fields_match_the_digest() {
+        let (root, store) = setup();
+        assert!(!root.path().join("agents").exists());
+        let digest = store.create("note", draft(), Author::Person).unwrap();
+        let file = fs::read(store.entries_dir().join("note.md")).unwrap();
+        assert_eq!(file, FILE.as_bytes());
+        assert_eq!(digest, Digest::from(Sha256::digest(&file)));
+        let (entry, seen) = read_entry(&store, "note");
+        assert_eq!(seen, digest);
+        assert_eq!(
+            (
+                entry.name.as_str(),
+                entry.description.as_str(),
+                entry.body.as_str()
+            ),
+            ("note", "Note: x", "first\nsecond")
+        );
+        assert_eq!(entry.project.as_deref(), Some("git-root:repo"));
+        assert_eq!(
+            (entry.kind, entry.author),
+            (MemoryCategory::Feedback, Author::Person)
+        );
+        assert_eq!(entry.created.to_rfc3339(), NOW);
+        assert_eq!(entry.updated, entry.created);
+        assert!(root.path().join("agents/default/.lock").exists());
+        store
+            .create(
+                "general",
+                EntryDraft {
+                    project: None,
+                    ..draft()
+                },
+                Author::Agent,
+            )
+            .unwrap();
+        assert!(
+            !fs::read_to_string(store.entries_dir().join("general.md"))
+                .unwrap()
+                .contains("project:")
+        );
+    }
+    fn refuse(name: &str, d: EntryDraft) -> String {
+        let (_root, store) = setup();
+        store
+            .create(name, d, Author::Agent)
+            .unwrap_err()
+            .to_string()
+    }
+    #[test]
+    fn invalid_names_are_refused() {
+        for name in ["", "-abc", "Note", "a_b", "../note", &"x".repeat(65)] {
+            assert_eq!(
+                refuse(name, draft()),
+                "Memory names use lowercase letters, digits and hyphens, start with a letter or digit, and have at most 64 characters."
+            );
+        }
+    }
+    #[test]
+    fn invalid_descriptions_are_refused() {
+        for description in ["", "  ", "x\ny", "x\ry", &"字".repeat(121)] {
+            assert_eq!(
+                refuse(
+                    "note",
+                    EntryDraft {
+                        description: description.into(),
+                        ..draft()
+                    }
+                ),
+                "The description must be one non-empty line of at most 120 characters."
+            );
+        }
+    }
+    #[test]
+    fn oversized_body_is_refused() {
+        assert_eq!(
+            refuse(
+                "note",
+                EntryDraft {
+                    body: "字".repeat(1366),
+                    ..draft()
+                }
+            ),
+            "The body must be at most 4 KiB."
+        );
+    }
+    #[test]
+    fn secrets_are_refused_in_each_field() {
+        let msg = "This looks like it contains a secret; memory does not keep secrets.";
+        let marker = ["sk", "fixture"].join("-");
+        assert_eq!(refuse(&marker, draft()), msg);
+        assert_eq!(
+            refuse(
+                "note",
+                EntryDraft {
+                    description: marker.clone(),
+                    ..draft()
+                }
+            ),
+            msg
+        );
+        assert_eq!(
+            refuse(
+                "note",
+                EntryDraft {
+                    body: marker,
+                    ..draft()
+                }
+            ),
+            msg
+        );
+    }
+    #[test]
+    fn description_is_checked_before_body() {
+        assert_eq!(
+            refuse(
+                "note",
+                EntryDraft {
+                    description: String::new(),
+                    body: "x".repeat(4097),
+                    ..draft()
+                }
+            ),
+            "The description must be one non-empty line of at most 120 characters."
+        );
+    }
+    #[test]
+    fn existing_name_is_refused() {
+        let (_root, store) = setup();
+        store.create("note", draft(), Author::Agent).unwrap();
+        assert_eq!(
+            store
+                .create("note", draft(), Author::Agent)
+                .unwrap_err()
+                .to_string(),
+            "note exists already; read it and update it instead."
+        );
+    }
+    #[test]
+    fn missing_entry_is_refused() {
+        let (_root, store) = setup();
+        let msg = "There is no memory named note.";
+        assert_eq!(store.read("note").unwrap_err().to_string(), msg);
+        assert_eq!(
+            store
+                .update("note", draft(), [0; 32])
+                .unwrap_err()
+                .to_string(),
+            msg
+        );
+        assert_eq!(store.delete("note", None).unwrap_err().to_string(), msg);
+    }
+    #[test]
+    fn update_preserves_authorship_and_detects_a_stale_read() {
+        let (_root, mut store) = setup();
+        let seen = store.create("note", draft(), Author::Person).unwrap();
+        clock(&mut store, LATER);
+        let next = store
+            .update(
+                "note",
+                EntryDraft {
+                    body: "replacement".into(),
+                    ..draft()
+                },
+                seen,
+            )
+            .unwrap();
+        let (entry, digest) = read_entry(&store, "note");
+        assert_eq!(next, digest);
+        assert_eq!(entry.author, Author::Person);
+        assert_eq!(entry.created.to_rfc3339(), NOW);
+        assert_eq!(entry.updated.to_rfc3339(), LATER);
+        assert_eq!(entry.body, "replacement");
+        assert_eq!(
+            store.update("note", draft(), seen).unwrap_err().to_string(),
+            "note changed since you last read it, or you have not read it; read it again before changing it."
+        );
+    }
+    #[test]
+    fn delete_checks_the_expected_digest() {
+        let (_root, store) = setup();
+        store.create("note", draft(), Author::Agent).unwrap();
+        assert_eq!(
+            store.delete("note", Some([0; 32])).unwrap_err().to_string(),
+            "note changed since you last read it, or you have not read it; read it again before changing it."
+        );
+        store.delete("note", None).unwrap();
+        assert!(!store.entries_dir().join("note.md").exists());
+    }
+    #[test]
+    fn broken_entries_are_visible_readable_and_person_deletable() {
+        let (_root, store) = setup();
+        fs::create_dir_all(store.entries_dir()).unwrap();
+        let path = store.entries_dir().join("note.md");
+        for (raw, reason) in [
+            ("old".into(), "missing front matter"),
+            (
+                FILE.replace("name: note", "name: ["),
+                "invalid front matter",
+            ),
+            (FILE.replace("name: note\n", ""), "missing field"),
+            (
+                FILE.replace("type: feedback", "type: other"),
+                "unknown type",
+            ),
+            (
+                FILE.replace("author: person", "author: other"),
+                "unknown author",
+            ),
+            (FILE.replace(NOW, "someday"), "invalid timestamp"),
+            (
+                FILE.replace("name: note", "name: other"),
+                "name does not match the file name",
+            ),
+            ("x".repeat(65537), "larger than 64 KiB"),
+        ] {
+            fs::write(&path, &raw).unwrap();
+            assert!(
+                matches!(store.list().unwrap().as_slice(),[Listed::Broken{name,reason:why,..}] if name=="note" && why==reason)
+            );
+            assert!(
+                matches!(store.read("note").unwrap(),Listed::Broken{raw:text,reason:why,..} if why==reason && text==raw[..raw.len().min(65536)])
+            );
+            assert!(store.search("note").unwrap().is_empty());
+            assert!(store.index(Some("git-root:repo")).unwrap().is_none());
+            let msg = format!(
+                "note is malformed ({reason}); the person can fix or delete it in /memory."
+            );
+            assert_eq!(
+                store
+                    .update("note", draft(), [0; 32])
+                    .unwrap_err()
+                    .to_string(),
+                msg
+            );
+            assert_eq!(
+                store.delete("note", Some([0; 32])).unwrap_err().to_string(),
+                msg
+            );
+            store.delete("note", None).unwrap();
+        }
+    }
+    #[test]
+    fn invalid_stems_reserve_the_name_and_can_be_removed() {
+        let (_root, store) = setup();
+        fs::create_dir_all(store.entries_dir()).unwrap();
+        for name in ["Note.md", ".hidden.md", "other.txt"] {
+            fs::write(store.entries_dir().join(name), FILE).unwrap();
+        }
+        assert!(
+            matches!(store.list().unwrap().as_slice(),[Listed::Broken{name,reason,..}] if name=="Note" && reason=="the file name is not a valid memory name")
+        );
+        assert_eq!(
+            store
+                .create("note", draft(), Author::Agent)
+                .unwrap_err()
+                .to_string(),
+            "note exists already; read it and update it instead."
+        );
+        for name in ["../Note", "a\\b", ".hidden", "bad\0name"] {
+            assert!(store.delete(name, None).is_err());
+        }
+        assert!(store.delete("Note", Some([0; 32])).is_err());
+        store.delete("Note", None).unwrap();
+        assert!(store.list().unwrap().is_empty());
+    }
+    #[test]
+    fn edited_crlf_and_extra_fields_are_accepted() {
+        let (_root, store) = setup();
+        fs::create_dir_all(store.entries_dir()).unwrap();
+        let path = store.entries_dir().join("note.md");
+        fs::write(
+            &path,
+            FILE.replace("author:", "extra: abc\nauthor:")
+                .replace('\n', "\r\n"),
+        )
+        .unwrap();
+        let (entry, seen) = read_entry(&store, "note");
+        assert_eq!(entry.body, "first\nsecond");
+        store.update("note", draft(), seen).unwrap();
+        assert_eq!(fs::read_to_string(path).unwrap(), FILE);
+    }
+    #[test]
+    fn entries_sort_by_updated_then_name_and_broken_last() {
+        let (_root, mut store) = setup();
+        for name in ["b", "a"] {
+            store.create(name, draft(), Author::Agent).unwrap();
+        }
+        clock(&mut store, LATER);
+        store.create("z", draft(), Author::Agent).unwrap();
+        for name in ["broken-y", "broken-x"] {
+            fs::write(store.entries_dir().join(format!("{name}.md")), "broken").unwrap();
+        }
+        let names: Vec<_> = store
+            .list()
+            .unwrap()
+            .into_iter()
+            .map(|item| match item {
+                Listed::Entry { entry, .. } => entry.name,
+                Listed::Broken { name, .. } => name,
+            })
+            .collect();
+        assert_eq!(names, ["z", "a", "b", "broken-x", "broken-y"]);
+    }
+    #[test]
+    fn only_well_formed_entries_count_toward_capacity() {
+        let (_root, store) = setup();
+        fs::create_dir_all(store.entries_dir()).unwrap();
+        for i in 0..199 {
+            let name = format!("n-{i}");
+            fs::write(
+                store.entries_dir().join(format!("{name}.md")),
+                FILE.replace("name: note", &format!("name: {name}")),
+            )
+            .unwrap();
+        }
+        fs::write(store.entries_dir().join("bad.md"), "broken").unwrap();
+        store.create("last", draft(), Author::Agent).unwrap();
+        assert_eq!(
+            store
+                .create("another", draft(), Author::Agent)
+                .unwrap_err()
+                .to_string(),
+            "Memory holds 200 entries already; merge or delete some first."
+        );
+        assert_eq!(
+            store
+                .create("last", draft(), Author::Agent)
+                .unwrap_err()
+                .to_string(),
+            "last exists already; read it and update it instead."
+        );
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn writes_refuse_a_symlink_destination() {
+        let (root, store) = setup();
+        let digest = store.create("note", draft(), Author::Person).unwrap();
+        let path = store.entries_dir().join("note.md");
+        let target = root.path().join("original");
+        fs::rename(&path, &target).unwrap();
+        tokio::fs::symlink(&target, &path).await.unwrap();
+        assert!(store.update("note", draft(), digest).is_err());
+        assert_eq!(fs::read_to_string(target).unwrap(), FILE);
+        assert!(path.is_symlink());
+    }
+}
