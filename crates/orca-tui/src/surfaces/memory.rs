@@ -224,15 +224,12 @@ pub(crate) fn editor_finished(state: &mut AppState, name: &str, result: Result<(
     let SurfaceData::Memory(data) = &mut surface.data else {
         return;
     };
-    let text = RuntimeSurfaceHostHandle::read_memory(name);
     let page = data.refresh();
-    surface.selected = data
-        .rows
-        .iter()
-        .position(|row| row.id == name)
-        .unwrap_or_default();
+    let selected = data.rows.iter().position(|row| row.id == name);
+    surface.selected = selected.unwrap_or_default();
+    let text = selected.map(|_| RuntimeSurfaceHostHandle::read_memory(name));
     surface.notice = match (result, page, text) {
-        (Ok(()), Ok(page), Ok(text)) => {
+        (Ok(()), Ok(page), Some(Ok(text))) => {
             data.text = text;
             page.broken
                 .into_iter()
@@ -241,9 +238,15 @@ pub(crate) fn editor_finished(state: &mut AppState, name: &str, result: Result<(
                     format!("{name} is malformed ({reason}); the file is kept as you left it.")
                 })
         }
-        (Err(error), _, _) | (_, Err(error), _) | (_, _, Err(error)) => {
+        (Err(error), _, _) | (_, Err(error), _) | (_, _, Some(Err(error))) => {
             surface.detail_open = false;
+            data.text.clear();
             Some(error)
+        }
+        (Ok(()), Ok(_), None) => {
+            surface.detail_open = false;
+            data.text.clear();
+            None
         }
     };
     surface.detail_scroll = 0;
@@ -414,6 +417,33 @@ mod tests {
         assert_eq!(state.command_surface.as_ref().unwrap().detail_scroll, 5);
         key(&mut state, KeyCode::End, KeyModifiers::NONE);
         assert!(frame_string(&mut state, 100, 25).contains("line 99"));
+    }
+
+    #[test]
+    fn memory_page_closes_stale_detail_when_the_edited_entry_disappears() {
+        let home = isolate_orca_home();
+        let dir = home.path().join("memory/agents/default/entries");
+        entry(&dir, "edited", None, 2025);
+        entry(&dir, "remaining", None, 2024);
+        let mut state = memory_page(home.path(), true);
+        key(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(frame_string(&mut state, 150, 45).contains("Full edited body"));
+
+        fs::remove_file(dir.join("edited.md")).unwrap();
+        super::editor_finished(&mut state, "edited", Ok(()));
+
+        let surface = state.command_surface.as_ref().unwrap();
+        let super::SurfaceData::Memory(data) = &surface.data else {
+            panic!("expected memory surface");
+        };
+        assert!(!surface.detail_open);
+        assert!(
+            data.text.is_empty(),
+            "the deleted entry's text is still open"
+        );
+        assert_eq!(data.selected(surface.selected), Some("remaining"));
+        key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert!(frame_string(&mut state, 150, 45).contains("Delete memory remaining?"));
     }
 
     #[test]
