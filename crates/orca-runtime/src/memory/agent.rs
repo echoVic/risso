@@ -132,6 +132,7 @@ pub(crate) enum MemoryError {
     InvalidName,
     Description,
     Body,
+    FileSize,
     Secret,
     Full,
     Exists(String),
@@ -147,6 +148,7 @@ impl fmt::Display for MemoryError {
         Self::InvalidName=>f.write_str("Memory names use lowercase letters, digits and hyphens, start with a letter or digit, and have at most 64 characters."),
         Self::Description=>f.write_str("The description must be one non-empty line of at most 120 characters."),
         Self::Body=>f.write_str("The body must be at most 4 KiB."),
+        Self::FileSize=>f.write_str("too large for one entry (over 64 KiB)"),
         Self::Secret=>f.write_str("This looks like it contains a secret; memory does not keep secrets."),
         Self::Full=>f.write_str("Memory holds 200 entries already; merge or delete some first."),
         Self::Exists(name)=>write!(f,"{name} exists already; read it and update it instead."),
@@ -367,6 +369,9 @@ impl AgentMemory {
             body: draft.body,
         };
         let text = frontmatter::render(&entry, &entry.body).map_err(io::Error::other)?;
+        if text.len() > FILE_LIMIT {
+            return Err(MemoryError::FileSize);
+        }
         fs::create_dir_all(self.entries_dir())?;
         atomic_write(
             &self.path(name),

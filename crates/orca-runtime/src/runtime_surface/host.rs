@@ -796,6 +796,42 @@ mod memory_page_tests {
     use crate::memory::agent::AgentMemory;
     use std::fs;
 
+    #[test]
+    fn memory_page_reports_legacy_notes_too_large_for_the_rendered_entry_file() {
+        let home = tempfile::tempdir().unwrap();
+        let _redirect = crate::history::redirect_test_orca_home(home.path());
+        let root = home.path().join("memory");
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("user.md");
+        let oversized = "x".repeat(64 * 1024 - 1);
+        let fits = "y".repeat(5 * 1024);
+        fs::write(&source, format!("- {oversized}\n- {fits}\n")).unwrap();
+
+        for _ in 0..2 {
+            let page = RuntimeSurfaceHostHandle::list_memory(home.path(), true).unwrap();
+            assert!(page.broken.is_empty(), "{:?}", page.broken);
+            assert_eq!(page.general.len(), 1);
+            assert!(
+                RuntimeSurfaceHostHandle::read_memory(&page.general[0].name)
+                    .unwrap()
+                    .contains(&fits)
+            );
+            let [failure] = page.failures.as_slice() else {
+                panic!("expected one skipped note: {:?}", page.failures);
+            };
+            assert!(failure.item);
+            assert_eq!(failure.source, source);
+            assert_eq!(failure.reason, "too large for one entry (over 64 KiB)");
+        }
+        let checkpoint: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join("agents/default/agent.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            checkpoint["skipped"][0]["reason"],
+            "too large for one entry (over 64 KiB)"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn unreadable_memory_entry_reserves_its_name_and_leaves_healthy_entries_visible() {

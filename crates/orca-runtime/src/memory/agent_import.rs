@@ -194,6 +194,7 @@ impl AgentMemory {
                     error @ (MemoryError::Secret
                     | MemoryError::Description
                     | MemoryError::Body
+                    | MemoryError::FileSize
                     | MemoryError::InvalidName),
                 ) => {
                     skipped.push(SkippedItem {
