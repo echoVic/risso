@@ -127,7 +127,8 @@ until you fix or delete it.
 ### The Old Notes
 
 Before this version, `/remember` appended lines to `user.md` and to each
-project's `memory.md`, and the whole files went into the prompt. The first
+project's `memory.md`, and those files went into the prompt (up to 7,500 bytes
+each, keeping the beginning and the end of a longer one). The first
 conversation of this version imports each top-level `- ` item of those files as
 an entry by `person` (a `user` entry, or a `project` entry for the project
 recorded in that directory's `project.json`), with the file's modification time.
@@ -139,7 +140,7 @@ already imported are not repeated.
 A single item refused for its content, such as one that looks like a secret, is
 skipped and listed on `/memory` until it is gone from the file; the rest of the
 file is imported. A file that cannot be imported at all keeps its old place in
-the prompt, whole, as before, and `/memory` says why. With `agent_memory = false`
+the prompt, with the same 7,500-byte limit as before, and `/memory` says why. With `agent_memory = false`
 nothing from the old files goes into the prompt.
 
 ## Automatic Memory

@@ -272,7 +272,8 @@ from memory.
 
 The files are never changed or deleted. When a file cannot be imported (it
 cannot be read, or its `project.json` is missing or broken), that file keeps
-its old place in the prompt, whole, as today, and the memory page shows why.
+its old place in the prompt as today (bounded at 7,500 bytes, beginning and
+end kept), and the memory page shows why.
 A single item the store refuses for its content (a secret, a description or
 name it cannot make) is skipped, not the file: the rest is imported, and
 `agent.json` keeps the skip (file, SHA-256 of the item, reason) so the memory
