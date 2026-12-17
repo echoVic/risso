@@ -122,12 +122,14 @@ annotated tag.
   `/remember`.
 
 Writes take the agent's lock, write a temporary file and rename it, with
-`AtomicWritePolicy::NoFollow`. Text that `redact_sensitive_text` would change
+`AtomicWritePolicy::NoFollow`. A rendered file is at most 64 KiB. Text that `redact_sensitive_text` would change
 is refused, as automatic memory refuses it.
 
 **Broken entries.** A file whose name is not a valid entry name (such as
 `Note.md`), or whose front matter does not parse, lacks a field, has an
-unknown type or a `name` that differs from its file name, is broken.
+unknown type, a description that is not one line of at most 120 characters or
+a `name` that differs from its file name, is broken; so is a file larger than
+64 KiB or one that cannot be read. One broken file does not hide the others.
 It is left out of the index and search, `memory_write` refuses to change it,
 and the memory page lists it with the reason. Nothing rewrites it; the person
 fixes or deletes it. Files in `entries/` that do not end in `.md`, and hidden
@@ -136,7 +138,9 @@ files, are ignored.
 ## Loading
 
 Each conversation reads the entries when it starts: the main conversation,
-child agents, recurring-task runs, workflows, `exec` and ACP alike. It builds
+child agents, recurring-task runs, workflows, `exec` and ACP alike, as long as
+its effective tools include `memory_read` (a child or workflow step whose
+allowlist leaves it out gets no index). It builds
 an index and puts it in the system prompt where the `<memory>` block with
 `user.md` and the project `memory.md` sits today:
 
@@ -153,7 +157,11 @@ an index and puts it in the system prompt where the `<memory>` block with
   `N more entries are not listed; search them with memory_read.`
 - The index does not change during a conversation, so the provider's prompt
   cache holds. The agent learns of its own writes from their results.
-- Automatic memory's recall is unchanged.
+- If the entries cannot be listed, there is no index; files that failed to
+  import keep their fallback.
+- Automatic memory's recall is unchanged. Its capture drops a candidate that
+  repeats a general entry or one of the project, as it dropped one that
+  repeated `user.md` or `memory.md`.
 
 The prompt carries these instructions with the index, drafted here for the
 plan to settle:
@@ -214,7 +222,10 @@ not seen.
 
 Other failures: an invalid name or type, a description or body over its
 limit, a secret, 200 entries already, a broken entry, a missing entry, no
-Risso home.
+Risso home. An entry too long for one `memory_read` call to return in full
+(only a hand edit or an import makes one) cannot be updated or deleted by the
+tool: `<name> is too long to read in full here, so it cannot be changed from
+here; the person can edit or delete it on /memory.`
 
 ## In the conversation
 
@@ -243,8 +254,10 @@ transcript, so the run history shows which turn wrote what.
 - `/remember project: <text>` writes `type: project` with the current
   project.
 - The name is `note-` and the first 8 hexadecimal digits of the SHA-256 of
-  the text; a different text with the same name gets `-2`, `-3`. The same
-  text again changes nothing and says it is already remembered. The
+  the text; a different text with the same name, or the same text for
+  another project, gets the first free of `-2`, `-3`, after looking at all of
+  them. The same text again with the same project, or none, changes nothing
+  and says it is already remembered. The
   description is the first non-empty line of the text, cut to 120
   characters; the whole text is the body.
 - No turn is taken. The row in the transcript is the one `/remember` shows
@@ -252,7 +265,9 @@ transcript, so the run history shows which turn wrote what.
 
 ## Importing the old files
 
-The first load by the new version imports, under the agent's lock:
+The first load by the new version imports, under the agent's lock (a load
+that finds the lock held by another process does not wait and uses the
+entries as they are):
 
 - each top-level `- ` item of `user.md` as a general `user` entry;
 - each top-level `- ` item of `projects/<id>/memory.md` as a `project` entry
@@ -275,7 +290,7 @@ cannot be read, or its `project.json` is missing or broken), that file keeps
 its old place in the prompt as today (bounded at 7,500 bytes, beginning and
 end kept), and the memory page shows why.
 A single item the store refuses for its content (a secret, a description or
-name it cannot make) is skipped, not the file: the rest is imported, and
+name it cannot make, an entry file over 64 KiB) is skipped, not the file: the rest is imported, and
 `agent.json` keeps the skip (file, SHA-256 of the item, reason) so the memory
 page keeps showing it until the item is gone from the file.
 

@@ -41,7 +41,11 @@ prompt tells the agent that entries are claims from the past, to be checked
 against the repository and the current state before it relies on them.
 
 Every conversation reads: the main conversation, child agents, recurring-task
-runs, workflows, `risso exec` and ACP. `memory_read` returns up to ten entries
+runs, workflows, `risso exec` and ACP. A child agent or workflow step whose
+allowed tools leave out `memory_read` gets no index. If the entries cannot be
+listed, the conversation starts without the index; old notes that could not be
+imported still go into the prompt as described under The Old Notes.
+`memory_read` returns up to ten entries
 in full by name, from any project, or searches the name, description and body
 of every entry and lists up to twenty matches. One call returns at most 32 KiB.
 
@@ -73,7 +77,9 @@ refused.
 An update or a delete needs the entry to have been read or written in the same
 conversation, unchanged since. If you edited the entry in the meantime, the
 agent's write fails and it reads the entry again first, so it never replaces
-text it has not seen.
+text it has not seen. An entry longer than one `memory_read` call can return,
+which only a hand edit or an import can make, cannot be changed by the agent: it
+says so and leaves the entry to you on `/memory`.
 
 ### `/remember` and `/memory`
 
@@ -81,11 +87,15 @@ text it has not seen.
 `/remember project: <text>` writes a `project` entry for the current project.
 Both are marked `author: person`. The name is `note-` and eight hexadecimal
 digits of the text's SHA-256, and the description is the text's first non-empty
-line. The same text again changes nothing and says it is already remembered.
+line. The same text again, general or for the same project, changes nothing
+and says it is already remembered. When the name is taken by a different text,
+or by the same text kept for another project, the name gets `-2`, `-3` and so
+on.
 
 `/memory` lists the entries in three groups: this project, general, and other
 projects. Enter shows an entry in full, `o` opens its file in `$VISUAL` or
-`$EDITOR` and reads it again when the editor exits, and `Ctrl+D` deletes it
+`$EDITOR` and reads it again when the editor exits (closing it if you deleted
+the file), and `Ctrl+D` deletes it
 after a confirmation. An entry the editor left malformed stays as you left it,
 and the page says why. Notes from the old files that could not be imported are
 listed first.
@@ -119,10 +129,12 @@ entry. `author` is `agent` or `person`. A body written by the tool or by
 `/remember` is at most 4 KiB, and an agent keeps at most 200 entries.
 
 A file you edit by hand is read as it is. If its front matter no longer parses,
-lacks a field, has an unknown type or a `name` that differs from the file name,
-or the file name is not a valid entry name, the entry is broken: it leaves the
-index and search, the tool refuses to change it, and `/memory` shows the reason
-until you fix or delete it.
+lacks a field, has an unknown type, a description that is not one line of at
+most 120 characters or a `name` that differs from the file name, if the file
+name is not a valid entry name, or if the file is larger than 64 KiB or cannot
+be read, the entry is broken: it leaves the index and search, the tool refuses
+to change it, and `/memory` shows the reason until you fix or delete it. The
+other entries are not affected.
 
 ### The Old Notes
 
@@ -135,10 +147,12 @@ recorded in that directory's `project.json`), with the file's modification time.
 The files are never changed or deleted. `agents/default/agent.json` records how
 much of each file was imported, so lines an older Risso appends later are
 imported too, and a file whose imported part changed is imported again; items
-already imported are not repeated.
+already imported are not repeated. A conversation that starts while another
+Risso process holds the memory lock does not wait for the import; it starts with
+the entries already there.
 
-A single item refused for its content, such as one that looks like a secret, is
-skipped and listed on `/memory` until it is gone from the file; the rest of the
+A single item refused for its content, such as one that looks like a secret or
+one that would make an entry file larger than 64 KiB, is skipped and listed on `/memory` until it is gone from the file; the rest of the
 file is imported. A file that cannot be imported at all keeps its old place in
 the prompt, with the same 7,500-byte limit as before, and `/memory` says why. With `agent_memory = false`
 nothing from the old files goes into the prompt.
@@ -188,8 +202,10 @@ instead of leaving pending work dormant until another session starts. Project
 metadata is re-read after lock acquisition so corruption that appears during
 lock contention is preserved and reported rather than overwritten.
 
-Jobs are idempotent by session, turn, and redacted-source digest. Candidate
-writes deduplicate only normalized exact facts and atomically replace the
+Jobs are idempotent by session, turn, and redacted-source digest. A candidate
+that repeats, or nearly repeats, an agent-memory entry that is general or of
+this project is dropped before the write. Among themselves, candidate writes
+deduplicate only normalized exact facts and atomically replace the
 authoritative ledger under a cross-process lock. Near-duplicate corrections are
 retained with their own provenance instead of being silently discarded. A
 worker must still own an unexpired fenced lease when it publishes candidates;
