@@ -186,14 +186,17 @@ fn safe_stem(name: &str) -> bool {
         && !name.contains(['/', '\\', '\0'])
         && Path::new(name).file_name().is_some_and(|n| n == name)
 }
+fn valid_description(description: &str) -> bool {
+    !description.trim().is_empty()
+        && !description.contains(['\r', '\n'])
+        && description.chars().count() <= DESCRIPTION_LIMIT
+}
+
 fn validate(name: &str, draft: &EntryDraft, limit_body: bool) -> Result<(), MemoryError> {
     if !valid_name(name) {
         return Err(MemoryError::InvalidName);
     }
-    if draft.description.trim().is_empty()
-        || draft.description.contains(['\r', '\n'])
-        || draft.description.chars().count() > DESCRIPTION_LIMIT
-    {
+    if !valid_description(&draft.description) {
         return Err(MemoryError::Description);
     }
     if limit_body && draft.body.len() > BODY_LIMIT {
@@ -617,6 +620,9 @@ fn parse(name: &str, raw: &str) -> Result<Entry, &'static str> {
     if entry.name != name {
         return Err("name does not match the file name");
     }
+    if !valid_description(&entry.description) {
+        return Err("invalid description");
+    }
     entry.body = body
         .strip_suffix("\r\n")
         .or_else(|| body.strip_suffix('\n'))
@@ -726,6 +732,33 @@ mod tests {
                     }
                 ),
                 "The description must be one non-empty line of at most 120 characters."
+            );
+        }
+    }
+
+    #[test]
+    fn hand_edited_descriptions_are_validated_before_indexing() {
+        let (_root, mut store) = setup();
+        store.create("healthy", draft(), Author::Person).unwrap();
+        clock(&mut store, LATER);
+        for (name, description) in [
+            ("long", "x".repeat(121)),
+            ("multiline", "first line\nsecond line".to_owned()),
+            ("huge", "x".repeat(13 * 1024)),
+        ] {
+            store.create(name, draft(), Author::Person).unwrap();
+            let (mut entry, _) = read_entry(&store, name);
+            entry.description = description;
+            let raw = frontmatter::render(&entry, &entry.body).unwrap();
+            fs::write(store.path(name), raw).unwrap();
+        }
+        let index = store.index(Some("git-root:repo")).unwrap().unwrap();
+        assert!(index.lines.contains("- healthy "));
+        assert_eq!(index.listed, 1);
+        for name in ["long", "multiline", "huge"] {
+            assert!(
+                matches!(store.read(name).unwrap(), Listed::Broken { reason, .. }
+                if reason == "invalid description")
             );
         }
     }
