@@ -1038,6 +1038,13 @@
       "windows-test-portability"
     ],
     [
+      "agent-memory-unreadable-entry-fixture",
+      "crates/orca-runtime/src/runtime_surface/host.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
       "bwrap-sandbox-test-symlink",
       "crates/orca-tools/src/sandbox/bwrap.rs",
       "unix_std_api",

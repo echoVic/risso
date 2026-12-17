@@ -796,6 +796,65 @@ mod memory_page_tests {
     use crate::memory::agent::AgentMemory;
     use std::fs;
 
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_memory_entry_reserves_its_name_and_leaves_healthy_entries_visible() {
+        use crate::memory::agent::{
+            Author, EntryDraft, Listed, MemoryCategory, MemoryError, Remembered,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let _redirect = crate::history::redirect_test_orca_home(home.path());
+        let store = AgentMemory::open_default().unwrap();
+        let draft = || EntryDraft {
+            description: "Matching description".into(),
+            kind: MemoryCategory::User,
+            project: None,
+            body: "Matching body".into(),
+        };
+        store.create("healthy", draft(), Author::Person).unwrap();
+        let Remembered::Saved { name, path } = store.remember("Matching note", None).unwrap()
+        else {
+            panic!("expected a saved note");
+        };
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&path).is_ok() {
+            return; // Root can read the file even with mode 000.
+        }
+        assert_eq!(
+            fs::File::open(&path).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        let listed = store.list().unwrap();
+        assert!(
+            matches!(listed.as_slice(), [Listed::Entry { entry, .. }, Listed::Broken { name: broken, reason, .. }]
+            if entry.name == "healthy" && *broken == name && reason == "cannot be read: permission denied")
+        );
+        let index = store.index(None).unwrap().unwrap();
+        assert!(index.lines.contains("healthy"));
+        assert_eq!(index.listed, 1);
+        let matches = store.search("matching").unwrap();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "healthy");
+        let page = RuntimeSurfaceHostHandle::list_memory(home.path(), true).unwrap();
+        assert_eq!(page.general[0].name, "healthy");
+        assert_eq!(
+            page.broken,
+            [(name.clone(), "cannot be read: permission denied".into())]
+        );
+
+        assert!(matches!(
+            store.create(&name, draft(), Author::Person),
+            Err(MemoryError::Exists(_))
+        ));
+        let remembered = store.remember("Matching note", None).unwrap();
+        assert!(
+            matches!(remembered, Remembered::Saved { name: suffix, .. } if suffix == format!("{name}-2"))
+        );
+    }
+
     #[test]
     fn memory_page_surface_groups_entries_in_store_order_and_returns_original_text() {
         let home = tempfile::tempdir().unwrap();

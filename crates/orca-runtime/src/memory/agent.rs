@@ -260,7 +260,11 @@ impl AgentMemory {
             match load(&file.path(), name, false) {
                 Ok(item) => items.push(item),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
+                Err(e) => items.push(Listed::Broken {
+                    name: name.into(),
+                    reason: format!("cannot be read: {}", e.kind()),
+                    raw: String::new(),
+                }),
             }
         }
         items.sort_by(Listed::order);
