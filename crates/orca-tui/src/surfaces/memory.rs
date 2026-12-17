@@ -302,7 +302,7 @@ mod tests {
         let home = isolate_orca_home();
         fs::create_dir(home.path().join(".git")).unwrap();
         let root = home.path().join("memory");
-        let dir = root.join("agents/default/entries");
+        let dir = root.join("agents").join("default").join("entries");
         let year = Local::now().year();
         entry(
             &dir,
@@ -316,7 +316,7 @@ mod tests {
         entry(&dir, "all", None, year - 1);
         entry(&dir, "there", Some("path:elsewhere".into()), year);
         fs::write(dir.join("Bad.md"), "raw note").unwrap();
-        let old = root.join("projects/invalid");
+        let old = root.join("projects").join("invalid");
         fs::create_dir_all(&old).unwrap();
         fs::write(old.join("project.json"), "invalid").unwrap();
         fs::write(old.join("memory.md"), "- note").unwrap();

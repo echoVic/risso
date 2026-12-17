@@ -483,7 +483,11 @@ mod tests {
         );
         let path = home
             .path()
-            .join("memory/agents/default/entries/note-a1cfd4b9.md");
+            .join("memory")
+            .join("agents")
+            .join("default")
+            .join("entries")
+            .join("note-a1cfd4b9.md");
         assert!(matches!(&events[notice_index], TuiEvent::Notice(message)
             if message == &format!("Remembered in {}.", path.display())));
         let text = std::fs::read_to_string(path).unwrap();
@@ -546,7 +550,11 @@ mod tests {
         let mut thread = None;
         let path = home
             .path()
-            .join("memory/agents/default/entries/note-2d711642.md");
+            .join("memory")
+            .join("agents")
+            .join("default")
+            .join("entries")
+            .join("note-2d711642.md");
         let off = " Agent memory is off; conversations will not see this until agent_memory is on.";
         for (note, enabled, expected) in [
             (
