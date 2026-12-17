@@ -372,7 +372,7 @@ impl AgentMemory {
         .map_err(platform_io)?;
         Ok(Sha256::digest(text.as_bytes()).into())
     }
-    fn entries(&self) -> io::Result<impl Iterator<Item = Entry>> {
+    pub(super) fn entries(&self) -> io::Result<impl Iterator<Item = Entry>> {
         Ok(self.list()?.into_iter().filter_map(|item| match item {
             Listed::Entry { entry, .. } => Some(entry),
             Listed::Broken { .. } => None,

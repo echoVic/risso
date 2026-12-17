@@ -226,7 +226,8 @@ fn record_automatic_candidates_for_root_impl(
 
     fs::create_dir_all(root)
         .map_err(|error| format!("failed to create memory directory: {error}"))?;
-    let manual_paths = manual_memory_paths(root);
+    let memory_root = parent_memory_root(root);
+    let manual_paths = manual_memory_paths(root, memory_root);
     let mut manual_locks = Vec::new();
     for path in &manual_paths {
         let Some(lock) = super::acquire_memory_lock(path, cancel)? else {
@@ -234,7 +235,25 @@ fn record_automatic_candidates_for_root_impl(
         };
         manual_locks.push(lock);
     }
-    let manual_notes = read_manual_notes(&manual_paths)?;
+    let mut manual_notes = read_manual_notes(&manual_paths)?;
+    if let Some(memory_root) = memory_root {
+        use super::agent::{AgentMemory, DEFAULT_AGENT};
+
+        let store = AgentMemory::open(memory_root, DEFAULT_AGENT);
+        let entries = store
+            .entries()
+            .map_err(|error| format!("failed to read agent memory: {error}"))?;
+        manual_notes.extend(entries.filter_map(|entry| {
+            entry
+                .project
+                .as_deref()
+                .is_none_or(|project| {
+                    root.file_name().and_then(|name| name.to_str())
+                        == Some(super::sha256_hex(project.as_bytes()).as_str())
+                })
+                .then_some(entry.body)
+        }));
+    }
     pending.retain(|candidate| {
         !manual_notes
             .iter()
@@ -618,14 +637,18 @@ fn candidate_duplicates_text(candidate: &AutomaticMemoryCandidate, text: &str) -
     shortest > 0 && candidate_tokens.intersection(&text_tokens).count() * 100 >= shortest * 90
 }
 
-fn manual_memory_paths(root: &Path) -> Vec<PathBuf> {
+fn parent_memory_root(project_root: &Path) -> Option<&Path> {
+    let projects_dir = project_root.parent()?;
+    if projects_dir.file_name()? == "projects" {
+        projects_dir.parent()
+    } else {
+        None
+    }
+}
+
+fn manual_memory_paths(root: &Path, memory_root: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(projects_dir) = root.parent()
-        && projects_dir
-            .file_name()
-            .is_some_and(|name| name == "projects")
-        && let Some(memory_root) = projects_dir.parent()
-    {
+    if let Some(memory_root) = memory_root {
         paths.push(memory_root.join("user.md"));
     }
     paths.push(root.join("memory.md"));

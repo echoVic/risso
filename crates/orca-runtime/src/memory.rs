@@ -1961,6 +1961,82 @@ mod tests {
     }
 
     #[test]
+    fn automatic_capture_checks_remembered_notes_in_its_own_project() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let project_a = tempfile::tempdir().unwrap();
+        let project_b = tempfile::tempdir().unwrap();
+        for cwd in [project_a.path(), project_b.path()] {
+            fs::create_dir(cwd.join(".git")).unwrap();
+        }
+        let root = memory_root().unwrap();
+        let project = project_memory_dir(&root, project_a.path());
+        let fact = "Release qualification requires a clean install smoke test.";
+        let extraction = format!("- project: {fact}");
+        let capture = |turn, digest| {
+            let cancel = CancelToken::new();
+            persist_automatic_extraction_for_root(
+                &project,
+                Some(&extraction),
+                turn,
+                "session",
+                digest,
+                &cancel,
+            )
+            .unwrap()
+        };
+
+        let RememberedNote::Saved(other_path) = remember_project(project_b.path(), fact).unwrap()
+        else {
+            panic!("expected a saved note in project B");
+        };
+        assert!(capture("first", "first-digest").is_some());
+        fs::remove_file(project_candidates_path(&project)).unwrap();
+        fs::remove_file(other_path).unwrap();
+
+        remember_project(project_a.path(), fact).unwrap();
+        assert!(capture("second", "second-digest").is_none());
+        assert!(!project_candidates_path(&project).exists());
+    }
+
+    #[test]
+    fn automatic_capture_checks_general_and_agent_authored_notes() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let project = project_memory_dir(&memory_root().unwrap(), cwd.path());
+        let scoped = "Release qualification requires a clean install smoke test.";
+        let general = "Use neutral language in status updates.";
+        remember_user(general).unwrap();
+        let store = agent::AgentMemory::open_default().unwrap();
+        store
+            .create(
+                "release-qualification",
+                agent::EntryDraft {
+                    description: "Release qualification".into(),
+                    kind: agent::MemoryCategory::Project,
+                    project: Some(project_identity(cwd.path())),
+                    body: scoped.into(),
+                },
+                agent::Author::Agent,
+            )
+            .unwrap();
+
+        let path = persist_automatic_extraction_for_root(
+            &project,
+            Some(&format!("- project: {scoped}\n- user: {general}")),
+            "turn",
+            "session",
+            "digest",
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+        assert!(path.is_none());
+        assert!(!project_candidates_path(&project).exists());
+    }
+
+    #[test]
     fn committed_ledger_survives_projection_failure_and_repairs_on_next_write() {
         let dir = TempDir::new().unwrap();
         fs::create_dir(project_auto_memory_path(dir.path())).unwrap();
