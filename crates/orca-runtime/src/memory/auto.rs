@@ -636,7 +636,38 @@ fn candidate_duplicates_text(candidate: &AutomaticMemoryCandidate, text: &str) -
     let candidate_tokens = tokens(&candidate.content);
     let text_tokens = tokens(text);
     let shortest = candidate_tokens.len().min(text_tokens.len());
-    shortest > 0 && candidate_tokens.intersection(&text_tokens).count() * 100 >= shortest * 90
+    shortest > 0
+        && candidate_tokens.intersection(&text_tokens).count() * 100 >= shortest * 90
+        && has_negation(&candidate.content) == has_negation(text)
+}
+
+fn has_negation(text: &str) -> bool {
+    const NEGATIONS: &[&str] = &[
+        "not",
+        "no",
+        "never",
+        "don't",
+        "don’t",
+        "dont",
+        "doesn't",
+        "doesn’t",
+        "doesnt",
+        "cannot",
+        "can't",
+        "can’t",
+        "cant",
+        "without",
+    ];
+    // Keep contractions together for this check. The overlap tokenizer splits them.
+    text.split(|character: char| {
+        !character.is_ascii_alphanumeric() && !matches!(character, '\'' | '’')
+    })
+    .any(|word| {
+        let word = word.trim_matches(['\'', '’']);
+        NEGATIONS
+            .iter()
+            .any(|negation| word.eq_ignore_ascii_case(negation))
+    })
 }
 
 fn parent_memory_root(project_root: &Path) -> Option<&Path> {
@@ -730,5 +761,57 @@ mod tests {
             .collect::<HashSet<_>>();
 
         assert_eq!(variants.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_overlap_keeps_corrections_in_both_directions() {
+        let positive = "Use cargo nextest for the focused Rust test suite.";
+        let negative = "Do not use cargo nextest for the focused Rust test suite.";
+        let duplicates = |candidate: &str, note: &str| {
+            let candidate =
+                candidate_from_text(candidate, "turn", "session", "digest", false).unwrap();
+            candidate_duplicates_text(&candidate, note)
+        };
+        assert_eq!(
+            [
+                duplicates(negative, positive),
+                duplicates(positive, negative)
+            ],
+            [false, false]
+        );
+        assert!(duplicates(positive, &positive.to_ascii_uppercase()));
+        assert!(duplicates(
+            positive,
+            "Today's instruction: Use cargo nextest for the focused Rust test suite."
+        ));
+        assert!(duplicates(
+            negative,
+            "Do not ever use cargo nextest for the focused Rust test suite."
+        ));
+    }
+
+    #[test]
+    fn duplicate_overlap_recognizes_negation_words_and_contractions() {
+        let positive = "Run the focused Rust test suite using cargo nextest.";
+        let candidate = candidate_from_text(positive, "turn", "session", "digest", false).unwrap();
+        for negation in [
+            "not",
+            "NO",
+            "never",
+            "don't",
+            "don’t",
+            "dont",
+            "doesn't",
+            "doesn’t",
+            "doesnt",
+            "cannot",
+            "can't",
+            "can’t",
+            "cant",
+            "without",
+        ] {
+            let note = format!("{negation} {positive}");
+            assert!(!candidate_duplicates_text(&candidate, &note), "{note}");
+        }
     }
 }
