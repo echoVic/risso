@@ -328,7 +328,8 @@ impl AgentMemory {
         }
         check_capacity(&entries)?;
         let now = (self.clock)();
-        self.save(name, draft, author, now, now)
+        let text = Self::render_entry(name, draft, author, now, now)?;
+        self.save(name, &text)
     }
     pub(crate) fn update(
         &self,
@@ -339,13 +340,14 @@ impl AgentMemory {
         validate(name, &draft, true)?;
         let _lock = self.lock()?;
         let previous = self.checked(name, expected)?;
-        self.save(
+        let text = Self::render_entry(
             name,
             draft,
             previous.author,
             previous.created,
             (self.clock)(),
-        )
+        )?;
+        self.save(name, &text)
     }
     pub(crate) fn delete(&self, name: &str, expected: Option<Digest>) -> Result<(), MemoryError> {
         if !valid_name(name) && (expected.is_some() || !safe_stem(name)) {
@@ -367,14 +369,13 @@ impl AgentMemory {
             }
         })
     }
-    fn save(
-        &self,
+    fn render_entry(
         name: &str,
         draft: EntryDraft,
         author: Author,
         created: DateTime<FixedOffset>,
         updated: DateTime<FixedOffset>,
-    ) -> Result<Digest, MemoryError> {
+    ) -> Result<String, MemoryError> {
         let entry = Entry {
             name: name.into(),
             description: draft.description,
@@ -389,6 +390,9 @@ impl AgentMemory {
         if text.len() > FILE_LIMIT {
             return Err(MemoryError::FileSize);
         }
+        Ok(text)
+    }
+    fn save(&self, name: &str, text: &str) -> Result<Digest, MemoryError> {
         fs::create_dir_all(self.entries_dir())?;
         atomic_write(
             &self.path(name),
@@ -528,8 +532,9 @@ impl AgentMemory {
             }
         }
         let name = first_free.ok_or_else(|| io::Error::other("too many notes share a name"))?;
+        let text = Self::render_entry(&name, draft, Author::Person, time, time)?;
         check_capacity(&entries)?;
-        self.save(&name, draft, Author::Person, time, time)?;
+        self.save(&name, &text)?;
         Ok(Remembered::Saved {
             path: self.path(&name),
             name,

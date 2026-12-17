@@ -547,6 +547,57 @@ mod import_tests {
         }
     }
     #[test]
+    fn oversized_legacy_note_is_skipped_when_memory_is_full() {
+        use super::super::agent::Remembered;
+
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let existing = "Already in memory";
+        store.remember(existing, None).unwrap();
+        let now = DateTime::parse_from_rfc3339("2026-12-16T12:00:00+00:00").unwrap();
+        for i in 1..200 {
+            let name = format!("entry-{i}");
+            let entry = Entry {
+                name: name.clone(),
+                description: "Existing entry".into(),
+                kind: MemoryCategory::User,
+                project: None,
+                author: Author::Person,
+                created: now,
+                updated: now,
+                body: "An existing note".into(),
+            };
+            let text = orca_core::frontmatter::render(&entry, &entry.body).unwrap();
+            fs::write(store.entries_dir().join(format!("{name}.md")), text).unwrap();
+        }
+        assert_eq!(store.entries().unwrap().count(), 200);
+        assert!(matches!(
+            store.remember(existing, None).unwrap(),
+            Remembered::Already { .. }
+        ));
+        assert!(matches!(
+            store.remember("A new note that fits", None),
+            Err(MemoryError::Full)
+        ));
+
+        let body = "x".repeat(64 * 1024 - 1);
+        let source = legacy(root.path(), "user.md", &format!("- {existing}\n- {body}\n"));
+        for _ in 0..2 {
+            let failures = store.import_legacy();
+            let [skip] = failures.as_slice() else {
+                panic!("expected an item skip: {failures:?}");
+            };
+            assert!(skip.item, "{skip:?}");
+            assert_eq!(skip.source, source);
+            assert_eq!(skip.reason, "too large for one entry (over 64 KiB)");
+            assert_eq!(store.entries().unwrap().count(), 200);
+        }
+        let checkpoint = Checkpoint::read(&state(&store)).unwrap();
+        assert!(checkpoint.imports.contains_key("user.md"));
+        assert_eq!(checkpoint.skipped.len(), 1);
+    }
+
+    #[test]
     fn import_allows_a_body_over_four_kib_and_retries_a_partial_source() {
         let root = tempdir().unwrap();
         let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
