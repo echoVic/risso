@@ -4199,36 +4199,37 @@ mod tests {
         )
         .with_child_executor(fake_workflow_child_executor);
         let workflow_ipc = WorkflowIpcContext::new();
-        let policy = WorkflowAgentExecutionPolicy {
-            max_agent_retries: 1,
-            max_agent_tokens: None,
-            allowed_tools: Some(vec!["bash".to_string()]),
-            tool_policy_label: Some("test-policy".to_string()),
-        };
-        let call = AgentCall {
-            call_id: "call-1".to_string(),
-            call_path: "agent-a".to_string(),
-            phase: Some("phase-a".to_string()),
-            prompt: "inspect injected runner".to_string(),
-            opts: serde_json::json!({}),
-        };
         let cancel = CancelToken::new();
+        for (call_id, tool) in [("call-1", "read_file"), ("call-2", "memory_read")] {
+            let policy = WorkflowAgentExecutionPolicy {
+                max_agent_retries: 1,
+                max_agent_tokens: None,
+                allowed_tools: Some(vec![tool.to_owned()]),
+                tool_policy_label: Some("test-policy".to_string()),
+            };
+            let call = AgentCall {
+                call_id: call_id.to_string(),
+                call_path: "agent-a".to_string(),
+                phase: Some("phase-a".to_string()),
+                prompt: tool.to_owned(),
+                opts: serde_json::json!({}),
+            };
+            let output = runner
+                .run_child_agent_call(
+                    "workflow-test",
+                    &call,
+                    &workflow_ipc,
+                    &policy,
+                    &cancel,
+                    None,
+                    None,
+                )
+                .expect("injected child executor should satisfy workflow agent call");
 
-        let output = runner
-            .run_child_agent_call(
-                "workflow-test",
-                &call,
-                &workflow_ipc,
-                &policy,
-                &cancel,
-                None,
-                None,
-            )
-            .expect("injected child executor should satisfy workflow agent call");
-
-        assert!(output.message.starts_with("injected workflow child result"));
-        assert!(output.message.contains("[agent_continuation]"));
-        assert!(!output.continuation.continuation_id.is_empty());
+            assert!(output.message.starts_with("injected workflow child result"));
+            assert!(output.message.contains("[agent_continuation]"));
+            assert!(!output.continuation.continuation_id.is_empty());
+        }
     }
 
     #[test]
@@ -4904,12 +4905,20 @@ mod tests {
         )
         .unwrap();
         let system = setup.conversation.messages[0].content_str().unwrap();
-        assert!(system.contains("<memory>\nThese are your memories from earlier conversations:"));
-        assert!(system.contains(" (user, by person): Workflow memory\n</memory>"));
-        assert_eq!(request.prompt, "inspect injected runner");
+        if request.prompt == "memory_read" {
+            assert!(
+                system.contains("<memory>\nThese are your memories from earlier conversations:")
+            );
+            assert!(system.contains(" (user, by person): Workflow memory\n</memory>"));
+        } else {
+            assert!(
+                !system.contains("<memory>"),
+                "read_file-only child received memory"
+            );
+        }
         assert_eq!(
-            request.allowed_tools.as_ref().map(|tools| tools.as_slice()),
-            Some(vec!["bash".to_string()].as_slice())
+            request.allowed_tools.as_deref(),
+            Some(std::slice::from_ref(&request.prompt))
         );
         assert_eq!(request.tool_policy_label.as_deref(), Some("test-policy"));
         assert!(request.workflow_ipc.is_some());

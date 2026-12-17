@@ -145,6 +145,10 @@ impl MemoryBlock {
     }
 }
 
+pub(crate) fn can_read(allowed_tools: Option<&[String]>) -> bool {
+    allowed_tools.is_none_or(|tools| tools.iter().any(|tool| tool == "memory_read"))
+}
+
 pub fn load_for_cwd(cwd: &Path, agent_memory: bool) -> MemoryBlock {
     if !agent_memory {
         return MemoryBlock::default();
