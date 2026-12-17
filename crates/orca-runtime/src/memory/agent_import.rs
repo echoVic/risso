@@ -443,6 +443,34 @@ mod import_tests {
         assert_eq!(other.list().unwrap().len(), 5);
         assert!(checkpoint.with_file_name(".lock").is_file());
     }
+
+    #[test]
+    fn imports_the_same_note_in_two_project_scopes() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let mut projects = Vec::new();
+        for name in ["one", "two"] {
+            let project = format!("git-root:{name}");
+            legacy(
+                root.path(),
+                &format!("projects/{name}/project.json"),
+                &serde_json::json!({"project_identity": project}).to_string(),
+            );
+            legacy(
+                root.path(),
+                &format!("projects/{name}/memory.md"),
+                "- Shared decision\n",
+            );
+            projects.push(project);
+        }
+        assert!(store.import_legacy().is_empty());
+        assert_eq!(store.list().unwrap().len(), 2);
+        for project in projects {
+            let index = store.index(Some(&project)).unwrap().unwrap();
+            assert_eq!(index.listed, 1);
+            assert!(index.lines.contains("Shared decision"));
+        }
+    }
     #[test]
     fn append_imports_only_the_tail_and_changed_prefix_reimports_whole_file() {
         let root = tempdir().unwrap();

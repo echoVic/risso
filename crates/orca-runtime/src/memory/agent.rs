@@ -486,22 +486,38 @@ impl AgentMemory {
         };
         validate(&base, &draft, limit_body)?;
         let entries = self.list()?;
+        let mut first_free = None;
         for suffix in 1..=99 {
             let name = if suffix == 1 {
                 base.clone()
             } else {
                 format!("{base}-{suffix}")
             };
-            let path = self.path(&name);
-            if entries.iter().any(|e|matches!(e,Listed::Entry{entry,..} if entry.name==name && entry.body==draft.body)) {return Ok(Remembered::Already{name,path});}
-            if entries.iter().any(|e| e.name().eq_ignore_ascii_case(&name)) {
-                continue;
+            match entries
+                .iter()
+                .find(|e| e.name().eq_ignore_ascii_case(&name))
+            {
+                Some(Listed::Entry { entry, .. })
+                    if entry.body == draft.body && entry.project == draft.project =>
+                {
+                    return Ok(Remembered::Already {
+                        path: self.path(&name),
+                        name,
+                    });
+                }
+                None => {
+                    first_free.get_or_insert(name);
+                }
+                _ => {}
             }
-            check_capacity(&entries)?;
-            self.save(&name, draft, Author::Person, time, time)?;
-            return Ok(Remembered::Saved { name, path });
         }
-        Err(io::Error::other("too many notes share a name").into())
+        let name = first_free.ok_or_else(|| io::Error::other("too many notes share a name"))?;
+        check_capacity(&entries)?;
+        self.save(&name, draft, Author::Person, time, time)?;
+        Ok(Remembered::Saved {
+            path: self.path(&name),
+            name,
+        })
     }
     pub(crate) fn search(&self, query: &str) -> io::Result<Vec<Entry>> {
         let query = query.to_lowercase();
@@ -1110,6 +1126,46 @@ mod tests {
             matches!(store.remember(text,None).unwrap(),Remembered::Already{name,path} if name==expected && path==store.path(&expected))
         );
         assert_eq!(read_entry(&store, &expected).1, digest);
+    }
+
+    #[test]
+    fn remember_finds_the_matching_scope_and_suffix() {
+        let (_root, store) = setup();
+        let text = "Same decision";
+        let a = || Some("git-root:a".into());
+        let b = || Some("git-root:b".into());
+        let Remembered::Saved { name: base, .. } = store.remember(text, a()).unwrap() else {
+            panic!("first project must get its own note");
+        };
+        let Remembered::Saved { name: suffix, path } = store.remember(text, b()).unwrap() else {
+            panic!("second project must get its own note");
+        };
+        assert_eq!(suffix, format!("{base}-2"));
+        let index = store.index(Some("git-root:b")).unwrap().unwrap();
+        assert_eq!(index.listed, 1);
+        assert!(index.lines.starts_with(&format!("- {suffix} ")));
+        assert!(
+            matches!(store.remember(text, b()).unwrap(), Remembered::Already { name, path: found }
+            if name == suffix && found == path)
+        );
+    }
+
+    #[test]
+    fn remember_finds_an_existing_suffix_after_the_base_is_deleted() {
+        let (_root, store) = setup();
+        let text = "Same decision";
+        let base = format!("note-{}", &super::super::sha256_hex(text.as_bytes())[..8]);
+        store.create(&base, draft(), Author::Person).unwrap();
+        let Remembered::Saved { name, path } = store.remember(text, None).unwrap() else {
+            panic!("the occupied base should force a suffix");
+        };
+        assert_eq!(name, format!("{base}-2"));
+        store.delete(&base, None).unwrap();
+        assert!(
+            matches!(store.remember(text, None).unwrap(), Remembered::Already { name: found, path: found_path }
+            if found == name && found_path == path)
+        );
+        assert!(!store.path(&base).exists());
     }
     #[test]
     fn colliding_note_gets_a_suffix_and_unicode_project_description() {
