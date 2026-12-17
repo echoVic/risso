@@ -82,14 +82,17 @@ pub(crate) fn handle_hosted_context_action(
                             RememberedNote::Saved(path) => ("Remembered", path),
                             RememberedNote::Already(path) => ("Already remembered", path),
                         };
+                        // Pin first so the notice only claims this conversation has the
+                        // note when it does; pinning is refused while a turn is running.
+                        let pinned = actions.add_pinned_context(&context);
                         let mut notice = format!("{verb} in {}.", path.display());
                         if !cfg.agent_memory {
-                            notice.push_str(" Agent memory is off; this conversation has the note, but new conversations will not see it until agent_memory is on.");
+                            notice.push_str(memory_off_notice(pinned.is_ok()));
                         }
                         let _ = event_tx.send(TuiEvent::Notice(
                             crate::command_surface::single_line(&notice),
                         ));
-                        if let Err(error) = actions.add_pinned_context(&context) {
+                        if let Err(error) = pinned {
                             let _ = event_tx.send(TuiEvent::Error(format!(
                                 "memory was saved but could not be pinned: {error}"
                             )));
@@ -234,10 +237,29 @@ pub(crate) fn handle_hosted_context_action(
     }
 }
 
+/// The sentence `/remember` adds while agent memory is off. It says this conversation has the
+/// note only when pinning it succeeded.
+fn memory_off_notice(pinned: bool) -> &'static str {
+    if pinned {
+        " Agent memory is off; this conversation has the note, but new conversations will not see it until agent_memory is on."
+    } else {
+        " Agent memory is off; new conversations will not see it until agent_memory is on."
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use orca_core::config::HistoryMode;
+
+    #[test]
+    fn memory_off_notice_claims_this_conversation_only_when_pinned() {
+        assert!(memory_off_notice(true).contains("this conversation has the note"));
+        assert_eq!(
+            memory_off_notice(false),
+            " Agent memory is off; new conversations will not see it until agent_memory is on."
+        );
+    }
 
     #[test]
     fn runtime_with_nothing_to_backtrack_shows_the_composer_hint() {

@@ -368,6 +368,9 @@ the current conversation and adds this notice.
 
 > Agent memory is off; this conversation has the note, but new conversations will not see it until agent_memory is on.
 
+When the pin is refused (a turn is running), the notice leaves out "this
+conversation has the note, but" and the pin error follows it.
+
 Nothing is deleted. Conversations already running keep what they
 started with.
 
