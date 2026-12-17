@@ -1330,6 +1330,8 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ["crates/orca-tui/src/surfaces/work_location.rs:apply_worktree_created:project.worktrees.insert", 1],
   ["crates/orca-tui/src/types.rs:reset_view_projection:self.settings_receipts.clear", 1],
   ["crates/orca-tui/src/surfaces/skills.rs:open:entry.insert", 1],
+  // Entry detail text belongs to the local memory-page presentation state.
+  ["crates/orca-tui/src/surfaces/memory.rs:editor_finished:data.text.clear", 2],
   // The route tracks pending display request IDs locally; none of these settles a runtime request.
   ["crates/orca-tui/src/attachment_routing.rs:accept_parent_delivery:self.parent_waiting.insert", 1],
   ["crates/orca-tui/src/attachment_routing.rs:accept_parent_delivery:self.parent_waiting.clear", 1],
