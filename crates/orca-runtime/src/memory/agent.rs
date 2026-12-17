@@ -481,9 +481,8 @@ impl AgentMemory {
         time: DateTime<FixedOffset>,
         limit_body: bool,
     ) -> Result<Remembered, MemoryError> {
-        let trimmed = text.trim();
-        let base = format!("note-{}", &super::sha256_hex(trimmed.as_bytes())[..8]);
-        let body = trimmed.replace("\r\n", "\n");
+        let body = text.trim().replace("\r\n", "\n");
+        let base = format!("note-{}", &super::sha256_hex(body.as_bytes())[..8]);
         let draft = EntryDraft {
             description: body
                 .lines()
@@ -1173,6 +1172,26 @@ mod tests {
             matches!(store.remember(text,None).unwrap(),Remembered::Already{name,path} if name==expected && path==store.path(&expected))
         );
         assert_eq!(read_entry(&store, &expected).1, digest);
+    }
+
+    #[test]
+    fn remember_deduplicates_lf_and_crlf_in_both_orders() {
+        let lf = "Alpha\nBeta";
+        let crlf = "Alpha\r\nBeta";
+        for (first, second) in [(crlf, lf), (lf, crlf)] {
+            let (_root, store) = setup();
+            let Remembered::Saved { name, path } = store.remember(first, None).unwrap() else {
+                panic!("expected the first note to be saved");
+            };
+            let repeated = store.remember(second, None).unwrap();
+            assert!(
+                matches!(&repeated, Remembered::Already { name: found, path: found_path }
+                    if found == &name && found_path == &path),
+                "remembering {second:?} after {first:?} returned {repeated:?}"
+            );
+            assert_eq!(store.list().unwrap().len(), 1);
+            assert_eq!(read_entry(&store, &name).0.body, lf);
+        }
     }
 
     #[test]
