@@ -42,7 +42,10 @@ against the repository and the current state before it relies on them.
 
 Every conversation reads: the main conversation, child agents, recurring-task
 runs, workflows, `risso exec` and ACP. A child agent or workflow step whose
-allowed tools leave out `memory_read` gets no index. If the entries cannot be
+allowed tools leave out `memory_read` gets no index, except a child started with
+`"context": "fork"`: it keeps the parent's system prompt, index included, as it
+keeps the parent's tool list, and a `memory_read` call its role does not allow is
+refused. If the entries cannot be
 listed, the conversation starts without the index; old notes that could not be
 imported still go into the prompt as described under The Old Notes.
 `memory_read` returns up to ten entries

@@ -140,7 +140,9 @@ files, are ignored.
 Each conversation reads the entries when it starts: the main conversation,
 child agents, recurring-task runs, workflows, `exec` and ACP alike, as long as
 its effective tools include `memory_read` (a child or workflow step whose
-allowlist leaves it out gets no index). It builds
+allowlist leaves it out gets no index; a `context: fork` child keeps the
+parent's system prompt with its index, as it keeps the parent's tools, and the
+role refuses calls outside it). It builds
 an index and puts it in the system prompt where the `<memory>` block with
 `user.md` and the project `memory.md` sits today:
 
