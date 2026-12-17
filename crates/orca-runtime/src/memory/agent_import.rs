@@ -6,6 +6,7 @@ use std::io::{self, Read};
 use std::path::Path;
 
 use chrono::{DateTime, Local};
+use orca_platform::PlatformError;
 use orca_platform::fs::{AtomicWritePolicy, ExclusiveFileLock, atomic_write};
 use serde::{Deserialize, Serialize};
 
@@ -73,9 +74,18 @@ impl Checkpoint {
     }
 }
 impl AgentMemory {
-    // Phase two calls this when loading the conversation's memory.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn import_legacy(&self) -> Vec<ImportFailure> {
+        self.import_legacy_with_lock(ExclusiveFileLock::acquire)
+    }
+
+    pub(super) fn import_legacy_for_prompt(&self) -> Vec<ImportFailure> {
+        self.import_legacy_with_lock(ExclusiveFileLock::try_acquire)
+    }
+
+    fn import_legacy_with_lock(
+        &self,
+        acquire: impl FnOnce(&Path) -> Result<ExclusiveFileLock, PlatformError>,
+    ) -> Vec<ImportFailure> {
         let state = self.directory().join("agent.json");
         let user = self.root.join("user.md");
         let projects = self.root.join("projects");
@@ -83,9 +93,11 @@ impl AgentMemory {
             return Vec::new();
         }
 
-        let lock = match self.lock() {
+        let lock_path = self.directory().join(".lock");
+        let lock = match acquire(&lock_path) {
             Ok(lock) => lock,
-            Err(e) => return vec![failure(&self.directory().join(".lock"), e)],
+            Err(PlatformError::LockContended { .. }) => return Vec::new(),
+            Err(e) => return vec![failure(&lock_path, io::Error::other(e))],
         };
         let mut checkpoint = match Checkpoint::read(&state) {
             Ok(c) => c,

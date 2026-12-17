@@ -157,7 +157,7 @@ pub fn load_for_cwd(cwd: &Path, agent_memory: bool) -> MemoryBlock {
 
 fn load_for_cwd_from_root(root: &Path, cwd: &Path) -> MemoryBlock {
     let store = agent::AgentMemory::open(root, agent::DEFAULT_AGENT);
-    let failures = store.import_legacy();
+    let failures = store.import_legacy_for_prompt();
     let identity = project_identity(cwd);
     let index = match store.index(Some(&identity)) {
         Ok(index) => index.map(|index| index.lines),
@@ -2104,6 +2104,32 @@ mod tests {
 
         assert!(load_for_cwd_from_root(&root, cwd.path()).is_empty());
         assert!(fs::read_dir(home.path()).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn agent_memory_prompt_uses_the_existing_index_while_import_is_locked() {
+        let root = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let store = agent::AgentMemory::open(root.path(), agent::DEFAULT_AGENT);
+        store.remember("Existing entry", None).unwrap();
+        fs::write(root.path().join("user.md"), "- Pending legacy note\n").unwrap();
+
+        thread::scope(|scope| {
+            let lock = store.lock().unwrap();
+            let (sender, receiver) = mpsc::channel();
+            let root = root.path();
+            let cwd = cwd.path();
+            scope.spawn(move || {
+                let _ = sender.send(load_for_cwd_from_root(root, cwd));
+            });
+            let result = receiver.recv_timeout(Duration::from_secs(2));
+            drop(lock);
+            let block = result.expect("loading the index should finish while the lock is held");
+            assert!(block.index.unwrap().contains("Existing entry"));
+            assert!(block.user.is_none());
+            assert!(block.project.is_none());
+            assert!(!store.directory().join("agent.json").exists());
+        });
     }
 
     #[cfg(unix)]
