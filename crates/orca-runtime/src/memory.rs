@@ -1961,6 +1961,38 @@ mod tests {
     }
 
     #[test]
+    fn automatic_capture_keeps_legacy_duplicate_checks_when_agent_entries_cannot_be_listed() {
+        let dir = TempDir::new().unwrap();
+        let project = project_memory_dir(dir.path(), dir.path());
+        let store = agent::AgentMemory::open(dir.path(), agent::DEFAULT_AGENT);
+        let entries = store.entries_dir();
+        fs::create_dir_all(entries.parent().unwrap()).unwrap();
+        fs::write(entries, "not a directory").unwrap();
+        assert!(store.entries().is_err());
+
+        fs::create_dir_all(&project).unwrap();
+        let duplicate = "Release qualification requires a clean install smoke test.";
+        let new_fact = "Registry publication requires a package installation check.";
+        fs::write(project.join("memory.md"), format!("- {duplicate}\n")).unwrap();
+
+        let path = persist_automatic_extraction_for_root(
+            &project,
+            Some(&format!("- project: {duplicate}\n- project: {new_fact}")),
+            "turn",
+            "session",
+            "digest",
+            &CancelToken::new(),
+        )
+        .unwrap();
+
+        assert!(path.is_some());
+        let ledger = fs::read_to_string(project_candidates_path(&project)).unwrap();
+        assert_eq!(ledger.lines().count(), 1);
+        assert!(ledger.contains(new_fact));
+        assert!(!ledger.contains(duplicate));
+    }
+
+    #[test]
     fn automatic_capture_checks_remembered_notes_in_its_own_project() {
         let home = tempfile::tempdir().unwrap();
         let _home = crate::history::redirect_test_orca_home(home.path());

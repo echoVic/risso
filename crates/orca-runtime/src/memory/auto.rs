@@ -240,19 +240,21 @@ fn record_automatic_candidates_for_root_impl(
         use super::agent::{AgentMemory, DEFAULT_AGENT};
 
         let store = AgentMemory::open(memory_root, DEFAULT_AGENT);
-        let entries = store
-            .entries()
-            .map_err(|error| format!("failed to read agent memory: {error}"))?;
-        manual_notes.extend(entries.filter_map(|entry| {
-            entry
-                .project
-                .as_deref()
-                .is_none_or(|project| {
-                    root.file_name().and_then(|name| name.to_str())
-                        == Some(super::sha256_hex(project.as_bytes()).as_str())
-                })
-                .then_some(entry.body)
-        }));
+        match store.entries() {
+            Ok(entries) => manual_notes.extend(entries.filter_map(|entry| {
+                entry
+                    .project
+                    .as_deref()
+                    .is_none_or(|project| {
+                        root.file_name().and_then(|name| name.to_str())
+                            == Some(super::sha256_hex(project.as_bytes()).as_str())
+                    })
+                    .then_some(entry.body)
+            })),
+            Err(error) => {
+                tracing::warn!(%error, "could not list agent memory for automatic capture");
+            }
+        }
     }
     pending.retain(|candidate| {
         !manual_notes
