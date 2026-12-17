@@ -103,8 +103,9 @@ after a confirmation. An entry the editor left malformed stays as you left it,
 and the page says why. Notes from the old files that could not be imported are
 listed first.
 
-With `agent_memory = false`, `/remember` and `/memory` keep working; `/remember`
-then says that conversations will not see the entry until the setting is on.
+With `agent_memory = false`, `/remember` and `/memory` keep working. `/remember`
+pins the note in the current conversation and says that new conversations will
+only see the entry once agent memory is on.
 
 ### Entries
 

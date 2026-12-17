@@ -363,9 +363,12 @@ agent_memory = false
 When it is `false`, conversations started afterwards get neither the index
 nor the two tools, and the old files are not put in the prompt either: the
 agent has no agent memory. `/remember` and `/memory` keep working, so the
-person can still write, read and delete entries; `/remember` then adds
-`Agent memory is off; conversations will not see this until agent_memory is
-on.` Nothing is deleted. Conversations already running keep what they
+person can still write, read and delete entries. `/remember` pins the note in
+the current conversation and adds this notice.
+
+> Agent memory is off; this conversation has the note, but new conversations will not see it until agent_memory is on.
+
+Nothing is deleted. Conversations already running keep what they
 started with.
 
 ## Not in this change

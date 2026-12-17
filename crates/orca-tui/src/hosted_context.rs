@@ -84,7 +84,7 @@ pub(crate) fn handle_hosted_context_action(
                         };
                         let mut notice = format!("{verb} in {}.", path.display());
                         if !cfg.agent_memory {
-                            notice.push_str(" Agent memory is off; conversations will not see this until agent_memory is on.");
+                            notice.push_str(" Agent memory is off; this conversation has the note, but new conversations will not see it until agent_memory is on.");
                         }
                         let _ = event_tx.send(TuiEvent::Notice(
                             crate::command_surface::single_line(&notice),
@@ -440,7 +440,7 @@ mod tests {
         let home = crate::test_support::isolate_orca_home();
         let mut run_config = crate::test_support::test_run_config();
         run_config.history_mode = HistoryMode::Record;
-        run_config.agent_memory = true;
+        run_config.agent_memory = false;
         run_config.cwd = Some(home.path().to_path_buf());
         let config = Arc::new(Mutex::new(run_config));
         let preloaded = Arc::new(Mutex::new(None));
@@ -489,7 +489,7 @@ mod tests {
             .join("entries")
             .join("note-a1cfd4b9.md");
         assert!(matches!(&events[notice_index], TuiEvent::Notice(message)
-            if message == &format!("Remembered in {}.", path.display())));
+            if message == &format!("Remembered in {}. Agent memory is off; this conversation has the note, but new conversations will not see it until agent_memory is on.", path.display())));
         let text = std::fs::read_to_string(path).unwrap();
         let (header, body) = orca_core::frontmatter::split(&text).unwrap();
         let fields: serde_json::Value = orca_core::frontmatter::parse(header).unwrap();
@@ -555,7 +555,7 @@ mod tests {
             .join("default")
             .join("entries")
             .join("note-2d711642.md");
-        let off = " Agent memory is off; conversations will not see this until agent_memory is on.";
+        let off = " Agent memory is off; this conversation has the note, but new conversations will not see it until agent_memory is on.";
         for (note, enabled, expected) in [
             (
                 "x",
