@@ -259,7 +259,21 @@ impl AgentMemory {
             let Some(name) = filename.to_str().and_then(|s| s.strip_suffix(".md")) else {
                 continue;
             };
-            if name.is_empty() || name.starts_with('.') || file.file_type()?.is_dir() {
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            let file_type = match file.file_type() {
+                Ok(file_type) => file_type,
+                Err(error) => {
+                    items.push(Listed::Broken {
+                        name: name.into(),
+                        reason: format!("cannot be read: {}", error.kind()),
+                        raw: String::new(),
+                    });
+                    continue;
+                }
+            };
+            if file_type.is_dir() {
                 continue;
             }
             match load(&file.path(), name, false) {
