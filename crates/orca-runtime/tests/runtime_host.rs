@@ -6530,46 +6530,57 @@ mod scheduled_runs {
             after_pass(&thread, &store, wake);
             assert!(thread.task_registry().is_cancelled(&agent_id));
             set_clocks();
-            for _ in 0..2 {
-                let request = provider.next_with_timeout(AGENT_LIVENESS);
+            // Both make-ups start together and may reach the provider in either order. Finish
+            // the due one first: the clock moves below take the interrupted one past its limit,
+            // which would also stop a due make-up still waiting for its reply.
+            let mut makeups: Vec<_> = (0..2)
+                .map(|_| provider.next_with_timeout(AGENT_LIVENESS))
+                .collect();
+            for request in &makeups {
                 assert!(
                     request
                         .last_user()
                         .contains("This run makes up for one or more runs that were missed.")
                 );
-                if request.last_user().contains("Due task") {
-                    request.finish();
-                } else {
-                    assert!(request.last_user().contains("Interrupted task"));
-                    // Hold the make-up so its row and limit can be checked.
-                    let before_limit = wake + 44_000;
-                    elapsed.store(52_000, Ordering::Release);
-                    wall.store(before_limit, Ordering::Release);
-                    after_pass(&thread, &store, before_limit);
-                    let view = store.view();
-                    let live = view
-                        .live
-                        .iter()
-                        .find(|run| run.task_id == interrupted.id)
-                        .unwrap();
-                    assert_eq!(before_limit - live.started_at_ms, 44_000);
-                    assert_eq!(
-                        view.tasks
-                            .iter()
-                            .find(|task| task.id == interrupted.id)
-                            .unwrap()
-                            .failures_in_a_row,
-                        1
-                    );
-                    assert!(!thread.task_registry().is_cancelled(&live.agent_task_id));
-                    elapsed.store(53_000, Ordering::Release);
-                    wall.store(wake + 45_000, Ordering::Release);
-                    after_pass(&thread, &store, wake + 45_000);
-                    assert!(thread.task_registry().is_cancelled(&live.agent_task_id));
-                    drop(request);
-                    set_clocks();
-                }
             }
+            let due_at = makeups
+                .iter()
+                .position(|request| request.last_user().contains("Due task"))
+                .expect("the due task should be made up");
+            makeups.remove(due_at).finish();
+            wait_for(
+                || store.view().live.iter().all(|run| run.task_id != due.id),
+                "the due make-up did not settle",
+            );
+            let request = makeups.pop().unwrap();
+            assert!(request.last_user().contains("Interrupted task"));
+            // Hold the make-up so its row and limit can be checked.
+            let before_limit = wake + 44_000;
+            elapsed.store(52_000, Ordering::Release);
+            wall.store(before_limit, Ordering::Release);
+            after_pass(&thread, &store, before_limit);
+            let view = store.view();
+            let live = view
+                .live
+                .iter()
+                .find(|run| run.task_id == interrupted.id)
+                .unwrap();
+            assert_eq!(before_limit - live.started_at_ms, 44_000);
+            assert_eq!(
+                view.tasks
+                    .iter()
+                    .find(|task| task.id == interrupted.id)
+                    .unwrap()
+                    .failures_in_a_row,
+                1
+            );
+            assert!(!thread.task_registry().is_cancelled(&live.agent_task_id));
+            elapsed.store(53_000, Ordering::Release);
+            wall.store(wake + 45_000, Ordering::Release);
+            after_pass(&thread, &store, wake + 45_000);
+            assert!(thread.task_registry().is_cancelled(&live.agent_task_id));
+            drop(request);
+            set_clocks();
             drop(held);
             wait_for(|| store.view().live.is_empty(), "wake runs did not settle");
             let runs = store.runs(&interrupted.id, 10).unwrap();
