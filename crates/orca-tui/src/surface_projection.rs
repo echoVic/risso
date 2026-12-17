@@ -1108,6 +1108,13 @@ fn history_message_from_surface_item(
                     |tool| tool.request.name.as_str().to_string(),
                 ),
                 target,
+                memory_heading: tool.and_then(|tool| {
+                    orca_core::memory_display::memory_row(
+                        tool.request.name.as_str(),
+                        tool.request.raw_arguments.as_str(),
+                        status == "completed",
+                    )
+                }),
                 status,
                 output,
                 diff,
@@ -1722,11 +1729,12 @@ impl TuiSurfaceProjection {
                     }
                 }
                 SurfaceEvent::Tool(ToolPatch::Requested { request }) => {
-                    projected.push(TuiEvent::ToolRequested {
-                        id: request.tool_call_id.as_str().to_string(),
-                        name: request.name.as_str().to_string(),
-                        target: tool_row_target(request),
-                    });
+                    projected.push(TuiEvent::tool_requested(
+                        request.tool_call_id.as_str().to_string(),
+                        request.name.as_str().to_string(),
+                        tool_row_target(request),
+                        Some(request.raw_arguments.as_str()),
+                    ));
                     if request.name.as_str() == crate::script_run::SCRIPT_TOOL
                         && let Some(script) =
                             crate::script_run::script_from_arguments(request.raw_arguments.as_str())
@@ -1755,6 +1763,29 @@ impl TuiSurfaceProjection {
                     chunk: chunk.as_str().to_string(),
                 }),
                 SurfaceEvent::Tool(ToolPatch::Completed { result }) => {
+                    // A conversation can attach after the request. Restore its memory
+                    // heading from the recorded request before completing the row.
+                    if matches!(result.name.as_str(), "memory_read" | "memory_write")
+                        && let Some(tool) = next_reducer_state.as_ref().and_then(|state| {
+                            state
+                                .snapshot()
+                                .tools
+                                .iter()
+                                .find(|tool| tool.request.tool_call_id == result.tool_call_id)
+                        })
+                        && let Some(heading) = orca_core::memory_display::memory_row(
+                            result.name.as_str(),
+                            tool.request.raw_arguments.as_str(),
+                            true,
+                        )
+                    {
+                        projected.push(TuiEvent::MemoryToolRequested {
+                            id: result.tool_call_id.as_str().to_owned(),
+                            name: result.name.as_str().to_owned(),
+                            target: tool_row_target(&tool.request),
+                            heading,
+                        });
+                    }
                     let (diff, kind) = file_change_diff(result.file_change.as_ref());
                     projected.push(TuiEvent::ToolCompleted {
                         id: result.tool_call_id.as_str().to_string(),
@@ -4292,6 +4323,79 @@ mod tests {
     }
 
     #[test]
+    fn memory_rows_match_live_and_reopened_with_the_recorded_result() {
+        let create = r#"{"action":"create","name":"release","description":"Check CI"}"#;
+        let theme = crate::theme::Theme::named(orca_core::config::ThemeName::Dark);
+        for (name, args, kind, output, header) in [
+            (
+                "memory_write",
+                create,
+                SurfaceToolResultKind::Failed,
+                "Already exists",
+                "✗ memory_write  original · failed",
+            ),
+            (
+                "memory_write",
+                create,
+                SurfaceToolResultKind::Success,
+                "Remembered release.",
+                "✓ Remembered release · Check CI",
+            ),
+            (
+                "memory_read",
+                r#"{"query":"release"}"#,
+                SurfaceToolResultKind::Success,
+                "search results",
+                r#"✓ Searched memory "release""#,
+            ),
+        ] {
+            let (tx, _rx) = crossbeam_channel::unbounded();
+            let mut state =
+                crate::types::AppState::new(tx, "test".into(), "mock".into(), "/tmp".into());
+            let mut result = completed_tool_view("call-1", name, "original", None)
+                .result
+                .unwrap();
+            result.terminal.kind = kind;
+            result.output =
+                (kind == SurfaceToolResultKind::Success).then(|| DisplayText::new(output));
+            result.error =
+                (kind == SurfaceToolResultKind::Failed).then(|| DisplayText::new(output));
+            for event in tool_request_with_target_events(name, args, Some("original")) {
+                state.update(event);
+            }
+            let lines = |row: &crate::transcript_state::ChatMessage| {
+                crate::ui::build_lines_for_message(row, &theme, 120, 0, false, None)
+                    .into_iter()
+                    .map(|line| line.to_string())
+                    .collect::<Vec<_>>()
+            };
+            let pending = lines(state.transcript.messages.last().unwrap());
+            assert!(!pending[0].contains("Remembered"), "{pending:?}");
+            for event in tool_patch_events(ToolPatch::Completed { result }) {
+                state.update(event);
+            }
+            let live = lines(state.transcript.messages.last().unwrap());
+            let reopened = lines(&rebuilt_tool_row(
+                name,
+                Some("original"),
+                args,
+                kind,
+                output,
+            ));
+            assert_eq!(live, reopened);
+            assert_eq!(live[0].trim(), header);
+            if name == "memory_write" && kind == SurfaceToolResultKind::Success {
+                assert_eq!(live.len(), 1, "{live:?}");
+            } else {
+                assert!(
+                    live.iter().skip(1).any(|line| line.contains(output)),
+                    "{live:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn alarm_keeps_its_name_and_refusal_in_live_and_rebuilt_rows() {
         use crate::transcript_state::ChatMessage;
         use crate::types::AppState;
@@ -4550,6 +4654,7 @@ mod tests {
             output,
             diff,
             kind,
+            memory_heading: None,
             expanded,
         } = row
         else {

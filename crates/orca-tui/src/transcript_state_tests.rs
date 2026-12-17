@@ -641,6 +641,7 @@ fn discarded_attempt_removes_only_trailing_assistant_output() {
         status: "completed".to_string(),
         output: Some("done".to_string()),
         diff: None,
+        memory_heading: None,
         expanded: false,
         kind: None,
     });

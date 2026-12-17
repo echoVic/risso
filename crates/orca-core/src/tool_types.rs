@@ -102,6 +102,8 @@ pub enum ToolName {
     Bash,
     Computer,
     Alarm,
+    MemoryRead,
+    MemoryWrite,
     Schedule,
     ScheduleNotesWrite,
     ScheduleNothingToReport,
@@ -162,6 +164,8 @@ impl ToolName {
             "grep" => Self::Grep,
             "bash" => Self::Bash,
             "computer" => Self::Computer,
+            "memory_read" => Self::MemoryRead,
+            "memory_write" => Self::MemoryWrite,
             "task_read_output" => Self::TaskReadOutput,
             "subagent_message" => Self::SubagentMessage,
             "task_send_input" => Self::TaskSendInput,
@@ -230,6 +234,8 @@ impl ToolName {
             Self::Grep => "grep",
             Self::Bash => "bash",
             Self::Computer => "computer",
+            Self::MemoryRead => "memory_read",
+            Self::MemoryWrite => "memory_write",
             Self::Alarm => "alarm",
             Self::Schedule => "schedule",
             Self::ScheduleNotesWrite => "schedule_notes_write",
@@ -289,6 +295,8 @@ impl ToolName {
             Self::Grep => "grep",
             Self::Bash => "bash",
             Self::Computer => "computer",
+            Self::MemoryRead => "memory_read",
+            Self::MemoryWrite => "memory_write",
             Self::Alarm => "alarm",
             Self::Schedule => "schedule",
             Self::ScheduleNotesWrite => "schedule_notes_write",
@@ -354,6 +362,8 @@ impl ToolName {
             "grep" => Self::Grep,
             "bash" => Self::Bash,
             "computer" => Self::Computer,
+            "memory_read" => Self::MemoryRead,
+            "memory_write" => Self::MemoryWrite,
             "task_read_output" => Self::TaskReadOutput,
             "subagent_message" => Self::SubagentMessage,
             "task_send_input" => Self::TaskSendInput,
@@ -419,6 +429,8 @@ impl ToolName {
                 | Self::ReadMcpResource
                 | Self::ListSkills
                 | Self::ReadSkill
+                | Self::MemoryRead
+                | Self::MemoryWrite
                 | Self::Alarm
                 | Self::Schedule
                 | Self::ScheduleNotesWrite
@@ -472,6 +484,7 @@ pub enum ToolCapability {
     TaskControl,
     PlanUpdate,
     Alarm,
+    Memory,
     ScheduleRunState,
     GoalUpdate,
     UserInputRequest,
@@ -534,6 +547,7 @@ impl CapabilitySet {
                             | ToolCapability::GitInspect
                             | ToolCapability::TaskRead
                             | ToolCapability::PlanUpdate
+                            | ToolCapability::Memory
                             | ToolCapability::Alarm
                             | ToolCapability::ScheduleRunState
                             | ToolCapability::GoalUpdate

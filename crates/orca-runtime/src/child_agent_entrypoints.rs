@@ -129,6 +129,11 @@ where
                 .get_or_insert_with(|| format!("role '{}' tool policy", builtin.identifier()));
         }
     }
+    if !child_config.agent_memory
+        && let Some(allowed) = request.allowed_tools.as_mut()
+    {
+        allowed.retain(|tool| tool != "memory_read");
+    }
     if request.headless_root && !matches!(request.subagent_type, SubagentType::Custom(_)) {
         request
             .allowed_tools
@@ -232,4 +237,79 @@ where
         observer,
         execute_tool,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::child_agent_loop_setup::try_prepare_child_agent_loop;
+    use crate::workflow::ipc::WorkflowIpcContext;
+
+    #[test]
+    fn fresh_general_and_workflow_children_respect_memory_setting_and_tool_ceiling() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        for workflow in [false, true] {
+            for (agent_memory, caller_tools, expect_read) in [
+                (true, None, true),
+                (false, None, false),
+                (true, Some("read_file"), false),
+                (false, Some("memory_read"), false),
+            ] {
+                let config = RunConfig {
+                    agent_memory,
+                    ..RunConfig::default()
+                };
+                let mut request =
+                    ChildAgentRequest::new("inspect".into(), SubagentType::General, None, 1, false);
+                request.workflow_ipc = workflow.then(WorkflowIpcContext::new);
+                request.allowed_tools = caller_tools.map(|tool| vec![tool.to_owned()]);
+                let case = format!(
+                    "workflow={workflow}, agent_memory={agent_memory}, caller_tools={caller_tools:?}"
+                );
+                let (result, _) =
+                    run_child_agent_with_executor(&config, &request, |config, request, _| {
+                        let setup = try_prepare_child_agent_loop(
+                            config,
+                            request,
+                            home.path(),
+                            &ProjectInstructions::default(),
+                            &MemoryBlock::default(),
+                        )
+                        .unwrap();
+                        let tools = setup.provider_config.tools_override.unwrap();
+                        let offers = |name: &str| tools.iter().any(|tool| tool.name == name);
+                        assert_eq!(offers("memory_read"), expect_read, "{case}");
+                        assert!(!offers("memory_write"), "{case}");
+                        assert_eq!(
+                            offers("workflow_list_tasks"),
+                            workflow && caller_tools.is_none(),
+                            "{case}"
+                        );
+                        assert_eq!(
+                            request
+                                .allowed_tools
+                                .as_ref()
+                                .unwrap()
+                                .iter()
+                                .any(|tool| tool == "memory_read"),
+                            expect_read,
+                            "{case}"
+                        );
+                        Ok(ChildAgentResult {
+                            status: RunStatus::Success,
+                            final_message: None,
+                            error: None,
+                            budget_usage: None,
+                        })
+                    });
+                assert_eq!(
+                    result.status,
+                    RunStatus::Success,
+                    "{case}: {:?}",
+                    result.error
+                );
+            }
+        }
+    }
 }

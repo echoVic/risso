@@ -241,7 +241,10 @@ pub(crate) fn handle_key(state: &mut AppState, key: KeyEvent) {
         KeyCode::Char('p') => return request_push(state),
         KeyCode::Char('o') if key.kind == KeyEventKind::Press => {
             match review.editor_action(Path::new(&state.workspace_path)) {
-                Ok(command) => state.review_editor = command,
+                Ok(command) => {
+                    state.review_editor =
+                        command.map(|editor| (editor, crate::types::EditorOrigin::Review))
+                }
                 Err(error) => review.notice = Some(Err(error)),
             }
             return;

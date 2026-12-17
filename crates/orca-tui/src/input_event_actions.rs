@@ -1050,6 +1050,7 @@ mod tests {
             output: output.map(str::to_string),
             diff: None,
             kind: None,
+            memory_heading: None,
             expanded,
         }
     }

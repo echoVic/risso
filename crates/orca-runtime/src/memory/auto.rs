@@ -18,7 +18,7 @@ pub(crate) const AUTO_MEMORY_RECALL_MAX_BYTES: usize = 3_072;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum MemoryCategory {
+pub(crate) enum MemoryCategory {
     User,
     Feedback,
     Project,
@@ -26,7 +26,7 @@ enum MemoryCategory {
 }
 
 impl MemoryCategory {
-    fn parse(value: &str) -> Option<Self> {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "user" => Some(Self::User),
             "feedback" => Some(Self::Feedback),
@@ -36,7 +36,7 @@ impl MemoryCategory {
         }
     }
 
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
             Self::Feedback => "feedback",
@@ -226,7 +226,8 @@ fn record_automatic_candidates_for_root_impl(
 
     fs::create_dir_all(root)
         .map_err(|error| format!("failed to create memory directory: {error}"))?;
-    let manual_paths = manual_memory_paths(root);
+    let memory_root = parent_memory_root(root);
+    let manual_paths = manual_memory_paths(root, memory_root);
     let mut manual_locks = Vec::new();
     for path in &manual_paths {
         let Some(lock) = super::acquire_memory_lock(path, cancel)? else {
@@ -234,7 +235,27 @@ fn record_automatic_candidates_for_root_impl(
         };
         manual_locks.push(lock);
     }
-    let manual_notes = read_manual_notes(&manual_paths)?;
+    let mut manual_notes = read_manual_notes(&manual_paths)?;
+    if let Some(memory_root) = memory_root {
+        use super::agent::{AgentMemory, DEFAULT_AGENT};
+
+        let store = AgentMemory::open(memory_root, DEFAULT_AGENT);
+        match store.entries() {
+            Ok(entries) => manual_notes.extend(entries.filter_map(|entry| {
+                entry
+                    .project
+                    .as_deref()
+                    .is_none_or(|project| {
+                        root.file_name().and_then(|name| name.to_str())
+                            == Some(super::sha256_hex(project.as_bytes()).as_str())
+                    })
+                    .then_some(entry.body)
+            })),
+            Err(error) => {
+                tracing::warn!(%error, "could not list agent memory for automatic capture");
+            }
+        }
+    }
     pending.retain(|candidate| {
         !manual_notes
             .iter()
@@ -615,17 +636,52 @@ fn candidate_duplicates_text(candidate: &AutomaticMemoryCandidate, text: &str) -
     let candidate_tokens = tokens(&candidate.content);
     let text_tokens = tokens(text);
     let shortest = candidate_tokens.len().min(text_tokens.len());
-    shortest > 0 && candidate_tokens.intersection(&text_tokens).count() * 100 >= shortest * 90
+    shortest > 0
+        && candidate_tokens.intersection(&text_tokens).count() * 100 >= shortest * 90
+        && has_negation(&candidate.content) == has_negation(text)
 }
 
-fn manual_memory_paths(root: &Path) -> Vec<PathBuf> {
+fn has_negation(text: &str) -> bool {
+    const NEGATIONS: &[&str] = &[
+        "not",
+        "no",
+        "never",
+        "don't",
+        "don’t",
+        "dont",
+        "doesn't",
+        "doesn’t",
+        "doesnt",
+        "cannot",
+        "can't",
+        "can’t",
+        "cant",
+        "without",
+    ];
+    // Keep contractions together for this check. The overlap tokenizer splits them.
+    text.split(|character: char| {
+        !character.is_ascii_alphanumeric() && !matches!(character, '\'' | '’')
+    })
+    .any(|word| {
+        let word = word.trim_matches(['\'', '’']);
+        NEGATIONS
+            .iter()
+            .any(|negation| word.eq_ignore_ascii_case(negation))
+    })
+}
+
+fn parent_memory_root(project_root: &Path) -> Option<&Path> {
+    let projects_dir = project_root.parent()?;
+    if projects_dir.file_name()? == "projects" {
+        projects_dir.parent()
+    } else {
+        None
+    }
+}
+
+fn manual_memory_paths(root: &Path, memory_root: Option<&Path>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    if let Some(projects_dir) = root.parent()
-        && projects_dir
-            .file_name()
-            .is_some_and(|name| name == "projects")
-        && let Some(memory_root) = projects_dir.parent()
-    {
+    if let Some(memory_root) = memory_root {
         paths.push(memory_root.join("user.md"));
     }
     paths.push(root.join("memory.md"));
@@ -705,5 +761,57 @@ mod tests {
             .collect::<HashSet<_>>();
 
         assert_eq!(variants.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_overlap_keeps_corrections_in_both_directions() {
+        let positive = "Use cargo nextest for the focused Rust test suite.";
+        let negative = "Do not use cargo nextest for the focused Rust test suite.";
+        let duplicates = |candidate: &str, note: &str| {
+            let candidate =
+                candidate_from_text(candidate, "turn", "session", "digest", false).unwrap();
+            candidate_duplicates_text(&candidate, note)
+        };
+        assert_eq!(
+            [
+                duplicates(negative, positive),
+                duplicates(positive, negative)
+            ],
+            [false, false]
+        );
+        assert!(duplicates(positive, &positive.to_ascii_uppercase()));
+        assert!(duplicates(
+            positive,
+            "Today's instruction: Use cargo nextest for the focused Rust test suite."
+        ));
+        assert!(duplicates(
+            negative,
+            "Do not ever use cargo nextest for the focused Rust test suite."
+        ));
+    }
+
+    #[test]
+    fn duplicate_overlap_recognizes_negation_words_and_contractions() {
+        let positive = "Run the focused Rust test suite using cargo nextest.";
+        let candidate = candidate_from_text(positive, "turn", "session", "digest", false).unwrap();
+        for negation in [
+            "not",
+            "NO",
+            "never",
+            "don't",
+            "don’t",
+            "dont",
+            "doesn't",
+            "doesn’t",
+            "doesnt",
+            "cannot",
+            "can't",
+            "can’t",
+            "cant",
+            "without",
+        ] {
+            let note = format!("{negation} {positive}");
+            assert!(!candidate_duplicates_text(&candidate, &note), "{note}");
+        }
     }
 }

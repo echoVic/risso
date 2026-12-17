@@ -2481,6 +2481,7 @@ fn mock_run_config(cwd: &std::path::Path) -> RunConfig {
         desktop_notifications: false,
         terminal_notifications: false,
         auto_memory: false,
+        agent_memory: false,
     }
 }
 

@@ -1024,6 +1024,27 @@
       "windows-test-portability"
     ],
     [
+      "agent-memory-import-dangling-link-fixture",
+      "crates/orca-runtime/src/memory/agent_import.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
+      "agent-memory-unreadable-index-fixture",
+      "crates/orca-runtime/src/memory.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
+      "agent-memory-unreadable-entry-fixture",
+      "crates/orca-runtime/src/runtime_surface/host.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
       "bwrap-sandbox-test-symlink",
       "crates/orca-tools/src/sandbox/bwrap.rs",
       "unix_std_api",

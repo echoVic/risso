@@ -2400,7 +2400,7 @@ impl WorkflowRunner {
         let event_buffer = SharedEventBuffer::default();
         let mut sink = EventSink::new(event_buffer.clone(), OutputFormat::Jsonl);
         let instructions = instructions::load_for_cwd_or_default(cwd);
-        let memory = memory::load_for_cwd(cwd);
+        let memory = memory::load_for_cwd(cwd, self.config.agent_memory);
         let hooks = HookRunner::new_with_capabilities(
             self.config.hooks.clone(),
             orca_core::capability::CapabilitySet::for_approval_mode(self.config.approval_mode),
@@ -4184,6 +4184,13 @@ mod tests {
     fn workflow_child_agent_call_uses_injected_child_executor() {
         let temp = tempdir().unwrap();
         let mut config = test_run_config();
+        let home = tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        memory::agent::AgentMemory::open_default()
+            .unwrap()
+            .remember("Workflow memory", None)
+            .unwrap();
+        config.agent_memory = true;
         config.cwd = Some(temp.path().to_path_buf());
         let runner = WorkflowRunner::new(
             config,
@@ -4192,36 +4199,37 @@ mod tests {
         )
         .with_child_executor(fake_workflow_child_executor);
         let workflow_ipc = WorkflowIpcContext::new();
-        let policy = WorkflowAgentExecutionPolicy {
-            max_agent_retries: 1,
-            max_agent_tokens: None,
-            allowed_tools: Some(vec!["bash".to_string()]),
-            tool_policy_label: Some("test-policy".to_string()),
-        };
-        let call = AgentCall {
-            call_id: "call-1".to_string(),
-            call_path: "agent-a".to_string(),
-            phase: Some("phase-a".to_string()),
-            prompt: "inspect injected runner".to_string(),
-            opts: serde_json::json!({}),
-        };
         let cancel = CancelToken::new();
+        for (call_id, tool) in [("call-1", "read_file"), ("call-2", "memory_read")] {
+            let policy = WorkflowAgentExecutionPolicy {
+                max_agent_retries: 1,
+                max_agent_tokens: None,
+                allowed_tools: Some(vec![tool.to_owned()]),
+                tool_policy_label: Some("test-policy".to_string()),
+            };
+            let call = AgentCall {
+                call_id: call_id.to_string(),
+                call_path: "agent-a".to_string(),
+                phase: Some("phase-a".to_string()),
+                prompt: tool.to_owned(),
+                opts: serde_json::json!({}),
+            };
+            let output = runner
+                .run_child_agent_call(
+                    "workflow-test",
+                    &call,
+                    &workflow_ipc,
+                    &policy,
+                    &cancel,
+                    None,
+                    None,
+                )
+                .expect("injected child executor should satisfy workflow agent call");
 
-        let output = runner
-            .run_child_agent_call(
-                "workflow-test",
-                &call,
-                &workflow_ipc,
-                &policy,
-                &cancel,
-                None,
-                None,
-            )
-            .expect("injected child executor should satisfy workflow agent call");
-
-        assert!(output.message.starts_with("injected workflow child result"));
-        assert!(output.message.contains("[agent_continuation]"));
-        assert!(!output.continuation.continuation_id.is_empty());
+            assert!(output.message.starts_with("injected workflow child result"));
+            assert!(output.message.contains("[agent_continuation]"));
+            assert!(!output.continuation.continuation_id.is_empty());
+        }
     }
 
     #[test]
@@ -4883,15 +4891,34 @@ mod tests {
     }
 
     fn fake_workflow_child_executor(
-        _config: &RunConfig,
+        config: &RunConfig,
         request: &ChildAgentRequest,
-        _runtime: &mut ChildAgentRuntime<'_, SharedEventBuffer>,
+        runtime: &mut ChildAgentRuntime<'_, SharedEventBuffer>,
         _cost_tracker: &mut CostTracker,
     ) -> io::Result<ChildAgentResult> {
-        assert_eq!(request.prompt, "inspect injected runner");
+        let setup = crate::child_agent_loop_setup::try_prepare_child_agent_conversation(
+            config,
+            request,
+            runtime.cwd,
+            runtime.instructions,
+            runtime.memory,
+        )
+        .unwrap();
+        let system = setup.conversation.messages[0].content_str().unwrap();
+        if request.prompt == "memory_read" {
+            assert!(
+                system.contains("<memory>\nThese are your memories from earlier conversations:")
+            );
+            assert!(system.contains(" (user, by person): Workflow memory\n</memory>"));
+        } else {
+            assert!(
+                !system.contains("<memory>"),
+                "read_file-only child received memory"
+            );
+        }
         assert_eq!(
-            request.allowed_tools.as_ref().map(|tools| tools.as_slice()),
-            Some(vec!["bash".to_string()].as_slice())
+            request.allowed_tools.as_deref(),
+            Some(std::slice::from_ref(&request.prompt))
         );
         assert_eq!(request.tool_policy_label.as_deref(), Some("test-policy"));
         assert!(request.workflow_ipc.is_some());
@@ -5005,6 +5032,7 @@ mod tests {
             desktop_notifications: false,
             terminal_notifications: false,
             auto_memory: false,
+            agent_memory: false,
         }
     }
 }

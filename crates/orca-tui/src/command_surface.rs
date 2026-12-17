@@ -16,12 +16,13 @@ pub(crate) enum SurfaceKind {
     GoalsWorkflows,
     Help,
     Schedule,
+    Memory,
     WorkLocation,
 }
 
 impl SurfaceKind {
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Sessions,
         Self::ModelMode,
         Self::Mcp,
@@ -31,6 +32,7 @@ impl SurfaceKind {
         Self::GoalsWorkflows,
         Self::Help,
         Self::Schedule,
+        Self::Memory,
         Self::WorkLocation,
     ];
 
@@ -44,6 +46,7 @@ impl SurfaceKind {
             Self::Rewind => "Rewind",
             Self::GoalsWorkflows => "Goals & workflows",
             Self::Help => "Help",
+            Self::Memory => "Memory",
             Self::Schedule => "Schedule",
             Self::WorkLocation => "Work location",
         }
@@ -98,6 +101,7 @@ impl CommandSurface {
 
 pub(crate) enum SurfaceData {
     Help,
+    Memory(crate::surfaces::memory::MemorySurface),
     Schedule(crate::surfaces::schedule::ScheduleList),
     ScheduleRuns(crate::surfaces::schedule::RunsPage),
     GoalsWorkflows(crate::surfaces::goals_workflows::GoalsWorkflowsState),
@@ -238,6 +242,7 @@ pub(crate) fn single_line(text: &str) -> String {
 pub(crate) enum ConfirmAction {
     GitPush(crate::console::review::PushConfirmation),
     Dispatch(Box<UserAction>),
+    DeleteMemory(String),
     RemoveMcp {
         dir: std::path::PathBuf,
         name: String,

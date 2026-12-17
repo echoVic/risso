@@ -589,8 +589,21 @@ pub fn tool_registry_for_session(
     apply_patch: bool,
     alarms: orca_core::config::AlarmsConfig,
 ) -> ToolRegistry {
+    tool_registry_with_memory(mcp_registry, external_tools, apply_patch, alarms, true)
+}
+
+pub fn tool_registry_with_memory(
+    mcp_registry: Option<&McpRegistry>,
+    external_tools: &[ExternalToolConfig],
+    apply_patch: bool,
+    alarms: orca_core::config::AlarmsConfig,
+    agent_memory: bool,
+) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
     register_builtin_tools(&mut registry, apply_patch);
+    if agent_memory {
+        register_memory_tools(&mut registry);
+    }
     if alarms.interactive {
         let mut spec = conservative_builtin_spec(
             "alarm",
@@ -692,6 +705,35 @@ pub fn tool_registry_for_session(
         }
     }
     registry
+}
+
+fn register_memory_tools(registry: &mut ToolRegistry) {
+    let read = safe_local_read_builtin_spec(
+        "memory_read",
+        r#"Read your memory. names (1 to 10) returns those entries in full, from any project. query searches the name, description and body of every entry, ignoring case, and lists up to 20 matches with their type and project. Give exactly one of names or query. Use it when an entry in the <memory> index bears on the task."#,
+        json!({"type":"object","properties":{
+            "names":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":10},
+            "query":{"type":"string","minLength":1}},"additionalProperties":false}),
+        CapabilitySet::new(vec![ToolCapability::Memory]),
+        ToolExposure::Direct,
+        RendererHint::State,
+        true,
+    );
+    registry.register(BuiltinTool::new(read, BuiltinExecutor::Memory));
+    let write = conservative_builtin_spec(
+        "memory_write",
+        r#"Keep your own memory across conversations by creating, updating or deleting one entry. Remember what will help in later conversations: the person's preferences (type user), guidance they gave on how to work (feedback), project decisions that the code and history do not show (project), and stable outside references (reference). Save without being asked, as soon as you learn it: when the person corrects you or confirms an approach that was not obvious, or when you spent effort finding something a later conversation would otherwise look for again, such as where code moved or which approach was dropped. Do not save what the repository or its history records, the state of the current task, or secrets. Before creating, search with memory_read for an entry that already covers it and update that instead; when an entry turns out wrong, correct or delete it. name uses lowercase letters, digits and hyphens. project "current" keeps the entry to this project; "none" makes it general. create and update need description (one line, at most 120 characters), type, project and body (at most 4 KiB); update replaces the whole entry. update and delete need the entry read with memory_read or written in this conversation; if it changed since, read it again. Memory changes nothing in the workspace and needs no approval, so use this tool in every mode, plan mode included. The person sees every change and can edit or delete entries with /memory. After a change, say in one short sentence of your reply what you remembered and how it helps next time."#,
+        json!({"type":"object","properties":{
+            "action":{"type":"string","enum":["create","update","delete"]},"name":{"type":"string"},
+            "description":{"type":"string"},"type":{"type":"string","enum":["user","feedback","project","reference"]},
+            "project":{"type":"string","enum":["current","none"]},"body":{"type":"string"}},
+            "required":["action","name"],"additionalProperties":false}),
+        CapabilitySet::new(vec![ToolCapability::Memory]),
+        ToolExposure::Direct,
+        RendererHint::State,
+        false,
+    );
+    registry.register(BuiltinTool::new(write, BuiltinExecutor::Memory));
 }
 
 fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
@@ -2425,6 +2467,11 @@ impl Tool for BuiltinTool {
                 "Recurring tasks are available only in the main conversation of the terminal UI.",
                 None,
             ),
+            BuiltinExecutor::Memory => ToolResult::failed(
+                request,
+                format!("unknown tool: {}", request.name.as_str()),
+                None,
+            ),
             BuiltinExecutor::Alarm => ToolResult::failed(
                 request,
                 "Alarms are available only in the main conversation of the terminal UI.",
@@ -2495,6 +2542,7 @@ impl Tool for BuiltinTool {
 
 #[derive(Clone, Copy)]
 enum BuiltinExecutor {
+    Memory,
     Computer,
     Alarm,
     Schedule,
@@ -2910,7 +2958,10 @@ struct ExternalTool {
 impl ExternalTool {
     fn new(tool: ExternalToolConfig) -> Self {
         let spec = ToolSpec {
-            name: ToolName::plain(&tool.name),
+            name: match tool.name.as_str() {
+                "memory_read" | "memory_write" => ToolName::External(tool.name.clone()),
+                _ => ToolName::plain(&tool.name),
+            },
             aliases: Vec::new(),
             description: tool.description.clone(),
             input_schema: tool.parameters_schema(),

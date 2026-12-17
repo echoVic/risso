@@ -179,7 +179,9 @@ fn build_agent_system_prompt_with_goal_and_tools(
     allowed_tools: Option<&[String]>,
 ) -> SystemPrompt {
     let mut prompt = build_system_prompt_sections(cwd, allowed_tools);
-    if let Some(block) = memory.and_then(MemoryBlock::to_system_prompt_block) {
+    if crate::memory::can_read(allowed_tools)
+        && let Some(block) = memory.and_then(MemoryBlock::to_system_prompt_block)
+    {
         prompt.push("memory", format!("\n\n{block}"));
     }
     if let Some(instructions) = instructions

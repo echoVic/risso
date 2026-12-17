@@ -683,6 +683,7 @@ fn test_config(history_mode: HistoryMode) -> RunConfig {
         desktop_notifications: false,
         terminal_notifications: false,
         auto_memory: false,
+        agent_memory: false,
     }
 }
 
@@ -935,6 +936,7 @@ fn startup_configures_exact_workspace_before_replay_without_starting_runtime() {
         output: None,
         diff: Some("--- a/src/item.py\n+++ b/src/item.py\n@@ -1 +1 @@\n-old\n+new\n".to_string()),
         kind: None,
+        memory_heading: None,
         expanded: false,
     };
 
@@ -6134,7 +6136,7 @@ fn remember_slash_command_dispatches_scope_without_writing_memory() {
             }) if note == "prefer runtime ownership"
         ));
         assert!(
-            orca_runtime::memory::load_for_cwd(home).is_empty(),
+            orca_runtime::memory::load_for_cwd(home, true).is_empty(),
             "the renderer-side slash action must not persist memory"
         );
     });

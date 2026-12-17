@@ -421,7 +421,7 @@ pub(crate) fn recover_queued_subagent_launches(
             continue;
         }
         let instructions = crate::instructions::load_for_cwd_or_default(&intent.cwd);
-        let memory = crate::memory::load_for_cwd(&intent.cwd);
+        let memory = crate::memory::load_for_cwd(&intent.cwd, config.agent_memory);
         let invocation = RuntimeSubagentInvocation::snapshot(
             intent.tool_request,
             intent.request,

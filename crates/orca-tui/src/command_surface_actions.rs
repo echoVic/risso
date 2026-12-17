@@ -34,7 +34,11 @@ pub(crate) fn handle_command_surface_key(
     let previous_tab = surface.tab;
     let previous_id = scrolled_item_id(state, &surface, width);
     let command = if key.code == KeyCode::Esc {
-        if surfaces::schedule::back_to_tasks(state, &mut surface) {
+        if surface.kind == crate::command_surface::SurfaceKind::Memory && surface.detail_open {
+            surface.detail_open = false;
+            surface.detail_scroll = 0;
+            None
+        } else if surfaces::schedule::back_to_tasks(state, &mut surface) {
             None
         } else if matches!(
             surface.kind,
@@ -172,6 +176,33 @@ fn handle_list_key(
         (KeyCode::End, _) => Some(isize::MAX),
         _ => None,
     };
+    if surface.kind == crate::command_surface::SurfaceKind::Memory {
+        if let Some(step) = step
+            && surface.detail_open
+        {
+            if let Some(geometry) = &state.surface_geometry {
+                let lines = match key.code {
+                    KeyCode::PageUp => -isize::try_from(geometry.detail_page()).unwrap_or(1),
+                    KeyCode::PageDown => isize::try_from(geometry.detail_page()).unwrap_or(1),
+                    _ => step,
+                };
+                scroll_detail(surface, lines, geometry.detail_max_scroll());
+            }
+            return None;
+        }
+        if step.is_none() {
+            return match (key.code, key.modifiers) {
+                (KeyCode::Enter, KeyModifiers::NONE) => Some(SurfaceCommand::Primary),
+                (KeyCode::Char('o'), KeyModifiers::NONE)
+                    if key.kind == crossterm::event::KeyEventKind::Press =>
+                {
+                    Some(SurfaceCommand::Edit)
+                }
+                (KeyCode::Char('d'), KeyModifiers::CONTROL) => Some(SurfaceCommand::Shortcut('d')),
+                _ => None,
+            };
+        }
+    }
     if let Some(step) = step {
         let _ = navigate(state, surface, width, step);
         return None;
@@ -363,7 +394,8 @@ pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
             }
         } else if !matches!(
             surface.data,
-            crate::command_surface::SurfaceData::ScheduleRuns(_)
+            crate::command_surface::SurfaceData::Memory(_)
+                | crate::command_surface::SurfaceData::ScheduleRuns(_)
         ) {
             surface.insert_query(&pasted);
             surfaces::sessions::reload(&mut surface);
@@ -375,11 +407,21 @@ pub(crate) fn paste_into_command_surface(state: &mut AppState, pasted: &str) {
     }
 }
 
+fn scroll_detail(surface: &mut CommandSurface, lines: isize, max: u16) {
+    surface.detail_scroll = usize::from(surface.detail_scroll)
+        .saturating_add_signed(lines)
+        .min(usize::from(max)) as u16;
+}
+
 pub(crate) fn scroll_command_surface(state: &mut AppState, step: isize) {
     if let Some(mut surface) = state.command_surface.take() {
         let width = surface.input_width(state);
         let view = surfaces::view(state, &surface, width);
-        if surface.form.is_none()
+        if surface.kind == crate::command_surface::SurfaceKind::Memory && surface.detail_open {
+            if let Some(geometry) = &state.surface_geometry {
+                scroll_detail(&mut surface, step, geometry.detail_max_scroll());
+            }
+        } else if surface.form.is_none()
             && !preview_replaces_list(width, state.external_surface_detail(), &view, &surface)
         {
             let previous_id = view
@@ -414,10 +456,7 @@ pub(crate) fn scroll_external_detail(
         return false;
     };
     if let Some(surface) = state.command_surface.as_mut() {
-        surface.detail_scroll = surface
-            .detail_scroll
-            .saturating_add_signed(lines.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16)
-            .min(geometry.detail_max_scroll());
+        scroll_detail(surface, lines as isize, geometry.detail_max_scroll());
     }
     true
 }
@@ -501,6 +540,9 @@ pub(crate) fn handle_confirm_key(
                     }
                     ConfirmAction::RemoveMcp { dir, name } => {
                         surfaces::mcp::remove_confirmed(state, &dir, &name)
+                    }
+                    ConfirmAction::DeleteMemory(name) => {
+                        surfaces::memory::delete_confirmed(state, &name)
                     }
                     ConfirmAction::RemoveWorktree { name } => {
                         surfaces::work_location::remove_confirmed(state, &name)

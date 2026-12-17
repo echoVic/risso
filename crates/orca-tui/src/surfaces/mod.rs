@@ -1,6 +1,7 @@
 pub(crate) mod goals_workflows;
 pub(crate) mod help;
 pub(crate) mod mcp;
+pub(crate) mod memory;
 pub(crate) mod model_mode;
 pub(crate) mod rewind;
 pub(crate) mod schedule;
@@ -18,6 +19,7 @@ pub(crate) enum SurfaceCommand {
     Primary,
     Shortcut(char),
     SubmitForm,
+    Edit,
 }
 
 pub(crate) fn shortcuts(kind: SurfaceKind) -> &'static [(char, &'static str)] {
@@ -30,6 +32,7 @@ pub(crate) fn shortcuts(kind: SurfaceKind) -> &'static [(char, &'static str)] {
         SurfaceKind::GoalsWorkflows => goals_workflows::SHORTCUTS,
         SurfaceKind::Rewind => rewind::SHORTCUTS,
         SurfaceKind::Help => help::SHORTCUTS,
+        SurfaceKind::Memory => &[('d', "delete")],
         SurfaceKind::Schedule => schedule::SHORTCUTS,
         SurfaceKind::WorkLocation => work_location::SHORTCUTS,
     }
@@ -46,6 +49,7 @@ pub(crate) fn view_with_theme(
     theme: Option<&crate::theme::Theme>,
 ) -> SurfaceView {
     let mut view = match &surface.data {
+        SurfaceData::Memory(data) => return memory::view(surface, data),
         SurfaceData::ModelMode(data) => model_mode::view(surface, data),
         SurfaceData::UsageStatus(data) => usage_status::view(state, surface, data),
         SurfaceData::Skills(data) => skills::view(surface, data),
@@ -152,6 +156,7 @@ pub(crate) fn on_command(
         return SurfaceOutcome::Stay;
     }
     match &surface.data {
+        SurfaceData::Memory(_) => memory::on_command(state, surface, command),
         SurfaceData::ModelMode(_) => model_mode::on_command(state, surface, command),
         SurfaceData::UsageStatus(data) => usage_status::on_command(state, surface, data, command),
         SurfaceData::Skills(data) => skills::on_command(state, surface, data, command),

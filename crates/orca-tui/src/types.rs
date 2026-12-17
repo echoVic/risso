@@ -556,6 +556,11 @@ impl MentionPopupState {
     }
 }
 
+pub(crate) enum EditorOrigin {
+    Review,
+    Memory(String),
+}
+
 pub struct AppState {
     pub(crate) conversation_target: ConversationTarget,
     pub(crate) transcript: TranscriptState,
@@ -631,7 +636,7 @@ pub struct AppState {
     pub(crate) conversation_drafts:
         std::collections::HashMap<String, crate::queued_input::QueuedComposerState>,
     pub(crate) review_comment_waits_for_enter: bool,
-    pub(crate) review_editor: Option<crate::console::review::EditorCommand>,
+    pub(crate) review_editor: Option<(crate::console::review::EditorCommand, EditorOrigin)>,
     pub(crate) review_write: Option<crate::console::review::PendingWrite>,
     pub(crate) confirm: Option<ConfirmRequest>,
     pub(crate) confirm_visible: bool,

@@ -2302,6 +2302,7 @@ mod tests {
             output: None,
             diff: None,
             kind: None,
+            memory_heading: None,
             expanded: false,
         }];
         let revisions = vec![1];
@@ -2364,6 +2365,7 @@ mod tests {
             output: None,
             diff: None,
             kind: None,
+            memory_heading: None,
             expanded: false,
         };
         let chunk = |text: &str| ChatMessage::AssistantChunk {
@@ -2432,6 +2434,7 @@ mod tests {
                 output: None,
                 diff: None,
                 kind: None,
+                memory_heading: None,
                 expanded: false,
             },
             ChatMessage::AssistantChunk {
@@ -2724,6 +2727,7 @@ mod tests {
             output: None,
             diff: None,
             kind: None,
+            memory_heading: None,
             expanded: false,
         }];
         let revisions = vec![1];
@@ -3045,6 +3049,7 @@ mod tests {
             output: None,
             diff: None,
             kind: None,
+            memory_heading: None,
             expanded: false,
         }];
         let revisions = vec![1];
@@ -3441,6 +3446,7 @@ mod tests {
             output: None,
             diff: None,
             kind: None,
+            memory_heading: None,
             expanded: false,
         };
         let messages = vec![

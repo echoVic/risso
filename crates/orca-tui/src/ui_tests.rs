@@ -418,6 +418,7 @@ fn refined_tool_message() -> ChatMessage {
         output: None,
         diff: Some(REFINED_TOOL_DIFF.to_string()),
         kind: None,
+        memory_heading: None,
         expanded: false,
     }
 }
@@ -1646,6 +1647,7 @@ fn an_assistant_reply_after_a_tool_call_opens_with_a_bullet() {
         output: None,
         diff: None,
         kind: None,
+        memory_heading: None,
         expanded: false,
     };
     let reply = ChatMessage::Assistant("done".to_string());
@@ -2376,6 +2378,7 @@ fn tool_call(
         output: output.map(str::to_string),
         diff: None,
         kind: None,
+        memory_heading: None,
         expanded,
     }
 }
@@ -2823,6 +2826,7 @@ fn edit_tool_rows_carry_a_diff_summary() {
         output: None,
         diff: Some(diff.into()),
         kind: None,
+        memory_heading: None,
         expanded: false,
     };
     let text = message_text(None, &message);
@@ -2859,6 +2863,7 @@ fn apply_patch_renders_the_diff_and_status_of_a_partial_result() {
             .as_ref()
             .map(|preview| preview.display_text()),
         kind: None,
+        memory_heading: None,
         expanded: true,
     };
     let text = message_text(None, &message).join("\n");
@@ -2930,6 +2935,7 @@ fn assistant_message_gets_a_gutter_and_indented_continuation() {
             output: None,
             diff: None,
             kind: None,
+            memory_heading: None,
             expanded: false,
         }),
         &message,
@@ -3806,6 +3812,7 @@ fn terminal_tool_rows_render_interrupted_and_state_unknown_labels() {
             output: Some("turn interrupted".to_string()),
             diff: None,
             kind: Some("cancelled".to_string()),
+            memory_heading: None,
             expanded: false,
         },
         ChatMessage::ToolCall {
@@ -3816,6 +3823,7 @@ fn terminal_tool_rows_render_interrupted_and_state_unknown_labels() {
             output: Some("inspect external state".to_string()),
             diff: None,
             kind: Some("indeterminate".to_string()),
+            memory_heading: None,
             expanded: false,
         },
     ];
@@ -4725,6 +4733,7 @@ fn cached_frames_do_not_scan_offscreen_tool_outputs_for_image_markers() {
         output: Some(format!("{}[1 image attached]", "element\n".repeat(256))),
         diff: None,
         kind: None,
+        memory_heading: None,
         expanded: false,
     };
     let mut state = test_state();
@@ -4913,6 +4922,7 @@ fn completed_turn_auto_scrolls_markdown_table_tail_above_composer() {
             output: None,
             diff: Some(diff.clone()),
             kind: None,
+            memory_heading: None,
             expanded: false,
         });
         state.transcript.messages.push(ChatMessage::Reasoning {
@@ -5998,6 +6008,7 @@ fn long_plan_steps_and_tool_targets_stay_on_single_rows() {
         output: None,
         diff: None,
         kind: Some("success".to_string()),
+        memory_heading: None,
         expanded: false,
     };
     let rendered = build_lines_for_messages(&[tool], &theme, 40, 0, false);
@@ -6007,6 +6018,82 @@ fn long_plan_steps_and_tool_targets_stay_on_single_rows() {
     assert!(rendered[0].to_string().contains('…'));
     assert!(rendered[0].to_string().starts_with("    ✓ "));
     assert!(!rendered[0].to_string().contains("(completed)"));
+}
+
+fn rendered_memory_heading(
+    tool: &str,
+    args: serde_json::Value,
+    status: &str,
+    width: usize,
+) -> String {
+    let theme = Theme::named(ThemeName::Dark);
+    let row = ChatMessage::ToolCall {
+        id: "call-1".into(),
+        name: tool.into(),
+        target: None,
+        memory_heading: orca_core::memory_display::memory_row(
+            tool,
+            &args.to_string(),
+            status == "completed",
+        ),
+        status: status.into(),
+        output: None,
+        diff: None,
+        kind: None,
+        expanded: false,
+    };
+    let lines = build_lines_for_message(&row, &theme, width, 0, false, None);
+    let [line] = lines.as_slice() else {
+        panic!("expected one row: {lines:?}");
+    };
+    assert!(
+        line.width() <= width,
+        "{} columns used at width {width}",
+        line.width()
+    );
+    line.to_string()
+}
+
+#[test]
+fn memory_write_heading_fits_the_description_before_shortening_the_name() {
+    let name = "a".repeat(64);
+    let args =
+        serde_json::json!({"action": "create", "name": name, "description": "汉".repeat(120)});
+    for (width, expected) in [
+        (
+            120,
+            format!("    ✓ Remembered {name} · {}…", "汉".repeat(17)),
+        ),
+        (86, format!("    ✓ Remembered {name}")),
+        (81, format!("    ✓ Remembered {name}")),
+        (60, format!("    ✓ Remembered {}…", "a".repeat(42))),
+    ] {
+        assert_eq!(
+            rendered_memory_heading("memory_write", args.clone(), "completed", width),
+            expected
+        );
+    }
+    let delete = serde_json::json!({"action": "delete", "name": name});
+    assert_eq!(
+        rendered_memory_heading("memory_write", delete, "completed", 60),
+        format!("    ✓ Forgot {}…", "a".repeat(46))
+    );
+}
+
+#[test]
+fn memory_read_heading_fits_the_names_or_query_and_status_on_one_line() {
+    let names = serde_json::json!({"names": ["release", "a".repeat(64)]});
+    assert_eq!(
+        rendered_memory_heading("memory_read", names, "completed", 60),
+        format!("    ✓ Read memory release, {}…", "a".repeat(32))
+    );
+    let query = serde_json::json!({"query": format!("CI · {}", "汉".repeat(40))});
+    let text = rendered_memory_heading("memory_read", query, "failed", 60);
+    assert!(
+        text.starts_with(r#"    ✗ Searched memory "CI · 汉"#),
+        "{text}"
+    );
+    assert!(text.contains('…') && text.ends_with(" · failed"), "{text}");
 }
 
 #[test]
@@ -6023,6 +6110,7 @@ fn running_activity_line_names_the_current_tool_and_how_to_interrupt() {
         output: None,
         diff: None,
         kind: None,
+        memory_heading: None,
         expanded: false,
     });
     let text = activity_line(&state, &Theme::named(ThemeName::Dark)).expect("activity");
@@ -6100,6 +6188,7 @@ fn running_activity_line_for_computer_names_the_app() {
         output: None,
         diff: None,
         kind: None,
+        memory_heading: None,
         expanded: false,
     });
     assert_eq!(
@@ -6178,6 +6267,7 @@ fn the_status_line_says_connecting_while_servers_start() {
         output: Some("found".to_string()),
         diff: None,
         kind: None,
+        memory_heading: None,
         expanded: false,
     });
     assert_eq!(
@@ -9881,6 +9971,7 @@ fn completed_turn_keeps_tail_marker_visible_after_large_diff() {
         output: Some("wrote report".to_string()),
         diff: Some(diff),
         kind: Some("success".to_string()),
+        memory_heading: None,
         expanded: false,
     });
     let mut answer = String::new();
@@ -9966,6 +10057,7 @@ fn completed_table_tail_state() -> AppState {
         output: Some("wrote report".to_string()),
         diff: Some(diff),
         kind: Some("success".to_string()),
+        memory_heading: None,
         expanded: false,
     });
     let mut answer = String::new();

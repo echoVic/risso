@@ -1,26 +1,169 @@
 # Memory
 
-Risso has two local memory paths with different ownership:
+Risso keeps two kinds of local memory, with different owners:
 
-- `/remember ...` writes an explicit user fact. `/remember project: ...` writes
-  an explicit project fact. These Markdown files are loaded with bounded size at
-  session startup.
-- Automatic memory extracts a small set of durable project facts after a
+- **Agent memory** is what the agent keeps for itself. It writes entries with
+  the `memory_write` tool as it works, without being asked and without an
+  approval; you add entries with `/remember` and look after them with
+  `/memory`. Every conversation starts with an index of the entries that apply
+  to it.
+- **Automatic memory** extracts a small set of durable project facts after a
   successful recorded root turn. Later turns retrieve only candidates relevant
   to the new prompt.
 
-Automatic memory is enabled by default. Disable it in user or trusted-project
+Both are on by default. Each has its own switch in user or trusted-project
 `config.toml`:
 
 ```toml
-auto_memory = false
+agent_memory = false  # no index and no memory tools in new conversations
+auto_memory = false   # no automatic capture or recall
 ```
 
-Disabling automatic memory stops its worker, capture, and recall for newly
-started sessions. It does not delete existing files and does not disable manual
-`/remember` facts.
+Neither switch deletes anything, and each leaves the other kind alone.
 
-## What Is Captured
+## Agent Memory
+
+### What a Conversation Sees
+
+When a conversation starts, Risso lists the entries that apply to it in the
+system prompt: the general entries and those of the conversation's project,
+most recently updated first, one line each:
+
+```text
+- release-process (feedback, this project): Release only after main CI is green on the tagged commit
+- reply-in-chinese (user, by person): Reply in Chinese
+```
+
+The index holds at most 12 KiB; what does not fit is counted in one line that
+points to `memory_read`. It is built once per conversation so the provider's
+prompt cache holds; the agent learns of its own writes from their results. The
+prompt tells the agent that entries are claims from the past, to be checked
+against the repository and the current state before it relies on them.
+
+Every conversation reads: the main conversation, child agents, recurring-task
+runs, workflows, `risso exec` and ACP. A child agent or workflow step whose
+allowed tools leave out `memory_read` gets no index, except a child started with
+`"context": "fork"`: it keeps the parent's system prompt, index included, as it
+keeps the parent's tool list, and a `memory_read` call its role does not allow is
+refused. If the entries cannot be
+listed, the conversation starts without the index; old notes that could not be
+imported still go into the prompt as described under The Old Notes.
+`memory_read` returns up to ten entries
+in full by name, from any project, or searches the name, description and body
+of every entry and lists up to twenty matches. One call returns at most 32 KiB.
+
+### How the Agent Writes
+
+Only the main conversation of the terminal UI writes, with `memory_write`:
+create, update or delete one entry. Child agents, recurring-task runs,
+workflows, `exec` and ACP only read. The tool needs no approval in any mode,
+plan mode included, because it changes nothing in the workspace. Each
+successful write shows one row in the conversation, live and when the
+conversation is reopened:
+
+```text
+Remembered release-process · Release only after main CI is green on the tagged commit
+Updated reply-in-chinese · Reply in Chinese; code comments in English
+Forgot old-deploy-host
+```
+
+The tool's description tells the agent what to keep: your preferences
+(`user`), guidance you gave on how to work (`feedback`), project decisions that
+the code and history do not show (`project`), and stable outside references
+(`reference`). It saves without being asked when you correct it or confirm an
+approach that was not obvious, or when it spent effort finding something a
+later conversation would otherwise look for again, and says in one sentence of
+its reply what it remembered. It does not save what the repository records, the
+state of the current task, or secrets; text that looks like a secret is
+refused.
+
+An update or a delete needs the entry to have been read or written in the same
+conversation, unchanged since. If you edited the entry in the meantime, the
+agent's write fails and it reads the entry again first, so it never replaces
+text it has not seen. An entry longer than one `memory_read` call can return,
+which only a hand edit or an import can make, cannot be changed by the agent: it
+says so and leaves the entry to you on `/memory`.
+
+### `/remember` and `/memory`
+
+`/remember <text>` writes a general `user` entry at once, without a turn;
+`/remember project: <text>` writes a `project` entry for the current project.
+Both are marked `author: person`. The name is `note-` and eight hexadecimal
+digits of the text's SHA-256, and the description is the text's first non-empty
+line. The same text again, general or for the same project, changes nothing
+and says it is already remembered. When the name is taken by a different text,
+or by the same text kept for another project, the name gets `-2`, `-3` and so
+on.
+
+`/memory` lists the entries in three groups: this project, general, and other
+projects. Enter shows an entry in full, `o` opens its file in `$VISUAL` or
+`$EDITOR` and reads it again when the editor exits (closing it if you deleted
+the file), and `Ctrl+D` deletes it
+after a confirmation. An entry the editor left malformed stays as you left it,
+and the page says why. Notes from the old files that could not be imported are
+listed first.
+
+With `agent_memory = false`, `/remember` and `/memory` keep working. `/remember`
+pins the note in the current conversation and says that new conversations will
+only see the entry once agent memory is on.
+
+### Entries
+
+Each entry is one Markdown file with front matter:
+
+```markdown
+---
+name: release-process
+description: Release only after main CI is green on the tagged commit
+type: feedback
+project: git-origin:github.com/echovic/risso
+author: agent
+created: 2026-12-16T10:02:00+08:00
+updated: 2026-12-16T10:02:00+08:00
+---
+Push main, wait for Linux and Windows CI on that commit, then push an
+annotated tag.
+```
+
+`name` is lowercase letters, digits and hyphens, at most 64 characters, and is
+also the file name. `description` is one line of at most 120 characters.
+`project` is absent for a general entry; otherwise it is the project identity
+described under Storage, so clones and worktrees of one repository share the
+entry. `author` is `agent` or `person`. A body written by the tool or by
+`/remember` is at most 4 KiB, and an agent keeps at most 200 entries.
+
+A file you edit by hand is read as it is. If its front matter no longer parses,
+lacks a field, has an unknown type, a description that is not one line of at
+most 120 characters or a `name` that differs from the file name, if the file
+name is not a valid entry name, or if the file is larger than 64 KiB or cannot
+be read, the entry is broken: it leaves the index and search, the tool refuses
+to change it, and `/memory` shows the reason until you fix or delete it. The
+other entries are not affected.
+
+### The Old Notes
+
+Before this version, `/remember` appended lines to `user.md` and to each
+project's `memory.md`, and those files went into the prompt (up to 7,500 bytes
+each, keeping the beginning and the end of a longer one). The first
+conversation of this version imports each top-level `- ` item of those files as
+an entry by `person` (a `user` entry, or a `project` entry for the project
+recorded in that directory's `project.json`), with the file's modification time.
+The files are never changed or deleted. `agents/default/agent.json` records how
+much of each file was imported, so lines an older Risso appends later are
+imported too, and a file whose imported part changed is imported again; items
+already imported are not repeated. A conversation that starts while another
+Risso process holds the memory lock does not wait for the import; it starts with
+the entries already there.
+
+A single item refused for its content, such as one that looks like a secret or
+one that would make an entry file larger than 64 KiB, is skipped and listed on `/memory` until it is gone from the file; the rest of the
+file is imported. A file that cannot be imported at all keeps its old place in
+the prompt, with the same 7,500-byte limit as before, and `/memory` says why. With `agent_memory = false`
+nothing from the old files goes into the prompt.
+
+## Automatic Memory
+
+### What Is Captured
 
 Automatic extraction considers only the completed turn's user and assistant
 messages. System context and tool output are excluded. The source is redacted
@@ -47,7 +190,7 @@ A turn is eligible only after all of these are true:
 Failed, cancelled, verifier-failed, history-disabled, subagent, and intermediate
 tool turns do not create automatic candidates.
 
-## Capture and Recovery
+### Capture and Recovery
 
 Eligible turns first create a durable extraction job. The foreground result is
 not coupled to the auxiliary model call. A session-owned worker claims jobs with
@@ -63,8 +206,10 @@ instead of leaving pending work dormant until another session starts. Project
 metadata is re-read after lock acquisition so corruption that appears during
 lock contention is preserved and reported rather than overwritten.
 
-Jobs are idempotent by session, turn, and redacted-source digest. Candidate
-writes deduplicate only normalized exact facts and atomically replace the
+Jobs are idempotent by session, turn, and redacted-source digest. A candidate
+that repeats, or nearly repeats, an agent-memory entry that is general or of
+this project is dropped before the write. Among themselves, candidate writes
+deduplicate only normalized exact facts and atomically replace the
 authoritative ledger under a cross-process lock. Near-duplicate corrections are
 retained with their own provenance instead of being silently discarded. A
 worker must still own an unexpired fenced lease when it publishes candidates;
@@ -82,7 +227,7 @@ suspension keeps the original turn snapshot. After a process restart, exact
 messages are reconstructed from durable transcript records carrying the same
 `turn_id` rather than from the whole session.
 
-## Recall
+### Recall
 
 At the beginning of each new turn, Risso searches normalized candidate tokens
 with the derived SQLite FTS5 index, ordered by BM25 relevance and record time.
@@ -104,11 +249,17 @@ The root is `memory` under the resolved Risso home, typically `~/.risso/memory`.
 
 ```text
 memory/
-├── user.md
+├── user.md                   old /remember notes; read only to import them
+├── agents/
+│   └── default/
+│       ├── agent.json        import progress and skipped notes
+│       ├── .lock
+│       └── entries/
+│           └── <name>.md     one file per agent-memory entry
 └── projects/
     └── <sha256-project-id>/
         ├── project.json
-        ├── memory.md
+        ├── memory.md         old /remember project: notes; read only to import them
         ├── candidates.jsonl
         ├── auto-memory.md
         ├── index.sqlite3
@@ -116,10 +267,11 @@ memory/
             └── <job-id>.json
 ```
 
+- `entries/<name>.md` holds agent memory. Writes take the agent's lock and
+  replace the file atomically.
 - `project.json` identifies the hashed directory with its normalized Git-origin
   or canonical-path identity and last-seen working directory. It is not sent to
   the model.
-- `memory.md` contains explicit project facts from `/remember project:`.
 - `candidates.jsonl` is the authoritative automatic-memory ledger.
 - `auto-memory.md` is a human-readable projection with provenance comments.
 - `index.sqlite3` is a derived FTS5 cache keyed by the candidate-ledger
@@ -127,10 +279,11 @@ memory/
 - `jobs/*.json` stores bounded redacted extraction inputs, lease state, attempts,
   errors, and extractor provenance for crash recovery and audit.
 
-Git clones and worktrees with the same normalized `origin` share project memory.
-Repositories without an origin use their canonical repository root; non-Git
-directories use their canonical path. User info, query parameters, and fragments
-are removed from origin URLs before identity hashing and metadata publication.
+Git clones and worktrees with the same normalized `origin` share a project
+identity, for agent-memory entries and automatic memory alike. Repositories
+without an origin use their canonical repository root; non-Git directories use
+their canonical path. User info, query parameters, and fragments are removed
+from origin URLs before identity hashing and metadata publication.
 
 The candidate ledger retains 128 candidates, its Markdown projection shows the
 newest 64, and the job directory retains the newest 128 committed jobs. At most
@@ -139,21 +292,23 @@ capacity.
 
 ## Inspect or Delete
 
-All files are local and human-inspectable. To find the current project, inspect
-`projects/*/project.json` and match `last_seen_cwd` or `project_identity`.
+All files are local and human-inspectable.
 
-For a safe full project-memory deletion:
+For agent memory, use `/memory`: it shows, opens and deletes entries one at a
+time. You can also edit or delete the files in `agents/default/entries/`
+directly; a file you delete is gone from the next conversation's index. Deleting
+`user.md` or a project's `memory.md` does not remove entries already imported
+from them.
+
+For automatic memory, to find the current project, inspect
+`projects/*/project.json` and match `last_seen_cwd` or `project_identity`. For a
+safe full project-memory deletion:
 
 1. set `auto_memory = false` and exit all Risso processes using the project;
 2. inspect `project.json` to confirm the exact hashed directory;
 3. move that one project directory to Trash or another recoverable location;
 4. restart Risso.
 
-Deleting only `auto-memory.md` or `index.sqlite3` does not clear memory because
-both are derived from `candidates.jsonl`. Deleting only `candidates.jsonl`
-leaves recoverable job evidence and is not a complete reset. Delete `user.md`
-separately only when the intent is to remove explicit user-wide facts.
-
-Risso deliberately does not expose an unversioned `/memory clear` shortcut. The
-runtime's typed memory mutation surface requires revisioned, idempotent deletion
-semantics before destructive clearing can be safely added.
+Deleting only `auto-memory.md` or `index.sqlite3` does not clear automatic
+memory because both are derived from `candidates.jsonl`. Deleting only
+`candidates.jsonl` leaves recoverable job evidence and is not a complete reset.

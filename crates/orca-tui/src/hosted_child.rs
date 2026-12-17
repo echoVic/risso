@@ -1542,6 +1542,7 @@ fn checkpoint_tool(
         output,
         diff: None,
         kind: None,
+        memory_heading: None,
         expanded: false,
     }
 }

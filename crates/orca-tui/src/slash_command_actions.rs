@@ -437,6 +437,7 @@ fn dispatch_slash_command(
             open(state, config, &cwd, WORKFLOWS);
         }
         SlashCommand::SkillList => crate::surfaces::skills::open(state, config),
+        SlashCommand::Memory => crate::surfaces::memory::open(state, &cwd, config.agent_memory),
         SlashCommand::Schedule => {
             crate::surfaces::schedule::open(state);
             crate::surfaces::schedule::request_records(state, action_tx);

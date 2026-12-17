@@ -108,7 +108,9 @@ pub use commit::{
 };
 
 pub(crate) use host::RuntimeSurfaceRecordedThreadLoadError;
-pub use host::RuntimeSurfaceThreadHandle;
+pub use host::{
+    MemoryImportFailure, MemoryPage, MemoryPageEntry, RememberedNote, RuntimeSurfaceThreadHandle,
+};
 
 pub(crate) use hub::{
     AcpCapabilityAttachmentRoute, AcpCapabilityDispatchError, AcpReadTextFileDispatch,

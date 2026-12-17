@@ -199,6 +199,7 @@ pub(crate) const SCHEDULED_RUN_TOOLS: &[&str] = &[
     "git_status",
     "glob",
     "grep",
+    "memory_read",
     "read_file",
     "schedule_notes_write",
     "schedule_nothing_to_report",
@@ -221,11 +222,12 @@ pub(crate) fn provider_config_for_agent_loop(
     session_tools: &crate::extension::ExtensionData,
 ) -> ProviderConfig {
     let shell_readiness = crate::shell_readiness::ShellReadiness::for_config(config);
-    let registry = orca_tools::registry::tool_registry_for_session(
+    let registry = orca_tools::registry::tool_registry_with_memory(
         Some(mcp_registry),
         &config.external_tools,
         config.tools.apply_patch,
         config.alarms,
+        config.agent_memory,
     );
     let scheduled_tools = config.alarms.scheduled_run.then(|| {
         SCHEDULED_RUN_TOOLS
@@ -250,6 +252,13 @@ pub(crate) fn provider_config_for_agent_loop(
             || tool_policy.allowed_tools().is_some()
         {
             tools.retain(|tool| tool.name != "computer");
+        }
+        if !config.alarms.interactive || subagent_depth > 0 || tool_policy.allowed_tools().is_some()
+        {
+            tools.retain(|tool| tool.name != "memory_write");
+        }
+        if !config.agent_memory {
+            tools.retain(|tool| !matches!(tool.name.as_str(), "memory_read" | "memory_write"));
         }
         if config.alarms.interactive
             && (subagent_depth > 0 || tool_policy.allowed_tools().is_some())
@@ -421,11 +430,12 @@ fn child_tool_policy_failure(
     config: &RunConfig,
 ) -> Option<ToolResult> {
     let allowed_tools = allowed_tools?;
-    let registry = orca_tools::registry::tool_registry_for_session(
+    let registry = orca_tools::registry::tool_registry_with_memory(
         Some(mcp_registry),
         &config.external_tools,
         config.tools.apply_patch,
         config.alarms,
+        config.agent_memory,
     );
     let allowed_canonical_names = allowed_tools
         .iter()
@@ -445,6 +455,12 @@ fn child_tool_policy_failure(
         return None;
     }
 
+    if tool_request.name == ToolName::MemoryWrite {
+        return Some(ToolResult::invalid_input(
+            tool_request,
+            crate::memory::agent_tools::MAIN_CONVERSATION_ONLY,
+        ));
+    }
     let label = policy_label.unwrap_or("child agent tool policy");
     Some(ToolResult::invalid_input(
         tool_request,
@@ -458,11 +474,12 @@ pub fn prepare_tool_invocation(
     mcp_registry: &McpRegistry,
     config: &RunConfig,
 ) -> ToolInvocation {
-    let registry = orca_tools::registry::tool_registry_for_session(
+    let registry = orca_tools::registry::tool_registry_with_memory(
         Some(mcp_registry),
         &config.external_tools,
         config.tools.apply_patch,
         config.alarms,
+        config.agent_memory,
     );
     let effective =
         normalize_tool_request(&registry, tool_request).unwrap_or_else(|_| tool_request.clone());
@@ -541,16 +558,23 @@ pub fn validate_tool_invocation(
         });
     }
     validate_shell_readiness(invocation, config)?;
-    let registry = orca_tools::registry::tool_registry_for_session(
+    let registry = orca_tools::registry::tool_registry_with_memory(
         Some(mcp_registry),
         &config.external_tools,
         config.tools.apply_patch,
         config.alarms,
+        config.agent_memory,
     );
     orca_tools::registry::validate_tool_request(&registry, &invocation.effective).map_err(|error| {
         ToolExecutionFailure {
             request: invocation.effective.clone(),
-            message: format!("tool arguments failed schema validation: {error}"),
+            message: if invocation.effective.name == ToolName::MemoryWrite
+                && (error.starts_with("$.type:") || error.starts_with("$.project:"))
+            {
+                crate::memory::agent_tools::WRITE_VALUES.to_owned()
+            } else {
+                format!("tool arguments failed schema validation: {error}")
+            },
         }
     })
 }
@@ -702,6 +726,84 @@ mod tests {
                 .any(|tool| tool.name == "computer"),
             orca_computer_use::apps::host_supported()
         );
+    }
+
+    #[test]
+    fn invalid_memory_values_use_the_memory_write_error_at_admission() {
+        let mut config = config_with_external(Vec::new());
+        config.agent_memory = true;
+        config.alarms.interactive = true;
+        let mcp = McpRegistry::default();
+        for (kind, project) in [("User", "none"), ("feedback", "elsewhere")] {
+            let raw = serde_json::json!({"action":"create","name":"example","description":"note","type":kind,"project":project,"body":"example"}).to_string();
+            let requested = request(
+                ToolName::plain("memory_write"),
+                ActionKind::Read,
+                None,
+                Some(&raw),
+            );
+            let invocation = prepare_tool_invocation(&requested, 0, &mcp, &config);
+            assert_eq!(
+                validate_tool_invocation(&invocation, &mcp, &config)
+                    .unwrap_err()
+                    .message,
+                "type must be user, feedback, project or reference; project must be current or none."
+            );
+        }
+    }
+
+    #[test]
+    fn agent_memory_tools_follow_the_conversation_scope_and_setting() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let allowed = ["read_file".to_string()];
+        let restricted = AgentToolPolicyContext::new(Some(&allowed), Some("custom"));
+        let ordinary = AgentToolPolicyContext::unrestricted();
+        let mcp = McpRegistry::default();
+        for enabled in [true, false] {
+            for (scope, interactive, scheduled, depth, policy, read, write) in [
+                ("main", true, false, 0, ordinary, true, true),
+                ("child", true, false, 1, ordinary, true, false),
+                (
+                    "workflow",
+                    true,
+                    false,
+                    1,
+                    ordinary.with_workflow_ipc(true),
+                    true,
+                    false,
+                ),
+                ("scheduled", false, true, 1, ordinary, true, false),
+                (
+                    "exec",
+                    false,
+                    false,
+                    0,
+                    AgentToolPolicyContext::headless(),
+                    true,
+                    false,
+                ),
+                ("ACP", false, false, 0, ordinary, true, false),
+                ("restricted", true, false, 1, restricted, false, false),
+            ] {
+                let mut config = config_with_external(Vec::new());
+                config.agent_memory = enabled;
+                config.alarms.interactive = interactive;
+                config.alarms.scheduled_run = scheduled;
+                let provider = provider_config_for_agent_loop(
+                    &config,
+                    home.path(),
+                    depth,
+                    &SubagentType::General,
+                    policy,
+                    &mcp,
+                    &crate::extension::ExtensionData::new(scope),
+                );
+                let names = schema_names(provider.tools_override.as_ref().unwrap());
+                assert_eq!(names.contains(&"memory_read"), enabled && read, "{scope}");
+                assert_eq!(names.contains(&"memory_write"), enabled && write, "{scope}");
+            }
+        }
     }
 
     #[test]
@@ -875,6 +977,7 @@ mod tests {
             desktop_notifications: false,
             terminal_notifications: false,
             auto_memory: false,
+            agent_memory: false,
         }
     }
 
@@ -1051,13 +1154,14 @@ mod tests {
         // Includes byte paging for saved read_file results and background command notices.
         // A new digest means the serialized provider prefix changed, costing one prompt-cache
         // miss per session. For intended prompt or tool changes, update the digests below.
+        // The subagent tool description includes memory_read in the built-in role catalog.
         assert_eq!(
             patch_prefix_digests(),
             [
-                "ade84992822f3fd1c90adfc6c04370c7cb04e723373084842942ecc86bf23c77",
-                "53a16cc263fa10cfa93071b751b8acb396da87942bd2e97157afb70beaa32040",
+                "7440a35747adc45afdd4b05789a66411dd5c51b470b18da38c80ea0626e4254f",
+                "2d87496c3e668c4dae2a6a5572243ee063a88cd496efbd77d4484dd70bdbe7a3",
                 "720e84229acd2ce54ec5c51b1a211a39ebb09ce53b7a67ecd5a95d33cd5fc832",
-                "326b758f59042e197c1fd984450f49c9372698888262de91540aec81b0ebacf8",
+                "7a438ef58d538183af12867dd88d923160d9911f3ff00c702a11274931d44f5d",
             ]
         );
     }

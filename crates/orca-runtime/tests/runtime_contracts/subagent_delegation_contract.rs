@@ -67,6 +67,7 @@ fn test_config() -> RunConfig {
         desktop_notifications: false,
         terminal_notifications: false,
         auto_memory: false,
+        agent_memory: false,
     }
 }
 
@@ -141,12 +142,23 @@ fn the_enforced_ceiling_is_exactly_the_role_catalog_tool_list() {
             "{} is enforced with a different list than the catalog declares",
             descriptor.name
         );
+        assert!(
+            descriptor.tools.contains(&"memory_read"),
+            "{}",
+            descriptor.name
+        );
+        assert!(
+            !descriptor.tools.contains(&"memory_write"),
+            "{}",
+            descriptor.name
+        );
     }
 }
 
 #[test]
 fn every_enforced_builtin_ceiling_resolves_and_only_general_can_delegate() {
-    let registry = orca_tools::registry::default_tool_registry();
+    let registry =
+        orca_tools::registry::tool_registry_with_memory(None, &[], false, Default::default(), true);
     for descriptor in builtin_agents() {
         let ceiling = role_tool_ceiling(&descriptor.kind.subagent_type());
         assert!(

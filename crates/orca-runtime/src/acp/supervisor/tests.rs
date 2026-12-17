@@ -5054,5 +5054,6 @@ fn test_config(cwd: PathBuf) -> RunConfig {
         desktop_notifications: false,
         terminal_notifications: false,
         auto_memory: false,
+        agent_memory: false,
     }
 }
