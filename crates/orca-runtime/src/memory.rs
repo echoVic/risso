@@ -163,7 +163,7 @@ fn load_for_cwd_from_root(root: &Path, cwd: &Path) -> MemoryBlock {
         Ok(index) => index.map(|index| index.lines),
         Err(error) => {
             tracing::warn!(%error, "could not load the agent memory index");
-            return MemoryBlock::default();
+            None
         }
     };
     let directory = store.directory();
@@ -2028,6 +2028,34 @@ mod tests {
 
         assert!(load_for_cwd_from_root(&root, cwd.path()).is_empty());
         assert!(fs::read_dir(home.path()).unwrap().next().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_memory_prompt_keeps_fallback_when_the_index_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let store = agent::AgentMemory::open(root.path(), agent::DEFAULT_AGENT);
+        let entries = store.entries_dir();
+        fs::create_dir_all(&entries).unwrap();
+        fs::write(store.directory().join("agent.json"), "{").unwrap();
+        fs::write(root.path().join("user.md"), "- Readable legacy note\n").unwrap();
+        let permissions = fs::metadata(&entries).unwrap().permissions();
+        fs::set_permissions(&entries, fs::Permissions::from_mode(0o000)).unwrap();
+        let index = store.index(None);
+        let block = load_for_cwd_from_root(root.path(), cwd.path());
+        fs::set_permissions(&entries, permissions).unwrap();
+        if index.is_ok() {
+            return; // Root can read the directory even with mode 000.
+        }
+        assert_eq!(
+            index.err().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(block.index.is_none());
+        assert_eq!(block.user.as_deref(), Some("- Readable legacy note"));
     }
 
     #[test]
