@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local};
 use orca_platform::PlatformError;
@@ -31,6 +31,14 @@ struct SkippedItem {
     source: String,
     sha256: String,
     reason: String,
+}
+
+/// Builds the path of a checkpoint key, which always uses '/', one component at
+/// a time so it displays with the platform's separators.
+fn under_root(root: &Path, relative: &str) -> PathBuf {
+    relative
+        .split('/')
+        .fold(root.to_path_buf(), |path, part| path.join(part))
 }
 
 impl Checkpoint {
@@ -61,7 +69,7 @@ impl Checkpoint {
     fn prune_missing_skips(&mut self, root: &Path) -> bool {
         let before = self.skipped.len();
         self.skipped.retain(|skip| {
-            if let Err(e) = fs::symlink_metadata(root.join(&skip.source))
+            if let Err(e) = fs::symlink_metadata(under_root(root, &skip.source))
                 && e.kind() == io::ErrorKind::NotFound
             {
                 // If the file returns, even identical bytes need their skips rebuilt.
@@ -131,7 +139,7 @@ impl AgentMemory {
             }
         }
         failures.extend(checkpoint.skipped.into_iter().map(|skipped| ImportFailure {
-            source: self.root.join(skipped.source),
+            source: under_root(&self.root, &skipped.source),
             reason: skipped.reason,
             item: true,
         }));
@@ -302,7 +310,6 @@ mod import_tests {
     use super::super::agent::{Author, DEFAULT_AGENT, Entry, Listed, MemoryCategory};
     use super::*;
     use std::io::Write;
-    use std::path::PathBuf;
     use std::time::{Duration, UNIX_EPOCH};
     use tempfile::tempdir;
 
@@ -643,6 +650,13 @@ mod import_tests {
             .collect();
         sources.sort();
         assert_eq!(sources, [project.clone(), user.clone()]);
+        let native = root.path().join("projects").join("one").join("memory.md");
+        assert!(
+            sources
+                .iter()
+                .any(|source| source.as_os_str() == native.as_os_str()),
+            "skipped project note should display with native separators: {sources:?}"
+        );
 
         fs::remove_dir_all(project.parent().unwrap()).unwrap();
         let failures = store.import_legacy();
