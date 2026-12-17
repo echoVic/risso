@@ -6,8 +6,8 @@ use orca_core::tool_types::{ToolName, ToolRequest, ToolResult};
 use serde::Deserialize;
 
 use super::agent::{
-    AgentMemory, Author, Digest, EntryDraft, Listed, MemoryCategory, MemoryError, READ_NAMES_MAX,
-    READ_OUTPUT_MAX_BYTES,
+    AgentMemory, Author, Digest, Entry, EntryDraft, Listed, MemoryCategory, MemoryError,
+    READ_NAMES_MAX, READ_OUTPUT_MAX_BYTES,
 };
 use crate::extension::ExtensionData;
 
@@ -98,6 +98,19 @@ fn valid_tool_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn render_entry(entry: &Entry) -> String {
+    format!(
+        "## {}\ntype: {} · project: {} · author: {} · updated: {}\ndescription: {}\n\n{}",
+        entry.name,
+        entry.kind.as_str(),
+        entry.project.as_deref().unwrap_or("general"),
+        entry.author.as_str(),
+        entry.updated.format("%Y-%m-%d %H:%M"),
+        entry.description,
+        entry.body,
+    )
+}
+
 fn read(store: &AgentMemory, seen: &Seen, args: ReadArgs) -> Result<String, String> {
     let mut returned = Vec::new();
     let mut output = String::new();
@@ -112,8 +125,7 @@ fn read(store: &AgentMemory, seen: &Seen, args: ReadArgs) -> Result<String, Stri
                 }
                 match store.read(&name) {
                     Ok(Listed::Entry { entry, digest }) => {
-                        output.push_str(&format!("## {name}\ntype: {} · project: {} · author: {} · updated: {}\ndescription: {}\n\n{}",
-                            entry.kind.as_str(), entry.project.as_deref().unwrap_or("general"), entry.author.as_str(), entry.updated.format("%Y-%m-%d %H:%M"), entry.description, entry.body));
+                        output.push_str(&render_entry(&entry));
                         returned.push((output.len(), name, digest));
                     }
                     Ok(Listed::Broken { reason, raw, .. }) => {
@@ -181,6 +193,13 @@ fn write(store: &AgentMemory, seen: &Seen, cwd: &Path, args: WriteArgs) -> Resul
     valid_tool_name(&name)?;
     let mut seen = seen.0.lock().unwrap_or_else(PoisonError::into_inner);
     let expected = || {
+        if let Ok(Listed::Entry { entry, .. }) = store.read(&name)
+            && render_entry(&entry).len() > READ_OUTPUT_MAX_BYTES
+        {
+            return Err(format!(
+                "{name} is too long to read in full here, so it cannot be changed from here; the person can edit or delete it on /memory."
+            ));
+        }
         seen.get(&name)
             .copied()
             .ok_or_else(|| MemoryError::Changed(name.clone()).to_string())

@@ -1715,6 +1715,83 @@ mod tests {
     }
 
     #[test]
+    fn memory_write_distinguishes_an_oversized_entry_from_a_combined_read_cut() {
+        use crate::memory::agent::{AgentMemory, Author, EntryDraft, MemoryCategory};
+        use serde_json::json;
+
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let mut config = RunConfig {
+            agent_memory: true,
+            ..Default::default()
+        };
+        config.alarms.interactive = true;
+        let store = AgentMemory::open_default().unwrap();
+        let thread = ExtensionData::new("memory size");
+        let call = |tool, args| {
+            dispatch_thread_tool(
+                home.path(),
+                &config,
+                &thread,
+                &memory_tool_request(tool, args),
+                0,
+                None,
+            )
+        };
+        for (name, size) in [
+            ("long", 32 * 1024),
+            ("first", 20 * 1024),
+            ("second", 20 * 1024),
+        ] {
+            store
+                .create(
+                    name,
+                    EntryDraft {
+                        description: "Test entry".into(),
+                        kind: MemoryCategory::User,
+                        project: None,
+                        body: "placeholder".into(),
+                    },
+                    Author::Person,
+                )
+                .unwrap();
+            let path = store.entries_dir().join(format!("{name}.md"));
+            let raw = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(path, raw.replace("placeholder", &"x".repeat(size))).unwrap();
+        }
+        for names in [vec!["first", "second"], vec!["long"]] {
+            let result = call("memory_read", json!({"names": names}));
+            assert!(result.output.unwrap().ends_with("\n[cut at 32 KiB]"));
+        }
+        for (name, expected) in [
+            (
+                "second",
+                "second changed since you last read it, or you have not read it; read it again before changing it.",
+            ),
+            (
+                "long",
+                "long is too long to read in full here, so it cannot be changed from here; the person can edit or delete it on /memory.",
+            ),
+        ] {
+            let update = call(
+                "memory_write",
+                json!({"action":"update", "name":name, "description":"Test", "type":"user", "project":"none", "body":"changed"}),
+            );
+            let delete = call("memory_write", json!({"action":"delete", "name":name}));
+            assert_eq!(update.error.as_deref(), Some(expected));
+            assert_eq!(delete.error.as_deref(), Some(expected));
+        }
+        assert_eq!(
+            call("memory_read", json!({"names":["second"]})).status,
+            ToolStatus::Completed
+        );
+        assert_eq!(
+            call("memory_write", json!({"action":"delete", "name":"second"})).status,
+            ToolStatus::Completed
+        );
+    }
+
+    #[test]
     fn agent_memory_tools_refuse_writes_from_a_replayable_fork_before_opening_the_store() {
         use serde_json::json;
         let home = tempfile::tempdir().unwrap();
