@@ -229,9 +229,12 @@ Full Access on resume. Headless `exec` and shared daemons default to `auto-edit`
 The [Terminal UI guide](https://rissoagent.dev/docs/#terminal-ui) walks through
 the screen and every key.
 
-Automatic project memory is on for recorded sessions; use `/remember` for
-explicit user or project facts. See [Memory](docs/memory.md) for capture,
-recall, storage, privacy, and deletion.
+The agent keeps its own memory across conversations: it saves your
+preferences, corrections and project decisions with `memory_write`, every
+conversation starts with an index of the entries that apply, and `/memory`
+lists, opens and deletes them. `/remember` saves an entry yourself, and
+automatic project memory stays on for recorded sessions. See
+[Memory](docs/memory.md) for capture, recall, storage, privacy, and deletion.
 
 ### Alarms
 

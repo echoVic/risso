@@ -4,9 +4,16 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://rissoagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/risso-social.png`;
 
-export const releaseVersion = "v0.6.2";
+export const releaseVersion = "v0.6.3";
 
 export const releases = [
+  {
+    version: "v0.6.3",
+    date: "2026-12-18",
+    title: "The agent keeps its own memory",
+    body: "The agent remembers across conversations. In the terminal UI's main conversation it saves your preferences, corrections, project decisions and outside references with memory_write, without approval, and says in one sentence what it remembered. Every conversation starts with an index of the general entries and those of its project, and memory_read returns them in full. /remember now saves an entry, /memory lists, opens and deletes entries, and the old user.md and project memory.md notes are imported once and kept. agent_memory = false in config.toml turns it off.",
+    url: "https://github.com/echoVic/risso/releases/tag/v0.6.3",
+  },
   {
     version: "v0.6.2",
     date: "2026-12-16",
