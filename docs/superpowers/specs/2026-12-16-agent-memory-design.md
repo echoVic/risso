@@ -196,10 +196,13 @@ The second paragraph and the mention of writing appear only where
 
 - `names`: read up to 10 entries in full, including entries of other
   projects. A broken entry comes back as its raw text with the reason.
-- `query`: a case-insensitive substring search over the name, description
-  and body of every readable entry, in every project. At most 20 results,
-  most recently updated first, each with its name, type, project and
-  description.
+- `query`: keywords separated by spaces, searched case-insensitively over the
+  name, description and body of every readable entry, in every project. An
+  entry matches when it contains any keyword; entries containing more of them
+  come first, then the most recently updated. At most 20 results, each with
+  its name, type, project and description. (v0.6.3 matched the whole query as
+  one substring, so a query of several keywords found nothing; changed in the
+  follow-up fixes.)
 - One call returns at most 32 KiB; longer output is cut with a note.
 
 **`memory_write`** is registered only in the main conversation of the
