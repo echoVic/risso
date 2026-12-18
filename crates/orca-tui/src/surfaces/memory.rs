@@ -8,7 +8,7 @@ use crate::command_surface::{
 use crate::console::review::EditorCommand;
 use crate::types::{AppState, EditorOrigin};
 use chrono::{Datelike, Local};
-use orca_runtime::surface::{MemoryPage, RuntimeSurfaceHostHandle};
+use orca_runtime::surface::{MemoryImportFailure, MemoryPage, RuntimeSurfaceHostHandle};
 use ratatui::text::Line;
 
 pub(crate) struct MemorySurface {
@@ -16,8 +16,12 @@ pub(crate) struct MemorySurface {
     enabled: bool,
     pub(crate) directory: Option<PathBuf>,
     rows: Vec<SurfaceItem>,
+    failures: Vec<MemoryImportFailure>,
     text: String,
 }
+
+/// Row ids of notes skipped as secrets. Entry names never contain '/'.
+const SKIPPED_ROW: &str = "skipped/";
 
 fn row(name: &str, title: String, group: Option<&str>) -> SurfaceItem {
     SurfaceItem {
@@ -39,7 +43,7 @@ fn rows(page: &MemoryPage) -> Vec<SurfaceItem> {
             None,
         ));
     }
-    for failure in &page.failures {
+    for (index, failure) in page.failures.iter().enumerate() {
         let path = failure.source.display();
         let reason = &failure.reason;
         let title = if failure.item {
@@ -47,7 +51,12 @@ fn rows(page: &MemoryPage) -> Vec<SurfaceItem> {
         } else {
             format!("Not imported: {path} ({reason})")
         };
-        rows.push(row("", title, None));
+        let id = if failure.item && failure.removable.is_some() {
+            format!("{SKIPPED_ROW}{index}")
+        } else {
+            String::new()
+        };
+        rows.push(row(&id, title, None));
     }
     let first_entry = rows.len();
     let year = Local::now().year();
@@ -90,14 +99,21 @@ impl MemorySurface {
     fn refresh(&mut self) -> Result<MemoryPage, String> {
         let page = RuntimeSurfaceHostHandle::list_memory(&self.cwd, self.enabled)?;
         self.rows = rows(&page);
+        self.failures = page.failures.clone();
         self.directory = Some(page.entries_dir.clone());
         Ok(page)
     }
+    /// The name of the entry on the selected row.
     fn selected(&self, index: usize) -> Option<&str> {
         self.rows
             .get(index)
             .map(|row| row.id.as_str())
-            .filter(|name| !name.is_empty())
+            .filter(|name| !name.is_empty() && !name.starts_with(SKIPPED_ROW))
+    }
+    /// The note skipped as a secret on the selected row.
+    fn selected_skipped(&self, index: usize) -> Option<&MemoryImportFailure> {
+        let id = self.rows.get(index)?.id.strip_prefix(SKIPPED_ROW)?;
+        self.failures.get(id.parse::<usize>().ok()?)
     }
 }
 
@@ -107,6 +123,7 @@ pub(crate) fn open(state: &mut AppState, cwd: &Path, enabled: bool) {
         enabled,
         directory: None,
         rows: Vec::new(),
+        failures: Vec::new(),
         text: String::new(),
     };
     let notice = data.refresh().err();
@@ -128,6 +145,8 @@ pub(super) fn view(surface: &CommandSurface, data: &MemorySurface) -> SurfaceVie
             hints.push("Enter to open".into());
         }
         hints.extend(["o to open in editor".into(), "Ctrl+D to delete".into()]);
+    } else if data.selected_skipped(surface.selected).is_some() {
+        hints.push("Ctrl+D to remove it from the old file".into());
     }
     hints.push("Esc to close".into());
     let detail = if surface.detail_open {
@@ -159,6 +178,23 @@ pub(super) fn on_command(
     let SurfaceData::Memory(data) = &mut surface.data else {
         return SurfaceOutcome::Stay;
     };
+    if let Some(failure) = data.selected_skipped(surface.selected) {
+        // Enter and o leave a skipped note alone; only Ctrl+D acts on it.
+        return match (command, &failure.removable) {
+            (SurfaceCommand::Shortcut('d'), Some(note)) => {
+                SurfaceOutcome::Confirm(ConfirmRequest {
+                    title: format!("Remove this note from {}?", failure.source.display()),
+                    body: vec!["The rest of the file stays as it is.".into()],
+                    confirm_label: "Remove".into(),
+                    action: ConfirmAction::RemoveSkippedMemoryNote {
+                        source: failure.source.clone(),
+                        note: note.clone(),
+                    },
+                })
+            }
+            _ => SurfaceOutcome::Stay,
+        };
+    }
     let Some(name) = data.selected(surface.selected).map(str::to_owned) else {
         return SurfaceOutcome::Stay;
     };
@@ -211,6 +247,23 @@ pub(crate) fn delete_confirmed(state: &mut AppState, name: &str) {
     };
     let deleted = RuntimeSurfaceHostHandle::delete_memory(name);
     surface.notice = deleted.and(data.refresh()).err();
+    surface.detail_open = false;
+    surface.detail_scroll = 0;
+    surface.selected = surface.selected.min(data.rows.len().saturating_sub(1));
+    state.surface_geometry = None;
+}
+
+pub(crate) fn remove_confirmed(state: &mut AppState, source: &Path, note: &str) {
+    let Some(surface) = &mut state.command_surface else {
+        return;
+    };
+    let SurfaceData::Memory(data) = &mut surface.data else {
+        return;
+    };
+    surface.notice = match RuntimeSurfaceHostHandle::remove_skipped_memory_note(source, note) {
+        Ok(notice) => data.refresh().err().or(notice),
+        Err(error) => Some(error),
+    };
     surface.detail_open = false;
     surface.detail_scroll = 0;
     surface.selected = surface.selected.min(data.rows.len().saturating_sub(1));
@@ -444,6 +497,119 @@ mod tests {
         assert_eq!(data.selected(surface.selected), Some("remaining"));
         key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
         assert!(frame_string(&mut state, 150, 45).contains("Delete memory remaining?"));
+    }
+
+    fn skipped_secret_page(
+        content: &str,
+    ) -> (
+        crate::test_support::OrcaHomeGuard,
+        std::path::PathBuf,
+        AppState,
+    ) {
+        let home = isolate_orca_home();
+        let root = home.path().join("memory");
+        entry(&root.join("agents/default/entries"), "sample", None, 2025);
+        let user = root.join("user.md");
+        fs::write(&user, content).unwrap();
+        let state = memory_page(home.path(), true);
+        (home, user, state)
+    }
+
+    #[test]
+    fn skipped_secret_row_removes_the_note_from_the_old_file_after_confirming() {
+        let secret = ["sk", "fixture"].join("-");
+        let original = format!("- kept\n- {secret}\n");
+        let (_home, user, mut state) = skipped_secret_page(&original);
+        let skipped = format!(
+            "Skipped a note in {}: This looks like it contains a secret; memory does not keep secrets.",
+            user.display()
+        );
+        let frame = frame_string(&mut state, 200, 45);
+        assert!(frame.contains(&skipped), "{frame}");
+        assert!(
+            frame.contains("Ctrl+D to remove it from the old file"),
+            "{frame}"
+        );
+        assert!(!frame.contains("Enter to open"), "{frame}");
+        assert!(!frame.contains("o to open in editor"), "{frame}");
+
+        key(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        key(&mut state, KeyCode::Char('o'), KeyModifiers::NONE);
+        assert!(!state.command_surface.as_ref().unwrap().detail_open);
+        assert!(state.review_editor.is_none());
+
+        key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        let frame = frame_string(&mut state, 200, 45);
+        let question = format!("Remove this note from {}?", user.display());
+        assert!(frame.contains(&question), "{frame}");
+        assert!(
+            frame.contains("The rest of the file stays as it is."),
+            "{frame}"
+        );
+        assert!(!frame.contains(&secret), "{frame}");
+        assert_eq!(state.confirm.as_ref().unwrap().confirm_label, "Remove");
+        key(&mut state, KeyCode::Esc, KeyModifiers::NONE);
+        assert!(state.confirm.is_none());
+        assert_eq!(fs::read_to_string(&user).unwrap(), original);
+
+        key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        frame_string(&mut state, 200, 45);
+        key(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(fs::read_to_string(&user).unwrap(), "- kept\n");
+        let frame = frame_string(&mut state, 200, 45);
+        assert!(!frame.contains("Skipped a note"), "{frame}");
+        assert!(frame.contains("sample · feedback"), "{frame}");
+        assert!(frame.contains("kept"), "{frame}");
+        let surface = state.command_surface.as_ref().unwrap();
+        assert_eq!(surface.notice, None);
+    }
+
+    #[test]
+    fn removing_a_skipped_note_that_left_the_file_says_so() {
+        let secret = ["sk", "fixture"].join("-");
+        let (_home, user, mut state) = skipped_secret_page(&format!("- {secret}\n"));
+        assert!(frame_string(&mut state, 200, 45).contains("Skipped a note"));
+        // The page still lists the note, but the file has changed since.
+        fs::write(&user, "- replaced\n").unwrap();
+        key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        frame_string(&mut state, 200, 45);
+        key(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(fs::read_to_string(&user).unwrap(), "- replaced\n");
+        let frame = frame_string(&mut state, 200, 45);
+        assert!(!frame.contains("Skipped a note"), "{frame}");
+        assert!(
+            frame.contains(&format!("That note is no longer in {}.", user.display())),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn other_import_failures_have_no_remove_key() {
+        let home = isolate_orca_home();
+        let root = home.path().join("memory");
+        let old = root.join("projects").join("invalid");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("project.json"), "invalid").unwrap();
+        fs::write(old.join("memory.md"), "- note").unwrap();
+        fs::write(
+            root.join("user.md"),
+            format!("- {}\n", "x".repeat(64 * 1024)),
+        )
+        .unwrap();
+        let mut state = memory_page(home.path(), true);
+        let frame = frame_string(&mut state, 200, 45);
+        assert!(frame.contains("Not imported:"), "{frame}");
+        assert!(
+            frame.contains("too large for one entry (over 64 KiB)"),
+            "{frame}"
+        );
+        for row in 0..3 {
+            state.command_surface.as_mut().unwrap().selected = row;
+            let frame = frame_string(&mut state, 200, 45);
+            assert!(!frame.contains("Ctrl+D"), "row {row}: {frame}");
+            key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
+            assert!(state.confirm.is_none(), "row {row}");
+        }
     }
 
     #[test]
