@@ -80,7 +80,7 @@ deleted from the terminal UI.
 ```text
 ~/.risso/memory/
 ├── user.md               old: read only to import it
-├── projects/<id>/        automatic memory unchanged; memory.md read only to import it
+├── projects/<id>/        automatic memory; memory.md read to import it (a secret skip can be removed)
 └── agents/default/
     ├── agent.json        schema version and import progress
     ├── .lock
@@ -290,7 +290,12 @@ recorded bytes changed, the whole file is imported again; the naming rule
 makes repeated items no-ops, and items removed from the file are not removed
 from memory.
 
-The files are never changed or deleted. When a file cannot be imported (it
+The files are not changed or deleted, with one exception added in the
+follow-up fixes: an item skipped as a secret stays readable in the old file
+(a shell command the agent runs can see it), so on the memory page `Ctrl+D`
+removes that item's lines from the file after a confirmation, keeps every
+other byte, and moves the import checkpoint so nothing is imported again.
+When a file cannot be imported (it
 cannot be read, or its `project.json` is missing or broken), that file keeps
 its old place in the prompt as today (bounded at 7,500 bytes, beginning and
 end kept), and the memory page shows why.
