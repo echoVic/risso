@@ -245,6 +245,11 @@ pub(crate) fn provider_config_for_agent_loop(
     if let Some(tools) = tools_override.as_mut() {
         omit_unavailable_session_tools(tools, config, tool_policy.workflow_child);
         omit_unavailable_shell_launch_tools(tools, &shell_readiness);
+        // A child's question reaches nobody: child loops have no user-input
+        // handler and a kept child is told it asks nobody.
+        if subagent_depth > 0 {
+            tools.retain(|tool| tool.name != "ask_user_question");
+        }
         if !crate::workspace_git::is_git_work_tree(cwd) {
             tools.retain(|tool| tool.name != "git_status");
         }
@@ -1556,7 +1561,8 @@ mod tests {
         for (mode, headless) in [
             ("exec", true),
             ("TUI", false),
-            ("ACP", false),
+            ("ACP with userInput", false),
+            ("ACP without userInput", true),
             ("server", false),
         ] {
             let mut config = config_with_external(Vec::new());
