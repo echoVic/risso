@@ -50,7 +50,11 @@ listed, the conversation starts without the index; old notes that could not be
 imported still go into the prompt as described under The Old Notes.
 `memory_read` returns up to ten entries
 in full by name, from any project, or searches the name, description and body
-of every entry and lists up to twenty matches. One call returns at most 32 KiB.
+of every entry and lists up to twenty matches. A search query is words separated
+by spaces: an entry matches when it contains any of them, ignoring case, and
+entries that contain more of them come first, then the most recently updated.
+Chinese text has no spaces, so a run of characters is one word; the tool tells
+the agent to put spaces between keywords. One call returns at most 32 KiB.
 
 ### How the Agent Writes
 
@@ -72,10 +76,16 @@ The tool's description tells the agent what to keep: your preferences
 the code and history do not show (`project`), and stable outside references
 (`reference`). It saves without being asked when you correct it or confirm an
 approach that was not obvious, or when it spent effort finding something a
-later conversation would otherwise look for again, and says in one sentence of
-its reply what it remembered. It does not save what the repository records, the
-state of the current task, or secrets; text that looks like a secret is
-refused.
+later conversation would otherwise look for again. It does not save what the
+repository records, the state of the current task, or secrets; text that looks
+like a secret is refused.
+
+Later conversations see only an entry's description until they read the
+entry, so the tool tells the agent to make the description the fact or rule
+itself (what to do or not do), not just its topic. The result of a successful
+create or update repeats the line later conversations will see. The result of
+every successful write asks the agent to say in one short sentence of its reply
+what it remembered and how that helps next time, or what it forgot and why.
 
 An update or a delete needs the entry to have been read or written in the same
 conversation, unchanged since. If you edited the entry in the meantime, the

@@ -4338,7 +4338,7 @@ mod tests {
                 "memory_write",
                 create,
                 SurfaceToolResultKind::Success,
-                "Remembered release.",
+                "Remembered release.\nLater conversations see this line: Check CI\nIn one short sentence of your reply, tell the person what you remembered and how it helps next time.",
                 "✓ Remembered release · Check CI",
             ),
             (
