@@ -50,7 +50,11 @@ listed, the conversation starts without the index; old notes that could not be
 imported still go into the prompt as described under The Old Notes.
 `memory_read` returns up to ten entries
 in full by name, from any project, or searches the name, description and body
-of every entry and lists up to twenty matches. One call returns at most 32 KiB.
+of every entry and lists up to twenty matches. A search query is words separated
+by spaces: an entry matches when it contains any of them, ignoring case, and
+entries that contain more of them come first, then the most recently updated.
+Chinese text has no spaces, so a run of characters is one word; the tool tells
+the agent to put spaces between keywords. One call returns at most 32 KiB.
 
 ### How the Agent Writes
 

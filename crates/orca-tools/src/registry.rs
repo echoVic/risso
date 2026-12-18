@@ -710,7 +710,7 @@ pub fn tool_registry_with_memory(
 fn register_memory_tools(registry: &mut ToolRegistry) {
     let read = safe_local_read_builtin_spec(
         "memory_read",
-        r#"Read your memory. names (1 to 10) returns those entries in full, from any project. query searches the name, description and body of every entry, ignoring case, and lists up to 20 matches with their type and project. Give exactly one of names or query. Use it when an entry in the <memory> index bears on the task."#,
+        r#"Read your memory. names (1 to 10) returns those entries in full, from any project. query is keywords separated by spaces; it lists up to 20 entries whose name, description or body contains any of the keywords, ignoring case, those with more of them first, with their type and project. Separate keywords with spaces in Chinese too: a run of characters without spaces is matched as one string. Give exactly one of names or query. Use it when an entry in the <memory> index bears on the task."#,
         json!({"type":"object","properties":{
             "names":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":10},
             "query":{"type":"string","minLength":1}},"additionalProperties":false}),

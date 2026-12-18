@@ -540,16 +540,31 @@ impl AgentMemory {
             name,
         })
     }
+    /// Entries holding any word of the query, those holding more of them first;
+    /// ties keep the most recently updated first.
     pub(crate) fn search(&self, query: &str) -> io::Result<Vec<Entry>> {
-        let query = query.to_lowercase();
-        Ok(self
-            .entries()?
-            .filter(|entry| {
-                [&entry.name, &entry.description, &entry.body]
-                    .iter()
-                    .any(|s| s.to_lowercase().contains(&query))
-            })
+        let mut words = Vec::new();
+        for word in query.split_whitespace().map(str::to_lowercase) {
+            if !words.contains(&word) {
+                words.push(word);
+            }
+        }
+        let mut found = Vec::new();
+        for entry in self.entries()? {
+            let fields = [&entry.name, &entry.description, &entry.body].map(|s| s.to_lowercase());
+            let count = words
+                .iter()
+                .filter(|word| fields.iter().any(|field| field.contains(word.as_str())))
+                .count();
+            if count > 0 {
+                found.push((count, entry));
+            }
+        }
+        found.sort_by_key(|(count, _)| std::cmp::Reverse(*count));
+        Ok(found
+            .into_iter()
             .take(SEARCH_RESULTS_MAX)
+            .map(|(_, entry)| entry)
             .collect())
     }
 }
@@ -1157,6 +1172,89 @@ mod tests {
         assert_eq!(store.search("TOPIC-02").unwrap()[0].name, "topic-02");
         assert_eq!(store.search("中文").unwrap().len(), 20);
         assert_eq!(store.search("详情").unwrap()[0].name, "newest");
+    }
+    fn search_entry(
+        store: &mut AgentMemory,
+        minute: i64,
+        name: &str,
+        description: &str,
+        body: &str,
+    ) {
+        let time = DateTime::parse_from_rfc3339(NOW).unwrap() + chrono::Duration::minutes(minute);
+        store.set_clock(Arc::new(move || time));
+        let draft = EntryDraft {
+            description: description.into(),
+            body: body.into(),
+            ..draft()
+        };
+        store.create(name, draft, Author::Agent).unwrap();
+    }
+    fn searched(store: &AgentMemory, query: &str) -> Vec<String> {
+        let results = store.search(query).unwrap();
+        results.into_iter().map(|entry| entry.name).collect()
+    }
+    #[test]
+    fn search_matches_any_word_and_ranks_by_the_words_found() {
+        let (_root, mut store) = setup();
+        // One word in each field.
+        search_entry(&mut store, 0, "alpha-x", "BETA", "gamma");
+        search_entry(&mut store, 1, "two-words", "alpha and beta", "x");
+        search_entry(&mut store, 2, "one-word-old", "y", "Alphabet");
+        search_entry(&mut store, 3, "no-word", "delta", "epsilon");
+        search_entry(&mut store, 4, "one-word-new", "z", "a GaMmA ray");
+        assert_eq!(
+            searched(&store, "Alpha beta GAMMA"),
+            ["alpha-x", "two-words", "one-word-new", "one-word-old"]
+        );
+    }
+    #[test]
+    fn search_finds_an_entry_holding_every_word_apart() {
+        let (_root, mut store) = setup();
+        search_entry(
+            &mut store,
+            0,
+            "timing-tests",
+            "计时断言测试：先重跑",
+            "不要放宽 50 ms 阈值；耗时由产品定。",
+        );
+        search_entry(&mut store, 1, "flaky-ci", "CI 不稳时先重跑", "x");
+        search_entry(&mut store, 2, "release", "Release after CI", "y");
+        search_entry(&mut store, 3, "test-words", "测试", "z");
+        assert_eq!(
+            searched(&store, "测试 重跑 耗时 断言 阈值"),
+            ["timing-tests", "test-words", "flaky-ci"]
+        );
+        search_entry(&mut store, 4, "release-test", "先测试再发布", "w");
+        assert_eq!(searched(&store, "发布 测试")[0], "release-test");
+        // Without a space, Chinese words are one string.
+        assert!(searched(&store, "发布测试").is_empty());
+    }
+    #[test]
+    fn search_drops_repeated_words_and_extra_whitespace() {
+        let (_root, mut store) = setup();
+        search_entry(&mut store, 0, "only-alpha", "alpha", "x");
+        search_entry(&mut store, 1, "only-beta", "beta", "y");
+        // Counting alpha three times would put the older entry first.
+        assert_eq!(
+            searched(&store, "  alpha\u{3000}ALPHA\t\nAlpha  beta "),
+            ["only-beta", "only-alpha"]
+        );
+        assert_eq!(searched(&store, " beta\n"), ["only-beta"]);
+        assert!(searched(&store, " \t\u{3000}").is_empty());
+    }
+    #[test]
+    fn search_ranks_before_it_keeps_twenty() {
+        let (_root, mut store) = setup();
+        search_entry(&mut store, 0, "both", "alpha", "beta");
+        for minute in 1..=22 {
+            let name = format!("alpha-{minute:02}");
+            search_entry(&mut store, minute, &name, "alpha", "x");
+        }
+        let mut expected = vec!["both".to_string()];
+        expected.extend((4..=22).rev().map(|minute| format!("alpha-{minute:02}")));
+        assert_eq!(searched(&store, "alpha beta"), expected);
+        assert_eq!(searched(&store, "alpha").len(), SEARCH_RESULTS_MAX);
+        assert_eq!(searched(&store, "alpha")[0], "alpha-22");
     }
     #[test]
     fn remember_trims_and_deduplicates_the_whole_body() {

@@ -320,6 +320,30 @@ fn computer_description_keeps_named_apps_in_the_gui_and_stays_short() {
     assert!(keys.contains(r#"["shift", "right"]"#), "{keys}");
 }
 
+fn memory_tool_description(name: &str) -> String {
+    let registry = tool_registry_with_memory(None, &[], false, Default::default(), true);
+    let spec = registry.get(name).expect("memory tool").spec();
+    spec.description.clone()
+}
+
+#[test]
+fn memory_read_description_explains_keywords_separated_by_spaces() {
+    let description = memory_tool_description("memory_read");
+    for phrase in [
+        "query is keywords separated by spaces",
+        "entries whose name, description or body contains any of the keywords, ignoring case, those with more of them first",
+        "Separate keywords with spaces in Chinese too: a run of characters without spaces is matched as one string.",
+    ] {
+        assert!(description.contains(phrase), "{phrase}");
+    }
+    // The description was 313 characters before query took several words.
+    assert!(
+        description.chars().count() <= 520,
+        "{}",
+        description.chars().count()
+    );
+}
+
 #[test]
 fn computer_type_schema_exposes_literal_input_rules_to_the_model() {
     let registry = default_tool_registry();
