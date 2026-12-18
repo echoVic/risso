@@ -1221,7 +1221,7 @@ fn mock_call(conversation: &Conversation) -> ProviderResponse {
     if conversation.messages.iter().any(|message| {
         matches!(
             message,
-            Message::System { content, .. } if content.starts_with("AUTO_MEMORY_EXTRACTOR_V2")
+            Message::System { content, .. } if content.starts_with("AUTO_MEMORY_EXTRACTOR_V3")
         )
     }) {
         let msg = if prompt.contains("mock_auto_memory_malformed") {
