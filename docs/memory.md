@@ -206,6 +206,18 @@ instead of leaving pending work dormant until another session starts. Project
 metadata is re-read after lock acquisition so corruption that appears during
 lock contention is preserved and reported rather than overwritten.
 
+The extractor also sees what is already remembered for the project. It is read
+when the job runs, not when the turn ends, so an entry written during that turn
+counts. It holds the index lines of the agent-memory entries that are general
+or of this project (none when `agent_memory = false`) and the newest 64
+automatic candidates of this project, each kind newest first. The whole list is
+at most 16 KiB; the oldest lines are left out first. It goes to the extractor
+in a message of its own, apart from the turn, marked as data and not
+instructions. The extractor returns a fact only when existing memory does not
+already state it, in other words or in another language too, and returns
+`NOTHING` when everything is covered. The checks below still run on what it
+returns.
+
 Jobs are idempotent by session, turn, and redacted-source digest. A candidate
 that repeats, or nearly repeats, an agent-memory entry that is general or of
 this project is dropped before the write. Among themselves, candidate writes

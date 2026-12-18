@@ -64,6 +64,27 @@ pub(crate) struct Entry {
     #[serde(skip)]
     pub body: String,
 }
+impl Entry {
+    /// The entry's line in the `<memory>` index.
+    pub(crate) fn index_line(&self) -> String {
+        let scope = if self.project.is_some() {
+            ", this project"
+        } else {
+            ""
+        };
+        let author = if self.author == Author::Person {
+            ", by person"
+        } else {
+            ""
+        };
+        format!(
+            "- {} ({}{scope}{author}): {}",
+            self.name,
+            self.kind.as_str(),
+            self.description
+        )
+    }
+}
 fn seconds<S: serde::Serializer>(
     time: &DateTime<FixedOffset>,
     serializer: S,
@@ -420,22 +441,7 @@ impl AgentMemory {
             if total != lines.len() + 1 {
                 continue;
             }
-            let scope = if entry.project.is_some() {
-                ", this project"
-            } else {
-                ""
-            };
-            let author = if entry.author == Author::Person {
-                ", by person"
-            } else {
-                ""
-            };
-            let line = format!(
-                "- {} ({}{scope}{author}): {}",
-                entry.name,
-                entry.kind.as_str(),
-                entry.description
-            );
+            let line = entry.index_line();
             if bytes + line.len() < INDEX_MAX_BYTES {
                 bytes += line.len() + 1;
                 lines.push(line);
