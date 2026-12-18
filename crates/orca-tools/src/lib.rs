@@ -1103,12 +1103,11 @@ mod tests {
         assert!(!tool.is_concurrent_safe(&request));
         let result = reg.execute(&request, &registry::ToolContext::new(Path::new(".")));
         assert_eq!(result.status, ToolStatus::Failed);
-        assert!(
-            result
-                .error
-                .as_deref()
-                .unwrap_or_default()
-                .contains("interactive TUI session")
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                "Nobody can answer a question in this session. Do not ask again. Leave anything you are unsure about as it is, and list it in your final reply for the person to decide."
+            )
         );
     }
 

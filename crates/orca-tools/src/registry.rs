@@ -23,6 +23,10 @@ use crate::{
     update_goal, update_plan, web_fetch, web_search, write_file,
 };
 
+/// The failure an `ask_user_question` call gets when nobody can answer it.
+/// It tells the model what to do instead of asking.
+pub const ASK_USER_QUESTION_UNANSWERED: &str = "Nobody can answer a question in this session. Do not ask again. Leave anything you are unsure about as it is, and list it in your final reply for the person to decide.";
+
 #[cfg(test)]
 mod windows_shell_prompt_contract_tests {
     use super::*;
@@ -2531,11 +2535,9 @@ impl Tool for BuiltinTool {
             BuiltinExecutor::Computer => {
                 ToolResult::failed(request, "computer is handled by the runtime", None)
             }
-            BuiltinExecutor::AskUserQuestion => ToolResult::failed(
-                request,
-                "ask_user_question requires an interactive TUI session",
-                None,
-            ),
+            BuiltinExecutor::AskUserQuestion => {
+                ToolResult::failed(request, ASK_USER_QUESTION_UNANSWERED, None)
+            }
         }
     }
 }
