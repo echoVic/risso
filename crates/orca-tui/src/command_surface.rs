@@ -256,6 +256,14 @@ pub(crate) enum ConfirmAction {
     },
 }
 
+impl ConfirmAction {
+    /// Whether the dialog wraps the first body line instead of cutting it to
+    /// one row. A file path wraps, so its end, the file name, stays visible.
+    pub(crate) fn wraps_target(&self) -> bool {
+        matches!(self, Self::RemoveSkippedMemoryNote { .. })
+    }
+}
+
 impl From<UserAction> for ConfirmAction {
     fn from(action: UserAction) -> Self {
         Self::Dispatch(Box::new(action))

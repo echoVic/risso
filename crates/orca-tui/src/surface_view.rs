@@ -871,13 +871,15 @@ pub(crate) fn render_confirm(
     let mut lines: Vec<_> = confirm
         .body
         .first()
-        .map(|target| {
-            Line::styled(
-                truncate_to_display_width(target, usize::from(inner_width)),
-                Style::default().fg(theme.text),
-            )
-        })
         .into_iter()
+        .flat_map(|target| {
+            if confirm.action.wraps_target() {
+                wrap_to_display_width(target, usize::from(inner_width))
+            } else {
+                vec![truncate_to_display_width(target, usize::from(inner_width))]
+            }
+        })
+        .map(|line| Line::styled(line, Style::default().fg(theme.text)))
         .collect();
     let mut body_lines: Vec<_> = confirm
         .body

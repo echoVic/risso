@@ -44,7 +44,7 @@ fn rows(page: &MemoryPage) -> Vec<SurfaceItem> {
         ));
     }
     for (index, failure) in page.failures.iter().enumerate() {
-        let path = failure.source.display();
+        let path = crate::workspace_status::display_cwd(&failure.source);
         let reason = &failure.reason;
         let title = if failure.item {
             format!("Skipped a note in {path}: {reason}")
@@ -183,8 +183,11 @@ pub(super) fn on_command(
         return match (command, &failure.removable) {
             (SurfaceCommand::Shortcut('d'), Some(note)) => {
                 SurfaceOutcome::Confirm(ConfirmRequest {
-                    title: format!("Remove this note from {}?", failure.source.display()),
-                    body: vec!["The rest of the file stays as it is.".into()],
+                    title: "Remove this note from its old file?".into(),
+                    body: vec![
+                        crate::workspace_status::display_cwd(&failure.source),
+                        "The rest of the file stays as it is.".into(),
+                    ],
                     confirm_label: "Remove".into(),
                     action: ConfirmAction::RemoveSkippedMemoryNote {
                         source: failure.source.clone(),
@@ -310,6 +313,7 @@ pub(crate) fn editor_finished(state: &mut AppState, name: &str, result: Result<(
 mod tests {
     use crate::test_support::{frame_string, isolate_orca_home, test_run_config, test_state};
     use crate::types::AppState;
+    use crate::workspace_status::display_cwd;
     use chrono::{Datelike, Local};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::fs;
@@ -386,11 +390,11 @@ mod tests {
                 .into(),
             format!(
                 "Not imported: {} (invalid project memory metadata)",
-                old.join("memory.md").display()
+                display_cwd(&old.join("memory.md"))
             ),
             format!(
                 "Skipped a note in {}: This looks like it contains a secret; memory does not keep secrets.",
-                root.join("user.md").display()
+                display_cwd(&root.join("user.md"))
             ),
             "This project".into(),
             "here · feedback · person · Dec 16 · Description for here".into(),
@@ -522,7 +526,7 @@ mod tests {
         let (_home, user, mut state) = skipped_secret_page(&original);
         let skipped = format!(
             "Skipped a note in {}: This looks like it contains a secret; memory does not keep secrets.",
-            user.display()
+            display_cwd(&user)
         );
         let frame = frame_string(&mut state, 200, 45);
         assert!(frame.contains(&skipped), "{frame}");
@@ -540,8 +544,11 @@ mod tests {
 
         key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
         let frame = frame_string(&mut state, 200, 45);
-        let question = format!("Remove this note from {}?", user.display());
-        assert!(frame.contains(&question), "{frame}");
+        assert!(
+            frame.contains("Remove this note from its old file?"),
+            "{frame}"
+        );
+        assert!(frame.contains(&display_cwd(&user)), "{frame}");
         assert!(
             frame.contains("The rest of the file stays as it is."),
             "{frame}"
@@ -610,6 +617,94 @@ mod tests {
             key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
             assert!(state.confirm.is_none(), "row {row}");
         }
+    }
+
+    /// A page listing one note skipped as a secret in `source`, built without
+    /// reading the memory store.
+    fn page_with_skipped_secret(source: &Path) -> AppState {
+        let page = orca_runtime::surface::MemoryPage {
+            enabled: true,
+            entries_dir: std::path::PathBuf::new(),
+            this_project: Vec::new(),
+            general: Vec::new(),
+            other_projects: Vec::new(),
+            broken: Vec::new(),
+            failures: vec![orca_runtime::surface::MemoryImportFailure {
+                source: source.to_owned(),
+                reason: "This looks like it contains a secret; memory does not keep secrets."
+                    .into(),
+                item: true,
+                removable: Some("0".repeat(64)),
+            }],
+        };
+        let data = super::MemorySurface {
+            cwd: std::path::PathBuf::new(),
+            enabled: true,
+            directory: None,
+            rows: super::rows(&page),
+            failures: page.failures,
+            text: String::new(),
+        };
+        let mut state = test_state();
+        crate::command_surface::open_surface(
+            &mut state,
+            crate::command_surface::SurfaceKind::Memory,
+            0,
+            "",
+            crate::command_surface::SurfaceData::Memory(data),
+        );
+        state
+    }
+
+    /// Where a project's old notes live: `~/.risso/memory/projects/<id>/memory.md`.
+    fn project_notes_under_home() -> std::path::PathBuf {
+        dirs::home_dir()
+            .expect("a home directory")
+            .join(".risso")
+            .join("memory")
+            .join("projects")
+            .join("0123456789abcdef".repeat(4))
+            .join("memory.md")
+    }
+
+    #[test]
+    fn skipped_rows_show_a_path_under_home_with_a_tilde() {
+        let source = project_notes_under_home();
+        let shown = display_cwd(&source);
+        assert!(shown.starts_with('~'), "{shown}");
+        let mut state = page_with_skipped_secret(&source);
+        let frame = frame_string(&mut state, 240, 20);
+        assert!(
+            frame.contains(&format!(
+                "Skipped a note in {shown}: This looks like it contains a secret; memory does not keep secrets."
+            )),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn the_remove_dialog_keeps_the_old_file_name_visible_at_80_columns() {
+        let source = project_notes_under_home();
+        let mut state = page_with_skipped_secret(&source);
+        key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        let frame = frame_string(&mut state, 80, 24);
+        assert!(
+            frame.contains("Remove this note from its old file?"),
+            "{frame}"
+        );
+        // An 80-column terminal leaves 68 columns inside the dialog. The path
+        // is longer, so it wraps, and every part of it is drawn.
+        let rows = crate::display_text::wrap_to_display_width(&display_cwd(&source), 68);
+        assert!(rows.len() > 1, "{rows:?}");
+        assert!(rows.last().unwrap().ends_with("memory.md"), "{rows:?}");
+        for row in &rows {
+            assert!(frame.contains(row.as_str()), "{row} in {frame}");
+        }
+        assert!(
+            frame.contains("The rest of the file stays as it is."),
+            "{frame}"
+        );
+        assert!(frame.contains("Remove"), "{frame}");
     }
 
     #[test]
