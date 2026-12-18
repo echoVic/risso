@@ -3,11 +3,14 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Local};
 use orca_platform::PlatformError;
-use orca_platform::fs::{AtomicWritePolicy, ExclusiveFileLock, atomic_write};
+use orca_platform::fs::{
+    AtomicWritePolicy, ExclusiveFileLock, atomic_write, open_nofollow_nonblocking,
+};
 use serde::{Deserialize, Serialize};
 
 use super::agent::{AgentMemory, ImportFailure, MemoryError};
@@ -33,6 +36,64 @@ struct SkippedItem {
     reason: String,
 }
 
+impl SkippedItem {
+    /// Only a note skipped as a secret can be removed from its old file. The
+    /// record keeps the reason as text, as v0.6.3 wrote it.
+    fn removable(&self) -> bool {
+        self.reason == MemoryError::Secret.to_string()
+    }
+}
+
+/// What removing a skipped note from its old file did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SkippedNoteRemoval {
+    Removed,
+    /// The note was not in the file any more; its record is dropped.
+    Gone,
+}
+
+/// One top-level item of an old notes file: the byte range of its lines,
+/// line endings included, and the text the import saves for it.
+struct LegacyItem {
+    range: Range<usize>,
+    text: String,
+}
+
+/// Splits old notes the way the import reads them: a line starting with "- "
+/// begins an item, and every other line belongs to the item before it. Text
+/// before the first item is an item of its own.
+fn legacy_items(text: &str) -> Vec<LegacyItem> {
+    let mut items = Vec::new();
+    let mut start = 0;
+    let mut lines: Vec<&str> = Vec::new();
+    let mut finish = |lines: &mut Vec<&str>, range: Range<usize>| {
+        if !lines.is_empty() {
+            items.push(LegacyItem {
+                range,
+                text: lines.join("\n").trim().to_owned(),
+            });
+        }
+        lines.clear();
+    };
+    let mut offset = 0;
+    for raw in text.split_inclusive('\n') {
+        let line = match raw.strip_suffix('\n') {
+            Some(line) => line.strip_suffix('\r').unwrap_or(line),
+            None => raw,
+        };
+        if let Some(first) = line.strip_prefix("- ") {
+            finish(&mut lines, start..offset);
+            start = offset;
+            lines.push(first);
+        } else {
+            lines.push(line);
+        }
+        offset += raw.len();
+    }
+    finish(&mut lines, start..offset);
+    items
+}
+
 /// Builds the path of a checkpoint key, which always uses '/', one component at
 /// a time so it displays with the platform's separators.
 fn under_root(root: &Path, relative: &str) -> PathBuf {
@@ -47,6 +108,7 @@ impl Checkpoint {
             source: path.into(),
             reason: "agent.json is not readable".into(),
             item: false,
+            removable: None,
         };
         let data = match fs::read(path) {
             Ok(data) => data,
@@ -64,6 +126,11 @@ impl Checkpoint {
             return Err(unreadable());
         }
         Ok(checkpoint)
+    }
+
+    fn write(&self, path: &Path) -> io::Result<()> {
+        let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
+        atomic_write(path, &bytes, AtomicWritePolicy::NoFollow).map_err(io::Error::other)
     }
 
     fn prune_missing_skips(&mut self, root: &Path) -> bool {
@@ -107,14 +174,34 @@ impl AgentMemory {
             Err(PlatformError::LockContended { .. }) => return Vec::new(),
             Err(e) => return vec![failure(&lock_path, io::Error::other(e))],
         };
-        let mut checkpoint = match Checkpoint::read(&state) {
-            Ok(c) => c,
-            Err(e) => return vec![e],
-        };
+        match self.import_locked(&lock) {
+            Ok((checkpoint, mut failures)) => {
+                failures.extend(checkpoint.skipped.into_iter().map(|skipped| ImportFailure {
+                    source: under_root(&self.root, &skipped.source),
+                    removable: skipped.removable().then(|| skipped.sha256.clone()),
+                    reason: skipped.reason,
+                    item: true,
+                }));
+                failures
+            }
+            Err(e) => vec![e],
+        }
+    }
+
+    /// Imports every old file under the held lock and returns the checkpoint
+    /// as saved, with the failures of whole files.
+    fn import_locked(
+        &self,
+        lock: &ExclusiveFileLock,
+    ) -> Result<(Checkpoint, Vec<ImportFailure>), ImportFailure> {
+        let state = self.directory().join("agent.json");
+        let user = self.root.join("user.md");
+        let projects = self.root.join("projects");
+        let mut checkpoint = Checkpoint::read(&state)?;
         let mut failures = Vec::new();
         let mut changed = false;
         let mut import = |source: &Path, project: Option<&Path>| match self.import_source(
-            &lock,
+            lock,
             source,
             project,
             &mut checkpoint,
@@ -127,23 +214,127 @@ impl AgentMemory {
             for_project_sources(&projects, |source, project| import(source, Some(project)));
         failures.extend(directory_errors);
         changed |= checkpoint.prune_missing_skips(&self.root);
-        if changed {
-            let result = serde_json::to_vec(&checkpoint)
-                .map_err(io::Error::other)
-                .and_then(|bytes| {
-                    atomic_write(&state, &bytes, AtomicWritePolicy::NoFollow)
-                        .map_err(io::Error::other)
-                });
-            if let Err(e) = result {
-                failures.push(failure(&state, e));
-            }
+        if changed && let Err(e) = checkpoint.write(&state) {
+            failures.push(failure(&state, e));
         }
-        failures.extend(checkpoint.skipped.into_iter().map(|skipped| ImportFailure {
-            source: under_root(&self.root, &skipped.source),
-            reason: skipped.reason,
-            item: true,
-        }));
-        failures
+        Ok((checkpoint, failures))
+    }
+
+    /// Removes a note the import skipped as a secret from its old file, and
+    /// only that note: every other byte of the file stays as it is. `note` is
+    /// the id the import reported in `ImportFailure::removable`. Errors name
+    /// the file, never the note's text.
+    pub(crate) fn remove_skipped_note(
+        &self,
+        source: &Path,
+        note: &str,
+    ) -> io::Result<SkippedNoteRemoval> {
+        let not_removed =
+            |e: &dyn std::fmt::Display| io::Error::other(format!("The note was not removed: {e}"));
+        let lock = self.lock().map_err(|e| not_removed(&e))?;
+        let (mut checkpoint, _) = self
+            .import_locked(&lock)
+            .map_err(|failure| not_removed(&failure.reason))?;
+        let state = self.directory().join("agent.json");
+        let Some(relative) = self.checkpoint_key(source) else {
+            return Ok(SkippedNoteRemoval::Gone);
+        };
+        let Some(record) = checkpoint
+            .skipped
+            .iter()
+            .position(|s| s.source == relative && s.sha256 == note && s.removable())
+        else {
+            return Ok(SkippedNoteRemoval::Gone);
+        };
+        let path = under_root(&self.root, &relative);
+        let not_regular = || {
+            io::Error::other(format!(
+                "{} is not a regular file, so the note was not removed.",
+                path.display()
+            ))
+        };
+        let gone = |mut checkpoint: Checkpoint| {
+            checkpoint.skipped.remove(record);
+            checkpoint
+                .write(&state)
+                .map(|()| SkippedNoteRemoval::Gone)
+                .map_err(|e| not_removed(&e))
+        };
+        let mut file = match open_nofollow_nonblocking(&path) {
+            Ok(file) => file,
+            Err(PlatformError::ReparsePointRejected { .. }) => return Err(not_regular()),
+            Err(PlatformError::Io {
+                kind: io::ErrorKind::NotFound,
+                ..
+            }) => return gone(checkpoint),
+            Err(e) => return Err(not_removed(&e)),
+        };
+        if !file.metadata().map_err(|e| not_removed(&e))?.is_file() {
+            return Err(not_regular());
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes).map_err(|e| not_removed(&e))?;
+        drop(file);
+        let text = std::str::from_utf8(&bytes).map_err(|_| {
+            io::Error::other(format!(
+                "{} is not valid UTF-8, so the note was not removed.",
+                path.display()
+            ))
+        })?;
+        let ranges: Vec<_> = legacy_items(text)
+            .into_iter()
+            .filter(|item| sha256_hex(item.text.as_bytes()) == note)
+            .map(|item| item.range)
+            .collect();
+        if ranges.is_empty() {
+            return gone(checkpoint);
+        }
+        let mut kept = Vec::with_capacity(bytes.len());
+        let mut cursor = 0;
+        for range in &ranges {
+            kept.extend_from_slice(&bytes[cursor..range.start]);
+            cursor = range.end;
+        }
+        kept.extend_from_slice(&bytes[cursor..]);
+        atomic_write(&path, &kept, AtomicWritePolicy::NoFollow).map_err(|e| match e {
+            PlatformError::ReparsePointRejected { .. } => not_regular(),
+            e => not_removed(&e),
+        })?;
+
+        // Keep the import where it was, so it neither starts the file again
+        // nor sees the shortened prefix as changed.
+        if let Some(progress) = checkpoint.imports.get_mut(&relative)
+            && bytes
+                .get(..progress.bytes)
+                .is_some_and(|prefix| sha256_hex(prefix) == progress.sha256)
+        {
+            let removed: usize = ranges
+                .iter()
+                .map(|range| range.end.min(progress.bytes) - range.start.min(progress.bytes))
+                .sum();
+            progress.bytes -= removed;
+            progress.sha256 = sha256_hex(&kept[..progress.bytes]);
+        }
+        checkpoint.skipped.remove(record);
+        checkpoint.write(&state).map_err(|e| {
+            io::Error::other(format!(
+                "The note was removed from {}, but agent.json could not be saved: {e}",
+                path.display()
+            ))
+        })?;
+        Ok(SkippedNoteRemoval::Removed)
+    }
+
+    /// The checkpoint key of an old notes file under the memory root, with
+    /// '/' between components.
+    fn checkpoint_key(&self, source: &Path) -> Option<String> {
+        let parts = source
+            .strip_prefix(&self.root)
+            .ok()?
+            .iter()
+            .map(|part| part.to_str())
+            .collect::<Option<Vec<_>>>()?;
+        Some(parts.join("/"))
     }
     fn import_source(
         &self,
@@ -162,16 +353,9 @@ impl AgentMemory {
         let project = project_dir.map(import_identity).transpose()?;
         // The source and root are constructed together. JSON paths always use '/',
         // including when the previous import was performed on Windows.
-        let relative = source
-            .strip_prefix(&self.root)
-            .expect("source under memory root")
-            .iter()
-            .map(|part| {
-                part.to_str()
-                    .ok_or_else(|| io::Error::other("invalid utf-8"))
-            })
-            .collect::<io::Result<Vec<_>>>()?
-            .join("/");
+        let relative = self
+            .checkpoint_key(source)
+            .ok_or_else(|| io::Error::other("invalid utf-8"))?;
         let modified = DateTime::<Local>::from(file.metadata()?.modified()?).fixed_offset();
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
@@ -188,42 +372,27 @@ impl AgentMemory {
         let text = std::str::from_utf8(&bytes[start..]).map_err(io::Error::other)?;
         // Stage skips until the entire source succeeds, just like its byte checkpoint.
         let mut skipped = Vec::new();
-        let mut lines = Vec::new();
-        let mut save = |lines: &mut Vec<&str>| -> io::Result<()> {
-            let item = lines.join("\n");
-            lines.clear();
-            let text = item.trim();
+        for item in legacy_items(text) {
+            let text = item.text.as_str();
             if text.is_empty() {
-                return Ok(());
+                continue;
             }
             match self.remember_locked(lock, text, project.clone(), modified, false) {
-                Ok(_) => Ok(()),
+                Ok(_) => {}
                 Err(
                     error @ (MemoryError::Secret
                     | MemoryError::Description
                     | MemoryError::Body
                     | MemoryError::FileSize
                     | MemoryError::InvalidName),
-                ) => {
-                    skipped.push(SkippedItem {
-                        source: relative.clone(),
-                        sha256: sha256_hex(text.as_bytes()),
-                        reason: error.to_string(),
-                    });
-                    Ok(())
-                }
-                Err(error) => Err(io::Error::other(error)),
-            }
-        };
-        for line in text.lines() {
-            if let Some(first) = line.strip_prefix("- ") {
-                save(&mut lines)?;
-                lines.push(first);
-            } else {
-                lines.push(line);
+                ) => skipped.push(SkippedItem {
+                    source: relative.clone(),
+                    sha256: sha256_hex(text.as_bytes()),
+                    reason: error.to_string(),
+                }),
+                Err(error) => return Err(io::Error::other(error)),
             }
         }
-        save(&mut lines)?;
         if start == 0 {
             checkpoint.skipped.retain(|s| s.source != relative);
         }
@@ -302,6 +471,7 @@ fn failure(source: &Path, error: io::Error) -> ImportFailure {
         source: source.into(),
         reason: error.to_string(),
         item: false,
+        removable: None,
     }
 }
 
@@ -797,6 +967,255 @@ mod import_tests {
         assert_eq!(after.skipped.len(), 1);
         assert_eq!(after.skipped[0].sha256, before.skipped[0].sha256);
         assert_eq!(note(&store, "appended").body, "appended");
+    }
+
+    fn secret(n: u32) -> String {
+        format!("{}-fixture-{n}", "sk")
+    }
+
+    /// Imports `content` as user.md and returns the id of its one note
+    /// skipped as a secret.
+    fn skipped_secret(store: &AgentMemory, root: &Path, content: &str) -> (PathBuf, String) {
+        let source = legacy(root, "user.md", content);
+        let failures = store.import_legacy();
+        let [skip] = failures.as_slice() else {
+            panic!("expected one skipped note: {failures:?}");
+        };
+        assert!(skip.item);
+        assert_eq!(skip.source, source);
+        let id = skip.removable.clone().expect("a secret can be removed");
+        (source, id)
+    }
+
+    #[test]
+    fn removing_a_skipped_secret_keeps_every_other_byte() {
+        let s = secret(1);
+        for (content, expected) in [
+            (format!("- first\n- {s}\n- last\n"), "- first\n- last\n"),
+            (format!("- first\n- last\n- {s}"), "- first\n- last\n"),
+            (
+                format!("- first\r\n- {s}\r\n- last\r\n"),
+                "- first\r\n- last\r\n",
+            ),
+            (format!("- first\r\n- {s}\r\n- last"), "- first\r\n- last"),
+            (
+                format!("- first\n- note with\n  {s}\n\n- last"),
+                "- first\n- last",
+            ),
+            (format!("header {s}\n- first\n"), "- first\n"),
+            (
+                format!("- {s}\n- first\n-  {s} \n- last\n"),
+                "- first\n- last\n",
+            ),
+        ] {
+            let root = tempdir().unwrap();
+            let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+            let (source, id) = skipped_secret(&store, root.path(), &content);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
+            }
+            let entries = store.list().unwrap().len();
+
+            assert_eq!(
+                store.remove_skipped_note(&source, &id).unwrap(),
+                SkippedNoteRemoval::Removed
+            );
+            assert_eq!(fs::read_to_string(&source).unwrap(), expected);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = fs::metadata(&source).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o640);
+            }
+            let checkpoint = Checkpoint::read(&state(&store)).unwrap();
+            assert!(checkpoint.skipped.is_empty());
+            assert!(
+                checkpoint.imports["user.md"]
+                    == Progress {
+                        bytes: expected.len(),
+                        sha256: sha256_hex(expected.as_bytes()),
+                    }
+            );
+            let before = fs::read(state(&store)).unwrap();
+            assert!(store.import_legacy().is_empty());
+            assert_eq!(fs::read(state(&store)).unwrap(), before);
+            assert_eq!(store.list().unwrap().len(), entries);
+        }
+    }
+
+    #[test]
+    fn after_removal_the_import_neither_reimports_nor_restores_deleted_entries() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let content = format!("- old\n- {}\n- kept\n", secret(1));
+        let (source, id) = skipped_secret(&store, root.path(), &content);
+        let old = note(&store, "old").name;
+        store.delete(&old, None).unwrap();
+
+        store.remove_skipped_note(&source, &id).unwrap();
+        assert!(store.import_legacy().is_empty());
+        assert!(store.read(&old).is_err());
+        assert_eq!(store.list().unwrap().len(), 1);
+
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .unwrap()
+            .write_all(b"- appended\n")
+            .unwrap();
+        assert!(store.import_legacy().is_empty());
+        assert!(store.read(&old).is_err());
+        assert_eq!(note(&store, "appended").body, "appended");
+        assert_eq!(store.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn removal_counts_only_the_imported_part_before_the_note() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        legacy(
+            root.path(),
+            "projects/one/project.json",
+            r#"{"project_identity":"repo"}"#,
+        );
+        let content = format!("- first\n- {}\n- last\n", secret(1));
+        let source = legacy(root.path(), "projects/one/memory.md", &content);
+        let failures = store.import_legacy();
+        let id = failures[0].removable.clone().unwrap();
+        // While the project metadata is broken the source is not imported, so
+        // the tail appended meanwhile stays for the next import.
+        legacy(root.path(), "projects/one/project.json", "{");
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .unwrap()
+            .write_all(b"- appended\n")
+            .unwrap();
+
+        assert_eq!(
+            store.remove_skipped_note(&source, &id).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        let kept = "- first\n- last\n";
+        assert!(
+            Checkpoint::read(&state(&store)).unwrap().imports["projects/one/memory.md"]
+                == Progress {
+                    bytes: kept.len(),
+                    sha256: sha256_hex(kept.as_bytes()),
+                }
+        );
+        legacy(
+            root.path(),
+            "projects/one/project.json",
+            r#"{"project_identity":"repo"}"#,
+        );
+        assert!(store.import_legacy().is_empty());
+        assert_eq!(note(&store, "appended").project.as_deref(), Some("repo"));
+        assert_eq!(store.list().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn removing_a_note_that_is_gone_drops_its_record() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let (source, id) = skipped_secret(&store, root.path(), &format!("- {}\n", secret(1)));
+        assert_eq!(
+            store.remove_skipped_note(&source, &id).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        assert_eq!(
+            store.remove_skipped_note(&source, &id).unwrap(),
+            SkippedNoteRemoval::Gone
+        );
+
+        // The project's source is not imported while its metadata is broken, so
+        // its record outlives an edit that took the note out.
+        legacy(
+            root.path(),
+            "projects/one/project.json",
+            r#"{"project_identity":"repo"}"#,
+        );
+        let project = legacy(
+            root.path(),
+            "projects/one/memory.md",
+            &format!("- {}\n", secret(2)),
+        );
+        let failures = store.import_legacy();
+        let id = failures[0].removable.clone().unwrap();
+        legacy(root.path(), "projects/one/project.json", "{");
+        fs::write(&project, "- edited\n").unwrap();
+        assert_eq!(
+            store.remove_skipped_note(&project, &id).unwrap(),
+            SkippedNoteRemoval::Gone
+        );
+        assert_eq!(fs::read_to_string(&project).unwrap(), "- edited\n");
+        assert!(Checkpoint::read(&state(&store)).unwrap().skipped.is_empty());
+        assert!(store.import_legacy().iter().all(|failure| !failure.item));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn removal_refuses_a_linked_old_file() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let content = format!("- first\n- {}\n", secret(1));
+        let target = legacy(root.path(), "elsewhere.md", &content);
+        let source = root.path().join("user.md");
+        std::os::unix::fs::symlink(&target, &source).unwrap();
+        let failures = store.import_legacy();
+        let id = failures[0].removable.clone().unwrap();
+
+        let error = store.remove_skipped_note(&source, &id).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "{} is not a regular file, so the note was not removed.",
+                source.display()
+            )
+        );
+        assert!(!error.to_string().contains(&secret(1)));
+        assert_eq!(fs::read_to_string(&target).unwrap(), content);
+        assert!(fs::symlink_metadata(&source).unwrap().is_symlink());
+        assert_eq!(Checkpoint::read(&state(&store)).unwrap().skipped.len(), 1);
+    }
+
+    #[test]
+    fn only_notes_skipped_as_secrets_can_be_removed() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let reason = "This looks like it contains a secret; memory does not keep secrets.";
+        let content = format!("- {}\n- {}\n", secret(1), "x".repeat(64 * 1024));
+        let source = legacy(root.path(), "user.md", &content);
+        // Records written by v0.6.3 carry only the reason text.
+        legacy(
+            root.path(),
+            "agents/default/agent.json",
+            &serde_json::json!({
+                "schema_version": 1,
+                "imports": {"user.md": {"bytes": content.len(), "sha256": sha256_hex(content.as_bytes())}},
+                "skipped": [
+                    {"source": "user.md", "sha256": sha256_hex(secret(1).as_bytes()), "reason": reason},
+                    {"source": "user.md", "sha256": "0".repeat(64), "reason": "too large for one entry (over 64 KiB)"},
+                ]
+            })
+            .to_string(),
+        );
+        let failures = store.import_legacy();
+        let [secret_skip, size_skip] = failures.as_slice() else {
+            panic!("expected two skipped notes: {failures:?}");
+        };
+        assert_eq!(
+            secret_skip.removable.as_deref(),
+            Some(sha256_hex(secret(1).as_bytes()).as_str())
+        );
+        assert_eq!(size_skip.removable, None);
+        assert_eq!(
+            store.remove_skipped_note(&source, &"0".repeat(64)).unwrap(),
+            SkippedNoteRemoval::Gone
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), content);
     }
 
     #[test]

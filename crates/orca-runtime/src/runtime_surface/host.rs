@@ -62,6 +62,10 @@ pub struct MemoryImportFailure {
     pub source: PathBuf,
     pub reason: String,
     pub item: bool,
+    /// For a note skipped because it looks like a secret, the id that
+    /// [`RuntimeSurfaceHostHandle::remove_skipped_memory_note`] takes to remove
+    /// it from its old file. `None` for every other failure.
+    pub removable: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -91,6 +95,7 @@ impl RuntimeSurfaceHostHandle {
                 source: failure.source,
                 item: failure.item,
                 reason: failure.reason,
+                removable: failure.removable,
             })
             .collect();
         let mut page = MemoryPage {
@@ -153,6 +158,21 @@ impl RuntimeSurfaceHostHandle {
         default_memory()?
             .delete(name, None)
             .map_err(|e| e.to_string())
+    }
+
+    /// Removes a note the import skipped as a secret from its old file; the
+    /// rest of the file stays as it is. Returns a notice when the note was no
+    /// longer there.
+    pub fn remove_skipped_memory_note(source: &Path, note: &str) -> Result<Option<String>, String> {
+        use crate::memory::agent::SkippedNoteRemoval;
+        match default_memory()?.remove_skipped_note(source, note) {
+            Ok(SkippedNoteRemoval::Removed) => Ok(None),
+            Ok(SkippedNoteRemoval::Gone) => Ok(Some(format!(
+                "That note is no longer in {}.",
+                source.display()
+            ))),
+            Err(error) => Err(error.to_string()),
+        }
     }
 
     /// Read saved thread projections without acquiring an owner lease. Opening
@@ -954,9 +974,11 @@ mod memory_page_tests {
         };
         assert_eq!(failed.source, old.join("memory.md"));
         assert!(!failed.item);
+        assert_eq!(failed.removable, None);
         assert_eq!(failed.reason, "invalid project memory metadata");
         assert_eq!(skipped.source, memory.join("user.md"));
         assert!(skipped.item);
+        assert!(skipped.removable.is_some());
         assert_eq!(
             skipped.reason,
             "This looks like it contains a secret; memory does not keep secrets."
@@ -970,6 +992,39 @@ mod memory_page_tests {
         assert_eq!(
             RuntimeSurfaceHostHandle::delete_memory("absent").unwrap_err(),
             "There is no memory named absent."
+        );
+    }
+
+    #[test]
+    fn memory_page_surface_removes_a_skipped_secret_from_its_old_file() {
+        let home = tempfile::tempdir().unwrap();
+        let _redirect = crate::history::redirect_test_orca_home(home.path());
+        let memory = home.path().join("memory");
+        fs::create_dir_all(&memory).unwrap();
+        let user = memory.join("user.md");
+        let secret = ["sk", "fixture"].join("-");
+        fs::write(&user, format!("- kept\r\n- {secret}\r\n- last")).unwrap();
+        let page = RuntimeSurfaceHostHandle::list_memory(home.path(), true).unwrap();
+        let [skipped] = page.failures.as_slice() else {
+            panic!("{:?}", page.failures)
+        };
+        let note = skipped.removable.clone().unwrap();
+        assert!(!note.contains(&secret));
+
+        assert_eq!(
+            RuntimeSurfaceHostHandle::remove_skipped_memory_note(&skipped.source, &note),
+            Ok(None)
+        );
+        assert_eq!(fs::read_to_string(&user).unwrap(), "- kept\r\n- last");
+        let page = RuntimeSurfaceHostHandle::list_memory(home.path(), true).unwrap();
+        assert!(page.failures.is_empty(), "{:?}", page.failures);
+        assert_eq!(page.general.len(), 2);
+        assert_eq!(
+            RuntimeSurfaceHostHandle::remove_skipped_memory_note(&user, &note),
+            Ok(Some(format!(
+                "That note is no longer in {}.",
+                user.display()
+            )))
         );
     }
 }
