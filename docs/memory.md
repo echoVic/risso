@@ -76,14 +76,16 @@ The tool's description tells the agent what to keep: your preferences
 the code and history do not show (`project`), and stable outside references
 (`reference`). It saves without being asked when you correct it or confirm an
 approach that was not obvious, or when it spent effort finding something a
-later conversation would otherwise look for again, and says in one sentence of
-its reply what it remembered. It does not save what the repository records, the
-state of the current task, or secrets; text that looks like a secret is
-refused.
+later conversation would otherwise look for again. It does not save what the
+repository records, the state of the current task, or secrets; text that looks
+like a secret is refused.
 
 Later conversations see only an entry's description until they read the
 entry, so the tool tells the agent to make the description the fact or rule
-itself (what to do or not do), not just its topic.
+itself (what to do or not do), not just its topic. The result of a successful
+create or update repeats the line later conversations will see. The result of
+every successful write asks the agent to say in one short sentence of its reply
+what it remembered and how that helps next time, or what it forgot and why.
 
 An update or a delete needs the entry to have been read or written in the same
 conversation, unchanged since. If you edited the entry in the meantime, the
