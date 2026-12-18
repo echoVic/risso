@@ -101,7 +101,8 @@ projects. Enter shows an entry in full, `o` opens its file in `$VISUAL` or
 the file), and `Ctrl+D` deletes it
 after a confirmation. An entry the editor left malformed stays as you left it,
 and the page says why. Notes from the old files that could not be imported are
-listed first.
+listed first. On a note skipped because it looks like a secret, `Ctrl+D` removes
+it from the old file after a confirmation; see The Old Notes.
 
 With `agent_memory = false`, `/remember` and `/memory` keep working. `/remember`
 pins the note in the current conversation and says that new conversations will
@@ -148,7 +149,8 @@ each, keeping the beginning and the end of a longer one). The first
 conversation of this version imports each top-level `- ` item of those files as
 an entry by `person` (a `user` entry, or a `project` entry for the project
 recorded in that directory's `project.json`), with the file's modification time.
-The files are never changed or deleted. `agents/default/agent.json` records how
+Risso does not change or delete the files, except to remove a note skipped as a
+secret when you ask. `agents/default/agent.json` records how
 much of each file was imported, so lines an older Risso appends later are
 imported too, and a file whose imported part changed is imported again; items
 already imported are not repeated. A conversation that starts while another
@@ -160,6 +162,18 @@ one that would make an entry file larger than 64 KiB, is skipped and listed on `
 file is imported. A file that cannot be imported at all keeps its old place in
 the prompt, with the same 7,500-byte limit as before, and `/memory` says why. With `agent_memory = false`
 nothing from the old files goes into the prompt.
+
+A note skipped as a secret stays in the old file until you remove it, and
+anything that reads the file, such as a shell command the agent runs, still
+sees it. To remove it, select its row on `/memory` and press `Ctrl+D`. After you
+confirm, Risso removes that note's lines from the file and leaves the rest of
+the file as it is; nothing changes in the file unless you confirm. The next
+import does not bring the note back or import the file again. If the note is no
+longer in the file, the page says so. Text looks like a secret when it has a
+value after a key such as `api_key:` or `token=`, or holds a credential in a
+well-known format, such as a GitHub, GitLab, Slack, Hugging Face or npm token,
+an AWS access key id, a Google API key or a JWT, wherever it appears in the
+text, including next to Chinese text.
 
 ## Automatic Memory
 
