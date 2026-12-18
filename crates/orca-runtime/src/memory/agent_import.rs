@@ -726,6 +726,40 @@ mod import_tests {
         assert!(matches!(&store.import_legacy()[..], [failure] if failure.item));
     }
 
+    #[test]
+    fn a_github_token_in_prose_is_refused_and_skipped() {
+        use super::super::agent::EntryDraft;
+
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let line = format!("部署机器的 token 是 ghp_{}", "Xy9".repeat(12));
+        let draft = EntryDraft {
+            description: "Deploy machine".into(),
+            kind: MemoryCategory::User,
+            project: None,
+            body: line.clone(),
+        };
+        assert!(matches!(
+            store.create("deploy-machine", draft, Author::Agent),
+            Err(MemoryError::Secret)
+        ));
+
+        let source = legacy(
+            root.path(),
+            "user.md",
+            &format!("- {line}\n- 部署机器在上海\n"),
+        );
+        let failures = store.import_legacy();
+        let [skip] = failures.as_slice() else {
+            panic!("expected one skipped note: {failures:?}");
+        };
+        assert!(skip.item);
+        assert_eq!(skip.source, source);
+        assert_eq!(skip.reason, MemoryError::Secret.to_string());
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert_eq!(note(&store, "部署机器在上海").body, "部署机器在上海");
+    }
+
     fn import_with_skipped_note(root: &Path) -> (AgentMemory, PathBuf) {
         let store = AgentMemory::open(root, DEFAULT_AGENT);
         let source = legacy(
