@@ -20,6 +20,7 @@ use orca_platform::fs::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
+pub(crate) use super::agent_import::SkippedNoteRemoval;
 pub(crate) use super::auto::MemoryCategory;
 pub(crate) const DEFAULT_AGENT: &str = "default";
 pub(crate) const INDEX_MAX_BYTES: usize = 12 * 1024;
@@ -141,6 +142,9 @@ pub(crate) struct ImportFailure {
     pub source: PathBuf,
     pub reason: String,
     pub item: bool,
+    /// For a note skipped as a secret, the id that removes it from its old
+    /// file with `AgentMemory::remove_skipped_note`.
+    pub removable: Option<String>,
 }
 
 pub(crate) struct MemoryIndex {

@@ -243,6 +243,10 @@ pub(crate) enum ConfirmAction {
     GitPush(crate::console::review::PushConfirmation),
     Dispatch(Box<UserAction>),
     DeleteMemory(String),
+    RemoveSkippedMemoryNote {
+        source: std::path::PathBuf,
+        note: String,
+    },
     RemoveMcp {
         dir: std::path::PathBuf,
         name: String,

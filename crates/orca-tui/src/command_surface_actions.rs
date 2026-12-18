@@ -544,6 +544,9 @@ pub(crate) fn handle_confirm_key(
                     ConfirmAction::DeleteMemory(name) => {
                         surfaces::memory::delete_confirmed(state, &name)
                     }
+                    ConfirmAction::RemoveSkippedMemoryNote { source, note } => {
+                        surfaces::memory::remove_confirmed(state, &source, &note)
+                    }
                     ConfirmAction::RemoveWorktree { name } => {
                         surfaces::work_location::remove_confirmed(state, &name)
                     }
