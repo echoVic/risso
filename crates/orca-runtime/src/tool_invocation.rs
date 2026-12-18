@@ -245,6 +245,11 @@ pub(crate) fn provider_config_for_agent_loop(
     if let Some(tools) = tools_override.as_mut() {
         omit_unavailable_session_tools(tools, config, tool_policy.workflow_child);
         omit_unavailable_shell_launch_tools(tools, &shell_readiness);
+        // A child's question reaches nobody: child loops have no user-input
+        // handler and a kept child is told it asks nobody.
+        if subagent_depth > 0 {
+            tools.retain(|tool| tool.name != "ask_user_question");
+        }
         if !crate::workspace_git::is_git_work_tree(cwd) {
             tools.retain(|tool| tool.name != "git_status");
         }
@@ -1158,10 +1163,10 @@ mod tests {
         assert_eq!(
             patch_prefix_digests(),
             [
-                "7440a35747adc45afdd4b05789a66411dd5c51b470b18da38c80ea0626e4254f",
-                "2d87496c3e668c4dae2a6a5572243ee063a88cd496efbd77d4484dd70bdbe7a3",
-                "720e84229acd2ce54ec5c51b1a211a39ebb09ce53b7a67ecd5a95d33cd5fc832",
-                "7a438ef58d538183af12867dd88d923160d9911f3ff00c702a11274931d44f5d",
+                "29acd553cf4c54a808dec80ead73abaf5863ba3d0a2d3cb5b17804be4d2c879b",
+                "7db6179f5203882c91d8397c56c8ebc24f343a42873e85c8605ce3f8311de5b8",
+                "dd5bfb2dcc2db8ae759018b15a50bdcc9ec804013a6f4e9ae24c02eb507c2b05",
+                "e7d86954c1d039174c97a80d858a07cb221775a6699a55c598b0b38b1e31d771",
             ]
         );
     }
@@ -1556,7 +1561,8 @@ mod tests {
         for (mode, headless) in [
             ("exec", true),
             ("TUI", false),
-            ("ACP", false),
+            ("ACP with userInput", false),
+            ("ACP without userInput", true),
             ("server", false),
         ] {
             let mut config = config_with_external(Vec::new());

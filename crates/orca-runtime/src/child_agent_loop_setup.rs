@@ -557,9 +557,10 @@ mod tests {
                     "{name}"
                 );
             }
-            assert_eq!(
-                tools.iter().any(|tool| tool.name == "ask_user_question"),
-                interactive
+            // A child has nobody to answer a question, even under a TUI.
+            assert!(
+                !tools.iter().any(|tool| tool.name == "ask_user_question"),
+                "interactive root: {interactive}"
             );
         }
     }

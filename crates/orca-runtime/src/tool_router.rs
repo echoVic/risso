@@ -514,14 +514,13 @@ impl<'a> RuntimeToolRouter<'a> {
                     Ok(result)
                 }
                 RuntimeInteractionToolDispatch::UserInput => {
+                    // A child, or any turn started without a way to reach a
+                    // person: say what to do instead of asking.
                     let Some(user_input_handler) = user_input_handler else {
                         return Ok(RuntimeToolDispatchOutput::continue_model(
                             tool_types::ToolResult::failed(
                                 execution_request,
-                                format!(
-                                    "{} requires a runtime user input handler",
-                                    execution_request.name.as_str()
-                                ),
+                                orca_tools::registry::ASK_USER_QUESTION_UNANSWERED,
                                 None,
                             ),
                         ));
