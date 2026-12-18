@@ -34,6 +34,23 @@ struct SkippedItem {
     source: String,
     sha256: String,
     reason: String,
+    /// The byte offset the import split the file from when it skipped the
+    /// note. An import of an appended tail starts where the last one ended,
+    /// which can be the middle of a line.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    start: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
+
+/// How many bytes of `ranges` lie before `offset`.
+fn removed_before(ranges: &[Range<usize>], offset: usize) -> usize {
+    ranges
+        .iter()
+        .map(|range| range.end.min(offset) - range.start.min(offset))
+        .sum()
 }
 
 impl SkippedItem {
@@ -281,11 +298,31 @@ impl AgentMemory {
                 path.display()
             ))
         })?;
-        let ranges: Vec<_> = legacy_items(text)
-            .into_iter()
-            .filter(|item| sha256_hex(item.text.as_bytes()) == note)
-            .map(|item| item.range)
-            .collect();
+        // Split as the import that skipped the note did, from where it
+        // started, and from the beginning for copies before that.
+        let start = checkpoint.skipped[record].start;
+        let mut ranges: Vec<Range<usize>> = Vec::new();
+        let splits = if start > 0 { vec![0, start] } else { vec![0] };
+        for from in splits {
+            let Some(tail) = text.get(from..) else {
+                continue;
+            };
+            for item in legacy_items(tail) {
+                if sha256_hex(item.text.as_bytes()) == note {
+                    ranges.push(item.range.start + from..item.range.end + from);
+                }
+            }
+        }
+        ranges.sort_by_key(|range| range.start);
+        ranges.dedup_by(|next, previous| {
+            // Merge a range that overlaps the one before it.
+            if next.start < previous.end {
+                previous.end = previous.end.max(next.end);
+                true
+            } else {
+                false
+            }
+        });
         if ranges.is_empty() {
             return gone(checkpoint);
         }
@@ -308,14 +345,17 @@ impl AgentMemory {
                 .get(..progress.bytes)
                 .is_some_and(|prefix| sha256_hex(prefix) == progress.sha256)
         {
-            let removed: usize = ranges
-                .iter()
-                .map(|range| range.end.min(progress.bytes) - range.start.min(progress.bytes))
-                .sum();
-            progress.bytes -= removed;
+            progress.bytes -= removed_before(&ranges, progress.bytes);
             progress.sha256 = sha256_hex(&kept[..progress.bytes]);
         }
         checkpoint.skipped.remove(record);
+        for skip in checkpoint
+            .skipped
+            .iter_mut()
+            .filter(|s| s.source == relative)
+        {
+            skip.start -= removed_before(&ranges, skip.start);
+        }
         checkpoint.write(&state).map_err(|e| {
             io::Error::other(format!(
                 "The note was removed from {}, but agent.json could not be saved: {e}",
@@ -389,6 +429,7 @@ impl AgentMemory {
                     source: relative.clone(),
                     sha256: sha256_hex(text.as_bytes()),
                     reason: error.to_string(),
+                    start,
                 }),
                 Err(error) => return Err(io::Error::other(error)),
             }
@@ -1114,6 +1155,70 @@ mod import_tests {
         assert!(store.import_legacy().is_empty());
         assert_eq!(note(&store, "appended").project.as_deref(), Some("repo"));
         assert_eq!(store.list().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn removal_finds_a_note_an_older_risso_appended_without_a_line_break() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let before = "- first\n- last";
+        let source = legacy(root.path(), "user.md", before);
+        assert!(store.import_legacy().is_empty());
+        // An older Risso appends "- note\n" even when the file has no final
+        // newline, so the note starts in the middle of the last line.
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .unwrap()
+            .write_all(format!("- {}\n", secret(1)).as_bytes())
+            .unwrap();
+        let failures = store.import_legacy();
+        let [skip] = failures.as_slice() else {
+            panic!("expected one skipped note: {failures:?}");
+        };
+        let id = skip.removable.clone().unwrap();
+
+        assert_eq!(
+            store.remove_skipped_note(&source, &id).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), before);
+        assert!(Checkpoint::read(&state(&store)).unwrap().skipped.is_empty());
+        assert!(store.import_legacy().is_empty());
+        assert_eq!(store.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn removing_an_earlier_note_keeps_a_later_tail_note_removable() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let source = legacy(
+            root.path(),
+            "user.md",
+            &format!("- {}\n- first\n- last", secret(1)),
+        );
+        let failures = store.import_legacy();
+        let first = failures[0].removable.clone().unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&source)
+            .unwrap()
+            .write_all(format!("- {}\n", secret(2)).as_bytes())
+            .unwrap();
+        let failures = store.import_legacy();
+        let second = failures
+            .iter()
+            .filter_map(|f| f.removable.clone())
+            .find(|id| *id != first)
+            .unwrap();
+
+        store.remove_skipped_note(&source, &first).unwrap();
+        assert_eq!(
+            store.remove_skipped_note(&source, &second).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), "- first\n- last");
+        assert!(store.import_legacy().is_empty());
     }
 
     #[test]
