@@ -81,6 +81,10 @@ its reply what it remembered. It does not save what the repository records, the
 state of the current task, or secrets; text that looks like a secret is
 refused.
 
+Later conversations see only an entry's description until they read the
+entry, so the tool tells the agent to make the description the fact or rule
+itself (what to do or not do), not just its topic.
+
 An update or a delete needs the entry to have been read or written in the same
 conversation, unchanged since. If you edited the entry in the meantime, the
 agent's write fails and it reads the entry again first, so it never replaces

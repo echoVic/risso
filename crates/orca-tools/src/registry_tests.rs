@@ -345,6 +345,24 @@ fn memory_read_description_explains_keywords_separated_by_spaces() {
 }
 
 #[test]
+fn memory_write_description_asks_for_the_rule_in_the_description() {
+    let description = memory_tool_description("memory_write");
+    for phrase in [
+        "description (one line, at most 120 characters)",
+        "Later conversations see only the description unless they read the entry, so make it the fact or rule itself (what to do or not do), not its topic.",
+        "After a change, say in one short sentence of your reply what you remembered and how it helps next time.",
+    ] {
+        assert!(description.contains(phrase), "{phrase}");
+    }
+    // The description was 1,546 characters before that sentence; keep it about as long.
+    assert!(
+        description.chars().count() <= 1_660,
+        "{}",
+        description.chars().count()
+    );
+}
+
+#[test]
 fn computer_type_schema_exposes_literal_input_rules_to_the_model() {
     let registry = default_tool_registry();
     let spec = registry.get("computer").expect("computer").spec();
