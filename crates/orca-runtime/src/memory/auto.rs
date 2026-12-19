@@ -1033,7 +1033,11 @@ mod tests {
         // Only the body holds the token, edited in by hand.
         let path = store.entries_dir().join("deploy-token.md");
         let raw = fs::read_to_string(&path).unwrap();
-        fs::write(&path, raw.replace("Body", &format!("The token is {token}."))).unwrap();
+        fs::write(
+            &path,
+            raw.replace("Body", &format!("The token is {token}.")),
+        )
+        .unwrap();
         fs::create_dir_all(&root).unwrap();
 
         let existing = existing_memory_for_extractor(&root, true).unwrap();
