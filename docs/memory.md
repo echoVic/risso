@@ -53,6 +53,7 @@ in full by name, from any project, or searches the name, description and body
 of every entry and lists up to twenty matches. A search query is words separated
 by spaces: an entry matches when it contains any of them, ignoring case, and
 entries that contain more of them come first, then the most recently updated.
+A query that is empty or only spaces fails and asks for keywords or names.
 Chinese text has no spaces, so a run of characters is one word; the tool tells
 the agent to put spaces between keywords. One call returns at most 32 KiB.
 
