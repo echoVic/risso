@@ -189,7 +189,9 @@ of the file as it is; nothing changes in the file unless you confirm. That
 includes a copy an older Risso added to the end of another line: the text
 before it stays, and so does the line break after it when more lines follow. It
 also includes the note's text inside a longer note, since that note holds the
-secret too: the rest of the longer note stays, and its row goes. If a copy
+secret too: the rest of the longer note stays, and its row goes, unless the
+rest still looks like a secret; then the rest gets a row of its own, which
+`Ctrl+D` removes the same way. If a copy
 cannot be removed safely, the file is not changed and the page says the file
 still holds the note. An older Risso did not record where a note added to the
 end of another line begins, so Risso looks for it after each `- ` in the middle

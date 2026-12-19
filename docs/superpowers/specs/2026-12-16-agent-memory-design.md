@@ -304,7 +304,11 @@ every other place its text appears. A copy an older Risso appended to the end
 of another line loses its `- ` too; the text before it stays, and so does the
 line break after it when more lines follow. The item's text inside a longer
 item goes as well, since that item holds the secret too; the rest of the
-longer item stays, and its skip is dropped. If the text would still be in the
+longer item stays, and its skip is dropped. The checkpoint then covers the
+rest, so the import does not look at it again: if the rest is still refused
+as a secret (the import's own check), it gets a skip of its own (the SHA-256
+of the new text, at the split the dropped skip used), so the page lists it and
+`Ctrl+D` can remove it. If the text would still be in the
 file afterwards (the text around a copy can join into a new copy), nothing is
 written and the page says `<file> still holds the note. A copy of it could not
 be removed safely, so the file was not changed.`

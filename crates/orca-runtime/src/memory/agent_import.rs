@@ -13,7 +13,7 @@ use orca_platform::fs::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::agent::{AgentMemory, ImportFailure, MemoryError};
+use super::agent::{AgentMemory, ImportFailure, MemoryError, refused_as_secret};
 use super::sha256_hex;
 
 #[derive(Deserialize, Serialize)]
@@ -310,6 +310,28 @@ fn note_copies(text: &str, items: &[LegacyItem]) -> Vec<Range<usize>> {
     ranges
 }
 
+/// Records for the items of `kept`, split from `start`, that held a removed
+/// copy, at one of the offsets in `removed`, and that the import would still
+/// skip as secrets.
+fn secrets_left(kept: &str, start: usize, removed: &[usize], source: &str) -> Vec<SkippedItem> {
+    legacy_items(&kept[start..])
+        .into_iter()
+        .filter(|item| {
+            let range = item.range.start + start..item.range.end + start;
+            removed
+                .iter()
+                .any(|&at| range.contains(&at) || (at == range.end && range.end == kept.len()))
+        })
+        .filter(|item| !item.text.is_empty() && refused_as_secret(&item.text))
+        .map(|item| SkippedItem {
+            source: source.to_owned(),
+            sha256: sha256_hex(item.text.as_bytes()),
+            reason: MemoryError::Secret.to_string(),
+            start,
+        })
+        .collect()
+}
+
 /// `bytes` without `ranges`, which are sorted and apart.
 fn without(bytes: &[u8], ranges: &[Range<usize>]) -> Vec<u8> {
     let mut kept = Vec::with_capacity(bytes.len());
@@ -574,16 +596,36 @@ impl AgentMemory {
             progress.sha256 = sha256_hex(&kept[..progress.bytes]);
         }
         checkpoint.skipped.remove(record);
-        // A longer note that held a copy is no longer the note that was
-        // skipped, so its record goes too.
+        // Where each copy was, in the kept file.
+        let removed: Vec<usize> = ranges
+            .iter()
+            .map(|range| range.start - removed_before(&ranges, range.start))
+            .collect();
+        let mut left = Vec::new();
         checkpoint.skipped.retain_mut(|skip| {
             if skip.source != relative {
                 return true;
             }
             let found = !note_items(text, skip.start, &skip.sha256).is_empty();
             skip.start -= removed_before(&ranges, skip.start);
-            !found || !note_items(kept_text, skip.start, &skip.sha256).is_empty()
+            if !found || !note_items(kept_text, skip.start, &skip.sha256).is_empty() {
+                return true;
+            }
+            // A longer note that held a copy is no longer the note that was
+            // skipped, so its record goes. What is left of it can still hold
+            // another secret; the import has passed it, so it gets a record.
+            left.extend(secrets_left(kept_text, skip.start, &removed, &relative));
+            false
         });
+        for skip in left {
+            if !checkpoint
+                .skipped
+                .iter()
+                .any(|s| s.source == skip.source && s.sha256 == skip.sha256)
+            {
+                checkpoint.skipped.push(skip);
+            }
+        }
         checkpoint
             .write(&state)
             .map_err(|e| SkippedNoteError::NotSaved(e.to_string()))?;
@@ -1753,6 +1795,63 @@ mod import_tests {
                     .iter()
                     .any(|f| f.removable.as_deref() == Some(id.as_str()))
             );
+        }
+    }
+
+    #[test]
+    fn what_is_left_of_a_longer_note_is_listed_when_it_holds_another_secret() {
+        let (s, t) = (secret(1), secret(2));
+        let longer = format!("- deploy with {s} and {t}\n");
+        let rest = format!("deploy with  and {t}");
+        for (first, appended, kept, rest, last) in [
+            (
+                "",
+                format!("- {s}\n{longer}"),
+                format!("- {rest}\n"),
+                &rest,
+                "",
+            ),
+            // An import of a tail appended after a line with no line break
+            // split the file in the middle of that line.
+            (
+                "- first",
+                format!("- {s}\n{longer}"),
+                format!("- first\n- {rest}\n"),
+                &rest,
+                "- first\n",
+            ),
+            // The copy ended the file.
+            (
+                "",
+                format!("- {s}\n- kept\n- {t} then {s}"),
+                format!("- kept\n- {t} then "),
+                &format!("{t} then"),
+                "- kept\n",
+            ),
+        ] {
+            let root = tempdir().unwrap();
+            let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+            let source = legacy(root.path(), "user.md", first);
+            store.import_legacy();
+            append(&source, &appended);
+            assert_eq!(store.import_legacy().len(), 2);
+
+            let id = sha256_hex(s.as_bytes());
+            assert_eq!(
+                store.remove_skipped_note(&source, &id).unwrap(),
+                SkippedNoteRemoval::Removed
+            );
+            assert_eq!(fs::read_to_string(&source).unwrap(), kept);
+            // The rest of the longer note still holds a secret, so it is
+            // listed, and can be removed in turn.
+            let rest = sha256_hex(rest.as_bytes());
+            let failures = store.import_legacy();
+            let [skip] = failures.as_slice() else {
+                panic!("expected one skipped note: {failures:?}");
+            };
+            assert_eq!(skip.removable.as_deref(), Some(rest.as_str()));
+            assert_eq!(skip.reason, MemoryError::Secret.to_string());
+            assert_removed(&store, &source, &rest, last);
         }
     }
 
