@@ -2141,9 +2141,8 @@ fn a_daemon_turn_offers_ask_user_question_only_when_its_client_can_answer() {
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, async {
         let (offered_tx, offered_rx) = std::sync::mpsc::sync_channel(1);
-        let host =
-            RuntimeHost::start_with_executor(Arc::new(QuestionOfferExecutor { offered_tx }))
-                .unwrap();
+        let host = RuntimeHost::start_with_executor(Arc::new(QuestionOfferExecutor { offered_tx }))
+            .unwrap();
         let cwd = tempfile::tempdir().unwrap();
         let config = test_config(cwd.path().canonicalize().unwrap());
         let shared = super::super::shared::SharedSessions::default();
