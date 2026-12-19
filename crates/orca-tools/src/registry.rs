@@ -2080,7 +2080,7 @@ fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
     ));
     let ask_user_question = conservative_builtin_spec(
         "ask_user_question",
-        "Ask the user one to four structured questions when progress requires clarification. Each question offers two to four choices, while the user may also type a custom answer. Headless runs fail deterministically instead of blocking.",
+        "Ask the user one to four structured questions when progress requires clarification. Each question offers two to four choices, while the user may also type a custom answer.",
         json!({
             "type": "object",
             "properties": {
