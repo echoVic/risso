@@ -3800,10 +3800,14 @@ impl ThreadActor {
             }
         }
         if let Some(active) = active {
+            // Settings do not change who can answer a question; the turn
+            // keeps the `ask_user_question` offer it started with.
+            let headless_exec = active.config.tools.headless_exec;
             active.config = next_config.clone();
+            active.config.tools.headless_exec = headless_exec;
             active
                 .execution_policy
-                .publish(next_config.clone(), next_revision.get());
+                .publish(active.config.clone(), next_revision.get());
         }
         self.config = next_config;
         self.persist_surface_settings_metadata_if_recorded(&next_settings.effective)
@@ -4619,6 +4623,34 @@ impl ThreadActor {
         }
     }
 
+    /// Offer `ask_user_question` in a turn that is about to start only if an
+    /// attached client can answer it, preferring the operation's origin
+    /// attachment as the question itself would. The clients of a daemon
+    /// thread change between turns, so this follows them rather than the
+    /// thread config.
+    fn offer_questions_if_someone_can_answer(
+        &self,
+        operation_id: &surface::SurfaceOperationId,
+        request: HostedTurnRequest,
+    ) -> HostedTurnRequest {
+        let someone_can_answer = self
+            .resident_surface
+            .hub
+            .select_interaction_attachment_for(
+                surface::SurfaceInteractionKind::UserInput,
+                self.resident_surface
+                    .interactions
+                    .operation_origin_attachments
+                    .get(operation_id),
+            )
+            .is_some();
+        if someone_can_answer {
+            request
+        } else {
+            request.with_nobody_to_answer()
+        }
+    }
+
     pub(super) fn finish_prepared_surface_admission(
         &mut self,
         prepared: PreparedSurfaceAdmission,
@@ -5058,6 +5090,10 @@ impl ThreadActor {
             });
         if let Some(started) = runtime_started {
             hosted_request = started.apply_on_surface(hosted_request);
+        }
+        if answered_by_the_surface {
+            hosted_request =
+                self.offer_questions_if_someone_can_answer(&operation_id, hosted_request);
         }
         if let Some((_, task_id)) = &main_session_task {
             hosted_request = hosted_request.with_task_id(task_id.clone());
@@ -7152,6 +7188,10 @@ impl ThreadActor {
                     cancel,
                 }))
         }));
+        // A goal's later turns reuse the operation's config, so they keep the
+        // `ask_user_question` offer its first turn had, even if the attached
+        // clients have changed since. The tool list then stays the same for
+        // the whole operation, which keeps the cached prompt prefix.
         let context = GenerationContext::new(
             active.generation.context.fence().next(),
             active.steer_handle.clone(),
@@ -7886,6 +7926,9 @@ impl ThreadActor {
                         cancel,
                     }))
             });
+        // A resumed turn starts again, so it checks the attached clients
+        // again.
+        hosted_request = self.offer_questions_if_someone_can_answer(&operation_id, hosted_request);
         if let Some(restored) = restored_goal_binding.as_ref() {
             hosted_request = hosted_request
                 .with_operation_kind(HostedOperationKind::GoalRun)

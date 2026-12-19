@@ -23,6 +23,10 @@ use crate::{
     update_goal, update_plan, web_fetch, web_search, write_file,
 };
 
+/// The failure an `ask_user_question` call gets when nobody can answer it.
+/// It tells the model what to do instead of asking.
+pub const ASK_USER_QUESTION_UNANSWERED: &str = "Nobody can answer a question in this session. Do not ask again. Leave anything you are unsure about as it is, and list it in your final reply for the person to decide.";
+
 #[cfg(test)]
 mod windows_shell_prompt_contract_tests {
     use super::*;
@@ -710,7 +714,7 @@ pub fn tool_registry_with_memory(
 fn register_memory_tools(registry: &mut ToolRegistry) {
     let read = safe_local_read_builtin_spec(
         "memory_read",
-        r#"Read your memory. names (1 to 10) returns those entries in full, from any project. query searches the name, description and body of every entry, ignoring case, and lists up to 20 matches with their type and project. Give exactly one of names or query. Use it when an entry in the <memory> index bears on the task."#,
+        r#"Read your memory. names (1 to 10) returns those entries in full, from any project. query is keywords separated by spaces; it lists up to 20 entries whose name, description or body contains any of the keywords, ignoring case, those with more of them first, with their type and project. Separate keywords with spaces in Chinese too: a run of characters without spaces is matched as one string. Give exactly one of names or query. Use it when an entry in the <memory> index bears on the task."#,
         json!({"type":"object","properties":{
             "names":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":10},
             "query":{"type":"string","minLength":1}},"additionalProperties":false}),
@@ -722,7 +726,7 @@ fn register_memory_tools(registry: &mut ToolRegistry) {
     registry.register(BuiltinTool::new(read, BuiltinExecutor::Memory));
     let write = conservative_builtin_spec(
         "memory_write",
-        r#"Keep your own memory across conversations by creating, updating or deleting one entry. Remember what will help in later conversations: the person's preferences (type user), guidance they gave on how to work (feedback), project decisions that the code and history do not show (project), and stable outside references (reference). Save without being asked, as soon as you learn it: when the person corrects you or confirms an approach that was not obvious, or when you spent effort finding something a later conversation would otherwise look for again, such as where code moved or which approach was dropped. Do not save what the repository or its history records, the state of the current task, or secrets. Before creating, search with memory_read for an entry that already covers it and update that instead; when an entry turns out wrong, correct or delete it. name uses lowercase letters, digits and hyphens. project "current" keeps the entry to this project; "none" makes it general. create and update need description (one line, at most 120 characters), type, project and body (at most 4 KiB); update replaces the whole entry. update and delete need the entry read with memory_read or written in this conversation; if it changed since, read it again. Memory changes nothing in the workspace and needs no approval, so use this tool in every mode, plan mode included. The person sees every change and can edit or delete entries with /memory. After a change, say in one short sentence of your reply what you remembered and how it helps next time."#,
+        r#"Keep your own memory across conversations by creating, updating or deleting one entry. Remember what will help later conversations: the person's preferences (type user), guidance they gave on how to work (feedback), project decisions that the code and history do not show (project), and stable outside references (reference). Save without being asked, as soon as you learn it: when the person corrects you or confirms an approach that was not obvious, or when you spent effort finding something a later conversation would look for again, such as where code moved or which approach was dropped. Do not save what the repository or its history records, the state of the current task, or secrets. Before creating, search with memory_read for an entry that covers it and update that instead; correct or delete an entry that turns out wrong. name uses lowercase letters, digits and hyphens. project "current" keeps the entry to this project; "none" makes it general. create and update need description (one line, at most 120 characters), type, project and body (at most 4 KiB); update replaces the whole entry. Later conversations see only the description unless they read the entry, so make it the fact or rule itself (what to do or not do), not its topic. update and delete need the entry read with memory_read or written in this conversation; if it changed since, read it again. This tool changes nothing in the workspace and needs no approval: use it in every mode, plan mode included. The person sees each change and can edit or delete it on /memory. After a change, say in one short sentence of your reply what you remembered and how it helps next time."#,
         json!({"type":"object","properties":{
             "action":{"type":"string","enum":["create","update","delete"]},"name":{"type":"string"},
             "description":{"type":"string"},"type":{"type":"string","enum":["user","feedback","project","reference"]},
@@ -2076,7 +2080,7 @@ fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
     ));
     let ask_user_question = conservative_builtin_spec(
         "ask_user_question",
-        "Ask the user one to four structured questions when progress requires clarification. Each question offers two to four choices, while the user may also type a custom answer. Headless runs fail deterministically instead of blocking.",
+        "Ask the user one to four structured questions when progress requires clarification. Each question offers two to four choices, while the user may also type a custom answer.",
         json!({
             "type": "object",
             "properties": {
@@ -2531,11 +2535,9 @@ impl Tool for BuiltinTool {
             BuiltinExecutor::Computer => {
                 ToolResult::failed(request, "computer is handled by the runtime", None)
             }
-            BuiltinExecutor::AskUserQuestion => ToolResult::failed(
-                request,
-                "ask_user_question requires an interactive TUI session",
-                None,
-            ),
+            BuiltinExecutor::AskUserQuestion => {
+                ToolResult::failed(request, ASK_USER_QUESTION_UNANSWERED, None)
+            }
         }
     }
 }

@@ -938,6 +938,16 @@ impl OrcaAcpAgent {
         config.show_session_picker = false;
         config.desktop_notifications = false;
         config.history_mode = HistoryMode::Record;
+        // Only a client that declared the user-input extension can answer
+        // `ask_user_question`; for any other client the tool is not offered.
+        // A daemon thread outlives the client that opened it, so each of its
+        // turns checks the clients attached when it starts instead.
+        config.tools.headless_exec = !self.is_shared()
+            && !self
+                .state
+                .borrow()
+                .client_capabilities
+                .is_some_and(|capabilities| capabilities.user_input);
         Ok(config)
     }
 
@@ -3542,6 +3552,87 @@ mod tests {
             _cancel: &CancelToken,
         ) -> io::Result<ThreadOperationOutcome> {
             Ok(RunStatus::Success.into())
+        }
+    }
+
+    /// Records whether each turn's tool list offers `ask_user_question`.
+    #[derive(Default)]
+    struct QuestionToolExecutor {
+        offered: Mutex<Vec<bool>>,
+    }
+
+    impl ThreadOperationExecutor for QuestionToolExecutor {
+        fn run_turn(
+            &self,
+            _thread: &mut RuntimeThread,
+            _request: &HostedTurnRequest,
+            generation: &GenerationContext,
+            _events: &mut EventFactory,
+            _writer: &mut (dyn io::Write + Send),
+            _cancel: &CancelToken,
+        ) -> io::Result<ThreadOperationOutcome> {
+            let config = generation.config();
+            let provider = crate::tool_invocation::provider_config_for_agent_loop(
+                config,
+                config.cwd.as_deref().expect("session cwd"),
+                0,
+                &orca_core::subagent_types::SubagentType::General,
+                crate::tool_invocation::AgentToolPolicyContext::unrestricted(),
+                &orca_mcp::McpRegistry::default(),
+                &crate::extension::ExtensionData::new("acp-question-tool"),
+            );
+            let offered = provider
+                .tools_override
+                .expect("tool list")
+                .iter()
+                .any(|tool| tool.name == "ask_user_question");
+            self.offered.lock().unwrap().push(offered);
+            Ok(RunStatus::Success.into())
+        }
+    }
+
+    #[test]
+    fn ask_user_question_is_offered_only_to_a_client_that_answers_it() {
+        for user_input in [false, true] {
+            let cwd = tempfile::tempdir().unwrap();
+            let executor = Arc::new(QuestionToolExecutor::default());
+            let host = RuntimeHost::start_with_executor(executor.clone()).unwrap();
+            let (note_tx, _note_rx) = mpsc::channel(256);
+            let agent = OrcaAcpAgent::new(
+                host.surface_handle(),
+                test_run_config(cwd.path().to_path_buf()),
+                note_tx,
+            );
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            tokio::task::LocalSet::new().block_on(&runtime, async {
+                agent
+                    .initialize(
+                        InitializeRequest::new(ProtocolVersion::V1)
+                            .client_capabilities(extension_capabilities(1, user_input, false)),
+                    )
+                    .await
+                    .unwrap();
+                let session = agent
+                    .new_session(NewSessionRequest::new(cwd.path().to_path_buf()))
+                    .await
+                    .unwrap();
+                agent
+                    .prompt(PromptRequest::new(
+                        session.session_id,
+                        vec![ContentBlock::from("Clean up this folder".to_string())],
+                    ))
+                    .await
+                    .unwrap();
+            });
+            assert_eq!(
+                *executor.offered.lock().unwrap(),
+                [user_input],
+                "client declares userInput: {user_input}"
+            );
+            host.shutdown().unwrap();
         }
     }
 

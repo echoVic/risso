@@ -15,6 +15,8 @@ const AUTO_MEMORY_MAX_CANDIDATE_BYTES: usize = 600;
 const AUTO_MEMORY_MAX_EXTRACTED_CANDIDATES: usize = 8;
 const AUTO_MEMORY_MAX_RECALL_ENTRIES: usize = 6;
 pub(crate) const AUTO_MEMORY_RECALL_MAX_BYTES: usize = 3_072;
+const AUTO_MEMORY_EXTRACTOR_EXISTING_CANDIDATES: usize = 64;
+const AUTO_MEMORY_EXTRACTOR_EXISTING_MAX_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -241,16 +243,11 @@ fn record_automatic_candidates_for_root_impl(
 
         let store = AgentMemory::open(memory_root, DEFAULT_AGENT);
         match store.entries() {
-            Ok(entries) => manual_notes.extend(entries.filter_map(|entry| {
-                entry
-                    .project
-                    .as_deref()
-                    .is_none_or(|project| {
-                        root.file_name().and_then(|name| name.to_str())
-                            == Some(super::sha256_hex(project.as_bytes()).as_str())
-                    })
-                    .then_some(entry.body)
-            })),
+            Ok(entries) => manual_notes.extend(
+                entries
+                    .filter(|entry| agent_entry_applies_to(entry, root))
+                    .map(|entry| entry.body),
+            ),
             Err(error) => {
                 tracing::warn!(%error, "could not list agent memory for automatic capture");
             }
@@ -311,6 +308,113 @@ fn record_automatic_candidates_for_root_impl(
     // publication so an older writer cannot overwrite a newer derived view.
     publish_derived_views_best_effort(root, &candidates);
     Ok(added)
+}
+
+/// Whether an agent-memory entry is general or belongs to the project whose
+/// automatic memory lives in `root`.
+fn agent_entry_applies_to(entry: &super::agent::Entry, root: &Path) -> bool {
+    entry.project.as_deref().is_none_or(|project| {
+        root.file_name().and_then(|name| name.to_str())
+            == Some(super::sha256_hex(project.as_bytes()).as_str())
+    })
+}
+
+/// Whether `text` holds something the current secret check finds.
+fn holds_secret(text: &str) -> bool {
+    crate::thread_store::redact_sensitive_text(text) != text
+}
+
+/// What is already remembered for the project in `root`, for the extractor:
+/// the agent-memory index lines that apply to it (unless agent memory is off)
+/// and its newest automatic candidates. Each kind is listed newest first, and
+/// the oldest lines of either kind are left out first to stay within the
+/// budget. A record that holds a secret is left out before that: it may have
+/// been written by an older version, whose check missed it, or edited by
+/// hand. Read failures leave that kind out; their details are not logged
+/// because they can quote memory.
+pub(crate) fn existing_memory_for_extractor(root: &Path, agent_memory: bool) -> Option<String> {
+    const OPEN: &str = "<existing_memory>\n";
+    const CLOSE: &str = "</existing_memory>";
+    const AGENT_HEADING: &str = "Agent memory entries, newest first:\n";
+    const AUTOMATIC_HEADING: &str = "Automatic memory, newest first:\n";
+
+    // Both lists are (time, line), newest first; agent lines keep the index order.
+    let mut agent = Vec::new();
+    if agent_memory && let Some(memory_root) = parent_memory_root(root) {
+        use super::agent::{AgentMemory, DEFAULT_AGENT};
+
+        match AgentMemory::open(memory_root, DEFAULT_AGENT).entries() {
+            Ok(entries) => agent.extend(
+                entries
+                    .filter(|entry| agent_entry_applies_to(entry, root))
+                    .filter(|entry| {
+                        !holds_secret(&entry.name)
+                            && !holds_secret(&entry.description)
+                            && !holds_secret(&entry.body)
+                    })
+                    .map(|entry| (entry.updated.timestamp_millis(), entry.index_line())),
+            ),
+            Err(_) => tracing::warn!("could not list agent memory for the extractor"),
+        }
+    }
+    let mut automatic = match read_candidates(&project_candidates_path(root)) {
+        Ok(candidates) => candidates
+            .into_iter()
+            .rev()
+            .filter(|candidate| !holds_secret(&candidate.content))
+            .map(|candidate| (candidate.recorded_at_ms, format!("- {}", candidate.content)))
+            .collect(),
+        Err(_) => {
+            tracing::warn!("could not read automatic memory for the extractor");
+            Vec::new()
+        }
+    };
+    automatic.sort_by_key(|(recorded, _)| Reverse(*recorded));
+    automatic.truncate(AUTO_MEMORY_EXTRACTOR_EXISTING_CANDIDATES);
+
+    // Take the newest line of either kind while it fits.
+    let mut used = OPEN.len() + CLOSE.len();
+    let (mut agent_kept, mut automatic_kept) = (0, 0);
+    loop {
+        let take_agent = match (agent.get(agent_kept), automatic.get(automatic_kept)) {
+            (None, None) => break,
+            (Some((updated, _)), Some((recorded, _))) => updated >= recorded,
+            (next_agent, _) => next_agent.is_some(),
+        };
+        let (lines, kept, heading) = if take_agent {
+            (&agent, &mut agent_kept, AGENT_HEADING)
+        } else {
+            (&automatic, &mut automatic_kept, AUTOMATIC_HEADING)
+        };
+        let heading = if *kept == 0 { heading.len() } else { 0 };
+        let cost = heading + lines[*kept].1.len() + 1;
+        if used + cost > AUTO_MEMORY_EXTRACTOR_EXISTING_MAX_BYTES {
+            break;
+        }
+        used += cost;
+        *kept += 1;
+    }
+    if agent_kept + automatic_kept == 0 {
+        return None;
+    }
+
+    let mut output = String::from(OPEN);
+    for (heading, lines) in [
+        (AGENT_HEADING, &agent[..agent_kept]),
+        (AUTOMATIC_HEADING, &automatic[..automatic_kept]),
+    ] {
+        if lines.is_empty() {
+            continue;
+        }
+        output.push_str(heading);
+        for (_, line) in lines {
+            output.push_str(line);
+            output.push('\n');
+        }
+    }
+    output.push_str(CLOSE);
+    debug_assert_eq!(output.len(), used);
+    Some(output)
 }
 
 pub(crate) fn recall_project_memory_for_root(root: &Path, query: &str) -> Result<String, String> {
@@ -753,6 +857,194 @@ fn tokens(content: &str) -> HashSet<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::agent::{AgentMemory, Author, DEFAULT_AGENT, EntryDraft};
+    use std::sync::Arc;
+
+    fn write_ledger(root: &Path, facts: &[(i64, String)]) {
+        fs::create_dir_all(root).unwrap();
+        let candidates = facts
+            .iter()
+            .map(|(recorded_at_ms, content)| AutomaticMemoryCandidate {
+                recorded_at_ms: *recorded_at_ms,
+                ..candidate_from_text(content, "turn", "session", "digest", false).unwrap()
+            })
+            .collect::<Vec<_>>();
+        write_candidates_atomically(&project_candidates_path(root), &candidates).unwrap();
+    }
+
+    fn fact(index: usize) -> String {
+        format!("Automatic fact number {index:03} for the extractor.")
+    }
+
+    #[test]
+    fn existing_memory_keeps_the_newest_automatic_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let facts = (0..AUTO_MEMORY_EXTRACTOR_EXISTING_CANDIDATES + 6)
+            .map(|index| (index as i64 * 1_000, fact(index)))
+            .collect::<Vec<_>>();
+        write_ledger(dir.path(), &facts);
+
+        let existing = existing_memory_for_extractor(dir.path(), false).unwrap();
+
+        let expected = (6..AUTO_MEMORY_EXTRACTOR_EXISTING_CANDIDATES + 6)
+            .rev()
+            .map(|index| format!("- {}\n", fact(index)))
+            .collect::<String>();
+        assert_eq!(
+            existing,
+            format!(
+                "<existing_memory>\nAutomatic memory, newest first:\n{expected}</existing_memory>"
+            )
+        );
+    }
+
+    #[test]
+    fn existing_memory_drops_the_oldest_lines_of_both_kinds_beyond_its_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory_root = dir.path().join("memory");
+        let identity = "git-root:/work/repo";
+        let root = memory_root
+            .join("projects")
+            .join(super::super::sha256_hex(identity.as_bytes()));
+        let mut store = AgentMemory::open(&memory_root, DEFAULT_AGENT);
+        for (name, time) in [
+            ("oldest-agent-entry", "2026-12-01T10:00:00+00:00"),
+            ("newest-agent-entry", "2026-12-17T10:00:00+00:00"),
+        ] {
+            store.set_clock(Arc::new(move || {
+                chrono::DateTime::parse_from_rfc3339(time).unwrap()
+            }));
+            store
+                .create(
+                    name,
+                    EntryDraft {
+                        description: format!("Description of {name}"),
+                        kind: MemoryCategory::Feedback,
+                        project: Some(identity.into()),
+                        body: "Body".into(),
+                    },
+                    Author::Agent,
+                )
+                .unwrap();
+        }
+        // Between the two agent entries in time, and far more than the budget.
+        let start = chrono::DateTime::parse_from_rfc3339("2026-12-02T10:00:00+00:00")
+            .unwrap()
+            .timestamp_millis();
+        let long = |index: usize| format!("{} {}", fact(index), ["detail"; 60].join(" "));
+        let facts = (0..40)
+            .map(|index| (start + index as i64 * 1_000, long(index)))
+            .collect::<Vec<_>>();
+        write_ledger(&root, &facts);
+
+        let existing = existing_memory_for_extractor(&root, true).unwrap();
+
+        assert!(existing.len() <= AUTO_MEMORY_EXTRACTOR_EXISTING_MAX_BYTES);
+        assert!(existing.contains("- newest-agent-entry (feedback, this project): "));
+        assert!(!existing.contains("oldest-agent-entry"));
+        let kept = (0..40)
+            .rev()
+            .take_while(|index| existing.contains(&format!("- {}\n", long(*index))))
+            .count();
+        assert!(kept > 0 && kept < 40);
+        for index in 0..40 - kept {
+            assert!(
+                !existing.contains(&fact(index)),
+                "{index} should be dropped"
+            );
+        }
+        let next_line = format!("- {}\n", long(39 - kept));
+        assert!(existing.len() + next_line.len() > AUTO_MEMORY_EXTRACTOR_EXISTING_MAX_BYTES);
+        assert!(existing.starts_with(
+            "<existing_memory>\nAgent memory entries, newest first:\n- newest-agent-entry "
+        ));
+    }
+
+    #[test]
+    fn existing_memory_leaves_out_records_that_hold_a_secret() {
+        // 0.6.3 missed a token glued into Chinese text, so such a record can
+        // still be on disk, written then or edited in by hand.
+        let glued = format!("部署机器的令牌是ghp_{}请勿外传", "Xy9".repeat(12));
+        let dir = tempfile::tempdir().unwrap();
+        let memory_root = dir.path().join("memory");
+        let identity = "git-root:/work/repo";
+        let root = memory_root
+            .join("projects")
+            .join(super::super::sha256_hex(identity.as_bytes()));
+        let store = AgentMemory::open(&memory_root, DEFAULT_AGENT);
+        for name in ["deploy-token", "deploy-host"] {
+            store
+                .create(
+                    name,
+                    EntryDraft {
+                        description: format!("Description of {name}"),
+                        kind: MemoryCategory::Reference,
+                        project: Some(identity.into()),
+                        body: "Body".into(),
+                    },
+                    Author::Person,
+                )
+                .unwrap();
+        }
+        let path = store.entries_dir().join("deploy-token.md");
+        let raw = fs::read_to_string(&path).unwrap();
+        fs::write(&path, raw.replace("Description of deploy-token", &glued)).unwrap();
+        let clean = candidate_from_text(&fact(1), "turn", "session", "digest", false).unwrap();
+        let secret = AutomaticMemoryCandidate {
+            content: glued.clone(),
+            normalized: normalize(&glued),
+            ..clean.clone()
+        };
+        fs::create_dir_all(&root).unwrap();
+        write_candidates_atomically(&project_candidates_path(&root), &[clean, secret]).unwrap();
+
+        let existing = existing_memory_for_extractor(&root, true).unwrap();
+
+        assert!(!existing.contains("ghp_"), "{existing}");
+        assert!(!existing.contains("deploy-token"), "{existing}");
+        assert!(existing.contains("- deploy-host (reference, this project, by person): "));
+        assert!(existing.contains(&format!("- {}\n", fact(1))));
+    }
+
+    #[test]
+    fn existing_memory_leaves_out_an_entry_whose_body_holds_a_secret() {
+        let token = format!("ghp_{}", "Xy9".repeat(12));
+        let dir = tempfile::tempdir().unwrap();
+        let memory_root = dir.path().join("memory");
+        let identity = "git-root:/work/repo";
+        let root = memory_root
+            .join("projects")
+            .join(super::super::sha256_hex(identity.as_bytes()));
+        let store = AgentMemory::open(&memory_root, DEFAULT_AGENT);
+        for name in ["deploy-token", "deploy-host"] {
+            store
+                .create(
+                    name,
+                    EntryDraft {
+                        description: format!("Description of {name}"),
+                        kind: MemoryCategory::Reference,
+                        project: Some(identity.into()),
+                        body: "Body".into(),
+                    },
+                    Author::Person,
+                )
+                .unwrap();
+        }
+        // Only the body holds the token, edited in by hand.
+        let path = store.entries_dir().join("deploy-token.md");
+        let raw = fs::read_to_string(&path).unwrap();
+        fs::write(
+            &path,
+            raw.replace("Body", &format!("The token is {token}.")),
+        )
+        .unwrap();
+        fs::create_dir_all(&root).unwrap();
+
+        let existing = existing_memory_for_extractor(&root, true).unwrap();
+
+        assert!(!existing.contains("deploy-token"), "{existing}");
+        assert!(existing.contains("- deploy-host (reference, this project, by person): "));
+    }
 
     #[test]
     fn normalized_candidates_have_a_stable_token_order() {

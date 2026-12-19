@@ -4367,6 +4367,64 @@ mod tests {
     }
 
     #[test]
+    fn ask_user_question_without_an_answerer_says_what_to_do_instead() {
+        let config = config_with_permission_rules(PermissionRules::default());
+        let mut actor = ToolExecutionActor::new("tool-user-input-unanswered");
+        let mut events = EventFactory::new("tool-user-input-unanswered".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let cwd = std::env::current_dir().expect("cwd");
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let mcp_registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let mut cost_tracker = CostTracker::new(None);
+        let cancel = orca_core::cancel::CancelToken::new();
+        let task_registry =
+            TaskRegistry::new_for_cwd("tool-user-input-unanswered".to_string(), &cwd);
+        let mut background_workflows = Vec::new();
+        let mut permission_overlay = TurnPermissionOverlay::default();
+        let request = ToolRequest {
+            id: "ask-unanswered".to_string(),
+            name: ToolName::AskUserQuestion,
+            action: ActionKind::Read,
+            target: Some("Delete old_notes.txt?".to_string()),
+            raw_arguments: Some(
+                r#"{"questions":[{"header":"Notes","question":"Delete old_notes.txt?","options":[{"label":"Delete","description":"Remove it"},{"label":"Keep","description":"Leave it"}]}]}"#
+                    .to_string(),
+            ),
+        };
+
+        let (_status, result) = actor
+            .execute(
+                &config,
+                &mut events,
+                &mut sink,
+                &request,
+                ToolExecutionContext::new(&cwd, 1, true, &policy_for_tool_execution(&config))
+                    .with_services(&instructions, &memory, &mcp_registry, &hooks)
+                    .with_runtime(
+                        &mut cost_tracker,
+                        &cancel,
+                        &task_registry,
+                        &mut background_workflows,
+                        None,
+                    )
+                    .with_permission_overlay(&mut permission_overlay),
+                unused_child_executor,
+                unused_child_executor,
+            )
+            .expect("tool execution");
+
+        assert_eq!(result.status, ToolStatus::Failed);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                "Nobody can answer a question in this session. Do not ask again. Leave anything you are unsure about as it is, and list it in your final reply for the person to decide."
+            )
+        );
+    }
+
+    #[test]
     fn tool_execution_maps_interaction_io_error_to_indeterminate_terminal() {
         struct ErrorHandler;
 

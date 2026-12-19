@@ -10,7 +10,9 @@ use crate::command_surface::{
     ChoiceLayout, CommandSurface, ConfirmRequest, FormFieldKind, ItemMarker, SurfaceData,
     SurfaceForm, SurfaceItem, SurfaceKind, SurfaceView,
 };
-use crate::display_text::{truncate_to_display_width, wrap_to_display_width};
+use crate::display_text::{
+    truncate_to_display_width, wrap_path_to_display_width, wrap_to_display_width,
+};
 use crate::theme::Theme;
 
 pub(crate) const DETAIL_MIN_WIDTH: u16 = 100;
@@ -482,7 +484,10 @@ pub(crate) fn render_command_surface(
     {
         area.height -= 1;
         frame.render_widget(
-            Line::styled(format!("Files: {}", dir.display()), theme.muted_style()),
+            Line::styled(
+                format!("Files: {}", crate::workspace_status::display_cwd(dir)),
+                theme.muted_style(),
+            ),
             Rect::new(area.x, area.bottom(), area.width, 1),
         );
     }
@@ -871,13 +876,15 @@ pub(crate) fn render_confirm(
     let mut lines: Vec<_> = confirm
         .body
         .first()
-        .map(|target| {
-            Line::styled(
-                truncate_to_display_width(target, usize::from(inner_width)),
-                Style::default().fg(theme.text),
-            )
-        })
         .into_iter()
+        .flat_map(|target| {
+            if confirm.action.wraps_target() {
+                wrap_path_to_display_width(target, usize::from(inner_width))
+            } else {
+                vec![truncate_to_display_width(target, usize::from(inner_width))]
+            }
+        })
+        .map(|line| Line::styled(line, Style::default().fg(theme.text)))
         .collect();
     let mut body_lines: Vec<_> = confirm
         .body

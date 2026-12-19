@@ -1024,10 +1024,10 @@
       "windows-test-portability"
     ],
     [
-      "agent-memory-import-dangling-link-fixture",
+      "agent-memory-import-link-and-mode-fixtures",
       "crates/orca-runtime/src/memory/agent_import.rs",
       "unix_std_api",
-      1,
+      4,
       "windows-test-portability"
     ],
     [

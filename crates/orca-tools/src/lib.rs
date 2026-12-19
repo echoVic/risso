@@ -1067,6 +1067,12 @@ mod tests {
 
         assert!(tool.spec().exposure.is_model_visible());
         assert_eq!(tool.spec().name.as_str(), "ask_user_question");
+        // The tool is offered only where someone can answer, so the
+        // description makes no claim about runs where nobody can.
+        assert_eq!(
+            tool.spec().description,
+            "Ask the user one to four structured questions when progress requires clarification. Each question offers two to four choices, while the user may also type a custom answer."
+        );
         assert!(
             reg.resolve("AskUserQuestion").is_none(),
             "PascalCase spelling must not remain as an alias"
@@ -1103,12 +1109,11 @@ mod tests {
         assert!(!tool.is_concurrent_safe(&request));
         let result = reg.execute(&request, &registry::ToolContext::new(Path::new(".")));
         assert_eq!(result.status, ToolStatus::Failed);
-        assert!(
-            result
-                .error
-                .as_deref()
-                .unwrap_or_default()
-                .contains("interactive TUI session")
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                "Nobody can answer a question in this session. Do not ask again. Leave anything you are unsure about as it is, and list it in your final reply for the person to decide."
+            )
         );
     }
 

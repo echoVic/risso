@@ -33,7 +33,8 @@ pub fn memory_row(tool: &str, raw_arguments: &str, succeeded: bool) -> Option<St
                 Some(format!("Read memory {}", names.join(", ")))
             } else {
                 let query = args.get("query")?.as_str()?;
-                (!query.is_empty()).then(|| format!(r#"Searched memory "{query}""#))
+                // A query without keywords is refused, like an empty one.
+                (!query.trim().is_empty()).then(|| format!(r#"Searched memory "{query}""#))
             }
         }
         _ => None,
@@ -112,6 +113,9 @@ mod tests {
                 r#"{"names":["a","b","c","d","e","f","g","h","i","j","k"]}"#,
             ),
             ("memory_read", r#"{"query":""}"#),
+            // No keywords: memory_read refuses the query, so there was no search.
+            ("memory_read", r#"{"query":"   "}"#),
+            ("memory_read", r#"{"query":" \t\n "}"#),
             ("other", r#"{"action":"delete","name":"old"}"#),
         ] {
             assert_eq!(memory_row(tool, args, true), None, "{tool} {args}");

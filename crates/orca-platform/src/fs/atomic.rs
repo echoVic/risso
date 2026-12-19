@@ -52,6 +52,12 @@ pub fn atomic_write_private(
     })
 }
 
+/// Syncs a directory, so that a file renamed into it is still there after a
+/// crash.
+pub fn sync_directory(directory: &Path) -> Result<(), PlatformError> {
+    platform::sync_parent(directory)
+}
+
 #[cfg(unix)]
 pub(super) fn restrict_to_owner(file: &File) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -648,5 +654,23 @@ mod cleanup_move_tests {
             b"new contents",
             "cleanup move must replace the old destination"
         );
+    }
+}
+
+#[cfg(test)]
+mod sync_directory_tests {
+    use super::sync_directory;
+
+    #[test]
+    fn an_existing_directory_syncs() {
+        let directory = tempfile::tempdir().unwrap();
+        sync_directory(directory.path()).expect("an existing directory must sync");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_missing_directory_does_not_sync() {
+        let directory = tempfile::tempdir().unwrap();
+        assert!(sync_directory(&directory.path().join("missing")).is_err());
     }
 }

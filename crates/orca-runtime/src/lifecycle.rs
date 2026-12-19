@@ -929,6 +929,12 @@ impl<'a> RuntimeTaskActor<'a> {
             Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
                 Ok(ToolResult::invalid_input(request, error.to_string()))
             }
+            // No attached client can answer: say what to do instead.
+            Err(error) if error.kind() == io::ErrorKind::NotConnected => Ok(ToolResult::failed(
+                request,
+                orca_tools::registry::ASK_USER_QUESTION_UNANSWERED,
+                None,
+            )),
             result => result,
         }
     }

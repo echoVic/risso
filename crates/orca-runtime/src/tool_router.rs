@@ -514,14 +514,13 @@ impl<'a> RuntimeToolRouter<'a> {
                     Ok(result)
                 }
                 RuntimeInteractionToolDispatch::UserInput => {
+                    // A child, or any turn started without a way to reach a
+                    // person: say what to do instead of asking.
                     let Some(user_input_handler) = user_input_handler else {
                         return Ok(RuntimeToolDispatchOutput::continue_model(
                             tool_types::ToolResult::failed(
                                 execution_request,
-                                format!(
-                                    "{} requires a runtime user input handler",
-                                    execution_request.name.as_str()
-                                ),
+                                orca_tools::registry::ASK_USER_QUESTION_UNANSWERED,
                                 None,
                             ),
                         ));
@@ -1563,7 +1562,14 @@ mod tests {
                 .clone()
                 .ok_or_else(|| result.error.clone().unwrap())
         };
-        let draft = |action| json!({"action":action,"name":"language","type":"user","project":"none","description":"Preferred language","body":"Use Chinese"});
+        let draft = |action| {
+            let description = if action == "create" {
+                "Preferred language"
+            } else {
+                "Reply in Chinese"
+            };
+            json!({"action":action,"name":"language","type":"user","project":"none","description":description,"body":"Use Chinese"})
+        };
         let read = json!({"names":["language"]});
         let changed = "language changed since you last read it, or you have not read it; read it again before changing it.";
         let path = home
@@ -1571,7 +1577,7 @@ mod tests {
             .join("memory/agents/default/entries/language.md");
         assert_eq!(
             call(&first, "memory_write", draft("create")).unwrap(),
-            "Remembered language."
+            "Remembered language.\nLater conversations see this line: Preferred language\nIn one short sentence of your reply, tell the person what you remembered and how it helps next time."
         );
         let original = std::fs::read(&path).unwrap();
         assert_eq!(
@@ -1602,7 +1608,7 @@ mod tests {
         );
         assert_eq!(
             call(&second, "memory_write", draft("update")).unwrap(),
-            "Updated language."
+            "Updated language.\nLater conversations see this line: Reply in Chinese\nIn one short sentence of your reply, tell the person what you remembered and how it helps next time."
         );
         call(&first, "memory_read", read.clone()).unwrap();
         let edited = std::fs::read_to_string(&path)
@@ -1618,13 +1624,20 @@ mod tests {
         let delete = json!({"action":"delete","name":"language"});
         assert_eq!(
             call(&first, "memory_write", delete.clone()).unwrap(),
-            "Forgot language."
+            "Forgot language.\nIn one short sentence of your reply, tell the person what you forgot and why."
         );
         assert_eq!(call(&first, "memory_write", delete).unwrap_err(), changed);
         assert_eq!(
             call(&first, "memory_read", json!({"query":"x"})).unwrap(),
             "No memory matches \"x\"."
         );
+        // A query without keywords is a mistake, not a search that found nothing.
+        for query in ["", "   ", " \t\n "] {
+            assert_eq!(
+                call(&first, "memory_read", json!({ "query": query })).unwrap_err(),
+                "query needs at least one keyword; send keywords separated by spaces, or names."
+            );
+        }
         for args in [json!({}), json!({"names":["x"],"query":"x"})] {
             assert_eq!(
                 call(&first, "memory_read", args).unwrap_err(),
