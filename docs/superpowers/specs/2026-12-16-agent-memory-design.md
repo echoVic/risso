@@ -325,7 +325,10 @@ hand if it is still there.`
 Just before replacing the file, the removal reads it again: if another program
 wrote it since it was read, nothing is written, the skip stays, and the page
 says `<file> changed while the note was being removed, so it was not changed.
-Try again.`
+Try again.` Replacing the file can fail after the rename, while syncing its
+directory; the removal then reads the file again, and if it holds exactly the
+new bytes, the note is gone and the removal finishes as if the write had
+succeeded.
 When a file cannot be imported (it
 cannot be read, or its `project.json` is missing or broken), that file keeps
 its old place in the prompt as today (bounded at 7,500 bytes, beginning and

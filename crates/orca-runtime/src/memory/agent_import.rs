@@ -121,6 +121,8 @@ impl SkippedNoteError {
 enum Step {
     /// Just before the old file is read again, to see that nothing changed it.
     Reread,
+    /// Just after the old file was replaced.
+    Replaced,
 }
 
 /// What a test does at each step of a removal on its thread.
@@ -628,10 +630,19 @@ impl AgentMemory {
         if read_old(&path).ok().flatten().as_ref() != Some(&bytes) {
             return Err(SkippedNoteError::Changed);
         }
-        atomic_write(&path, &kept, AtomicWritePolicy::NoFollow).map_err(|e| match e {
-            PlatformError::ReparsePointRejected { .. } => SkippedNoteError::NotRegularFile,
-            e => not_removed(&e),
-        })?;
+        let replaced = atomic_write(&path, &kept, AtomicWritePolicy::NoFollow)
+            .map_err(|e| match e {
+                PlatformError::ReparsePointRejected { .. } => SkippedNoteError::NotRegularFile,
+                e => not_removed(&e),
+            })
+            .and_then(|()| at_step(Step::Replaced).map_err(|e| not_removed(&e)));
+        // Writing can fail after the file was replaced, while syncing its
+        // directory. Then the note is gone, and the record must follow.
+        if let Err(error) = replaced
+            && read_old(&path).ok().flatten().as_ref() != Some(&kept)
+        {
+            return Err(error);
+        }
 
         // Keep the import where it was, so it neither starts the file again
         // nor sees the shortened prefix as changed.
@@ -1895,6 +1906,56 @@ mod import_tests {
             fs::read_to_string(&source).unwrap(),
             "- first\n- appended\n"
         );
+    }
+
+    #[test]
+    fn a_replacement_that_fails_after_the_rename_still_removes_the_note() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let content = format!("- first\n- {}\n- last\n", secret(1));
+        let (source, id) = skipped_secret(&store, root.path(), &content);
+        // Syncing the directory fails after the file was replaced.
+        on_step(|step| match step {
+            Step::Replaced => Err(io::Error::other("sync failed")),
+            _ => Ok(()),
+        });
+        assert_removed(&store, &source, &id, "- first\n- last\n");
+    }
+
+    #[test]
+    fn a_replacement_that_did_not_happen_keeps_the_note_and_its_record() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let content = format!("- first\n- {}\n- last\n", secret(1));
+        let (source, id) = skipped_secret(&store, root.path(), &content);
+        let entries = store.list().unwrap().len();
+        let (path, old) = (source.clone(), content.clone());
+        on_step(move |step| match step {
+            Step::Replaced => {
+                fs::write(&path, &old).unwrap();
+                Err(io::Error::other("rename failed"))
+            }
+            _ => Ok(()),
+        });
+
+        let error = store.remove_skipped_note(&source, &id).unwrap_err();
+        assert!(
+            matches!(error, SkippedNoteError::NotRemoved(_)),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.message("user.md"),
+            "The note was not removed: rename failed"
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), content);
+        on_step(|_| Ok(()));
+        assert!(
+            store
+                .import_legacy()
+                .iter()
+                .any(|f| f.removable.as_deref() == Some(id.as_str()))
+        );
+        assert_eq!(store.list().unwrap().len(), entries);
     }
 
     #[test]
