@@ -319,11 +319,18 @@ fn agent_entry_applies_to(entry: &super::agent::Entry, root: &Path) -> bool {
     })
 }
 
+/// Whether `text` holds something the current secret check finds.
+fn holds_secret(text: &str) -> bool {
+    crate::thread_store::redact_sensitive_text(text) != text
+}
+
 /// What is already remembered for the project in `root`, for the extractor:
 /// the agent-memory index lines that apply to it (unless agent memory is off)
 /// and its newest automatic candidates. Each kind is listed newest first, and
 /// the oldest lines of either kind are left out first to stay within the
-/// budget. Read failures leave that kind out; their details are not logged
+/// budget. A record that holds a secret is left out before that: it may have
+/// been written by an older version, whose check missed it, or edited by
+/// hand. Read failures leave that kind out; their details are not logged
 /// because they can quote memory.
 pub(crate) fn existing_memory_for_extractor(root: &Path, agent_memory: bool) -> Option<String> {
     const OPEN: &str = "<existing_memory>\n";
@@ -340,6 +347,7 @@ pub(crate) fn existing_memory_for_extractor(root: &Path, agent_memory: bool) -> 
             Ok(entries) => agent.extend(
                 entries
                     .filter(|entry| agent_entry_applies_to(entry, root))
+                    .filter(|entry| !holds_secret(&entry.name) && !holds_secret(&entry.description))
                     .map(|entry| (entry.updated.timestamp_millis(), entry.index_line())),
             ),
             Err(_) => tracing::warn!("could not list agent memory for the extractor"),
@@ -349,6 +357,7 @@ pub(crate) fn existing_memory_for_extractor(root: &Path, agent_memory: bool) -> 
         Ok(candidates) => candidates
             .into_iter()
             .rev()
+            .filter(|candidate| !holds_secret(&candidate.content))
             .map(|candidate| (candidate.recorded_at_ms, format!("- {}", candidate.content)))
             .collect(),
         Err(_) => {
@@ -945,6 +954,52 @@ mod tests {
         assert!(existing.starts_with(
             "<existing_memory>\nAgent memory entries, newest first:\n- newest-agent-entry "
         ));
+    }
+
+    #[test]
+    fn existing_memory_leaves_out_records_that_hold_a_secret() {
+        // 0.6.3 missed a token glued into Chinese text, so such a record can
+        // still be on disk, written then or edited in by hand.
+        let glued = format!("部署机器的令牌是ghp_{}请勿外传", "Xy9".repeat(12));
+        let dir = tempfile::tempdir().unwrap();
+        let memory_root = dir.path().join("memory");
+        let identity = "git-root:/work/repo";
+        let root = memory_root
+            .join("projects")
+            .join(super::super::sha256_hex(identity.as_bytes()));
+        let store = AgentMemory::open(&memory_root, DEFAULT_AGENT);
+        for name in ["deploy-token", "deploy-host"] {
+            store
+                .create(
+                    name,
+                    EntryDraft {
+                        description: format!("Description of {name}"),
+                        kind: MemoryCategory::Reference,
+                        project: Some(identity.into()),
+                        body: "Body".into(),
+                    },
+                    Author::Person,
+                )
+                .unwrap();
+        }
+        let path = store.entries_dir().join("deploy-token.md");
+        let raw = fs::read_to_string(&path).unwrap();
+        fs::write(&path, raw.replace("Description of deploy-token", &glued)).unwrap();
+        let clean = candidate_from_text(&fact(1), "turn", "session", "digest", false).unwrap();
+        let secret = AutomaticMemoryCandidate {
+            content: glued.clone(),
+            normalized: normalize(&glued),
+            ..clean.clone()
+        };
+        fs::create_dir_all(&root).unwrap();
+        write_candidates_atomically(&project_candidates_path(&root), &[clean, secret]).unwrap();
+
+        let existing = existing_memory_for_extractor(&root, true).unwrap();
+
+        assert!(!existing.contains("ghp_"), "{existing}");
+        assert!(!existing.contains("deploy-token"), "{existing}");
+        assert!(existing.contains("- deploy-host (reference, this project, by person): "));
+        assert!(existing.contains(&format!("- {}\n", fact(1))));
     }
 
     #[test]
