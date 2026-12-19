@@ -1045,6 +1045,39 @@ mod memory_page_tests {
     }
 
     #[test]
+    fn memory_page_surface_names_the_old_file_in_a_failed_removal() {
+        let home = tempfile::tempdir().unwrap();
+        let _redirect = crate::history::redirect_test_orca_home(home.path());
+        let memory = home.path().join("memory");
+        fs::create_dir_all(&memory).unwrap();
+        let user = memory.join("user.md");
+        let secret = ["sk", "fixture"].join("-");
+        let (head, tail) = secret.split_at(5);
+        // Taking the copy out of the second note would join its halves into
+        // the note again, so nothing is removed.
+        let content = format!("- {secret}\n- {head}{secret}{tail}\n");
+        fs::write(&user, &content).unwrap();
+        RuntimeSurfaceHostHandle::list_memory(home.path(), true).unwrap();
+        let note: String = {
+            use sha2::Digest;
+            sha2::Sha256::digest(secret.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
+
+        let error =
+            RuntimeSurfaceHostHandle::remove_skipped_memory_note(&user, &note, "~/notes.md")
+                .unwrap_err();
+        assert_eq!(
+            error,
+            "~/notes.md still holds the note. A copy of it could not be removed safely, so the file was not changed."
+        );
+        assert!(!error.contains(&secret));
+        assert_eq!(fs::read_to_string(&user).unwrap(), content);
+    }
+
+    #[test]
     fn memory_page_surface_gives_the_project_of_old_project_notes() {
         let home = tempfile::tempdir().unwrap();
         let _redirect = crate::history::redirect_test_orca_home(home.path());

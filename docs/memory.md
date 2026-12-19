@@ -180,10 +180,16 @@ nothing from the old files goes into the prompt.
 A note skipped as a secret stays in the old file until you remove it, and
 anything that reads the file, such as a shell command the agent runs, still
 sees it. To remove it, select its row on `/memory` and press `Ctrl+D`. After you
-confirm, Risso removes that note's lines from the file and leaves the rest of
-the file as it is; nothing changes in the file unless you confirm. The next
-import does not bring the note back or import the file again. If the note is no
-longer in the file, the page says so. Text looks like a secret when it has a
+confirm, Risso removes every copy of the note from the file and leaves the rest
+of the file as it is; nothing changes in the file unless you confirm. That
+includes a copy an older Risso added to the end of another line: the text
+before it stays, and so does the line break after it when more lines follow. It
+also includes the note's text inside a longer note, since that note holds the
+secret too: the rest of the longer note stays, and its row goes. If a copy
+cannot be removed safely, the file is not changed and the page says the file
+still holds the note. The next import does not bring the note back or import
+the file again. If the note is no longer in the file, the page says so.
+Text looks like a secret when it has a
 value after a key such as `api_key:` or `token=`, or holds a credential in a
 well-known format, such as a GitHub, GitLab, Slack, Hugging Face or npm token,
 an AWS access key id, a Google API key or a JWT, wherever it appears in the

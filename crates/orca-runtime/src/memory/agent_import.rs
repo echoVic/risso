@@ -77,6 +77,8 @@ pub(crate) enum SkippedNoteError {
     NotRegularFile,
     /// The old file is not UTF-8; nothing changed.
     NotUtf8,
+    /// A copy of the note could not be removed safely; nothing changed.
+    StillHeld,
     /// Nothing changed; the reason.
     NotRemoved(String),
     /// The note was removed, but the import's record could not be saved.
@@ -91,6 +93,9 @@ impl SkippedNoteError {
                 format!("{file} is not a regular file, so the note was not removed.")
             }
             Self::NotUtf8 => format!("{file} is not valid UTF-8, so the note was not removed."),
+            Self::StillHeld => format!(
+                "{file} still holds the note. A copy of it could not be removed safely, so the file was not changed."
+            ),
             Self::NotRemoved(error) => format!("The note was not removed: {error}"),
             Self::NotSaved(error) => format!(
                 "The note was removed from {file}, but agent.json could not be saved: {error}"
@@ -139,6 +144,121 @@ fn legacy_items(text: &str) -> Vec<LegacyItem> {
     }
     finish(&mut lines, start..offset);
     items
+}
+
+/// The items of `text` whose saved text hashes to `note`, split as the import
+/// that skipped the note did, from `start`, and from the beginning for copies
+/// before that.
+fn note_items(text: &str, start: usize, note: &str) -> Vec<LegacyItem> {
+    let splits = if start > 0 { vec![0, start] } else { vec![0] };
+    let mut found = Vec::new();
+    for from in splits {
+        let Some(tail) = text.get(from..) else {
+            continue;
+        };
+        for item in legacy_items(tail) {
+            if sha256_hex(item.text.as_bytes()) == note {
+                found.push(LegacyItem {
+                    range: item.range.start + from..item.range.end + from,
+                    text: item.text,
+                });
+            }
+        }
+    }
+    found
+}
+
+/// The ways `note` can be written in a file: as the import saves it, and with
+/// CRLF line endings.
+fn note_forms(note: &str) -> Vec<String> {
+    let mut forms = vec![note.to_owned()];
+    if note.contains('\n') {
+        forms.push(note.replace('\n', "\r\n"));
+    }
+    forms
+}
+
+/// Whether `at` is in the middle of a line, after other text.
+fn mid_line(text: &str, at: usize) -> bool {
+    at > 0 && text.as_bytes()[at - 1] != b'\n'
+}
+
+/// Where to stop removing a copy glued to the end of a line, whose text ends
+/// at `end`: after the spaces that end the line. The line break stays, so the
+/// line before and the next line stay apart, unless only whitespace follows.
+fn glued_end(text: &str, end: usize) -> usize {
+    let rest = &text[end..];
+    if rest.trim().is_empty() {
+        return text.len();
+    }
+    text.len() - rest.trim_start_matches([' ', '\t']).len()
+}
+
+/// The byte ranges that hold a copy of a note: each item the import split it
+/// into, and every other place its text appears, such as a copy an older
+/// Risso glued to the end of a line, or a longer note that holds it. A copy
+/// glued to the end of a line goes with its "- " but not the text before it
+/// or the line break after it.
+fn note_copies(text: &str, items: &[LegacyItem]) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    for item in items {
+        let range = item.range.clone();
+        if mid_line(text, range.start) {
+            let copy = text[range.clone()].trim_end();
+            ranges.push(range.start..glued_end(text, range.start + copy.len()));
+        } else {
+            ranges.push(range);
+        }
+    }
+    for form in items
+        .first()
+        .map_or(Vec::new(), |item| note_forms(&item.text))
+    {
+        if form.is_empty() {
+            continue;
+        }
+        let mut from = 0;
+        while let Some(found) = text[from..].find(&form) {
+            let at = from + found;
+            let end = at + form.len();
+            let marker = text[..at].trim_end_matches([' ', '\t']);
+            let line_end = text[end..].find('\n').map_or(text.len(), |i| end + i);
+            let glued = marker.len() < at
+                && marker.ends_with('-')
+                && mid_line(text, marker.len() - 1)
+                && text[end..line_end].trim().is_empty();
+            ranges.push(if glued {
+                marker.len() - 1..glued_end(text, end)
+            } else {
+                at..end
+            });
+            // Copies may overlap.
+            from = at + text[at..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    ranges.sort_by_key(|range| range.start);
+    ranges.dedup_by(|next, previous| {
+        // Merge a range that overlaps the one before it.
+        if next.start < previous.end {
+            previous.end = previous.end.max(next.end);
+            true
+        } else {
+            false
+        }
+    });
+    ranges
+}
+
+/// `bytes` without `ranges`, which are sorted and apart.
+fn without(bytes: &[u8], ranges: &[Range<usize>]) -> Vec<u8> {
+    let mut kept = Vec::with_capacity(bytes.len());
+    let mut cursor = 0;
+    for range in ranges {
+        kept.extend_from_slice(&bytes[cursor..range.start]);
+        cursor = range.end;
+    }
+    kept.extend_from_slice(&bytes[cursor..]);
+    kept
 }
 
 /// Builds the path of a checkpoint key, which always uses '/', one component at
@@ -268,9 +388,9 @@ impl AgentMemory {
     }
 
     /// Removes a note the import skipped as a secret from its old file, and
-    /// only that note: every other byte of the file stays as it is. `note` is
-    /// the id the import reported in `ImportFailure::removable`. Errors never
-    /// hold the note's text.
+    /// only that note: every copy of its text goes, and every other byte of
+    /// the file stays as it is. `note` is the id the import reported in
+    /// `ImportFailure::removable`. Errors never hold the note's text.
     pub(crate) fn remove_skipped_note(
         &self,
         source: &Path,
@@ -318,41 +438,23 @@ impl AgentMemory {
         file.read_to_end(&mut bytes).map_err(|e| not_removed(&e))?;
         drop(file);
         let text = std::str::from_utf8(&bytes).map_err(|_| SkippedNoteError::NotUtf8)?;
-        // Split as the import that skipped the note did, from where it
-        // started, and from the beginning for copies before that.
-        let start = checkpoint.skipped[record].start;
-        let mut ranges: Vec<Range<usize>> = Vec::new();
-        let splits = if start > 0 { vec![0, start] } else { vec![0] };
-        for from in splits {
-            let Some(tail) = text.get(from..) else {
-                continue;
-            };
-            for item in legacy_items(tail) {
-                if sha256_hex(item.text.as_bytes()) == note {
-                    ranges.push(item.range.start + from..item.range.end + from);
-                }
-            }
-        }
-        ranges.sort_by_key(|range| range.start);
-        ranges.dedup_by(|next, previous| {
-            // Merge a range that overlaps the one before it.
-            if next.start < previous.end {
-                previous.end = previous.end.max(next.end);
-                true
-            } else {
-                false
-            }
-        });
-        if ranges.is_empty() {
+        let items = note_items(text, checkpoint.skipped[record].start, note);
+        let Some(first) = items.first() else {
             return gone(checkpoint);
+        };
+        let ranges = note_copies(text, &items);
+        let kept = without(&bytes, &ranges);
+        // Taking copies out can join the text around them into a new copy.
+        // Then nothing is written: success would leave the note in the file.
+        let kept_text = std::str::from_utf8(&kept).map_err(|_| SkippedNoteError::StillHeld)?;
+        let start = checkpoint.skipped[record].start;
+        if note_forms(&first.text)
+            .iter()
+            .any(|form| kept_text.contains(form.as_str()))
+            || !note_items(kept_text, start - removed_before(&ranges, start), note).is_empty()
+        {
+            return Err(SkippedNoteError::StillHeld);
         }
-        let mut kept = Vec::with_capacity(bytes.len());
-        let mut cursor = 0;
-        for range in &ranges {
-            kept.extend_from_slice(&bytes[cursor..range.start]);
-            cursor = range.end;
-        }
-        kept.extend_from_slice(&bytes[cursor..]);
         atomic_write(&path, &kept, AtomicWritePolicy::NoFollow).map_err(|e| match e {
             PlatformError::ReparsePointRejected { .. } => SkippedNoteError::NotRegularFile,
             e => not_removed(&e),
@@ -369,13 +471,16 @@ impl AgentMemory {
             progress.sha256 = sha256_hex(&kept[..progress.bytes]);
         }
         checkpoint.skipped.remove(record);
-        for skip in checkpoint
-            .skipped
-            .iter_mut()
-            .filter(|s| s.source == relative)
-        {
+        // A longer note that held a copy is no longer the note that was
+        // skipped, so its record goes too.
+        checkpoint.skipped.retain_mut(|skip| {
+            if skip.source != relative {
+                return true;
+            }
+            let found = !note_items(text, skip.start, &skip.sha256).is_empty();
             skip.start -= removed_before(&ranges, skip.start);
-        }
+            !found || !note_items(kept_text, skip.start, &skip.sha256).is_empty()
+        });
         checkpoint
             .write(&state)
             .map_err(|e| SkippedNoteError::NotSaved(e.to_string()))?;
@@ -1258,6 +1363,133 @@ mod import_tests {
         );
         assert_eq!(fs::read_to_string(&source).unwrap(), "- first\n- last");
         assert!(store.import_legacy().is_empty());
+    }
+
+    /// Appends as an older Risso did, without first ending the last line.
+    fn append(source: &Path, text: &str) {
+        fs::OpenOptions::new()
+            .append(true)
+            .open(source)
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
+    }
+
+    /// Removes the note `id` and checks that the file reads `expected`, that
+    /// the import counts all of it as imported, and that nothing is skipped
+    /// or imported again.
+    fn assert_removed(store: &AgentMemory, source: &Path, id: &str, expected: &str) {
+        let entries = store.list().unwrap().len();
+        assert_eq!(
+            store.remove_skipped_note(source, id).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        assert_eq!(fs::read_to_string(source).unwrap(), expected);
+        let checkpoint = Checkpoint::read(&state(store)).unwrap();
+        assert!(checkpoint.skipped.is_empty());
+        assert!(
+            checkpoint.imports["user.md"]
+                == Progress {
+                    bytes: expected.len(),
+                    sha256: sha256_hex(expected.as_bytes()),
+                }
+        );
+        assert!(store.import_legacy().is_empty());
+        assert_eq!(store.list().unwrap().len(), entries);
+    }
+
+    #[test]
+    fn removal_takes_out_a_second_copy_glued_to_the_previous_line() {
+        let s = secret(1);
+        for (appended, expected) in [
+            // The glued copy ends the file: the file is as before the append.
+            (format!("- {s}\n"), "- first\n- last"),
+            // A note follows: the line break stays, so the notes stay apart.
+            (format!("- {s}\n- next\n"), "- first\n- last\n- next\n"),
+            (
+                format!("- {s}\r\n- next\r\n"),
+                "- first\n- last\r\n- next\r\n",
+            ),
+        ] {
+            let root = tempdir().unwrap();
+            let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+            let (source, id) =
+                skipped_secret(&store, root.path(), &format!("- {s}\n- first\n- last"));
+            append(&source, &appended);
+            // The import keeps one record for both copies.
+            let failures = store.import_legacy();
+            let [skip] = failures.as_slice() else {
+                panic!("expected one skipped note: {failures:?}");
+            };
+            assert_eq!(skip.removable.as_deref(), Some(id.as_str()));
+
+            assert_removed(&store, &source, &id, expected);
+        }
+    }
+
+    #[test]
+    fn removing_a_glued_note_keeps_the_next_note_on_its_own_line() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let source = legacy(root.path(), "user.md", "- first\n- last");
+        assert!(store.import_legacy().is_empty());
+        append(&source, &format!("- {}\n", secret(1)));
+        let failures = store.import_legacy();
+        let id = failures[0].removable.clone().unwrap();
+        append(&source, "- next\n");
+        assert_eq!(store.import_legacy().len(), 1);
+
+        assert_removed(&store, &source, &id, "- first\n- last\n- next\n");
+        assert_eq!(note(&store, "next").body, "next");
+    }
+
+    #[test]
+    fn removal_takes_the_note_out_of_a_longer_note_that_holds_it() {
+        // The longer note holds the secret as well, so its copy is removed
+        // too. The rest of the longer note stays in the file.
+        let s = secret(1);
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let source = legacy(
+            root.path(),
+            "user.md",
+            &format!("- {s}\n- deploy with {s} on Fridays\n- kept\n"),
+        );
+        let failures = store.import_legacy();
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        let id = sha256_hex(s.as_bytes());
+        assert!(
+            failures
+                .iter()
+                .any(|f| f.removable.as_deref() == Some(id.as_str()))
+        );
+
+        // The longer note's record goes too: that note is no longer in the file.
+        assert_removed(&store, &source, &id, "- deploy with  on Fridays\n- kept\n");
+    }
+
+    #[test]
+    fn removal_changes_nothing_when_a_copy_cannot_be_removed_safely() {
+        let s = secret(1);
+        let (head, tail) = s.split_at(5);
+        // Taking the copy out of the second note would join its two halves
+        // into the note again.
+        let content = format!("- {s}\n- {head}{s}{tail}\n- kept\n");
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let source = legacy(root.path(), "user.md", &content);
+        store.import_legacy();
+        let id = sha256_hex(s.as_bytes());
+        let before = fs::read(state(&store)).unwrap();
+
+        let error = store.remove_skipped_note(&source, &id).unwrap_err();
+        assert!(matches!(error, SkippedNoteError::StillHeld), "{error:?}");
+        assert_eq!(
+            error.message("user.md"),
+            "user.md still holds the note. A copy of it could not be removed safely, so the file was not changed."
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), content);
+        assert_eq!(fs::read(state(&store)).unwrap(), before);
     }
 
     #[test]
