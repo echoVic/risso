@@ -517,7 +517,8 @@ the tool only if one of them can answer. An ACP client can answer only if it
 declares `userInput` in the `orca.dev/interactionCapabilities` initialize
 metadata. A shared ACP daemon session follows the clients attached at each
 turn, not the client that opened the session. A settings change during a turn
-does not change what that turn offers.
+does not change what that turn offers. A goal's later turns keep what its first
+turn offered.
 
 If no attached client can answer when the model calls `ask_user_question`, such
 as in a child agent, the call fails with: "Nobody can answer a question in this

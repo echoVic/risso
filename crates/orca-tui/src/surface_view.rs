@@ -10,7 +10,9 @@ use crate::command_surface::{
     ChoiceLayout, CommandSurface, ConfirmRequest, FormFieldKind, ItemMarker, SurfaceData,
     SurfaceForm, SurfaceItem, SurfaceKind, SurfaceView,
 };
-use crate::display_text::{truncate_to_display_width, wrap_to_display_width};
+use crate::display_text::{
+    truncate_to_display_width, wrap_path_to_display_width, wrap_to_display_width,
+};
 use crate::theme::Theme;
 
 pub(crate) const DETAIL_MIN_WIDTH: u16 = 100;
@@ -877,7 +879,7 @@ pub(crate) fn render_confirm(
         .into_iter()
         .flat_map(|target| {
             if confirm.action.wraps_target() {
-                wrap_to_display_width(target, usize::from(inner_width))
+                wrap_path_to_display_width(target, usize::from(inner_width))
             } else {
                 vec![truncate_to_display_width(target, usize::from(inner_width))]
             }

@@ -852,7 +852,7 @@ mod tests {
         );
         // An 80-column terminal leaves 68 columns inside the dialog. The path
         // is longer, so it wraps, and every part of it is drawn.
-        let rows = crate::display_text::wrap_to_display_width(&display_cwd(&source), 68);
+        let rows = crate::display_text::wrap_path_to_display_width(&display_cwd(&source), 68);
         assert!(rows.len() > 1, "{rows:?}");
         assert!(rows.last().unwrap().ends_with("memory.md"), "{rows:?}");
         for row in &rows {
@@ -863,6 +863,34 @@ mod tests {
             "{frame}"
         );
         assert!(frame.contains("Remove"), "{frame}");
+    }
+
+    #[test]
+    fn the_remove_dialog_keeps_every_space_of_the_path_at_a_narrow_width() {
+        let source = dirs::home_dir()
+            .expect("a home directory")
+            .join("my  project")
+            .join("memory.md");
+        assert_eq!(display_cwd(&source), "~/my  project/memory.md");
+        let mut state = page_with_skipped_secret(&source);
+        key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        // A 24-column terminal leaves 16 columns inside the dialog.
+        let frame = frame_string(&mut state, 24, 24);
+        for row in ["~/my  project/me", "mory.md"] {
+            assert!(
+                frame.lines().any(|line| line.contains(row)),
+                "{row} in {frame}"
+            );
+        }
+        // Removing still acts on the path itself.
+        let Some(crate::command_surface::ConfirmAction::RemoveSkippedMemoryNote {
+            source: removed,
+            ..
+        }) = state.confirm.as_ref().map(|confirm| &confirm.action)
+        else {
+            panic!("the remove dialog is open");
+        };
+        assert_eq!(removed, &source);
     }
 
     #[test]

@@ -104,6 +104,32 @@ pub(crate) fn wrap_to_display_width(text: &str, width: usize) -> Vec<String> {
     rows.finish()
 }
 
+/// A path broken into rows at most `width` columns wide, between any two
+/// graphemes and never inside one. Unlike prose, every space is kept as it
+/// is, so the rows joined give the path back. A grapheme wider than a row
+/// gets a row of its own.
+pub(crate) fn wrap_path_to_display_width(path: &str, width: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    if width == 0 {
+        return rows;
+    }
+    let mut row = String::new();
+    let mut row_width = 0;
+    for grapheme in path.graphemes(true) {
+        let grapheme_width = UnicodeWidthStr::width(grapheme);
+        if !row.is_empty() && row_width + grapheme_width > width {
+            rows.push(std::mem::take(&mut row));
+            row_width = 0;
+        }
+        row.push_str(grapheme);
+        row_width += grapheme_width;
+    }
+    if !row.is_empty() {
+        rows.push(row);
+    }
+    rows
+}
+
 struct RowFiller {
     width: usize,
     rows: Vec<String>,
@@ -257,6 +283,38 @@ mod tests {
                         "{width}: {grapheme:?} in {rows:?}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_wrapped_path_keeps_every_space_and_every_wide_character_whole() {
+        assert_eq!(
+            wrap_path_to_display_width("~/my  project/memory.md", 8),
+            ["~/my  pr", "oject/me", "mory.md"]
+        );
+        assert_eq!(
+            wrap_path_to_display_width("~/工作  区/memory.md", 5),
+            ["~/工", "作  ", "区/me", "mory.", "md"]
+        );
+        assert!(wrap_path_to_display_width("anything", 0).is_empty());
+        let path = "~/e\u{301}clair  👨‍👩‍👧‍👦 家族/1️⃣  notes /memory.md";
+        let widest = path
+            .graphemes(true)
+            .map(UnicodeWidthStr::width)
+            .max()
+            .unwrap();
+        for width in 1..=30 {
+            let rows = wrap_path_to_display_width(path, width);
+            // Every character is kept, spaces included, in order.
+            assert_eq!(rows.concat(), path, "{width}: {rows:?}");
+            for row in &rows {
+                let row_width = UnicodeWidthStr::width(row.as_str());
+                // A character wider than the row gets a row of its own.
+                assert!(
+                    row_width <= width || (width < widest && row.graphemes(true).count() == 1),
+                    "{width}: {row:?}"
+                );
             }
         }
     }

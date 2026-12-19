@@ -2057,6 +2057,13 @@ struct SuspendThenResumeExecutor {
     entered: SyncSender<usize>,
 }
 
+/// Like `SuspendThenResumeExecutor`, but each run also reports whether its
+/// turn offers `ask_user_question`.
+struct SuspendThenReportQuestionOfferExecutor {
+    calls: AtomicUsize,
+    offered: SyncSender<(usize, bool)>,
+}
+
 struct CancelAwareShutdownExecutor {
     entered: SyncSender<()>,
     cancel_observed: SyncSender<()>,
@@ -2164,6 +2171,12 @@ struct SurfaceGoalContinueThenUpdateExecutor {
 
 struct SurfaceGoalPlanThenUpdateExecutor {
     calls: AtomicUsize,
+}
+
+/// Records whether each turn offers `ask_user_question`, then runs `inner`.
+struct QuestionOfferRecordingExecutor<E> {
+    inner: E,
+    offers: Mutex<Vec<bool>>,
 }
 
 struct SurfaceGoalCostBudgetExecutor;
@@ -2715,6 +2728,25 @@ impl ThreadOperationExecutor for SurfaceGoalPlanThenUpdateExecutor {
     }
 }
 
+impl<E: ThreadOperationExecutor> ThreadOperationExecutor for QuestionOfferRecordingExecutor<E> {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        events: &mut EventFactory,
+        writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        self.offers
+            .lock()
+            .unwrap()
+            .push(generation_offers_ask_user_question(generation));
+        self.inner
+            .run_turn(thread, request, generation, events, writer, cancel)
+    }
+}
+
 impl ThreadOperationExecutor for SurfaceGoalCostBudgetExecutor {
     fn run_turn(
         &self,
@@ -2968,6 +3000,49 @@ impl ThreadOperationExecutor for SuspendThenResumeExecutor {
     ) -> io::Result<ThreadOperationOutcome> {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         self.entered.send(call).expect("report executor entry");
+        if call == 0 {
+            while !cancel.is_cancelled() {
+                std::thread::yield_now();
+            }
+            thread.lifecycle_mut().finish_task(RunStatus::Cancelled);
+            return Ok(RunStatus::Cancelled.into());
+        }
+        thread.lifecycle_mut().finish_task(RunStatus::Success);
+        Ok(RunStatus::Success.into())
+    }
+}
+
+fn generation_offers_ask_user_question(generation: &GenerationContext) -> bool {
+    let config = generation.config();
+    crate::tool_invocation::provider_config_for_agent_loop(
+        config,
+        config.cwd.as_deref().expect("session cwd"),
+        0,
+        &orca_core::subagent_types::SubagentType::General,
+        crate::tool_invocation::AgentToolPolicyContext::unrestricted(),
+        &orca_mcp::McpRegistry::default(),
+        &crate::extension::ExtensionData::new("question-offer-test"),
+    )
+    .tools_override
+    .expect("tool list")
+    .iter()
+    .any(|tool| tool.name == "ask_user_question")
+}
+
+impl ThreadOperationExecutor for SuspendThenReportQuestionOfferExecutor {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let call = self.calls.fetch_add(1, Ordering::SeqCst);
+        self.offered
+            .send((call, generation_offers_ask_user_question(generation)))
+            .expect("report question offer");
         if call == 0 {
             while !cancel.is_cancelled() {
                 std::thread::yield_now();
@@ -5933,6 +6008,105 @@ fn typed_manual_compaction_history_failure_keeps_conversation_and_context_recove
     );
     resumed.shutdown().expect("shutdown recovered thread");
     resumed_host.shutdown().expect("shutdown recovered host");
+}
+
+#[test]
+fn a_resumed_turn_offers_ask_user_question_only_when_a_client_can_answer() {
+    // A resumed turn starts again, so it checks the attached clients again.
+    for can_answer in [false, true] {
+        let cwd = tempfile::tempdir().unwrap();
+        let (offered_tx, offered_rx) = mpsc::sync_channel(2);
+        let host =
+            RuntimeHost::start_with_executor(Arc::new(SuspendThenReportQuestionOfferExecutor {
+                calls: AtomicUsize::new(0),
+                offered: offered_tx,
+            }))
+            .expect("start runtime host");
+        let thread = host
+            .start_thread(
+                surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+                "resume and check the question offer",
+            )
+            .expect("start recorded runtime thread");
+        let surface = thread.surface();
+        let attachment = if can_answer {
+            fresh_surface_interaction_attachment(&surface)
+        } else {
+            fresh_surface_attachment(&surface)
+        };
+        let _subscription = surface
+            .claim_subscription(&attachment.subscription)
+            .expect("claim subscription");
+        let reserved = committed_surface_value(
+            attachment
+                .client
+                .reserve_operation(
+                    surface_request_id(),
+                    surface_user_turn_intent(&attachment.baseline.snapshot, "resume me"),
+                )
+                .expect("reserve typed operation"),
+        );
+        let operation_id = reserved.operation_id.clone();
+        let _ = committed_surface_value(
+            attachment
+                .client
+                .admit_reserved(
+                    surface_request_id(),
+                    operation_id.clone(),
+                    reserved.lease.lease_id,
+                )
+                .expect("admit typed operation"),
+        );
+        assert_eq!(
+            offered_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+            (0, can_answer),
+            "first turn, client can answer: {can_answer}"
+        );
+        thread
+            .suspend_surface_operation_for_test(operation_id.clone())
+            .expect("suspend typed operation");
+        let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+        loop {
+            let recovery = fresh_surface_attachment_with_capabilities(
+                &surface,
+                BTreeSet::from([surface::SurfaceCapability::ReadSnapshot]),
+            )
+            .baseline
+            .snapshot
+            .recoverable_user_operation()
+            .expect("suspended operation is recoverable");
+            match attachment
+                .client
+                .resume_recoverable(surface_request_id(), recovery)
+            {
+                Ok(resumed) => {
+                    let _ = committed_surface_value(resumed);
+                    break;
+                }
+                Err(surface::SurfaceClientCommandError::RuntimeUnavailable)
+                    if Instant::now() < deadline =>
+                {
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("resume failed: {error:?}"),
+            }
+        }
+        assert_eq!(
+            offered_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+            (1, can_answer),
+            "resumed turn, client can answer: {can_answer}"
+        );
+        let terminal = attachment
+            .client
+            .wait_operation_terminal(surface_request_id(), operation_id)
+            .expect("wait resumed operation terminal");
+        assert!(matches!(
+            terminal,
+            surface::WaitOperationTerminalResult::Terminal { value }
+                if matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+        ));
+        host.shutdown().expect("shutdown runtime host");
+    }
 }
 
 #[test]
@@ -23435,6 +23609,72 @@ fn surface_goal_plan_only_progress_continues_without_a_synthetic_gap() {
     );
     host.shutdown()
         .expect("shutdown plan-progress Goal runtime");
+}
+
+#[test]
+fn a_goals_later_turns_keep_the_question_offer_of_its_first_turn() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(QuestionOfferRecordingExecutor {
+        inner: SurfaceGoalPlanThenUpdateExecutor {
+            calls: AtomicUsize::new(0),
+        },
+        offers: Mutex::new(Vec::new()),
+    });
+    let host = RuntimeHost::start_with_executor(executor.clone()).expect("start Goal runtime");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "Goal question offer",
+        )
+        .expect("start recorded Goal thread");
+    let surface_handle = thread.surface();
+    // This client cannot answer a question, so the first turn does not
+    // offer `ask_user_question`, although the thread config would.
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &surface_handle,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageGoal,
+        ]),
+    );
+    let _subscription = surface_handle
+        .claim_subscription(&attachment.subscription)
+        .expect("claim subscription");
+    let output = committed_surface_value(
+        attachment
+            .client
+            .goal_mutation(
+                surface_request_id(),
+                surface::GoalMutationAction::SetAndRun {
+                    expected_goal: surface::ExpectedGoal::None,
+                    objective: surface::NonEmptyText::try_new("keep the question offer").unwrap(),
+                    token_budget: None,
+                    input: supplied_surface_goal_input("update the plan, then finish"),
+                },
+            )
+            .expect("submit Goal"),
+    );
+    let operation_id = output.operation_id.expect("Goal operation id");
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait Goal terminal");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal {
+            value: surface::OperationTerminalAtCursor {
+                terminal: surface::OperationTerminal::Succeeded { .. },
+                ..
+            }
+        }
+    ));
+    assert_eq!(*executor.offers.lock().unwrap(), vec![false, false]);
+    host.shutdown().expect("shutdown Goal runtime");
 }
 
 #[test]
