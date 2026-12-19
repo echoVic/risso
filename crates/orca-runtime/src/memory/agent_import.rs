@@ -60,12 +60,47 @@ fn is_zero(value: &usize) -> bool {
     *value == 0
 }
 
-/// How many bytes of `ranges` lie before `offset`.
-fn removed_before(ranges: &[Range<usize>], offset: usize) -> usize {
-    ranges
-        .iter()
-        .map(|range| range.end.min(offset) - range.start.min(offset))
-        .sum()
+/// The ranges a removal takes out of a file, sorted and apart, with the
+/// number of bytes before each, so that the bytes removed before an offset
+/// take one binary search.
+struct Removed<'a> {
+    ranges: &'a [Range<usize>],
+    /// How many bytes the ranges before each range hold.
+    sums: Vec<usize>,
+}
+
+impl<'a> Removed<'a> {
+    fn new(ranges: &'a [Range<usize>]) -> Self {
+        let mut total = 0;
+        let sums = ranges
+            .iter()
+            .map(|range| {
+                let before = total;
+                total += range.len();
+                before
+            })
+            .collect();
+        Self { ranges, sums }
+    }
+
+    /// How many bytes of the ranges lie before `offset`.
+    fn before(&self, offset: usize) -> usize {
+        // Every range before the last one that starts before `offset` ends
+        // before it too.
+        match self.ranges.partition_point(|range| range.start < offset) {
+            0 => 0,
+            n => self.sums[n - 1] + self.ranges[n - 1].end.min(offset) - self.ranges[n - 1].start,
+        }
+    }
+
+    /// Where each range was, in the file without them.
+    fn points(&self) -> Vec<usize> {
+        self.ranges
+            .iter()
+            .zip(&self.sums)
+            .map(|(range, before)| range.start - before)
+            .collect()
+    }
 }
 
 impl SkippedItem {
@@ -365,16 +400,17 @@ fn note_copies(text: &str, items: &[LegacyItem]) -> Vec<Range<usize>> {
 }
 
 /// Records for the items of `kept`, split from `start`, that held a removed
-/// copy, at one of the offsets in `removed`, and that the import would still
-/// skip as secrets.
+/// copy, at one of the sorted offsets in `removed`, and that the import would
+/// still skip as secrets.
 fn secrets_left(kept: &str, start: usize, removed: &[usize], source: &str) -> Vec<SkippedItem> {
     legacy_items(&kept[start..])
         .into_iter()
         .filter(|item| {
             let range = item.range.start + start..item.range.end + start;
+            // The first copy at or after the item's start.
             removed
-                .iter()
-                .any(|&at| range.contains(&at) || (at == range.end && range.end == kept.len()))
+                .get(removed.partition_point(|&at| at < range.start))
+                .is_some_and(|&at| at < range.end || (at == range.end && range.end == kept.len()))
         })
         .filter(|item| !item.text.is_empty() && refused_as_secret(&item.text))
         .map(|item| SkippedItem {
@@ -631,6 +667,7 @@ impl AgentMemory {
         }
         let first = &items[0];
         let ranges = note_copies(text, &items);
+        let taken = Removed::new(&ranges);
         let kept = without(&bytes, &ranges);
         // Taking copies out can join the text around them into a new copy.
         // Then nothing is written: success would leave the note in the file.
@@ -639,7 +676,7 @@ impl AgentMemory {
         if note_forms(&first.text)
             .iter()
             .any(|form| kept_text.contains(form.as_str()))
-            || !note_items(kept_text, start - removed_before(&ranges, start), note).is_empty()
+            || !note_items(kept_text, start - taken.before(start), note).is_empty()
         {
             return Err(SkippedNoteError::StillHeld);
         }
@@ -654,23 +691,20 @@ impl AgentMemory {
         });
         let moved = progress.is_some();
         if let Some(progress) = progress {
-            progress.bytes -= removed_before(&ranges, progress.bytes);
+            progress.bytes -= taken.before(progress.bytes);
             progress.sha256 = sha256_hex(&kept[..progress.bytes]);
             progress.pending = None;
         }
         done.skipped.remove(record);
         // Where each copy was, in the kept file.
-        let removed: Vec<usize> = ranges
-            .iter()
-            .map(|range| range.start - removed_before(&ranges, range.start))
-            .collect();
+        let removed = taken.points();
         let mut left = Vec::new();
         done.skipped.retain_mut(|skip| {
             if skip.source != relative {
                 return true;
             }
             let found = !note_items(text, skip.start, &skip.sha256).is_empty();
-            skip.start -= removed_before(&ranges, skip.start);
+            skip.start -= taken.before(skip.start);
             if !found || !note_items(kept_text, skip.start, &skip.sha256).is_empty() {
                 return true;
             }
@@ -2234,18 +2268,56 @@ mod import_tests {
     }
 
     #[test]
-    fn many_copies_on_one_line_are_found_in_time() {
-        // Looking for the end of the line after every copy made this take
-        // time that grows with the square of the number of copies.
+    fn the_bytes_removed_before_each_offset_are_counted() {
+        // Copies next to each other give ranges that touch.
+        let ranges = [2..4, 6..9, 9..10, 13..14];
+        let removed = Removed::new(&ranges);
+        for offset in 0..=16 {
+            let counted: usize = ranges
+                .iter()
+                .map(|range| range.end.min(offset) - range.start.min(offset))
+                .sum();
+            assert_eq!(removed.before(offset), counted, "{offset}");
+        }
+        assert_eq!(removed.points(), [2, 4, 4, 7]);
+    }
+
+    #[test]
+    fn many_copies_on_one_line_are_removed_in_time() {
+        // Looking for the end of the line after every copy, or counting the
+        // bytes removed before every copy, made this take time that grows
+        // with the square of the number of copies.
         let copies = 300_000;
-        for separator in [" ", " - "] {
+        for (separator, expected) in [
+            (" ", format!("- x{}\n", " ".repeat(copies))),
+            // The last copy ends its line, so it goes with its "- ".
+            (" - ", format!("- x{} ", " - ".repeat(copies - 1))),
+        ] {
             let s = secret(1);
-            let text = format!("- {s}\n- x{}\n", format!("{separator}{s}").repeat(copies));
-            let ranges = in_time(move || {
-                let items = note_items(&text, 0, &sha256_hex(s.as_bytes()));
-                note_copies(&text, &items)
+            let root = tempdir().unwrap();
+            let content = format!("- {s}\n- x{}\n", format!("{separator}{s}").repeat(copies));
+            let source = legacy(root.path(), "user.md", &content);
+            let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+            assert_eq!(store.import_legacy().len(), 2, "{separator:?}");
+
+            let (dir, path, id) = (
+                root.path().to_owned(),
+                source.clone(),
+                sha256_hex(s.as_bytes()),
+            );
+            let removal = in_time(move || {
+                AgentMemory::open(&dir, DEFAULT_AGENT).remove_skipped_note(&path, &id)
             });
-            assert_eq!(ranges.len(), copies + 1, "{separator:?}");
+            assert_eq!(
+                removal.unwrap(),
+                SkippedNoteRemoval::Removed,
+                "{separator:?}"
+            );
+            assert!(
+                fs::read_to_string(&source).unwrap() == expected,
+                "{separator:?}"
+            );
+            assert!(store.import_legacy().is_empty(), "{separator:?}");
         }
     }
 
