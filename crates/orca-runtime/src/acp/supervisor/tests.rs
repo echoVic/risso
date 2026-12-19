@@ -2097,6 +2097,152 @@ fn shared_connections_scope_read_text_file_responses_and_fail_closed() {
     });
 }
 
+/// Reports whether each turn's tool list offers `ask_user_question`.
+struct QuestionOfferExecutor {
+    offered_tx: std::sync::mpsc::SyncSender<bool>,
+}
+
+impl ThreadOperationExecutor for QuestionOfferExecutor {
+    fn run_turn(
+        &self,
+        _thread: &mut RuntimeThread,
+        _request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        _events: &mut EventFactory,
+        _writer: &mut (dyn io::Write + Send),
+        _cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        let config = generation.config();
+        let provider = crate::tool_invocation::provider_config_for_agent_loop(
+            config,
+            config.cwd.as_deref().expect("session cwd"),
+            0,
+            &orca_core::subagent_types::SubagentType::General,
+            crate::tool_invocation::AgentToolPolicyContext::unrestricted(),
+            &orca_mcp::McpRegistry::default(),
+            &crate::extension::ExtensionData::new("acp-daemon-question-tool"),
+        );
+        let offered = provider
+            .tools_override
+            .expect("tool list")
+            .iter()
+            .any(|tool| tool.name == "ask_user_question");
+        self.offered_tx.send(offered).unwrap();
+        Ok(RunStatus::Success.into())
+    }
+}
+
+#[test]
+fn a_daemon_turn_offers_ask_user_question_only_when_its_client_can_answer() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&runtime, async {
+        let (offered_tx, offered_rx) = std::sync::mpsc::sync_channel(1);
+        let host =
+            RuntimeHost::start_with_executor(Arc::new(QuestionOfferExecutor { offered_tx }))
+                .unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let config = test_config(cwd.path().canonicalize().unwrap());
+        let shared = super::super::shared::SharedSessions::default();
+        // `asker` declares userInput and can answer a question; `silent` cannot.
+        let mut clients = Vec::new();
+        for user_input in [true, false] {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let (client_read, mut client_write) = tokio::io::split(client);
+            let (server_read, server_write) = tokio::io::split(server);
+            let connection = tokio::task::spawn_local(run_shared_connection(
+                host.surface_handle(),
+                config.clone(),
+                server_read,
+                server_write,
+                shared.clone(),
+            ));
+            let mut client_read = BufReader::new(client_read);
+            let mut meta = serde_json::Map::new();
+            meta.insert(
+                crate::acp::agent::ORCA_ACP_INTERACTION_CAPABILITIES_META_KEY.to_string(),
+                json!({"version": 1, "userInput": user_input}),
+            );
+            write_request(
+                &mut client_write,
+                1,
+                "initialize",
+                InitializeRequest::new(ProtocolVersion::V1)
+                    .client_capabilities(ClientCapabilities::new().meta(meta)),
+            )
+            .await;
+            let initialized = read_response(&mut client_read, 1).await;
+            assert_eq!(initialized["result"]["protocolVersion"], 1);
+            clients.push((client_read, client_write, connection));
+        }
+        let mut next_id = 2;
+        // Each case: who opens the thread, who joins it, who prompts, and
+        // whether that turn may offer the question tool.
+        for (opener, prompter, offered) in [(0, 1, false), (0, 0, true), (1, 0, true)] {
+            let joiner = 1 - opener;
+            let (open_read, open_write, _) = &mut clients[opener];
+            write_request(
+                open_write,
+                next_id,
+                "session/new",
+                NewSessionRequest::new(config.cwd.clone().unwrap()),
+            )
+            .await;
+            let created = read_response(open_read, next_id).await;
+            let session_id = created["result"]["sessionId"]
+                .as_str()
+                .unwrap_or_else(|| panic!("shared session id: {created}"))
+                .to_string();
+            next_id += 1;
+            let (join_read, join_write, _) = &mut clients[joiner];
+            write_request(
+                join_write,
+                next_id,
+                "session/load",
+                LoadSessionRequest::new(
+                    SessionId::new(session_id.clone()),
+                    config.cwd.clone().unwrap(),
+                ),
+            )
+            .await;
+            let loaded = read_response(join_read, next_id).await;
+            assert!(loaded.get("result").is_some(), "{loaded}");
+            next_id += 1;
+            let (prompt_read, prompt_write, _) = &mut clients[prompter];
+            write_request(
+                prompt_write,
+                next_id,
+                "session/prompt",
+                PromptRequest::new(
+                    SessionId::new(session_id),
+                    vec![ContentBlock::from("Clean up this folder".to_string())],
+                ),
+            )
+            .await;
+            let prompted = read_response(prompt_read, next_id).await;
+            assert_eq!(prompted["result"]["stopReason"], "end_turn", "{prompted}");
+            next_id += 1;
+            assert_eq!(
+                offered_rx.recv_timeout(TEST_TIMEOUT).unwrap(),
+                offered,
+                "opened by client {opener}, prompted by client {prompter}"
+            );
+        }
+        for (_, mut client_write, connection) in clients {
+            client_write.shutdown().await.unwrap();
+            tokio::time::timeout(TEST_TIMEOUT, connection)
+                .await
+                .expect("shared connection shutdown")
+                .expect("shared connection task")
+                .expect("clean shared connection");
+        }
+        host.shutdown().unwrap();
+    });
+}
+
 #[test]
 fn production_connection_routes_write_text_file_after_runtime_delivery_barrier() {
     let runtime = tokio::runtime::Builder::new_current_thread()

@@ -323,8 +323,10 @@ pub struct ToolConfig {
     #[serde(skip)]
     pub shell_enforcement_decision: Option<crate::capability::SandboxEnforcementDecision>,
     /// Advertisement only: nobody can answer `ask_user_question` in this
-    /// session. Set for an exec run without an interactive input transport
-    /// and for an ACP client that did not declare the user-input extension.
+    /// session. Set for an exec run without an interactive input transport,
+    /// for a non-daemon ACP client that did not declare the user-input
+    /// extension, and on a single turn when no attached client can answer as
+    /// it starts.
     #[serde(skip)]
     pub headless_exec: bool,
     /// Canonical workspace path selected by the runtime.

@@ -3800,10 +3800,14 @@ impl ThreadActor {
             }
         }
         if let Some(active) = active {
+            // Settings do not change who can answer a question; the turn
+            // keeps the `ask_user_question` offer it started with.
+            let headless_exec = active.config.tools.headless_exec;
             active.config = next_config.clone();
+            active.config.tools.headless_exec = headless_exec;
             active
                 .execution_policy
-                .publish(next_config.clone(), next_revision.get());
+                .publish(active.config.clone(), next_revision.get());
         }
         self.config = next_config;
         self.persist_surface_settings_metadata_if_recorded(&next_settings.effective)
@@ -5058,6 +5062,24 @@ impl ThreadActor {
             });
         if let Some(started) = runtime_started {
             hosted_request = started.apply_on_surface(hosted_request);
+        }
+        // Offer `ask_user_question` only if a client that can answer is
+        // attached as the turn starts. The clients of a daemon thread change
+        // between turns, so this follows them rather than the thread config.
+        if answered_by_the_surface
+            && self
+                .resident_surface
+                .hub
+                .select_interaction_attachment_for(
+                    surface::SurfaceInteractionKind::UserInput,
+                    self.resident_surface
+                        .interactions
+                        .operation_origin_attachments
+                        .get(&operation_id),
+                )
+                .is_none()
+        {
+            hosted_request = hosted_request.with_nobody_to_answer();
         }
         if let Some((_, task_id)) = &main_session_task {
             hosted_request = hosted_request.with_task_id(task_id.clone());

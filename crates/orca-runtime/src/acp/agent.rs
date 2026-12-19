@@ -940,11 +940,14 @@ impl OrcaAcpAgent {
         config.history_mode = HistoryMode::Record;
         // Only a client that declared the user-input extension can answer
         // `ask_user_question`; for any other client the tool is not offered.
-        config.tools.headless_exec = !self
-            .state
-            .borrow()
-            .client_capabilities
-            .is_some_and(|capabilities| capabilities.user_input);
+        // A daemon thread outlives the client that opened it, so each of its
+        // turns checks the clients attached when it starts instead.
+        config.tools.headless_exec = !self.is_shared()
+            && !self
+                .state
+                .borrow()
+                .client_capabilities
+                .is_some_and(|capabilities| capabilities.user_input);
         Ok(config)
     }
 

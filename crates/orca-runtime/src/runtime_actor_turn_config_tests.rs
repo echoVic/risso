@@ -152,6 +152,57 @@ async fn foreground_response_classifies_external_tools_with_turn_override() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_turn_keeps_its_question_offer_across_a_settings_change() {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut actor = turn_config_actor(cwd.path());
+    // Nothing attached can answer a question when this turn starts.
+    let attachment = fresh_surface_attachment(&actor.handle.surface());
+    let intent = surface_user_turn_intent(&attachment.baseline.snapshot, "nobody to ask");
+    let mut active = admit_turn_config_operation_with_attachment(
+        &mut actor,
+        ActionKind::Read,
+        &attachment,
+        intent,
+    );
+    assert!(
+        active.config.tools.headless_exec,
+        "the turn does not offer ask_user_question"
+    );
+    assert!(!actor.config.tools.headless_exec);
+    let revision = actor
+        .resident_surface
+        .coordinator
+        .state()
+        .snapshot()
+        .settings
+        .thread_revision;
+    committed_surface_value(
+        actor
+            .update_surface_settings(
+                &attachment.client,
+                surface_request_id(),
+                revision,
+                surface::NonEmptyVec::try_new(vec![surface::RuntimeSettingsPatch::SetModel {
+                    model: surface::NonEmptyText::try_new("mid-turn-model").unwrap(),
+                }])
+                .unwrap(),
+                Some(&mut active),
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        active.config.model.as_history_value().as_deref(),
+        Some("mid-turn-model")
+    );
+    assert!(
+        active.config.tools.headless_exec,
+        "a settings change keeps the turn's ask_user_question offer"
+    );
+    assert!(!actor.config.tools.headless_exec);
+    active.generation.join.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn tool_approval_validates_external_tools_with_turn_override() {
     for (action, expected, name) in [
         (ActionKind::Write, surface::SurfaceToolAction::Write, "turn_tool"),

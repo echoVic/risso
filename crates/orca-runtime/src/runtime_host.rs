@@ -549,6 +549,9 @@ pub struct HostedTurnRequest {
     backtrack_target: bool,
     allow_goal_tools: bool,
     headless_root: bool,
+    /// No attached client could answer a question when the turn started, so
+    /// the turn does not offer `ask_user_question`.
+    nobody_to_answer: bool,
     track_goal_usage: bool,
     goal_turn_origin: orca_core::goal_runtime::GoalTurnOrigin,
     emit_session_completed: bool,
@@ -714,6 +717,7 @@ impl HostedTurnRequest {
             backtrack_target: false,
             allow_goal_tools: false,
             headless_root: false,
+            nobody_to_answer: false,
             track_goal_usage: false,
             goal_turn_origin: orca_core::goal_runtime::GoalTurnOrigin::User,
             emit_session_completed: true,
@@ -746,6 +750,11 @@ impl HostedTurnRequest {
 
     pub(crate) fn with_headless_root(mut self, headless: bool) -> Self {
         self.headless_root = headless;
+        self
+    }
+
+    pub(crate) fn with_nobody_to_answer(mut self) -> Self {
+        self.nobody_to_answer = true;
         self
     }
 
@@ -21446,6 +21455,9 @@ impl ThreadActor {
                 } else {
                     self.config.clone()
                 };
+                if request.nobody_to_answer {
+                    config.tools.headless_exec = true;
+                }
                 if request.operation_kind() == &HostedOperationKind::GoalRun {
                     request.task_description = None;
                     request.task_id = None;
