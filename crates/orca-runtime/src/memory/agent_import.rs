@@ -117,6 +117,9 @@ pub(crate) enum SkippedNoteRemoval {
     Removed,
     /// The note was not in the file any more; its record is dropped.
     Gone,
+    /// The note was changed in the file since the page listed it, and the
+    /// import now lists it as it is; nothing was removed.
+    Changed,
 }
 
 /// Why a skipped note was not removed from its old file. None of these holds
@@ -422,6 +425,22 @@ fn secrets_left(kept: &str, start: usize, removed: &[usize], source: &str) -> Ve
         .collect()
 }
 
+/// Whether the import dropped the record of `note` in `relative` that
+/// `listed` held, and now skips another note of that file as a secret: then
+/// the note was changed in the file since the page listed it, not taken out.
+fn changed_since(listed: &Checkpoint, now: &Checkpoint, relative: &str, note: &str) -> bool {
+    let removable = |checkpoint: &Checkpoint| -> Vec<String> {
+        checkpoint
+            .skipped
+            .iter()
+            .filter(|skip| skip.source == relative && skip.removable())
+            .map(|skip| skip.sha256.clone())
+            .collect()
+    };
+    let before = removable(listed);
+    before.iter().any(|sha| sha == note) && removable(now).iter().any(|sha| !before.contains(sha))
+}
+
 /// `bytes` without `ranges`, which are sorted and apart.
 fn without(bytes: &[u8], ranges: &[Range<usize>]) -> Vec<u8> {
     let mut kept = Vec::with_capacity(bytes.len());
@@ -630,10 +649,12 @@ impl AgentMemory {
     ) -> Result<SkippedNoteRemoval, SkippedNoteError> {
         let not_removed = |e: &dyn std::fmt::Display| SkippedNoteError::NotRemoved(e.to_string());
         let lock = self.lock().map_err(|e| not_removed(&e))?;
+        let state = self.directory().join("agent.json");
+        // The records as the page listed them, before the import below.
+        let listed = Checkpoint::read(&state).map_err(|failure| not_removed(&failure.reason))?;
         let (checkpoint, _) = self
             .import_locked(&lock)
             .map_err(|failure| not_removed(&failure.reason))?;
-        let state = self.directory().join("agent.json");
         let Some(relative) = self.checkpoint_key(source) else {
             return Ok(SkippedNoteRemoval::Gone);
         };
@@ -642,7 +663,11 @@ impl AgentMemory {
             .iter()
             .position(|s| s.source == relative && s.sha256 == note && s.removable())
         else {
-            return Ok(SkippedNoteRemoval::Gone);
+            return Ok(if changed_since(&listed, &checkpoint, &relative, note) {
+                SkippedNoteRemoval::Changed
+            } else {
+                SkippedNoteRemoval::Gone
+            });
         };
         let path = under_root(&self.root, &relative);
         let gone = |mut checkpoint: Checkpoint| {
@@ -2495,6 +2520,37 @@ mod import_tests {
             );
             assert!(store.import_legacy().is_empty(), "{separator:?}");
         }
+    }
+
+    #[test]
+    fn a_note_changed_since_it_was_listed_is_not_reported_gone() {
+        let s = secret(1);
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let (source, id) = skipped_secret(&store, root.path(), &format!("- first\n- {s}\n"));
+        // Edited after the page listed the note: its text is still in the
+        // file, inside another note.
+        let edited = format!("- first\n- prefix {s} suffix\n");
+        fs::write(&source, &edited).unwrap();
+
+        assert_eq!(
+            store.remove_skipped_note(&source, &id).unwrap(),
+            SkippedNoteRemoval::Changed
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), edited);
+        // The page now lists the note as it is.
+        let now = sha256_hex(format!("prefix {s} suffix").as_bytes());
+        let failures = store.import_legacy();
+        let [skip] = failures.as_slice() else {
+            panic!("expected one skipped note: {failures:?}");
+        };
+        assert_eq!(skip.removable.as_deref(), Some(now.as_str()));
+        // A note that left the file is still gone.
+        fs::write(&source, "- replaced\n").unwrap();
+        assert_eq!(
+            store.remove_skipped_note(&source, &now).unwrap(),
+            SkippedNoteRemoval::Gone
+        );
     }
 
     #[test]

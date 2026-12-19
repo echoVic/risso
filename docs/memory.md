@@ -202,7 +202,9 @@ file is not changed and the page asks you to try again.
 The next import does not bring the note back or import
 the file again, even when `agent.json` could not be saved after the note was
 removed, which the page reports. If the note is no longer in the file, the page
-says so.
+says so. If the note was changed in the file after the page listed it, nothing
+is removed: the page says so and lists the note as it is now, so you can select
+it again.
 Text looks like a secret when it has a
 value after a key such as `api_key:` or `token=`, or holds a credential in a
 well-known format, such as a GitHub, GitLab, Slack, Hugging Face or npm token,

@@ -614,6 +614,36 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_skipped_note_that_changed_since_it_was_listed_says_so() {
+        let secret = ["sk", "fixture"].join("-");
+        let (_home, user, mut state) = skipped_secret_page(&format!("- {secret}\n"));
+        assert!(frame_string(&mut state, 200, 45).contains("Skipped a note"));
+        // The note was edited after the page listed it.
+        let edited = format!("- prefix {secret} suffix\n");
+        fs::write(&user, &edited).unwrap();
+        key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        frame_string(&mut state, 200, 45);
+        key(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(fs::read_to_string(&user).unwrap(), edited);
+        let frame = frame_string(&mut state, 200, 45);
+        assert!(
+            frame.contains(&format!(
+                "That note changed in {}, so it was not removed. Select it again.",
+                display_cwd(&user)
+            )),
+            "{frame}"
+        );
+        // The page lists the note as it is now, and removes it from there.
+        assert!(frame.contains("Skipped a note"), "{frame}");
+        key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        frame_string(&mut state, 200, 45);
+        key(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(fs::read_to_string(&user).unwrap(), "");
+        let frame = frame_string(&mut state, 200, 45);
+        assert!(!frame.contains("Skipped a note"), "{frame}");
+    }
+
+    #[test]
     fn removing_a_project_note_that_left_the_file_names_the_project() {
         let home = isolate_orca_home();
         let project = home

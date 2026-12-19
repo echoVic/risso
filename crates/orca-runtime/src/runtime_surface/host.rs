@@ -175,8 +175,8 @@ impl RuntimeSurfaceHostHandle {
 
     /// Removes a note the import skipped as a secret from its old file; the
     /// rest of the file stays as it is. Returns a notice when the note was no
-    /// longer there. `file` is how the page names the old file; the notice and
-    /// the errors name it the same way.
+    /// longer there, or changed since the page listed it. `file` is how the
+    /// page names the old file; the notice and the errors name it the same way.
     pub fn remove_skipped_memory_note(
         source: &Path,
         note: &str,
@@ -186,6 +186,9 @@ impl RuntimeSurfaceHostHandle {
         match default_memory()?.remove_skipped_note(source, note) {
             Ok(SkippedNoteRemoval::Removed) => Ok(None),
             Ok(SkippedNoteRemoval::Gone) => Ok(Some(format!("That note is no longer in {file}."))),
+            Ok(SkippedNoteRemoval::Changed) => Ok(Some(format!(
+                "That note changed in {file}, so it was not removed. Select it again."
+            ))),
             Err(error) => Err(error.message(file)),
         }
     }
@@ -1042,6 +1045,36 @@ mod memory_page_tests {
                 "That note is no longer in ~/.risso/memory/user.md.".into()
             ))
         );
+    }
+
+    #[test]
+    fn memory_page_surface_says_when_a_note_changed_since_it_was_listed() {
+        let home = tempfile::tempdir().unwrap();
+        let _redirect = crate::history::redirect_test_orca_home(home.path());
+        let memory = home.path().join("memory");
+        fs::create_dir_all(&memory).unwrap();
+        let user = memory.join("user.md");
+        let secret = ["sk", "fixture"].join("-");
+        fs::write(&user, format!("- {secret}\n")).unwrap();
+        let page = RuntimeSurfaceHostHandle::list_memory(home.path(), true).unwrap();
+        let note = page.failures[0].removable.clone().unwrap();
+        // Edited after the page listed the note.
+        let edited = format!("- prefix {secret} suffix\n");
+        fs::write(&user, &edited).unwrap();
+
+        assert_eq!(
+            RuntimeSurfaceHostHandle::remove_skipped_memory_note(&user, &note, "~/notes.md"),
+            Ok(Some(
+                "That note changed in ~/notes.md, so it was not removed. Select it again.".into()
+            ))
+        );
+        assert_eq!(fs::read_to_string(&user).unwrap(), edited);
+        let page = RuntimeSurfaceHostHandle::list_memory(home.path(), true).unwrap();
+        let [skipped] = page.failures.as_slice() else {
+            panic!("{:?}", page.failures)
+        };
+        assert!(skipped.removable.is_some());
+        assert_ne!(skipped.removable, Some(note));
     }
 
     #[test]
