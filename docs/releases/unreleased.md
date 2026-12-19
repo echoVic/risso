@@ -17,7 +17,7 @@ Agent memory finds entries by keywords, keeps the rule in an entry's one-line de
 
 The new rule 5 and the memory tools' descriptions change the cached request prefix once after upgrading. Automatic-memory jobs queued by 0.6.3 run with the new extraction prompt.
 
-A skip record in `memory/agents/agent.json` may carry the note's position in the old file. Risso 0.6.3 reads the file and drops that field if it rewrites it; removing the note then searches the old file from the start.
+A skip record in `memory/agents/agent.json` may carry the note's position in the old file. While a note is being removed, a file's import progress may also carry a `pending` place for the moment between the two saves. Risso 0.6.3 reads the file and drops these fields if it rewrites it; removing the note then searches the old file from the start.
 
 An ACP conversation from a client without `userInput` that was waiting for an answer when 0.6.3 stopped is not recovered by this version; start the turn again.
 
