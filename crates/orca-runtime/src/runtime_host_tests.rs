@@ -2173,6 +2173,12 @@ struct SurfaceGoalPlanThenUpdateExecutor {
     calls: AtomicUsize,
 }
 
+/// Records whether each turn offers `ask_user_question`, then runs `inner`.
+struct QuestionOfferRecordingExecutor<E> {
+    inner: E,
+    offers: Mutex<Vec<bool>>,
+}
+
 struct SurfaceGoalCostBudgetExecutor;
 
 struct SurfaceGoalApprovalExecutor {
@@ -2719,6 +2725,25 @@ impl ThreadOperationExecutor for SurfaceGoalPlanThenUpdateExecutor {
             return Ok(RunStatus::Success.into());
         }
         SurfaceGoalUpdateExecutor.run_turn(thread, request, generation, events, writer, cancel)
+    }
+}
+
+impl<E: ThreadOperationExecutor> ThreadOperationExecutor for QuestionOfferRecordingExecutor<E> {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        events: &mut EventFactory,
+        writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        self.offers
+            .lock()
+            .unwrap()
+            .push(generation_offers_ask_user_question(generation));
+        self.inner
+            .run_turn(thread, request, generation, events, writer, cancel)
     }
 }
 
@@ -23584,6 +23609,72 @@ fn surface_goal_plan_only_progress_continues_without_a_synthetic_gap() {
     );
     host.shutdown()
         .expect("shutdown plan-progress Goal runtime");
+}
+
+#[test]
+fn a_goals_later_turns_keep_the_question_offer_of_its_first_turn() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(QuestionOfferRecordingExecutor {
+        inner: SurfaceGoalPlanThenUpdateExecutor {
+            calls: AtomicUsize::new(0),
+        },
+        offers: Mutex::new(Vec::new()),
+    });
+    let host = RuntimeHost::start_with_executor(executor.clone()).expect("start Goal runtime");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "Goal question offer",
+        )
+        .expect("start recorded Goal thread");
+    let surface_handle = thread.surface();
+    // This client cannot answer a question, so the first turn does not
+    // offer `ask_user_question`, although the thread config would.
+    let attachment = fresh_surface_attachment_with_capabilities(
+        &surface_handle,
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::SubmitOperation,
+            surface::SurfaceCapability::ControlBoundOperation,
+            surface::SurfaceCapability::ManageGoal,
+        ]),
+    );
+    let _subscription = surface_handle
+        .claim_subscription(&attachment.subscription)
+        .expect("claim subscription");
+    let output = committed_surface_value(
+        attachment
+            .client
+            .goal_mutation(
+                surface_request_id(),
+                surface::GoalMutationAction::SetAndRun {
+                    expected_goal: surface::ExpectedGoal::None,
+                    objective: surface::NonEmptyText::try_new("keep the question offer").unwrap(),
+                    token_budget: None,
+                    input: supplied_surface_goal_input("update the plan, then finish"),
+                },
+            )
+            .expect("submit Goal"),
+    );
+    let operation_id = output.operation_id.expect("Goal operation id");
+    let terminal = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .expect("wait Goal terminal");
+    assert!(matches!(
+        terminal,
+        surface::WaitOperationTerminalResult::Terminal {
+            value: surface::OperationTerminalAtCursor {
+                terminal: surface::OperationTerminal::Succeeded { .. },
+                ..
+            }
+        }
+    ));
+    assert_eq!(*executor.offers.lock().unwrap(), vec![false, false]);
+    host.shutdown().expect("shutdown Goal runtime");
 }
 
 #[test]

@@ -7188,6 +7188,10 @@ impl ThreadActor {
                     cancel,
                 }))
         }));
+        // A goal's later turns reuse the operation's config, so they keep the
+        // `ask_user_question` offer its first turn had, even if the attached
+        // clients have changed since. The tool list then stays the same for
+        // the whole operation, which keeps the cached prompt prefix.
         let context = GenerationContext::new(
             active.generation.context.fence().next(),
             active.steer_handle.clone(),
