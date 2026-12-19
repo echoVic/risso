@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Local};
 use orca_platform::PlatformError;
 use orca_platform::fs::{
-    AtomicWritePolicy, ExclusiveFileLock, atomic_write, open_nofollow_nonblocking,
+    AtomicWritePolicy, ExclusiveFileLock, atomic_write, open_nofollow_nonblocking, sync_directory,
 };
 use serde::{Deserialize, Serialize};
 
@@ -181,6 +181,9 @@ enum Step {
     SavePending,
     /// Just before agent.json is saved once the file was replaced.
     SaveFinal,
+    /// Just before the directory of the old file is synced again, in a
+    /// removal whose sync failed or in the import after it.
+    Sync,
 }
 
 /// What a test does at each step of a removal on its thread.
@@ -201,6 +204,17 @@ fn at_step(step: Step) -> io::Result<()> {
         let _ = step;
         Ok(())
     }
+}
+
+/// Syncs the directory of an old notes file, so that the file a removal
+/// renamed into it is still there after a crash.
+fn sync_old_directory(path: &Path) -> io::Result<()> {
+    at_step(Step::Sync)?;
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    sync_directory(directory).map_err(io::Error::other)
 }
 
 /// How many bytes one removal may read in all looking for notes glued to the
@@ -809,10 +823,11 @@ impl AgentMemory {
                 undo();
                 return Err(error);
             }
-            // The rename may not last a crash, so the file can hold either
-            // the old bytes or the new ones. agent.json keeps the place in
-            // both, as saved before, and the import takes the one it holds.
-            if moved {
+            // Unless syncing the directory works when tried once more, the
+            // rename may not last a crash, so the file can hold either the
+            // old bytes or the new ones. agent.json keeps the place in both,
+            // as saved before, and the import takes the one it holds.
+            if moved && sync_old_directory(&path).is_err() {
                 return Ok(SkippedNoteRemoval::Removed);
             }
         }
@@ -881,6 +896,13 @@ impl AgentMemory {
             && let Some(pending) = progress.pending.take()
         {
             if !covers(progress.bytes, &progress.sha256) && covers(pending.bytes, &pending.sha256) {
+                // The new place is kept only once the rename lasts a crash.
+                if let Err(e) = sync_old_directory(source) {
+                    progress.pending = Some(pending);
+                    return Err(io::Error::other(format!(
+                        "a note was removed from it, but its directory could not be synced: {e}"
+                    )));
+                }
                 progress.bytes = pending.bytes;
                 progress.sha256 = pending.sha256;
                 checkpoint.skipped.retain(|skip| skip.source != relative);
@@ -2181,27 +2203,53 @@ mod import_tests {
             let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
             let (source, id) = skipped_secret(&store, root.path(), &content);
             let entries = store.list().unwrap().len();
-            // Syncing the directory fails after the file was replaced.
+            // Syncing the directory fails after the file was replaced, and
+            // again when it is tried once more.
             on_step(|step| match step {
-                Step::Replaced => Err(io::Error::other("sync failed")),
+                Step::Replaced | Step::Sync => Err(io::Error::other("sync failed")),
                 _ => Ok(()),
             });
             assert_eq!(
                 store.remove_skipped_note(&source, &id).unwrap(),
                 SkippedNoteRemoval::Removed
             );
-            on_step(|_| Ok(()));
             assert_eq!(fs::read_to_string(&source).unwrap(), kept);
             // The rename may not last a crash, so agent.json keeps the old
             // place in the file and the new one.
-            let checkpoint = Checkpoint::read(&state(&store)).unwrap();
-            let progress = &checkpoint.imports["user.md"];
-            assert_eq!((progress.bytes, progress.sha256.clone()), place(&content));
-            let pending = progress.pending.as_ref().expect("the new place is kept");
-            assert_eq!((pending.bytes, pending.sha256.clone()), place(kept));
+            let both_kept = || {
+                let checkpoint = Checkpoint::read(&state(&store)).unwrap();
+                let progress = &checkpoint.imports["user.md"];
+                assert_eq!((progress.bytes, progress.sha256.clone()), place(&content));
+                let pending = progress.pending.as_ref().expect("the new place is kept");
+                assert_eq!((pending.bytes, pending.sha256.clone()), place(kept));
+                assert!(pending.skipped.is_empty());
+                assert_eq!(checkpoint.skipped.len(), 1);
+            };
+            both_kept();
+            // While the directory cannot be synced, the import keeps both
+            // places too, and says it could not import the file. Another
+            // file it imports meanwhile makes it save agent.json.
+            legacy(
+                root.path(),
+                "projects/one/project.json",
+                r#"{"project_identity":"one"}"#,
+            );
+            legacy(root.path(), "projects/one/memory.md", "- other\n");
+            let failures = store.import_legacy();
+            let failed = failures
+                .iter()
+                .find(|failure| !failure.item)
+                .expect("the file is not imported");
+            assert_eq!(failed.source, source);
+            let token = secret(1);
+            for text in ["first", token.as_str()] {
+                assert!(!failed.reason.contains(text));
+            }
+            both_kept();
 
             let expected = if rename_lost {
-                // After a crash the file holds the old bytes again.
+                // After a crash the file holds the old bytes again. The old
+                // place matches them, so the sync is not needed.
                 fs::write(&source, &content).unwrap();
                 let failures = store.import_legacy();
                 let [skip] = failures.as_slice() else {
@@ -2210,17 +2258,48 @@ mod import_tests {
                 assert_eq!(skip.removable.as_deref(), Some(id.as_str()));
                 place(&content)
             } else {
+                on_step(|_| Ok(()));
                 assert!(store.import_legacy().is_empty());
                 place(kept)
             };
+            on_step(|_| Ok(()));
             let checkpoint = Checkpoint::read(&state(&store)).unwrap();
             let progress = &checkpoint.imports["user.md"];
             assert_eq!((progress.bytes, progress.sha256.clone()), expected);
             assert!(progress.pending.is_none());
             assert_eq!(checkpoint.skipped.len(), usize::from(rename_lost));
-            // Nothing is imported again.
-            assert_eq!(store.list().unwrap().len(), entries);
+            // Nothing is imported again; only the other file's note is new.
+            assert_eq!(store.list().unwrap().len(), entries + 1);
         }
+    }
+
+    #[test]
+    fn a_replacement_whose_directory_syncs_when_tried_again_saves_the_new_place() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let content = format!("- first\n- {}\n- last\n", secret(1));
+        let kept = "- first\n- last\n";
+        let (source, id) = skipped_secret(&store, root.path(), &content);
+        // Syncing the directory fails after the file was replaced, but works
+        // when it is tried once more.
+        on_step(|step| match step {
+            Step::Replaced => Err(io::Error::other("sync failed")),
+            _ => Ok(()),
+        });
+        assert_eq!(
+            store.remove_skipped_note(&source, &id).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        on_step(|_| Ok(()));
+        assert_eq!(fs::read_to_string(&source).unwrap(), kept);
+        let checkpoint = Checkpoint::read(&state(&store)).unwrap();
+        let progress = &checkpoint.imports["user.md"];
+        assert_eq!(
+            (progress.bytes, progress.sha256.clone()),
+            (kept.len(), sha256_hex(kept.as_bytes()))
+        );
+        assert!(progress.pending.is_none());
+        assert!(checkpoint.skipped.is_empty());
     }
 
     #[test]

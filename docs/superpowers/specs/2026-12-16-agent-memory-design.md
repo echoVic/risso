@@ -331,7 +331,8 @@ says `<file> changed while the note was being removed, so it was not changed.
 Try again.` A write in the moment after that read is not caught. Replacing
 the file can fail after the rename, while syncing its directory; the removal
 then reads the file again, and if it holds exactly the new bytes, the note is
-gone and the removal succeeds. The rename may then not last a crash, so
+gone and the removal succeeds. It then tries to sync the directory once more:
+if that works, it goes on as below; if not, the rename may not last a crash, so
 `agent.json` stays as the first of the two saves below left it, and the next
 import settles it by what the file holds.
 The import's place moves in two saves. Before replacing the file, the
@@ -344,12 +345,16 @@ replaced after all, `agent.json` goes back to what it was; if even that
 fails, the old progress still matches the file. If the last save fails, the
 page says `The note was removed from <file>, but agent.json could not be
 saved: <reason>`, and the next import finds that the file matches the pending
-progress instead of the old one: it takes that progress and those skips, so
-it imports nothing again and no longer lists the note. When the file matches
-the old progress, that one is kept; either way the import drops `pending`.
+progress instead of the old one: it syncs the file's directory, then takes
+that progress and those skips, so it imports nothing again and no longer lists
+the note. If that sync fails, the import keeps both, as the rename may still
+not last a crash, and the page shows the file as not imported, with the
+reason. When the file matches the old progress, that one is kept. Except
+while that sync fails, the import drops `pending`.
 v0.6.3 ignores the field and drops it when it saves `agent.json`.
 When a file cannot be imported (it
-cannot be read, or its `project.json` is missing or broken), that file keeps
+cannot be read, its `project.json` is missing or broken, or its directory
+cannot be synced after a removal), that file keeps
 its old place in the prompt as today (bounded at 7,500 bytes, beginning and
 end kept), and the memory page shows why. An old file or `project.json` is
 opened following links, as v0.6.3 did, but without blocking, and only a
