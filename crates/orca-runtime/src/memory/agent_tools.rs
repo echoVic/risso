@@ -12,6 +12,8 @@ use super::agent::{
 use crate::extension::ExtensionData;
 
 const READ_FORM: &str = "Give exactly one of names or query.";
+const QUERY_WORDS: &str =
+    "query needs at least one keyword; send keywords separated by spaces, or names.";
 const WRITE_FIELDS: &str = "create and update need description, type, project and body.";
 pub(crate) const WRITE_VALUES: &str =
     "type must be user, feedback, project or reference; project must be current or none.";
@@ -143,7 +145,10 @@ fn read(store: &AgentMemory, seen: &Seen, args: ReadArgs) -> Result<String, Stri
                 }
             }
         }
-        (None, Some(query)) if !query.is_empty() => {
+        (None, Some(query)) if query.split_whitespace().next().is_none() => {
+            return Err(QUERY_WORDS.into());
+        }
+        (None, Some(query)) => {
             for entry in store.search(&query).map_err(|e| e.to_string())? {
                 if !output.is_empty() {
                     output.push('\n');

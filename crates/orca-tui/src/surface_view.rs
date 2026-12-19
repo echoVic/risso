@@ -482,7 +482,10 @@ pub(crate) fn render_command_surface(
     {
         area.height -= 1;
         frame.render_widget(
-            Line::styled(format!("Files: {}", dir.display()), theme.muted_style()),
+            Line::styled(
+                format!("Files: {}", crate::workspace_status::display_cwd(dir)),
+                theme.muted_style(),
+            ),
             Rect::new(area.x, area.bottom(), area.width, 1),
         );
     }

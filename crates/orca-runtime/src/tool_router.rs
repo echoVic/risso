@@ -1631,6 +1631,13 @@ mod tests {
             call(&first, "memory_read", json!({"query":"x"})).unwrap(),
             "No memory matches \"x\"."
         );
+        // A query without keywords is a mistake, not a search that found nothing.
+        for query in ["", "   ", " \t\n "] {
+            assert_eq!(
+                call(&first, "memory_read", json!({ "query": query })).unwrap_err(),
+                "query needs at least one keyword; send keywords separated by spaces, or names."
+            );
+        }
         for args in [json!({}), json!({"names":["x"],"query":"x"})] {
             assert_eq!(
                 call(&first, "memory_read", args).unwrap_err(),

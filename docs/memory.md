@@ -53,6 +53,7 @@ in full by name, from any project, or searches the name, description and body
 of every entry and lists up to twenty matches. A search query is words separated
 by spaces: an entry matches when it contains any of them, ignoring case, and
 entries that contain more of them come first, then the most recently updated.
+A query that is empty or only spaces fails and asks for keywords or names.
 Chinese text has no spaces, so a run of characters is one word; the tool tells
 the agent to put spaces between keywords. One call returns at most 32 KiB.
 
@@ -111,8 +112,11 @@ projects. Enter shows an entry in full, `o` opens its file in `$VISUAL` or
 the file), and `Ctrl+D` deletes it
 after a confirmation. An entry the editor left malformed stays as you left it,
 and the page says why. Notes from the old files that could not be imported are
-listed first. On a note skipped because it looks like a secret, `Ctrl+D` removes
-it from the old file after a confirmation; see The Old Notes.
+listed first. A project's old file is named by the directory the project was
+last seen in, as in `memory.md of ~/code/app`, or by the first eight characters
+of the project's id when that directory is not known. On a note skipped because
+it looks like a secret, `Ctrl+D` removes it from the old file after a
+confirmation, which shows the file's full path; see The Old Notes.
 
 With `agent_memory = false`, `/remember` and `/memory` keep working. `/remember`
 pins the note in the current conversation and says that new conversations will
@@ -176,10 +180,21 @@ nothing from the old files goes into the prompt.
 A note skipped as a secret stays in the old file until you remove it, and
 anything that reads the file, such as a shell command the agent runs, still
 sees it. To remove it, select its row on `/memory` and press `Ctrl+D`. After you
-confirm, Risso removes that note's lines from the file and leaves the rest of
-the file as it is; nothing changes in the file unless you confirm. The next
-import does not bring the note back or import the file again. If the note is no
-longer in the file, the page says so. Text looks like a secret when it has a
+confirm, Risso removes every copy of the note from the file and leaves the rest
+of the file as it is; nothing changes in the file unless you confirm. That
+includes a copy an older Risso added to the end of another line: the text
+before it stays, and so does the line break after it when more lines follow. It
+also includes the note's text inside a longer note, since that note holds the
+secret too: the rest of the longer note stays, and its row goes. If a copy
+cannot be removed safely, the file is not changed and the page says the file
+still holds the note. An older Risso did not record where a note added to the
+end of another line begins, so Risso looks for it after each `- ` in the middle
+of a line, reading at most 16 MiB in all; if that runs out first, the file is
+not changed and the page asks you to remove the note by hand if it is still
+there.
+The next import does not bring the note back or import
+the file again. If the note is no longer in the file, the page says so.
+Text looks like a secret when it has a
 value after a key such as `api_key:` or `token=`, or holds a credential in a
 well-known format, such as a GitHub, GitLab, Slack, Hugging Face or npm token,
 an AWS access key id, a Google API key or a JWT, wherever it appears in the

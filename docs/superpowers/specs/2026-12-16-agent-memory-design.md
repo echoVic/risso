@@ -202,7 +202,9 @@ The second paragraph and the mention of writing appear only where
   come first, then the most recently updated. At most 20 results, each with
   its name, type, project and description. (v0.6.3 matched the whole query as
   one substring, so a query of several keywords found nothing; changed in the
-  follow-up fixes.)
+  follow-up fixes.) A query with no keywords, empty or only spaces, fails with
+  `query needs at least one keyword; send keywords separated by spaces, or
+  names.` (v0.6.3 answered `No memory matches` for spaces.)
 - One call returns at most 32 KiB; longer output is cut with a note.
 
 **`memory_write`** is registered only in the main conversation of the
@@ -249,8 +251,10 @@ answer and not only from a row that may have scrolled past.
 
 A failed write shows as any failed tool call. `memory_read` shows as an
 ordinary tool row, such as `Read memory release-process` or
-`Searched memory "release"`. The rows come from the tool call records in the
-transcript, so the run history shows which turn wrote what.
+`Searched memory "release"`. A query without keywords is refused, so its row
+is the plain tool row with the error, not `Searched memory`. The rows come
+from the tool call records in the transcript, so the run history shows which
+turn wrote what.
 
 ## `/remember`
 
@@ -293,8 +297,27 @@ from memory.
 The files are not changed or deleted, with one exception added in the
 follow-up fixes: an item skipped as a secret stays readable in the old file
 (a shell command the agent runs can see it), so on the memory page `Ctrl+D`
-removes that item's lines from the file after a confirmation, keeps every
-other byte, and moves the import checkpoint so nothing is imported again.
+removes every copy of that item from the file after a confirmation, keeps
+every other byte, and moves the import checkpoint so nothing is imported
+again. The copies are the item's lines where the import's split finds it, and
+every other place its text appears. A copy an older Risso appended to the end
+of another line loses its `- ` too; the text before it stays, and so does the
+line break after it when more lines follow. The item's text inside a longer
+item goes as well, since that item holds the secret too; the rest of the
+longer item stays, and its skip is dropped. If the text would still be in the
+file afterwards (the text around a copy can join into a new copy), nothing is
+written and the page says `<file> still holds the note. A copy of it could not
+be removed safely, so the file was not changed.`
+When no item of the recorded splits matches (v0.6.3 kept no record of the
+offset a tail import began at, so an item it glued to the end of a line is in
+none of them), the item that starts at each `- ` in the middle of a line is
+tried, read only up to the next line that starts with `- `. One removal reads
+at most 16 MiB of these items in all, with no limit for one item, since an item
+skipped as a secret can be longer than an entry. A match is removed as above;
+no match is the note being gone, and its skip is dropped. If the 16 MiB run out
+first, nothing is written, the skip stays, and the page says `<file> is too
+large to search for the note, so the file was not changed. Remove the note by
+hand if it is still there.`
 When a file cannot be imported (it
 cannot be read, or its `project.json` is missing or broken), that file keeps
 its old place in the prompt as today (bounded at 7,500 bytes, beginning and
@@ -311,14 +334,19 @@ page keeps showing it until the item is gone from the file.
 - Three groups: this project, general, other projects. A row is
   `release-process · feedback · agent · Dec 16 · Release only after main CI…`.
   Broken entries are listed with their reason. Failed imports and skipped
-  notes are listed at the top.
+  notes are listed at the top. A project's old file is named `memory.md of
+  ~/code/app`, after the directory its `project.json` last saw, or
+  `memory.md of project 0123abcd`, the start of its id, when that is not known;
+  `user.md` is named by its path. The remove confirmation shows the full path;
+  the notice and errors after it use the row's name.
 - Enter shows the entry in full.
 - `o` opens the file in `$VISUAL` or `$EDITOR`, as Review does, and reads it
   again when the editor exits. When the edit broke the entry, the page says
   so and the file stays as the person left it. Without an editor the page
   says `Set $EDITOR to edit memory.`
 - Ctrl+D asks `Delete memory release-process?` and deletes on confirmation.
-- The last line shows the directory, for editing outside Risso.
+- The last line shows the directory, with the home directory as `~`, for
+  editing outside Risso.
 
 ## How it sits in the runtime
 
