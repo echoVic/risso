@@ -321,7 +321,12 @@ hand if it is still there.`
 When a file cannot be imported (it
 cannot be read, or its `project.json` is missing or broken), that file keeps
 its old place in the prompt as today (bounded at 7,500 bytes, beginning and
-end kept), and the memory page shows why.
+end kept), and the memory page shows why. An old file or `project.json` is
+opened following links, as v0.6.3 did, but without blocking, and only a
+regular file is read: a FIFO or a device would otherwise block the import
+while it holds the memory lock, or block the prompt that falls back to the
+file. Such a file fails with `not a regular file` and gives the prompt
+nothing.
 A single item the store refuses for its content (a secret, a description or
 name it cannot make, an entry file over 64 KiB) is skipped, not the file: the rest is imported, and
 `agent.json` keeps the skip (file, SHA-256 of the item, reason) so the memory

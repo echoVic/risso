@@ -308,6 +308,31 @@ fn without(bytes: &[u8], ranges: &[Range<usize>]) -> Vec<u8> {
     kept
 }
 
+/// Opens an old file to read it, following links as v0.6.3 did, without
+/// blocking on a FIFO or a device: anything but a regular file is refused.
+pub(super) fn open_regular(path: &Path) -> io::Result<fs::File> {
+    // Opening without blocking does not follow a link at the end of the path,
+    // so links are resolved first. Windows has no FIFOs among plain files.
+    #[cfg(unix)]
+    let file = open_nofollow_nonblocking(&fs::canonicalize(path)?).map_err(|e| match e {
+        PlatformError::Io { kind, .. } => io::Error::new(kind, e),
+        e => io::Error::other(e),
+    })?;
+    #[cfg(not(unix))]
+    let file = fs::File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
+/// The bytes of an old file opened with `open_regular`.
+fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    open_regular(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 /// Builds the path of a checkpoint key, which always uses '/', one component at
 /// a time so it displays with the platform's separators.
 fn under_root(root: &Path, relative: &str) -> PathBuf {
@@ -581,7 +606,7 @@ impl AgentMemory {
         project_dir: Option<&Path>,
         checkpoint: &mut Checkpoint,
     ) -> io::Result<bool> {
-        let mut file = match fs::File::open(source) {
+        let mut file = match open_regular(source) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound && !source.is_symlink() => {
                 return Ok(false);
@@ -676,7 +701,7 @@ fn import_identity(dir: &Path) -> io::Result<String> {
     struct Metadata {
         project_identity: String,
     }
-    let data = fs::read(dir.join("project.json"))?;
+    let data = read_regular(&dir.join("project.json"))?;
     let meta: Metadata = serde_json::from_slice(&data)
         .map_err(|_| io::Error::other("invalid project memory metadata"))?;
     if meta.project_identity.trim().is_empty() {
@@ -690,7 +715,7 @@ fn last_seen_cwd(dir: &Path) -> Option<PathBuf> {
     struct Metadata {
         last_seen_cwd: String,
     }
-    let data = fs::read(dir.join("project.json")).ok()?;
+    let data = read_regular(&dir.join("project.json")).ok()?;
     let meta: Metadata = serde_json::from_slice(&data).ok()?;
     (!meta.last_seen_cwd.trim().is_empty()).then(|| PathBuf::from(meta.last_seen_cwd))
 }
@@ -793,6 +818,71 @@ mod import_tests {
             assert_eq!(failures[0].source, path);
             assert!(!failures[0].item);
         }
+    }
+
+    /// Makes a FIFO at `path`: opening it to read blocks until a writer comes.
+    #[cfg(unix)]
+    fn fifo(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+    }
+
+    /// Runs `work` on another thread and fails if it does not finish soon.
+    fn in_time<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> T {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || sender.send(work()));
+        receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("did not finish: blocked")
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn import_refuses_old_files_that_are_not_regular_without_blocking() {
+        let root = tempdir().unwrap();
+        let user = root.path().join("user.md");
+        fifo(&user);
+        legacy(
+            root.path(),
+            "projects/one/project.json",
+            r#"{"project_identity":"one"}"#,
+        );
+        let one = root.path().join("projects/one/memory.md");
+        fifo(&one);
+        let two = legacy(root.path(), "projects/two/memory.md", "- second\n");
+        fifo(&root.path().join("projects/two/project.json"));
+        legacy(
+            root.path(),
+            "projects/three/project.json",
+            r#"{"project_identity":"three"}"#,
+        );
+        legacy(root.path(), "projects/three/memory.md", "- third\n");
+
+        let path = root.path().to_path_buf();
+        let failures = in_time(move || AgentMemory::open(&path, DEFAULT_AGENT).import_legacy());
+        let mut reasons: Vec<_> = failures
+            .iter()
+            .map(|f| (f.source.clone(), f.reason.as_str(), f.item))
+            .collect();
+        reasons.sort();
+        assert_eq!(
+            reasons,
+            [
+                (one.clone(), "not a regular file", false),
+                (two.clone(), "not a regular file", false),
+                (user.clone(), "not a regular file", false),
+            ]
+        );
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        assert_eq!(note(&store, "third").project.as_deref(), Some("three"));
+
+        // Removal runs the import first.
+        let path = root.path().to_path_buf();
+        let removal = in_time(move || {
+            AgentMemory::open(&path, DEFAULT_AGENT).remove_skipped_note(&user, &"0".repeat(64))
+        });
+        assert_eq!(removal.unwrap(), SkippedNoteRemoval::Gone);
     }
 
     #[test]
