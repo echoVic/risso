@@ -135,8 +135,8 @@ pub(crate) enum SkippedNoteError {
     /// The search for a copy glued to the end of a line read the whole
     /// budget without finding one; nothing changed.
     TooLargeToSearch,
-    /// Another program wrote the old file while the removal worked on it;
-    /// nothing changed.
+    /// Read again just before it was to be replaced, the old file was not as
+    /// the removal first read it; nothing changed.
     Changed,
     /// Nothing changed; the reason.
     NotRemoved(String),
@@ -800,7 +800,8 @@ impl AgentMemory {
             }
         };
         // Another program can have written the file since it was read, and
-        // replacing it would drop that write.
+        // replacing it would drop that write. A write in the moment after
+        // this read is not caught.
         at_step(Step::Reread).map_err(|e| not_removed(&e))?;
         if read_old(&path).ok().flatten().as_ref() != Some(&bytes) {
             undo();

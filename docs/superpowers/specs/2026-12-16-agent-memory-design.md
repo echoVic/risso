@@ -328,11 +328,12 @@ hand if it is still there.`
 Just before replacing the file, the removal reads it again: if another program
 wrote it since it was read, nothing is written, the skip stays, and the page
 says `<file> changed while the note was being removed, so it was not changed.
-Try again.` Replacing the file can fail after the rename, while syncing its
-directory; the removal then reads the file again, and if it holds exactly the
-new bytes, the note is gone and the removal succeeds. The rename may then not
-last a crash, so `agent.json` stays as the first of the two saves below left
-it, and the next import settles it by what the file holds.
+Try again.` A write in the moment after that read is not caught. Replacing
+the file can fail after the rename, while syncing its directory; the removal
+then reads the file again, and if it holds exactly the new bytes, the note is
+gone and the removal succeeds. The rename may then not last a crash, so
+`agent.json` stays as the first of the two saves below left it, and the next
+import settles it by what the file holds.
 The import's place moves in two saves. Before replacing the file, the
 removal saves `agent.json` with the file's new progress and skips beside the
 old ones, as `pending` on that file's progress (`{bytes, sha256, skipped}`,
