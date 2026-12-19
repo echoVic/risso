@@ -299,7 +299,13 @@ follow-up fixes: an item skipped as a secret stays readable in the old file
 (a shell command the agent runs can see it), so on the memory page `Ctrl+D`
 removes every copy of that item from the file after a confirmation, keeps
 every other byte, and moves the import checkpoint so nothing is imported
-again. The copies are the item's lines where the import's split finds it, and
+again. The removal imports first; if that cannot import the item's file (it
+cannot be read, its `project.json` is missing or broken, or its directory
+could not be synced after an earlier removal), the file's skips can be out of
+date and that removal still staged, so nothing is written, the skip stays,
+and the page says `The note was not removed: the file could not be imported:
+<reason>`.
+The copies are the item's lines where the import's split finds it, and
 every other place its text appears. A copy an older Risso appended to the end
 of another line loses its `- ` too; the text before it stays, and so does the
 line break after it when more lines follow. The item's text inside a longer

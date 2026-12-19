@@ -203,7 +203,8 @@ of a line, reading at most 16 MiB in all; if that runs out first, the file is
 not changed and the page asks you to remove the note by hand if it is still
 there. Just before replacing the file, Risso reads it again; if another program
 changed it since the removal started, the file is not changed and the page asks
-you to try again.
+you to try again. A note is not removed while its file cannot be imported; the
+page shows why.
 The next import does not bring the note back or import
 the file again, even when `agent.json` could not be saved after the note was
 removed, which the page reports. If the note is no longer in the file, the page
