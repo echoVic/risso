@@ -175,8 +175,8 @@ impl RuntimeSurfaceHostHandle {
 
     /// Removes a note the import skipped as a secret from its old file; the
     /// rest of the file stays as it is. Returns a notice when the note was no
-    /// longer there, or changed since the page listed it. `file` is how the
-    /// page names the old file; the notice and the errors name it the same way.
+    /// longer there as the page listed it. `file` is how the page names the
+    /// old file; the notice and the errors name it the same way.
     pub fn remove_skipped_memory_note(
         source: &Path,
         note: &str,
@@ -187,7 +187,7 @@ impl RuntimeSurfaceHostHandle {
             Ok(SkippedNoteRemoval::Removed) => Ok(None),
             Ok(SkippedNoteRemoval::Gone) => Ok(Some(format!("That note is no longer in {file}."))),
             Ok(SkippedNoteRemoval::Changed) => Ok(Some(format!(
-                "That note changed in {file}, so it was not removed. Select it again."
+                "That note is no longer in {file} as listed, so nothing was removed. The page now lists the file's notes as they are."
             ))),
             Err(error) => Err(error.message(file)),
         }
@@ -1065,7 +1065,7 @@ mod memory_page_tests {
         assert_eq!(
             RuntimeSurfaceHostHandle::remove_skipped_memory_note(&user, &note, "~/notes.md"),
             Ok(Some(
-                "That note changed in ~/notes.md, so it was not removed. Select it again.".into()
+                "That note is no longer in ~/notes.md as listed, so nothing was removed. The page now lists the file's notes as they are.".into()
             ))
         );
         assert_eq!(fs::read_to_string(&user).unwrap(), edited);

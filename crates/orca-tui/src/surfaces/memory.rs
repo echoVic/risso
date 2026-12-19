@@ -628,7 +628,7 @@ mod tests {
         let frame = frame_string(&mut state, 200, 45);
         assert!(
             frame.contains(&format!(
-                "That note changed in {}, so it was not removed. Select it again.",
+                "That note is no longer in {} as listed, so nothing was removed. The page now lists the file's notes as they are.",
                 display_cwd(&user)
             )),
             "{frame}"
