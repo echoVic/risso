@@ -269,6 +269,9 @@ const CREDENTIAL_FORMATS: &[CredentialFormat] = {
 };
 
 const JWT_PART_MIN: usize = 10;
+/// The payload of a token whose claims are `{}`. It is shorter than
+/// `JWT_PART_MIN` but still marks a signed token.
+const JWT_EMPTY_CLAIMS: &[u8] = b"e30";
 
 /// Copies `token`, replacing each well-known credential that starts at a word
 /// boundary with `<redacted>`. Every attempt only reads word bytes and at most
@@ -333,7 +336,8 @@ fn jwt_end(bytes: &[u8], start: usize) -> Option<usize> {
             end += 1;
         }
         let part_end = run_end(bytes, end, is_base64url_byte);
-        if part_end - end < JWT_PART_MIN {
+        let empty_claims = part == 1 && &bytes[end..part_end] == JWT_EMPTY_CLAIMS;
+        if part_end - end < JWT_PART_MIN && !empty_claims {
             return None;
         }
         end = part_end;
@@ -411,6 +415,8 @@ mod tests {
             format!("ASIA{}", upper(16)),
             format!("AIza{}", base64url(35)),
             format!("eyJ{}.eyJ{}.{}", alnum(7), base64url(12), base64url(10)),
+            // A signed token with no claims: `{}` encodes as `e30`.
+            format!("eyJ{}.e30.{}", alnum(7), base64url(10)),
         ]);
         samples
     }
