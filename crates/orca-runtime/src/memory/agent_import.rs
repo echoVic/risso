@@ -1,6 +1,6 @@
 //! Import progress and entries are published under the same agent lock. A failed
 //! source keeps its previous checkpoint so a later load can retry it safely.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::ops::Range;
@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Local};
 use orca_platform::PlatformError;
 use orca_platform::fs::{
-    AtomicWritePolicy, ExclusiveFileLock, atomic_write, open_nofollow_nonblocking,
+    AtomicWritePolicy, ExclusiveFileLock, atomic_write, open_nofollow_nonblocking, sync_directory,
 };
 use serde::{Deserialize, Serialize};
 
@@ -117,8 +117,9 @@ pub(crate) enum SkippedNoteRemoval {
     Removed,
     /// The note was not in the file any more; its record is dropped.
     Gone,
-    /// The note was changed in the file since the page listed it, and the
-    /// import now lists it as it is; nothing was removed.
+    /// The note is not in the file as the page listed it, but the file still
+    /// holds a note skipped as a secret, such as this note edited since;
+    /// nothing was removed.
     Changed,
 }
 
@@ -180,6 +181,9 @@ enum Step {
     SavePending,
     /// Just before agent.json is saved once the file was replaced.
     SaveFinal,
+    /// Just before the directory of the old file is synced again, in a
+    /// removal whose sync failed or in the import after it.
+    Sync,
 }
 
 /// What a test does at each step of a removal on its thread.
@@ -200,6 +204,17 @@ fn at_step(step: Step) -> io::Result<()> {
         let _ = step;
         Ok(())
     }
+}
+
+/// Syncs the directory of an old notes file, so that the file a removal
+/// renamed into it is still there after a crash.
+fn sync_old_directory(path: &Path) -> io::Result<()> {
+    at_step(Step::Sync)?;
+    let directory = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    sync_directory(directory).map_err(io::Error::other)
 }
 
 /// How many bytes one removal may read in all looking for notes glued to the
@@ -269,6 +284,42 @@ fn note_items(text: &str, start: usize, note: &str) -> Vec<LegacyItem> {
         }
     }
     found
+}
+
+/// The hashes of the items of one text, for each split asked for, so that
+/// many records can be looked up while the text is split and hashed once
+/// for each split.
+struct ItemHashes<'a> {
+    text: &'a str,
+    splits: HashMap<usize, HashSet<String>>,
+}
+
+impl<'a> ItemHashes<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            splits: HashMap::new(),
+        }
+    }
+
+    /// Whether `note_items(text, start, note)` finds an item.
+    fn holds(&mut self, start: usize, note: &str) -> bool {
+        let splits: &[usize] = if start > 0 { &[0, start] } else { &[0] };
+        splits.iter().any(|&from| self.split(from).contains(note))
+    }
+
+    /// The hashes of the items of the text read from `from`.
+    fn split(&mut self, from: usize) -> &HashSet<String> {
+        let text = self.text;
+        self.splits.entry(from).or_insert_with(|| {
+            text.get(from..).map_or_else(HashSet::new, |tail| {
+                legacy_items(tail)
+                    .iter()
+                    .map(|item| sha256_hex(item.text.as_bytes()))
+                    .collect()
+            })
+        })
+    }
 }
 
 /// The search for a copy glued to the end of a line read its whole budget.
@@ -423,22 +474,6 @@ fn secrets_left(kept: &str, start: usize, removed: &[usize], source: &str) -> Ve
             start,
         })
         .collect()
-}
-
-/// Whether the import dropped the record of `note` in `relative` that
-/// `listed` held, and now skips another note of that file as a secret: then
-/// the note was changed in the file since the page listed it, not taken out.
-fn changed_since(listed: &Checkpoint, now: &Checkpoint, relative: &str, note: &str) -> bool {
-    let removable = |checkpoint: &Checkpoint| -> Vec<String> {
-        checkpoint
-            .skipped
-            .iter()
-            .filter(|skip| skip.source == relative && skip.removable())
-            .map(|skip| skip.sha256.clone())
-            .collect()
-    };
-    let before = removable(listed);
-    before.iter().any(|sha| sha == note) && removable(now).iter().any(|sha| !before.contains(sha))
 }
 
 /// `bytes` without `ranges`, which are sorted and apart.
@@ -650,8 +685,6 @@ impl AgentMemory {
         let not_removed = |e: &dyn std::fmt::Display| SkippedNoteError::NotRemoved(e.to_string());
         let lock = self.lock().map_err(|e| not_removed(&e))?;
         let state = self.directory().join("agent.json");
-        // The records as the page listed them, before the import below.
-        let listed = Checkpoint::read(&state).map_err(|failure| not_removed(&failure.reason))?;
         let (checkpoint, _) = self
             .import_locked(&lock)
             .map_err(|failure| not_removed(&failure.reason))?;
@@ -663,7 +696,13 @@ impl AgentMemory {
             .iter()
             .position(|s| s.source == relative && s.sha256 == note && s.removable())
         else {
-            return Ok(if changed_since(&listed, &checkpoint, &relative, note) {
+            // The file still holds a note skipped as a secret, which can be
+            // this note as edited since the page listed it.
+            let held = checkpoint
+                .skipped
+                .iter()
+                .any(|skip| skip.source == relative && skip.removable());
+            return Ok(if held {
                 SkippedNoteRemoval::Changed
             } else {
                 SkippedNoteRemoval::Gone
@@ -726,9 +765,9 @@ impl AgentMemory {
         // of a line, so such a note is looked for as the note to remove is,
         // from the same budget, and its record keeps where it starts.
         let mut found = Vec::with_capacity(done.skipped.len());
+        let mut in_text = ItemHashes::new(text);
         for skip in &mut done.skipped {
-            let mut here =
-                skip.source == relative && !note_items(text, skip.start, &skip.sha256).is_empty();
+            let mut here = skip.source == relative && in_text.holds(skip.start, &skip.sha256);
             if skip.source == relative
                 && !here
                 && let Some(item) = glued_item(text, &skip.sha256, &mut budget)
@@ -742,6 +781,7 @@ impl AgentMemory {
         // Where each copy was, in the kept file.
         let removed = taken.points();
         let mut left = Vec::new();
+        let mut in_kept = ItemHashes::new(kept_text);
         // The records are visited in order, once each.
         let mut found = found.into_iter();
         done.skipped.retain_mut(|skip| {
@@ -750,7 +790,7 @@ impl AgentMemory {
                 return true;
             }
             skip.start -= taken.before(skip.start);
-            if !found || !note_items(kept_text, skip.start, &skip.sha256).is_empty() {
+            if !found || in_kept.holds(skip.start, &skip.sha256) {
                 return true;
             }
             // A longer note that held a copy is no longer the note that was
@@ -820,10 +860,11 @@ impl AgentMemory {
                 undo();
                 return Err(error);
             }
-            // The rename may not last a crash, so the file can hold either
-            // the old bytes or the new ones. agent.json keeps the place in
-            // both, as saved before, and the import takes the one it holds.
-            if moved {
+            // Unless syncing the directory works when tried once more, the
+            // rename may not last a crash, so the file can hold either the
+            // old bytes or the new ones. agent.json keeps the place in both,
+            // as saved before, and the import takes the one it holds.
+            if moved && sync_old_directory(&path).is_err() {
                 return Ok(SkippedNoteRemoval::Removed);
             }
         }
@@ -892,6 +933,13 @@ impl AgentMemory {
             && let Some(pending) = progress.pending.take()
         {
             if !covers(progress.bytes, &progress.sha256) && covers(pending.bytes, &pending.sha256) {
+                // The new place is kept only once the rename lasts a crash.
+                if let Err(e) = sync_old_directory(source) {
+                    progress.pending = Some(pending);
+                    return Err(io::Error::other(format!(
+                        "a note was removed from it, but its directory could not be synced: {e}"
+                    )));
+                }
                 progress.bytes = pending.bytes;
                 progress.sha256 = pending.sha256;
                 checkpoint.skipped.retain(|skip| skip.source != relative);
@@ -2192,27 +2240,53 @@ mod import_tests {
             let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
             let (source, id) = skipped_secret(&store, root.path(), &content);
             let entries = store.list().unwrap().len();
-            // Syncing the directory fails after the file was replaced.
+            // Syncing the directory fails after the file was replaced, and
+            // again when it is tried once more.
             on_step(|step| match step {
-                Step::Replaced => Err(io::Error::other("sync failed")),
+                Step::Replaced | Step::Sync => Err(io::Error::other("sync failed")),
                 _ => Ok(()),
             });
             assert_eq!(
                 store.remove_skipped_note(&source, &id).unwrap(),
                 SkippedNoteRemoval::Removed
             );
-            on_step(|_| Ok(()));
             assert_eq!(fs::read_to_string(&source).unwrap(), kept);
             // The rename may not last a crash, so agent.json keeps the old
             // place in the file and the new one.
-            let checkpoint = Checkpoint::read(&state(&store)).unwrap();
-            let progress = &checkpoint.imports["user.md"];
-            assert_eq!((progress.bytes, progress.sha256.clone()), place(&content));
-            let pending = progress.pending.as_ref().expect("the new place is kept");
-            assert_eq!((pending.bytes, pending.sha256.clone()), place(kept));
+            let both_kept = || {
+                let checkpoint = Checkpoint::read(&state(&store)).unwrap();
+                let progress = &checkpoint.imports["user.md"];
+                assert_eq!((progress.bytes, progress.sha256.clone()), place(&content));
+                let pending = progress.pending.as_ref().expect("the new place is kept");
+                assert_eq!((pending.bytes, pending.sha256.clone()), place(kept));
+                assert!(pending.skipped.is_empty());
+                assert_eq!(checkpoint.skipped.len(), 1);
+            };
+            both_kept();
+            // While the directory cannot be synced, the import keeps both
+            // places too, and says it could not import the file. Another
+            // file it imports meanwhile makes it save agent.json.
+            legacy(
+                root.path(),
+                "projects/one/project.json",
+                r#"{"project_identity":"one"}"#,
+            );
+            legacy(root.path(), "projects/one/memory.md", "- other\n");
+            let failures = store.import_legacy();
+            let failed = failures
+                .iter()
+                .find(|failure| !failure.item)
+                .expect("the file is not imported");
+            assert_eq!(failed.source, source);
+            let token = secret(1);
+            for text in ["first", token.as_str()] {
+                assert!(!failed.reason.contains(text));
+            }
+            both_kept();
 
             let expected = if rename_lost {
-                // After a crash the file holds the old bytes again.
+                // After a crash the file holds the old bytes again. The old
+                // place matches them, so the sync is not needed.
                 fs::write(&source, &content).unwrap();
                 let failures = store.import_legacy();
                 let [skip] = failures.as_slice() else {
@@ -2221,17 +2295,48 @@ mod import_tests {
                 assert_eq!(skip.removable.as_deref(), Some(id.as_str()));
                 place(&content)
             } else {
+                on_step(|_| Ok(()));
                 assert!(store.import_legacy().is_empty());
                 place(kept)
             };
+            on_step(|_| Ok(()));
             let checkpoint = Checkpoint::read(&state(&store)).unwrap();
             let progress = &checkpoint.imports["user.md"];
             assert_eq!((progress.bytes, progress.sha256.clone()), expected);
             assert!(progress.pending.is_none());
             assert_eq!(checkpoint.skipped.len(), usize::from(rename_lost));
-            // Nothing is imported again.
-            assert_eq!(store.list().unwrap().len(), entries);
+            // Nothing is imported again; only the other file's note is new.
+            assert_eq!(store.list().unwrap().len(), entries + 1);
         }
+    }
+
+    #[test]
+    fn a_replacement_whose_directory_syncs_when_tried_again_saves_the_new_place() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let content = format!("- first\n- {}\n- last\n", secret(1));
+        let kept = "- first\n- last\n";
+        let (source, id) = skipped_secret(&store, root.path(), &content);
+        // Syncing the directory fails after the file was replaced, but works
+        // when it is tried once more.
+        on_step(|step| match step {
+            Step::Replaced => Err(io::Error::other("sync failed")),
+            _ => Ok(()),
+        });
+        assert_eq!(
+            store.remove_skipped_note(&source, &id).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        on_step(|_| Ok(()));
+        assert_eq!(fs::read_to_string(&source).unwrap(), kept);
+        let checkpoint = Checkpoint::read(&state(&store)).unwrap();
+        let progress = &checkpoint.imports["user.md"];
+        assert_eq!(
+            (progress.bytes, progress.sha256.clone()),
+            (kept.len(), sha256_hex(kept.as_bytes()))
+        );
+        assert!(progress.pending.is_none());
+        assert!(checkpoint.skipped.is_empty());
     }
 
     #[test]
@@ -2524,6 +2629,32 @@ mod import_tests {
     }
 
     #[test]
+    fn removing_a_note_among_thousands_of_skipped_notes_finishes_in_time() {
+        // Each record was looked for by splitting and hashing the file again,
+        // which took time that grows with the square of the number of records.
+        // The notes are as long as each other, so none holds a copy of another.
+        let notes = 1000..4000;
+        let root = tempdir().unwrap();
+        let line = |n| format!("- {}\n", secret(n));
+        let content: String = notes.clone().map(line).collect();
+        let source = legacy(root.path(), "user.md", &content);
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        // One import skipped them all, so their records share a split.
+        assert_eq!(store.import_legacy().len(), notes.len());
+
+        let (dir, path, id) = (
+            root.path().to_owned(),
+            source.clone(),
+            sha256_hex(secret(notes.start).as_bytes()),
+        );
+        let removal =
+            in_time(move || AgentMemory::open(&dir, DEFAULT_AGENT).remove_skipped_note(&path, &id));
+        assert_eq!(removal.unwrap(), SkippedNoteRemoval::Removed);
+        assert!(fs::read_to_string(&source).unwrap() == content[line(notes.start).len()..]);
+        assert_eq!(store.import_legacy().len(), notes.len() - 1);
+    }
+
+    #[test]
     fn a_note_changed_since_it_was_listed_is_not_reported_gone() {
         let s = secret(1);
         let root = tempdir().unwrap();
@@ -2552,6 +2683,51 @@ mod import_tests {
             store.remove_skipped_note(&source, &now).unwrap(),
             SkippedNoteRemoval::Gone
         );
+    }
+
+    #[test]
+    fn a_note_edited_and_listed_again_elsewhere_is_not_reported_gone() {
+        let s = secret(1);
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        // One page lists the note.
+        let (source, id) = skipped_secret(&store, root.path(), &format!("- first\n- {s}\n"));
+        // The note is edited, and another page lists the file again, which
+        // saves the record of the edited note.
+        let edited = format!("- first\n- prefix {s} suffix\n");
+        fs::write(&source, &edited).unwrap();
+        let now = sha256_hex(format!("prefix {s} suffix").as_bytes());
+        let failures = store.import_legacy();
+        let [skip] = failures.as_slice() else {
+            panic!("expected one skipped note: {failures:?}");
+        };
+        assert_eq!(skip.removable.as_deref(), Some(now.as_str()));
+
+        // The first page then removes the note it listed.
+        assert_eq!(
+            store.remove_skipped_note(&source, &id).unwrap(),
+            SkippedNoteRemoval::Changed
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), edited);
+    }
+
+    #[test]
+    fn a_note_deleted_by_hand_beside_another_secret_is_not_reported_gone() {
+        let (s, t) = (secret(1), secret(2));
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let source = legacy(root.path(), "user.md", &format!("- {s}\n- {t}\n"));
+        assert_eq!(store.import_legacy().len(), 2);
+        // The page cannot tell this from an edit: the file still holds a
+        // note skipped as a secret.
+        fs::write(&source, format!("- {t}\n")).unwrap();
+        assert_eq!(
+            store
+                .remove_skipped_note(&source, &sha256_hex(s.as_bytes()))
+                .unwrap(),
+            SkippedNoteRemoval::Changed
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), format!("- {t}\n"));
     }
 
     #[test]
@@ -2673,9 +2849,11 @@ mod import_tests {
             Some(sha256_hex(secret(1).as_bytes()).as_str())
         );
         assert_eq!(size_skip.removable, None);
+        // The file still holds the note skipped as a secret, so nothing is
+        // removed and the page lists the notes again.
         assert_eq!(
             store.remove_skipped_note(&source, &"0".repeat(64)).unwrap(),
-            SkippedNoteRemoval::Gone
+            SkippedNoteRemoval::Changed
         );
         assert_eq!(fs::read_to_string(&source).unwrap(), content);
     }

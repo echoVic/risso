@@ -331,7 +331,8 @@ says `<file> changed while the note was being removed, so it was not changed.
 Try again.` A write in the moment after that read is not caught. Replacing
 the file can fail after the rename, while syncing its directory; the removal
 then reads the file again, and if it holds exactly the new bytes, the note is
-gone and the removal succeeds. The rename may then not last a crash, so
+gone and the removal succeeds. It then tries to sync the directory once more:
+if that works, it goes on as below; if not, the rename may not last a crash, so
 `agent.json` stays as the first of the two saves below left it, and the next
 import settles it by what the file holds.
 The import's place moves in two saves. Before replacing the file, the
@@ -344,12 +345,16 @@ replaced after all, `agent.json` goes back to what it was; if even that
 fails, the old progress still matches the file. If the last save fails, the
 page says `The note was removed from <file>, but agent.json could not be
 saved: <reason>`, and the next import finds that the file matches the pending
-progress instead of the old one: it takes that progress and those skips, so
-it imports nothing again and no longer lists the note. When the file matches
-the old progress, that one is kept; either way the import drops `pending`.
+progress instead of the old one: it syncs the file's directory, then takes
+that progress and those skips, so it imports nothing again and no longer lists
+the note. If that sync fails, the import keeps both, as the rename may still
+not last a crash, and the page shows the file as not imported, with the
+reason. When the file matches the old progress, that one is kept. Except
+while that sync fails, the import drops `pending`.
 v0.6.3 ignores the field and drops it when it saves `agent.json`.
 When a file cannot be imported (it
-cannot be read, or its `project.json` is missing or broken), that file keeps
+cannot be read, its `project.json` is missing or broken, or its directory
+cannot be synced after a removal), that file keeps
 its old place in the prompt as today (bounded at 7,500 bytes, beginning and
 end kept), and the memory page shows why. An old file or `project.json` is
 opened following links, as v0.6.3 did, but without blocking, and only a
@@ -373,9 +378,9 @@ page keeps showing it until the item is gone from the file.
   ~/code/app`, after the directory its `project.json` last saw, or
   `memory.md of project 0123abcd`, the start of its id, when that is not known;
   `user.md` is named by its path. The remove confirmation shows the full path,
-  with a control character in it written as an escape such as `\t`, so two
-  paths that differ only there look different; the notice and errors after it
-  use the row's name.
+  with a control character in it written as an escape such as `\t`, and a
+  `\` that is not the separator written as `\\`, so two paths that differ only
+  there look different; the notice and errors after it use the row's name.
 - Enter shows the entry in full.
 - `o` opens the file in `$VISUAL` or `$EDITOR`, as Review does, and reads it
   again when the editor exits. When the edit broke the entry, the page says
