@@ -329,6 +329,20 @@ Try again.` Replacing the file can fail after the rename, while syncing its
 directory; the removal then reads the file again, and if it holds exactly the
 new bytes, the note is gone and the removal finishes as if the write had
 succeeded.
+The import's place moves in two saves. Before replacing the file, the
+removal saves `agent.json` with the file's new progress and skips beside the
+old ones, as `pending` on that file's progress (`{bytes, sha256, skipped}`,
+left out when there is none); after replacing it, it saves them in place of
+the old ones, without `pending`. If the first save fails, nothing is written
+and the page says `The note was not removed: <reason>`. If the file is not
+replaced after all, `agent.json` goes back to what it was; if even that
+fails, the old progress still matches the file. If the last save fails, the
+page says `The note was removed from <file>, but agent.json could not be
+saved: <reason>`, and the next import finds that the file matches the pending
+progress instead of the old one: it takes that progress and those skips, so
+it imports nothing again and no longer lists the note. When the file matches
+the old progress, that one is kept; either way the import drops `pending`.
+v0.6.3 ignores the field and drops it when it saves `agent.json`.
 When a file cannot be imported (it
 cannot be read, or its `project.json` is missing or broken), that file keeps
 its old place in the prompt as today (bounded at 7,500 bytes, beginning and
