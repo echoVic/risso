@@ -199,8 +199,9 @@ fn at_step(step: Step) -> io::Result<()> {
     }
 }
 
-/// How many bytes one removal may read looking for a copy glued to the end of
-/// a line, so that a file with many "- " in its lines cannot stall the page.
+/// How many bytes one removal may read in all looking for notes glued to the
+/// end of a line, so that a file with many "- " in its lines cannot stall the
+/// page.
 const GLUED_SEARCH_BUDGET: usize = 16 * 1024 * 1024;
 
 /// One top-level item of an old notes file: the byte range of its lines,
@@ -274,9 +275,8 @@ struct BudgetUsed;
 /// a "- " in the middle of a line. An import of a tail appended after a line
 /// with no line break split the file there, and v0.6.3 did not record where.
 /// Only the item that starts at each "- " is read, up to the next line that
-/// starts with "- ", and at most `budget` bytes in all.
-fn glued_item(text: &str, note: &str, budget: usize) -> Result<Option<LegacyItem>, BudgetUsed> {
-    let mut left = budget;
+/// starts with "- ", and what is read is taken from `left`.
+fn glued_item(text: &str, note: &str, left: &mut usize) -> Result<Option<LegacyItem>, BudgetUsed> {
     let mut from = 0;
     while let Some(found) = text[from..].find("- ") {
         let at = from + found;
@@ -285,13 +285,13 @@ fn glued_item(text: &str, note: &str, budget: usize) -> Result<Option<LegacyItem
             continue;
         }
         // Seeing where the item ends takes the next line's "- " too.
-        let window = text.floor_char_boundary(at.saturating_add(left).saturating_add(2));
+        let window = text.floor_char_boundary(at.saturating_add(*left).saturating_add(2));
         let end = match text[at..window].find("\n- ") {
             Some(i) => at + i + 1,
             None if window == text.len() => text.len(),
             None => return Err(BudgetUsed),
         };
-        left = left.checked_sub(end - at).ok_or(BudgetUsed)?;
+        *left = left.checked_sub(end - at).ok_or(BudgetUsed)?;
         if let Some(item) = legacy_items(&text[at..end]).pop()
             && sha256_hex(item.text.as_bytes()) == note
         {
@@ -620,13 +620,13 @@ impl AgentMemory {
         self.remove_skipped_note_searching(source, note, GLUED_SEARCH_BUDGET)
     }
 
-    /// `remove_skipped_note`, reading at most `budget` bytes in the search
-    /// for a copy glued to the end of a line.
+    /// `remove_skipped_note`, reading at most `budget` bytes in all in the
+    /// searches for notes glued to the end of a line.
     fn remove_skipped_note_searching(
         &self,
         source: &Path,
         note: &str,
-        budget: usize,
+        mut budget: usize,
     ) -> Result<SkippedNoteRemoval, SkippedNoteError> {
         let not_removed = |e: &dyn std::fmt::Display| SkippedNoteError::NotRemoved(e.to_string());
         let lock = self.lock().map_err(|e| not_removed(&e))?;
@@ -658,7 +658,7 @@ impl AgentMemory {
         let text = std::str::from_utf8(&bytes).map_err(|_| SkippedNoteError::NotUtf8)?;
         let mut items = note_items(text, checkpoint.skipped[record].start, note);
         if items.is_empty() {
-            match glued_item(text, note, budget) {
+            match glued_item(text, note, &mut budget) {
                 Ok(Some(item)) => items.push(item),
                 Ok(None) => return gone(checkpoint),
                 // The note may still be in the file, so its record stays.
@@ -696,14 +696,34 @@ impl AgentMemory {
             progress.pending = None;
         }
         done.skipped.remove(record);
+        // Whether the note of each record is in the file. v0.6.3 did not save
+        // where it split the file for a note an older Risso glued to the end
+        // of a line, so such a note is looked for as the note to remove is,
+        // from the same budget, and its record keeps where it starts.
+        let mut found = Vec::with_capacity(done.skipped.len());
+        for skip in &mut done.skipped {
+            let mut here =
+                skip.source == relative && !note_items(text, skip.start, &skip.sha256).is_empty();
+            if skip.source == relative
+                && !here
+                && let Some(item) = glued_item(text, &skip.sha256, &mut budget)
+                    .map_err(|BudgetUsed| SkippedNoteError::TooLargeToSearch)?
+            {
+                skip.start = item.range.start;
+                here = true;
+            }
+            found.push(here);
+        }
         // Where each copy was, in the kept file.
         let removed = taken.points();
         let mut left = Vec::new();
+        // The records are visited in order, once each.
+        let mut found = found.into_iter();
         done.skipped.retain_mut(|skip| {
+            let found = found.next() == Some(true);
             if skip.source != relative {
                 return true;
             }
-            let found = !note_items(text, skip.start, &skip.sha256).is_empty();
             skip.start -= taken.before(skip.start);
             if !found || !note_items(kept_text, skip.start, &skip.sha256).is_empty() {
                 return true;
@@ -1852,25 +1872,137 @@ mod import_tests {
     /// record where the import of an appended tail began, so the record has
     /// no `start`.
     fn v063_skip(root: &Path, content: &str, skipped: &str) -> (AgentMemory, PathBuf, String) {
+        let (store, source, mut ids) = v063_skips(root, content, &[skipped]);
+        (store, source, ids.remove(0))
+    }
+
+    /// Writes `content` as user.md, imported by v0.6.3 with `skipped` skipped
+    /// as secrets, with no saved split, and returns the notes' ids.
+    fn v063_skips(
+        root: &Path,
+        content: &str,
+        skipped: &[&str],
+    ) -> (AgentMemory, PathBuf, Vec<String>) {
         let store = AgentMemory::open(root, DEFAULT_AGENT);
         let source = legacy(root, "user.md", content);
-        let id = sha256_hex(skipped.as_bytes());
+        let ids: Vec<String> = skipped.iter().map(|s| sha256_hex(s.as_bytes())).collect();
+        let records: Vec<_> = ids
+            .iter()
+            .map(|id| serde_json::json!({"source": "user.md", "sha256": id, "reason": MemoryError::Secret.to_string()}))
+            .collect();
         legacy(
             root,
             "agents/default/agent.json",
             &serde_json::json!({
                 "schema_version": 1,
                 "imports": {"user.md": {"bytes": content.len(), "sha256": sha256_hex(content.as_bytes())}},
-                "skipped": [{"source": "user.md", "sha256": id, "reason": MemoryError::Secret.to_string()}],
+                "skipped": records,
             })
             .to_string(),
         );
         let failures = store.import_legacy();
-        assert!(
-            matches!(&failures[..], [skip] if skip.removable.as_deref() == Some(id.as_str())),
-            "{failures:?}"
+        let listed: Vec<_> = failures
+            .iter()
+            .filter_map(|f| f.removable.clone())
+            .collect();
+        assert_eq!(listed, ids, "{failures:?}");
+        (store, source, ids)
+    }
+
+    #[test]
+    fn removal_lists_what_is_left_of_a_glued_v063_note_that_held_the_note() {
+        // An older Risso appended L after "- base" with no line break, and
+        // v0.6.3 did not save where it split the file to skip L.
+        let (s, t) = (secret(1), secret(2));
+        let l = format!("deploy with {s} and {t}");
+        let root = tempdir().unwrap();
+        let content = format!("- {s}\n- base- {l}\n");
+        let (store, source, ids) = v063_skips(root.path(), &content, &[&s, &l]);
+
+        assert_eq!(
+            store.remove_skipped_note(&source, &ids[0]).unwrap(),
+            SkippedNoteRemoval::Removed
         );
-        (store, source, id)
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            format!("- base- deploy with  and {t}\n")
+        );
+        // L's record goes, and what is left of L, which holds T, is listed.
+        let rest = sha256_hex(format!("deploy with  and {t}").as_bytes());
+        let failures = store.import_legacy();
+        let [skip] = failures.as_slice() else {
+            panic!("expected one skipped note: {failures:?}");
+        };
+        assert_eq!(skip.removable.as_deref(), Some(rest.as_str()));
+        assert_removed(&store, &source, &rest, "- base");
+    }
+
+    #[test]
+    fn a_glued_v063_record_that_stays_keeps_where_its_note_starts() {
+        let (s, t) = (secret(1), secret(2));
+        let root = tempdir().unwrap();
+        let content = format!("- {s}\n- base- {t}\n");
+        let (store, source, ids) = v063_skips(root.path(), &content, &[&s, &t]);
+
+        assert_eq!(
+            store.remove_skipped_note(&source, &ids[0]).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        let kept = format!("- base- {t}\n");
+        assert_eq!(fs::read_to_string(&source).unwrap(), kept);
+        let checkpoint = Checkpoint::read(&state(&store)).unwrap();
+        let [skip] = checkpoint.skipped.as_slice() else {
+            panic!("expected one record");
+        };
+        assert_eq!((skip.sha256.as_str(), skip.start), (ids[1].as_str(), 6));
+        // So T is found where it starts, with no search.
+        assert_eq!(
+            store
+                .remove_skipped_note_searching(&source, &ids[1], 0)
+                .unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), "- base");
+    }
+
+    #[test]
+    fn removal_changes_nothing_when_the_search_for_a_glued_record_runs_out() {
+        let (s, t) = (secret(1), secret(2));
+        let l = format!("deploy with {s} and {t}");
+        for (content, budget) in [
+            // The note is found where the import split the file, but L's
+            // item after "- base" is longer than the budget.
+            (format!("- {s}\n- base- {l}\n"), 30),
+            // The note is glued too: looking for it reads its own item, 15
+            // bytes, and looking for L reads that item again and L's, 44
+            // bytes. Each fits in 60; together they do not.
+            (format!("- a- {s}\n- base- {l}\n"), 60),
+        ] {
+            let root = tempdir().unwrap();
+            let (store, source, ids) = v063_skips(root.path(), &content, &[&s, &l]);
+            let before = fs::read(state(&store)).unwrap();
+
+            let error = store
+                .remove_skipped_note_searching(&source, &ids[0], budget)
+                .unwrap_err();
+            assert!(
+                matches!(error, SkippedNoteError::TooLargeToSearch),
+                "{error:?}"
+            );
+            assert_eq!(fs::read_to_string(&source).unwrap(), content);
+            assert_eq!(fs::read(state(&store)).unwrap(), before);
+            let failures = store.import_legacy();
+            let listed: Vec<_> = failures
+                .iter()
+                .filter_map(|f| f.removable.clone())
+                .collect();
+            assert_eq!(listed, ids);
+            // With the whole budget, the note goes.
+            assert_eq!(
+                store.remove_skipped_note(&source, &ids[0]).unwrap(),
+                SkippedNoteRemoval::Removed
+            );
+        }
     }
 
     #[test]

@@ -318,7 +318,10 @@ none of them), the item that starts at each `- ` in the middle of a line is
 tried, read only up to the next line that starts with `- `. One removal reads
 at most 16 MiB of these items in all, with no limit for one item, since an item
 skipped as a secret can be longer than an entry. A match is removed as above;
-no match is the note being gone, and its skip is dropped. If the 16 MiB run out
+no match is the note being gone, and its skip is dropped. Every other skip of
+the file whose item no recorded split matches is looked for the same way, from
+the same 16 MiB: a skip that stays keeps where its item starts, and the rest of
+such an item that held the note is judged from there. If the 16 MiB run out
 first, nothing is written, the skip stays, and the page says `<file> is too
 large to search for the note, so the file was not changed. Remove the note by
 hand if it is still there.`
