@@ -241,6 +241,13 @@ fn glued_end(text: &str, end: usize) -> usize {
     text.len() - rest.trim_start_matches([' ', '\t']).len()
 }
 
+/// For a copy that ends at `end`: where its line ends, and where the text of
+/// that line ends, before the spaces that close it.
+fn line_after(text: &str, end: usize) -> (usize, usize) {
+    let line_end = text[end..].find('\n').map_or(text.len(), |i| end + i);
+    (line_end, text[..line_end].trim_end().len())
+}
+
 /// The byte ranges that hold a copy of a note: each item the import split it
 /// into, and every other place its text appears, such as a copy an older
 /// Risso glued to the end of a line, or a longer note that holds it. A copy
@@ -265,15 +272,22 @@ fn note_copies(text: &str, items: &[LegacyItem]) -> Vec<Range<usize>> {
             continue;
         }
         let mut from = 0;
+        // The end of the line the last copy after a "- " was on, and where
+        // its text ends, kept for the next such copies on that line.
+        let mut line: Option<(usize, usize)> = None;
         while let Some(found) = text[from..].find(&form) {
             let at = from + found;
             let end = at + form.len();
             let marker = text[..at].trim_end_matches([' ', '\t']);
-            let line_end = text[end..].find('\n').map_or(text.len(), |i| end + i);
-            let glued = marker.len() < at
-                && marker.ends_with('-')
-                && mid_line(text, marker.len() - 1)
-                && text[end..line_end].trim().is_empty();
+            // Only a copy after a "- " in the middle of a line can be glued
+            // to it, so only then is the end of the line looked for.
+            let after_dash =
+                marker.len() < at && marker.ends_with('-') && mid_line(text, marker.len() - 1);
+            if after_dash && line.is_some_and(|(line_end, _)| end > line_end) {
+                // Copies come in order, so this one is on a later line.
+                line = None;
+            }
+            let glued = after_dash && end >= line.get_or_insert_with(|| line_after(text, end)).1;
             ranges.push(if glued {
                 marker.len() - 1..glued_end(text, end)
             } else {
@@ -834,7 +848,7 @@ mod import_tests {
         std::thread::spawn(move || sender.send(work()));
         receiver
             .recv_timeout(Duration::from_secs(10))
-            .expect("did not finish: blocked")
+            .expect("did not finish in time")
     }
 
     #[test]
@@ -1739,6 +1753,39 @@ mod import_tests {
                     .iter()
                     .any(|f| f.removable.as_deref() == Some(id.as_str()))
             );
+        }
+    }
+
+    #[test]
+    fn a_copy_after_a_dash_is_judged_by_the_rest_of_its_own_line() {
+        // Text follows each copy on its line, so neither is a copy glued to
+        // the end of a line: only the text goes, not the "- " before it.
+        let s = secret(1);
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let source = legacy(
+            root.path(),
+            "user.md",
+            &format!("- {s}\n- a - {s} x\n- b- {s} y\n"),
+        );
+        store.import_legacy();
+        let id = sha256_hex(s.as_bytes());
+        assert_removed(&store, &source, &id, "- a -  x\n- b-  y\n");
+    }
+
+    #[test]
+    fn many_copies_on_one_line_are_found_in_time() {
+        // Looking for the end of the line after every copy made this take
+        // time that grows with the square of the number of copies.
+        let copies = 300_000;
+        for separator in [" ", " - "] {
+            let s = secret(1);
+            let text = format!("- {s}\n- x{}\n", format!("{separator}{s}").repeat(copies));
+            let ranges = in_time(move || {
+                let items = note_items(&text, 0, &sha256_hex(s.as_bytes()));
+                note_copies(&text, &items)
+            });
+            assert_eq!(ranges.len(), copies + 1, "{separator:?}");
         }
     }
 
