@@ -789,11 +789,17 @@ impl AgentMemory {
             .and_then(|()| at_step(Step::Replaced).map_err(|e| not_removed(&e)));
         // Writing can fail after the file was replaced, while syncing its
         // directory. Then the note is gone, and the record must follow.
-        if let Err(error) = replaced
-            && read_old(&path).ok().flatten().as_ref() != Some(&kept)
-        {
-            undo();
-            return Err(error);
+        if let Err(error) = replaced {
+            if read_old(&path).ok().flatten().as_ref() != Some(&kept) {
+                undo();
+                return Err(error);
+            }
+            // The rename may not last a crash, so the file can hold either
+            // the old bytes or the new ones. agent.json keeps the place in
+            // both, as saved before, and the import takes the one it holds.
+            if moved {
+                return Ok(SkippedNoteRemoval::Removed);
+            }
         }
         at_step(Step::SaveFinal)
             .and_then(|()| done.write(&state))
@@ -2152,16 +2158,54 @@ mod import_tests {
 
     #[test]
     fn a_replacement_that_fails_after_the_rename_still_removes_the_note() {
-        let root = tempdir().unwrap();
-        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
         let content = format!("- first\n- {}\n- last\n", secret(1));
-        let (source, id) = skipped_secret(&store, root.path(), &content);
-        // Syncing the directory fails after the file was replaced.
-        on_step(|step| match step {
-            Step::Replaced => Err(io::Error::other("sync failed")),
-            _ => Ok(()),
-        });
-        assert_removed(&store, &source, &id, "- first\n- last\n");
+        let kept = "- first\n- last\n";
+        let place = |text: &str| (text.len(), sha256_hex(text.as_bytes()));
+        for rename_lost in [false, true] {
+            let root = tempdir().unwrap();
+            let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+            let (source, id) = skipped_secret(&store, root.path(), &content);
+            let entries = store.list().unwrap().len();
+            // Syncing the directory fails after the file was replaced.
+            on_step(|step| match step {
+                Step::Replaced => Err(io::Error::other("sync failed")),
+                _ => Ok(()),
+            });
+            assert_eq!(
+                store.remove_skipped_note(&source, &id).unwrap(),
+                SkippedNoteRemoval::Removed
+            );
+            on_step(|_| Ok(()));
+            assert_eq!(fs::read_to_string(&source).unwrap(), kept);
+            // The rename may not last a crash, so agent.json keeps the old
+            // place in the file and the new one.
+            let checkpoint = Checkpoint::read(&state(&store)).unwrap();
+            let progress = &checkpoint.imports["user.md"];
+            assert_eq!((progress.bytes, progress.sha256.clone()), place(&content));
+            let pending = progress.pending.as_ref().expect("the new place is kept");
+            assert_eq!((pending.bytes, pending.sha256.clone()), place(kept));
+
+            let expected = if rename_lost {
+                // After a crash the file holds the old bytes again.
+                fs::write(&source, &content).unwrap();
+                let failures = store.import_legacy();
+                let [skip] = failures.as_slice() else {
+                    panic!("expected one skipped note: {failures:?}");
+                };
+                assert_eq!(skip.removable.as_deref(), Some(id.as_str()));
+                place(&content)
+            } else {
+                assert!(store.import_legacy().is_empty());
+                place(kept)
+            };
+            let checkpoint = Checkpoint::read(&state(&store)).unwrap();
+            let progress = &checkpoint.imports["user.md"];
+            assert_eq!((progress.bytes, progress.sha256.clone()), expected);
+            assert!(progress.pending.is_none());
+            assert_eq!(checkpoint.skipped.len(), usize::from(rename_lost));
+            // Nothing is imported again.
+            assert_eq!(store.list().unwrap().len(), entries);
+        }
     }
 
     #[test]
