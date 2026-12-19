@@ -80,22 +80,7 @@ pub(crate) fn display_cwd(workspace: &Path) -> String {
 }
 
 fn display_cwd_with(workspace: &Path, home: Option<&Path>, separator: char) -> String {
-    // Both in the spelling a person writes, so that a home directory still
-    // matches a workspace the system resolved.
-    let workspace = PathBuf::from(path_for_display(workspace));
-    let home = home.map(|home| PathBuf::from(path_for_display(home)));
-    let display = home
-        .as_deref()
-        .and_then(|home| workspace.strip_prefix(home).ok())
-        .map(|relative| {
-            if relative.as_os_str().is_empty() {
-                "~".to_string()
-            } else {
-                format!("~{separator}{}", relative.display())
-            }
-        })
-        .unwrap_or_else(|| workspace.display().to_string());
-    display
+    home_shortened(workspace, home, separator)
         .chars()
         .map(|character| {
             if character.is_control() {
@@ -105,6 +90,43 @@ fn display_cwd_with(workspace: &Path, home: Option<&Path>, separator: char) -> S
             }
         })
         .collect()
+}
+
+/// `display_cwd`, but with each control character written as an escape,
+/// such as `\t`, so that paths that differ only there do not look the same.
+pub(crate) fn display_cwd_escaped(path: &Path) -> String {
+    display_cwd_escaped_with(path, dirs::home_dir().as_deref(), std::path::MAIN_SEPARATOR)
+}
+
+fn display_cwd_escaped_with(path: &Path, home: Option<&Path>, separator: char) -> String {
+    home_shortened(path, home, separator)
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                character.escape_default().to_string()
+            } else {
+                character.to_string()
+            }
+        })
+        .collect()
+}
+
+/// `workspace` with the home directory at its start shown as `~`.
+fn home_shortened(workspace: &Path, home: Option<&Path>, separator: char) -> String {
+    // Both in the spelling a person writes, so that a home directory still
+    // matches a workspace the system resolved.
+    let workspace = PathBuf::from(path_for_display(workspace));
+    let home = home.map(|home| PathBuf::from(path_for_display(home)));
+    home.as_deref()
+        .and_then(|home| workspace.strip_prefix(home).ok())
+        .map(|relative| {
+            if relative.as_os_str().is_empty() {
+                "~".to_string()
+            } else {
+                format!("~{separator}{}", relative.display())
+            }
+        })
+        .unwrap_or_else(|| workspace.display().to_string())
 }
 
 pub(crate) fn discover_git_identity(
@@ -223,6 +245,32 @@ mod tests {
                 std::path::MAIN_SEPARATOR
             ),
             "/tmp/line break"
+        );
+    }
+
+    #[test]
+    fn display_cwd_escaped_writes_control_characters_as_escapes() {
+        let sep = std::path::MAIN_SEPARATOR;
+        let home = std::env::temp_dir();
+        let tab = home.join("my\tproject").join("memory.md");
+        let space = home.join("my project").join("memory.md");
+        assert_eq!(
+            display_cwd_escaped_with(&tab, Some(&home), sep),
+            format!("~{sep}my\\tproject{sep}memory.md")
+        );
+        assert_eq!(
+            display_cwd_escaped_with(&space, Some(&home), sep),
+            format!("~{sep}my project{sep}memory.md")
+        );
+        assert_eq!(
+            display_cwd_escaped_with(Path::new("/tmp/line\nbreak\u{1b}"), None, sep),
+            "/tmp/line\\nbreak\\u{1b}"
+        );
+        // Only control characters are escaped, so a `\` between components
+        // stays as it is.
+        assert_eq!(
+            display_cwd_escaped_with(Path::new(r"C:\Users\alice\notes.md"), None, '\\'),
+            r"C:\Users\alice\notes.md"
         );
     }
 

@@ -371,8 +371,10 @@ page keeps showing it until the item is gone from the file.
   notes are listed at the top. A project's old file is named `memory.md of
   ~/code/app`, after the directory its `project.json` last saw, or
   `memory.md of project 0123abcd`, the start of its id, when that is not known;
-  `user.md` is named by its path. The remove confirmation shows the full path;
-  the notice and errors after it use the row's name.
+  `user.md` is named by its path. The remove confirmation shows the full path,
+  with a control character in it written as an escape such as `\t`, so two
+  paths that differ only there look different; the notice and errors after it
+  use the row's name.
 - Enter shows the entry in full.
 - `o` opens the file in `$VISUAL` or `$EDITOR`, as Review does, and reads it
   again when the editor exits. When the edit broke the entry, the page says

@@ -203,7 +203,7 @@ pub(super) fn on_command(
                 SurfaceOutcome::Confirm(ConfirmRequest {
                     title: "Remove this note from its old file?".into(),
                     body: vec![
-                        crate::workspace_status::display_cwd(&failure.source),
+                        crate::workspace_status::display_cwd_escaped(&failure.source),
                         "The rest of the file stays as it is.".into(),
                     ],
                     confirm_label: "Remove".into(),
@@ -922,6 +922,35 @@ mod tests {
             source: removed,
             ..
         }) = state.confirm.as_ref().map(|confirm| &confirm.action)
+        else {
+            panic!("the remove dialog is open");
+        };
+        assert_eq!(removed, &source);
+    }
+
+    #[test]
+    fn the_remove_dialog_shows_a_control_character_in_the_path_as_an_escape() {
+        // No file is made: the page is built without the store.
+        let home = dirs::home_dir().expect("a home directory");
+        let source = home.join("my\tproject").join("memory.md");
+        let mut state = page_with_skipped_secret(&source);
+        key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        let frame = frame_string(&mut state, 200, 24);
+        let sep = std::path::MAIN_SEPARATOR;
+        assert!(
+            frame.contains(&format!("~{sep}my\\tproject{sep}memory.md")),
+            "{frame}"
+        );
+        let confirm = state.confirm.as_ref().expect("the remove dialog is open");
+        assert!(
+            confirm.body.iter().all(|line| !line.contains("my project")),
+            "{:?}",
+            confirm.body
+        );
+        // Removing still acts on the path itself.
+        let crate::command_surface::ConfirmAction::RemoveSkippedMemoryNote {
+            source: removed, ..
+        } = &confirm.action
         else {
             panic!("the remove dialog is open");
         };
