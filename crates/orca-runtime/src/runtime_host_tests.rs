@@ -3836,12 +3836,14 @@ fn headless_exact_selector_response_and_no_handler_fail_closed() {
     ));
     host.shutdown().unwrap();
 
+    // A question nobody can answer fails only the tool call (see
+    // `a_question_nobody_can_answer_fails_the_tool_and_the_turn_goes_on`);
+    // other interactions still fail the turn closed.
     let cwd = tempfile::tempdir().unwrap();
-    let (answer_tx, answer_rx) = mpsc::sync_channel(1);
-    let host = RuntimeHost::start_with_executor(Arc::new(ExactSelectorUserInputExecutor {
-        answer_tx,
-    }))
-    .unwrap();
+    let (response_tx, response_rx) = mpsc::sync_channel(1);
+    let host =
+        RuntimeHost::start_with_executor(Arc::new(HeadlessMcpInteractionExecutor { response_tx }))
+            .unwrap();
     let thread = host
         .start_thread(
             surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
@@ -3852,7 +3854,10 @@ fn headless_exact_selector_response_and_no_handler_fail_closed() {
     let operation = session
         .start_turn("Headless fail closed", io::sink())
         .unwrap();
-    assert_eq!(answer_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(), None);
+    assert_eq!(
+        response_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+        orca_mcp::McpElicitationResponse::Decline
+    );
     assert!(matches!(
         wait_headless_terminal(&operation).terminal,
         surface::OperationTerminal::Failed {
@@ -3860,6 +3865,73 @@ fn headless_exact_selector_response_and_no_handler_fail_closed() {
             ..
         }
     ));
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn a_question_nobody_can_answer_fails_the_tool_and_the_turn_goes_on() {
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().unwrap();
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "question nobody can answer",
+        )
+        .unwrap();
+    let surface = thread.surface();
+    // The only attachment cannot answer user input.
+    let attachment = fresh_surface_attachment(&surface);
+    let _subscription = surface
+        .claim_subscription(&attachment.subscription)
+        .expect("claim observer subscription");
+    let reserved = committed_surface_value(
+        attachment
+            .client
+            .reserve_operation(
+                surface_request_id(),
+                surface_user_turn_intent(&attachment.baseline.snapshot, "ask Continue?"),
+            )
+            .unwrap(),
+    );
+    let operation_id = reserved.operation_id.clone();
+    let _ = committed_surface_value(
+        attachment
+            .client
+            .admit_reserved(
+                surface_request_id(),
+                operation_id.clone(),
+                reserved.lease.lease_id,
+            )
+            .unwrap(),
+    );
+    let surface::WaitOperationTerminalResult::Terminal { value } = attachment
+        .client
+        .wait_operation_terminal(surface_request_id(), operation_id)
+        .unwrap()
+    else {
+        panic!("the question turn has no terminal");
+    };
+    assert!(
+        matches!(value.terminal, surface::OperationTerminal::Succeeded { .. }),
+        "the turn should go on after the failed question: {:?}",
+        value.terminal
+    );
+    let snapshot = fresh_surface_attachment(&surface).baseline.snapshot;
+    assert!(
+        snapshot.interactions.is_empty(),
+        "a question nobody can answer is not recorded as an interaction"
+    );
+    let result = snapshot
+        .tools
+        .iter()
+        .find(|tool| tool.request.name.as_str() == "ask_user_question")
+        .and_then(|tool| tool.result.as_ref())
+        .expect("finished question tool call");
+    assert_eq!(result.terminal.kind, surface::SurfaceToolResultKind::Failed);
+    assert_eq!(
+        result.error.as_ref().map(surface::DisplayText::as_str),
+        Some(orca_tools::registry::ASK_USER_QUESTION_UNANSWERED)
+    );
     host.shutdown().unwrap();
 }
 
@@ -19081,8 +19153,8 @@ fn run_prepared_terminalization_restart_recovery_child() -> ! {
 fn unavailable_responder_is_one_atomic_batch_and_append_failure_is_invisible() {
     let cwd = tempfile::tempdir().unwrap();
     let (answer_tx, answer_rx) = mpsc::sync_channel(1);
-    let host = RuntimeHost::start_with_executor(Arc::new(ExactSelectorUserInputExecutor {
-        answer_tx,
+    let host = RuntimeHost::start_with_executor(Arc::new(HeadlessMcpInteractionExecutor {
+        response_tx: answer_tx,
     }))
     .expect("start runtime host");
     let thread = host
@@ -19123,7 +19195,10 @@ fn unavailable_responder_is_one_atomic_batch_and_append_failure_is_invisible() {
         .client
         .wait_operation_terminal(surface_request_id(), operation_id)
         .expect("wait failed operation terminal");
-    assert_eq!(answer_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(), None);
+    assert_eq!(
+        answer_rx.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap(),
+        orca_mcp::McpElicitationResponse::Decline
+    );
     let mut interaction_id = None;
     let mut requested_count = 0;
     let mut cancelled_count = 0;
@@ -19198,8 +19273,8 @@ fn unavailable_responder_is_one_atomic_batch_and_append_failure_is_invisible() {
 
     let cwd = tempfile::tempdir().unwrap();
     let (answer_tx, answer_rx) = mpsc::sync_channel(1);
-    let host = RuntimeHost::start_with_executor(Arc::new(ExactSelectorUserInputExecutor {
-        answer_tx,
+    let host = RuntimeHost::start_with_executor(Arc::new(HeadlessMcpInteractionExecutor {
+        response_tx: answer_tx,
     }))
     .expect("start failure runtime host");
     let thread = host
