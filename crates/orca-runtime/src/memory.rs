@@ -178,6 +178,7 @@ fn load_for_cwd_from_root(root: &Path, cwd: &Path) -> MemoryBlock {
     let fallback = |path: PathBuf| {
         let failed = failures.iter().any(|failure| {
             !failure.item
+                && !failure.in_memory
                 && (failure.source == path
                     || failure.source == checkpoint
                     || failure.source == lock)

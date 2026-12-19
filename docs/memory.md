@@ -176,7 +176,9 @@ the entries already there.
 A single item refused for its content, such as one that looks like a secret or
 one that would make an entry file larger than 64 KiB, is skipped and listed on `/memory` until it is gone from the file; the rest of the
 file is imported. A file that cannot be imported at all keeps its old place in
-the prompt, with the same 7,500-byte limit as before, and `/memory` says why. An
+the prompt, with the same 7,500-byte limit as before, and `/memory` says why,
+unless only syncing its directory failed after a note was removed from it: its
+notes are in memory already, so it stays out of the prompt. An
 old file, or its `project.json`, that is not a regular file once links are
 followed, such as a FIFO, is not read at all: `/memory` lists it as not
 imported because it is not a regular file, and nothing from it goes into the
@@ -201,7 +203,8 @@ of a line, reading at most 16 MiB in all; if that runs out first, the file is
 not changed and the page asks you to remove the note by hand if it is still
 there. Just before replacing the file, Risso reads it again; if another program
 changed it since the removal started, the file is not changed and the page asks
-you to try again.
+you to try again. A note is not removed while its file cannot be imported; the
+page shows why.
 The next import does not bring the note back or import
 the file again, even when `agent.json` could not be saved after the note was
 removed, which the page reports. If the note is no longer in the file, the page

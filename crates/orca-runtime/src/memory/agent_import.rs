@@ -217,6 +217,24 @@ fn sync_old_directory(path: &Path) -> io::Result<()> {
     sync_directory(directory).map_err(io::Error::other)
 }
 
+/// Syncing the directory of a file a removal replaced failed, so the import
+/// keeps both places in the file. The file's notes are in agent memory all
+/// the same.
+#[derive(Debug)]
+struct NotSynced(io::Error);
+
+impl std::fmt::Display for NotSynced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a note was removed from it, but its directory could not be synced: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NotSynced {}
+
 /// How many bytes one removal may read in all looking for notes glued to the
 /// end of a line, so that a file with many "- " in its lines cannot stall the
 /// page.
@@ -550,6 +568,7 @@ impl Checkpoint {
             source: path.into(),
             reason: "agent.json is not readable".into(),
             item: false,
+            in_memory: false,
             removable: None,
         };
         let data = match fs::read(path) {
@@ -623,6 +642,7 @@ impl AgentMemory {
                     removable: skipped.removable().then(|| skipped.sha256.clone()),
                     reason: skipped.reason,
                     item: true,
+                    in_memory: false,
                 }));
                 failures
             }
@@ -649,7 +669,13 @@ impl AgentMemory {
             &mut checkpoint,
         ) {
             Ok(wrote) => changed |= wrote,
-            Err(e) => failures.push(failure(source, e)),
+            Err(e) => {
+                let in_memory = e.get_ref().is_some_and(|e| e.is::<NotSynced>());
+                failures.push(ImportFailure {
+                    in_memory,
+                    ..failure(source, e)
+                });
+            }
         };
         import(&user, None);
         let directory_errors =
@@ -685,12 +711,23 @@ impl AgentMemory {
         let not_removed = |e: &dyn std::fmt::Display| SkippedNoteError::NotRemoved(e.to_string());
         let lock = self.lock().map_err(|e| not_removed(&e))?;
         let state = self.directory().join("agent.json");
-        let (checkpoint, _) = self
+        let (checkpoint, failures) = self
             .import_locked(&lock)
             .map_err(|failure| not_removed(&failure.reason))?;
         let Some(relative) = self.checkpoint_key(source) else {
             return Ok(SkippedNoteRemoval::Gone);
         };
+        // Until the import can read the file, its records can be out of date
+        // and an earlier removal can still be staged, so nothing is touched.
+        if let Some(failed) = failures
+            .iter()
+            .find(|failure| self.checkpoint_key(&failure.source).as_ref() == Some(&relative))
+        {
+            return Err(not_removed(&format_args!(
+                "the file could not be imported: {}",
+                failed.reason
+            )));
+        }
         let Some(record) = checkpoint
             .skipped
             .iter()
@@ -936,9 +973,7 @@ impl AgentMemory {
                 // The new place is kept only once the rename lasts a crash.
                 if let Err(e) = sync_old_directory(source) {
                     progress.pending = Some(pending);
-                    return Err(io::Error::other(format!(
-                        "a note was removed from it, but its directory could not be synced: {e}"
-                    )));
+                    return Err(io::Error::other(NotSynced(e)));
                 }
                 progress.bytes = pending.bytes;
                 progress.sha256 = pending.sha256;
@@ -1067,6 +1102,7 @@ fn failure(source: &Path, error: io::Error) -> ImportFailure {
         source: source.into(),
         reason: error.to_string(),
         item: false,
+        in_memory: false,
         removable: None,
     }
 }
@@ -1204,7 +1240,11 @@ mod import_tests {
         let removal = in_time(move || {
             AgentMemory::open(&path, DEFAULT_AGENT).remove_skipped_note(&user, &"0".repeat(64))
         });
-        assert_eq!(removal.unwrap(), SkippedNoteRemoval::Gone);
+        assert!(matches!(
+            removal,
+            Err(SkippedNoteError::NotRemoved(reason))
+                if reason == "the file could not be imported: not a regular file"
+        ));
     }
 
     #[test]
@@ -1734,7 +1774,7 @@ mod import_tests {
     }
 
     #[test]
-    fn removal_counts_only_the_imported_part_before_the_note() {
+    fn a_tail_appended_while_the_file_cannot_be_imported_is_imported_once() {
         let root = tempdir().unwrap();
         let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
         legacy(
@@ -1747,7 +1787,8 @@ mod import_tests {
         let failures = store.import_legacy();
         let id = failures[0].removable.clone().unwrap();
         // While the project metadata is broken the source is not imported, so
-        // the tail appended meanwhile stays for the next import.
+        // the tail appended meanwhile stays for the next import, and the note
+        // is not removed.
         legacy(root.path(), "projects/one/project.json", "{");
         fs::OpenOptions::new()
             .append(true)
@@ -1755,12 +1796,24 @@ mod import_tests {
             .unwrap()
             .write_all(b"- appended\n")
             .unwrap();
+        let before = fs::read(state(&store)).unwrap();
+        assert!(matches!(
+            store.remove_skipped_note(&source, &id),
+            Err(SkippedNoteError::NotRemoved(_))
+        ));
+        assert!(fs::read(state(&store)).unwrap() == before);
 
+        legacy(
+            root.path(),
+            "projects/one/project.json",
+            r#"{"project_identity":"repo"}"#,
+        );
+        assert_eq!(store.import_legacy().len(), 1);
         assert_eq!(
             store.remove_skipped_note(&source, &id).unwrap(),
             SkippedNoteRemoval::Removed
         );
-        let kept = "- first\n- last\n";
+        let kept = "- first\n- last\n- appended\n";
         assert!(
             Checkpoint::read(&state(&store)).unwrap().imports["projects/one/memory.md"]
                 == Progress {
@@ -1768,11 +1821,6 @@ mod import_tests {
                     sha256: sha256_hex(kept.as_bytes()),
                     pending: None,
                 }
-        );
-        legacy(
-            root.path(),
-            "projects/one/project.json",
-            r#"{"project_identity":"repo"}"#,
         );
         assert!(store.import_legacy().is_empty());
         assert_eq!(note(&store, "appended").project.as_deref(), Some("repo"));
@@ -2311,6 +2359,176 @@ mod import_tests {
     }
 
     #[test]
+    fn a_file_whose_directory_cannot_be_synced_stays_out_of_the_prompt() {
+        let (s, t) = (secret(1), secret(2));
+        let root = tempdir().unwrap();
+        let cwd = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let source = legacy(root.path(), "user.md", &format!("- first\n- {s}\n- {t}\n"));
+        let id = sha256_hex(s.as_bytes());
+        assert!(
+            store
+                .import_legacy()
+                .iter()
+                .any(|f| f.removable.as_deref() == Some(id.as_str()))
+        );
+        // Syncing the directory fails after the file was replaced, when it is
+        // tried once more, and in the imports after it.
+        on_step(|step| match step {
+            Step::Replaced | Step::Sync => Err(io::Error::other("sync failed")),
+            _ => Ok(()),
+        });
+        assert_eq!(
+            store.remove_skipped_note(&source, &id).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        // The file's notes are in agent memory already, so the prompt does
+        // not fall back to the file, which still holds the other secret.
+        let block = super::super::load_for_cwd_from_root(root.path(), cwd.path());
+        assert!(block.user.is_none());
+        assert!(
+            block
+                .index
+                .as_deref()
+                .is_some_and(|index| index.contains("first"))
+        );
+        let shown = format!("{block:?}");
+        assert!(!shown.contains(s.as_str()) && !shown.contains(t.as_str()));
+        // The page still shows why the file was not imported.
+        let failures = store.import_legacy();
+        on_step(|_| Ok(()));
+        let failed = failures
+            .iter()
+            .find(|failure| !failure.item)
+            .expect("the file is not imported");
+        assert_eq!(failed.source, source);
+        assert!(failed.reason.contains("could not be synced"));
+        for text in ["first", s.as_str(), t.as_str()] {
+            assert!(!failed.reason.contains(text));
+        }
+    }
+
+    #[test]
+    fn a_second_removal_waits_until_the_first_one_is_synced() {
+        let (s, t) = (secret(1), secret(2));
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let source = legacy(root.path(), "user.md", &format!("- first\n- {s}\n- {t}\n"));
+        assert_eq!(store.import_legacy().len(), 2);
+        // The imported entry was deleted since.
+        let first = note(&store, "first").name;
+        store.delete(&first, None).unwrap();
+        let entries = store.list().unwrap().len();
+        let (s_id, t_id) = (sha256_hex(s.as_bytes()), sha256_hex(t.as_bytes()));
+        // Syncing the directory keeps failing.
+        on_step(|step| match step {
+            Step::Replaced | Step::Sync => Err(io::Error::other("sync failed")),
+            _ => Ok(()),
+        });
+        assert_eq!(
+            store.remove_skipped_note(&source, &s_id).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        let kept = format!("- first\n- {t}\n");
+        let staged = fs::read(state(&store)).unwrap();
+        assert!(
+            Checkpoint::read(&state(&store)).unwrap().imports["user.md"]
+                .pending
+                .is_some()
+        );
+
+        // The import the second removal runs first cannot settle the first
+        // removal, so the second one is refused and changes nothing.
+        let Err(SkippedNoteError::NotRemoved(reason)) = store.remove_skipped_note(&source, &t_id)
+        else {
+            panic!("the second removal must be refused");
+        };
+        assert!(reason.starts_with("the file could not be imported: "));
+        assert!(reason.contains("could not be synced"));
+        for text in ["first", s.as_str(), t.as_str()] {
+            assert!(!reason.contains(text));
+        }
+        assert!(fs::read_to_string(&source).unwrap() == kept);
+        assert!(fs::read(state(&store)).unwrap() == staged);
+
+        // Once the directory syncs, the import takes the new place, and the
+        // deleted entry stays deleted.
+        on_step(|_| Ok(()));
+        let failures = store.import_legacy();
+        let [skip] = failures.as_slice() else {
+            panic!("expected one skipped note: {failures:?}");
+        };
+        assert_eq!(skip.removable.as_deref(), Some(t_id.as_str()));
+        let progress = &Checkpoint::read(&state(&store)).unwrap().imports["user.md"];
+        assert_eq!(
+            (progress.bytes, progress.sha256.clone()),
+            (kept.len(), sha256_hex(kept.as_bytes()))
+        );
+        assert!(progress.pending.is_none());
+        assert!(store.read(&first).is_err());
+        assert_eq!(store.list().unwrap().len(), entries);
+        assert_eq!(
+            store.remove_skipped_note(&source, &t_id).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), "- first\n");
+    }
+
+    #[test]
+    fn a_note_is_not_removed_while_its_project_json_is_broken() {
+        let s = secret(1);
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let metadata = legacy(
+            root.path(),
+            "projects/one/project.json",
+            r#"{"project_identity":"one"}"#,
+        );
+        let source = legacy(
+            root.path(),
+            "projects/one/memory.md",
+            &format!("- first\n- {s}\n"),
+        );
+        let id = sha256_hex(s.as_bytes());
+        let failures = store.import_legacy();
+        let [skip] = failures.as_slice() else {
+            panic!("expected one skipped note: {failures:?}");
+        };
+        assert_eq!(skip.removable.as_deref(), Some(id.as_str()));
+        // project.json breaks, and the note is edited after the page listed it.
+        fs::write(&metadata, "{").unwrap();
+        let edited = format!("- first\n- prefix {s} suffix\n");
+        fs::write(&source, &edited).unwrap();
+
+        let Err(SkippedNoteError::NotRemoved(reason)) = store.remove_skipped_note(&source, &id)
+        else {
+            panic!("the removal must be refused");
+        };
+        assert_eq!(
+            reason,
+            "the file could not be imported: invalid project memory metadata"
+        );
+        assert!(fs::read_to_string(&source).unwrap() == edited);
+        let checkpoint = Checkpoint::read(&state(&store)).unwrap();
+        assert!(checkpoint.skipped.iter().any(|skip| skip.sha256 == id));
+
+        // With project.json fixed, the edited note is listed as a new skip,
+        // and it can be removed.
+        fs::write(&metadata, r#"{"project_identity":"one"}"#).unwrap();
+        let failures = store.import_legacy();
+        let [skip] = failures.as_slice() else {
+            panic!("expected one skipped note: {failures:?}");
+        };
+        let edited_id = skip.removable.clone().expect("a secret can be removed");
+        assert_ne!(edited_id, id);
+        assert_eq!(
+            store.remove_skipped_note(&source, &edited_id).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), "- first\n");
+    }
+
+    #[test]
     fn a_replacement_whose_directory_syncs_when_tried_again_saves_the_new_place() {
         let root = tempdir().unwrap();
         let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
@@ -2769,7 +2987,8 @@ mod import_tests {
         );
 
         // The project's source is not imported while its metadata is broken, so
-        // its record outlives an edit that took the note out.
+        // its record outlives an edit that took the note out, and the removal
+        // is refused until the import reads the file again.
         legacy(
             root.path(),
             "projects/one/project.json",
@@ -2784,13 +3003,19 @@ mod import_tests {
         let id = failures[0].removable.clone().unwrap();
         legacy(root.path(), "projects/one/project.json", "{");
         fs::write(&project, "- edited\n").unwrap();
-        assert_eq!(
-            store.remove_skipped_note(&project, &id).unwrap(),
-            SkippedNoteRemoval::Gone
-        );
+        assert!(matches!(
+            store.remove_skipped_note(&project, &id),
+            Err(SkippedNoteError::NotRemoved(_))
+        ));
         assert_eq!(fs::read_to_string(&project).unwrap(), "- edited\n");
+        assert_eq!(Checkpoint::read(&state(&store)).unwrap().skipped.len(), 1);
+        legacy(
+            root.path(),
+            "projects/one/project.json",
+            r#"{"project_identity":"repo"}"#,
+        );
+        assert!(store.import_legacy().is_empty());
         assert!(Checkpoint::read(&state(&store)).unwrap().skipped.is_empty());
-        assert!(store.import_legacy().iter().all(|failure| !failure.item));
     }
 
     #[test]
