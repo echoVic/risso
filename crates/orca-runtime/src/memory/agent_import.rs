@@ -1,6 +1,6 @@
 //! Import progress and entries are published under the same agent lock. A failed
 //! source keeps its previous checkpoint so a later load can retry it safely.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read};
 use std::ops::Range;
@@ -284,6 +284,42 @@ fn note_items(text: &str, start: usize, note: &str) -> Vec<LegacyItem> {
         }
     }
     found
+}
+
+/// The hashes of the items of one text, for each split asked for, so that
+/// many records can be looked up while the text is split and hashed once
+/// for each split.
+struct ItemHashes<'a> {
+    text: &'a str,
+    splits: HashMap<usize, HashSet<String>>,
+}
+
+impl<'a> ItemHashes<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text,
+            splits: HashMap::new(),
+        }
+    }
+
+    /// Whether `note_items(text, start, note)` finds an item.
+    fn holds(&mut self, start: usize, note: &str) -> bool {
+        let splits: &[usize] = if start > 0 { &[0, start] } else { &[0] };
+        splits.iter().any(|&from| self.split(from).contains(note))
+    }
+
+    /// The hashes of the items of the text read from `from`.
+    fn split(&mut self, from: usize) -> &HashSet<String> {
+        let text = self.text;
+        self.splits.entry(from).or_insert_with(|| {
+            text.get(from..).map_or_else(HashSet::new, |tail| {
+                legacy_items(tail)
+                    .iter()
+                    .map(|item| sha256_hex(item.text.as_bytes()))
+                    .collect()
+            })
+        })
+    }
 }
 
 /// The search for a copy glued to the end of a line read its whole budget.
@@ -729,9 +765,9 @@ impl AgentMemory {
         // of a line, so such a note is looked for as the note to remove is,
         // from the same budget, and its record keeps where it starts.
         let mut found = Vec::with_capacity(done.skipped.len());
+        let mut in_text = ItemHashes::new(text);
         for skip in &mut done.skipped {
-            let mut here =
-                skip.source == relative && !note_items(text, skip.start, &skip.sha256).is_empty();
+            let mut here = skip.source == relative && in_text.holds(skip.start, &skip.sha256);
             if skip.source == relative
                 && !here
                 && let Some(item) = glued_item(text, &skip.sha256, &mut budget)
@@ -745,6 +781,7 @@ impl AgentMemory {
         // Where each copy was, in the kept file.
         let removed = taken.points();
         let mut left = Vec::new();
+        let mut in_kept = ItemHashes::new(kept_text);
         // The records are visited in order, once each.
         let mut found = found.into_iter();
         done.skipped.retain_mut(|skip| {
@@ -753,7 +790,7 @@ impl AgentMemory {
                 return true;
             }
             skip.start -= taken.before(skip.start);
-            if !found || !note_items(kept_text, skip.start, &skip.sha256).is_empty() {
+            if !found || in_kept.holds(skip.start, &skip.sha256) {
                 return true;
             }
             // A longer note that held a copy is no longer the note that was
@@ -2589,6 +2626,32 @@ mod import_tests {
             );
             assert!(store.import_legacy().is_empty(), "{separator:?}");
         }
+    }
+
+    #[test]
+    fn removing_a_note_among_thousands_of_skipped_notes_finishes_in_time() {
+        // Each record was looked for by splitting and hashing the file again,
+        // which took time that grows with the square of the number of records.
+        // The notes are as long as each other, so none holds a copy of another.
+        let notes = 1000..4000;
+        let root = tempdir().unwrap();
+        let line = |n| format!("- {}\n", secret(n));
+        let content: String = notes.clone().map(line).collect();
+        let source = legacy(root.path(), "user.md", &content);
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        // One import skipped them all, so their records share a split.
+        assert_eq!(store.import_legacy().len(), notes.len());
+
+        let (dir, path, id) = (
+            root.path().to_owned(),
+            source.clone(),
+            sha256_hex(secret(notes.start).as_bytes()),
+        );
+        let removal =
+            in_time(move || AgentMemory::open(&dir, DEFAULT_AGENT).remove_skipped_note(&path, &id));
+        assert_eq!(removal.unwrap(), SkippedNoteRemoval::Removed);
+        assert!(fs::read_to_string(&source).unwrap() == content[line(notes.start).len()..]);
+        assert_eq!(store.import_legacy().len(), notes.len() - 1);
     }
 
     #[test]
