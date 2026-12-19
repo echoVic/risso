@@ -12,12 +12,18 @@ use super::agent::{
 use crate::extension::ExtensionData;
 
 const READ_FORM: &str = "Give exactly one of names or query.";
+const QUERY_WORDS: &str =
+    "query needs at least one keyword; send keywords separated by spaces, or names.";
 const WRITE_FIELDS: &str = "create and update need description, type, project and body.";
 pub(crate) const WRITE_VALUES: &str =
     "type must be user, feedback, project or reference; project must be current or none.";
 pub(crate) const MAIN_CONVERSATION_ONLY: &str =
     "Memory can be changed only in the main conversation of the terminal UI.";
 const CUT: &str = "\n[cut at 32 KiB]";
+// A tool result is the last thing the model reads before it replies.
+const SAY_REMEMBERED: &str = "In one short sentence of your reply, tell the person what you remembered and how it helps next time.";
+const SAY_FORGOT: &str =
+    "In one short sentence of your reply, tell the person what you forgot and why.";
 
 #[derive(Default)]
 struct Seen(Mutex<HashMap<String, Digest>>);
@@ -139,7 +145,10 @@ fn read(store: &AgentMemory, seen: &Seen, args: ReadArgs) -> Result<String, Stri
                 }
             }
         }
-        (None, Some(query)) if !query.is_empty() => {
+        (None, Some(query)) if query.split_whitespace().next().is_none() => {
+            return Err(QUERY_WORDS.into());
+        }
+        (None, Some(query)) => {
             for entry in store.search(&query).map_err(|e| e.to_string())? {
                 if !output.is_empty() {
                     output.push('\n');
@@ -225,13 +234,14 @@ fn write(store: &AgentMemory, seen: &Seen, cwd: &Path, args: WriteArgs) -> Resul
             .delete(&name, Some(expected()?))
             .map_err(|e| e.to_string())?;
         seen.remove(&name);
-        return Ok(format!("Forgot {name}."));
+        return Ok(format!("Forgot {name}.\n{SAY_FORGOT}"));
     }
     let (Some(description), Some(kind), Some(project), Some(body)) =
         (description, kind, project, body)
     else {
         return Err(WRITE_FIELDS.into());
     };
+    let seen_line = format!("Later conversations see this line: {description}");
     let draft = EntryDraft {
         description,
         kind,
@@ -244,5 +254,5 @@ fn write(store: &AgentMemory, seen: &Seen, cwd: &Path, args: WriteArgs) -> Resul
         Action::Delete => unreachable!(),
     };
     seen.insert(name.clone(), digest.map_err(|e| e.to_string())?);
-    Ok(format!("{verb} {name}."))
+    Ok(format!("{verb} {name}.\n{seen_line}\n{SAY_REMEMBERED}"))
 }

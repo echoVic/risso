@@ -154,6 +154,8 @@ pub(crate) fn claim_next(
     job.updated_at_ms = now;
     job.extractor_provider = extractor_provider.to_string();
     job.extractor_model = extractor_model.to_string();
+    // Every attempt runs with the current prompt, whichever version queued it.
+    job.extractor_prompt_version = super::AUTO_MEMORY_EXTRACTOR_PROMPT_VERSION;
     job.next_retry_at_ms = None;
     job.lease_id = Some(lease_id.clone());
     job.lease_expires_at_ms = Some(now.saturating_add(JOB_LEASE_MS));

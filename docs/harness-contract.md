@@ -507,9 +507,24 @@ Enter confirms, and Space toggles multi-select choices. Typing starts an inline
 custom answer; `Ctrl+T` starts a Chat response for conversational clarification.
 A completed call returns compact JSON as
 `{"answers":{"question":"answer"}}`, or `{"answers":{},"chat":"..."}` for
-Chat. Dismissal cancels the whole tool call. Headless execution fails
-deterministically instead of waiting for input. `ask_user_question` is the only
+Chat. Dismissal cancels the whole tool call. `ask_user_question` is the only
 registered and model-visible user-question tool.
+
+The model is offered `ask_user_question` only where someone can answer it. It
+is not offered in `risso exec`, in recurring task runs, or to child agents. In
+other sessions, each turn checks the clients attached when it starts and offers
+the tool only if one of them can answer. An ACP client can answer only if it
+declares `userInput` in the `orca.dev/interactionCapabilities` initialize
+metadata. A shared ACP daemon session follows the clients attached at each
+turn, not the client that opened the session. A settings change during a turn
+does not change what that turn offers. A goal's later turns keep what its first
+turn offered.
+
+If no attached client can answer when the model calls `ask_user_question`, such
+as in a child agent, the call fails with: "Nobody can answer a question in this
+session. Do not ask again. Leave anything you are unsure about as it is, and
+list it in your final reply for the person to decide." The turn goes on. A
+client that can answer but never does still leaves the turn waiting.
 
 JSONL clients receive both the legacy `question` / `choices` fields and the
 complete `questions` array. They answer a questionnaire with
