@@ -93,7 +93,8 @@ fn display_cwd_with(workspace: &Path, home: Option<&Path>, separator: char) -> S
 }
 
 /// `display_cwd`, but with each control character written as an escape,
-/// such as `\t`, so that paths that differ only there do not look the same.
+/// such as `\t`, and a `\` that is not the separator written as `\\`, so
+/// that paths that differ only there do not look the same.
 pub(crate) fn display_cwd_escaped(path: &Path) -> String {
     display_cwd_escaped_with(path, dirs::home_dir().as_deref(), std::path::MAIN_SEPARATOR)
 }
@@ -104,6 +105,8 @@ fn display_cwd_escaped_with(path: &Path, home: Option<&Path>, separator: char) -
         .map(|character| {
             if character.is_control() {
                 character.escape_default().to_string()
+            } else if character == '\\' && separator != '\\' {
+                "\\\\".to_string()
             } else {
                 character.to_string()
             }
@@ -266,8 +269,19 @@ mod tests {
             display_cwd_escaped_with(Path::new("/tmp/line\nbreak\u{1b}"), None, sep),
             "/tmp/line\\nbreak\\u{1b}"
         );
-        // Only control characters are escaped, so a `\` between components
-        // stays as it is.
+        // Where `\` is not the separator, a `\` in a name is written as `\\`,
+        // so a name holding `\t` does not look like one holding a tab.
+        #[cfg(unix)]
+        {
+            let backslash = home.join(r"my\tproject").join("memory.md");
+            let shown = [&tab, &backslash, &space]
+                .map(|path| display_cwd_escaped_with(path, Some(&home), sep));
+            assert_eq!(shown[1], format!(r"~{sep}my\\tproject{sep}memory.md"));
+            assert_ne!(shown[0], shown[1]);
+            assert_ne!(shown[0], shown[2]);
+            assert_ne!(shown[1], shown[2]);
+        }
+        // A `\` that is the separator stays as it is.
         assert_eq!(
             display_cwd_escaped_with(Path::new(r"C:\Users\alice\notes.md"), None, '\\'),
             r"C:\Users\alice\notes.md"

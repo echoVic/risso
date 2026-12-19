@@ -378,9 +378,9 @@ page keeps showing it until the item is gone from the file.
   ~/code/app`, after the directory its `project.json` last saw, or
   `memory.md of project 0123abcd`, the start of its id, when that is not known;
   `user.md` is named by its path. The remove confirmation shows the full path,
-  with a control character in it written as an escape such as `\t`, so two
-  paths that differ only there look different; the notice and errors after it
-  use the row's name.
+  with a control character in it written as an escape such as `\t`, and a
+  `\` that is not the separator written as `\\`, so two paths that differ only
+  there look different; the notice and errors after it use the row's name.
 - Enter shows the entry in full.
 - `o` opens the file in `$VISUAL` or `$EDITOR`, as Review does, and reads it
   again when the editor exits. When the edit broke the entry, the page says

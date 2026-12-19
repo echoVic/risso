@@ -117,7 +117,8 @@ last seen in, as in `memory.md of ~/code/app`, or by the first eight characters
 of the project's id when that directory is not known. On a note skipped because
 it looks like a secret, `Ctrl+D` removes it from the old file after a
 confirmation, which shows the file's full path (a control character in it, such
-as a tab, shows as an escape like `\t`); see The Old Notes.
+as a tab, shows as an escape like `\t`, and a `\` in a name as `\\`); see The
+Old Notes.
 
 With `agent_memory = false`, `/remember` and `/memory` keep working. `/remember`
 pins the note in the current conversation and says that new conversations will
