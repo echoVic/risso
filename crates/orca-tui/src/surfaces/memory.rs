@@ -871,12 +871,17 @@ mod tests {
             .expect("a home directory")
             .join("my  project")
             .join("memory.md");
-        assert_eq!(display_cwd(&source), "~/my  project/memory.md");
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(
+            display_cwd(&source),
+            format!("~{sep}my  project{sep}memory.md")
+        );
         let mut state = page_with_skipped_secret(&source);
         key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
         // A 24-column terminal leaves 16 columns inside the dialog.
         let frame = frame_string(&mut state, 24, 24);
-        for row in ["~/my  project/me", "mory.md"] {
+        let first_row = format!("~{sep}my  project{sep}me");
+        for row in [first_row.as_str(), "mory.md"] {
             assert!(
                 frame.lines().any(|line| line.contains(row)),
                 "{row} in {frame}"
