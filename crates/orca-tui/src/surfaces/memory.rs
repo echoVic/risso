@@ -426,7 +426,7 @@ mod tests {
             "Other projects".into(),
             "there · feedback · person · Dec 16 · Description for there".into(),
             "Bad · malformed: the file name is not a valid memory name".into(),
-            format!("Files: {}", dir.display()),
+            format!("Files: {}", display_cwd(&dir)),
         ] {
             rest = rest
                 .split_once(&label)
@@ -820,6 +820,22 @@ mod tests {
                 "{row} in {frame}"
             );
         }
+    }
+
+    #[test]
+    fn the_files_line_shows_the_home_directory_as_a_tilde() {
+        let dir = dirs::home_dir()
+            .expect("a home directory")
+            .join(".risso")
+            .join("memory")
+            .join("agents")
+            .join("default")
+            .join("entries");
+        let shown = display_cwd(&dir);
+        assert!(shown.starts_with('~'), "{shown}");
+        let mut state = page_with(Vec::new(), Some(dir));
+        let frame = frame_string(&mut state, 80, 24);
+        assert!(frame.contains(&format!("Files: {shown}")), "{frame}");
     }
 
     #[test]
