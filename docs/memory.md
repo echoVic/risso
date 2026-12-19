@@ -187,7 +187,12 @@ before it stays, and so does the line break after it when more lines follow. It
 also includes the note's text inside a longer note, since that note holds the
 secret too: the rest of the longer note stays, and its row goes. If a copy
 cannot be removed safely, the file is not changed and the page says the file
-still holds the note. The next import does not bring the note back or import
+still holds the note. An older Risso did not record where a note added to the
+end of another line begins, so Risso looks for it after each `- ` in the middle
+of a line, reading at most 16 MiB in all; if that runs out first, the file is
+not changed and the page asks you to remove the note by hand if it is still
+there.
+The next import does not bring the note back or import
 the file again. If the note is no longer in the file, the page says so.
 Text looks like a secret when it has a
 value after a key such as `api_key:` or `token=`, or holds a credential in a

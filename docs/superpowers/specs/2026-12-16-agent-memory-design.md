@@ -308,6 +308,16 @@ longer item stays, and its skip is dropped. If the text would still be in the
 file afterwards (the text around a copy can join into a new copy), nothing is
 written and the page says `<file> still holds the note. A copy of it could not
 be removed safely, so the file was not changed.`
+When no item of the recorded splits matches (v0.6.3 kept no record of the
+offset a tail import began at, so an item it glued to the end of a line is in
+none of them), the item that starts at each `- ` in the middle of a line is
+tried, read only up to the next line that starts with `- `. One removal reads
+at most 16 MiB of these items in all, with no limit for one item, since an item
+skipped as a secret can be longer than an entry. A match is removed as above;
+no match is the note being gone, and its skip is dropped. If the 16 MiB run out
+first, nothing is written, the skip stays, and the page says `<file> is too
+large to search for the note, so the file was not changed. Remove the note by
+hand if it is still there.`
 When a file cannot be imported (it
 cannot be read, or its `project.json` is missing or broken), that file keeps
 its old place in the prompt as today (bounded at 7,500 bytes, beginning and

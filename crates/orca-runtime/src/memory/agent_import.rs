@@ -79,6 +79,9 @@ pub(crate) enum SkippedNoteError {
     NotUtf8,
     /// A copy of the note could not be removed safely; nothing changed.
     StillHeld,
+    /// The search for a copy glued to the end of a line read the whole
+    /// budget without finding one; nothing changed.
+    TooLargeToSearch,
     /// Nothing changed; the reason.
     NotRemoved(String),
     /// The note was removed, but the import's record could not be saved.
@@ -96,6 +99,9 @@ impl SkippedNoteError {
             Self::StillHeld => format!(
                 "{file} still holds the note. A copy of it could not be removed safely, so the file was not changed."
             ),
+            Self::TooLargeToSearch => format!(
+                "{file} is too large to search for the note, so the file was not changed. Remove the note by hand if it is still there."
+            ),
             Self::NotRemoved(error) => format!("The note was not removed: {error}"),
             Self::NotSaved(error) => format!(
                 "The note was removed from {file}, but agent.json could not be saved: {error}"
@@ -103,6 +109,10 @@ impl SkippedNoteError {
         }
     }
 }
+
+/// How many bytes one removal may read looking for a copy glued to the end of
+/// a line, so that a file with many "- " in its lines cannot stall the page.
+const GLUED_SEARCH_BUDGET: usize = 16 * 1024 * 1024;
 
 /// One top-level item of an old notes file: the byte range of its lines,
 /// line endings included, and the text the import saves for it.
@@ -166,6 +176,43 @@ fn note_items(text: &str, start: usize, note: &str) -> Vec<LegacyItem> {
         }
     }
     found
+}
+
+/// The search for a copy glued to the end of a line read its whole budget.
+struct BudgetUsed;
+
+/// The first item whose text hashes to `note` among the items that start at
+/// a "- " in the middle of a line. An import of a tail appended after a line
+/// with no line break split the file there, and v0.6.3 did not record where.
+/// Only the item that starts at each "- " is read, up to the next line that
+/// starts with "- ", and at most `budget` bytes in all.
+fn glued_item(text: &str, note: &str, budget: usize) -> Result<Option<LegacyItem>, BudgetUsed> {
+    let mut left = budget;
+    let mut from = 0;
+    while let Some(found) = text[from..].find("- ") {
+        let at = from + found;
+        from = at + 1;
+        if !mid_line(text, at) {
+            continue;
+        }
+        // Seeing where the item ends takes the next line's "- " too.
+        let window = text.floor_char_boundary(at.saturating_add(left).saturating_add(2));
+        let end = match text[at..window].find("\n- ") {
+            Some(i) => at + i + 1,
+            None if window == text.len() => text.len(),
+            None => return Err(BudgetUsed),
+        };
+        left = left.checked_sub(end - at).ok_or(BudgetUsed)?;
+        if let Some(item) = legacy_items(&text[at..end]).pop()
+            && sha256_hex(item.text.as_bytes()) == note
+        {
+            return Ok(Some(LegacyItem {
+                range: at..end,
+                text: item.text,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// The ways `note` can be written in a file: as the import saves it, and with
@@ -396,6 +443,17 @@ impl AgentMemory {
         source: &Path,
         note: &str,
     ) -> Result<SkippedNoteRemoval, SkippedNoteError> {
+        self.remove_skipped_note_searching(source, note, GLUED_SEARCH_BUDGET)
+    }
+
+    /// `remove_skipped_note`, reading at most `budget` bytes in the search
+    /// for a copy glued to the end of a line.
+    fn remove_skipped_note_searching(
+        &self,
+        source: &Path,
+        note: &str,
+        budget: usize,
+    ) -> Result<SkippedNoteRemoval, SkippedNoteError> {
         let not_removed = |e: &dyn std::fmt::Display| SkippedNoteError::NotRemoved(e.to_string());
         let lock = self.lock().map_err(|e| not_removed(&e))?;
         let (mut checkpoint, _) = self
@@ -438,10 +496,16 @@ impl AgentMemory {
         file.read_to_end(&mut bytes).map_err(|e| not_removed(&e))?;
         drop(file);
         let text = std::str::from_utf8(&bytes).map_err(|_| SkippedNoteError::NotUtf8)?;
-        let items = note_items(text, checkpoint.skipped[record].start, note);
-        let Some(first) = items.first() else {
-            return gone(checkpoint);
-        };
+        let mut items = note_items(text, checkpoint.skipped[record].start, note);
+        if items.is_empty() {
+            match glued_item(text, note, budget) {
+                Ok(Some(item)) => items.push(item),
+                Ok(None) => return gone(checkpoint),
+                // The note may still be in the file, so its record stays.
+                Err(BudgetUsed) => return Err(SkippedNoteError::TooLargeToSearch),
+            }
+        }
+        let first = &items[0];
         let ranges = note_copies(text, &items);
         let kept = without(&bytes, &ranges);
         // Taking copies out can join the text around them into a new copy.
@@ -1466,6 +1530,126 @@ mod import_tests {
 
         // The longer note's record goes too: that note is no longer in the file.
         assert_removed(&store, &source, &id, "- deploy with  on Fridays\n- kept\n");
+    }
+
+    /// Writes `content` as user.md, with the agent.json v0.6.3 left after
+    /// importing all of it and skipping `skipped` as a secret. v0.6.3 did not
+    /// record where the import of an appended tail began, so the record has
+    /// no `start`.
+    fn v063_skip(root: &Path, content: &str, skipped: &str) -> (AgentMemory, PathBuf, String) {
+        let store = AgentMemory::open(root, DEFAULT_AGENT);
+        let source = legacy(root, "user.md", content);
+        let id = sha256_hex(skipped.as_bytes());
+        legacy(
+            root,
+            "agents/default/agent.json",
+            &serde_json::json!({
+                "schema_version": 1,
+                "imports": {"user.md": {"bytes": content.len(), "sha256": sha256_hex(content.as_bytes())}},
+                "skipped": [{"source": "user.md", "sha256": id, "reason": MemoryError::Secret.to_string()}],
+            })
+            .to_string(),
+        );
+        let failures = store.import_legacy();
+        assert!(
+            matches!(&failures[..], [skip] if skip.removable.as_deref() == Some(id.as_str())),
+            "{failures:?}"
+        );
+        (store, source, id)
+    }
+
+    #[test]
+    fn removal_finds_a_v063_note_whose_only_copy_is_glued_to_a_line() {
+        // No split the record knows of starts at the glued note, so it is
+        // found by trying each "- " in the middle of a line.
+        let s = secret(1);
+        for (content, expected) in [
+            (format!("- first\n- last- {s}\n"), "- first\n- last"),
+            (
+                format!("- first\n- last- {s}\n- next\n"),
+                "- first\n- last\n- next\n",
+            ),
+            (
+                format!("- a - b\n- last- {s}\r\n- next\r\n"),
+                "- a - b\n- last\r\n- next\r\n",
+            ),
+        ] {
+            let root = tempdir().unwrap();
+            let (store, source, id) = v063_skip(root.path(), &content, &s);
+            assert_removed(&store, &source, &id, expected);
+        }
+    }
+
+    #[test]
+    fn removal_finds_a_glued_note_longer_than_an_entry() {
+        let s = secret(1);
+        let long = format!("{s}\n{}", "more about the deploy\n".repeat(4000));
+        assert!(long.len() > 64 * 1024);
+        // A note is checked for secrets before its size, so a note this long
+        // is skipped as a secret and can be removed.
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        skipped_secret(&store, root.path(), &format!("- {long}"));
+
+        let root = tempdir().unwrap();
+        let content = format!("- first\n- last- {long}- next\n");
+        let (store, source, id) = v063_skip(root.path(), &content, long.trim());
+        assert_removed(&store, &source, &id, "- first\n- last\n- next\n");
+    }
+
+    #[test]
+    fn removal_of_a_note_that_nothing_matches_is_gone() {
+        let content = "- first\n- last- other\n";
+        // The one "- " in the middle of a line starts "- other\n", eight
+        // bytes, so a budget of eight is not used up.
+        for budget in [GLUED_SEARCH_BUDGET, 8] {
+            let root = tempdir().unwrap();
+            let (store, source, id) = v063_skip(root.path(), content, &secret(1));
+            assert_eq!(
+                store
+                    .remove_skipped_note_searching(&source, &id, budget)
+                    .unwrap(),
+                SkippedNoteRemoval::Gone
+            );
+            assert_eq!(fs::read_to_string(&source).unwrap(), content);
+            assert!(Checkpoint::read(&state(&store)).unwrap().skipped.is_empty());
+        }
+    }
+
+    #[test]
+    fn removal_changes_nothing_when_the_search_for_a_glued_copy_runs_out() {
+        for content in [
+            // One item after a "- " in the middle of a line is longer than
+            // the budget.
+            format!("- first\n- last- {}\n", "x".repeat(64)),
+            // Each one fits, but together they pass it.
+            "- note - x\n".repeat(10),
+        ] {
+            let root = tempdir().unwrap();
+            let (store, source, id) = v063_skip(root.path(), &content, &secret(1));
+            let before = fs::read(state(&store)).unwrap();
+
+            let error = store
+                .remove_skipped_note_searching(&source, &id, 30)
+                .unwrap_err();
+            assert!(
+                matches!(error, SkippedNoteError::TooLargeToSearch),
+                "{error:?}"
+            );
+            assert_eq!(
+                error.message("user.md"),
+                "user.md is too large to search for the note, so the file was not changed. Remove the note by hand if it is still there."
+            );
+            assert_eq!(fs::read_to_string(&source).unwrap(), content);
+            assert_eq!(fs::read(state(&store)).unwrap(), before);
+            // The record stays, so the page still lists the note.
+            assert!(
+                store
+                    .import_legacy()
+                    .iter()
+                    .any(|f| f.removable.as_deref() == Some(id.as_str()))
+            );
+        }
     }
 
     #[test]
