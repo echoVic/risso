@@ -33,6 +33,24 @@ fn row(name: &str, title: String, group: Option<&str>) -> SurfaceItem {
     }
 }
 
+/// How the page names an old notes file: a project's file by the project's
+/// directory, or by the start of its id when the directory is not known; any
+/// other file by its path. The home directory shows as `~`.
+fn notes_file(failure: &MemoryImportFailure) -> String {
+    match (&failure.project_dir, &failure.project_id) {
+        (Some(dir), _) => format!("memory.md of {}", crate::workspace_status::display_cwd(dir)),
+        (None, Some(id)) => {
+            let id: String = id
+                .chars()
+                .take(8)
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            format!("memory.md of project {id}")
+        }
+        (None, None) => crate::workspace_status::display_cwd(&failure.source),
+    }
+}
+
 fn rows(page: &MemoryPage) -> Vec<SurfaceItem> {
     let mut rows = Vec::new();
     if !page.enabled {
@@ -44,12 +62,12 @@ fn rows(page: &MemoryPage) -> Vec<SurfaceItem> {
         ));
     }
     for (index, failure) in page.failures.iter().enumerate() {
-        let path = crate::workspace_status::display_cwd(&failure.source);
+        let file = notes_file(failure);
         let reason = &failure.reason;
         let title = if failure.item {
-            format!("Skipped a note in {path}: {reason}")
+            format!("Skipped a note in {file}: {reason}")
         } else {
-            format!("Not imported: {path} ({reason})")
+            format!("Not imported: {file} ({reason})")
         };
         let id = if failure.item && failure.removable.is_some() {
             format!("{SKIPPED_ROW}{index}")
@@ -192,6 +210,7 @@ pub(super) fn on_command(
                     action: ConfirmAction::RemoveSkippedMemoryNote {
                         source: failure.source.clone(),
                         note: note.clone(),
+                        file: notes_file(failure),
                     },
                 })
             }
@@ -256,14 +275,16 @@ pub(crate) fn delete_confirmed(state: &mut AppState, name: &str) {
     state.surface_geometry = None;
 }
 
-pub(crate) fn remove_confirmed(state: &mut AppState, source: &Path, note: &str) {
+/// Removes a skipped note from its old file, which the page names `file`.
+pub(crate) fn remove_confirmed(state: &mut AppState, source: &Path, note: &str, file: &str) {
     let Some(surface) = &mut state.command_surface else {
         return;
     };
     let SurfaceData::Memory(data) = &mut surface.data else {
         return;
     };
-    surface.notice = match RuntimeSurfaceHostHandle::remove_skipped_memory_note(source, note) {
+    surface.notice = match RuntimeSurfaceHostHandle::remove_skipped_memory_note(source, note, file)
+    {
         Ok(notice) => data.refresh().err().or(notice),
         Err(error) => Some(error),
     };
@@ -316,8 +337,9 @@ mod tests {
     use crate::workspace_status::display_cwd;
     use chrono::{Datelike, Local};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use orca_runtime::surface::MemoryImportFailure;
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex};
 
     fn memory_page(home: &Path, enabled: bool) -> AppState {
@@ -388,10 +410,8 @@ mod tests {
         for label in [
             "Agent memory is off (agent_memory = false); conversations do not see these entries."
                 .into(),
-            format!(
-                "Not imported: {} (invalid project memory metadata)",
-                display_cwd(&old.join("memory.md"))
-            ),
+            // project.json cannot be read, so the project is named by its id.
+            "Not imported: memory.md of project invalid (invalid project memory metadata)".into(),
             format!(
                 "Skipped a note in {}: This looks like it contains a secret; memory does not keep secrets.",
                 display_cwd(&root.join("user.md"))
@@ -585,7 +605,51 @@ mod tests {
         let frame = frame_string(&mut state, 200, 45);
         assert!(!frame.contains("Skipped a note"), "{frame}");
         assert!(
-            frame.contains(&format!("That note is no longer in {}.", user.display())),
+            frame.contains(&format!(
+                "That note is no longer in {}.",
+                display_cwd(&user)
+            )),
+            "{frame}"
+        );
+    }
+
+    #[test]
+    fn removing_a_project_note_that_left_the_file_names_the_project() {
+        let home = isolate_orca_home();
+        let project = home
+            .path()
+            .join("memory")
+            .join("projects")
+            .join("0123456789abcdef".repeat(4));
+        fs::create_dir_all(&project).unwrap();
+        let cwd = dirs::home_dir().unwrap().join("code").join("app");
+        fs::write(
+            project.join("project.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "project_identity": "path:/code/app",
+                "last_seen_cwd": cwd,
+                "updated_at_ms": 0,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let notes = project.join("memory.md");
+        fs::write(&notes, format!("- {}\n", ["sk", "fixture"].join("-"))).unwrap();
+        let mut state = memory_page(home.path(), true);
+        let name = format!("memory.md of {}", display_cwd(&cwd));
+        let frame = frame_string(&mut state, 200, 45);
+        assert!(
+            frame.contains(&format!("Skipped a note in {name}: ")),
+            "{frame}"
+        );
+        fs::write(&notes, "- replaced\n").unwrap();
+        key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        frame_string(&mut state, 200, 45);
+        key(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        let frame = frame_string(&mut state, 200, 45);
+        assert!(
+            frame.contains(&format!("That note is no longer in {name}.")),
             "{frame}"
         );
     }
@@ -619,28 +683,52 @@ mod tests {
         }
     }
 
+    const SECRET: &str = "This looks like it contains a secret; memory does not keep secrets.";
+
+    /// A note in `source` skipped as a secret.
+    fn skipped_secret(source: &Path) -> MemoryImportFailure {
+        MemoryImportFailure {
+            source: source.to_owned(),
+            reason: SECRET.into(),
+            item: true,
+            removable: Some("0".repeat(64)),
+            project_id: None,
+            project_dir: None,
+        }
+    }
+
+    /// The same note in a project's notes file, for a project whose
+    /// directory is `dir`, if known.
+    fn skipped_project_secret(dir: Option<&Path>) -> MemoryImportFailure {
+        MemoryImportFailure {
+            project_id: Some("0123456789abcdef".repeat(4)),
+            project_dir: dir.map(Path::to_owned),
+            ..skipped_secret(&project_notes_under_home())
+        }
+    }
+
     /// A page listing one note skipped as a secret in `source`, built without
     /// reading the memory store.
     fn page_with_skipped_secret(source: &Path) -> AppState {
+        page_with(vec![skipped_secret(source)], None)
+    }
+
+    /// A page listing `failures`, with its files in `directory`, built
+    /// without reading the memory store.
+    fn page_with(failures: Vec<MemoryImportFailure>, directory: Option<PathBuf>) -> AppState {
         let page = orca_runtime::surface::MemoryPage {
             enabled: true,
-            entries_dir: std::path::PathBuf::new(),
+            entries_dir: PathBuf::new(),
             this_project: Vec::new(),
             general: Vec::new(),
             other_projects: Vec::new(),
             broken: Vec::new(),
-            failures: vec![orca_runtime::surface::MemoryImportFailure {
-                source: source.to_owned(),
-                reason: "This looks like it contains a secret; memory does not keep secrets."
-                    .into(),
-                item: true,
-                removable: Some("0".repeat(64)),
-            }],
+            failures,
         };
         let data = super::MemorySurface {
-            cwd: std::path::PathBuf::new(),
+            cwd: PathBuf::new(),
             enabled: true,
-            directory: None,
+            directory,
             rows: super::rows(&page),
             failures: page.failures,
             text: String::new(),
@@ -669,23 +757,77 @@ mod tests {
 
     #[test]
     fn skipped_rows_show_a_path_under_home_with_a_tilde() {
-        let source = project_notes_under_home();
+        let source = dirs::home_dir()
+            .expect("a home directory")
+            .join(".risso")
+            .join("memory")
+            .join("user.md");
         let shown = display_cwd(&source);
         assert!(shown.starts_with('~'), "{shown}");
         let mut state = page_with_skipped_secret(&source);
         let frame = frame_string(&mut state, 240, 20);
         assert!(
-            frame.contains(&format!(
-                "Skipped a note in {shown}: This looks like it contains a secret; memory does not keep secrets."
-            )),
+            frame.contains(&format!("Skipped a note in {shown}: {SECRET}")),
             "{frame}"
         );
     }
 
     #[test]
+    fn a_project_notes_row_names_its_project_and_fits_130_columns() {
+        let dir = dirs::home_dir()
+            .expect("a home directory")
+            .join("code")
+            .join("app");
+        let shown = display_cwd(&dir);
+        assert!(shown.starts_with('~'), "{shown}");
+        let skipped = skipped_project_secret(Some(&dir));
+        let failed = MemoryImportFailure {
+            reason: "invalid project memory metadata".into(),
+            item: false,
+            removable: None,
+            ..skipped.clone()
+        };
+        let mut state = page_with(vec![skipped, failed], None);
+        let frame = frame_string(&mut state, 130, 20);
+        for row in [
+            format!("Skipped a note in memory.md of {shown}: {SECRET}"),
+            format!("Not imported: memory.md of {shown} (invalid project memory metadata)"),
+        ] {
+            assert!(
+                frame.lines().any(|line| line.contains(&row)),
+                "{row} in {frame}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_project_notes_row_names_the_project_by_its_id_when_its_directory_is_unknown() {
+        let skipped = skipped_project_secret(None);
+        let failed = MemoryImportFailure {
+            reason: "invalid project memory metadata".into(),
+            item: false,
+            removable: None,
+            ..skipped.clone()
+        };
+        let mut state = page_with(vec![skipped, failed], None);
+        let frame = frame_string(&mut state, 130, 20);
+        for row in [
+            format!("Skipped a note in memory.md of project 01234567: {SECRET}"),
+            "Not imported: memory.md of project 01234567 (invalid project memory metadata)".into(),
+        ] {
+            assert!(
+                frame.lines().any(|line| line.contains(&row)),
+                "{row} in {frame}"
+            );
+        }
+    }
+
+    #[test]
     fn the_remove_dialog_keeps_the_old_file_name_visible_at_80_columns() {
         let source = project_notes_under_home();
-        let mut state = page_with_skipped_secret(&source);
+        // The row names the project; the dialog still shows the whole path.
+        let dir = dirs::home_dir().unwrap().join("code").join("app");
+        let mut state = page_with(vec![skipped_project_secret(Some(&dir))], None);
         key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
         let frame = frame_string(&mut state, 80, 24);
         assert!(

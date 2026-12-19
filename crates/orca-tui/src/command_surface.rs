@@ -246,6 +246,8 @@ pub(crate) enum ConfirmAction {
     RemoveSkippedMemoryNote {
         source: std::path::PathBuf,
         note: String,
+        /// How the page names the old file, for the notice afterwards.
+        file: String,
     },
     RemoveMcp {
         dir: std::path::PathBuf,

@@ -69,6 +69,36 @@ pub(crate) enum SkippedNoteRemoval {
     Gone,
 }
 
+/// Why a skipped note was not removed from its old file. None of these holds
+/// the note's text.
+#[derive(Debug)]
+pub(crate) enum SkippedNoteError {
+    /// The old file is a link or not a regular file; nothing changed.
+    NotRegularFile,
+    /// The old file is not UTF-8; nothing changed.
+    NotUtf8,
+    /// Nothing changed; the reason.
+    NotRemoved(String),
+    /// The note was removed, but the import's record could not be saved.
+    NotSaved(String),
+}
+
+impl SkippedNoteError {
+    /// The message for the person, with `file` naming the old file.
+    pub(crate) fn message(&self, file: &str) -> String {
+        match self {
+            Self::NotRegularFile => {
+                format!("{file} is not a regular file, so the note was not removed.")
+            }
+            Self::NotUtf8 => format!("{file} is not valid UTF-8, so the note was not removed."),
+            Self::NotRemoved(error) => format!("The note was not removed: {error}"),
+            Self::NotSaved(error) => format!(
+                "The note was removed from {file}, but agent.json could not be saved: {error}"
+            ),
+        }
+    }
+}
+
 /// One top-level item of an old notes file: the byte range of its lines,
 /// line endings included, and the text the import saves for it.
 struct LegacyItem {
@@ -239,15 +269,14 @@ impl AgentMemory {
 
     /// Removes a note the import skipped as a secret from its old file, and
     /// only that note: every other byte of the file stays as it is. `note` is
-    /// the id the import reported in `ImportFailure::removable`. Errors name
-    /// the file, never the note's text.
+    /// the id the import reported in `ImportFailure::removable`. Errors never
+    /// hold the note's text.
     pub(crate) fn remove_skipped_note(
         &self,
         source: &Path,
         note: &str,
-    ) -> io::Result<SkippedNoteRemoval> {
-        let not_removed =
-            |e: &dyn std::fmt::Display| io::Error::other(format!("The note was not removed: {e}"));
+    ) -> Result<SkippedNoteRemoval, SkippedNoteError> {
+        let not_removed = |e: &dyn std::fmt::Display| SkippedNoteError::NotRemoved(e.to_string());
         let lock = self.lock().map_err(|e| not_removed(&e))?;
         let (mut checkpoint, _) = self
             .import_locked(&lock)
@@ -264,12 +293,6 @@ impl AgentMemory {
             return Ok(SkippedNoteRemoval::Gone);
         };
         let path = under_root(&self.root, &relative);
-        let not_regular = || {
-            io::Error::other(format!(
-                "{} is not a regular file, so the note was not removed.",
-                path.display()
-            ))
-        };
         let gone = |mut checkpoint: Checkpoint| {
             checkpoint.skipped.remove(record);
             checkpoint
@@ -279,7 +302,9 @@ impl AgentMemory {
         };
         let mut file = match open_nofollow_nonblocking(&path) {
             Ok(file) => file,
-            Err(PlatformError::ReparsePointRejected { .. }) => return Err(not_regular()),
+            Err(PlatformError::ReparsePointRejected { .. }) => {
+                return Err(SkippedNoteError::NotRegularFile);
+            }
             Err(PlatformError::Io {
                 kind: io::ErrorKind::NotFound,
                 ..
@@ -287,17 +312,12 @@ impl AgentMemory {
             Err(e) => return Err(not_removed(&e)),
         };
         if !file.metadata().map_err(|e| not_removed(&e))?.is_file() {
-            return Err(not_regular());
+            return Err(SkippedNoteError::NotRegularFile);
         }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes).map_err(|e| not_removed(&e))?;
         drop(file);
-        let text = std::str::from_utf8(&bytes).map_err(|_| {
-            io::Error::other(format!(
-                "{} is not valid UTF-8, so the note was not removed.",
-                path.display()
-            ))
-        })?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| SkippedNoteError::NotUtf8)?;
         // Split as the import that skipped the note did, from where it
         // started, and from the beginning for copies before that.
         let start = checkpoint.skipped[record].start;
@@ -334,7 +354,7 @@ impl AgentMemory {
         }
         kept.extend_from_slice(&bytes[cursor..]);
         atomic_write(&path, &kept, AtomicWritePolicy::NoFollow).map_err(|e| match e {
-            PlatformError::ReparsePointRejected { .. } => not_regular(),
+            PlatformError::ReparsePointRejected { .. } => SkippedNoteError::NotRegularFile,
             e => not_removed(&e),
         })?;
 
@@ -356,13 +376,22 @@ impl AgentMemory {
         {
             skip.start -= removed_before(&ranges, skip.start);
         }
-        checkpoint.write(&state).map_err(|e| {
-            io::Error::other(format!(
-                "The note was removed from {}, but agent.json could not be saved: {e}",
-                path.display()
-            ))
-        })?;
+        checkpoint
+            .write(&state)
+            .map_err(|e| SkippedNoteError::NotSaved(e.to_string()))?;
         Ok(SkippedNoteRemoval::Removed)
+    }
+
+    /// For a project's old notes file, `projects/<id>/memory.md`, the
+    /// project's id and the working directory its `project.json` last saw,
+    /// if that can be read.
+    pub(crate) fn notes_project(&self, source: &Path) -> Option<(String, Option<PathBuf>)> {
+        let relative = self.checkpoint_key(source)?;
+        let ["projects", id, "memory.md"] = relative.split('/').collect::<Vec<_>>()[..] else {
+            return None;
+        };
+        let dir = self.root.join("projects").join(id);
+        Some((id.to_owned(), last_seen_cwd(&dir)))
     }
 
     /// The checkpoint key of an old notes file under the memory root, with
@@ -485,6 +514,16 @@ fn import_identity(dir: &Path) -> io::Result<String> {
         return Err(io::Error::other("invalid project memory metadata"));
     }
     Ok(meta.project_identity)
+}
+/// The working directory a project's `project.json` last saw.
+fn last_seen_cwd(dir: &Path) -> Option<PathBuf> {
+    #[derive(Deserialize)]
+    struct Metadata {
+        last_seen_cwd: String,
+    }
+    let data = fs::read(dir.join("project.json")).ok()?;
+    let meta: Metadata = serde_json::from_slice(&data).ok()?;
+    (!meta.last_seen_cwd.trim().is_empty()).then(|| PathBuf::from(meta.last_seen_cwd))
 }
 fn for_project_sources(path: &Path, mut visit: impl FnMut(&Path, &Path)) -> Vec<ImportFailure> {
     let dirs = match fs::read_dir(path) {
@@ -1273,14 +1312,14 @@ mod import_tests {
         let id = failures[0].removable.clone().unwrap();
 
         let error = store.remove_skipped_note(&source, &id).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            format!(
-                "{} is not a regular file, so the note was not removed.",
-                source.display()
-            )
+        assert!(
+            matches!(error, SkippedNoteError::NotRegularFile),
+            "{error:?}"
         );
-        assert!(!error.to_string().contains(&secret(1)));
+        assert_eq!(
+            error.message("~/.risso/memory/user.md"),
+            "~/.risso/memory/user.md is not a regular file, so the note was not removed."
+        );
         assert_eq!(fs::read_to_string(&target).unwrap(), content);
         assert!(fs::symlink_metadata(&source).unwrap().is_symlink());
         assert_eq!(Checkpoint::read(&state(&store)).unwrap().skipped.len(), 1);

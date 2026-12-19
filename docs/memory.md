@@ -112,8 +112,11 @@ projects. Enter shows an entry in full, `o` opens its file in `$VISUAL` or
 the file), and `Ctrl+D` deletes it
 after a confirmation. An entry the editor left malformed stays as you left it,
 and the page says why. Notes from the old files that could not be imported are
-listed first. On a note skipped because it looks like a secret, `Ctrl+D` removes
-it from the old file after a confirmation; see The Old Notes.
+listed first. A project's old file is named by the directory the project was
+last seen in, as in `memory.md of ~/code/app`, or by the first eight characters
+of the project's id when that directory is not known. On a note skipped because
+it looks like a secret, `Ctrl+D` removes it from the old file after a
+confirmation, which shows the file's full path; see The Old Notes.
 
 With `agent_memory = false`, `/remember` and `/memory` keep working. `/remember`
 pins the note in the current conversation and says that new conversations will
