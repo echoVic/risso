@@ -511,13 +511,19 @@ Chat. Dismissal cancels the whole tool call. `ask_user_question` is the only
 registered and model-visible user-question tool.
 
 The model is offered `ask_user_question` only where someone can answer it. It
-is not offered in `risso exec`, in recurring task runs, to child agents, or to
-an ACP client that does not declare `userInput` in the
-`orca.dev/interactionCapabilities` initialize metadata. A call made in a turn
-that has no way to reach a person, such as a child agent's, fails with:
-"Nobody can answer a question in this session. Do not ask again. Leave anything
-you are unsure about as it is, and list it in your final reply for the person
-to decide."
+is not offered in `risso exec`, in recurring task runs, or to child agents. In
+other sessions, each turn checks the clients attached when it starts and offers
+the tool only if one of them can answer. An ACP client can answer only if it
+declares `userInput` in the `orca.dev/interactionCapabilities` initialize
+metadata. A shared ACP daemon session follows the clients attached at each
+turn, not the client that opened the session. A settings change during a turn
+does not change what that turn offers.
+
+If no attached client can answer when the model calls `ask_user_question`, such
+as in a child agent, the call fails with: "Nobody can answer a question in this
+session. Do not ask again. Leave anything you are unsure about as it is, and
+list it in your final reply for the person to decide." The turn goes on. A
+client that can answer but never does still leaves the turn waiting.
 
 JSONL clients receive both the legacy `question` / `choices` fields and the
 complete `questions` array. They answer a questionnaire with
