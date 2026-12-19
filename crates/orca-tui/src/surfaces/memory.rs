@@ -203,7 +203,7 @@ pub(super) fn on_command(
                 SurfaceOutcome::Confirm(ConfirmRequest {
                     title: "Remove this note from its old file?".into(),
                     body: vec![
-                        crate::workspace_status::display_cwd(&failure.source),
+                        crate::workspace_status::display_cwd_escaped(&failure.source),
                         "The rest of the file stays as it is.".into(),
                     ],
                     confirm_label: "Remove".into(),
@@ -614,6 +614,36 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_skipped_note_that_changed_since_it_was_listed_says_so() {
+        let secret = ["sk", "fixture"].join("-");
+        let (_home, user, mut state) = skipped_secret_page(&format!("- {secret}\n"));
+        assert!(frame_string(&mut state, 200, 45).contains("Skipped a note"));
+        // The note was edited after the page listed it.
+        let edited = format!("- prefix {secret} suffix\n");
+        fs::write(&user, &edited).unwrap();
+        key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        frame_string(&mut state, 200, 45);
+        key(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(fs::read_to_string(&user).unwrap(), edited);
+        let frame = frame_string(&mut state, 200, 45);
+        assert!(
+            frame.contains(&format!(
+                "That note changed in {}, so it was not removed. Select it again.",
+                display_cwd(&user)
+            )),
+            "{frame}"
+        );
+        // The page lists the note as it is now, and removes it from there.
+        assert!(frame.contains("Skipped a note"), "{frame}");
+        key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        frame_string(&mut state, 200, 45);
+        key(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(fs::read_to_string(&user).unwrap(), "");
+        let frame = frame_string(&mut state, 200, 45);
+        assert!(!frame.contains("Skipped a note"), "{frame}");
+    }
+
+    #[test]
     fn removing_a_project_note_that_left_the_file_names_the_project() {
         let home = isolate_orca_home();
         let project = home
@@ -892,6 +922,35 @@ mod tests {
             source: removed,
             ..
         }) = state.confirm.as_ref().map(|confirm| &confirm.action)
+        else {
+            panic!("the remove dialog is open");
+        };
+        assert_eq!(removed, &source);
+    }
+
+    #[test]
+    fn the_remove_dialog_shows_a_control_character_in_the_path_as_an_escape() {
+        // No file is made: the page is built without the store.
+        let home = dirs::home_dir().expect("a home directory");
+        let source = home.join("my\tproject").join("memory.md");
+        let mut state = page_with_skipped_secret(&source);
+        key(&mut state, KeyCode::Char('d'), KeyModifiers::CONTROL);
+        let frame = frame_string(&mut state, 200, 24);
+        let sep = std::path::MAIN_SEPARATOR;
+        assert!(
+            frame.contains(&format!("~{sep}my\\tproject{sep}memory.md")),
+            "{frame}"
+        );
+        let confirm = state.confirm.as_ref().expect("the remove dialog is open");
+        assert!(
+            confirm.body.iter().all(|line| !line.contains("my project")),
+            "{:?}",
+            confirm.body
+        );
+        // Removing still acts on the path itself.
+        let crate::command_surface::ConfirmAction::RemoveSkippedMemoryNote {
+            source: removed, ..
+        } = &confirm.action
         else {
             panic!("the remove dialog is open");
         };

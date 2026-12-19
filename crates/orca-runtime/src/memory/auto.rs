@@ -347,7 +347,11 @@ pub(crate) fn existing_memory_for_extractor(root: &Path, agent_memory: bool) -> 
             Ok(entries) => agent.extend(
                 entries
                     .filter(|entry| agent_entry_applies_to(entry, root))
-                    .filter(|entry| !holds_secret(&entry.name) && !holds_secret(&entry.description))
+                    .filter(|entry| {
+                        !holds_secret(&entry.name)
+                            && !holds_secret(&entry.description)
+                            && !holds_secret(&entry.body)
+                    })
                     .map(|entry| (entry.updated.timestamp_millis(), entry.index_line())),
             ),
             Err(_) => tracing::warn!("could not list agent memory for the extractor"),
@@ -1000,6 +1004,46 @@ mod tests {
         assert!(!existing.contains("deploy-token"), "{existing}");
         assert!(existing.contains("- deploy-host (reference, this project, by person): "));
         assert!(existing.contains(&format!("- {}\n", fact(1))));
+    }
+
+    #[test]
+    fn existing_memory_leaves_out_an_entry_whose_body_holds_a_secret() {
+        let token = format!("ghp_{}", "Xy9".repeat(12));
+        let dir = tempfile::tempdir().unwrap();
+        let memory_root = dir.path().join("memory");
+        let identity = "git-root:/work/repo";
+        let root = memory_root
+            .join("projects")
+            .join(super::super::sha256_hex(identity.as_bytes()));
+        let store = AgentMemory::open(&memory_root, DEFAULT_AGENT);
+        for name in ["deploy-token", "deploy-host"] {
+            store
+                .create(
+                    name,
+                    EntryDraft {
+                        description: format!("Description of {name}"),
+                        kind: MemoryCategory::Reference,
+                        project: Some(identity.into()),
+                        body: "Body".into(),
+                    },
+                    Author::Person,
+                )
+                .unwrap();
+        }
+        // Only the body holds the token, edited in by hand.
+        let path = store.entries_dir().join("deploy-token.md");
+        let raw = fs::read_to_string(&path).unwrap();
+        fs::write(
+            &path,
+            raw.replace("Body", &format!("The token is {token}.")),
+        )
+        .unwrap();
+        fs::create_dir_all(&root).unwrap();
+
+        let existing = existing_memory_for_extractor(&root, true).unwrap();
+
+        assert!(!existing.contains("deploy-token"), "{existing}");
+        assert!(existing.contains("- deploy-host (reference, this project, by person): "));
     }
 
     #[test]

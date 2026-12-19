@@ -318,17 +318,22 @@ none of them), the item that starts at each `- ` in the middle of a line is
 tried, read only up to the next line that starts with `- `. One removal reads
 at most 16 MiB of these items in all, with no limit for one item, since an item
 skipped as a secret can be longer than an entry. A match is removed as above;
-no match is the note being gone, and its skip is dropped. If the 16 MiB run out
+no match is the note being gone, and its skip is dropped. Every other skip of
+the file whose item no recorded split matches is looked for the same way, from
+the same 16 MiB: a skip that stays keeps where its item starts, and the rest of
+such an item that held the note is judged from there. If the 16 MiB run out
 first, nothing is written, the skip stays, and the page says `<file> is too
 large to search for the note, so the file was not changed. Remove the note by
 hand if it is still there.`
 Just before replacing the file, the removal reads it again: if another program
 wrote it since it was read, nothing is written, the skip stays, and the page
 says `<file> changed while the note was being removed, so it was not changed.
-Try again.` Replacing the file can fail after the rename, while syncing its
-directory; the removal then reads the file again, and if it holds exactly the
-new bytes, the note is gone and the removal finishes as if the write had
-succeeded.
+Try again.` A write in the moment after that read is not caught. Replacing
+the file can fail after the rename, while syncing its directory; the removal
+then reads the file again, and if it holds exactly the new bytes, the note is
+gone and the removal succeeds. The rename may then not last a crash, so
+`agent.json` stays as the first of the two saves below left it, and the next
+import settles it by what the file holds.
 The import's place moves in two saves. Before replacing the file, the
 removal saves `agent.json` with the file's new progress and skips beside the
 old ones, as `pending` on that file's progress (`{bytes, sha256, skipped}`,
@@ -367,8 +372,10 @@ page keeps showing it until the item is gone from the file.
   notes are listed at the top. A project's old file is named `memory.md of
   ~/code/app`, after the directory its `project.json` last saw, or
   `memory.md of project 0123abcd`, the start of its id, when that is not known;
-  `user.md` is named by its path. The remove confirmation shows the full path;
-  the notice and errors after it use the row's name.
+  `user.md` is named by its path. The remove confirmation shows the full path,
+  with a control character in it written as an escape such as `\t`, so two
+  paths that differ only there look different; the notice and errors after it
+  use the row's name.
 - Enter shows the entry in full.
 - `o` opens the file in `$VISUAL` or `$EDITOR`, as Review does, and reads it
   again when the editor exits. When the edit broke the entry, the page says
