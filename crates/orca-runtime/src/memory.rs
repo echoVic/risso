@@ -824,8 +824,11 @@ fn sha256_hex(data: &[u8]) -> String {
 }
 
 fn read_trimmed_bounded(path: PathBuf, max_bytes: usize) -> Option<String> {
-    fs::read_to_string(path)
+    let mut text = String::new();
+    agent_import::open_regular(&path)
+        .and_then(|mut file| std::io::Read::read_to_string(&mut file, &mut text))
         .ok()
+        .map(|_| text)
         .map(|text| text.trim().to_string())
         .filter(|text| !text.is_empty())
         .map(|text| truncate_preserving_edges(&text, max_bytes))
@@ -2576,6 +2579,34 @@ mod tests {
         );
         assert!(block.index.is_none());
         assert_eq!(block.user.as_deref(), Some("- Readable legacy note"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn agent_memory_prompt_fallback_skips_an_old_file_that_is_not_regular() {
+        // With agent.json broken, nothing is imported and the old files are
+        // read for the prompt instead. Reading a FIFO would block.
+        let root = TempDir::new().unwrap();
+        let cwd = TempDir::new().unwrap();
+        let agent_dir = root.path().join("agents/default");
+        fs::create_dir_all(&agent_dir).unwrap();
+        fs::write(agent_dir.join("agent.json"), "{").unwrap();
+        let user = std::ffi::CString::new(
+            root.path()
+                .join("user.md")
+                .into_os_string()
+                .into_encoded_bytes(),
+        )
+        .unwrap();
+        assert_eq!(unsafe { libc::mkfifo(user.as_ptr(), 0o600) }, 0);
+
+        let (sender, receiver) = mpsc::channel();
+        let (root_path, cwd_path) = (root.path().to_path_buf(), cwd.path().to_path_buf());
+        thread::spawn(move || sender.send(load_for_cwd_from_root(&root_path, &cwd_path)));
+        let block = receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("loading memory blocked on the FIFO");
+        assert!(block.user.is_none());
     }
 
     #[test]

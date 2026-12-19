@@ -174,7 +174,11 @@ the entries already there.
 A single item refused for its content, such as one that looks like a secret or
 one that would make an entry file larger than 64 KiB, is skipped and listed on `/memory` until it is gone from the file; the rest of the
 file is imported. A file that cannot be imported at all keeps its old place in
-the prompt, with the same 7,500-byte limit as before, and `/memory` says why. With `agent_memory = false`
+the prompt, with the same 7,500-byte limit as before, and `/memory` says why. An
+old file, or its `project.json`, that is not a regular file once links are
+followed, such as a FIFO, is not read at all: `/memory` lists it as not
+imported because it is not a regular file, and nothing from it goes into the
+prompt. With `agent_memory = false`
 nothing from the old files goes into the prompt.
 
 A note skipped as a secret stays in the old file until you remove it, and
@@ -185,15 +189,20 @@ of the file as it is; nothing changes in the file unless you confirm. That
 includes a copy an older Risso added to the end of another line: the text
 before it stays, and so does the line break after it when more lines follow. It
 also includes the note's text inside a longer note, since that note holds the
-secret too: the rest of the longer note stays, and its row goes. If a copy
+secret too: the rest of the longer note stays, and its row goes, unless the
+rest still looks like a secret; then the rest gets a row of its own, which
+`Ctrl+D` removes the same way. If a copy
 cannot be removed safely, the file is not changed and the page says the file
 still holds the note. An older Risso did not record where a note added to the
 end of another line begins, so Risso looks for it after each `- ` in the middle
 of a line, reading at most 16 MiB in all; if that runs out first, the file is
 not changed and the page asks you to remove the note by hand if it is still
-there.
+there. If another program writes the file while the note is being removed, the
+file is not changed and the page asks you to try again.
 The next import does not bring the note back or import
-the file again. If the note is no longer in the file, the page says so.
+the file again, even when `agent.json` could not be saved after the note was
+removed, which the page reports. If the note is no longer in the file, the page
+says so.
 Text looks like a secret when it has a
 value after a key such as `api_key:` or `token=`, or holds a credential in a
 well-known format, such as a GitHub, GitLab, Slack, Hugging Face or npm token,

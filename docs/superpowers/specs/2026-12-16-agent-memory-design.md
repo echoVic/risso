@@ -304,7 +304,11 @@ every other place its text appears. A copy an older Risso appended to the end
 of another line loses its `- ` too; the text before it stays, and so does the
 line break after it when more lines follow. The item's text inside a longer
 item goes as well, since that item holds the secret too; the rest of the
-longer item stays, and its skip is dropped. If the text would still be in the
+longer item stays, and its skip is dropped. The checkpoint then covers the
+rest, so the import does not look at it again: if the rest is still refused
+as a secret (the import's own check), it gets a skip of its own (the SHA-256
+of the new text, at the split the dropped skip used), so the page lists it and
+`Ctrl+D` can remove it. If the text would still be in the
 file afterwards (the text around a copy can join into a new copy), nothing is
 written and the page says `<file> still holds the note. A copy of it could not
 be removed safely, so the file was not changed.`
@@ -318,10 +322,36 @@ no match is the note being gone, and its skip is dropped. If the 16 MiB run out
 first, nothing is written, the skip stays, and the page says `<file> is too
 large to search for the note, so the file was not changed. Remove the note by
 hand if it is still there.`
+Just before replacing the file, the removal reads it again: if another program
+wrote it since it was read, nothing is written, the skip stays, and the page
+says `<file> changed while the note was being removed, so it was not changed.
+Try again.` Replacing the file can fail after the rename, while syncing its
+directory; the removal then reads the file again, and if it holds exactly the
+new bytes, the note is gone and the removal finishes as if the write had
+succeeded.
+The import's place moves in two saves. Before replacing the file, the
+removal saves `agent.json` with the file's new progress and skips beside the
+old ones, as `pending` on that file's progress (`{bytes, sha256, skipped}`,
+left out when there is none); after replacing it, it saves them in place of
+the old ones, without `pending`. If the first save fails, nothing is written
+and the page says `The note was not removed: <reason>`. If the file is not
+replaced after all, `agent.json` goes back to what it was; if even that
+fails, the old progress still matches the file. If the last save fails, the
+page says `The note was removed from <file>, but agent.json could not be
+saved: <reason>`, and the next import finds that the file matches the pending
+progress instead of the old one: it takes that progress and those skips, so
+it imports nothing again and no longer lists the note. When the file matches
+the old progress, that one is kept; either way the import drops `pending`.
+v0.6.3 ignores the field and drops it when it saves `agent.json`.
 When a file cannot be imported (it
 cannot be read, or its `project.json` is missing or broken), that file keeps
 its old place in the prompt as today (bounded at 7,500 bytes, beginning and
-end kept), and the memory page shows why.
+end kept), and the memory page shows why. An old file or `project.json` is
+opened following links, as v0.6.3 did, but without blocking, and only a
+regular file is read: a FIFO or a device would otherwise block the import
+while it holds the memory lock, or block the prompt that falls back to the
+file. Such a file fails with `not a regular file` and gives the prompt
+nothing.
 A single item the store refuses for its content (a secret, a description or
 name it cannot make, an entry file over 64 KiB) is skipped, not the file: the rest is imported, and
 `agent.json` keeps the skip (file, SHA-256 of the item, reason) so the memory

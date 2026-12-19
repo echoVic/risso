@@ -217,6 +217,36 @@ fn valid_description(description: &str) -> bool {
         && description.chars().count() <= DESCRIPTION_LIMIT
 }
 
+/// The name and entry `remember` makes of a note's text.
+fn note_draft(text: &str, project: Option<String>) -> (String, EntryDraft) {
+    let body = text.trim().replace("\r\n", "\n");
+    let base = format!("note-{}", &super::sha256_hex(body.as_bytes())[..8]);
+    let draft = EntryDraft {
+        description: body
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .chars()
+            .take(DESCRIPTION_LIMIT)
+            .collect(),
+        kind: if project.is_some() {
+            MemoryCategory::Project
+        } else {
+            MemoryCategory::User
+        },
+        project,
+        body,
+    };
+    (base, draft)
+}
+
+/// Whether the import would skip `text` as a secret, by the check it uses.
+pub(super) fn refused_as_secret(text: &str) -> bool {
+    let (base, draft) = note_draft(text, None);
+    matches!(validate(&base, &draft, false), Err(MemoryError::Secret))
+}
+
 fn validate(name: &str, draft: &EntryDraft, limit_body: bool) -> Result<(), MemoryError> {
     if !valid_name(name) {
         return Err(MemoryError::InvalidName);
@@ -495,25 +525,7 @@ impl AgentMemory {
         time: DateTime<FixedOffset>,
         limit_body: bool,
     ) -> Result<Remembered, MemoryError> {
-        let body = text.trim().replace("\r\n", "\n");
-        let base = format!("note-{}", &super::sha256_hex(body.as_bytes())[..8]);
-        let draft = EntryDraft {
-            description: body
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .chars()
-                .take(DESCRIPTION_LIMIT)
-                .collect(),
-            kind: if project.is_some() {
-                MemoryCategory::Project
-            } else {
-                MemoryCategory::User
-            },
-            project,
-            body,
-        };
+        let (base, draft) = note_draft(text, project);
         validate(&base, &draft, limit_body)?;
         let entries = self.list()?;
         let mut first_free = None;
