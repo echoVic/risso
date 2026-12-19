@@ -217,6 +217,24 @@ fn sync_old_directory(path: &Path) -> io::Result<()> {
     sync_directory(directory).map_err(io::Error::other)
 }
 
+/// Syncing the directory of a file a removal replaced failed, so the import
+/// keeps both places in the file. The file's notes are in agent memory all
+/// the same.
+#[derive(Debug)]
+struct NotSynced(io::Error);
+
+impl std::fmt::Display for NotSynced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "a note was removed from it, but its directory could not be synced: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for NotSynced {}
+
 /// How many bytes one removal may read in all looking for notes glued to the
 /// end of a line, so that a file with many "- " in its lines cannot stall the
 /// page.
@@ -550,6 +568,7 @@ impl Checkpoint {
             source: path.into(),
             reason: "agent.json is not readable".into(),
             item: false,
+            in_memory: false,
             removable: None,
         };
         let data = match fs::read(path) {
@@ -623,6 +642,7 @@ impl AgentMemory {
                     removable: skipped.removable().then(|| skipped.sha256.clone()),
                     reason: skipped.reason,
                     item: true,
+                    in_memory: false,
                 }));
                 failures
             }
@@ -649,7 +669,13 @@ impl AgentMemory {
             &mut checkpoint,
         ) {
             Ok(wrote) => changed |= wrote,
-            Err(e) => failures.push(failure(source, e)),
+            Err(e) => {
+                let in_memory = e.get_ref().is_some_and(|e| e.is::<NotSynced>());
+                failures.push(ImportFailure {
+                    in_memory,
+                    ..failure(source, e)
+                });
+            }
         };
         import(&user, None);
         let directory_errors =
@@ -936,9 +962,7 @@ impl AgentMemory {
                 // The new place is kept only once the rename lasts a crash.
                 if let Err(e) = sync_old_directory(source) {
                     progress.pending = Some(pending);
-                    return Err(io::Error::other(format!(
-                        "a note was removed from it, but its directory could not be synced: {e}"
-                    )));
+                    return Err(io::Error::other(NotSynced(e)));
                 }
                 progress.bytes = pending.bytes;
                 progress.sha256 = pending.sha256;
@@ -1067,6 +1091,7 @@ fn failure(source: &Path, error: io::Error) -> ImportFailure {
         source: source.into(),
         reason: error.to_string(),
         item: false,
+        in_memory: false,
         removable: None,
     }
 }
@@ -2307,6 +2332,56 @@ mod import_tests {
             assert_eq!(checkpoint.skipped.len(), usize::from(rename_lost));
             // Nothing is imported again; only the other file's note is new.
             assert_eq!(store.list().unwrap().len(), entries + 1);
+        }
+    }
+
+    #[test]
+    fn a_file_whose_directory_cannot_be_synced_stays_out_of_the_prompt() {
+        let (s, t) = (secret(1), secret(2));
+        let root = tempdir().unwrap();
+        let cwd = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let source = legacy(root.path(), "user.md", &format!("- first\n- {s}\n- {t}\n"));
+        let id = sha256_hex(s.as_bytes());
+        assert!(
+            store
+                .import_legacy()
+                .iter()
+                .any(|f| f.removable.as_deref() == Some(id.as_str()))
+        );
+        // Syncing the directory fails after the file was replaced, when it is
+        // tried once more, and in the imports after it.
+        on_step(|step| match step {
+            Step::Replaced | Step::Sync => Err(io::Error::other("sync failed")),
+            _ => Ok(()),
+        });
+        assert_eq!(
+            store.remove_skipped_note(&source, &id).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        // The file's notes are in agent memory already, so the prompt does
+        // not fall back to the file, which still holds the other secret.
+        let block = super::super::load_for_cwd_from_root(root.path(), cwd.path());
+        assert!(block.user.is_none());
+        assert!(
+            block
+                .index
+                .as_deref()
+                .is_some_and(|index| index.contains("first"))
+        );
+        let shown = format!("{block:?}");
+        assert!(!shown.contains(s.as_str()) && !shown.contains(t.as_str()));
+        // The page still shows why the file was not imported.
+        let failures = store.import_legacy();
+        on_step(|_| Ok(()));
+        let failed = failures
+            .iter()
+            .find(|failure| !failure.item)
+            .expect("the file is not imported");
+        assert_eq!(failed.source, source);
+        assert!(failed.reason.contains("could not be synced"));
+        for text in ["first", s.as_str(), t.as_str()] {
+            assert!(!failed.reason.contains(text));
         }
     }
 

@@ -136,12 +136,17 @@ pub(crate) enum Remembered {
 }
 
 /// The memory page lists both kinds of import failure. Only file failures
-/// (item is false) keep the legacy source in the prompt.
+/// (item is false) whose notes are not in agent memory keep the legacy source
+/// in the prompt.
 #[derive(Debug)]
 pub(crate) struct ImportFailure {
     pub source: PathBuf,
     pub reason: String,
     pub item: bool,
+    /// For a file failure, whether the file's notes are in agent memory all
+    /// the same, as when only syncing its directory failed after a removal.
+    /// The prompt then does not fall back to the file.
+    pub in_memory: bool,
     /// For a note skipped as a secret, the id that removes it from its old
     /// file with `AgentMemory::remove_skipped_note`.
     pub removable: Option<String>,

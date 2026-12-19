@@ -349,14 +349,16 @@ progress instead of the old one: it syncs the file's directory, then takes
 that progress and those skips, so it imports nothing again and no longer lists
 the note. If that sync fails, the import keeps both, as the rename may still
 not last a crash, and the page shows the file as not imported, with the
-reason. When the file matches the old progress, that one is kept. Except
+reason. The file's notes are in agent memory already, so the prompt does not
+fall back to the file, which can still hold other notes skipped as secrets.
+When the file matches the old progress, that one is kept. Except
 while that sync fails, the import drops `pending`.
 v0.6.3 ignores the field and drops it when it saves `agent.json`.
 When a file cannot be imported (it
-cannot be read, its `project.json` is missing or broken, or its directory
-cannot be synced after a removal), that file keeps
+cannot be read, or its `project.json` is missing or broken), that file keeps
 its old place in the prompt as today (bounded at 7,500 bytes, beginning and
-end kept), and the memory page shows why. An old file or `project.json` is
+end kept), and the memory page shows why; a file whose directory could not
+be synced after a removal does not, as above. An old file or `project.json` is
 opened following links, as v0.6.3 did, but without blocking, and only a
 regular file is read: a FIFO or a device would otherwise block the import
 while it holds the memory lock, or block the prompt that falls back to the
