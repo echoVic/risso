@@ -322,6 +322,10 @@ no match is the note being gone, and its skip is dropped. If the 16 MiB run out
 first, nothing is written, the skip stays, and the page says `<file> is too
 large to search for the note, so the file was not changed. Remove the note by
 hand if it is still there.`
+Just before replacing the file, the removal reads it again: if another program
+wrote it since it was read, nothing is written, the skip stays, and the page
+says `<file> changed while the note was being removed, so it was not changed.
+Try again.`
 When a file cannot be imported (it
 cannot be read, or its `project.json` is missing or broken), that file keeps
 its old place in the prompt as today (bounded at 7,500 bytes, beginning and

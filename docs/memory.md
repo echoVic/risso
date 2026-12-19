@@ -197,7 +197,8 @@ still holds the note. An older Risso did not record where a note added to the
 end of another line begins, so Risso looks for it after each `- ` in the middle
 of a line, reading at most 16 MiB in all; if that runs out first, the file is
 not changed and the page asks you to remove the note by hand if it is still
-there.
+there. If another program writes the file while the note is being removed, the
+file is not changed and the page asks you to try again.
 The next import does not bring the note back or import
 the file again. If the note is no longer in the file, the page says so.
 Text looks like a secret when it has a

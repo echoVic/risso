@@ -82,6 +82,9 @@ pub(crate) enum SkippedNoteError {
     /// The search for a copy glued to the end of a line read the whole
     /// budget without finding one; nothing changed.
     TooLargeToSearch,
+    /// Another program wrote the old file while the removal worked on it;
+    /// nothing changed.
+    Changed,
     /// Nothing changed; the reason.
     NotRemoved(String),
     /// The note was removed, but the import's record could not be saved.
@@ -102,11 +105,41 @@ impl SkippedNoteError {
             Self::TooLargeToSearch => format!(
                 "{file} is too large to search for the note, so the file was not changed. Remove the note by hand if it is still there."
             ),
+            Self::Changed => format!(
+                "{file} changed while the note was being removed, so it was not changed. Try again."
+            ),
             Self::NotRemoved(error) => format!("The note was not removed: {error}"),
             Self::NotSaved(error) => format!(
                 "The note was removed from {file}, but agent.json could not be saved: {error}"
             ),
         }
+    }
+}
+
+/// The points in a removal where a test can act, or make the removal fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// Just before the old file is read again, to see that nothing changed it.
+    Reread,
+}
+
+/// What a test does at each step of a removal on its thread.
+#[cfg(test)]
+type StepHook = Box<dyn FnMut(Step) -> io::Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    static STEP: std::cell::RefCell<Option<StepHook>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs the hook a test set on this thread, at `step` of a removal.
+fn at_step(step: Step) -> io::Result<()> {
+    #[cfg(test)]
+    return STEP.with_borrow_mut(|hook| hook.as_mut().map_or(Ok(()), |hook| hook(step)));
+    #[cfg(not(test))]
+    {
+        let _ = step;
+        Ok(())
     }
 }
 
@@ -369,6 +402,29 @@ fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The bytes of the old file a removal works on, opened without following a
+/// link or blocking; `None` when the file is not there.
+fn read_old(path: &Path) -> Result<Option<Vec<u8>>, SkippedNoteError> {
+    let not_removed = |e: &dyn std::fmt::Display| SkippedNoteError::NotRemoved(e.to_string());
+    let mut file = match open_nofollow_nonblocking(path) {
+        Ok(file) => file,
+        Err(PlatformError::ReparsePointRejected { .. }) => {
+            return Err(SkippedNoteError::NotRegularFile);
+        }
+        Err(PlatformError::Io {
+            kind: io::ErrorKind::NotFound,
+            ..
+        }) => return Ok(None),
+        Err(e) => return Err(not_removed(&e)),
+    };
+    if !file.metadata().map_err(|e| not_removed(&e))?.is_file() {
+        return Err(SkippedNoteError::NotRegularFile);
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).map_err(|e| not_removed(&e))?;
+    Ok(Some(bytes))
+}
+
 /// Builds the path of a checkpoint key, which always uses '/', one component at
 /// a time so it displays with the platform's separators.
 fn under_root(root: &Path, relative: &str) -> PathBuf {
@@ -539,23 +595,9 @@ impl AgentMemory {
                 .map(|()| SkippedNoteRemoval::Gone)
                 .map_err(|e| not_removed(&e))
         };
-        let mut file = match open_nofollow_nonblocking(&path) {
-            Ok(file) => file,
-            Err(PlatformError::ReparsePointRejected { .. }) => {
-                return Err(SkippedNoteError::NotRegularFile);
-            }
-            Err(PlatformError::Io {
-                kind: io::ErrorKind::NotFound,
-                ..
-            }) => return gone(checkpoint),
-            Err(e) => return Err(not_removed(&e)),
+        let Some(bytes) = read_old(&path)? else {
+            return gone(checkpoint);
         };
-        if !file.metadata().map_err(|e| not_removed(&e))?.is_file() {
-            return Err(SkippedNoteError::NotRegularFile);
-        }
-        let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes).map_err(|e| not_removed(&e))?;
-        drop(file);
         let text = std::str::from_utf8(&bytes).map_err(|_| SkippedNoteError::NotUtf8)?;
         let mut items = note_items(text, checkpoint.skipped[record].start, note);
         if items.is_empty() {
@@ -579,6 +621,12 @@ impl AgentMemory {
             || !note_items(kept_text, start - removed_before(&ranges, start), note).is_empty()
         {
             return Err(SkippedNoteError::StillHeld);
+        }
+        // Another program can have written the file since it was read, and
+        // replacing it would drop that write.
+        at_step(Step::Reread).map_err(|e| not_removed(&e))?;
+        if read_old(&path).ok().flatten().as_ref() != Some(&bytes) {
+            return Err(SkippedNoteError::Changed);
         }
         atomic_write(&path, &kept, AtomicWritePolicy::NoFollow).map_err(|e| match e {
             PlatformError::ReparsePointRejected { .. } => SkippedNoteError::NotRegularFile,
@@ -1796,6 +1844,57 @@ mod import_tests {
                     .any(|f| f.removable.as_deref() == Some(id.as_str()))
             );
         }
+    }
+
+    /// Sets what a removal on this thread does at each of its steps.
+    fn on_step(hook: impl FnMut(Step) -> io::Result<()> + 'static) {
+        STEP.set(Some(Box::new(hook)));
+    }
+
+    #[test]
+    fn removal_changes_nothing_when_the_file_changes_meanwhile() {
+        let root = tempdir().unwrap();
+        let store = AgentMemory::open(root.path(), DEFAULT_AGENT);
+        let content = format!("- first\n- {}\n", secret(1));
+        let (source, id) = skipped_secret(&store, root.path(), &content);
+        let before = fs::read(state(&store)).unwrap();
+        // Another program writes the file after the removal read it.
+        let written = source.clone();
+        on_step(move |step| {
+            if step == Step::Reread {
+                append(&written, "- appended\n");
+            }
+            Ok(())
+        });
+
+        let error = store.remove_skipped_note(&source, &id).unwrap_err();
+        assert!(matches!(error, SkippedNoteError::Changed), "{error:?}");
+        assert_eq!(
+            error.message("user.md"),
+            "user.md changed while the note was being removed, so it was not changed. Try again."
+        );
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            format!("{content}- appended\n")
+        );
+        assert_eq!(fs::read(state(&store)).unwrap(), before);
+
+        // The record stays, so trying again removes the note.
+        on_step(|_| Ok(()));
+        assert!(
+            store
+                .import_legacy()
+                .iter()
+                .any(|f| f.removable.as_deref() == Some(id.as_str()))
+        );
+        assert_eq!(
+            store.remove_skipped_note(&source, &id).unwrap(),
+            SkippedNoteRemoval::Removed
+        );
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            "- first\n- appended\n"
+        );
     }
 
     #[test]
