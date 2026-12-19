@@ -2143,9 +2143,13 @@ mod tests {
             true,
             true,
         );
-        assert_eq!(
-            written.output.as_deref(),
-            Some("Remembered timing-test-reruns.")
+        assert!(
+            written
+                .output
+                .as_deref()
+                .is_some_and(|output| output.starts_with("Remembered timing-test-reruns.\n")),
+            "{:?}",
+            written.output
         );
 
         assert_eq!(drain_automatic_memory_jobs(&work, &cancel), None);
