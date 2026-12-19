@@ -218,6 +218,8 @@ enum StandardInteractionOutcome {
     ToolApproval(ApprovalDecision),
     PermissionRequest(PermissionResponseDecision),
     UserInput(Option<String>),
+    /// No attached client could answer, so the request was refused.
+    UserInputRefused,
     McpElicitation(McpElicitationResponse),
 }
 
@@ -737,17 +739,22 @@ impl ThreadOperationExecutor for StandardInteractionExecutor {
                     _ => unreachable!(),
                 }
             }
-            StandardInteractionBehavior::UserInput => StandardInteractionOutcome::UserInput(
-                generation
-                    .user_input_handler()
-                    .expect("typed ACP operation provides user-input broker")
-                    .request_user_input(&RuntimeUserInputRequest::single(
-                        "standard-user-input",
-                        "Continue?",
-                        vec!["yes".to_string(), "no".to_string()],
-                    ))?
-                    .and_then(user_input_text),
-            ),
+            StandardInteractionBehavior::UserInput => match generation
+                .user_input_handler()
+                .expect("typed ACP operation provides user-input broker")
+                .request_user_input(&RuntimeUserInputRequest::single(
+                    "standard-user-input",
+                    "Continue?",
+                    vec!["yes".to_string(), "no".to_string()],
+                )) {
+                Ok(answer) => {
+                    StandardInteractionOutcome::UserInput(answer.and_then(user_input_text))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotConnected => {
+                    StandardInteractionOutcome::UserInputRefused
+                }
+                Err(error) => return Err(error),
+            },
             StandardInteractionBehavior::McpElicitation => {
                 StandardInteractionOutcome::McpElicitation(
                     generation
@@ -1369,16 +1376,20 @@ fn production_connection_routes_standard_interactions_and_fails_unnegotiated_ext
             StandardInteractionOutcome::PermissionRequest(PermissionResponseDecision::Deny)
         );
 
-        for (index, (request_id, prompt, expected)) in [
+        // A question nobody can answer is refused and the turn goes on; an
+        // MCP elicitation nobody can answer still fails the turn closed.
+        for (index, (request_id, prompt, expected, turn_fails)) in [
             (
                 5,
                 "extensionless user input",
-                StandardInteractionOutcome::UserInput(None),
+                StandardInteractionOutcome::UserInputRefused,
+                false,
             ),
             (
                 6,
                 "extensionless MCP elicitation",
                 StandardInteractionOutcome::McpElicitation(McpElicitationResponse::Decline),
+                true,
             ),
         ]
         .into_iter()
@@ -1427,10 +1438,17 @@ fn production_connection_routes_standard_interactions_and_fails_unnegotiated_ext
                     break value;
                 }
             };
-            assert!(
-                response.get("error").is_some(),
-                "unexpected prompt: {response}"
-            );
+            if turn_fails {
+                assert!(
+                    response.get("error").is_some(),
+                    "unexpected prompt: {response}"
+                );
+            } else {
+                assert_eq!(
+                    response["result"]["stopReason"], "end_turn",
+                    "unexpected prompt: {response}"
+                );
+            }
             assert_eq!(
                 outcome_rx
                     .recv_timeout(TEST_TIMEOUT)

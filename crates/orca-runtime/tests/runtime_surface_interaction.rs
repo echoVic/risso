@@ -3745,8 +3745,10 @@ fn sequential_operations_can_reuse_the_same_kind_adapter_opaque_id() {
 #[test]
 fn unavailable_responder_is_durable_before_operation_fails_closed() {
     let cwd = tempfile::tempdir().unwrap();
-    let (answer_tx, _answer_rx) = mpsc::sync_channel(1);
-    let host = RuntimeHost::start_with_executor(Arc::new(UserInputExecutor { answer_tx })).unwrap();
+    // A question nobody can answer is refused before it is recorded (see
+    // `runtime_host` tests), so this uses an MCP elicitation.
+    let (response_tx, _response_rx) = mpsc::sync_channel(1);
+    let host = RuntimeHost::start_with_executor(Arc::new(McpExecutor { response_tx })).unwrap();
     let thread = host
         .start_thread(
             test_config(cwd.path().to_path_buf(), HistoryMode::Record),
