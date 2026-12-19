@@ -4,9 +4,16 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://rissoagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/risso-social.png`;
 
-export const releaseVersion = "v0.6.3";
+export const releaseVersion = "v0.6.4";
 
 export const releases = [
+  {
+    version: "v0.6.4",
+    date: "2026-12-20",
+    title: "Memory follow-ups and a safer cleanup",
+    body: "memory_read finds entries by keywords, an entry's description states the rule itself, and the agent says what it remembered. Tokens such as ghp_… are recognized anywhere in a sentence, and a note the import skipped as a secret can be removed from its old file on /memory with Ctrl+D. Automatic memory skips facts already remembered. A cleanup now deletes only build output, caches and installed dependencies unless you named more, and asks about or lists anything else (#228); ask_user_question is offered only where someone can answer.",
+    url: "https://github.com/echoVic/risso/releases/tag/v0.6.4",
+  },
   {
     version: "v0.6.3",
     date: "2026-12-18",
