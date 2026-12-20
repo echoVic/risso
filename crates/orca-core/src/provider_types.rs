@@ -105,8 +105,11 @@ impl ProviderError {
     pub fn is_retryable(&self) -> bool {
         // The runtime discards an incomplete provider attempt before retrying,
         // so a stream that closes before its terminal marker is replay-safe.
-        // An empty reply is not here: the provider has already asked once more
-        // with a recovery instruction, and a second empty reply ends the turn.
+        // An empty reply is not here: it is asked about once more, and a second
+        // empty reply ends the turn. For a turn the provider asks the second
+        // time, with a recovery instruction. For the bounded final report,
+        // which the provider never asks again, the runtime's policy for that
+        // report (`ProviderRetryPolicy::for_final_report`) does.
         matches!(
             self.kind,
             ProviderErrorKind::Transport

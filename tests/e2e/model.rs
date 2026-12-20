@@ -760,11 +760,17 @@ fn model_e_020_a_huge_error_page_is_cut_short() {
         );
     }
     // The same text reaches `session.completed` and the task events too, and
-    // none of them may hold the page: the whole output stays far below it.
+    // none of them may hold the page: the whole output stays far below it, and
+    // so does what the run says on stderr.
     assert!(
         run.stdout.len() < MEBIBYTE,
         "the page reached the JSONL: the run wrote {} bytes to stdout",
         run.stdout.len()
+    );
+    assert!(
+        run.stderr.len() < MEBIBYTE,
+        "the page reached stderr: the run wrote {} bytes to stderr",
+        run.stderr.len()
     );
     assert_error_says(
         &run,

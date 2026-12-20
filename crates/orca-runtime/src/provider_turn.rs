@@ -646,7 +646,16 @@ impl RuntimeProviderTurnStep {
                 )?;
             }
         }
-        let retry_policy = ProviderRetryPolicy::default();
+        // The read-only final report is asked for through a bounded request.
+        // After an empty reply the provider asks again only for a turn, so the
+        // policy of the report has the runtime do it, once.
+        let final_report =
+            crate::investigation_convergence::summary_prompt_present(&model_conversation);
+        let retry_policy = if final_report {
+            ProviderRetryPolicy::for_final_report()
+        } else {
+            ProviderRetryPolicy::default()
+        };
         // Refresh live wall time after hooks/image preparation before deriving
         // the request deadline from the operation's remaining budget.
         let _ = input.operation.controller.sync_wall_time();
@@ -676,26 +685,25 @@ impl RuntimeProviderTurnStep {
             completed_attempts = completed_attempts.saturating_add(1);
             let sends_before = retry_budget.attempts();
             let response_identity = ModelResponseIdentity::new(input.turn_context.turn_id.clone());
-            let mut stream =
-                if crate::investigation_convergence::summary_prompt_present(&model_conversation) {
-                    orca_provider::start_streaming_bounded_with_retry_budget(
-                        input.provider,
-                        &model_conversation,
-                        &request_config,
-                        input.cancel.clone(),
-                        crate::investigation_convergence::FINAL_REPORT_MAX_TOKENS,
-                        crate::investigation_convergence::FINAL_REPORT_TIMEOUT,
-                        retry_budget.clone(),
-                    )
-                } else {
-                    orca_provider::start_streaming_with_retry_budget(
-                        input.provider,
-                        &model_conversation,
-                        &request_config,
-                        input.cancel.clone(),
-                        retry_budget.clone(),
-                    )
-                };
+            let mut stream = if final_report {
+                orca_provider::start_streaming_bounded_with_retry_budget(
+                    input.provider,
+                    &model_conversation,
+                    &request_config,
+                    input.cancel.clone(),
+                    crate::investigation_convergence::FINAL_REPORT_MAX_TOKENS,
+                    crate::investigation_convergence::FINAL_REPORT_TIMEOUT,
+                    retry_budget.clone(),
+                )
+            } else {
+                orca_provider::start_streaming_with_retry_budget(
+                    input.provider,
+                    &model_conversation,
+                    &request_config,
+                    input.cancel.clone(),
+                    retry_budget.clone(),
+                )
+            };
             let mut step_batcher = ProviderStepBatcher::new(
                 input.turn_context.provider_response_ingress(),
                 &response_identity,
@@ -2331,6 +2339,21 @@ mod tests {
         Vec<serde_json::Value>,
         orca_core::cost_types::UsageTotals,
     ) {
+        run_retry_fixture_for(responses, observer, false)
+    }
+
+    /// `run_retry_fixture`, for a conversation that holds the read-only final
+    /// report's prompt when `final_report` is set: the provider step then asks
+    /// through the bounded request instead of the one a turn uses.
+    fn run_retry_fixture_for(
+        responses: Vec<String>,
+        observer: Option<std::sync::Arc<dyn orca_core::event_sink::EventObserver>>,
+        final_report: bool,
+    ) -> (
+        RuntimeModelResponse,
+        Vec<serde_json::Value>,
+        orca_core::cost_types::UsageTotals,
+    ) {
         use std::io::{BufRead, BufReader, Read, Write};
         use std::net::TcpListener;
 
@@ -2399,6 +2422,11 @@ mod tests {
         };
         let mut conversation = Conversation::new();
         conversation.add_user("inspect".into());
+        if final_report {
+            assert!(crate::investigation_convergence::ensure_summary_prompt(
+                &mut conversation
+            ));
+        }
         let mut tracker = CostTracker::new(provider_config.model.as_deref());
         let mut output = Vec::new();
         let turn = RuntimeProviderTurnStep::new()
@@ -2571,6 +2599,71 @@ mod tests {
             })
             .collect();
         assert_eq!(counts, [(1, 5), (2, 5), (3, 5)]);
+    }
+
+    /// A reply that completes with nothing in it, and bills usage.
+    const EMPTY_REPLY: &str = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n";
+
+    /// The kinds of the `provider.retry` events, in order.
+    fn retry_kinds(events: &[serde_json::Value]) -> Vec<&str> {
+        events
+            .iter()
+            .filter(|event| event["type"] == "provider.retry")
+            .map(|event| event["payload"]["kind"].as_str().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn an_empty_final_report_is_asked_for_once_more_then_fails() {
+        // The provider asks again after an empty reply only for a turn, never
+        // for the bounded request of the final report, so the runtime must. A
+        // runtime that does not leaves the second reply unplayed, which the
+        // fixture reports as the provider never contacting it.
+        let (response, events, usage) = run_retry_fixture_for(
+            vec![retry_sse(EMPTY_REPLY), retry_sse(EMPTY_REPLY)],
+            None,
+            true,
+        );
+        let error = response
+            .response
+            .error()
+            .expect("two empty final reports end in an error");
+        assert_eq!(error.kind, ProviderErrorKind::EmptyResponse, "{error}");
+        // Two sends and no third: one retry was announced, and both replies
+        // were billed.
+        assert_eq!(retry_kinds(&events), ["empty_response"]);
+        assert_eq!(usage.input_tokens, 2000);
+    }
+
+    #[test]
+    fn an_empty_final_report_followed_by_text_uses_the_report() {
+        let (response, events, usage) = run_retry_fixture_for(
+            vec![
+                retry_sse(EMPTY_REPLY),
+                retry_sse(&format!("{RETRY_USAGE}{RETRY_SUCCESS}")),
+            ],
+            None,
+            true,
+        );
+        assert!(response.response.error().is_none());
+        assert_eq!(response.response.assistant_content.as_deref(), Some("done"));
+        assert_eq!(retry_kinds(&events), ["empty_response"]);
+        assert_eq!(usage.input_tokens, 2000);
+    }
+
+    #[test]
+    fn an_empty_reply_to_a_turn_is_asked_again_by_the_provider_alone() {
+        // For a turn the provider asks once more with its recovery instruction,
+        // and the runtime does not ask a third time: two sends, one notice.
+        let (response, events, usage) =
+            run_retry_fixture(vec![retry_sse(EMPTY_REPLY), retry_sse(EMPTY_REPLY)], None);
+        let error = response
+            .response
+            .error()
+            .expect("two empty replies end the turn in an error");
+        assert_eq!(error.kind, ProviderErrorKind::EmptyResponse, "{error}");
+        assert_eq!(retry_kinds(&events), ["empty_response"]);
+        assert_eq!(usage.input_tokens, 2000);
     }
 
     #[test]
