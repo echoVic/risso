@@ -569,7 +569,7 @@ fn turn_e_018_a_turn_budget_stops_after_the_last_turns_tools() {
         .prompt("Read README.md again and again.")
         .run();
 
-    expect_budget_stop(&run, &json!({ "turn_budget": { "max_turns": 3 } }));
+    expect_budget_stop(&run, "turn_budget", "max_turns", 3);
     // The third turn's tool ran to its end before the run stopped.
     assert_eq!(
         completed_calls(&run),
@@ -600,10 +600,7 @@ fn turn_e_019_a_tool_call_budget_stops_the_run() {
         .prompt("Read README.md again and again.")
         .run();
 
-    expect_budget_stop(
-        &run,
-        &json!({ "tool_call_budget": { "max_tool_calls": 2 } }),
-    );
+    expect_budget_stop(&run, "tool_call_budget", "max_tool_calls", 2);
     // Two calls are allowed, and no more than two ran.
     assert_eq!(
         completed_calls(&run),
@@ -641,10 +638,7 @@ output = 1000.0
         .prompt("Read README.md.")
         .run();
 
-    let stopped = expect_budget_stop(
-        &run,
-        &json!({ "cost_budget": { "max_cost_usd_micros": 10_000 } }),
-    );
+    let stopped = expect_budget_stop(&run, "cost_budget", "max_cost_usd_micros", 10_000);
     assert_eq!(
         stopped["usage"]["cost_usd_micros"], 1_000_000,
         "the spend the run reports: {stopped:#}"
@@ -656,24 +650,29 @@ output = 1000.0
 #[test]
 fn turn_e_021_a_wall_time_budget_stops_after_the_running_command() {
     let env = TestEnv::new();
+    // The budget counts from the start of the run, and the product refuses to
+    // start a command once it is spent. The run therefore has to reach `c1`
+    // within two seconds; the command itself outlasts them.
     let command = json!({
-        "command": platform_command("sleep 1.5", "Start-Sleep -Milliseconds 1500")
+        "command": platform_command("sleep 2.2", "Start-Sleep -Milliseconds 2200")
     })
     .to_string();
     let model = ScriptedModel::start([calls(&[("c1", "bash", &command)])]);
 
     let run = env
         .exec(&model)
-        .args(["--max-wall-time-secs", "1"])
+        .args(["--max-wall-time-secs", "2"])
         .prompt("Run the slow command.")
         .run();
 
-    expect_budget_stop(
-        &run,
-        &json!({ "wall_time_budget": { "max_wall_time_ms": 1000 } }),
-    );
+    expect_budget_stop(&run, "wall_time_budget", "max_wall_time_ms", 2_000);
     // The command was not cut off at the limit: it ran to its end.
-    assert_eq!(completed_calls(&run), [("c1", "completed")]);
+    assert_eq!(
+        completed_calls(&run),
+        [("c1", "completed")],
+        "c1 must run to its end (if no call ran at all, the run needed over two seconds to \
+         reach it)"
+    );
     let requests = model.finish();
     assert_eq!(requests.len(), 1, "{requests:#?}");
 }
@@ -692,7 +691,7 @@ fn turn_e_022_a_config_turn_budget_stops_the_run() {
         .prompt("Read README.md again and again.")
         .run();
 
-    expect_budget_stop(&run, &json!({ "turn_budget": { "max_turns": 2 } }));
+    expect_budget_stop(&run, "turn_budget", "max_turns", 2);
     assert_eq!(
         completed_calls(&run),
         [("c1", "completed"), ("c2", "completed")]
@@ -708,17 +707,17 @@ fn turn_e_023_a_budget_stop_skips_the_verifier() {
         "touch verifier-ran",
         "New-Item -ItemType File verifier-ran | Out-Null",
     );
-    let model = ScriptedModel::start([calls(&[("c1", "read_file", READ_README)])]);
+    let model = ScriptedModel::start([calls(&[("c1", "read_file", READ_README)]), answer("done")]);
 
-    let run = env
+    let stopped = env
         .exec(&model)
         .args(["--max-turns", "1", "--verifier"])
-        .arg(verifier)
+        .arg(&verifier)
         .prompt("Read README.md.")
         .run();
 
-    expect_budget_stop(&run, &json!({ "turn_budget": { "max_turns": 1 } }));
-    let verification: Vec<&str> = run
+    expect_budget_stop(&stopped, "turn_budget", "max_turns", 1);
+    let verification: Vec<&str> = stopped
         .events
         .iter()
         .filter_map(|event| event["type"].as_str())
@@ -732,8 +731,29 @@ fn turn_e_023_a_budget_stop_skips_the_verifier() {
         !env.exists("verifier-ran"),
         "the verifier ran: verifier-ran exists"
     );
+
+    // The control: the same verifier does run when a run ends normally.
+    // Without it, the two checks above would also pass where the command does
+    // not work.
+    let normal = env
+        .exec(&model)
+        .arg("--verifier")
+        .arg(verifier)
+        .prompt("Say done.")
+        .run();
+
+    normal.expect(0, "success");
+    assert_eq!(
+        normal.events_of("verification.started").len(),
+        1,
+        "the control run did not start the verifier"
+    );
+    assert!(
+        env.exists("verifier-ran"),
+        "the control run's verifier did not create verifier-ran: the command does not work here"
+    );
     let requests = model.finish();
-    assert_eq!(requests.len(), 1, "{requests:#?}");
+    assert_eq!(requests.len(), 2, "{requests:#?}");
 }
 
 /// The content of the `tool` message that answers call `id`, if the request
@@ -829,26 +849,39 @@ fn completed_calls(run: &ExecRun) -> Vec<(&str, &str)> {
 }
 
 /// Asserts that a budget stopped the run: exit code 4, status
-/// `budget_exhausted`, `terminal.stopped.reason` equal to `reason` and an
-/// `error` event, before the run's end, that says a budget stopped it. Returns
-/// `terminal.stopped`.
-fn expect_budget_stop<'a>(run: &'a ExecRun, reason: &Value) -> &'a Value {
+/// `budget_exhausted`, a `terminal.stopped.reason` of the kind `reason` whose
+/// `limit_field` is `limit`, and an `error` event starting `budget stopped`
+/// before `session.completed`. The rest of the typed terminal is TURN-I-004's.
+/// Returns `terminal.stopped`.
+fn expect_budget_stop<'a>(
+    run: &'a ExecRun,
+    reason: &str,
+    limit_field: &str,
+    limit: u64,
+) -> &'a Value {
     run.expect(4, "budget_exhausted");
     let stopped = &run.completed()["terminal"]["stopped"];
     assert_eq!(
-        &stopped["reason"], reason,
-        "the reason of the stop: {stopped:#}"
+        stopped["reason"][reason][limit_field], limit,
+        "expected the stop reason {reason:?} with {limit_field} {limit}: {stopped:#}"
     );
-    let errors: Vec<&str> = run
-        .events_of("error")
+    let completed_at = run
+        .events
         .iter()
-        .filter_map(|event| event["payload"]["message"].as_str())
+        .position(|event| event["type"] == "session.completed");
+    let errors: Vec<(usize, &str)> = run
+        .events
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| event["type"] == "error")
+        .filter_map(|(position, event)| Some((position, event["payload"]["message"].as_str()?)))
         .collect();
     assert!(
-        errors
-            .iter()
-            .any(|message| message.starts_with("budget stopped")),
-        "no error event says a budget stopped the run; the errors are {errors:?}"
+        errors.iter().any(|(position, message)| {
+            message.starts_with("budget stopped") && Some(*position) < completed_at
+        }),
+        "no error event before session.completed says a budget stopped the run; the errors are \
+         {errors:?}"
     );
     stopped
 }
@@ -886,17 +919,31 @@ fn assert_calls_answered_once(request: &Request, count: usize) {
 }
 
 /// Asserts that `second` asks the model again after `first`: it carries an
-/// instruction that `first` did not have, placed after the prompt.
+/// instruction that `first` did not have, in or after the prompt's message.
+/// The instruction is either a message of its own or text appended to the
+/// prompt's message, which is how an empty reply is retried today.
 fn assert_asked_again(first: &Request, second: &Request, prompt: &str) {
     let prompt_at = messages(second)
         .iter()
-        .position(|message| message["role"] == "user" && message["content"] == prompt)
+        .position(|message| {
+            message["role"] == "user"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with(prompt))
+        })
         .unwrap_or_else(|| panic!("the request does not hold the prompt {prompt:?}"));
     let added = added_instructions(first, second);
+    let instructed = added.iter().any(|(position, text)| {
+        *position > prompt_at
+            || (*position == prompt_at
+                && text
+                    .strip_prefix(prompt)
+                    .is_some_and(|appended| !appended.trim().is_empty()))
+    });
     assert!(
-        added.iter().any(|(position, _)| *position > prompt_at),
-        "the request carries no new instruction after the prompt (at {prompt_at}); the new \
-         texts of users and the system are {added:?}"
+        instructed,
+        "the request carries no new instruction in or after the prompt's message (message \
+         {prompt_at}); the new texts of users and the system are {added:?}"
     );
 }
 

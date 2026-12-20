@@ -45,7 +45,7 @@
 | TURN-E-018 | `--max-turns 3`，任务需要更多轮 | 第 3 轮的工具执行完后停止：状态 budget_exhausted，退出码 4，说明是轮次预算用尽 | exec | README、约定 | |
 | TURN-E-019 | `--max-tool-calls 2`，模型还要调更多工具 | 同样停止，说明是工具调用预算用尽 | exec | 约定 | |
 | TURN-E-020 | `--max-cost-usd` 设得很小，模型的用量超出了 | 同样停止，说明是费用预算用尽，并报告已花的费用 | exec | 约定 | |
-| TURN-E-021 | `--max-wall-time-secs 1`，第一轮的命令跑了一秒多 | 命令执行完后停止，说明是时间预算用尽 | exec | 约定 | |
+| TURN-E-021 | `--max-wall-time-secs 2`，第一轮的命令跑了两秒多 | 命令执行完后停止，说明是时间预算用尽 | exec | 约定 | |
 | TURN-E-022 | 在配置文件的 `[budget]` 里设 `max_turns = 2` | 第 2 轮后同样停止，退出码 4 | exec | README、约定 | |
 | TURN-E-023 | 预算用尽，同时配置了验证命令 | 验证命令不运行，退出码仍是 4 | exec | 旧测试 | |
 
