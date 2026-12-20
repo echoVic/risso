@@ -12,7 +12,7 @@ use crate::risso::{ExecRun, TestEnv, platform_command};
 use crate::scripted_model::{Reply, Request, ScriptedModel, Stream, answer, calls};
 
 /// The arguments of a `read_file` call on the workspace's `README.md`.
-const READ_README: &str = r#"{"path": "README.md"}"#;
+pub(crate) const READ_README: &str = r#"{"path": "README.md"}"#;
 
 /// What every budget reminder starts with: the product's tag for the `system`
 /// messages it adds to the conversation when a budget runs low.

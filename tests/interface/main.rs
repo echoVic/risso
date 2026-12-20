@@ -6,4 +6,5 @@ mod risso;
 mod scripted_model;
 
 mod harness;
+mod model;
 mod turn;
