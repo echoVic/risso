@@ -1,16 +1,22 @@
 //! Self-tests of the test harness. The scripted model is checked over a raw
 //! `TcpStream`, so these tests see the bytes on the wire, not the product.
+//! An isolated run is checked through the `Command` it builds, before
+//! anything starts.
 
 use std::any::Any;
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::panic::{self, AssertUnwindSafe};
+use std::path::Path;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use crate::risso::{TEST_KEY, TestEnv};
 use crate::scripted_model::{Reply, ScriptedModel, Stream, answer};
 
 /// How long one exchange, or `finish()`, may take before the test fails
@@ -231,6 +237,93 @@ fn harness_scripted_model_finish_releases_a_stalled_reply_and_a_paused_stream() 
     assert_eq!(read_rest(&mut stalled), "");
     let rest = read_rest(&mut paused);
     assert!(!rest.contains("never sent"), "{rest}");
+}
+
+#[test]
+fn harness_runs_ignore_the_callers_risso_environment() {
+    let env = TestEnv::new();
+    let command = env.command();
+    // What the command changes, by name as the platform compares names.
+    let changes: HashMap<String, Option<OsString>> = command
+        .get_envs()
+        .map(|(name, value)| (env_key(name), value.map(OsStr::to_os_string)))
+        .collect();
+    let mut harness_values: Vec<(&str, OsString)> = vec![
+        ("RISSO_HOME", env.home().into()),
+        ("ORCA_HOME", env.home().into()),
+        ("HOME", env.account().into()),
+        ("NO_PROXY", "127.0.0.1,localhost".into()),
+        ("RISSO_API_KEY", TEST_KEY.into()),
+        ("RISSO_PRICING_URL", "off".into()),
+    ];
+    if cfg!(windows) {
+        harness_values.push(("USERPROFILE", env.account().into()));
+    }
+    let is_harness_value = |key: &str| harness_values.iter().any(|(name, _)| env_key(name) == key);
+
+    for (name, value) in &harness_values {
+        assert_eq!(
+            changes.get(&env_key(name)),
+            Some(&Some(value.clone())),
+            "{name}"
+        );
+    }
+    for name in ["RISSO_HOME", "ORCA_HOME", "HOME"] {
+        let value = changes[&env_key(name)].as_deref().unwrap();
+        assert!(
+            Path::new(value).starts_with(env.root()),
+            "{name} = {value:?} is outside the test root {}",
+            env.root().display()
+        );
+    }
+    // Every variable of this process that could steer a run is removed or
+    // replaced; none reaches the run as the caller set it.
+    for (name, _) in std::env::vars_os() {
+        if !steers_a_run(&name) {
+            continue;
+        }
+        match changes.get(&env_key(&name)) {
+            Some(None) => {}
+            Some(Some(_)) if is_harness_value(&env_key(&name)) => {}
+            Some(Some(value)) => panic!("the caller's {name:?} reaches the run as {value:?}"),
+            None => panic!("the caller's {name:?} reaches the run: the harness leaves it as it is"),
+        }
+    }
+    // And the harness sets no such variable beyond its own values.
+    for (key, value) in &changes {
+        assert!(
+            value.is_none() || !steers_a_run(key) || is_harness_value(key),
+            "the harness sets {key} = {value:?}"
+        );
+    }
+    assert_eq!(command.get_current_dir(), Some(env.workspace().as_path()));
+}
+
+/// Whether a variable could steer a run away from what its test scripted:
+/// Risso's and Orca's settings, DeepSeek's, the web search key and proxies.
+fn steers_a_run(name: impl AsRef<OsStr>) -> bool {
+    let name = name.as_ref().to_string_lossy().to_ascii_uppercase();
+    ["RISSO_", "ORCA_", "DEEPSEEK_"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+        || [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "BRAVE_SEARCH_API_KEY",
+        ]
+        .contains(&name.as_str())
+}
+
+/// A variable's name as the platform compares names: Windows ignores case.
+fn env_key(name: impl AsRef<OsStr>) -> String {
+    let name = name.as_ref().to_string_lossy();
+    if cfg!(windows) {
+        name.to_ascii_uppercase()
+    } else {
+        name.into_owned()
+    }
 }
 
 /// Sends one POST to `/chat/completions` with a JSON body and returns every
