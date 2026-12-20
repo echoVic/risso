@@ -6,7 +6,10 @@
   the owner in conversation on 2026-12-20. A reviewer read the document as a
   builder would; its four questions are answered in the text. The owner
   approved the written document on 2026-12-20, the list under "Calls made by
-  the author" included
+  the author" included. Amended the same day while planning the pilot: the
+  pilot's case list passed 60 cases and was split in two (blocks 0 and 1, so
+  later blocks moved down by one), and two facts about timeouts and retries
+  were corrected after reading the code
 - Baseline: `main` at `64bcaed3` (v0.6.3)
 - Evidence: counts taken from the baseline with scripts (test attributes per
   directory), a reading of the CI workflows, `.config/nextest.toml`,
@@ -459,25 +462,33 @@ request and follows the recipe above.
 
 | # | Block | Covers |
 |---|---|---|
-| 0 | A task runs to the end (pilot) | the turn loop, the model stream, retries, malformed model output, budgets, exit codes, the verification command |
-| 1 | Tools | read, search, edit, write, `apply_patch`, `bash` and the `task_*` tools, web tools, spilled results |
-| 2 | Permissions and safety | the four modes, approvals, the sandbox on each platform, folder trust, secrets, workspace boundaries |
-| 3 | Stopping | Esc, Ctrl+C, signals, timeouts, stopping a tree of work |
-| 4 | Conversations on disk | save, resume, fork, search, rename, archive, compaction, rewind, files from older versions |
-| 5 | The TUI | composer, transcript, panels, console, review, work location, terminal drawer |
-| 6 | Subagents | sync and async, nesting, steering, stopping, recovery, capacity |
-| 7 | Workflows, Goal, alarms and recurring tasks | |
-| 8 | Extensions | MCP, plugins, skills, hooks, custom tools, project instructions |
-| 9 | Protocols | app-server JSON-RPC, ACP, the JSONL schema in detail |
-| 10 | Memory | |
-| 11 | Computer use | |
-| 12 | Install, update, migrate, packaging | |
-| 13 | Final sweep | unclaimed tests, validators, CI by layer, overrides, in-product fake providers |
+| 0 | A task runs to the end (pilot, `TURN`) | the turn loop, malformed model output, budgets, the blocked status, exit codes, the verification command, the JSONL contract |
+| 1 | Talking to the model service (pilot, `MODEL`) | the stream, retries, provider errors, the request sent to DeepSeek, the responses it sends back |
+| 2 | Tools | read, search, edit, write, `apply_patch`, `bash` and the `task_*` tools, web tools, spilled results |
+| 3 | Permissions and safety | the four modes, approvals, the sandbox on each platform, folder trust, secrets, workspace boundaries |
+| 4 | Stopping | Esc, Ctrl+C, signals, timeouts, stopping a tree of work |
+| 5 | Conversations on disk | save, resume, fork, search, rename, archive, compaction, rewind, files from older versions |
+| 6 | The TUI | composer, transcript, panels, console, review, work location, terminal drawer |
+| 7 | Subagents | sync and async, nesting, steering, stopping, recovery, capacity |
+| 8 | Workflows, Goal, alarms and recurring tasks | |
+| 9 | Extensions | MCP, plugins, skills, hooks, custom tools, project instructions |
+| 10 | Protocols | app-server JSON-RPC, ACP, the JSONL schema in detail |
+| 11 | Memory | |
+| 12 | Computer use | |
+| 13 | Install, update, migrate, packaging | |
+| 14 | Usage and cost | token usage, prices, peak hours and holidays, price refresh, custom prices, per-use fees of DeepSeek's web tools and OCR |
+| 15 | Final sweep | unclaimed tests, validators, CI by layer, overrides, in-product fake providers, product code only tests reach |
+
+Blocks 0 and 1 were one block until its case list was written: it came to
+more than 60 cases, so it was split by the rule above. The pilot does both.
+Block 14 was added when the pilot's case lists were reviewed: no block owned
+the cost estimate, and its tests (`tests/cli_contracts/pricing_contract.rs`)
+sit in the pilot's files. They stay until block 14.
 
 A block larger than 60 cases is split when its list is written. The TUI is
-the likely one.
+the next likely one.
 
-## The pilot: "a task runs to the end"
+## The pilot: "a task runs to the end" and "talking to the model service"
 
 **Scope.** The promise in the README's opening: given a task, Risso reads,
 edits, runs commands, checks the result and keeps going until it is done or
@@ -503,39 +514,50 @@ needs a decision. In the pilot this means:
   cases each, to prove those runners.
 
 What each tool does, permissions, stopping and what is saved on disk belong
-to blocks 1 to 4, not the pilot.
+to blocks 2 to 5, not the pilot.
 
 **Fixed durations in the pilot's code.** None of these can be set by a
 config key or a flag today:
 
-- `crates/orca-provider/src/http_client.rs`: connect timeout 30 s, request
-  timeout 120 s, idle timeout on a stream 300 s, up to 3 HTTP retries with a
-  backoff that starts at 1 s (a `Retry-After` header overrides it);
+- `crates/orca-provider/src/http_client.rs`: connect timeout 30 s, idle
+  timeout on a stream 300 s, up to 3 HTTP retries with a backoff that starts
+  at 1 s (a `Retry-After` header replaces the backoff). The 120 s request
+  timeout applies only to single-attempt requests such as summaries; an
+  ordinary streaming turn has no total timeout unless `--max-wall-time-secs`
+  gives it a deadline;
 - `crates/orca-runtime/src/provider_retry.rs`: up to 5 attempts (2 for a
-  closed stream) with a backoff from 250 ms to 8 s.
+  closed stream) with a backoff from 250 ms to 8 s;
+- `crates/orca-runtime/src/provider_turn.rs`: one turn may send at most 5
+  requests in all, a limit the HTTP retries and the runtime retries share.
 
 So a case such as "one 429, then the run completes" is an E2E case with the
-fake sending a short `Retry-After`, and "a cut stream is retried once" costs
-about 250 ms. Running out of retries and the idle timeout cannot be waited
-out; they are unit subjects with time injected.
+fake sending `Retry-After: 0`, and "a cut stream is retried once" costs about
+250 ms. Running out of retries is an E2E case too: with `Retry-After: 0` the
+five sends take well under a second. The idle timeout and the arithmetic of
+the backoff cannot be waited out; they are unit subjects.
 
-**Old tests in scope (starting list; the plan fixes it).**
-`crates/orca-runtime/src/agent_loop.rs` (20 tests) and `provider_turn.rs`
-(38); in `crates/orca-provider`, `lib.rs` (28), `deepseek_http.rs` (96),
-`http_client.rs` (35) and `streaming.rs` (16); in `tests/cli_contracts`,
-`agent_loop_contract.rs`, `exec_jsonl.rs` (42),
-`exec_jsonl_coalescing_contract.rs`, `exec_tool_requested_contract.rs`,
-`provider_contract.rs`, `pricing_contract.rs` and
-`verification_contract.rs`. That is roughly 300 tests.
-`crates/orca-provider/src/context.rs` and `context_tests.rs` (142 tests)
-are about context management and belong to block 4.
+**Old tests in scope.** Planning read every test in 24 files, 367 in all:
+in `crates/orca-runtime/src`, `agent_loop.rs`, `provider_turn.rs`,
+`provider_retry.rs`, `runtime_turn_loop.rs`, `budget_controller.rs` and
+`budget_soft_landing.rs`; in `crates/orca-core/src`, `budget.rs` and
+`verification.rs`; in `crates/orca-provider`, `lib.rs`, `deepseek_http.rs`,
+`http_client.rs`, `streaming.rs`, `tool_schema.rs`, `key_check.rs`,
+`prompt_cache.rs` and its two files under `tests/`; in `tests/cli_contracts`,
+`agent_loop_contract.rs`, `exec_jsonl.rs`, `exec_jsonl_coalescing_contract.rs`,
+`exec_tool_requested_contract.rs`, `provider_contract.rs`,
+`pricing_contract.rs` and `verification_contract.rs`. Of the 367, 217 test
+behaviour of blocks 0 and 1: 59 stay as the unit subjects the case lists
+name and 158 are deleted. The other 150 sit in the same files but belong to
+later blocks and stay where they are. The plan carries the row-by-row
+inventory and the fate of each test. `crates/orca-provider/src/context.rs` and `context_tests.rs`
+(142 more tests) are about context management and belong to block 5.
 
 **What the pilot delivers.**
 
 1. The harness: the scripted model, the isolated run, the `exec` runner, and
    TUI and protocol runners sufficient for the pilot's cases.
-2. The case list `docs/testing/cases/00-turn.md`, approved by the owner
-   before tests are written.
+2. The case lists `docs/testing/cases/00-turn.md` and `01-model.md`,
+   approved by the owner before tests are written.
 3. The tests in `tests/e2e` and `tests/interface`, and the check that ties
    cases to tests.
 4. The break-it record.
