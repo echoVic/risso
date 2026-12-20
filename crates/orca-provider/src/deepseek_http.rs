@@ -1054,11 +1054,15 @@ async fn request_chat_streaming_with_budget(
                     .iter()
                     .map(|tc| tc.id.clone())
                     .collect();
-                steps.push(ProviderStep::ReplayState(ProviderReplayState {
+                let replay = ProviderStep::ReplayState(ProviderReplayState {
                     provider: "deepseek",
                     reasoning_content: stream_result.reasoning.clone(),
                     tool_call_ids,
-                }));
+                });
+                // The runtime reports only streamed steps as events, so the
+                // replay state streams too, before the response completes.
+                on_step(&replay);
+                steps.push(replay);
             }
             Some(stream_result.reasoning)
         };
@@ -4372,6 +4376,57 @@ done
                     && request.raw_arguments.as_deref()
                         == Some("{\"path\":\"src/main.rs\",\"content\":\"partial")
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_reasoned_tool_call_streams_its_replay_state_once() {
+        let reasoned_call = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"why\"},\"finish_reason\":null}]}\n\n\
+                             data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_reasoned\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"README.md\\\"}\"}}]},\"finish_reason\":null}]}\n\n\
+                             data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+                             data: [DONE]\n\n";
+        let (base_url, _bodies) = spawn_streaming_response_sequence_server(vec![reasoned_call]);
+        let mut conversation = Conversation::new();
+        conversation.add_user("read the file".to_string());
+        let config = ProviderConfig {
+            api_key: Some("test-key".to_string()),
+            base_url: Some(base_url),
+            model: None,
+            reasoning_effort: orca_core::config::ReasoningEffort::default(),
+            tools_override: None,
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let cancel = CancelToken::new();
+        let mut streamed = Vec::new();
+
+        let response = request_chat_streaming(&conversation, &config, &cancel, &mut |step| {
+            streamed.push(step.clone());
+        })
+        .await
+        .expect("a reasoned tool call completes");
+
+        // The runtime reports only streamed steps, so the replay state has to
+        // stream for clients to see it; once, as the response has one.
+        let replays: Vec<&ProviderReplayState> = streamed
+            .iter()
+            .filter_map(|step| match step {
+                ProviderStep::ReplayState(replay) => Some(replay),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(replays.len(), 1, "streamed steps: {streamed:?}");
+        assert_eq!(replays[0].provider, "deepseek");
+        assert_eq!(replays[0].reasoning_content, "why");
+        assert_eq!(replays[0].tool_call_ids, ["call_reasoned"]);
+        assert!(
+            response
+                .steps
+                .iter()
+                .any(|step| matches!(step, ProviderStep::ReplayState(_))),
+            "the response keeps its replay state: {:?}",
+            response.steps
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
