@@ -522,9 +522,11 @@ config key or a flag today:
 - `crates/orca-provider/src/http_client.rs`: connect timeout 30 s, idle
   timeout on a stream 300 s, up to 3 HTTP retries with a backoff that starts
   at 1 s (a `Retry-After` header replaces the backoff). The 120 s request
-  timeout applies only to single-attempt requests such as summaries; an
-  ordinary streaming turn has no total timeout unless `--max-wall-time-secs`
-  gives it a deadline;
+  timeout applied only to single-attempt requests such as summaries, so a
+  streaming turn whose server never sent response headers waited forever
+  unless `--max-wall-time-secs` gave it a deadline. The pilot fixed this
+  (MODEL-U-010): a streamed request now gives up on the headers after 120 s
+  and retries; the whole body still has no total timeout;
 - `crates/orca-runtime/src/provider_retry.rs`: up to 5 attempts (2 for a
   closed stream) with a backoff from 250 ms to 8 s;
 - `crates/orca-runtime/src/provider_turn.rs`: one turn may send at most 5
