@@ -105,6 +105,8 @@ impl ProviderError {
     pub fn is_retryable(&self) -> bool {
         // The runtime discards an incomplete provider attempt before retrying,
         // so a stream that closes before its terminal marker is replay-safe.
+        // An empty reply is not here: the provider has already asked once more
+        // with a recovery instruction, and a second empty reply ends the turn.
         matches!(
             self.kind,
             ProviderErrorKind::Transport
@@ -112,7 +114,6 @@ impl ProviderError {
                 | ProviderErrorKind::StreamClosed
                 | ProviderErrorKind::Server
                 | ProviderErrorKind::RateLimit
-                | ProviderErrorKind::EmptyResponse
         )
     }
 }

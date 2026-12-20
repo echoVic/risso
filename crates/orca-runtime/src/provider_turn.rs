@@ -2811,8 +2811,11 @@ mod tests {
                     bytes.extend_from_slice(&chunk[..n]);
                 }
                 server_sends.fetch_add(1, Ordering::SeqCst);
-                // A completed empty response bills usage; each logical attempt performs one recovery send.
-                let body = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":3,\"prompt_cache_hit_tokens\":7}}\n\ndata: [DONE]\n\n";
+                // DeepSeek's error chunk bills usage and ends the stream with nothing shown, so
+                // each logical attempt performs one recovery send: the provider resends once by
+                // itself, and the runtime retries the error that the second send reports. (An
+                // empty reply would not do: the runtime does not retry that error again.)
+                let body = "data: {\"error\":{\"type\":\"api_error\",\"message\":\"overloaded\"},\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":3,\"prompt_cache_hit_tokens\":7}}\n\n";
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()

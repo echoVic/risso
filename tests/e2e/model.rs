@@ -457,16 +457,7 @@ fn model_e_012_streams_that_keep_breaking_fail() {
     model.finish();
 }
 
-// Written as the case says, and ignored until the owner decides between the
-// case and the product. The case: an empty reply is asked about once more and
-// then the run fails, so two requests. The product: five. The provider asks
-// once more inside each attempt, and the runtime retries the "no content" error
-// like any transient one (`ProviderErrorKind::EmptyResponse` is retryable in
-// `orca-core`, and `provider_retry.rs` allows it the turn's attempts), so the
-// run ends only when the turn's five sends are used up, with every one of them
-// billed. Replace the reason with `blocked: #N` once an issue exists.
 #[test]
-#[ignore = "blocked: the product retries an empty reply until the turn's five sends are used; the case ends the run after one re-ask"]
 fn model_e_013_two_empty_replies_fail_and_both_are_billed() {
     let env = TestEnv::new();
     // No text, no call, finish `stop`, and the usage DeepSeek bills for it.

@@ -97,7 +97,6 @@ mod tests {
             ProviderErrorKind::Timeout,
             ProviderErrorKind::Server,
             ProviderErrorKind::RateLimit,
-            ProviderErrorKind::EmptyResponse,
         ] {
             let error = ProviderError::new(kind, "transient");
             assert!(matches!(
@@ -122,6 +121,18 @@ mod tests {
                 ProviderRetryDecision::Stop
             );
         }
+    }
+
+    #[test]
+    fn an_empty_reply_is_not_retried_after_the_providers_own_re_ask() {
+        // The provider asks once more with a recovery instruction before it
+        // reports an empty reply; retrying that error as well would send up to
+        // five billed requests for one answer.
+        let policy = ProviderRetryPolicy::default();
+        let error = ProviderError::new(ProviderErrorKind::EmptyResponse, "empty");
+
+        assert!(!error.is_retryable());
+        assert_eq!(policy.decide(&error, 1), ProviderRetryDecision::Stop);
     }
 
     #[test]
