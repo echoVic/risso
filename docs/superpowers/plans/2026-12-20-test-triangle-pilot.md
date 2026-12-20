@@ -483,7 +483,7 @@ With the recommended answer to Task 1. For the alternative, drop this task and w
 
 **Files:**
 - Modify: `crates/orca-provider/src/http_client.rs` (the streaming send loop near line 1065, where `request.timeout_mut()` is set from the budget and the send runs in `tokio::select!`)
-- Modify: `docs/testing/cases/01-model.md` (remove MODEL-E-021, add MODEL-U-010), `docs/harness-contract.md` ("Timeout"), `docs/releases/unreleased.md`
+- Modify: `docs/harness-contract.md` ("Timeout"), `docs/releases/unreleased.md`. Task 1 already removed MODEL-E-021 from `docs/testing/cases/01-model.md` and added MODEL-U-010.
 
 **Interfaces:**
 - Produces: a header limit passed as a parameter down to the send, `REQUEST_TIMEOUT_SECS` (120 s) in production. When it passes before the response headers arrive, the attempt fails as a retryable timeout (`ProviderErrorKind::Timeout`). The body's own idle limit (300 s) is unchanged.
@@ -492,7 +492,7 @@ With the recommended answer to Task 1. For the alternative, drop this task and w
 - [ ] **Step 2:** Run `cargo nextest run -p orca-provider --lib --locked --retries 0 -E 'test(=http_client::tests::streaming_send_gives_up_waiting_for_headers)'`. Expected: FAIL (the send never returns before the guard).
 - [ ] **Step 3:** Implement the limit around the header phase only.
 - [ ] **Step 4:** Run the test, then `cargo nextest run -p orca-provider --lib --locked --retries 0` and the MODEL E2E cases. Expected: pass.
-- [ ] **Step 5:** Update the case list (MODEL-U-010: 等响应头的时限; covers: 服务接受连接但不返回响应头时，120 秒后按可重试的超时处理；测试里注入 50 毫秒; reason: 120 秒没法在 E2E 里等), the contract and the release notes. Commit: `fix(provider): stop waiting for response headers after 120 s`.
+- [ ] **Step 5:** Check that `01-model.md` has MODEL-U-010 once and no MODEL-E-021 (Task 1 made that edit). Update the contract and the release notes. Commit: `fix(provider): stop waiting for response headers after 120 s`.
 
 ---
 
