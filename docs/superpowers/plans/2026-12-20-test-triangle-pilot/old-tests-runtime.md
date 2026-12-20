@@ -84,7 +84,7 @@ Image routing and steer input have no owning block (`?`).
 | provider_turn.rs | provider_response_result_step_folds_success_return_and_continue | Internal: maps success, cancel and continue outcomes to loop results. | 0 | X |
 | provider_turn.rs | provider_response_result_step_folds_blocked_turn_with_blocker | A blocked turn's result carries the blocker in its typed terminal. | 0 | I |
 | provider_turn.rs | a_successful_request_anchors_the_next_measurement | A reply's reported prompt tokens anchor the next context estimate; a reply without usage clears the anchor. | 4 | U |
-| provider_retry.rs | transient_errors_retry_until_attempt_budget_is_exhausted_bits_spec_ut | Transport, timeout, 5xx, 429 and empty-response errors are retried until 5 attempts. | 0 | U |
+| provider_retry.rs | transient_errors_retry_until_attempt_budget_is_exhausted_bits_spec_ut | Transport, timeout, 5xx and 429 errors are retried until 5 attempts (empty-response errors were too, until ruling R23 of the pilot). | 0 | U |
 | provider_retry.rs | permanent_or_unsafe_errors_do_not_retry_bits_spec_ut | Malformed-response, context-exceeded, cancelled and other errors are never retried. | 0 | U |
 | provider_retry.rs | truncated_streams_retry_once_but_do_not_loop_indefinitely | A closed stream is retried once (2 attempts), then stops. | 0 | U |
 | provider_retry.rs | shared_retry_nested_runtime_and_http_bound_actual_sends | Against a server that always answers 503 with `Retry-After: 0`, one logical request makes exactly 5 HTTP sends (runtime and HTTP retries do not multiply). | 0 | I |
