@@ -926,6 +926,7 @@ async fn request_chat_streaming_with_budget(
                 pending_recovery
                     .clone()
                     .map(|error| error.into_provider_error().0),
+                crate::http_client::response_header_timeout(),
                 |retry| on_step(&ProviderStep::Retry(retry)),
             )
             .await
