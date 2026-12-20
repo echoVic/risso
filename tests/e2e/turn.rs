@@ -2,15 +2,23 @@
 //! `docs/testing/cases/00-turn.md`.
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::MAIN_SEPARATOR_STR;
+use std::process::Stdio;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 use crate::risso::{ExecRun, TestEnv, platform_command};
 use crate::scripted_model::{Reply, Request, ScriptedModel, Stream, answer, calls};
+use crate::server_test_client::ServerTestClient;
 
 /// The arguments of a `read_file` call on the workspace's `README.md`.
 const READ_README: &str = r#"{"path": "README.md"}"#;
+
+/// How long a server test waits for an event: as long as the harness lets a
+/// `risso exec` run take.
+const SERVER_EVENT_LIMIT: Duration = Duration::from_secs(60);
 
 /// A tool call the way DeepSeek writes one into a reply's text when it fails
 /// to send a real one. The bars are U+FF5C, as DeepSeek writes them.
@@ -703,10 +711,8 @@ fn turn_e_022_a_config_turn_budget_stops_the_run() {
 #[test]
 fn turn_e_023_a_budget_stop_skips_the_verifier() {
     let env = TestEnv::new();
-    let verifier = platform_command(
-        "touch verifier-ran",
-        "New-Item -ItemType File verifier-ran | Out-Null",
-    );
+    let verifier = touch_verifier();
+    // The answer is the control run's.
     let model = ScriptedModel::start([calls(&[("c1", "read_file", READ_README)]), answer("done")]);
 
     let stopped = env
@@ -717,12 +723,392 @@ fn turn_e_023_a_budget_stop_skips_the_verifier() {
         .run();
 
     expect_budget_stop(&stopped, "turn_budget", "max_turns", 1);
-    let verification: Vec<&str> = stopped
-        .events
+    assert_verifier_skipped(&env, &stopped);
+    assert_verifier_works(&env, &model, &verifier);
+    let requests = model.finish();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+}
+
+#[test]
+fn turn_e_024_a_blocker_ends_the_run_with_its_question() {
+    let env = TestEnv::new();
+    let verifier = touch_verifier();
+    let blocker = json!({
+        "kind": "user_decision",
+        "summary": "Two deploy tokens are configured and either could be the right one.",
+        "question": "Which token?",
+    });
+    // The answer is the control run's.
+    let model = ScriptedModel::start([
+        calls(&[("b1", "report_blocker", &blocker.to_string())]),
+        answer("done"),
+    ]);
+
+    let blocked = env
+        .exec(&model)
+        .arg("--verifier")
+        .arg(&verifier)
+        .prompt("Deploy the site.")
+        .run();
+
+    blocked.expect(5, "blocked");
+    let reported = &blocked.completed()["terminal"]["blocked"]["blocker"];
+    for field in ["kind", "summary", "question"] {
+        assert_eq!(
+            reported[field], blocker[field],
+            "the {field} of the blocker the run reports: {reported:#}"
+        );
+    }
+    assert_verifier_skipped(&env, &blocked);
+    assert_verifier_works(&env, &model, &verifier);
+    model.finish();
+}
+
+#[test]
+fn turn_e_025_an_invalid_blocker_report_is_not_a_blocker() {
+    let env = TestEnv::new();
+    // One character over the limit, and otherwise a valid report.
+    let blocker = json!({
+        "kind": "user_decision",
+        "summary": "Two deploy tokens are configured.",
+        "question": "x".repeat(1001),
+    })
+    .to_string();
+    let model =
+        ScriptedModel::start([calls(&[("b1", "report_blocker", &blocker)]), answer("done")]);
+
+    let run = env.exec(&model).prompt("Deploy the site.").run();
+
+    run.expect(0, "success");
+    assert_eq!(completed_calls(&run), [("b1", "failed")]);
+    let completed = run.events_of("tool.call.completed");
+    let error = completed[0]["payload"]["error"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        names_question_limit(error),
+        "the call's error does not name the question's limit of 1000 characters: {:#}",
+        completed[0]["payload"]
+    );
+    let requests = model.finish();
+    let told = tool_result(&requests[1], "b1");
+    assert!(
+        names_question_limit(told),
+        "the model was not told the question's limit of 1000 characters: {told:?}"
+    );
+}
+
+#[test]
+fn turn_e_026_server_mode_refuses_the_blocker_tool() {
+    let env = TestEnv::new();
+    let blocker = json!({
+        "kind": "user_decision",
+        "summary": "Two deploy tokens are configured.",
+        "question": "Which token?",
+    })
+    .to_string();
+    let model = ScriptedModel::start([calls(&[("b1", "report_blocker", &blocker)]), answer("ok")]);
+    let mut server = start_server(&env, &model);
+
+    let events = submit(&mut server, "Deploy the site.");
+
+    stop_server(server);
+    let completed = events.last().expect("submit returns turn_completed last");
+    assert_eq!(
+        completed["status"], "success",
+        "the turn did not go on to its end: {completed}"
+    );
+    assert_eq!(
+        server_tool_completions(&events),
+        [("report_blocker", "failed")]
+    );
+    let requests = model.finish();
+    let told = tool_result(&requests[1], "b1");
+    assert!(
+        told.contains("only available in headless risso exec runs"),
+        "the model was not told the tool works only in risso exec: {told:?}"
+    );
+}
+
+#[test]
+fn turn_e_027_a_passing_verifier_keeps_success() {
+    let env = TestEnv::new();
+    // The shell builds `verified-ok`, so the text exists only in the
+    // verifier's output: an error that quotes the command cannot hold it.
+    let verifier = platform_command(
+        "printf '%s-%s' verified ok",
+        "Write-Output ('verified' + '-ok')",
+    );
+    assert!(
+        !verifier.contains("verified-ok"),
+        "the verifier must not hold the text it is checked for: {verifier}"
+    );
+    let model = ScriptedModel::start([answer("done")]);
+
+    let run = env
+        .exec(&model)
+        .arg("--verifier")
+        .arg(&verifier)
+        .prompt("Say done.")
+        .run();
+
+    run.expect(0, "success");
+    assert_eq!(
+        verification_events(&run),
+        ["verification.started", "verification.completed"],
+        "the run reports the verification's start, then its result"
+    );
+    let result = &run.events_of("verification.completed")[0]["payload"];
+    assert_eq!(result["success"], true, "{result:#}");
+    assert!(
+        result["stdout"]
+            .as_str()
+            .is_some_and(|stdout| stdout.contains("verified-ok")),
+        "the verifier's output is not in its result: {result:#}"
+    );
+    model.finish();
+}
+
+#[test]
+fn turn_e_028_a_failing_verifier_fails_verification() {
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([answer("done")]);
+
+    let run = env
+        .exec(&model)
+        .arg("--verifier")
+        .arg(platform_command("exit 7", "exit 7"))
+        .prompt("Say done.")
+        .run();
+
+    run.expect(2, "verification_failed");
+    let results = run.events_of("verification.completed");
+    assert_eq!(results.len(), 1, "{results:#?}");
+    assert_eq!(
+        results[0]["payload"]["exit_code"], 7,
+        "{:#}",
+        results[0]["payload"]
+    );
+    model.finish();
+}
+
+#[test]
+fn turn_e_029_reports_whether_the_run_wrote_files() {
+    let env = TestEnv::new();
+    let write = json!({ "path": "out.txt", "content": "written" }).to_string();
+    let shell = json!({
+        "command": platform_command(
+            "touch shell-wrote",
+            "New-Item -ItemType File shell-wrote | Out-Null",
+        )
+    })
+    .to_string();
+    let model = ScriptedModel::start([
+        calls(&[("c1", "read_file", READ_README)]),
+        answer("done"),
+        calls(&[("c1", "write_file", &write)]),
+        answer("done"),
+        calls(&[("c1", "bash", &shell)]),
+        answer("done"),
+    ]);
+
+    let runs = [
+        (
+            "the read-only run",
+            env.exec(&model).prompt("Read README.md.").run(),
+            false,
+        ),
+        (
+            "the run that called write_file",
+            env.exec(&model).prompt("Write out.txt.").run(),
+            true,
+        ),
+        (
+            "the run whose shell command wrote a file",
+            env.exec(&model)
+                .prompt("Create shell-wrote with a command.")
+                .run(),
+            false,
+        ),
+    ];
+
+    for (what, run, wrote) in &runs {
+        run.expect(0, "success");
+        assert_eq!(completed_calls(run), [("c1", "completed")], "{what}");
+        assert_eq!(
+            run.completed()["writes_applied"],
+            *wrote,
+            "{what}: session.completed {:#}",
+            run.completed()
+        );
+    }
+    // Both files were written, so neither `false` above is for a write that
+    // never happened.
+    assert_eq!(env.read("out.txt"), "written");
+    assert!(
+        env.exists("shell-wrote"),
+        "the shell command did not create shell-wrote"
+    );
+    model.finish();
+}
+
+#[test]
+fn turn_e_033_server_mode_runs_a_tool_task() {
+    let env = TestEnv::new();
+    env.write("README.md", "alpha-sentinel");
+    let model = ScriptedModel::start([
+        calls(&[("c1", "read_file", READ_README)]),
+        answer("server-done"),
+    ]);
+    let mut server = start_server(&env, &model);
+
+    let events = submit(&mut server, "What does README.md say?");
+
+    stop_server(server);
+    // Everything `submit` returns arrived before turn_completed, the last.
+    let names: Vec<&str> = events
+        .iter()
+        .map(|event| event["event"].as_str().unwrap_or("<no event>"))
+        .collect();
+    let started = names.iter().position(|name| *name == "turn_started");
+    let first_delta = names.iter().position(|name| *name == "message_delta");
+    assert!(
+        matches!((started, first_delta), (Some(started), Some(delta)) if started < delta),
+        "no turn_started before the first message_delta; the events are {names:?}"
+    );
+    let text: String = events
+        .iter()
+        .filter(|event| event["event"] == "message_delta")
+        .filter_map(|event| event["text"].as_str())
+        .collect();
+    assert!(
+        text.contains("server-done"),
+        "the message_delta texts {text:?} do not hold the answer; the events are {names:?}"
+    );
+    let completed = events.last().expect("submit returns turn_completed last");
+    assert_eq!(completed["status"], "success", "{completed}");
+    assert_eq!(
+        server_tool_completions(&events),
+        [("read_file", "completed")]
+    );
+    let requests = model.finish();
+    let result = tool_result(&requests[1], "c1");
+    assert!(
+        result.contains("alpha-sentinel"),
+        "the file's content did not reach the model: {result:?}"
+    );
+}
+
+#[test]
+fn turn_e_034_server_mode_reports_a_model_error() {
+    let env = TestEnv::new();
+    // What DeepSeek sends for a key it does not accept.
+    let rejected = Reply::status(401).body(
+        r#"{"error":{"message":"Authentication Fails, Your api key: ****-key is invalid","type":"authentication_error","param":null,"code":"invalid_request_error"}}"#,
+    );
+    let model = ScriptedModel::start([rejected.into()]);
+    let mut server = start_server(&env, &model);
+
+    let events = submit(&mut server, "Say hello.");
+
+    stop_server(server);
+    let completed = events.last().expect("submit returns turn_completed last");
+    assert_eq!(completed["status"], "failed", "{completed}");
+    // Everything `submit` returns arrived before turn_completed.
+    let errors: Vec<&str> = events
+        .iter()
+        .filter(|event| event["event"] == "error")
+        .map(|event| event["message"].as_str().unwrap_or("<no message>"))
+        .collect();
+    assert!(
+        errors.iter().any(|message| message.contains("401")),
+        "no error event before turn_completed names the model's status 401; the errors are \
+         {errors:?}"
+    );
+    model.finish();
+}
+
+/// `risso --mode server --base-url <model>` in the workspace, with stdin,
+/// stdout and stderr piped. It lives here rather than in `risso.rs`, so the
+/// `interface` binary does not need the server client.
+fn start_server(env: &TestEnv, model: &ScriptedModel) -> ServerTestClient {
+    let mut command = env.command();
+    command
+        .args(["--mode", "server", "--base-url"])
+        .arg(model.url())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut server = ServerTestClient::spawn(command, None)
+        .unwrap_or_else(|error| panic!("start risso --mode server: {error}"));
+    server.set_event_timeout(SERVER_EVENT_LIMIT);
+    server
+}
+
+/// Submits `prompt` as request `1`, `{"id":1,"op":"submit","prompt":…}`, and
+/// returns request 1's events up to its `turn_completed`, which is the last.
+fn submit(server: &mut ServerTestClient, prompt: &str) -> Vec<Value> {
+    let line = json!({ "id": 1, "op": "submit", "prompt": prompt });
+    writeln!(server.stdin_mut(), "{line}").expect("write the submit line to the server");
+    server
+        .drain_events_until("request 1's turn_completed", |event| {
+            event["id"] == 1 && event["event"] == "turn_completed"
+        })
+        .into_iter()
+        .filter(|event| event["id"] == 1)
+        .collect()
+}
+
+/// Closes the server's stdin, which ends server mode, and asserts that it
+/// exits with code 0.
+fn stop_server(server: ServerTestClient) {
+    let output = server
+        .wait_with_output()
+        .unwrap_or_else(|error| panic!("the server did not stop once its stdin closed: {error}"));
+    assert!(
+        output.status.success(),
+        "the server exited with {} once its stdin closed\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The tool and the status of every `tool_completed` event, in order.
+fn server_tool_completions(events: &[Value]) -> Vec<(&str, &str)> {
+    events
+        .iter()
+        .filter(|event| event["event"] == "tool_completed")
+        .map(|event| {
+            (
+                event["tool"].as_str().unwrap_or("<no tool>"),
+                event["status"].as_str().unwrap_or("<no status>"),
+            )
+        })
+        .collect()
+}
+
+/// A verifier that creates `verifier-ran` in the workspace, so a run that
+/// started it leaves the file behind.
+fn touch_verifier() -> String {
+    platform_command(
+        "touch verifier-ran",
+        "New-Item -ItemType File verifier-ran | Out-Null",
+    )
+}
+
+/// The types of the run's `verification.*` events, in order.
+fn verification_events(run: &ExecRun) -> Vec<&str> {
+    run.events
         .iter()
         .filter_map(|event| event["type"].as_str())
         .filter(|kind| kind.starts_with("verification."))
-        .collect();
+        .collect()
+}
+
+/// Asserts that `run` did not start the `touch_verifier`: it reported no
+/// verification, and `verifier-ran` does not exist.
+fn assert_verifier_skipped(env: &TestEnv, run: &ExecRun) {
+    let verification = verification_events(run);
     assert!(
         verification.is_empty(),
         "the run reported a verification: {verification:?}"
@@ -731,12 +1117,15 @@ fn turn_e_023_a_budget_stop_skips_the_verifier() {
         !env.exists("verifier-ran"),
         "the verifier ran: verifier-ran exists"
     );
+}
 
-    // The control: the same verifier does run when a run ends normally.
-    // Without it, the two checks above would also pass where the command does
-    // not work.
+/// The control for `assert_verifier_skipped`: the same verifier does run, and
+/// creates its file, when a run ends normally. Without it, a missing file
+/// would also pass where the command does not work. The model's next reply
+/// must be an answer.
+fn assert_verifier_works(env: &TestEnv, model: &ScriptedModel, verifier: &str) {
     let normal = env
-        .exec(&model)
+        .exec(model)
         .arg("--verifier")
         .arg(verifier)
         .prompt("Say done.")
@@ -752,8 +1141,12 @@ fn turn_e_023_a_budget_stop_skips_the_verifier() {
         env.exists("verifier-ran"),
         "the control run's verifier did not create verifier-ran: the command does not work here"
     );
-    let requests = model.finish();
-    assert_eq!(requests.len(), 2, "{requests:#?}");
+}
+
+/// Whether an error names the question as what broke `report_blocker`'s
+/// limit of 1000 characters.
+fn names_question_limit(error: &str) -> bool {
+    error.to_lowercase().contains("question") && error.contains("1000")
 }
 
 /// The content of the `tool` message that answers call `id`, if the request
