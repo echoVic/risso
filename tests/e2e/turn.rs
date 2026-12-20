@@ -54,8 +54,16 @@ fn turn_e_002_the_model_reads_a_file_and_answers() {
 fn turn_e_003_one_reply_writes_a_file_and_runs_a_command() {
     let env = TestEnv::new();
     let write = json!({ "path": "out.txt", "content": "written" }).to_string();
-    let command =
-        json!({ "command": platform_command("printf ran-ok", "Write-Output ran-ok") }).to_string();
+    // The shell builds `ran-ok`, so the text exists only in the command's
+    // output: a refusal or an error that quotes the command cannot hold it.
+    let command = json!({
+        "command": platform_command("printf '%s-%s' ran ok", "Write-Output ('ran' + '-ok')")
+    })
+    .to_string();
+    assert!(
+        !command.contains("ran-ok"),
+        "the command must not hold the text it is checked for: {command}"
+    );
     let model = ScriptedModel::start([
         calls(&[("c1", "write_file", &write), ("c2", "bash", &command)]),
         answer("done"),
@@ -270,37 +278,62 @@ fn turn_e_009_an_empty_or_blank_prompt_is_refused() {
 #[cfg(unix)]
 #[test]
 fn turn_e_010_a_piped_prompt_is_not_in_any_command_line() {
-    const SECRET: &str = "secret-prompt-7f3a";
+    // Unique to this run: a fixed text would also be in the case list and the
+    // plan, so any other process on the machine that carries those documents
+    // in its command line would fail the test and blame the product. It is
+    // built from the process id and the time, not the port: the run's own
+    // `--base-url` has the port, and a secret with it would match that line.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is after 1970")
+        .as_nanos();
+    let prompt = format!("piped-prompt-{}-{nanos}", std::process::id());
     let env = TestEnv::new();
-    let list = json!({ "command": "ps -eo args > procs.txt" }).to_string();
+    // `-ww` keeps `ps` from cutting a line at the width of a terminal, which
+    // an exported COLUMNS would set.
+    let list = json!({ "command": "ps -ww -eo args > procs.txt" }).to_string();
     let model = ScriptedModel::start([calls(&[("c1", "bash", &list)]), answer("done")]);
     // How `ps` shows the run's own process: the harness starts it with this.
     let own_command_line = format!("--base-url {}", model.url());
 
-    let run = env.exec(&model).stdin(SECRET).run();
+    let run = env.exec(&model).stdin(prompt.as_str()).run();
 
     run.expect(0, "success");
     // Bytes, not `TestEnv::read`: another process on the machine may have
     // arguments that are not UTF-8.
-    let listing = std::fs::read(env.workspace().join("procs.txt")).expect("read procs.txt");
+    let listing = std::fs::read(env.workspace().join("procs.txt")).unwrap_or_else(|error| {
+        panic!(
+            "read procs.txt: {error}\nthe shell's result for c1: {}",
+            shell_result(&model)
+        )
+    });
     let listing = String::from_utf8_lossy(&listing);
     // The listing must hold the command line of the run's own process, whose
     // arguments are the ones a prompt could leak into; a short or cut listing
     // would pass the next check for nothing.
     assert!(
         listing.contains(&own_command_line),
-        "ps did not list the run's own command line ({own_command_line}); it listed {} lines",
-        listing.lines().count()
+        "ps did not list the run's own command line ({own_command_line}); it wrote {} lines\n\
+         the shell's result for c1: {}",
+        listing.lines().count(),
+        shell_result(&model)
     );
+    let leaked: Vec<String> = listing
+        .lines()
+        .filter(|line| line.contains(&prompt))
+        .map(shorten)
+        .collect();
     assert!(
-        !listing.contains(SECRET),
-        "the piped prompt is in the command line of a process"
+        leaked.is_empty(),
+        "the piped prompt is in the command line of {} process(es):\n{}",
+        leaked.len(),
+        leaked.join("\n")
     );
     let requests = model.finish();
     assert_eq!(requests.len(), 2, "{requests:#?}");
     assert_eq!(
         last_user_message(&requests[0]),
-        SECRET,
+        prompt,
         "the model got the piped prompt"
     );
 }
@@ -354,22 +387,49 @@ fn turn_e_011_cwd_accepts_relative_dotdot_and_trailing_separator_paths() {
     assert_eq!(requests.len(), 2 * spellings.len(), "{requests:#?}");
 }
 
-/// The content of the `tool` message that answers call `id`. Panics when the
-/// request has none.
-fn tool_result<'a>(request: &'a Request, id: &str) -> &'a str {
-    let messages = messages(request);
-    messages
+/// The content of the `tool` message that answers call `id`, if the request
+/// has one.
+fn find_tool_result<'a>(request: &'a Request, id: &str) -> Option<&'a str> {
+    messages(request)
         .iter()
         .find(|message| message["role"] == "tool" && message["tool_call_id"] == id)
         .and_then(|message| message["content"].as_str())
-        .unwrap_or_else(|| {
-            let answered: Vec<&str> = messages
-                .iter()
-                .filter(|message| message["role"] == "tool")
-                .filter_map(|message| message["tool_call_id"].as_str())
-                .collect();
-            panic!("no tool message for call {id:?}; the request answers {answered:?}")
-        })
+}
+
+/// The content of the `tool` message that answers call `id`. Panics when the
+/// request has none.
+fn tool_result<'a>(request: &'a Request, id: &str) -> &'a str {
+    find_tool_result(request, id).unwrap_or_else(|| {
+        let answered: Vec<&str> = messages(request)
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .filter_map(|message| message["tool_call_id"].as_str())
+            .collect();
+        panic!("no tool message for call {id:?}; the request answers {answered:?}")
+    })
+}
+
+/// What the model's second request says the shell returned for call `c1`, for
+/// a failure message: where an error of the shell shows. Says so when the
+/// model got no second request or it has no such message.
+#[cfg(unix)]
+fn shell_result(model: &ScriptedModel) -> String {
+    let requests = model.requests();
+    match requests.get(1) {
+        None => format!("(no second request; the model got {})", requests.len()),
+        Some(request) => find_tool_result(request, "c1")
+            .map_or_else(|| "(the second request has none)".to_owned(), str::to_owned),
+    }
+}
+
+/// A line cut to a readable length, for a failure message.
+#[cfg(unix)]
+fn shorten(line: &str) -> String {
+    const LIMIT: usize = 400;
+    match line.char_indices().nth(LIMIT) {
+        Some((cut, _)) => format!("{}…", &line[..cut]),
+        None => line.to_owned(),
+    }
 }
 
 /// The text of the last `user` message. Panics when the request has none.
