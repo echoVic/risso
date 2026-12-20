@@ -469,6 +469,14 @@ impl ExecRun {
             .collect()
     }
 
+    /// The payload of every `provider.retry` event, in order.
+    pub fn retries(&self) -> Vec<&Value> {
+        self.events_of("provider.retry")
+            .into_iter()
+            .map(|event| &event["payload"])
+            .collect()
+    }
+
     fn joined_text(&self, kind: &str) -> String {
         self.events_of(kind)
             .into_iter()

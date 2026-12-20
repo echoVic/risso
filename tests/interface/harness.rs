@@ -472,6 +472,26 @@ fn harness_error_messages_lists_the_error_events_in_order() {
 }
 
 #[test]
+fn harness_retries_lists_the_retry_payloads_in_order() {
+    let mut run = failed_run();
+    assert!(run.retries().is_empty(), "{:?}", run.retries());
+
+    // Only `provider.retry` events count, each as its payload, in order.
+    run.events.splice(
+        1..1,
+        [
+            event("provider.retry", json!({"attempt": 1})),
+            event("error", json!({"message": "not a retry"})),
+            event("provider.retry", json!({"attempt": 2})),
+        ],
+    );
+    assert_eq!(
+        run.retries(),
+        [&json!({"attempt": 1}), &json!({"attempt": 2})]
+    );
+}
+
+#[test]
 fn harness_jsonl_lines_must_be_event_objects() {
     let first = r#"{"type":"session.started","payload":{}}"#;
     let last = r#"{"type":"session.completed","payload":{"status":"success"}}"#;

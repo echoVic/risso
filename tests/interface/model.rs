@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use crate::inspect::messages;
-use crate::risso::{Exec, ExecRun, TEST_KEY, TestEnv};
+use crate::risso::{Exec, TEST_KEY, TestEnv};
 use crate::scripted_model::{Reply, Request, ScriptedModel, Stream, answer, calls};
 use crate::turn::READ_README;
 
@@ -64,24 +64,27 @@ fn model_i_002_reasoning_effort_low_from_config_or_environment() {
     let model = ScriptedModel::start((0..3).map(|_| answer("done")));
 
     env.write_user_config("reasoning_effort = \"low\"\n");
-    let config = env.exec(&model).prompt("Say done.").run();
+    env.exec(&model)
+        .prompt("Say done.")
+        .run()
+        .expect(0, "success");
     // Each later run has only the sources it names, so the config's `low`
     // cannot stand in for the variable's.
     env.write_user_config("");
-    let deepseek = env
-        .exec(&model)
+    env.exec(&model)
         .env("DEEPSEEK_REASONING_EFFORT", "low")
         .prompt("Say done.")
-        .run();
+        .run()
+        .expect(0, "success");
     // Set in three places at once, two of them `high`: only Risso's own
     // variable can make the request `low`.
     env.write_user_config("reasoning_effort = \"high\"\n");
-    let risso = env
-        .exec(&model)
+    env.exec(&model)
         .env("RISSO_REASONING_EFFORT", "low")
         .env("DEEPSEEK_REASONING_EFFORT", "high")
         .prompt("Say done.")
-        .run();
+        .run()
+        .expect(0, "success");
 
     let requests = model.finish();
     assert_eq!(requests.len(), 3, "{:?}", paths(&requests));
@@ -90,12 +93,7 @@ fn model_i_002_reasoning_effort_low_from_config_or_environment() {
         "DEEPSEEK_REASONING_EFFORT",
         "RISSO_REASONING_EFFORT over DEEPSEEK_REASONING_EFFORT and the user config",
     ];
-    for ((run, request), source) in [&config, &deepseek, &risso]
-        .into_iter()
-        .zip(&requests)
-        .zip(sources)
-    {
-        run.expect(0, "success");
+    for (request, source) in requests.iter().zip(sources) {
         let body = request.json();
         assert_eq!(
             body["reasoning_effort"], "low",
@@ -135,8 +133,8 @@ fn model_i_003_tool_turn_reasoning_is_sent_back() {
     let requests = model.finish();
     assert_eq!(requests.len(), 3, "{:?}", paths(&requests));
 
-    // Request 2: the reasoning goes back with the call it came with, and the
-    // tool result answers that call.
+    // Request 2: the reasoning goes back with the call it came with, both
+    // unchanged, and the tool result answers that call.
     let second = messages(&requests[1]);
     let replies = assistant_messages(second);
     assert_eq!(
@@ -144,12 +142,7 @@ fn model_i_003_tool_turn_reasoning_is_sent_back() {
         1,
         "request 2's assistant messages: {replies:#?}"
     );
-    assert_eq!(
-        call_ids(replies[0]),
-        ["c1"],
-        "request 2's assistant message: {:#}",
-        replies[0]
-    );
+    assert_call_sent_back(replies[0], "c1", "request 2's assistant message");
     assert_eq!(
         replies[0]["reasoning_content"], "why-1",
         "request 2's assistant message carries the reasoning of its reply: {:#}",
@@ -175,11 +168,7 @@ fn model_i_003_tool_turn_reasoning_is_sent_back() {
         "request 3's assistant messages: {replies:#?}"
     );
     let unreasoned = replies[1];
-    assert_eq!(
-        call_ids(unreasoned),
-        ["c2"],
-        "request 3's second assistant message: {unreasoned:#}"
-    );
+    assert_call_sent_back(unreasoned, "c2", "request 3's second assistant message");
     assert!(
         unreasoned
             .as_object()
@@ -213,17 +202,40 @@ fn model_i_004_requests_share_a_stable_prefix() {
         messages(&requests[0])
     );
     let offered = tools(&requests[0]);
+    // DeepSeek's prefix cache matches bytes, and parsed JSON compares objects
+    // as maps whatever their key order, so the texts are compared as well.
+    // Parsing keeps the wire's key order only where serde_json preserves it,
+    // as in this build.
+    assert_eq!(
+        serde_json::from_str::<Value>(r#"{"b":0,"a":0}"#)
+            .expect("the probe is JSON")
+            .to_string(),
+        r#"{"b":0,"a":0}"#,
+        "serde_json sorts object keys in this build, so comparing texts would miss key order"
+    );
+    let system_text = text(system);
+    let offered_text = text(offered);
     for (index, request) in requests.iter().enumerate().skip(1) {
         let number = index + 1;
+        let leading = leading_system(messages(request));
         assert!(
-            leading_system(messages(request)) == system,
-            "request {number}'s system messages differ from request 1's: {:#?}",
-            leading_system(messages(request))
+            leading == system,
+            "request {number}'s system messages differ from request 1's: {leading:#?}"
+        );
+        assert!(
+            text(leading) == system_text,
+            "request {number}'s system messages are written differently from request 1's, \
+             key order included"
         );
         assert!(
             tools(request) == offered,
             "request {number}'s tools differ from request 1's: {:?}",
             tool_names(request)
+        );
+        assert!(
+            text(tools(request)) == offered_text,
+            "request {number}'s tools are written differently from request 1's, key order \
+             included"
         );
     }
     let names = tool_names(&requests[0]);
@@ -432,10 +444,12 @@ fn model_i_008_a_retry_is_announced_before_the_wait() {
 
 #[test]
 fn model_i_009_retry_after_is_honoured() {
-    const ASKED: Duration = Duration::from_secs(1);
+    // Two seconds, beyond the default first backoff of up to 1.1 s, so a run
+    // that ignored the header could not pass by its own wait (ruling R29).
+    const ASKED: Duration = Duration::from_secs(2);
     let env = TestEnv::new();
     let model = ScriptedModel::start([
-        Reply::status(429).header("Retry-After", "1").into(),
+        Reply::status(429).header("Retry-After", "2").into(),
         answer("recovered"),
     ]);
 
@@ -460,7 +474,7 @@ fn model_i_010_the_default_backoff_is_about_one_second() {
     let run = env.exec(&model).prompt("Say hello.").run();
 
     run.expect(0, "success");
-    let reported = retries(&run);
+    let reported = run.retries();
     assert_eq!(reported.len(), 1, "{reported:#?}");
     let delay = reported[0]["delay_ms"]
         .as_u64()
@@ -519,29 +533,42 @@ fn model_i_011_usage_counts_the_failed_attempt_but_context_does_not() {
 
 #[test]
 fn model_i_012_errors_name_the_request_id_by_priority() {
-    // The ids a reply carries, in the order the product must prefer them.
-    const IDS: [(&str, &str); 3] = [
-        ("x-request-id", "req-aaa"),
-        ("request-id", "req-bbb"),
-        ("x-deepseek-request-id", "req-ccc"),
+    // Per run: the id the error must name, and the id headers of the reply in
+    // their order on the wire. The product prefers x-request-id, then
+    // request-id, then x-deepseek-request-id.
+    const RUNS: [(&str, &[(&str, &str)]); 3] = [
+        // x-request-id between the other two, so a product that took the
+        // first or the last id header it read would name the wrong id.
+        (
+            "req-aaa",
+            &[
+                ("request-id", "req-bbb"),
+                ("x-request-id", "req-aaa"),
+                ("x-deepseek-request-id", "req-ccc"),
+            ],
+        ),
+        // Lowest priority first.
+        (
+            "req-bbb",
+            &[
+                ("x-deepseek-request-id", "req-ccc"),
+                ("request-id", "req-bbb"),
+            ],
+        ),
+        ("req-ccc", &[("x-deepseek-request-id", "req-ccc")]),
     ];
     let env = TestEnv::new();
-    // Run N carries the ids from the Nth on. They go out lowest priority
-    // first, so a product that took the first header it read would name the
-    // wrong one.
-    let model = ScriptedModel::start((0..IDS.len()).map(|first| {
-        IDS[first..]
+    let model = ScriptedModel::start(RUNS.iter().map(|(_, headers)| {
+        headers
             .iter()
-            .rev()
             .fold(Reply::status(401), |reply, (name, id)| {
                 reply.header(name, id)
             })
             .into()
     }));
 
-    for first in 0..IDS.len() {
-        let (header, expected) = IDS[first];
-        let what = format!("when {header} is the first id the reply carries");
+    for (index, (expected, headers)) in RUNS.iter().enumerate() {
+        let what = format!("when the reply carries {headers:?}");
         let run = env.exec(&model).prompt("Say hello.").run();
 
         run.expect(1, "failed");
@@ -550,7 +577,7 @@ fn model_i_012_errors_name_the_request_id_by_priority() {
             errors.iter().any(|message| message.contains(expected)),
             "{what}: no error names {expected}: {errors:?}"
         );
-        for (_, lower) in &IDS[first + 1..] {
+        for (_, lower) in headers.iter().filter(|(_, id)| id != expected) {
             assert!(
                 errors.iter().all(|message| !message.contains(lower)),
                 "{what}: an error names {lower}, an id of lower priority: {errors:?}"
@@ -559,7 +586,7 @@ fn model_i_012_errors_name_the_request_id_by_priority() {
         let requests = model.requests();
         assert_eq!(
             requests.len(),
-            first + 1,
+            index + 1,
             "{what}: the run must send one request; all requests so far: {:?}",
             paths(&requests)
         );
@@ -661,6 +688,15 @@ fn model_i_014_cross_service_redirects_drop_the_key() {
         followed[0].header("authorization"),
         None,
         "the key went on to another service"
+    );
+    let carrying: Vec<&(String, String)> = followed[0]
+        .headers
+        .iter()
+        .filter(|(_, value)| value.contains(TEST_KEY))
+        .collect();
+    assert!(
+        carrying.is_empty(),
+        "the key went on to another service in other headers: {carrying:?}"
     );
     assert!(
         followed[0].body.is_some() && followed[0].body == sent[0].body,
@@ -831,24 +867,41 @@ fn model_i_018_reasoning_with_a_tool_call_emits_a_replay_event() {
             .usage(100, 10, 0)
             .done()
             .into(),
+        // A call without reasoning: nothing to replay, and none is made up.
+        Stream::new()
+            .tool_call("c2", "read_file", READ_README)
+            .finish("tool_calls")
+            .usage(100, 10, 0)
+            .done()
+            .into(),
         answer("done"),
     ]);
 
-    let run = env.exec(&model).prompt("Read README.md.").run();
+    let run = env.exec(&model).prompt("Read README.md twice.").run();
 
     run.expect(0, "success");
     let replays = run.events_of("provider.replay.updated");
     assert_eq!(
         replays.len(),
         1,
-        "one reply has reasoning and a call, so one replay event: {replays:#?}"
+        "only the first reply has reasoning and a call, so one replay event: {replays:#?}"
     );
-    assert_eq!(
-        replays[0]["payload"],
-        json!({ "provider": "deepseek", "reasoning_content": "why", "tool_call_ids": ["c1"] }),
+    let replay = &replays[0]["payload"];
+    assert_eq!(replay["provider"], "deepseek", "{replay:#}");
+    assert_eq!(replay["reasoning_content"], "why", "{replay:#}");
+    assert_eq!(replay["tool_call_ids"], json!(["c1"]), "{replay:#}");
+    // It belongs to the first reply, and comes before that reply completes.
+    let position = |kind: &str| run.events.iter().position(|event| event["type"] == kind);
+    let replayed = position("provider.replay.updated").expect("the replay event is there");
+    let completed = position("model.response.completed")
+        .unwrap_or_else(|| panic!("no model.response.completed event"));
+    assert!(
+        replayed < completed,
+        "the replay event (event {replayed}) comes after the first reply completed (event \
+         {completed})"
     );
     let requests = model.finish();
-    assert_eq!(requests.len(), 2, "{:?}", paths(&requests));
+    assert_eq!(requests.len(), 3, "{:?}", paths(&requests));
 }
 
 #[test]
@@ -954,6 +1007,11 @@ fn names_strict(tool: &Value) -> bool {
     tool.get("strict").is_some() || tool["function"].get("strict").is_some()
 }
 
+/// `values` written out as JSON text, keys in the order the request had them.
+fn text(values: &[Value]) -> String {
+    serde_json::to_string(values).expect("JSON values can be written out")
+}
+
 /// The `system` messages a request starts with.
 fn leading_system(messages: &[Value]) -> &[Value] {
     let end = messages
@@ -982,23 +1040,24 @@ fn assistant_messages(messages: &[Value]) -> Vec<&Value> {
         .collect()
 }
 
-/// The ids of the tool calls an assistant message carries.
-fn call_ids(message: &Value) -> Vec<&str> {
-    message["tool_calls"]
+/// Asserts that an assistant message sends back one call, the `read_file`
+/// call `id` the model made, as the model sent it: its id, its type, its name
+/// and its arguments byte for byte. `READ_README` has a space after its colon,
+/// so arguments parsed and written out again would differ.
+fn assert_call_sent_back(message: &Value, id: &str, what: &str) {
+    let calls = message["tool_calls"]
         .as_array()
-        .map(|calls| {
-            calls
-                .iter()
-                .map(|call| call["id"].as_str().unwrap_or("<no id>"))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-/// The payloads of the run's `provider.retry` events, in order.
-fn retries(run: &ExecRun) -> Vec<&Value> {
-    run.events_of("provider.retry")
-        .into_iter()
-        .map(|event| &event["payload"])
-        .collect()
+        .unwrap_or_else(|| panic!("{what} has no tool_calls array: {message:#}"));
+    assert_eq!(calls.len(), 1, "{what}'s calls: {message:#}");
+    let call = &calls[0];
+    assert_eq!(call["id"], id, "{what}'s call: {call:#}");
+    assert_eq!(call["type"], "function", "{what}'s call: {call:#}");
+    assert_eq!(
+        call["function"]["name"], "read_file",
+        "{what}'s call: {call:#}"
+    );
+    assert_eq!(
+        call["function"]["arguments"], READ_README,
+        "{what}'s call does not carry the model's arguments byte for byte: {call:#}"
+    );
 }

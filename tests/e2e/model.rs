@@ -97,7 +97,7 @@ fn model_e_003_transient_statuses_are_retried() {
         let run = env.exec(&model).prompt("Say hello.").run();
 
         run.expect(0, "success");
-        let reported = retries(&run);
+        let reported = run.retries();
         assert_eq!(
             reported.len(),
             1,
@@ -291,7 +291,7 @@ fn model_e_008_an_error_chunk_is_retried_with_deepseeks_reason() {
         let run = env.exec(&model).prompt("Say hello.").run();
 
         run.expect(0, "success");
-        let reported = retries(&run);
+        let reported = run.retries();
         assert!(
             reported.iter().any(|retry| retry["reason"]
                 .as_str()
@@ -376,7 +376,7 @@ fn model_e_010_a_stalled_error_body_does_not_hold_the_retry() {
     let run = env.exec(&model).prompt("Say hello.").run();
 
     run.expect(0, "success");
-    let reported = retries(&run);
+    let reported = run.retries();
     assert_eq!(reported.len(), 1, "{reported:#?}");
     let requests = model.finish();
     assert_eq!(requests.len(), 2, "{requests:#?}");
@@ -400,7 +400,7 @@ fn model_e_011_persistent_503_fails_after_five_sends() {
     let run = env.exec(&model).prompt("Say hello.").run();
 
     run.expect(1, "failed");
-    let reported = retries(&run);
+    let reported = run.retries();
     assert_eq!(
         reported.len(),
         4,
@@ -585,7 +585,7 @@ fn model_e_015_rejected_key_and_empty_balance_fail_at_once() {
             "{what}: the run must send one request and stop; all requests so far: \
              {requests:#?}"
         );
-        let reported = retries(&run);
+        let reported = run.retries();
         assert!(
             reported.is_empty(),
             "{what}: the run reported a retry: {reported:#?}"
@@ -658,7 +658,7 @@ fn model_e_017_a_wait_longer_than_allowed_fails_at_once() {
             "{what}: the run must send one request and stop; all requests so far: \
              {requests:#?}"
         );
-        let reported = retries(&run);
+        let reported = run.retries();
         assert!(
             reported.is_empty(),
             "{what}: the run reported a retry: {reported:#?}"
@@ -779,14 +779,6 @@ fn model_e_020_a_huge_error_page_is_cut_short() {
     );
     let requests = model.finish();
     assert_eq!(requests.len(), 1, "{requests:#?}");
-}
-
-/// The payloads of the run's `provider.retry` events, in order.
-fn retries(run: &ExecRun) -> Vec<&Value> {
-    run.events_of("provider.retry")
-        .into_iter()
-        .map(|event| &event["payload"])
-        .collect()
 }
 
 /// Asserts that one `error` event of the run has a message that holds every
