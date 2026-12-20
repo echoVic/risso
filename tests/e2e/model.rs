@@ -8,9 +8,7 @@ use serde_json::{Value, json};
 use crate::inspect::messages;
 use crate::risso::{ExecRun, TestEnv};
 use crate::scripted_model::{Reply, Request, ScriptedModel, Stream, answer, calls};
-
-/// The arguments of a `read_file` call on the workspace's `README.md`.
-const READ_README: &str = r#"{"path": "README.md"}"#;
+use crate::turn::READ_README;
 
 #[test]
 fn model_e_001_streamed_pieces_join_in_order() {
@@ -120,19 +118,41 @@ fn model_e_003_transient_statuses_are_retried() {
 #[test]
 fn model_e_004_a_stream_cut_before_any_output_is_resent() {
     let env = TestEnv::new();
-    // A `200` with an empty body: no data, no finish reason and no `[DONE]`.
-    let model = ScriptedModel::start([Stream::new().into(), answer("after-cut")]);
+    let model = ScriptedModel::start([
+        // Run A: a `200` with an empty body: no data, no finish reason and no
+        // `[DONE]`.
+        Stream::new().into(),
+        answer("after-cut"),
+        // Run B: a `200` whose connection breaks before any data.
+        Stream::new().cut().into(),
+        answer("after-cut"),
+    ]);
 
-    let run = env.exec(&model).prompt("Say hello.").run();
+    for (index, what) in [
+        "the stream ends cleanly before any data",
+        "the connection breaks before any data",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = env.exec(&model).prompt("Say hello.").run();
 
-    run.expect(0, "success");
-    let text = run.message_text();
-    assert!(
-        text.ends_with("after-cut"),
-        "the message text does not end with the answer of the second reply: {text:?}"
-    );
-    let requests = model.finish();
-    assert_eq!(requests.len(), 2, "{requests:#?}");
+        run.expect(0, "success");
+        let text = run.message_text();
+        assert!(
+            text.ends_with("after-cut"),
+            "when {what}: the message text does not end with the answer of the second reply: \
+             {text:?}"
+        );
+        let requests = model.requests();
+        assert_eq!(
+            requests.len(),
+            2 * (index + 1),
+            "when {what}: the run must send the request that was cut and the resend: \
+             {requests:#?}"
+        );
+    }
+    model.finish();
 }
 
 #[test]
@@ -246,34 +266,62 @@ fn model_e_008_an_error_chunk_is_retried_with_deepseeks_reason() {
             },
         })
     );
-    let model = ScriptedModel::start([Stream::new().raw(&error_chunk).into(), answer("recovered")]);
+    let model = ScriptedModel::start([
+        // Run A: the error chunk is the first data of the stream.
+        Stream::new().raw(&error_chunk).into(),
+        answer("recovered"),
+        // Run B: the reply has started, with reasoning and the first words of
+        // the answer, when the error chunk comes. DeepSeek's usual failure in
+        // the middle of a reply.
+        Stream::new()
+            .reasoning("thinking")
+            .text("partial")
+            .raw(&error_chunk)
+            .into(),
+        answer("recovered"),
+    ]);
 
-    let run = env.exec(&model).prompt("Say hello.").run();
+    for (index, what) in [
+        "is the first data of the stream",
+        "comes after reasoning and text",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = env.exec(&model).prompt("Say hello.").run();
 
-    run.expect(0, "success");
-    let reported = retries(&run);
-    assert!(
-        reported.iter().any(|retry| retry["reason"]
-            .as_str()
-            .is_some_and(|reason| reason.contains("upstream overloaded"))),
-        "no retry gives DeepSeek's reason, `upstream overloaded`: {reported:#?}"
-    );
-    // The last `usage.updated` holds the totals of the run.
-    let updates = run.events_of("usage.updated");
-    let Some(last) = updates.last() else {
-        panic!("the run reported no usage.updated event");
-    };
-    let totals = &last["payload"];
-    assert_eq!(
-        totals["input_tokens"], 600,
-        "the input tokens of both attempts: {totals:#}"
-    );
-    assert_eq!(
-        totals["output_tokens"], 30,
-        "the output tokens of both attempts: {totals:#}"
-    );
-    let requests = model.finish();
-    assert_eq!(requests.len(), 2, "{requests:#?}");
+        run.expect(0, "success");
+        let reported = retries(&run);
+        assert!(
+            reported.iter().any(|retry| retry["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("upstream overloaded"))),
+            "when the error chunk {what}: no retry gives DeepSeek's reason, `upstream \
+             overloaded`: {reported:#?}"
+        );
+        // The last `usage.updated` holds the totals of the run.
+        let updates = run.events_of("usage.updated");
+        let Some(last) = updates.last() else {
+            panic!("when the error chunk {what}: the run reported no usage.updated event");
+        };
+        let totals = &last["payload"];
+        assert_eq!(
+            totals["input_tokens"], 600,
+            "when the error chunk {what}: the input tokens of both attempts: {totals:#}"
+        );
+        assert_eq!(
+            totals["output_tokens"], 30,
+            "when the error chunk {what}: the output tokens of both attempts: {totals:#}"
+        );
+        let requests = model.requests();
+        assert_eq!(
+            requests.len(),
+            2 * (index + 1),
+            "when the error chunk {what}: the run must send the request that failed and the \
+             retry: {requests:#?}"
+        );
+    }
+    model.finish();
 }
 
 #[test]
@@ -313,8 +361,9 @@ fn model_e_009_an_empty_reply_is_asked_again_once() {
 fn model_e_010_a_stalled_error_body_does_not_hold_the_retry() {
     let env = TestEnv::new();
     // The head promises 100 bytes, 10 arrive and the connection stays open: a
-    // run that waits for the rest of the body is stopped by the harness's
-    // limit before it retries.
+    // run that waits for the rest of the body is stopped by the harness's 60 s
+    // limit before it retries. How long the product may wait, 250 ms, is
+    // MODEL-U-011's: a test here cannot bound the time.
     let model = ScriptedModel::start([
         Reply::status(503)
             .header("Retry-After", "0")

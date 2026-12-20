@@ -17,7 +17,7 @@ use crate::scripted_model::{Reply, Request, ScriptedModel, Stream, answer, calls
 use crate::server_test_client::ServerTestClient;
 
 /// The arguments of a `read_file` call on the workspace's `README.md`.
-const READ_README: &str = r#"{"path": "README.md"}"#;
+pub(crate) const READ_README: &str = r#"{"path": "README.md"}"#;
 
 /// How long a server test waits for an event: as long as the harness lets a
 /// `risso exec` run take.
