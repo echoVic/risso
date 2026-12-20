@@ -257,7 +257,7 @@ pub fn platform_command(unix: &str, windows: &str) -> String;  // the one for th
 | `turn_e_018_a_turn_budget_stops_after_the_last_turns_tools` | `--max-turns 3`; 3 × `calls` of `read_file` | `expect(4, "budget_exhausted")`; `terminal.stopped.reason.turn_budget.max_turns == 3`; 3 `tool.call.completed`; an `error` event mentions the budget |
 | `turn_e_019_a_tool_call_budget_stops_the_run` | `--max-tool-calls 2`; `calls` of `read_file`, one per turn | exit 4; reason `tool_call_budget` with `max_tool_calls == 2`; at most 2 `tool.call.completed` with status `completed` |
 | `turn_e_020_a_cost_budget_stops_the_run_and_reports_the_spend` | custom price (`output = 1000.0`, inputs 0); `--max-cost-usd 0.01`; `calls` with `usage(100, 1000, 0)` (cost 1 USD) | exit 4; reason `cost_budget`; terminal `usage.cost_usd_micros` > 10000 |
-| `turn_e_021_a_wall_time_budget_stops_after_the_running_command` | `--max-wall-time-secs 1`; `calls([("c1","bash",{"command": sleep 1.5 s})])` | exit 4; reason `wall_time_budget`; `tool.call.completed` for `c1` present |
+| `turn_e_021_a_wall_time_budget_stops_after_the_running_command` | `--max-wall-time-secs 2`; `calls([("c1","bash",{"command": sleep 2.2 s})])` (ruling R14) | exit 4; reason `wall_time_budget`; `tool.call.completed` for `c1` present |
 | `turn_e_022_a_config_turn_budget_stops_the_run` | user config `[budget]` `max_turns = 2`; 2 × `calls` | exit 4; reason `turn_budget` with `max_turns == 2` |
 | `turn_e_023_a_budget_stop_skips_the_verifier` | `--max-turns 1 --verifier <touch verifier-ran>`; `calls` | exit 4; no `verification.*` event; no `verifier-ran` file |
 
