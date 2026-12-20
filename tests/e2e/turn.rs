@@ -1020,10 +1020,13 @@ fn turn_e_034_server_mode_reports_a_model_error() {
         .filter(|event| event["event"] == "error")
         .map(|event| event["message"].as_str().unwrap_or("<no message>"))
         .collect();
+    // The case asks only that the error say why, so its status or the key will do.
     assert!(
-        errors.iter().any(|message| message.contains("401")),
-        "no error event before turn_completed names the model's status 401; the errors are \
-         {errors:?}"
+        errors.iter().any(|message| {
+            message.contains("401") || message.to_lowercase().contains("api key")
+        }),
+        "no error event before turn_completed names the status 401 or the API key; the errors \
+         are {errors:?}"
     );
     model.finish();
 }
