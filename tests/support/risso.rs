@@ -28,9 +28,13 @@ use crate::scripted_model::ScriptedModel;
 /// The API key of every run; the scripted model takes any key.
 pub const TEST_KEY: &str = "scripted-model-key";
 
-/// How long one run of the binary may take before it is killed and its test
-/// fails.
+/// How long one run of the binary may take before it is stopped and its
+/// test fails.
 const RUN_LIMIT: Duration = Duration::from_secs(60);
+/// How long a run that outlived its limit gets to stop after SIGTERM before
+/// SIGKILL: time to stop its MCP servers and commands and write its last
+/// events.
+const STOP_LIMIT: Duration = Duration::from_secs(5);
 /// How long a killed process may take to be gone.
 const KILL_LIMIT: Duration = Duration::from_secs(10);
 /// The workspace folder. Its name has a space, as people's folders do.
@@ -65,17 +69,23 @@ impl TestEnv {
             .prefix("risso-")
             .tempdir()
             .expect("create a test folder");
-        // macOS keeps temporary folders behind the /var -> /private/var link,
-        // and a process started in one reports the resolved path as its
-        // folder; resolved, `workspace()` is the path the product reports.
-        // Windows keeps the path as given: resolved, it starts with \\?\,
-        // which git and cmd.exe refuse.
+        // Resolved, `workspace()` is the path the product reports. macOS
+        // keeps temporary folders behind the /var -> /private/var link, and a
+        // process started in one reports the resolved path as its folder.
+        // Windows' temporary folder can hold 8.3 short names (`RUNNER~1`);
+        // resolved, it has the long ones but starts with \\?\, which git and
+        // cmd.exe refuse, so the prefix goes.
+        let resolved = dir
+            .path()
+            .canonicalize()
+            .expect("resolve the test folder's path");
         let root = if cfg!(windows) {
-            dir.path().to_path_buf()
+            let verbatim = resolved.to_str().expect("a UTF-8 test folder path");
+            let ordinary = orca_platform::fs::ordinary_windows_path(verbatim)
+                .expect("an ordinary spelling of the test folder's path");
+            PathBuf::from(ordinary.as_ref())
         } else {
-            dir.path()
-                .canonicalize()
-                .expect("resolve the test folder's path")
+            resolved
         };
         let env = TestEnv { dir, root };
         for folder in [env.home(), env.account(), env.workspace()] {
@@ -157,6 +167,12 @@ impl TestEnv {
     /// search key.
     pub fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_risso"));
+        // `CARGO_MANIFEST_DIR`, which cargo sets for the tests, passes through
+        // on purpose. The binary built for the tests has the `test-utils`
+        // features, and the variable switches its test-home fallbacks on:
+        // user-level skills then come from a fresh temporary folder. Without
+        // it Windows would read the real profile, since `dirs::home_dir()`
+        // ignores `HOME` and `USERPROFILE` there.
         for (name, _) in std::env::vars_os() {
             if is_scrubbed(&name) {
                 command.env_remove(name);
@@ -208,7 +224,7 @@ fn is_scrubbed(name: &OsStr) -> bool {
 /// One `risso exec` run, set up before it starts:
 /// `risso exec --output-format jsonl --mode full-auto --base-url <url>`, then
 /// the added arguments, then the prompt. Stdin is null unless the test gives
-/// bytes. A run still going after 60 s is killed and fails its test.
+/// bytes. A run still going after 60 s is stopped and fails its test.
 pub struct Exec {
     command: Command,
     base_url: String,
@@ -281,8 +297,8 @@ impl Exec {
     }
 
     /// Runs `risso exec` to its end. Panics when it is still going after
-    /// 60 s, after killing it, and when a line of its JSONL output is not
-    /// JSON.
+    /// 60 s, after stopping it, and when a line of its JSONL output is not
+    /// an event.
     pub fn run(self) -> ExecRun {
         let Exec {
             mut command,
@@ -329,20 +345,29 @@ impl Exec {
     }
 }
 
-/// Every line of JSONL output as JSON. The contract is one JSON event per
-/// line, so a line that is not JSON fails the run.
-fn parse_events(description: &str, stdout: &str, stderr: &str) -> Vec<Value> {
+/// Every line of JSONL output as an event. The contract is one event per
+/// line, a JSON object with a string `type`, so any other line fails the run.
+pub(crate) fn parse_events(description: &str, stdout: &str, stderr: &str) -> Vec<Value> {
     stdout
         .lines()
         .enumerate()
         .map(|(index, line)| {
-            serde_json::from_str(line).unwrap_or_else(|error| {
-                panic!(
-                    "{description}: stdout line {} is not JSON ({error}):\n{line}\nstderr:\n{}",
-                    index + 1,
-                    tail(stderr)
-                )
-            })
+            serde_json::from_str::<Value>(line)
+                .map_err(|error| format!("invalid JSON: {error}"))
+                .and_then(|event| {
+                    if event.is_object() && event["type"].is_string() {
+                        Ok(event)
+                    } else {
+                        Err("not an object with a string `type`".to_owned())
+                    }
+                })
+                .unwrap_or_else(|problem| {
+                    panic!(
+                        "{description}: stdout line {} is not a JSONL event ({problem}):\n{line}\nstderr:\n{}",
+                        index + 1,
+                        tail(stderr)
+                    )
+                })
         })
         .collect()
 }
@@ -490,9 +515,51 @@ enum Watch {
     Closed,
 }
 
+/// What the threads watching a process have reported so far.
+struct Progress {
+    status: Option<ExitStatus>,
+    /// How many of stdout and stderr have not reached their end.
+    open_pipes: usize,
+}
+
+impl Progress {
+    /// Takes reports until the process has exited and stdout and stderr have
+    /// reached their end, or until `deadline`. True when all three happened.
+    fn wait(&mut self, watch: &Receiver<Watch>, deadline: Instant, description: &str) -> bool {
+        while self.status.is_none() || self.open_pipes > 0 {
+            match watch.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Watch::Exited(result)) => {
+                    self.status = Some(
+                        result.unwrap_or_else(|error| panic!("wait for {description}: {error}")),
+                    );
+                }
+                Ok(Watch::Closed) => self.open_pipes -= 1,
+                Err(RecvTimeoutError::Timeout) => return false,
+                Err(RecvTimeoutError::Disconnected) => {
+                    panic!("a thread watching {description} ended without reporting")
+                }
+            }
+        }
+        true
+    }
+
+    /// How a stopped process ended, `how` being what was done to it.
+    fn ending(&self, how: &str) -> String {
+        match self.status {
+            Some(status) if self.open_pipes == 0 => format!("it exited ({status}) {how}"),
+            Some(status) => format!(
+                "it exited ({status}) {how}, but a process it started still holds its stdout \
+                 or stderr"
+            ),
+            None => format!("it was still running {KILL_LIMIT:?} {how}"),
+        }
+    }
+}
+
 /// Starts `command` with `stdin` (null when `None`) and waits until it has
 /// exited and closed stdout and stderr, at most `limit`. When the limit
-/// passes, kills it if it still runs and panics with the end of its output.
+/// passes, stops it if it still runs (see `stop`) and panics with the end of
+/// its output.
 fn run_to_end(
     mut command: Command,
     description: &str,
@@ -532,46 +599,31 @@ fn run_to_end(
         child
     });
 
-    let mut status = None;
-    let mut open_pipes = 2;
-    while status.is_none() || open_pipes > 0 {
-        match watch.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Watch::Exited(result)) => {
-                status =
-                    Some(result.unwrap_or_else(|error| panic!("wait for {description}: {error}")));
-            }
-            Ok(Watch::Closed) => open_pipes -= 1,
-            Err(RecvTimeoutError::Timeout) => {
-                let problem = match status {
-                    Some(status) => format!(
-                        "exited ({status}), but its stdout or stderr was still open \
-                         {limit:?} after the start: a process it started holds them"
-                    ),
-                    None => {
-                        kill(pid);
-                        if exited_within(&watch, KILL_LIMIT) {
-                            format!("was still running {limit:?} after the start; killed")
-                        } else {
-                            format!(
-                                "was still running {limit:?} after the start, and still \
-                                 {KILL_LIMIT:?} after it was killed"
-                            )
-                        }
-                    }
-                };
-                panic!(
-                    "{description} {problem}\nstdout:\n{}\nstderr:\n{}",
-                    tail(&String::from_utf8_lossy(&lock(&stdout))),
-                    tail(&String::from_utf8_lossy(&lock(&stderr)))
-                );
-            }
-            Err(RecvTimeoutError::Disconnected) => {
-                panic!("a thread watching {description} ended without reporting")
-            }
-        }
+    let mut progress = Progress {
+        status: None,
+        open_pipes: 2,
+    };
+    if !progress.wait(&watch, deadline, description) {
+        let problem = match progress.status {
+            Some(status) => format!(
+                "exited ({status}), but its stdout or stderr was still open {limit:?} after \
+                 the start: a process it started holds them"
+            ),
+            None => format!(
+                "was still running {limit:?} after the start; {}",
+                stop(pid, &watch, &mut progress, description)
+            ),
+        };
+        panic!(
+            "{description} {problem}\nstdout:\n{}\nstderr:\n{}",
+            tail(&String::from_utf8_lossy(&lock(&stdout))),
+            tail(&String::from_utf8_lossy(&lock(&stderr)))
+        );
     }
     drop(waiter.join().expect("the waiter thread"));
-    let status = status.expect("the loop ends once the process has exited");
+    let status = progress
+        .status
+        .expect("a finished wait has the exit status");
     Finished {
         code: status.code(),
         stdout: std::mem::take(&mut *lock(&stdout)),
@@ -603,36 +655,49 @@ fn capture(mut pipe: impl Read + Send + 'static, report: Sender<Watch>) -> Arc<M
     buffer
 }
 
-/// Waits at most `limit` for the waiter to report that a killed process has
-/// exited.
-fn exited_within(watch: &Receiver<Watch>, limit: Duration) -> bool {
-    let deadline = Instant::now() + limit;
-    loop {
-        match watch.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(Watch::Exited(_)) => return true,
-            Ok(Watch::Closed) => {}
-            Err(_) => return false,
-        }
+/// Stops a process that outlived its limit and says how it ended. First it
+/// gets SIGTERM, as a service manager sends it: the product then stops its
+/// MCP servers and shell commands, which run in sessions of their own that no
+/// signal to it reaches, and writes its last events. SIGKILL follows if it
+/// is still running `STOP_LIMIT` later.
+#[cfg(unix)]
+fn stop(pid: u32, watch: &Receiver<Watch>, progress: &mut Progress, description: &str) -> String {
+    signal(pid, libc::SIGTERM);
+    progress.wait(watch, Instant::now() + STOP_LIMIT, description);
+    if progress.status.is_some() {
+        return progress.ending("after SIGTERM");
     }
+    signal(pid, libc::SIGKILL);
+    progress.wait(watch, Instant::now() + KILL_LIMIT, description);
+    progress.ending(&format!("after SIGKILL, sent {STOP_LIMIT:?} after SIGTERM"))
 }
 
-/// Kills the process the waiter thread waits for. The waiter has not
-/// reported, so the process has not been reaped and `pid` is still its id,
-/// unless it ended in this very instant; ids are not reused that fast.
+/// Stops a process that outlived its limit and says how it ended:
+/// `taskkill /F /T` ends it and the processes it started.
+#[cfg(windows)]
+fn stop(pid: u32, watch: &Receiver<Watch>, progress: &mut Progress, description: &str) -> String {
+    kill_tree(pid);
+    progress.wait(watch, Instant::now() + KILL_LIMIT, description);
+    progress.ending("after taskkill /F /T")
+}
+
+/// Sends `signal` to the process the waiter thread waits for. The waiter has
+/// not reported, so the process has not been reaped and `pid` is still its
+/// id, unless it ended in this very instant; ids are not reused that fast.
 #[cfg(unix)]
-fn kill(pid: u32) {
+fn signal(pid: u32, signal: libc::c_int) {
     let pid = libc::pid_t::try_from(pid).expect("a process id fits pid_t");
     // SAFETY: kill(2) takes two integers and touches no memory of ours.
     unsafe {
-        libc::kill(pid, libc::SIGKILL);
+        libc::kill(pid, signal);
     }
 }
 
-/// Kills the process the waiter thread waits for, and the processes it
+/// Ends the process the waiter thread waits for, and the processes it
 /// started. The waiter's `Child` keeps the process handle open, so `pid` is
 /// still its id.
 #[cfg(windows)]
-fn kill(pid: u32) {
+fn kill_tree(pid: u32) {
     let pid = pid.to_string();
     let _ = Command::new("taskkill")
         .args(["/F", "/T", "/PID", pid.as_str()])

@@ -950,7 +950,7 @@
       "risso-run-limit-kill-unix-libc",
       "tests/support/risso.rs",
       "unix_libc_process",
-      2,
+      3,
       "windows-test-portability"
     ],
     [

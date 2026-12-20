@@ -1,7 +1,8 @@
 //! Self-tests of the test harness. The scripted model is checked over a raw
 //! `TcpStream`, so these tests see the bytes on the wire, not the product.
 //! An isolated run is checked through the `Command` it builds, before
-//! anything starts.
+//! anything starts, and the exec runner's failure paths through runs made by
+//! hand.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -16,7 +17,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
-use crate::risso::{TEST_KEY, TestEnv};
+use crate::risso::{ExecRun, TEST_KEY, TestEnv, parse_events};
 use crate::scripted_model::{Reply, ScriptedModel, Stream, answer};
 
 /// How long one exchange, or `finish()`, may take before the test fails
@@ -324,6 +325,190 @@ fn env_key(name: impl AsRef<OsStr>) -> String {
     } else {
         name.into_owned()
     }
+}
+
+#[test]
+fn harness_expect_reports_the_events_and_stderr_on_a_wrong_code_or_status() {
+    let run = failed_run();
+    run.expect(1, "failed");
+
+    for (code, status) in [(0, "failed"), (1, "success")] {
+        let message = panic_message(
+            panic::catch_unwind(AssertUnwindSafe(|| run.expect(code, status)))
+                .expect_err("expect() must panic on a wrong code or status"),
+        );
+        assert!(
+            message.contains(&format!(
+                "expected exit code {code} and status {status:?}, got Some(1) and Some(\"failed\")"
+            )),
+            "{message}"
+        );
+        assert!(message.contains("exit code: 1\n"), "{message}");
+        assert!(
+            message.contains("event types (3 events): session.started, error, session.completed\n"),
+            "{message}"
+        );
+        assert!(message.contains("\"status\": \"failed\""), "{message}");
+        assert!(
+            message.contains("stderr:\nfirst stderr line\nlast stderr line\n"),
+            "{message}"
+        );
+    }
+}
+
+#[test]
+fn harness_completed_requires_session_completed_to_be_the_last_event() {
+    let mut run = failed_run();
+    assert_eq!(run.completed()["status"], "failed");
+    assert_eq!(run.status(), "failed");
+
+    run.events.push(event(
+        "assistant.message.delta",
+        json!({"text": "after the end"}),
+    ));
+    let completed = panic_message(
+        panic::catch_unwind(AssertUnwindSafe(|| {
+            run.completed();
+        }))
+        .expect_err("completed() must panic when session.completed is not the last event"),
+    );
+    assert!(
+        completed.contains("the run's last event is not session.completed"),
+        "{completed}"
+    );
+    assert!(
+        completed.contains("session.completed, assistant.message.delta\n"),
+        "{completed}"
+    );
+    let status = panic_message(
+        panic::catch_unwind(AssertUnwindSafe(|| {
+            run.status();
+        }))
+        .expect_err("status() must panic when session.completed is not the last event"),
+    );
+    assert!(
+        status.contains("the run's last event is not session.completed"),
+        "{status}"
+    );
+
+    // Text output has no events; the message shows its stdout instead.
+    let text = ExecRun {
+        code: Some(0),
+        stdout: "assistant: hello\nstatus: success\n".to_owned(),
+        stderr: String::new(),
+        events: Vec::new(),
+    };
+    let message = panic_message(
+        panic::catch_unwind(AssertUnwindSafe(|| {
+            text.completed();
+        }))
+        .expect_err("completed() must panic without events"),
+    );
+    assert!(
+        message.contains("no events; stdout:\nassistant: hello\nstatus: success\n"),
+        "{message}"
+    );
+}
+
+#[test]
+fn harness_message_text_requires_text_in_every_delta() {
+    let mut run = failed_run();
+    let deltas = [
+        event("assistant.message.delta", json!({"text": "Hel"})),
+        event("assistant.reasoning.delta", json!({"text": "Thinking"})),
+        event("assistant.message.delta", json!({"text": "lo"})),
+    ];
+    run.events.splice(1..1, deltas);
+    assert_eq!(run.message_text(), "Hello");
+    assert_eq!(run.reasoning_text(), "Thinking");
+
+    run.events.insert(
+        2,
+        event(
+            "assistant.message.delta",
+            json!({"content": "no text field"}),
+        ),
+    );
+    let message = panic_message(
+        panic::catch_unwind(AssertUnwindSafe(|| run.message_text()))
+            .expect_err("a message delta without text must fail message_text()"),
+    );
+    assert!(
+        message.contains("assistant.message.delta without a payload.text string"),
+        "{message}"
+    );
+    assert!(message.contains("no text field"), "{message}");
+}
+
+#[test]
+fn harness_jsonl_lines_must_be_event_objects() {
+    let first = r#"{"type":"session.started","payload":{}}"#;
+    let last = r#"{"type":"session.completed","payload":{"status":"success"}}"#;
+    let events = parse_events("risso exec", &format!("{first}\n{last}\n"), "");
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["payload"]["status"], "success");
+
+    for (line, problem) in [
+        ("not json", "invalid JSON"),
+        ("", "invalid JSON"),
+        ("42", "not an object with a string `type`"),
+        (r#""session.started""#, "not an object with a string `type`"),
+        (r#"{"payload":{}}"#, "not an object with a string `type`"),
+        (
+            r#"{"type":7,"payload":{}}"#,
+            "not an object with a string `type`",
+        ),
+    ] {
+        let stdout = format!("{first}\n{line}\n{last}\n");
+        let message = panic_message(
+            panic::catch_unwind(AssertUnwindSafe(|| {
+                parse_events("risso exec", &stdout, "why it went wrong\n")
+            }))
+            .expect_err("a line that is not an event must fail the run"),
+        );
+        assert!(
+            message.contains(&format!(
+                "risso exec: stdout line 2 is not a JSONL event ({problem}"
+            )),
+            "{message}"
+        );
+        assert!(
+            message.contains(&format!(":\n{line}\nstderr:\n")),
+            "{message}"
+        );
+        assert!(message.contains("why it went wrong"), "{message}");
+    }
+}
+
+/// A run as `Exec::run` returns it: exit code 1, three events ending with a
+/// failed `session.completed`, and two lines on stderr.
+fn failed_run() -> ExecRun {
+    let events = vec![
+        event("session.started", json!({})),
+        event("error", json!({"message": "the model refused the key"})),
+        event(
+            "session.completed",
+            json!({"status": "failed", "terminal": {"failed": {"message": "the model refused the key"}}}),
+        ),
+    ];
+    ExecRun {
+        code: Some(1),
+        stdout: events.iter().map(|event| format!("{event}\n")).collect(),
+        stderr: "first stderr line\nlast stderr line\n".to_owned(),
+        events,
+    }
+}
+
+/// A JSONL event as `risso exec` writes it.
+fn event(kind: &str, payload: Value) -> Value {
+    json!({
+        "version": "1",
+        "run_id": "run-harness",
+        "seq": 0,
+        "timestamp_ms": 0,
+        "type": kind,
+        "payload": payload,
+    })
 }
 
 /// Sends one POST to `/chat/completions` with a JSON body and returns every
