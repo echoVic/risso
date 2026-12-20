@@ -205,6 +205,7 @@ impl TestEnv {
             stdin: None,
             jsonl: true,
             full_auto: true,
+            send_base_url: true,
             limit: RUN_LIMIT,
         }
     }
@@ -233,6 +234,7 @@ pub struct Exec {
     stdin: Option<Vec<u8>>,
     jsonl: bool,
     full_auto: bool,
+    send_base_url: bool,
     limit: Duration,
 }
 
@@ -296,6 +298,17 @@ impl Exec {
         self
     }
 
+    /// Leaves out `--base-url`, which outranks every configuration layer, so
+    /// that the run takes its address from the config files. The user's
+    /// config must then have a `base_url`: the run would otherwise go to the
+    /// real DeepSeek API. The model given to [`TestEnv::exec`] is no longer
+    /// named on the command line; when the config names another one, a
+    /// request that reaches this one shows that the flag is still there.
+    pub fn without_base_url(mut self) -> Self {
+        self.send_base_url = false;
+        self
+    }
+
     /// Runs `risso exec` to its end. Panics when it is still going after
     /// 60 s, after stopping it, and when a line of its JSONL output is not
     /// an event.
@@ -308,6 +321,7 @@ impl Exec {
             stdin,
             jsonl,
             full_auto,
+            send_base_url,
             limit,
         } = self;
         command.arg("exec");
@@ -317,7 +331,10 @@ impl Exec {
         if full_auto {
             command.args(["--mode", "full-auto"]);
         }
-        command.arg("--base-url").arg(base_url).args(args);
+        if send_base_url {
+            command.arg("--base-url").arg(base_url);
+        }
+        command.args(args);
         if let Some(prompt) = prompt {
             command.arg(prompt);
         }

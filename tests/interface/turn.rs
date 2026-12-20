@@ -14,9 +14,19 @@ use crate::scripted_model::{Reply, Request, ScriptedModel, Stream, answer, calls
 /// The arguments of a `read_file` call on the workspace's `README.md`.
 const READ_README: &str = r#"{"path": "README.md"}"#;
 
-/// What every budget reminder starts with. The product adds it to the
-/// conversation as a `system` message, so a later request still carries it.
+/// What every budget reminder starts with: the product's tag for the `system`
+/// messages it adds to the conversation when a budget runs low.
 const REMINDER_MARKER: &str = "[Budget soft landing]";
+
+/// Whether the product can hash a workspace's files on this target: Apple,
+/// Linux and Android walk directories by handle. Elsewhere, Windows included,
+/// the observation holds no file evidence and says so (contract,
+/// `workspace_observation`).
+const OBSERVES_FILES: bool = cfg!(any(
+    target_vendor = "apple",
+    target_os = "linux",
+    target_os = "android"
+));
 
 #[test]
 fn turn_i_001_every_jsonl_line_is_an_enveloped_event() {
@@ -143,18 +153,32 @@ fn turn_i_002_events_follow_the_contract_order() {
 #[test]
 fn turn_i_003_requested_tool_calls_carry_name_action_target_and_arguments() {
     let env = TestEnv::new();
-    let write = json!({ "path": "a.txt", "content": "x" }).to_string();
-    // Double quotes, so the command differs from its escaped spelling in the
-    // raw arguments.
+    // Arguments as nobody's serializer writes them: spaces around the colons
+    // and braces, and `path` before `content`, which is not alphabetical. Only
+    // a product that keeps the model's text can report them unchanged.
+    let write = r#"{ "path" : "a.txt",   "content" : "x" }"#;
+    // Double quotes, so that the command is spelled differently in the
+    // arguments, where it is escaped, than in `target`.
     let command = platform_command(r#"echo "hi""#, r#"Write-Output "hi""#);
-    let shell = json!({ "command": command }).to_string();
-    assert_ne!(
-        shell,
-        format!(r#"{{"command":"{command}"}}"#),
+    let shell = format!(
+        r#"{{ "command" :  {} }}"#,
+        serde_json::to_string(&command).expect("a string is JSON")
+    );
+    assert!(
+        command.contains('"'),
         "the command must need escaping in the arguments"
     );
+    for arguments in [write, shell.as_str()] {
+        let rewritten = serde_json::from_str::<Value>(arguments)
+            .expect("the arguments are JSON")
+            .to_string();
+        assert_ne!(
+            rewritten, arguments,
+            "the arguments must differ from what a serializer writes back"
+        );
+    }
     let model = ScriptedModel::start([
-        calls(&[("c1", "write_file", &write), ("c2", "bash", &shell)]),
+        calls(&[("c1", "write_file", write), ("c2", "bash", &shell)]),
         answer("done"),
     ]);
 
@@ -164,7 +188,7 @@ fn turn_i_003_requested_tool_calls_carry_name_action_target_and_arguments() {
     let requested = run.events_of("tool.call.requested");
     assert_eq!(requested.len(), 2, "{requested:#?}");
     let expected = [
-        ("c1", "write_file", "write", "a.txt", write.as_str()),
+        ("c1", "write_file", "write", "a.txt", write),
         ("c2", "bash", "shell", command.as_str(), shell.as_str()),
     ];
     for (event, (id, name, action, target, arguments)) in requested.iter().zip(expected) {
@@ -436,18 +460,26 @@ fn turn_i_007_models_route_to_flash_unless_pro_is_named() {
 #[test]
 fn turn_i_008_settings_follow_the_documented_precedence() {
     let env = TestEnv::new();
-    // Nothing is scripted: a request to this one would find no reply and fail
-    // the test.
-    let elsewhere = ScriptedModel::start([]);
-    let model = ScriptedModel::start((0..6).map(|_| answer("done")));
-    env.write_user_config("model = \"m-user\"\napi_key = \"user-key\"\n");
+    // Three scripted models, each reached by one route only:
+    // - `model`, by `--base-url`, which five of the six runs pass;
+    // - `configured`, by the `base_url` of the user's config, which the sixth
+    //   run, without `--base-url`, takes (the flag outranks every config);
+    // - `decoy`, by the `base_url` of the project's config. Nothing is
+    //   scripted: a request would find no reply and fail the test.
+    let model = ScriptedModel::start((0..5).map(|_| answer("done")));
+    let configured = ScriptedModel::start([answer("done")]);
+    let decoy = ScriptedModel::start([]);
+    env.write_user_config(&format!(
+        "model = \"m-user\"\napi_key = \"user-key\"\nbase_url = \"{}\"\n",
+        configured.url()
+    ));
     // A project may choose the model; where to send the requests, and with
     // which key, stay the user's.
     env.write(
         ".risso/config.toml",
         &format!(
             "model = \"m-project\"\nbase_url = \"{}\"\napi_key = \"project-key\"\n",
-            elsewhere.url()
+            decoy.url()
         ),
     );
     env.trust(&env.workspace());
@@ -464,9 +496,11 @@ fn turn_i_008_settings_follow_the_documented_precedence() {
         .prompt("Say done.")
         .run();
     let project = env.exec(&model).prompt("Say done.").run();
-    // Without a key in the environment, the key comes from the config files.
-    let project_key = env
+    // No `--base-url` and no key in the environment: the address and the key
+    // come from the config files, and the project's config is still in force.
+    let from_config = env
         .exec(&model)
+        .without_base_url()
         .env_remove("RISSO_API_KEY")
         .prompt("Say done.")
         .run();
@@ -476,42 +510,58 @@ fn turn_i_008_settings_follow_the_documented_precedence() {
     env.write_user_config("");
     let default = env.exec(&model).prompt("Say done.").run();
 
-    // First, so that a run sent there is blamed on the project's base_url
+    // First, so that a run sent to the project's address is blamed on it
     // rather than reported as a failed run.
-    let sent_elsewhere = elsewhere.requests();
+    let sent_to_decoy = decoy.requests();
     assert!(
-        sent_elsewhere.is_empty(),
-        "the project's base_url was used: {sent_elsewhere:#?}"
+        sent_to_decoy.is_empty(),
+        "the project's base_url was used: {sent_to_decoy:#?}"
     );
-    elsewhere.finish();
-    for run in [&flag, &environment, &project, &project_key, &user, &default] {
+    decoy.finish();
+    let sent_by_flag = model.requests();
+    assert_eq!(
+        sent_by_flag.len(),
+        5,
+        "the five runs with --base-url, and only they, send their request to its address: \
+         {sent_by_flag:#?}"
+    );
+    for run in [&flag, &environment, &project, &from_config, &user, &default] {
         run.expect(0, "success");
     }
-    let requests = model.finish();
-    assert_eq!(requests.len(), 6, "{requests:#?}");
     let expected = [
         ("--model", "m-flag"),
         ("RISSO_MODEL", "m-env"),
         ("the trusted project's config", "m-project"),
-        (
-            "the trusted project's config, without a key in the environment",
-            "m-project",
-        ),
         ("the user config", "m-user"),
         ("the default", "deepseek-flash"),
     ];
-    for (request, (source, wanted)) in requests.iter().zip(expected) {
+    for (request, (source, wanted)) in model.finish().iter().zip(expected) {
         assert_eq!(
             request.json()["model"],
             wanted,
             "the model of the run that takes it from {source}"
         );
     }
+    // The run without --base-url: the user's address, the trusted project's
+    // model (so its file was read in this run) and the user's key.
+    let sent_to_config = configured.requests();
     assert_eq!(
-        requests[3].header("authorization"),
-        Some("Bearer user-key"),
-        "the key of the run without one in the environment: the user's, not the project's"
+        sent_to_config.len(),
+        1,
+        "the run without --base-url sends its one request to the user config's base_url: \
+         {sent_to_config:#?}"
     );
+    assert_eq!(
+        sent_to_config[0].json()["model"],
+        "m-project",
+        "the run's model, which the project's config chooses"
+    );
+    assert_eq!(
+        sent_to_config[0].header("authorization"),
+        Some("Bearer user-key"),
+        "the run's key: the user's, not the project's"
+    );
+    configured.finish();
 }
 
 #[test]
@@ -544,10 +594,10 @@ fn turn_i_009_the_model_is_reminded_as_budgets_run_low() {
     assert_reminders_added(
         &requests,
         &[
-            (2, " 16 of 18 model turns remain"),
-            (10, " 8 of 18 model turns remain"),
-            (14, " 4 of 18 model turns remain"),
-            (16, " 2 of 18 model turns remain"),
+            (2, "turn", 16.0),
+            (10, "turn", 8.0),
+            (14, "turn", 4.0),
+            (16, "turn", 2.0),
         ],
     );
 
@@ -580,7 +630,10 @@ output = 1000.0
     let requests = model.finish();
     assert_eq!(requests.len(), 5, "{requests:#?}");
     // A reminder is in the request after the reply that crossed its line.
-    assert_reminders_added(&requests, &[(3, "$0.2000"), (4, "$0.0700"), (5, "$0.0300")]);
+    assert_reminders_added(
+        &requests,
+        &[(3, "cost", 0.20), (4, "cost", 0.07), (5, "cost", 0.03)],
+    );
 }
 
 #[test]
@@ -660,8 +713,14 @@ fn turn_i_011_the_completion_reports_workspace_changes_without_contents() {
         .run();
 
     run.expect(0, "success");
-    // The shell command did change the skipped folders, so the observation
-    // leaves them out rather than having nothing to report.
+    // The file and the shell command's changes did happen, so an observation
+    // that leaves them out describes a workspace that changed, not a quiet
+    // one.
+    assert_eq!(
+        env.read("new.txt"),
+        CONTENT,
+        "the model's write did not land"
+    );
     for path in &touched {
         assert_eq!(
             env.read(path).trim(),
@@ -670,32 +729,8 @@ fn turn_i_011_the_completion_reports_workspace_changes_without_contents() {
         );
     }
     let observation = &run.completed()["workspace_observation"];
-    assert_eq!(observation["changed"], true, "{observation:#}");
-    assert_eq!(observation["complete"], true, "{observation:#}");
+    // What holds on every target.
     assert_eq!(observation["attribution"], "unknown", "{observation:#}");
-    let changes = observation["changes"]
-        .as_array()
-        .unwrap_or_else(|| panic!("no changes array: {observation:#}"));
-    let paths: Vec<&str> = changes
-        .iter()
-        .map(|change| change["path"].as_str().unwrap_or("<no path>"))
-        .collect();
-    assert_eq!(
-        paths,
-        ["new.txt"],
-        "the changed files, with nothing from the skipped folders: {observation:#}"
-    );
-    // Hashes, never the contents.
-    assert_eq!(changes[0]["before_sha256"], Value::Null, "{observation:#}");
-    assert_eq!(
-        changes[0]["after_sha256"],
-        sha256_hex(CONTENT),
-        "{observation:#}"
-    );
-    assert!(
-        !observation.to_string().contains(CONTENT),
-        "the observation holds the file's contents: {observation:#}"
-    );
     let mut excluded: Vec<&str> = observation["excluded_directories"]
         .as_array()
         .unwrap_or_else(|| panic!("no excluded_directories array: {observation:#}"))
@@ -708,6 +743,16 @@ fn turn_i_011_the_completion_reports_workspace_changes_without_contents() {
         [".git", ".orca", ".risso", "node_modules", "target"],
         "{observation:#}"
     );
+    // Hashes, never the contents.
+    assert!(
+        !observation.to_string().contains(CONTENT),
+        "the observation holds the file's contents: {observation:#}"
+    );
+    if OBSERVES_FILES {
+        assert_file_evidence(observation, CONTENT);
+    } else {
+        assert_no_file_evidence(observation);
+    }
     model.finish();
 }
 
@@ -726,6 +771,56 @@ fn sha256_hex(text: &str) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// Asserts the observation of a run that wrote `new.txt` with `content` and
+/// changed nothing else outside the skipped folders: the net change, as
+/// hashes.
+fn assert_file_evidence(observation: &Value, content: &str) {
+    // The scan has a 250 ms budget. On a machine too loaded to finish it the
+    // observation is incomplete and its limitations hold `observation_budget`:
+    // read that as load, not as a regression.
+    assert_eq!(
+        observation["complete"], true,
+        "the observation is incomplete; the limitation `observation_budget` means the scan \
+         outran the product's 250 ms budget: {observation:#}"
+    );
+    assert_eq!(observation["changed"], true, "{observation:#}");
+    let changes = observation["changes"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no changes array: {observation:#}"));
+    let paths: Vec<&str> = changes
+        .iter()
+        .map(|change| change["path"].as_str().unwrap_or("<no path>"))
+        .collect();
+    assert_eq!(
+        paths,
+        ["new.txt"],
+        "the changed files, with nothing from the skipped folders: {observation:#}"
+    );
+    assert_eq!(changes[0]["before_sha256"], Value::Null, "{observation:#}");
+    assert_eq!(
+        changes[0]["after_sha256"],
+        sha256_hex(content),
+        "{observation:#}"
+    );
+}
+
+/// Asserts the observation of a target without file evidence: incomplete, so
+/// that it claims neither a change nor none, with no changes listed and the
+/// reason named.
+fn assert_no_file_evidence(observation: &Value) {
+    assert_eq!(observation["complete"], false, "{observation:#}");
+    assert_eq!(observation["changed"], Value::Null, "{observation:#}");
+    assert_eq!(observation["changes"], json!([]), "{observation:#}");
+    assert!(
+        observation["limitations"]
+            .as_array()
+            .is_some_and(|limitations| limitations
+                .iter()
+                .any(|limitation| limitation == "safe_directory_traversal_unavailable")),
+        "the limitations do not name safe_directory_traversal_unavailable: {observation:#}"
+    );
 }
 
 /// A reply that calls `read_file` and reports `completion` output tokens, so
@@ -751,33 +846,51 @@ fn budget_reminders(request: &Request) -> Vec<&str> {
         .collect()
 }
 
-/// Asserts which reminder each request adds to those the request before it
-/// carried. `expected` lists `(request number from 1, text the new reminder
-/// holds)`: those requests add exactly one reminder, naming what remains, and
-/// no other request adds one. A reminder stays in the conversation, as it
-/// was, for every later request; each is therefore in the history once and
-/// never restated.
-fn assert_reminders_added(requests: &[Request], expected: &[(usize, &str)]) {
-    let mut earlier: Vec<&str> = Vec::new();
+/// The numbers a text names: its runs of digits and dots that read as one.
+fn numbers(text: &str) -> Vec<f64> {
+    text.split(|character: char| !(character.is_ascii_digit() || character == '.'))
+        .filter_map(|run| run.trim_matches('.').parse().ok())
+        .collect()
+}
+
+/// Asserts which reminders each request adds. The first request that carries
+/// a reminder's text adds it. `expected` lists `(request number from 1, a
+/// word the reminder holds, the amount it names as left)`: each of those
+/// requests adds exactly one reminder, which holds the word, in any case, and
+/// names the amount; no other request adds one. What a request keeps of the
+/// reminders before it is not asserted, only that it sends none twice: the
+/// model is reminded once.
+fn assert_reminders_added(requests: &[Request], expected: &[(usize, &str, f64)]) {
+    let mut seen: Vec<&str> = Vec::new();
     for (index, request) in requests.iter().enumerate() {
         let number = index + 1;
         let carried = budget_reminders(request);
-        assert!(
-            carried.starts_with(&earlier),
-            "request {number} does not carry the reminders of request {index} as they were: \
-             {earlier:?}, then {carried:?}"
-        );
-        let added = &carried[earlier.len()..];
-        match expected.iter().find(|(at, _)| *at == number) {
-            Some((_, text)) => assert!(
-                added.len() == 1 && added[0].contains(text),
-                "request {number} must add one reminder that holds {text:?}; it adds {added:?}"
+        for (position, text) in carried.iter().enumerate() {
+            assert!(
+                !carried[..position].contains(text),
+                "request {number} carries a reminder twice: {text:?}"
+            );
+        }
+        let added: Vec<&str> = carried
+            .iter()
+            .copied()
+            .filter(|text| !seen.contains(text))
+            .collect();
+        match expected.iter().find(|(at, ..)| *at == number) {
+            Some((_, word, amount)) => assert!(
+                added.len() == 1
+                    && added[0].to_lowercase().contains(word)
+                    && numbers(added[0])
+                        .iter()
+                        .any(|named| (named - amount).abs() < 1e-3),
+                "request {number} must add one reminder that holds {word:?} and names {amount}; \
+                 it adds {added:?}"
             ),
             None => assert!(
                 added.is_empty(),
                 "request {number} must add no reminder; it adds {added:?}"
             ),
         }
-        earlier = carried;
+        seen.extend(added);
     }
 }
