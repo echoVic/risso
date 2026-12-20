@@ -1114,7 +1114,7 @@ fn start_tui(env: &TestEnv, model: &ScriptedModel) -> Tui {
 }
 
 /// What DeepSeek sends for a key it does not accept.
-fn rejected_key() -> Reply {
+pub(crate) fn rejected_key() -> Reply {
     Reply::status(401)
         .body(
             r#"{"error":{"message":"Authentication Fails, Your api key: ****-key is invalid","type":"authentication_error","param":null,"code":"invalid_request_error"}}"#,

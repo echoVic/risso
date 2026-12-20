@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::inspect::messages;
 use crate::risso::{ExecRun, TestEnv};
 use crate::scripted_model::{Reply, Request, ScriptedModel, Stream, answer, calls};
-use crate::turn::READ_README;
+use crate::turn::{READ_README, rejected_key};
 
 #[test]
 fn model_e_001_streamed_pieces_join_in_order() {
@@ -382,12 +382,452 @@ fn model_e_010_a_stalled_error_body_does_not_hold_the_retry() {
     assert_eq!(requests.len(), 2, "{requests:#?}");
 }
 
+#[test]
+fn model_e_011_persistent_503_fails_after_five_sends() {
+    let env = TestEnv::new();
+    // A service that stays down. `Retry-After: 0` makes every retry immediate.
+    // A turn sends at most five requests, so a run that sent fewer leaves a
+    // reply unplayed and a run that sent more finds no reply for the sixth.
+    let model = ScriptedModel::start((0..5).map(|_| {
+        Reply::status(503)
+            .header("Retry-After", "0")
+            .header("x-request-id", "req-503")
+            .into()
+    }));
+
+    let run = env.exec(&model).prompt("Say hello.").run();
+
+    run.expect(1, "failed");
+    let reported = retries(&run);
+    assert_eq!(
+        reported.len(),
+        4,
+        "one retry between each two of the five sends: {reported:#?}"
+    );
+    assert_error_says(&run, "after five 503s", &["503", "req-503"]);
+    let requests = model.finish();
+    assert_eq!(requests.len(), 5, "{requests:#?}");
+}
+
+#[test]
+fn model_e_012_streams_that_keep_breaking_fail() {
+    // Found by running: how many requests a turn spends on each way a stream
+    // can break. A stream that ends cleanly, without a finish reason or
+    // `[DONE]`, is retried once, so two requests. A stream whose connection
+    // breaks is retried until the turn's five sends are used.
+    const ENDS_EARLY: usize = 2;
+    const BREAKS: usize = 5;
+    let env = TestEnv::new();
+    // Every stream says `p` before it ends. With nothing shown, the provider
+    // would send the request once more by itself (MODEL-E-004) inside each of
+    // the turn's attempts; once `p` is out, only the turn retries, so the
+    // counts are the turn's own.
+    let replies: Vec<Reply> = (0..ENDS_EARLY)
+        .map(|_| Stream::new().text("p").into())
+        .chain((0..BREAKS).map(|_| Stream::new().text("p").cut().into()))
+        .collect();
+    let model = ScriptedModel::start(replies);
+
+    let mut sent = 0;
+    for (what, sends, says) in [
+        (
+            "when the streams end cleanly before their end marker",
+            ENDS_EARLY,
+            "stream ended before",
+        ),
+        (
+            "when the streams' connection breaks while it is read",
+            BREAKS,
+            "stream read error",
+        ),
+    ] {
+        let run = env.exec(&model).prompt("Say hello.").run();
+
+        run.expect(1, "failed");
+        sent += sends;
+        let requests = model.requests();
+        assert_eq!(
+            requests.len(),
+            sent,
+            "{what}: the run must send {sends} requests and stop; all requests so far: \
+             {requests:#?}"
+        );
+        assert_error_says(&run, what, &[says]);
+    }
+    model.finish();
+}
+
+// Written as the case says, and ignored until the owner decides between the
+// case and the product. The case: an empty reply is asked about once more and
+// then the run fails, so two requests. The product: five. The provider asks
+// once more inside each attempt, and the runtime retries the "no content" error
+// like any transient one (`ProviderErrorKind::EmptyResponse` is retryable in
+// `orca-core`, and `provider_retry.rs` allows it the turn's attempts), so the
+// run ends only when the turn's five sends are used up, with every one of them
+// billed. Replace the reason with `blocked: #N` once an issue exists.
+#[test]
+#[ignore = "blocked: the product retries an empty reply until the turn's five sends are used; the case ends the run after one re-ask"]
+fn model_e_013_two_empty_replies_fail_and_both_are_billed() {
+    let env = TestEnv::new();
+    // No text, no call, finish `stop`, and the usage DeepSeek bills for it.
+    let empty = || -> Reply { Stream::new().finish("stop").usage(100, 5, 0).done().into() };
+    let model = ScriptedModel::start([empty(), empty()]);
+
+    let run = env.exec(&model).prompt("Say hello.").run();
+
+    run.expect(1, "failed");
+    assert_eq!(
+        model.requests().len(),
+        2,
+        "after the first reply and the re-ask, both empty, the run must stop"
+    );
+    assert_error_says(
+        &run,
+        "after two empty replies",
+        &["did not contain content or tool calls"],
+    );
+    // The last `usage.updated` holds the totals of the run.
+    let updates = run.events_of("usage.updated");
+    let Some(last) = updates.last() else {
+        panic!("the run reported no usage.updated event");
+    };
+    let totals = &last["payload"];
+    assert_eq!(
+        totals["input_tokens"], 200,
+        "the input tokens of both replies: {totals:#}"
+    );
+    assert_eq!(
+        totals["output_tokens"], 10,
+        "the output tokens of both replies: {totals:#}"
+    );
+    model.finish();
+}
+
+#[test]
+fn model_e_014_a_malformed_data_line_fails_the_run() {
+    const BAD_LINE: &str = "data: {not json";
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([
+        // Run A: the bad line is the first data of the stream. Nothing has been
+        // shown, so the provider sends the request once more, as it does for a
+        // stream cut before any output (MODEL-E-004); the second stream is as
+        // bad as the first.
+        Stream::new().raw(BAD_LINE).done().into(),
+        Stream::new().raw(BAD_LINE).done().into(),
+        // Run B: some text has been shown when the bad line comes, so the run
+        // goes no further.
+        Stream::new().text("partial").raw(BAD_LINE).done().into(),
+    ]);
+
+    let mut sent = 0;
+    for (what, sends) in [
+        ("when the bad line is the first data of the stream", 2),
+        ("when the bad line comes after some text", 1),
+    ] {
+        let run = env.exec(&model).prompt("Say hello.").run();
+
+        run.expect(1, "failed");
+        sent += sends;
+        let requests = model.requests();
+        assert_eq!(
+            requests.len(),
+            sent,
+            "{what}: the run must send {sends} requests and stop; all requests so far: \
+             {requests:#?}"
+        );
+        assert_error_says(&run, what, &["invalid SSE data JSON"]);
+        let text = run.message_text();
+        assert!(
+            !text.contains("not json"),
+            "{what}: the bad data was taken as an answer: {text:?}"
+        );
+    }
+    model.finish();
+}
+
+#[test]
+fn model_e_015_rejected_key_and_empty_balance_fail_at_once() {
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([
+        // Run A: what DeepSeek sends for a key it does not accept.
+        rejected_key(),
+        // Run B: what it sends for an account without balance.
+        Reply::status(402)
+            .body(
+                r#"{"error":{"message":"Insufficient Balance","type":"unknown_error","param":null,"code":"invalid_request_error"}}"#,
+            )
+            .into(),
+        // Run C: the same status from a gateway whose body does not say why.
+        // The error quotes the body, so run B's error would hold the words
+        // `insufficient balance` even if the product said nothing of its own;
+        // here only the status can put them there.
+        Reply::status(402).body("payment required").into(),
+    ]);
+
+    for (index, (what, says)) in [
+        (
+            "when the key is rejected (401)",
+            &["rejected", "api key"][..],
+        ),
+        (
+            "when the balance is empty (402)",
+            &["insufficient", "balance"][..],
+        ),
+        (
+            "when the balance is empty (402) and the body does not say so",
+            &["insufficient", "balance"][..],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = env.exec(&model).prompt("Say hello.").run();
+
+        run.expect(1, "failed");
+        // One request per run, and no retry that would have sent another.
+        let requests = model.requests();
+        assert_eq!(
+            requests.len(),
+            index + 1,
+            "{what}: the run must send one request and stop; all requests so far: \
+             {requests:#?}"
+        );
+        let reported = retries(&run);
+        assert!(
+            reported.is_empty(),
+            "{what}: the run reported a retry: {reported:#?}"
+        );
+        assert_error_says(&run, what, says);
+    }
+    model.finish();
+}
+
+#[test]
+fn model_e_016_a_missing_key_sends_nothing() {
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([]);
+
+    let run = env
+        .exec(&model)
+        .env_remove("RISSO_API_KEY")
+        .prompt("Say hello.")
+        .run();
+
+    run.expect(1, "failed");
+    assert_error_says(
+        &run,
+        "without a key",
+        &["RISSO_API_KEY", "DEEPSEEK_API_KEY"],
+    );
+    let requests = model.finish();
+    assert!(
+        requests.is_empty(),
+        "the run sent a request without a key: {requests:#?}"
+    );
+}
+
+#[test]
+fn model_e_017_a_wait_longer_than_allowed_fails_at_once() {
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([
+        Reply::status(429).header("Retry-After", "30").into(),
+        Reply::status(429).header("Retry-After", "300").into(),
+    ]);
+
+    for (index, (what, args)) in [
+        (
+            "when the service asks for 30 s and the run has a budget of 10 s",
+            &["--max-wall-time-secs", "10"][..],
+        ),
+        (
+            "when the service asks for 300 s, over the 120 s the product waits at most",
+            &[][..],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let run = env.exec(&model).args(args).prompt("Say hello.").run();
+
+        run.expect(1, "failed");
+        // One request per run, and no retry: a run that waited would have
+        // announced it and sent another.
+        let requests = model.requests();
+        assert_eq!(
+            requests.len(),
+            index + 1,
+            "{what}: the run must send one request and stop; all requests so far: \
+             {requests:#?}"
+        );
+        let reported = retries(&run);
+        assert!(
+            reported.is_empty(),
+            "{what}: the run reported a retry: {reported:#?}"
+        );
+    }
+    model.finish();
+}
+
+#[test]
+fn model_e_018_an_output_limit_cut_keeps_the_text() {
+    let env = TestEnv::new();
+    // Some text and a call whose arguments are cut off by the output limit.
+    let model = ScriptedModel::start([Stream::new()
+        .text("long text")
+        .tool_call_in_pieces("c1", "write_file", &["{\"pa"])
+        .finish("length")
+        .done()
+        .into()]);
+
+    let run = env.exec(&model).prompt("Write the file.").run();
+
+    run.expect(1, "failed");
+    assert_error_says(&run, "after the output limit", &["truncated"]);
+    let completed = run.events_of("model.response.completed");
+    assert_eq!(completed.len(), 1, "{completed:#?}");
+    let payload = &completed[0]["payload"];
+    assert_eq!(
+        payload["cut_short"], "output_limit",
+        "the kept reply is marked as cut by the limit: {payload:#}"
+    );
+    assert_eq!(
+        payload["assistant_content"], "long text",
+        "the kept reply holds the text: {payload:#}"
+    );
+    assert_eq!(
+        payload["tool_calls"],
+        json!([]),
+        "the half-written call is not kept: {payload:#}"
+    );
+    let requested = run.events_of("tool.call.requested");
+    assert!(
+        requested.is_empty(),
+        "the half-written call was requested: {requested:#?}"
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+}
+
+#[test]
+fn model_e_019_a_content_filter_stop_fails_the_run() {
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([Stream::new()
+        .text("x")
+        .finish("content_filter")
+        .done()
+        .into()]);
+
+    let run = env.exec(&model).prompt("Say hello.").run();
+
+    run.expect(1, "failed");
+    assert_error_says(&run, "after the content filter", &["content filter"]);
+    let requests = model.finish();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+}
+
+#[test]
+fn model_e_020_a_huge_error_page_is_cut_short() {
+    const MEBIBYTE: usize = 1024 * 1024;
+    // The most an error message may hold, 5 KiB.
+    const LIMIT: usize = 5 * 1024;
+    let env = TestEnv::new();
+    // 4 MiB of HTML, as a gateway answers. It holds neither the status nor
+    // the request id, so the message has them only if the product adds them.
+    let line = "<p>The gateway could not handle this request.</p>\n";
+    let page = format!(
+        "<html><head><title>Bad Request</title></head><body>\n{}</body></html>\n",
+        line.repeat(4 * MEBIBYTE / line.len() + 1)
+    );
+    assert!(
+        page.len() >= 4 * MEBIBYTE,
+        "the page is {} bytes",
+        page.len()
+    );
+    let model = ScriptedModel::start([Reply::status(400)
+        .header("x-request-id", "req-big")
+        .header("Content-Type", "text/html")
+        .body(page)
+        .into()]);
+
+    let run = env.exec(&model).prompt("Say hello.").run();
+
+    run.expect(1, "failed");
+    for message in error_messages(&run) {
+        assert!(
+            message.len() <= LIMIT,
+            "an error message holds the page: {} bytes, over the {LIMIT} the case allows: {}",
+            message.len(),
+            excerpt(message)
+        );
+    }
+    assert_error_says(
+        &run,
+        "after the huge page",
+        &["400", "req-big", "[truncated]"],
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+}
+
 /// The payloads of the run's `provider.retry` events, in order.
 fn retries(run: &ExecRun) -> Vec<&Value> {
     run.events_of("provider.retry")
         .into_iter()
         .map(|event| &event["payload"])
         .collect()
+}
+
+/// The messages of the run's `error` events, in order.
+fn error_messages(run: &ExecRun) -> Vec<&str> {
+    run.events_of("error")
+        .into_iter()
+        .filter_map(|event| event["payload"]["message"].as_str())
+        .collect()
+}
+
+/// Asserts that one `error` event of the run has a message that holds every
+/// fragment, whatever the case. `what` says what the run did, for the failure
+/// message.
+fn assert_error_says(run: &ExecRun, what: &str, fragments: &[&str]) {
+    let errors = error_messages(run);
+    let says = errors.iter().any(|message| {
+        let message = message.to_lowercase();
+        fragments
+            .iter()
+            .all(|fragment| message.contains(&fragment.to_lowercase()))
+    });
+    assert!(
+        says,
+        "{what}: no error event says {fragments:?}; the error messages are {:?}",
+        errors
+            .iter()
+            .map(|message| excerpt(message))
+            .collect::<Vec<_>>()
+    );
+}
+
+/// `text` quoted, its first and last 200 characters only when it is longer,
+/// with its length in bytes: an error page of 4 MiB must not fill a failure
+/// message.
+fn excerpt(text: &str) -> String {
+    const SHOWN: usize = 200;
+    let Some((head_end, _)) = text.char_indices().nth(SHOWN) else {
+        return format!("{text:?}");
+    };
+    let tail_start = text
+        .char_indices()
+        .rev()
+        .nth(SHOWN - 1)
+        .map_or(0, |(start, _)| start);
+    if tail_start <= head_end {
+        return format!("{text:?}");
+    }
+    format!(
+        "{:?} … {:?} ({} bytes)",
+        &text[..head_end],
+        &text[tail_start..],
+        text.len()
+    )
 }
 
 /// Asserts that `request`, sent after the retried reply's tool call ran,
