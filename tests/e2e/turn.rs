@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+#[cfg(unix)]
+use crate::pty::Tui;
 use crate::risso::{ExecRun, TestEnv, platform_command};
 use crate::scripted_model::{Reply, Request, ScriptedModel, Stream, answer, calls};
 use crate::server_test_client::ServerTestClient;
@@ -952,6 +954,79 @@ fn turn_e_029_reports_whether_the_run_wrote_files() {
     model.finish();
 }
 
+#[cfg(unix)]
+#[test]
+fn turn_e_030_tui_answers_a_typed_message() {
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([answer("tui-answer-sentinel"), answer("second-answer")]);
+    let mut tui = start_tui(&env, &model);
+
+    tui.type_line("hello");
+    tui.wait_for("tui-answer-sentinel");
+    tui.type_line("again");
+    tui.wait_for("second-answer");
+
+    tui.exit();
+    let requests = model.finish();
+    assert_eq!(last_user_message(&requests[0]), "hello");
+    assert_eq!(last_user_message(&requests[1]), "again");
+}
+
+#[cfg(unix)]
+#[test]
+fn turn_e_031_tui_shows_the_tool_row_and_the_answer() {
+    let env = TestEnv::new();
+    env.write("README.md", "alpha-sentinel");
+    let model = ScriptedModel::start([
+        calls(&[("c1", "read_file", READ_README)]),
+        answer("read-done"),
+    ]);
+    let mut tui = start_tui(&env, &model);
+
+    // The message does not name the file, so only the tool row can.
+    tui.type_line("Summarize the workspace.");
+    let screen = tui.wait_for("read-done");
+
+    let lines: Vec<&str> = screen.lines().collect();
+    let tool_row = lines.iter().position(|line| line.contains("README.md"));
+    let answer_row = lines.iter().position(|line| line.contains("read-done"));
+    assert!(
+        matches!((tool_row, answer_row), (Some(tool), Some(answer)) if tool < answer),
+        "no tool row naming README.md above the answer; the screen:\n{screen}"
+    );
+    tui.exit();
+    let requests = model.finish();
+    let result = tool_result(&requests[1], "c1");
+    assert!(
+        result.contains("alpha-sentinel"),
+        "the file's content did not reach the model: {result:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn turn_e_032_tui_shows_a_model_error_and_stays_usable() {
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([rejected_key(), answer("recovered")]);
+    let mut tui = start_tui(&env, &model);
+
+    tui.type_line("hello");
+    // The case asks only that the error say why, so its status or the key will
+    // do, below the message that met it.
+    tui.wait_until("the rejected key's error below the message", |screen| {
+        screen
+            .lines()
+            .skip_while(|line| !line.contains("hello"))
+            .any(names_rejected_key)
+    });
+    tui.type_line("again");
+    tui.wait_for("recovered");
+
+    tui.exit();
+    let requests = model.finish();
+    assert_eq!(last_user_message(&requests[1]), "again");
+}
+
 #[test]
 fn turn_e_033_server_mode_runs_a_tool_task() {
     let env = TestEnv::new();
@@ -1002,11 +1077,7 @@ fn turn_e_033_server_mode_runs_a_tool_task() {
 #[test]
 fn turn_e_034_server_mode_reports_a_model_error() {
     let env = TestEnv::new();
-    // What DeepSeek sends for a key it does not accept.
-    let rejected = Reply::status(401).body(
-        r#"{"error":{"message":"Authentication Fails, Your api key: ****-key is invalid","type":"authentication_error","param":null,"code":"invalid_request_error"}}"#,
-    );
-    let model = ScriptedModel::start([rejected.into()]);
+    let model = ScriptedModel::start([rejected_key()]);
     let mut server = start_server(&env, &model);
 
     let events = submit(&mut server, "Say hello.");
@@ -1022,13 +1093,38 @@ fn turn_e_034_server_mode_reports_a_model_error() {
         .collect();
     // The case asks only that the error say why, so its status or the key will do.
     assert!(
-        errors.iter().any(|message| {
-            message.contains("401") || message.to_lowercase().contains("api key")
-        }),
+        errors.iter().copied().any(names_rejected_key),
         "no error event before turn_completed names the status 401 or the API key; the errors \
          are {errors:?}"
     );
     model.finish();
+}
+
+/// The TUI on `model`, past the review of its new workspace. Automatic memory
+/// is off: after each turn it sends the turn to the model from a worker of its
+/// own, and that request would take the next scripted reply, in a race with
+/// the next message.
+#[cfg(unix)]
+fn start_tui(env: &TestEnv, model: &ScriptedModel) -> Tui {
+    env.write_user_config("auto_memory = false\n");
+    let mut tui = env.tui(model);
+    tui.accept_workspace_review();
+    tui
+}
+
+/// What DeepSeek sends for a key it does not accept.
+fn rejected_key() -> Reply {
+    Reply::status(401)
+        .body(
+            r#"{"error":{"message":"Authentication Fails, Your api key: ****-key is invalid","type":"authentication_error","param":null,"code":"invalid_request_error"}}"#,
+        )
+        .into()
+}
+
+/// Whether `text` says why a key was rejected: it names the status 401 or the
+/// API key.
+fn names_rejected_key(text: &str) -> bool {
+    text.contains("401") || text.to_lowercase().contains("api key")
 }
 
 /// `risso --mode server --base-url <model>` in the workspace, with stdin,

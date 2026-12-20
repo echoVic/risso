@@ -1,3 +1,6 @@
+#[cfg(unix)]
+#[path = "../support/pty.rs"]
+mod pty;
 #[path = "../support/risso.rs"]
 mod risso;
 #[path = "../support/scripted_model.rs"]

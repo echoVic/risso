@@ -961,6 +961,13 @@
       "windows-test-portability"
     ],
     [
+      "pty-tui-signals-unix-libc",
+      "tests/support/pty.rs",
+      "unix_libc_process",
+      3,
+      "windows-test-portability"
+    ],
+    [
       "tool-contract-unix-mode",
       "tests/runtime_contracts/tool_contract.rs",
       "unix_std_api",
