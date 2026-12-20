@@ -3,7 +3,7 @@
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::MAIN_SEPARATOR_STR;
+use std::path::{MAIN_SEPARATOR_STR, Path};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -400,6 +400,51 @@ fn turn_e_011_cwd_accepts_relative_dotdot_and_trailing_separator_paths() {
     }
     let requests = model.finish();
     assert_eq!(requests.len(), 2 * spellings.len(), "{requests:#?}");
+}
+
+#[test]
+fn turn_e_012_the_verifier_runs_in_the_workspace() {
+    let env = TestEnv::new();
+    // Risso starts in another folder, so a verifier that ran where Risso was
+    // started would print that folder.
+    let elsewhere = env.root().join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("create the folder the run starts in");
+    let model = ScriptedModel::start([answer("done")]);
+
+    let run = env
+        .exec(&model)
+        .current_dir(&elsewhere)
+        .arg("--cwd")
+        .arg(env.workspace())
+        .arg("--verifier")
+        .arg(platform_command("pwd", "(Get-Location).Path"))
+        .prompt("Say done.")
+        .run();
+
+    run.expect(0, "success");
+    let results = run.events_of("verification.completed");
+    assert_eq!(results.len(), 1, "{results:#?}");
+    let printed = results[0]["payload"]["stdout"]
+        .as_str()
+        .unwrap_or_default()
+        .trim();
+    // Compared resolved, so that two spellings of one folder are equal: a
+    // shell can print a path through a link (macOS keeps /var behind
+    // /private/var), and Windows can spell a folder with short names.
+    let ran_in = Path::new(printed).canonicalize().unwrap_or_else(|error| {
+        panic!("the verifier did not print a folder: {printed:?}: {error}")
+    });
+    let workspace = env
+        .workspace()
+        .canonicalize()
+        .expect("resolve the workspace");
+    assert_eq!(
+        ran_in,
+        workspace,
+        "the verifier ran in {printed:?}, not in the workspace given with --cwd; Risso started in {}",
+        elsewhere.display()
+    );
+    model.finish();
 }
 
 #[test]

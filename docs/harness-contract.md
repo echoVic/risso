@@ -25,7 +25,7 @@ Options:
 - `--output-format text|jsonl` — Output format (default: text)
 - `--cwd <path>` — Workspace directory
 - `--approval-mode suggest|auto-edit|full-auto` — Approval policy (default: auto-edit)
-- `--verifier <command>` — Post-completion verification command
+- `--verifier <command>` — Post-completion verification command; it runs in the workspace (`--cwd`, default the current folder)
 - `--model <name>` — Model override
 - `--base-url <url>` — API base URL override
 
