@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
+use crate::inspect::messages;
 #[cfg(unix)]
 use crate::pty::Tui;
 use crate::risso::{ExecRun, TestEnv, platform_command};
@@ -1308,12 +1309,6 @@ fn last_user_message(request: &Request) -> &str {
                 .collect();
             panic!("no user message with text content; the roles are {roles:?}")
         })
-}
-
-fn messages(request: &Request) -> &[Value] {
-    request.json()["messages"]
-        .as_array()
-        .unwrap_or_else(|| panic!("the request body has no messages array: {request:#?}"))
 }
 
 /// A reply that writes a tool call into its text, with no real tool call.

@@ -1,3 +1,5 @@
+#[path = "../support/inspect.rs"]
+mod inspect;
 #[cfg(unix)]
 #[path = "../support/pty.rs"]
 mod pty;
