@@ -441,6 +441,37 @@ fn harness_message_text_requires_text_in_every_delta() {
 }
 
 #[test]
+fn harness_error_messages_lists_the_error_events_in_order() {
+    let mut run = failed_run();
+    assert_eq!(run.error_messages(), ["the model refused the key"]);
+
+    // Only `error` events count, and the new one comes first.
+    run.events.splice(
+        1..1,
+        [
+            event("subagent.completed", json!({"message": "not an error"})),
+            event("error", json!({"message": "the first error"})),
+        ],
+    );
+    assert_eq!(
+        run.error_messages(),
+        ["the first error", "the model refused the key"]
+    );
+
+    run.events
+        .insert(1, event("error", json!({"code": "no message field"})));
+    let message = panic_message(
+        panic::catch_unwind(AssertUnwindSafe(|| run.error_messages()))
+            .expect_err("an error event without a message must fail error_messages()"),
+    );
+    assert!(
+        message.contains("error without a payload.message string"),
+        "{message}"
+    );
+    assert!(message.contains("no message field"), "{message}");
+}
+
+#[test]
 fn harness_jsonl_lines_must_be_event_objects() {
     let first = r#"{"type":"session.started","payload":{}}"#;
     let last = r#"{"type":"session.completed","payload":{"status":"success"}}"#;

@@ -455,6 +455,20 @@ impl ExecRun {
         self.joined_text("assistant.reasoning.delta")
     }
 
+    /// The `payload.message` of every `error` event, in order. Panics when an
+    /// `error` event has no such string, as `message_text` does for a delta
+    /// without text.
+    pub fn error_messages(&self) -> Vec<&str> {
+        self.events_of("error")
+            .into_iter()
+            .map(|event| {
+                event["payload"]["message"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("error without a payload.message string: {event}"))
+            })
+            .collect()
+    }
+
     fn joined_text(&self, kind: &str) -> String {
         self.events_of(kind)
             .into_iter()

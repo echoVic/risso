@@ -388,10 +388,12 @@ fn model_e_011_persistent_503_fails_after_five_sends() {
     // A service that stays down. `Retry-After: 0` makes every retry immediate.
     // A turn sends at most five requests, so a run that sent fewer leaves a
     // reply unplayed and a run that sent more finds no reply for the sixth.
+    // The request id has no `503` in it: the error must carry the status as
+    // well, and a fragment found inside the id would not show that.
     let model = ScriptedModel::start((0..5).map(|_| {
         Reply::status(503)
             .header("Retry-After", "0")
-            .header("x-request-id", "req-503")
+            .header("x-request-id", "req-down")
             .into()
     }));
 
@@ -404,7 +406,7 @@ fn model_e_011_persistent_503_fails_after_five_sends() {
         4,
         "one retry between each two of the five sends: {reported:#?}"
     );
-    assert_error_says(&run, "after five 503s", &["503", "req-503"]);
+    assert_error_says(&run, "after five 503s", &["503", "req-down"]);
     let requests = model.finish();
     assert_eq!(requests.len(), 5, "{requests:#?}");
 }
@@ -620,15 +622,21 @@ fn model_e_016_a_missing_key_sends_nothing() {
 #[test]
 fn model_e_017_a_wait_longer_than_allowed_fails_at_once() {
     let env = TestEnv::new();
+    // Every wait here is longer than the harness's 60 s run limit
+    // (`RUN_LIMIT` in `tests/support/risso.rs`), so a run that waited at all,
+    // in full or only until its deadline, fails the test, and no time is
+    // measured. Keep run A's two numbers above that limit, and its
+    // `Retry-After` under the 120 s the product waits at most: the refusal then
+    // comes from the run's budget, not from that allowance, which run B covers.
     let model = ScriptedModel::start([
-        Reply::status(429).header("Retry-After", "30").into(),
+        Reply::status(429).header("Retry-After", "100").into(),
         Reply::status(429).header("Retry-After", "300").into(),
     ]);
 
     for (index, (what, args)) in [
         (
-            "when the service asks for 30 s and the run has a budget of 10 s",
-            &["--max-wall-time-secs", "10"][..],
+            "when the service asks for 100 s and the run has a budget of 80 s",
+            &["--max-wall-time-secs", "80"][..],
         ),
         (
             "when the service asks for 300 s, over the 120 s the product waits at most",
@@ -743,7 +751,7 @@ fn model_e_020_a_huge_error_page_is_cut_short() {
     let run = env.exec(&model).prompt("Say hello.").run();
 
     run.expect(1, "failed");
-    for message in error_messages(&run) {
+    for message in run.error_messages() {
         assert!(
             message.len() <= LIMIT,
             "an error message holds the page: {} bytes, over the {LIMIT} the case allows: {}",
@@ -751,6 +759,13 @@ fn model_e_020_a_huge_error_page_is_cut_short() {
             excerpt(message)
         );
     }
+    // The same text reaches `session.completed` and the task events too, and
+    // none of them may hold the page: the whole output stays far below it.
+    assert!(
+        run.stdout.len() < MEBIBYTE,
+        "the page reached the JSONL: the run wrote {} bytes to stdout",
+        run.stdout.len()
+    );
     assert_error_says(
         &run,
         "after the huge page",
@@ -768,19 +783,11 @@ fn retries(run: &ExecRun) -> Vec<&Value> {
         .collect()
 }
 
-/// The messages of the run's `error` events, in order.
-fn error_messages(run: &ExecRun) -> Vec<&str> {
-    run.events_of("error")
-        .into_iter()
-        .filter_map(|event| event["payload"]["message"].as_str())
-        .collect()
-}
-
 /// Asserts that one `error` event of the run has a message that holds every
 /// fragment, whatever the case. `what` says what the run did, for the failure
 /// message.
 fn assert_error_says(run: &ExecRun, what: &str, fragments: &[&str]) {
-    let errors = error_messages(run);
+    let errors = run.error_messages();
     let says = errors.iter().any(|message| {
         let message = message.to_lowercase();
         fragments

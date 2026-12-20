@@ -551,11 +551,7 @@ fn turn_e_017_a_tool_call_written_as_text_is_asked_again_then_fails() {
         "run B ran a call: {:#?}",
         run_b.events_of("tool.call.requested")
     );
-    let errors: Vec<&str> = run_b
-        .events_of("error")
-        .iter()
-        .filter_map(|event| event["payload"]["message"].as_str())
-        .collect();
+    let errors = run_b.error_messages();
     assert!(
         errors
             .iter()
