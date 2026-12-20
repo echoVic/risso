@@ -1,7 +1,7 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use orca_core::provider_types::{ProviderError, ProviderErrorKind};
-use orca_provider::http_client::RetryBudget;
+use orca_provider::http_client::{RetryBudget, jitter_multiplier};
 
 const DEFAULT_MAX_ATTEMPTS: u32 = 5;
 const STREAM_CLOSED_MAX_ATTEMPTS: u32 = 2;
@@ -96,17 +96,9 @@ impl ProviderRetryPolicy {
         let multiplier = 2_f64.powi(retry_index.min(30) as i32);
         let base = self.initial_backoff.as_secs_f64() * multiplier;
         let capped = base.min(self.max_backoff.as_secs_f64());
-        let jitter = 1.0 + (jitter_value() * 2.0 - 1.0) * self.jitter_factor;
-        Duration::from_secs_f64((capped * jitter).max(0.0))
+        // The HTTP client's jitter, so both retry layers spread waits alike.
+        Duration::from_secs_f64((capped * jitter_multiplier(self.jitter_factor)).max(0.0))
     }
-}
-
-fn jitter_value() -> f64 {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    (nanos as f64) / (u32::MAX as f64)
 }
 
 #[cfg(test)]

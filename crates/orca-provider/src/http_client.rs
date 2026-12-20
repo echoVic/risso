@@ -1150,8 +1150,7 @@ pub(crate) async fn wait_for_cancel(cancel: &CancelToken) {
 fn compute_backoff(attempt: u32) -> Duration {
     let base_ms = INITIAL_BACKOFF_MS as f64 * BACKOFF_FACTOR.powi(attempt as i32);
     let capped_ms = base_ms.min(MAX_BACKOFF_MS as f64);
-    let jitter = 1.0 + (jitter_value() * 2.0 - 1.0) * JITTER_FACTOR;
-    Duration::from_millis((capped_ms * jitter) as u64)
+    Duration::from_millis((capped_ms * jitter_multiplier(JITTER_FACTOR)) as u64)
 }
 
 fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
@@ -1209,13 +1208,30 @@ fn is_retryable_error(err: &reqwest::Error) -> bool {
     err.is_timeout() || err.is_connect() || err.is_request()
 }
 
-fn jitter_value() -> f64 {
+/// A multiplier that spreads a retry wait by up to `spread` either way, from
+/// `1 - spread` to just under `1 + spread`. The runtime's retry policy
+/// (`provider_retry.rs` in `orca-runtime`) uses it too, so both retry layers
+/// spread their waits alike.
+pub fn jitter_multiplier(spread: f64) -> f64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .subsec_nanos();
-    (nanos as f64) / (u32::MAX as f64)
+    spread_multiplier(jitter_from_subsec_nanos(nanos), spread)
+}
+
+/// The nanoseconds within a second, mapped onto [0, 1). They stay below one
+/// billion, so dividing by anything larger, such as `u32::MAX`, would leave
+/// the top of the range unused and the waits only ever shortened.
+fn jitter_from_subsec_nanos(nanos: u32) -> f64 {
+    f64::from(nanos) / 1_000_000_000.0
+}
+
+/// `1 - spread` for a value of 0, `1` for 0.5, and up to just under
+/// `1 + spread` as the value nears 1.
+fn spread_multiplier(value: f64, spread: f64) -> f64 {
+    1.0 + (value * 2.0 - 1.0) * spread
 }
 
 #[cfg(test)]
@@ -1782,9 +1798,36 @@ mod tests {
     }
 
     #[test]
-    fn jitter_value_is_in_range() {
-        let v = jitter_value();
-        assert!((0.0..=1.0).contains(&v));
+    fn jitter_maps_the_whole_second_onto_zero_to_one() {
+        assert_eq!(jitter_from_subsec_nanos(0), 0.0);
+        assert_eq!(jitter_from_subsec_nanos(500_000_000), 0.5);
+        let last = jitter_from_subsec_nanos(999_999_999);
+        assert!(
+            last < 1.0 && last > 0.999_999,
+            "the last nanosecond of a second maps to {last}, not just under 1"
+        );
+    }
+
+    #[test]
+    fn jitter_lengthens_waits_as_well_as_shortening_them() {
+        let factor = |nanos| spread_multiplier(jitter_from_subsec_nanos(nanos), JITTER_FACTOR);
+        assert!((factor(0) - 0.9).abs() < 1e-12, "{}", factor(0));
+        assert!(
+            (factor(500_000_000) - 1.0).abs() < 1e-12,
+            "{}",
+            factor(500_000_000)
+        );
+        let longest = factor(999_999_999);
+        assert!(
+            longest < 1.1 && longest > 1.099_999,
+            "the longest wait is {longest} of its base, not just under 1.1"
+        );
+    }
+
+    #[test]
+    fn jitter_multiplier_stays_within_its_spread() {
+        let factor = jitter_multiplier(JITTER_FACTOR);
+        assert!((0.9..1.1).contains(&factor), "{factor}");
     }
 
     #[test]
