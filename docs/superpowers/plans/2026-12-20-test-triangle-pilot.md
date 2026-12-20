@@ -137,7 +137,7 @@ pub fn calls(calls: &[(&str, &str, &str)]) -> Reply;         // (id, name, argum
   - `harness_scripted_model_panics_on_an_unplayed_reply`: `std::panic::catch_unwind` around `finish()` with one reply never requested panics with a message naming the unplayed reply.
   - `harness_scripted_model_panics_on_a_request_it_has_no_reply_for`: the extra request gets `500` with a body naming the request number, and `finish()` panics.
   - `harness_scripted_model_cuts_and_drops_as_scripted`: `Stream::new().text("a").cut()` ends the body after the text frame with no `[DONE]`; `Reply::Drop` closes the socket without writing a status line.
-- [ ] **Step 2:** Run `cargo nextest run --test interface --locked --retries 0 -E 'test(/^harness_/)'`. Expected: compile errors (no `scripted_model` yet).
+- [ ] **Step 2:** Run `cargo nextest run --test interface --locked --retries 0 -E 'test(/(^|::)harness_/)'`. Expected: compile errors (no `scripted_model` yet).
 - [ ] **Step 3: Implement** `tests/support/scripted_model.rs` and `tests/interface/main.rs` (`#[path]` the support module; `mod harness;`). One accept thread handles one connection at a time: read the request line, headers and `Content-Length` body; take the next reply; write it with `Connection: close` and no `Content-Length` for streams (the body ends when the socket closes), then close. Accepted sockets are set blocking (macOS accepted sockets inherit `O_NONBLOCK`). Stop the accept thread by connecting to the listener from `finish()`, not by polling.
 - [ ] **Step 4:** Run the same command. Expected: 4 passed.
 - [ ] **Step 5:** Run the validators (Global Constraints). Commit: `test(harness): a scripted DeepSeek server for the e2e and interface tests`.
@@ -232,7 +232,7 @@ pub fn platform_command(unix: &str, windows: &str) -> String;  // the one for th
 | `turn_e_010_a_piped_prompt_is_not_in_any_command_line` (`#[cfg(unix)]`) | stdin `secret-prompt-7f3a`; `calls([("c1","bash",{"command":"ps -eo args > procs.txt"})])`, `answer` | success; `procs.txt` is not empty and does not contain `secret-prompt-7f3a` |
 | `turn_e_011_cwd_accepts_relative_dotdot_and_trailing_separator_paths` | process current dir = `root()`; three runs with `--cwd` = `work space`, `work space/../work space`, absolute workspace path plus a trailing separator; each `calls([("c1","write_file",{"path":"marker-<n>.txt","content":"x"})])`, `answer` | success each; `marker-1.txt`, `marker-2.txt`, `marker-3.txt` exist in the workspace |
 
-- [ ] **Step 2:** Run `cargo nextest run --test e2e --locked --retries 0 -E 'test(/^turn_e_0(0[2-9]|1[01])_/)'`. Expected: 10 passed. A failure is handled as Global Constraints says.
+- [ ] **Step 2:** Run `cargo nextest run --test e2e --locked --retries 0 -E 'test(/(^|::)turn_e_0(0[2-9]|1[01])_/)'`. Expected: 10 passed. A failure is handled as Global Constraints says.
 - [ ] **Step 3:** Commit: `test(e2e): TURN cases for completing a task`.
 
 ---
@@ -262,7 +262,7 @@ pub fn platform_command(unix: &str, windows: &str) -> String;  // the one for th
 | `turn_e_023_a_budget_stop_skips_the_verifier` | `--max-turns 1 --verifier <touch verifier-ran>`; `calls` | exit 4; no `verification.*` event; no `verifier-ran` file |
 
 - [ ] **Step 2: TURN-E-017 per Task 1.** For the recommended answer, with the owner's go-ahead: file the issue with `gh issue create` (title "A tool call written as text ends the run as success"; body: the case, today's behaviour, the decided behaviour), set the case's `状态` to `阻塞 #N`, and mark the test `#[ignore = "blocked: #N"]`.
-- [ ] **Step 3:** Run `cargo nextest run --test e2e --locked --retries 0 -E 'test(/^turn_e_0(1[3-9]|2[0-3])_/)'`. Expected: all pass except the ignored one.
+- [ ] **Step 3:** Run `cargo nextest run --test e2e --locked --retries 0 -E 'test(/(^|::)turn_e_0(1[3-9]|2[0-3])_/)'`. Expected: all pass except the ignored one.
 - [ ] **Step 4:** Commit: `test(e2e): TURN cases for malformed model output and budgets`.
 
 ---
@@ -289,7 +289,7 @@ pub fn platform_command(unix: &str, windows: &str) -> String;  // the one for th
 | `turn_e_033_server_mode_runs_a_tool_task` | server; `calls` of `read_file`, `answer("server-done")` | events for id 1 include `turn_started`, a `message_delta` containing `server-done`, then `turn_completed` with status `success` |
 | `turn_e_034_server_mode_reports_a_model_error` | server; `Reply::status(401)` | an `error` event for id 1 arrives before `turn_completed`, whose status is `failed` |
 
-- [ ] **Step 2:** Run `cargo nextest run --test e2e --locked --retries 0 -E 'test(/^turn_e_0(2[4-9]|3[34])_/)'`. Expected: 8 passed.
+- [ ] **Step 2:** Run `cargo nextest run --test e2e --locked --retries 0 -E 'test(/(^|::)turn_e_0(2[4-9]|3[34])_/)'`. Expected: 8 passed.
 - [ ] **Step 3:** Run the validators. Commit: `test(e2e): TURN cases for blockers, the verifier, writes and server mode`.
 
 ---
@@ -326,7 +326,7 @@ impl TestEnv { pub fn tui(&self, model: &ScriptedModel) -> Tui; }   // in pty.rs
 | `turn_e_031_tui_shows_the_tool_row_and_the_answer` | `calls` of `read_file` README, `answer("read-done")` | the screen shows a tool row naming `README.md`, then `read-done` |
 | `turn_e_032_tui_shows_a_model_error_and_stays_usable` | `Reply::status(401)`, `answer("recovered")` | the screen shows the rejected-key error; after another `type_line` it shows `recovered` |
 
-- [ ] **Step 3:** Run `cargo nextest run --test e2e --locked --retries 0 -E 'test(/^turn_e_03[0-2]_/)'`. Expected: 3 passed.
+- [ ] **Step 3:** Run `cargo nextest run --test e2e --locked --retries 0 -E 'test(/(^|::)turn_e_03[0-2]_/)'`. Expected: 3 passed.
 - [ ] **Step 4:** Run the validators; add the `deferred_boundaries` rows the Windows validator names for `tests/support/pty.rs` (owner `windows-test-portability`). Commit: `test(e2e): TURN cases in the TUI`.
 
 ---
@@ -356,7 +356,7 @@ impl TestEnv { pub fn tui(&self, model: &ScriptedModel) -> Tui; }   // in pty.rs
 | `turn_i_010_usage_events_match_what_the_model_reported` | `answer` with `usage(120, 30, 10)` | `usage.updated` reports input 120, output 30, cache 10, total 150 and a cost above 0 |
 | `turn_i_011_the_completion_reports_workspace_changes_without_contents` | workspace with `.git/`, `target/`, `node_modules/` files; `calls` writing `new.txt` = `secret-content` and a shell command changing a file under `target/`; `answer` | `workspace_observation.changed` true and `complete` true; `changes` lists `new.txt` and nothing under the excluded folders; the serialized observation does not contain `secret-content`; `excluded_directories` holds `.git`, `target`, `node_modules`, `.risso`, `.orca` |
 
-- [ ] **Step 2:** Run `cargo nextest run --test interface --locked --retries 0 -E 'test(/^turn_i_/)'`. Expected: 11 passed.
+- [ ] **Step 2:** Run `cargo nextest run --test interface --locked --retries 0 -E 'test(/(^|::)turn_i_/)'`. Expected: 11 passed.
 - [ ] **Step 3:** Commit: `test(interface): TURN contract cases`.
 
 ---
@@ -385,7 +385,7 @@ impl TestEnv { pub fn tui(&self, model: &ScriptedModel) -> Tui; }   // in pty.rs
 | `model_e_009_an_empty_reply_is_asked_again_once` | two runs: empty `Stream` finish `stop`, then `answer`; reasoning-only `Stream` finish `stop`, then `answer` | success each; two requests each |
 | `model_e_010_a_stalled_error_body_does_not_hold_the_retry` | `Reply::status(503).header("Retry-After","0").body("x".repeat(100)).stall_after(10)`, `answer` | success |
 
-- [ ] **Step 2:** Run `cargo nextest run --test e2e --locked --retries 0 -E 'test(/^model_e_0(0[1-9]|10)_/)'`. Expected: 10 passed.
+- [ ] **Step 2:** Run `cargo nextest run --test e2e --locked --retries 0 -E 'test(/(^|::)model_e_0(0[1-9]|10)_/)'`. Expected: 10 passed.
 - [ ] **Step 3:** Commit: `test(e2e): MODEL cases for recovering from a bad response`.
 
 ---
@@ -415,7 +415,7 @@ impl TestEnv { pub fn tui(&self, model: &ScriptedModel) -> Tui; }   // in pty.rs
 
 MODEL-E-021 follows Task 1: with the recommended answer it is removed here and covered by Task 13.
 
-- [ ] **Step 2:** Run `cargo nextest run --test e2e --locked --retries 0 -E 'test(/^model_e_0(1[1-9]|20)_/)'`. Expected: 10 passed.
+- [ ] **Step 2:** Run `cargo nextest run --test e2e --locked --retries 0 -E 'test(/(^|::)model_e_0(1[1-9]|20)_/)'`. Expected: 10 passed.
 - [ ] **Step 3:** Commit: `test(e2e): MODEL cases for failing clearly`.
 
 ---
@@ -453,7 +453,7 @@ MODEL-E-021 follows Task 1: with the recommended answer it is removed here and c
 | `model_i_018_reasoning_with_a_tool_call_emits_a_replay_event` | reasoning `why` + `tool_call("c1",…)`, finish `tool_calls`; `answer` | `provider.replay.updated` payload: provider `deepseek`, `reasoning_content` `why`, `tool_call_ids` `["c1"]` |
 | `model_i_019_completed_responses_carry_observations` | three runs whose first delta is reasoning, text, a tool call | `model.response.completed.observation` has `elapsed_ms`, `first_delta_ms` and `first_delta_kind` `reasoning`, `text`, `tool` |
 
-- [ ] **Step 2:** Run `cargo nextest run --test interface --locked --retries 0 -E 'test(/^model_i_/)'`. Expected: 19 passed.
+- [ ] **Step 2:** Run `cargo nextest run --test interface --locked --retries 0 -E 'test(/(^|::)model_i_/)'`. Expected: 19 passed.
 - [ ] **Step 3:** Commit: `test(interface): MODEL contract cases`.
 
 ---
@@ -511,7 +511,7 @@ With the recommended answer to Task 1. For the alternative, drop this task and w
   - a row's last cell is `待定`;
   - a row is `阻塞 #N` and its test lacks `#[ignore = "blocked: #N"]`, or a test is ignored without such a row;
   - an ID appears twice.
-- [ ] **Step 2:** Run `cargo nextest run --test interface --locked --retries 0 -E 'test(=harness_case_lists_match_the_tests)'`. Expected: pass. Then rename one test's ID prefix locally, run again, expect a failure naming the case and the test, and restore it.
+- [ ] **Step 2:** Run `cargo nextest run --test interface --locked --retries 0 -E 'test(/(^|::)harness_case_lists_match_the_tests$/)'`. Expected: pass. Then rename one test's ID prefix locally, run again, expect a failure naming the case and the test, and restore it.
 - [ ] **Step 3:** Commit: `test(interface): keep the case lists and the tests in step`.
 
 ---
