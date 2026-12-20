@@ -377,11 +377,11 @@ impl TestEnv { pub fn tui(&self, model: &ScriptedModel) -> Tui; }   // in pty.rs
 | `model_e_001_streamed_pieces_join_in_order` | `Stream`: `keep_alive()`, reasoning `推理` in two pieces (`推`, `理`), `crlf()`, text `你好，世界 🌏` in three pieces split between `世` and `界` and before `🌏`, finish, done | `reasoning_text()` and `message_text()` equal the full strings; `model.response.completed` has both in full |
 | `model_e_002_a_pause_mid_reply_does_not_cut_it` | text `part-1`, `pause(1 s)`, text `part-2`, finish, done | success; `message_text() == "part-1part-2"` |
 | `model_e_003_transient_statuses_are_retried` | four runs: `Reply::status(s).header("Retry-After","0")` for 429, 500, 503, 522, then `answer` | success each; one `provider.retry` each; two requests each |
-| `model_e_004_a_stream_cut_before_any_output_is_resent` | `Stream::new()` (ends cleanly with no data and no terminal marker), `answer("after-cut")` | success; `message_text()` ends with `after-cut` |
+| `model_e_004_a_stream_cut_before_any_output_is_resent` | two runs (ruling R21). Run A: `Stream::new()` (ends cleanly with no data and no terminal marker), `answer("after-cut")`; run B: `Stream::new().cut()`, `answer("after-cut")` | success each; `message_text()` ends with `after-cut` |
 | `model_e_005_a_stream_cut_after_some_text_is_retried` | two runs. Run A: text `partial-xyz`, then the stream ends cleanly without finish or `[DONE]`; run B: text `partial-xyz` then `cut()`. Each continues with `calls` of `read_file` and `answer` | success each; in each run request 3 contains exactly one assistant message before the tool result, and no message contains `partial-xyz` |
 | `model_e_006_a_tool_call_in_a_cut_stream_is_not_run` | `tool_call("c-cut","write_file",{"path":"cut.txt",…})`, then the stream ends cleanly without finish or `[DONE]`; `calls([("c-ok","write_file",{"path":"ok.txt",…})])`; `answer` | success; `ok.txt` exists, `cut.txt` does not; no `tool.call.requested` for `c-cut` |
 | `model_e_007_a_dropped_connection_is_retried` | `Reply::Drop`, `answer("after-drop")` | success; two requests |
-| `model_e_008_an_error_chunk_is_retried_with_deepseeks_reason` | an error chunk that carries usage, as DeepSeek sends it, written with `raw("data: {\"error\":{\"type\":\"api_error\",\"message\":\"upstream overloaded\"},\"usage\":{\"prompt_tokens\":500,…}}")`; `answer` with `usage(100, 10, 0)` | success; a `provider.retry` reason contains `upstream overloaded`; total input usage is 600 |
+| `model_e_008_an_error_chunk_is_retried_with_deepseeks_reason` | two runs (ruling R21): run A the error chunk is the stream's first data; run B text or reasoning streams first, then the error chunk. Each: an error chunk that carries usage, as DeepSeek sends it, written with `raw("data: {\"error\":{\"type\":\"api_error\",\"message\":\"upstream overloaded\"},\"usage\":{\"prompt_tokens\":500,…}}")`; `answer` with `usage(100, 10, 0)` | success; a `provider.retry` reason contains `upstream overloaded`; total input usage is 600 |
 | `model_e_009_an_empty_reply_is_asked_again_once` | two runs: empty `Stream` finish `stop`, then `answer`; reasoning-only `Stream` finish `stop`, then `answer` | success each; two requests each |
 | `model_e_010_a_stalled_error_body_does_not_hold_the_retry` | `Reply::status(503).header("Retry-After","0").body("x".repeat(100)).stall_after(10)`, `answer` | success |
 
@@ -558,11 +558,11 @@ Expected: 20 green runs. A failure is a defect: find its cause and fix the isola
 - Modify: every file named in `disposition.md`; `tests/cli_contracts/main.rs`; `.config/nextest.toml`; the Windows manifest if it reports drift
 - Delete: `tests/cli_contracts/exec_jsonl_coalescing_contract.rs`, `tests/cli_contracts/verification_contract.rs` (all their tests are `delete` rows)
 
-- [ ] **Step 1:** Delete every test whose row in `disposition.md` says `delete` (158). Keep every `keep:` row (59). Rows of other blocks are not touched.
+- [ ] **Step 1:** Delete every test whose row in `disposition.md` says `delete` (157). Keep every `keep:` row (60). Rows of other blocks are not touched.
 - [ ] **Step 2:** Delete what only the deleted tests used: helpers, fixtures, `#[cfg(test)]` functions in product code. Product code that only tests reach (the non-streaming DeepSeek path, the in-product `mock` and `deepseek-fixture` providers) stays for the final sweep (design block 15).
 - [ ] **Step 3:** In `.config/nextest.toml`, delete the overrides naming `agent_loop_contract::headless_unlimited_run_completes_128_tool_cycles` and `agent_loop_contract::headless_max_inner_turns_preserve_trajectory_truth` (the second names a test that no longer exists).
 - [ ] **Step 4: Verify.**
-  - Every `keep:` name still exists exactly once: compare the 59 names with `cargo nextest list --workspace --all-targets --locked`.
+  - Every `keep:` name still exists exactly once: compare the 60 names with `cargo nextest list --workspace --all-targets --locked`.
   - `cargo clippy --workspace --all-targets --locked` adds no warning; `cargo check --release --workspace --locked` passes.
   - `env -u NODE_OPTIONS cargo nextest run --workspace --all-targets --locked --profile ci --no-fail-fast --retries 0` passes, plus `cargo nextest run --test tui_pty_contract --locked --profile ci-serial --retries 0` on the Mac.
   - The validators pass.

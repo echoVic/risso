@@ -9,7 +9,7 @@ Two rows the inventory put in the pilot were moved out after review: they
 rebuild spending from the operation journal, which is recovery (block 5 of
 the design, "Conversations on disk"). They are kept.
 
-Totals: 59 kept as unit subjects, 158 deleted.
+Totals: 60 kept as unit subjects, 157 deleted.
 
 | file | test | inventory kind | fate |
 |---|---|---|---|
@@ -81,7 +81,7 @@ Totals: 59 kept as unit subjects, 158 deleted.
 | http_client.rs | `blocking_retry_refused_by_deadline_keeps_http_failure` | E | delete |
 | http_client.rs | `blocking_retry_checks_the_redirected_cooldown_before_restarting` | I | delete |
 | http_client.rs | `retry_reports_each_wait_when_a_peer_extends_the_cooldown` | I | keep: MODEL-U-008 |
-| http_client.rs | `retry_does_not_wait_for_a_stalled_error_body` | E | delete |
+| http_client.rs | `retry_does_not_wait_for_a_stalled_error_body` | E | keep: MODEL-U-011 |
 | http_client.rs | `redirect_review_streaming_preserves_post_or_switches_to_get_and_charges_hops` | I | delete |
 | http_client.rs | `redirect_review_blocking_preserves_post_and_counts_every_hop` | I | delete |
 | http_client.rs | `redirect_review_loop_cannot_bypass_actual_send_cap` | E | delete |

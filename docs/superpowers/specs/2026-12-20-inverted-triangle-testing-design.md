@@ -546,8 +546,8 @@ in `crates/orca-runtime/src`, `agent_loop.rs`, `provider_turn.rs`,
 `agent_loop_contract.rs`, `exec_jsonl.rs`, `exec_jsonl_coalescing_contract.rs`,
 `exec_tool_requested_contract.rs`, `provider_contract.rs`,
 `pricing_contract.rs` and `verification_contract.rs`. Of the 367, 217 test
-behaviour of blocks 0 and 1: 59 stay as the unit subjects the case lists
-name and 158 are deleted. The other 150 sit in the same files but belong to
+behaviour of blocks 0 and 1: 60 stay as the unit subjects the case lists
+name and 157 are deleted. The other 150 sit in the same files but belong to
 later blocks and stay where they are. The plan carries the row-by-row
 inventory and the fate of each test. `crates/orca-provider/src/context.rs` and `context_tests.rs`
 (142 more tests) are about context management and belong to block 5.
