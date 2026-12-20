@@ -6,11 +6,15 @@ use std::path::MAIN_SEPARATOR_STR;
 
 use serde_json::{Value, json};
 
-use crate::risso::{TestEnv, platform_command};
+use crate::risso::{ExecRun, TestEnv, platform_command};
 use crate::scripted_model::{Reply, Request, ScriptedModel, Stream, answer, calls};
 
 /// The arguments of a `read_file` call on the workspace's `README.md`.
 const READ_README: &str = r#"{"path": "README.md"}"#;
+
+/// A tool call the way DeepSeek writes one into a reply's text when it fails
+/// to send a real one. The bars are U+FF5C, as DeepSeek writes them.
+const TOOL_CALL_AS_TEXT: &str = "\n\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"write_file\">\n<｜｜DSML｜｜ parameter name=\"path\" string=\"true\">out.txt</｜｜DSML｜｜ parameter>\n<｜｜DSML｜｜ parameter name=\"content\" string=\"true\">written</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
 
 #[test]
 fn turn_e_001_a_question_gets_a_streamed_answer() {
@@ -387,6 +391,351 @@ fn turn_e_011_cwd_accepts_relative_dotdot_and_trailing_separator_paths() {
     assert_eq!(requests.len(), 2 * spellings.len(), "{requests:#?}");
 }
 
+#[test]
+fn turn_e_013_an_unknown_tool_runs_nothing_and_the_model_is_told() {
+    let env = TestEnv::new();
+    // A command where a tool name belongs: if anything ran it, `pwned` would
+    // exist.
+    let name = platform_command("touch pwned", "New-Item -ItemType File pwned | Out-Null");
+    let model = ScriptedModel::start([calls(&[("c1", &name, "{}")]), answer("done")]);
+
+    let run = env.exec(&model).prompt("Do the task.").run();
+
+    run.expect(0, "success");
+    assert_eq!(completed_calls(&run), [("c1", "failed")]);
+    assert!(
+        !env.exists("pwned"),
+        "the tool name ran as a command: pwned exists"
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+    let told = tool_result(&requests[1], "c1");
+    assert!(
+        told.contains(&name) && told.to_lowercase().contains("unknown tool"),
+        "the model was not told which tool is unknown: {told:?}"
+    );
+}
+
+#[test]
+fn turn_e_014_invalid_tool_arguments_fail_the_call_and_the_model_retries() {
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([
+        calls(&[("c1", "read_file", "{not json")]),
+        calls(&[("c2", "read_file", READ_README)]),
+        answer("done"),
+    ]);
+
+    let run = env.exec(&model).prompt("Read README.md.").run();
+
+    run.expect(0, "success");
+    assert_eq!(
+        completed_calls(&run),
+        [("c1", "failed"), ("c2", "completed")]
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 3, "{requests:#?}");
+    let told = tool_result(&requests[1], "c1");
+    assert!(
+        told.contains("JSON"),
+        "the model was not told the arguments are not valid JSON: {told:?}"
+    );
+}
+
+#[test]
+fn turn_e_015_two_calls_with_one_id_in_a_reply_both_run() {
+    let env = TestEnv::new();
+    let first = json!({ "path": "a.txt", "content": "alpha" }).to_string();
+    let second = json!({ "path": "b.txt", "content": "beta" }).to_string();
+    let model = ScriptedModel::start([
+        calls(&[
+            ("dup", "write_file", &first),
+            ("dup", "write_file", &second),
+        ]),
+        answer("done"),
+    ]);
+
+    let run = env.exec(&model).prompt("Write a.txt and b.txt.").run();
+
+    run.expect(0, "success");
+    // Each call wrote its own file: neither was dropped, neither ran twice.
+    assert_eq!(env.read("a.txt"), "alpha");
+    assert_eq!(env.read("b.txt"), "beta");
+    let completed = completed_calls(&run);
+    assert_eq!(completed.len(), 2, "{completed:?}");
+    assert!(
+        completed.iter().all(|(_, status)| *status == "completed"),
+        "{completed:?}"
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+    assert_calls_answered_once(&requests[1], 2);
+}
+
+#[test]
+fn turn_e_016_an_id_reused_in_a_later_turn_still_runs() {
+    let env = TestEnv::new();
+    let first = json!({ "path": "a.txt", "content": "alpha" }).to_string();
+    let second = json!({ "path": "b.txt", "content": "beta" }).to_string();
+    let model = ScriptedModel::start([
+        calls(&[("same", "write_file", &first)]),
+        calls(&[("same", "write_file", &second)]),
+        answer("done"),
+    ]);
+
+    let run = env.exec(&model).prompt("Write a.txt, then b.txt.").run();
+
+    run.expect(0, "success");
+    assert_eq!(env.read("a.txt"), "alpha");
+    assert_eq!(env.read("b.txt"), "beta");
+    let requests = model.finish();
+    assert_eq!(requests.len(), 3, "{requests:#?}");
+    // The history of the last request holds both calls, and the model must be
+    // able to tell them apart.
+    assert_calls_answered_once(&requests[2], 2);
+}
+
+#[test]
+#[ignore = "blocked: #230"]
+fn turn_e_017_a_tool_call_written_as_text_is_asked_again_then_fails() {
+    const PROMPT: &str = "Write out.txt.";
+    let env = TestEnv::new();
+    let write = json!({ "path": "out.txt", "content": "written" }).to_string();
+    let model = ScriptedModel::start([
+        // Run A: asked again, the model calls the tool the proper way.
+        tool_call_as_text(),
+        calls(&[("c1", "write_file", &write)]),
+        answer("done"),
+        // Run B: the model writes the call as text a second time.
+        tool_call_as_text(),
+        tool_call_as_text(),
+    ]);
+
+    let run_a = env.exec(&model).prompt(PROMPT).run();
+
+    run_a.expect(0, "success");
+    let requests = model.requests();
+    assert_eq!(
+        requests.len(),
+        3,
+        "run A: after the text the model must be asked again, and once more after the tool ran"
+    );
+    assert_asked_again(&requests[0], &requests[1], PROMPT);
+    assert_eq!(env.read("out.txt"), "written");
+    assert_eq!(completed_calls(&run_a), [("c1", "completed")]);
+
+    let run_b = env.exec(&model).prompt(PROMPT).run();
+
+    run_b.expect(1, "failed");
+    let requests = model.requests();
+    assert_eq!(
+        requests.len(),
+        5,
+        "run B: after the text the model must be asked again, once and no oftener (two requests \
+         of the five)"
+    );
+    assert_asked_again(&requests[3], &requests[4], PROMPT);
+    // The text is never run as a call.
+    assert!(
+        run_b.events_of("tool.call.requested").is_empty(),
+        "run B ran a call: {:#?}",
+        run_b.events_of("tool.call.requested")
+    );
+    let errors: Vec<&str> = run_b
+        .events_of("error")
+        .iter()
+        .filter_map(|event| event["payload"]["message"].as_str())
+        .collect();
+    assert!(
+        errors
+            .iter()
+            .any(|message| message.to_lowercase().contains("tool call")),
+        "no error event says the model wrote a tool call as text; the errors are {errors:?}"
+    );
+    model.finish();
+}
+
+#[test]
+fn turn_e_018_a_turn_budget_stops_after_the_last_turns_tools() {
+    let env = TestEnv::new();
+    let model = ScriptedModel::start([
+        calls(&[("c1", "read_file", READ_README)]),
+        calls(&[("c2", "read_file", READ_README)]),
+        calls(&[("c3", "read_file", READ_README)]),
+    ]);
+
+    let run = env
+        .exec(&model)
+        .args(["--max-turns", "3"])
+        .prompt("Read README.md again and again.")
+        .run();
+
+    expect_budget_stop(&run, &json!({ "turn_budget": { "max_turns": 3 } }));
+    // The third turn's tool ran to its end before the run stopped.
+    assert_eq!(
+        completed_calls(&run),
+        [
+            ("c1", "completed"),
+            ("c2", "completed"),
+            ("c3", "completed")
+        ]
+    );
+    // The stop came without a fourth request.
+    let requests = model.finish();
+    assert_eq!(requests.len(), 3, "{requests:#?}");
+}
+
+#[test]
+fn turn_e_019_a_tool_call_budget_stops_the_run() {
+    let env = TestEnv::new();
+    // One call per turn. The run stops once the second call is through, so no
+    // third request is made and no third reply is scripted.
+    let model = ScriptedModel::start([
+        calls(&[("c1", "read_file", READ_README)]),
+        calls(&[("c2", "read_file", READ_README)]),
+    ]);
+
+    let run = env
+        .exec(&model)
+        .args(["--max-tool-calls", "2"])
+        .prompt("Read README.md again and again.")
+        .run();
+
+    expect_budget_stop(
+        &run,
+        &json!({ "tool_call_budget": { "max_tool_calls": 2 } }),
+    );
+    // Two calls are allowed, and no more than two ran.
+    assert_eq!(
+        completed_calls(&run),
+        [("c1", "completed"), ("c2", "completed")]
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+}
+
+#[test]
+fn turn_e_020_a_cost_budget_stops_the_run_and_reports_the_spend() {
+    let env = TestEnv::new();
+    // A price of our own: DeepSeek's change with the hour.
+    env.write_user_config(
+        r#"[models."deepseek-flash".pricing]
+input_cache_miss = 0.0
+input_cache_hit = 0.0
+output = 1000.0
+"#,
+    );
+    // 1000 output tokens at 1000 US dollars per million cost one US dollar,
+    // a hundred times the limit.
+    let expensive: Reply = Stream::new()
+        .reasoning("Calling tools.")
+        .tool_call("c1", "read_file", READ_README)
+        .finish("tool_calls")
+        .usage(100, 1000, 0)
+        .done()
+        .into();
+    let model = ScriptedModel::start([expensive]);
+
+    let run = env
+        .exec(&model)
+        .args(["--max-cost-usd", "0.01"])
+        .prompt("Read README.md.")
+        .run();
+
+    let stopped = expect_budget_stop(
+        &run,
+        &json!({ "cost_budget": { "max_cost_usd_micros": 10_000 } }),
+    );
+    assert_eq!(
+        stopped["usage"]["cost_usd_micros"], 1_000_000,
+        "the spend the run reports: {stopped:#}"
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+}
+
+#[test]
+fn turn_e_021_a_wall_time_budget_stops_after_the_running_command() {
+    let env = TestEnv::new();
+    let command = json!({
+        "command": platform_command("sleep 1.5", "Start-Sleep -Milliseconds 1500")
+    })
+    .to_string();
+    let model = ScriptedModel::start([calls(&[("c1", "bash", &command)])]);
+
+    let run = env
+        .exec(&model)
+        .args(["--max-wall-time-secs", "1"])
+        .prompt("Run the slow command.")
+        .run();
+
+    expect_budget_stop(
+        &run,
+        &json!({ "wall_time_budget": { "max_wall_time_ms": 1000 } }),
+    );
+    // The command was not cut off at the limit: it ran to its end.
+    assert_eq!(completed_calls(&run), [("c1", "completed")]);
+    let requests = model.finish();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+}
+
+#[test]
+fn turn_e_022_a_config_turn_budget_stops_the_run() {
+    let env = TestEnv::new();
+    env.write_user_config("[budget]\nmax_turns = 2\n");
+    let model = ScriptedModel::start([
+        calls(&[("c1", "read_file", READ_README)]),
+        calls(&[("c2", "read_file", READ_README)]),
+    ]);
+
+    let run = env
+        .exec(&model)
+        .prompt("Read README.md again and again.")
+        .run();
+
+    expect_budget_stop(&run, &json!({ "turn_budget": { "max_turns": 2 } }));
+    assert_eq!(
+        completed_calls(&run),
+        [("c1", "completed"), ("c2", "completed")]
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 2, "{requests:#?}");
+}
+
+#[test]
+fn turn_e_023_a_budget_stop_skips_the_verifier() {
+    let env = TestEnv::new();
+    let verifier = platform_command(
+        "touch verifier-ran",
+        "New-Item -ItemType File verifier-ran | Out-Null",
+    );
+    let model = ScriptedModel::start([calls(&[("c1", "read_file", READ_README)])]);
+
+    let run = env
+        .exec(&model)
+        .args(["--max-turns", "1", "--verifier"])
+        .arg(verifier)
+        .prompt("Read README.md.")
+        .run();
+
+    expect_budget_stop(&run, &json!({ "turn_budget": { "max_turns": 1 } }));
+    let verification: Vec<&str> = run
+        .events
+        .iter()
+        .filter_map(|event| event["type"].as_str())
+        .filter(|kind| kind.starts_with("verification."))
+        .collect();
+    assert!(
+        verification.is_empty(),
+        "the run reported a verification: {verification:?}"
+    );
+    assert!(
+        !env.exists("verifier-ran"),
+        "the verifier ran: verifier-ran exists"
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
+}
+
 /// The content of the `tool` message that answers call `id`, if the request
 /// has one.
 fn find_tool_result<'a>(request: &'a Request, id: &str) -> Option<&'a str> {
@@ -453,4 +802,119 @@ fn messages(request: &Request) -> &[Value] {
     request.json()["messages"]
         .as_array()
         .unwrap_or_else(|| panic!("the request body has no messages array: {request:#?}"))
+}
+
+/// A reply that writes a tool call into its text, with no real tool call.
+fn tool_call_as_text() -> Reply {
+    Stream::new()
+        .text(TOOL_CALL_AS_TEXT)
+        .finish("stop")
+        .usage(100, 10, 0)
+        .done()
+        .into()
+}
+
+/// The id and the status of every `tool.call.completed` event, in order.
+fn completed_calls(run: &ExecRun) -> Vec<(&str, &str)> {
+    run.events_of("tool.call.completed")
+        .into_iter()
+        .map(|event| {
+            let payload = &event["payload"];
+            (
+                payload["id"].as_str().unwrap_or("<no id>"),
+                payload["status"].as_str().unwrap_or("<no status>"),
+            )
+        })
+        .collect()
+}
+
+/// Asserts that a budget stopped the run: exit code 4, status
+/// `budget_exhausted`, `terminal.stopped.reason` equal to `reason` and an
+/// `error` event, before the run's end, that says a budget stopped it. Returns
+/// `terminal.stopped`.
+fn expect_budget_stop<'a>(run: &'a ExecRun, reason: &Value) -> &'a Value {
+    run.expect(4, "budget_exhausted");
+    let stopped = &run.completed()["terminal"]["stopped"];
+    assert_eq!(
+        &stopped["reason"], reason,
+        "the reason of the stop: {stopped:#}"
+    );
+    let errors: Vec<&str> = run
+        .events_of("error")
+        .iter()
+        .filter_map(|event| event["payload"]["message"].as_str())
+        .collect();
+    assert!(
+        errors
+            .iter()
+            .any(|message| message.starts_with("budget stopped")),
+        "no error event says a budget stopped the run; the errors are {errors:?}"
+    );
+    stopped
+}
+
+/// Asserts that the assistant messages of `request` hold `count` tool calls
+/// with ids of their own, and that exactly one `tool` message answers each: a
+/// provider refuses a conversation in which two calls share an id.
+fn assert_calls_answered_once(request: &Request, count: usize) {
+    let messages = messages(request);
+    let mut call_ids: Vec<&str> = messages
+        .iter()
+        .filter(|message| message["role"] == "assistant")
+        .flat_map(|message| message["tool_calls"].as_array().into_iter().flatten())
+        .filter_map(|call| call["id"].as_str())
+        .collect();
+    let mut answered_ids: Vec<&str> = messages
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .filter_map(|message| message["tool_call_id"].as_str())
+        .collect();
+    call_ids.sort_unstable();
+    answered_ids.sort_unstable();
+    assert_eq!(
+        call_ids.len(),
+        count,
+        "the calls of the request: {call_ids:?}"
+    );
+    let mut distinct = call_ids.clone();
+    distinct.dedup();
+    assert_eq!(distinct, call_ids, "two calls share an id: {call_ids:?}");
+    assert_eq!(
+        answered_ids, call_ids,
+        "each call needs exactly one tool message"
+    );
+}
+
+/// Asserts that `second` asks the model again after `first`: it carries an
+/// instruction that `first` did not have, placed after the prompt.
+fn assert_asked_again(first: &Request, second: &Request, prompt: &str) {
+    let prompt_at = messages(second)
+        .iter()
+        .position(|message| message["role"] == "user" && message["content"] == prompt)
+        .unwrap_or_else(|| panic!("the request does not hold the prompt {prompt:?}"));
+    let added = added_instructions(first, second);
+    assert!(
+        added.iter().any(|(position, _)| *position > prompt_at),
+        "the request carries no new instruction after the prompt (at {prompt_at}); the new \
+         texts of users and the system are {added:?}"
+    );
+}
+
+/// The `user` and `system` messages with text that `later` has and `earlier`
+/// lacks, each with its place in `later`: what was added to the conversation
+/// between the two requests.
+fn added_instructions<'a>(earlier: &Request, later: &'a Request) -> Vec<(usize, &'a str)> {
+    let before = messages(earlier);
+    messages(later)
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| !before.contains(message))
+        .filter(|(_, message)| message["role"] == "user" || message["role"] == "system")
+        .filter_map(|(position, message)| {
+            message["content"]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+                .map(|text| (position, text))
+        })
+        .collect()
 }
