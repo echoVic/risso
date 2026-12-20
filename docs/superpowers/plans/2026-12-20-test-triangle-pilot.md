@@ -119,7 +119,7 @@ impl Stream {
     pub fn crlf(self) -> Self;                               // later frames end with "\r\n\r\n"
     pub fn error_chunk(self, kind: &str, message: &str) -> Self; // {"error":{"type":kind,"message":message}}
     pub fn with_empty_error_fields(self) -> Self;            // every later chunk carries "error": ""
-    pub fn cut(self) -> Self;                                // close the connection here
+    pub fn cut(self) -> Self;                                // break the body here: close without the final empty chunk
 }
 pub struct StatusReply { /* status, headers, body, stall */ }
 impl StatusReply {
@@ -128,8 +128,8 @@ impl StatusReply {
     pub fn stall_after(self, bytes: usize) -> Self;          // send this many body bytes, then hold the connection open
 }
 
-pub fn answer(text: &str) -> Reply;                          // text, usage(100, 10, 0), finish("stop"), done
-pub fn calls(calls: &[(&str, &str, &str)]) -> Reply;         // (id, name, arguments); reasoning "Calling tools.", the calls, usage, finish("tool_calls"), done
+pub fn answer(text: &str) -> Reply;                          // text, finish("stop"), usage(100, 10, 0), done
+pub fn calls(calls: &[(&str, &str, &str)]) -> Reply;         // (id, name, arguments); reasoning "Calling tools.", the calls, finish("tool_calls"), usage, done
 ```
 
 - [ ] **Step 1: Write the harness self-tests** in `tests/interface/harness.rs` (they talk to the server over a raw `TcpStream`):
@@ -377,11 +377,11 @@ impl TestEnv { pub fn tui(&self, model: &ScriptedModel) -> Tui; }   // in pty.rs
 | `model_e_001_streamed_pieces_join_in_order` | `Stream`: `keep_alive()`, reasoning `推理` in two pieces (`推`, `理`), `crlf()`, text `你好，世界 🌏` in three pieces split between `世` and `界` and before `🌏`, finish, done | `reasoning_text()` and `message_text()` equal the full strings; `model.response.completed` has both in full |
 | `model_e_002_a_pause_mid_reply_does_not_cut_it` | text `part-1`, `pause(1 s)`, text `part-2`, finish, done | success; `message_text() == "part-1part-2"` |
 | `model_e_003_transient_statuses_are_retried` | four runs: `Reply::status(s).header("Retry-After","0")` for 429, 500, 503, 522, then `answer` | success each; one `provider.retry` each; two requests each |
-| `model_e_004_a_stream_cut_before_any_output_is_resent` | `Stream::new().cut()`, `answer("after-cut")` | success; `message_text()` ends with `after-cut` |
-| `model_e_005_a_stream_cut_after_some_text_is_retried` | text `partial-xyz` then `cut()`; `calls` of `read_file`; `answer` | success; request 3 contains exactly one assistant message before the tool result, and no message contains `partial-xyz` |
-| `model_e_006_a_tool_call_in_a_cut_stream_is_not_run` | `tool_call("c-cut","write_file",{"path":"cut.txt",…})` then `cut()`; `calls([("c-ok","write_file",{"path":"ok.txt",…})])`; `answer` | success; `ok.txt` exists, `cut.txt` does not; no `tool.call.requested` for `c-cut` |
+| `model_e_004_a_stream_cut_before_any_output_is_resent` | `Stream::new()` (ends cleanly with no data and no terminal marker), `answer("after-cut")` | success; `message_text()` ends with `after-cut` |
+| `model_e_005_a_stream_cut_after_some_text_is_retried` | two runs. Run A: text `partial-xyz`, then the stream ends cleanly without finish or `[DONE]`; run B: text `partial-xyz` then `cut()`. Each continues with `calls` of `read_file` and `answer` | success each; in each run request 3 contains exactly one assistant message before the tool result, and no message contains `partial-xyz` |
+| `model_e_006_a_tool_call_in_a_cut_stream_is_not_run` | `tool_call("c-cut","write_file",{"path":"cut.txt",…})`, then the stream ends cleanly without finish or `[DONE]`; `calls([("c-ok","write_file",{"path":"ok.txt",…})])`; `answer` | success; `ok.txt` exists, `cut.txt` does not; no `tool.call.requested` for `c-cut` |
 | `model_e_007_a_dropped_connection_is_retried` | `Reply::Drop`, `answer("after-drop")` | success; two requests |
-| `model_e_008_an_error_chunk_is_retried_with_deepseeks_reason` | `usage(500, 0, 0)` then `error_chunk("api_error","upstream overloaded")`; `answer` with `usage(100, 10, 0)` | success; a `provider.retry` reason contains `upstream overloaded`; total input usage is 600 |
+| `model_e_008_an_error_chunk_is_retried_with_deepseeks_reason` | an error chunk that carries usage, as DeepSeek sends it, written with `raw("data: {\"error\":{\"type\":\"api_error\",\"message\":\"upstream overloaded\"},\"usage\":{\"prompt_tokens\":500,…}}")`; `answer` with `usage(100, 10, 0)` | success; a `provider.retry` reason contains `upstream overloaded`; total input usage is 600 |
 | `model_e_009_an_empty_reply_is_asked_again_once` | two runs: empty `Stream` finish `stop`, then `answer`; reasoning-only `Stream` finish `stop`, then `answer` | success each; two requests each |
 | `model_e_010_a_stalled_error_body_does_not_hold_the_retry` | `Reply::status(503).header("Retry-After","0").body("x".repeat(100)).stall_after(10)`, `answer` | success |
 
@@ -403,7 +403,7 @@ impl TestEnv { pub fn tui(&self, model: &ScriptedModel) -> Tui; }   // in pty.rs
 | Test | Model | Asserts |
 |---|---|---|
 | `model_e_011_persistent_503_fails_after_five_sends` | 5 × `Reply::status(503)` with `Retry-After: 0` and `x-request-id: req-503` | `expect(1, "failed")`; five requests; four `provider.retry`; an `error` event containing `503` and `req-503` |
-| `model_e_012_streams_that_keep_breaking_fail` | N × text `p` then `cut()`, N found by running and at most 5 | exit 1; N requests; the `error` event says the stream ended early |
+| `model_e_012_streams_that_keep_breaking_fail` | two runs. Run A: N₁ × text `p` then a clean end without finish or `[DONE]`; run B: N₂ × text `p` then `cut()`. N₁ and N₂ found by running, each at most 5 | exit 1 each; N₁ and N₂ requests; each `error` event says how the stream ended (ended early / broke while reading) |
 | `model_e_013_two_empty_replies_fail_and_both_are_billed` | 2 × empty `Stream` with `usage(100, 5, 0)`, finish `stop` | exit 1; error contains `did not contain content or tool calls`; total input usage 200 |
 | `model_e_014_a_malformed_data_line_fails_the_run` | `raw("data: {not json")`, done | exit 1; one request; error contains `invalid SSE data JSON`; no message delta contains `not json` |
 | `model_e_015_rejected_key_and_empty_balance_fail_at_once` | run A `Reply::status(401)` with a DeepSeek auth error body; run B `Reply::status(402)` with `Insufficient Balance` | exit 1 and one request each; errors say the key was rejected and the balance is insufficient |
@@ -443,7 +443,7 @@ MODEL-E-021 follows Task 1: with the recommended answer it is removed here and c
 | `model_i_008_a_retry_is_announced_before_the_wait` | `Reply::status(503)` with `Retry-After: 1`, `x-request-id: req-1`; `answer` | `provider.retry`: attempt 1, max_attempts 5, `delay_ms` ≥ 1000, kind `server`, reason contains `503` and `req-1`; its `timestamp_ms` is at least 900 ms before request 2's `received_unix_ms` |
 | `model_i_009_retry_after_is_honoured` | `Reply::status(429)` with `Retry-After: 1`; `answer` | request 2 arrives at least 1000 ms after request 1 |
 | `model_i_010_the_default_backoff_is_about_one_second` | `Reply::status(503)` without `Retry-After`; `answer` | `provider.retry.delay_ms` between 900 and 1100 |
-| `model_i_011_usage_counts_the_failed_attempt_but_context_does_not` | `usage(1000, 10, 0)`, text `p`, `cut()`; text `done`, `usage(1000, 10, 0)`, finish, done | cumulative input usage 2000; the last `context.updated` reflects one attempt (1000 input) |
+| `model_i_011_usage_counts_the_failed_attempt_but_context_does_not` | `usage(1000, 10, 0)`, text `p`, then a clean end without finish or `[DONE]`; text `done`, finish, `usage(1000, 10, 0)`, done | cumulative input usage 2000; the last `context.updated` reflects one attempt (1000 input) |
 | `model_i_012_errors_name_the_request_id_by_priority` | three runs of `Reply::status(401)` with headers {x-request-id a, request-id b, x-deepseek-request-id c}, {b, c}, {c} | errors contain `a`, `b`, `c` respectively, and not the lower-priority ids |
 | `model_i_013_same_service_redirects_keep_the_request` | run A `Redirect{307, "/v2/chat/completions"}`, `answer`; run B the same with 308; run C redirects to `/loop` until the send limit | A, B: request 2 is a POST to `/v2/chat/completions` with the same body and the key; C: exit 1 with an error about the send budget |
 | `model_i_014_cross_service_redirects_drop_the_key` | model A `Redirect{307, <B.url()>/chat/completions}`; model B `answer` | B's request has no `authorization` header |
