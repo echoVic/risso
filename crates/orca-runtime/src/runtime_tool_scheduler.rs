@@ -670,6 +670,112 @@ mod tests {
         assert_eq!(ids(&dispatch), ["a", "local"]);
     }
 
+    /// A bash call may be irreversible and an MCP tool may have changed since
+    /// it was confirmed. Only the approval gate a call goes through on its own
+    /// asks the person about either; a batch is checked against the approval
+    /// policy alone, which in full-auto allows both. So neither joins a batch,
+    /// with or without a budget.
+    #[test]
+    fn scheduler_runs_a_bash_call_or_an_mcp_call_on_its_own_never_in_a_batch() {
+        fn dispatch<'r>(
+            config: &RunConfig,
+            registry: &McpRegistry,
+            state: &RuntimeSamplingRequestState,
+            requests: &'r [ToolRequest],
+            budget: NetworkReadBudget,
+        ) -> RuntimeToolDispatch<'r> {
+            let policy = crate::tool_execution::policy_for_tool_execution(config);
+            RuntimeToolDispatchScheduler::new(config, 0)
+                .with_network_budget(budget)
+                .next_dispatch(
+                    state,
+                    requests,
+                    Some(NetworkReadScheduling {
+                        policy: &policy,
+                        mcp_registry: registry,
+                        sequential_until: &mut 0,
+                        tool_allowed: &|_| true,
+                    }),
+                )
+                .expect("dispatch")
+        }
+
+        let config = budgeted_config();
+        let home = tempfile::tempdir().expect("home");
+        let registry = McpRegistry::from_changed_tools_for_test(
+            vec![orca_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: json!({"type": "object"}),
+                read_only: true,
+            }],
+            &["mcp__docs__search"],
+            home.path().join("mcp-credentials.json"),
+        );
+        let bash = ToolRequest {
+            raw_arguments: Some(json!({"command": "git push --force origin main"}).to_string()),
+            target: Some("git push --force origin main".to_string()),
+            ..request("bash", ToolName::Bash, ActionKind::Shell)
+        };
+        let mcp = ToolRequest {
+            raw_arguments: Some("{}".to_string()),
+            target: None,
+            ..request(
+                "mcp",
+                ToolName::Mcp("mcp__docs__search".to_string()),
+                ActionKind::Read,
+            )
+        };
+        let local = |id| request(id, ToolName::ReadFile, ActionKind::Read);
+
+        for budget in [
+            NetworkReadBudget::UNLIMITED,
+            NetworkReadBudget::Remaining {
+                tool_calls: Some(10),
+                cost_usd_micros: Some(1_000_000),
+            },
+        ] {
+            for call in [&bash, &mcp] {
+                let id = call.id.as_str();
+                // Between network reads, the call ends the batch and runs next,
+                // on its own.
+                let requests = [fetch("a"), fetch("b"), call.clone(), fetch("c")];
+                let mut state = RuntimeSamplingRequestState::new();
+                let first = dispatch(&config, &registry, &state, &requests, budget);
+                let RuntimeToolDispatch::NetworkReadBatch(window) = &first else {
+                    panic!("{id}, {budget:?}: the fetches before it run together");
+                };
+                assert_eq!(ids(&first), ["a", "b"], "{id}, {budget:?}");
+                state.advance_tool_cursor_to_window_end(window);
+                let next = dispatch(&config, &registry, &state, &requests, budget);
+                assert!(
+                    matches!(next, RuntimeToolDispatch::Normal(request) if request.id == id),
+                    "{id}, {budget:?}"
+                );
+
+                // Ahead of network reads or local reads, it runs on its own.
+                for requests in [
+                    [call.clone(), fetch("a"), fetch("b")],
+                    [call.clone(), local("x"), local("y")],
+                ] {
+                    let first = dispatch(
+                        &config,
+                        &registry,
+                        &RuntimeSamplingRequestState::new(),
+                        &requests,
+                        budget,
+                    );
+                    assert!(
+                        matches!(first, RuntimeToolDispatch::Normal(request) if request.id == id),
+                        "{id}, {budget:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn scheduler_limits_a_parallel_window_to_remaining_tool_call_allowance() {
         let config = config();
