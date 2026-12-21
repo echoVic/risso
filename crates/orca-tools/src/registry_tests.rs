@@ -345,6 +345,53 @@ fn memory_read_description_explains_keywords_separated_by_spaces() {
 }
 
 #[test]
+fn history_search_is_a_read_only_tool_offered_with_memory() {
+    let registry = tool_registry_with_memory(None, &[], false, Default::default(), true);
+    let spec = registry.get("history_search").expect("history_search").spec();
+    assert_eq!(spec.name, ToolName::HistorySearch);
+    assert!(spec.capabilities.is_read_only());
+    assert_eq!(spec.capabilities.action_kind(), ActionKind::Read);
+    assert_eq!(
+        spec.input_schema,
+        json!({"type":"object","properties":{
+            "query":{"type":"string","minLength":1},
+            "scope":{"type":"string","enum":["project","all"]},
+            "session_id":{"type":"string","minLength":1}},
+            "required":["query"],"additionalProperties":false})
+    );
+    let description = memory_tool_description("history_search");
+    for phrase in [
+        "Search your earlier conversations with the person",
+        "query is keywords separated by spaces",
+        "those with more of them first, then the newest",
+        "Separate keywords with spaces in Chinese too: a run of characters without spaces is matched as one string.",
+        r#"scope "project" (the default)"#,
+        "pass its session_id",
+        "Tool results and the current conversation are not searched.",
+    ] {
+        assert!(description.contains(phrase), "{phrase}");
+    }
+    assert!(
+        description.chars().count() <= 820,
+        "{}",
+        description.chars().count()
+    );
+    let without_memory = tool_registry_with_memory(None, &[], false, Default::default(), false);
+    assert!(without_memory.get("history_search").is_none());
+    let external = ExternalTool::new(ExternalToolConfig {
+        name: "history_search".to_string(),
+        description: "a user tool".to_string(),
+        action_kind: ActionKind::Read,
+        command: "printf found".to_string(),
+        schema: json!({}),
+    });
+    assert_eq!(
+        external.spec.name,
+        ToolName::External("history_search".into())
+    );
+}
+
+#[test]
 fn memory_write_description_asks_for_the_rule_in_the_description() {
     let description = memory_tool_description("memory_write");
     for phrase in [
