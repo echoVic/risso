@@ -1914,6 +1914,11 @@ mod tests {
         );
     }
 
+    #[test]
+    fn streaming_requests_wait_120_seconds_for_response_headers() {
+        assert_eq!(response_header_timeout(), Duration::from_secs(120));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn streaming_retry_backoff_stops_when_cancelled() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind retry endpoint");
@@ -2169,29 +2174,14 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn streaming_retry_sends_again_after_a_header_timeout() {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind endpoint");
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = thread::spawn(move || {
-            use std::io::BufRead;
-            // The first request gets no answer; the retry gets one.
-            let (silent, _) = listener.accept().expect("accept the first request");
-            let (mut answered, _) = listener.accept().expect("accept the retry");
-            answered
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut reader = std::io::BufReader::new(&mut answered);
-            assert!(reader.by_ref().lines().any(|line| line.unwrap().is_empty()));
-            answered
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-                .unwrap();
-            drop(silent);
-        });
+        // Neither send is answered, so no answer has to arrive in time: the
+        // retry shows as a second connection and a reported wait.
+        let (url, stop, server) = silent_server();
         let client = streaming_client().expect("streaming client");
         let budget = RetryBudget::new(2, Duration::from_secs(5), None);
         let mut reports = Vec::new();
-        // A hang detector, not a bound on the product. The limit leaves the
-        // answered retry room for a slow test machine.
-        let response = tokio::time::timeout(
+        // A hang detector, not a bound on the product.
+        let result = tokio::time::timeout(
             Duration::from_secs(5),
             execute_streaming_with_retry_details(
                 &client,
@@ -2199,15 +2189,17 @@ mod tests {
                 &CancelToken::new(),
                 &budget,
                 None,
-                Duration::from_millis(250),
+                Duration::from_millis(50),
                 |report| reports.push(report),
             ),
         )
-        .await
-        .expect("the send was still waiting for response headers after 5 s")
-        .expect("the retry was answered");
-        assert_eq!(response.text().await.unwrap(), "ok");
-        server.join().unwrap();
+        .await;
+        let _ = stop.send(());
+        let accepted = server.join().unwrap();
+        let failure = result
+            .expect("the send was still waiting for response headers after 5 s")
+            .unwrap_err();
+        assert_eq!(accepted, 2);
         assert_eq!(budget.attempts(), 2);
         let [Some(retry), None] = reports.as_slice() else {
             panic!("expected one reported wait and one clear, got {reports:?}");
@@ -2216,10 +2208,12 @@ mod tests {
         assert!(
             retry
                 .reason
-                .contains("the server sent no response headers within 250ms"),
+                .contains("the server sent no response headers within 50ms"),
             "{}",
             retry.reason
         );
+        let error = crate::deepseek_http::provider_request_error(failure);
+        assert_eq!(error.kind, ProviderErrorKind::Timeout);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -627,7 +627,7 @@ The default (and only production) provider is DeepSeek. Internal test providers 
 - Streaming: SSE with real-time reasoning/content deltas
 - Authentication: `DEEPSEEK_API_KEY` (required)
 - HTTP retry: up to 3 retries after the initial send, with exponential backoff and integer/date `Retry-After`; runtime, transport and response recovery share a logical send/wait budget. Same-process endpoint-path and credential digests share 429/503 cooldown.
-- Timeout: 30s to connect; 120s for the response headers of each request, streamed turns included; 300s between reads of a streamed body
+- Timeout: 30s to connect. A turn's streamed request waits at most 120s for the response headers, then at most 300s between reads of the body, with no total limit unless `--max-wall-time-secs` sets one. Other requests (summaries, replays, the final report, non-streamed calls) end after at most 120s in total.
 - `finish_reason=length` → error (response truncated)
 - `finish_reason=content_filter` → error (content blocked)
 

@@ -20,3 +20,5 @@ tracing = { workspace = true }
 [dev-dependencies]
 tempfile = { workspace = true }
 orca-core = { path = "../orca-core", features = ["test-utils"] }
+# A paused clock (`start_paused`) lets a test wait out the real 120 s header limit.
+tokio = { workspace = true, features = ["test-util"] }

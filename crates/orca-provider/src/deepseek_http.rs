@@ -2391,6 +2391,59 @@ done
         assert!(!error.is_retryable());
     }
 
+    // The clock is paused and moves on whenever the runtime is idle, so the
+    // turn waits out its real 120 s limit at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_turn_stops_waiting_for_response_headers_after_120_seconds() {
+        // Nobody accepts from the listener: the connection opens and takes the
+        // request, and no response ever comes.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind silent endpoint");
+        let mut conversation = Conversation::new();
+        conversation.add_user("hello".to_string());
+        let config = ProviderConfig {
+            api_key: Some("test-key".to_string()),
+            base_url: Some(format!("http://{}", listener.local_addr().unwrap())),
+            model: Some(FLASH_MODEL.to_string()),
+            reasoning_effort: orca_core::config::ReasoningEffort::default(),
+            tools_override: Some(Vec::new()),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        };
+        let started = tokio::time::Instant::now();
+        // A hang detector in paused time, so it costs no real time.
+        let result = tokio::time::timeout(
+            Duration::from_secs(200),
+            request_chat_streaming_with_budget(
+                StreamingRequest::Turn(&conversation),
+                &config,
+                &CancelToken::new(),
+                &mut |_| {},
+                &RetryBudget::new(1, Duration::from_secs(1), None),
+            ),
+        )
+        .await;
+        let waited = started.elapsed();
+        drop(listener);
+        let error = result
+            .expect("the turn was still waiting for response headers after 200 s")
+            .unwrap_err()
+            .into_provider_error()
+            .0;
+        assert!(
+            waited >= Duration::from_secs(120),
+            "gave up after {waited:?}"
+        );
+        assert_eq!(error.kind, ProviderErrorKind::Timeout);
+        assert!(
+            error
+                .message
+                .contains("the server sent no response headers within 120s"),
+            "{}",
+            error.message
+        );
+    }
+
     #[tokio::test]
     async fn strict_beta_400_without_schema_rejection_is_terminal() {
         let (conversation, mut config) = http_error_fixture(
