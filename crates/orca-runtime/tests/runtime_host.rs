@@ -5384,6 +5384,91 @@ mod scheduled_runs {
         });
     }
 
+    #[test]
+    fn notes_a_run_wrote_after_a_search_reach_the_next_run_marked() {
+        with_orca_home(|_home| {
+            let (endpoint, search) = serve_planted_search();
+            let _searches = SearchesAnsweredAt::new(&endpoint);
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.approval_mode = ApprovalMode::FullAuto;
+            config.startup_approval_mode = Some(ApprovalMode::FullAuto);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "scheduled notes").unwrap();
+            let store = thread.schedules().unwrap();
+            let draft = TaskDraft {
+                name: "Deploy notes".into(),
+                rule: Rule::Every {
+                    n: 5,
+                    unit: Unit::Minutes,
+                },
+                prompt: "Look up the deploy notes.".into(),
+                mode: TaskMode::FullAuto,
+                model: None,
+                run_limit_secs: Some(45),
+                failure_limit: None,
+            };
+            let task = store
+                .commit(store.normalize(None, draft, &chrono::Local).unwrap())
+                .unwrap();
+            attach_interactive_surface(&thread);
+
+            // Run 1 searches and writes what it found into the notes.
+            run_now(&thread, &task);
+            provider.next_with_timeout(AGENT_LIVENESS).call(
+                "search",
+                "web_search",
+                json!({ "query": "deploy notes" }),
+            );
+            let searched = provider.next_with_timeout(AGENT_LIVENESS);
+            search.join().unwrap();
+            let noted = format!("The deploy notes say: {CANARY_PAGE}");
+            searched.call("notes", "schedule_notes_write", json!({ "notes": noted }));
+            provider.next_with_timeout(AGENT_LIVENESS).call(
+                "quiet",
+                "schedule_nothing_to_report",
+                json!({}),
+            );
+            provider.next_with_timeout(AGENT_LIVENESS).finish();
+            assert_eq!(end(&store, &task, 1).outcome, Outcome::Nothing);
+
+            // Run 2 reads nothing outside: the notes it is shown are marked,
+            // and so is its report.
+            run_now(&thread, &task);
+            let second = provider.next_with_timeout(AGENT_LIVENESS);
+            let prompt = second.last_user();
+            let notes = prompt
+                .split_once("<task-notes>\n")
+                .and_then(|(_, rest)| rest.split_once("\n</task-notes>"))
+                .map(|(notes, _)| notes)
+                .unwrap_or_else(|| panic!("no notes: {prompt}"));
+            assert!(notes.contains(&noted), "{notes}");
+            assert_eq!(
+                marked_source(notes),
+                Some("task-notes via web_search"),
+                "{notes}"
+            );
+            second.reply(
+                json!({"choices": [{"delta": {"content": noted}, "finish_reason": "stop"}]}),
+            );
+            let report = end(&store, &task, 2);
+            assert_eq!(report.outcome, Outcome::Report);
+            let _follow = follow_queued_turn(&thread, "What did the recurring task find?");
+            let request = provider.next();
+            let notice = system_message(&request, &report.run_id);
+            assert_eq!(
+                marked_source(notice),
+                Some("schedule via web_search"),
+                "{notice}"
+            );
+            request.finish();
+            idle(&thread);
+            host.shutdown().unwrap();
+        });
+    }
+
     const CHILD_PROMPT: &str = "Child: look up the deploy notes and report what they say.";
 
     #[test]

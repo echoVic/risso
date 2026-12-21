@@ -1158,6 +1158,16 @@ impl Conversation {
         &self.external_reads
     }
 
+    /// The read an agent names when what it wrote is passed on: one it made
+    /// itself before one passed on to it (`… via …`), else the latest.
+    pub fn external_read_to_pass_on(&self) -> Option<&crate::external_content::ExternalSource> {
+        self.external_reads
+            .iter()
+            .rev()
+            .find(|read| !read.label().contains(" via "))
+            .or(self.external_reads.last())
+    }
+
     /// A new turn has read nothing from outside the workspace yet, except
     /// the notices delivered for it before it started.
     pub fn start_turn_external_reads(&mut self) {

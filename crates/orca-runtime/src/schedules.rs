@@ -974,7 +974,22 @@ impl ScheduleStore {
         Ok(state.files.notes(id)?)
     }
 
-    pub fn write_notes(&self, id: &str, text: &str) -> Result<(), ScheduleError> {
+    /// What the run that wrote the task's notes had read from outside the
+    /// workspace, when it had: the next run is shown them marked.
+    pub fn notes_read(&self, id: &str) -> Result<Option<String>, ScheduleError> {
+        let state = self.state.lock().expect("schedule state lock");
+        state.snapshot.index(id)?;
+        Ok(state.files.notes_read(id)?)
+    }
+
+    /// Replaces the task's notes. `read` is what the writing run had read
+    /// from outside the workspace; it is saved redacted.
+    pub fn write_notes(
+        &self,
+        id: &str,
+        text: &str,
+        read: Option<&str>,
+    ) -> Result<(), ScheduleError> {
         let mut state = self.state.lock().expect("schedule state lock");
         state.ensure_writable()?;
         state.snapshot.live_index(id)?;
@@ -983,7 +998,8 @@ impl ScheduleStore {
                 "Task notes can be at most {MAX_NOTES_BYTES} bytes."
             )));
         }
-        Ok(state.files.write_notes(id, text)?)
+        let read = read.map(crate::thread_store::redact_sensitive_text);
+        Ok(state.files.write_notes(id, text, read.as_deref())?)
     }
 
     pub fn runs(&self, id: &str, limit: usize) -> Result<Vec<RunRecord>, ScheduleError> {
@@ -2032,7 +2048,7 @@ mod tests {
             Err(ScheduleError::ReadOnly)
         ));
         assert_eq!(
-            restored.write_notes("s1", "test"),
+            restored.write_notes("s1", "test", None),
             Err(ScheduleError::ReadOnly)
         );
         assert!(restored.take_due(&Utc).is_empty());
@@ -2365,7 +2381,7 @@ mod tests {
             store.resume("s1", &Utc).unwrap().next_due_at_ms,
             Some(22 * MINUTE)
         );
-        store.write_notes("s1", "keep me").unwrap();
+        store.write_notes("s1", "keep me", None).unwrap();
         store.delete("s1").unwrap();
         assert_eq!(store.list().len(), 2);
         assert_eq!(store.notes("s1").unwrap(), "keep me");

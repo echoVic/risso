@@ -263,7 +263,17 @@ impl<'a> RuntimeToolRouter<'a> {
                 let thread_store = extension_stores
                     .map(|stores| stores.thread_store())
                     .unwrap_or(&self.runtime.thread_extensions);
-                Ok(execute_scheduled_tool(execution_request, thread_store))
+                // What the run read so far, itself or through an agent below
+                // it, is saved with the notes it writes.
+                let read = parent_conversation
+                    .and_then(orca_core::conversation::Conversation::external_read_to_pass_on)
+                    .map(|read| read.label().to_owned())
+                    .or_else(|| task_id.and_then(|id| task_registry.external_read_in_tree(id)));
+                Ok(execute_scheduled_tool(
+                    execution_request,
+                    thread_store,
+                    read.as_deref(),
+                ))
             }
             RuntimeSpecialToolDispatch::Schedule => {
                 let thread_store = extension_stores
@@ -667,6 +677,7 @@ impl<'a> RuntimeToolRouter<'a> {
 fn execute_scheduled_tool(
     request: &tool_types::ToolRequest,
     thread_store: &crate::extension::ExtensionData,
+    read: Option<&str>,
 ) -> tool_types::ToolResult {
     use crate::schedules::{MAX_NOTES_BYTES, ScheduleError, run::ScheduledRunContext};
     use tool_types::{ToolName, ToolResult};
@@ -700,7 +711,7 @@ fn execute_scheduled_tool(
             ),
         );
     }
-    match run.store.write_notes(&run.task_id, &notes.notes) {
+    match run.store.write_notes(&run.task_id, &notes.notes, read) {
         Ok(()) => {
             ToolResult::completed(request, format!("Saved the notes ({bytes} bytes)."), false)
         }

@@ -371,11 +371,14 @@ impl ThreadActor {
             let notes = store
                 .notes(&run.task.id)
                 .map_err(|error| error.to_string())?;
+            let notes_read = store
+                .notes_read(&run.task.id)
+                .map_err(|error| error.to_string())?;
             let controller = self
                 .agent_controller
                 .clone()
                 .ok_or_else(|| "the agent runtime is unavailable".to_string())?;
-            Ok::<_, String>((owner_session.to_owned(), notes, controller))
+            Ok::<_, String>((owner_session.to_owned(), (notes, notes_read), controller))
         };
         let registry = &self.handle.task_registry;
         let description = format!("{} · scheduled", run.task.name);
@@ -441,13 +444,18 @@ impl ThreadActor {
             },
         );
         let previous_thread = self.schedule_runs.ended_threads.get(&run.task.id).cloned();
-        let started = prepared.and_then(|(owner_session, notes, controller)| {
+        let started = prepared.and_then(|(owner_session, (notes, notes_read), controller)| {
             let agent = agent.as_ref().expect("prepared admitted run");
+            // Notes a run wrote after reading outside the workspace: this run
+            // reads them too, and its report counts that.
+            if let Some(read) = notes_read.as_deref() {
+                registry.record_external_read(&agent.id, read)?;
+            }
             let launch = AgentLaunchRequest {
                 agent_id: agent.id.clone(),
                 task_registry: registry.clone(),
                 description,
-                prompt: run_prompt(&run, &notes, &Local),
+                prompt: run_prompt(&run, &notes, notes_read.as_deref(), &Local),
                 model: None,
                 subagent_type: SubagentType::General,
                 mode: AgentRunMode::Sync,

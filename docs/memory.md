@@ -66,7 +66,11 @@ workspace, so it needs no approval in any mode, plan mode included, unless
 the turn read text from outside the workspace: a `web_search` or `web_fetch`
 result, an MCP result, what computer use read from the screen, or what a
 child agent, a workflow or a recurring-task run reports when it, or an agent
-below it, read any of these. A report that arrives while no turn runs, or as
+below it, read any of these. A recurring task's notes carry this from one
+run to the next: notes written by a run that had read such text are shown to
+the next run marked (`task-notes via web_search`, say), and that run's report
+counts as having read it, until a run that read nothing outside replaces the
+notes. A report that arrives while no turn runs, or as
 a turn starts, counts for the turn it is delivered into: the next one to
 start. A resumed workflow that reuses an agent's earlier answer counts what
 that agent read when it ran; when Risso has no record of that, the answer
