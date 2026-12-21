@@ -28,6 +28,6 @@ Whether a turn read external content is kept in memory only: a turn continued af
   - a child's read reaching its parent through the sync result, a notice, `task_wait` and `task_read_output`;
   - the card;
   - every place people and clients see results without the marker.
-- `cargo test` for `orca-core`, `orca-tools`, `orca-runtime` and `orca-tui`, `cli_contracts` and `tui_pty_contract` pass. The exceptions also fail at `b8c2dd53` on the same machine (temp dirs inside a Git checkout, a sandbox without `~/.ssh`), or pass when run alone.
+- `cargo test` for `orca-core`, `orca-tools`, `orca-runtime` and `orca-tui`, `cli_contracts` and `tui_pty_contract` pass. The exceptions also fail at `b8c2dd53` on the same machine (temp dirs inside a Git checkout, a sandbox without `~/.ssh`), or pass when run alone. With the temp dir outside any Git checkout, all of them pass except the ones that need the sandbox. That includes the provider prefix digests, which are updated for the new sentence, and the prefix budget.
 - `cargo clippy --workspace --all-targets` adds no warnings, and `cargo fmt --check` reports only files that were already unformatted.
 - The four boundary validators and their self-tests pass.
