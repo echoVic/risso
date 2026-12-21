@@ -62,6 +62,16 @@ pub struct MemoryImportFailure {
     pub source: PathBuf,
     pub reason: String,
     pub item: bool,
+    /// For a note skipped because it looks like a secret, the id that
+    /// [`RuntimeSurfaceHostHandle::remove_skipped_memory_note`] takes to remove
+    /// it from its old file. `None` for every other failure.
+    pub removable: Option<String>,
+    /// For a project's old notes file, the project's id: the name of its
+    /// directory under `projects`.
+    pub project_id: Option<String>,
+    /// For a project's old notes file, the working directory the project was
+    /// last seen in, from its `project.json`, when that can be read.
+    pub project_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -87,10 +97,18 @@ impl RuntimeSurfaceHostHandle {
         let failures = store
             .import_legacy()
             .into_iter()
-            .map(|failure| MemoryImportFailure {
-                source: failure.source,
-                item: failure.item,
-                reason: failure.reason,
+            .map(|failure| {
+                let (project_id, project_dir) = store
+                    .notes_project(&failure.source)
+                    .map_or((None, None), |(id, dir)| (Some(id), dir));
+                MemoryImportFailure {
+                    source: failure.source,
+                    item: failure.item,
+                    reason: failure.reason,
+                    removable: failure.removable,
+                    project_id,
+                    project_dir,
+                }
             })
             .collect();
         let mut page = MemoryPage {
@@ -153,6 +171,26 @@ impl RuntimeSurfaceHostHandle {
         default_memory()?
             .delete(name, None)
             .map_err(|e| e.to_string())
+    }
+
+    /// Removes a note the import skipped as a secret from its old file; the
+    /// rest of the file stays as it is. Returns a notice when the note was no
+    /// longer there as the page listed it. `file` is how the page names the
+    /// old file; the notice and the errors name it the same way.
+    pub fn remove_skipped_memory_note(
+        source: &Path,
+        note: &str,
+        file: &str,
+    ) -> Result<Option<String>, String> {
+        use crate::memory::agent::SkippedNoteRemoval;
+        match default_memory()?.remove_skipped_note(source, note) {
+            Ok(SkippedNoteRemoval::Removed) => Ok(None),
+            Ok(SkippedNoteRemoval::Gone) => Ok(Some(format!("That note is no longer in {file}."))),
+            Ok(SkippedNoteRemoval::Changed) => Ok(Some(format!(
+                "That note is no longer in {file} as listed, so nothing was removed. The page now lists the file's notes as they are."
+            ))),
+            Err(error) => Err(error.message(file)),
+        }
     }
 
     /// Read saved thread projections without acquiring an owner lease. Opening
@@ -954,9 +992,11 @@ mod memory_page_tests {
         };
         assert_eq!(failed.source, old.join("memory.md"));
         assert!(!failed.item);
+        assert_eq!(failed.removable, None);
         assert_eq!(failed.reason, "invalid project memory metadata");
         assert_eq!(skipped.source, memory.join("user.md"));
         assert!(skipped.item);
+        assert!(skipped.removable.is_some());
         assert_eq!(
             skipped.reason,
             "This looks like it contains a secret; memory does not keep secrets."
@@ -971,5 +1011,150 @@ mod memory_page_tests {
             RuntimeSurfaceHostHandle::delete_memory("absent").unwrap_err(),
             "There is no memory named absent."
         );
+    }
+
+    #[test]
+    fn memory_page_surface_removes_a_skipped_secret_from_its_old_file() {
+        let home = tempfile::tempdir().unwrap();
+        let _redirect = crate::history::redirect_test_orca_home(home.path());
+        let memory = home.path().join("memory");
+        fs::create_dir_all(&memory).unwrap();
+        let user = memory.join("user.md");
+        let secret = ["sk", "fixture"].join("-");
+        fs::write(&user, format!("- kept\r\n- {secret}\r\n- last")).unwrap();
+        let page = RuntimeSurfaceHostHandle::list_memory(home.path(), true).unwrap();
+        let [skipped] = page.failures.as_slice() else {
+            panic!("{:?}", page.failures)
+        };
+        let note = skipped.removable.clone().unwrap();
+        assert!(!note.contains(&secret));
+
+        // The page names the file; the messages use the same name.
+        let file = "~/.risso/memory/user.md";
+        assert_eq!(
+            RuntimeSurfaceHostHandle::remove_skipped_memory_note(&skipped.source, &note, file),
+            Ok(None)
+        );
+        assert_eq!(fs::read_to_string(&user).unwrap(), "- kept\r\n- last");
+        let page = RuntimeSurfaceHostHandle::list_memory(home.path(), true).unwrap();
+        assert!(page.failures.is_empty(), "{:?}", page.failures);
+        assert_eq!(page.general.len(), 2);
+        assert_eq!(
+            RuntimeSurfaceHostHandle::remove_skipped_memory_note(&user, &note, file),
+            Ok(Some(
+                "That note is no longer in ~/.risso/memory/user.md.".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn memory_page_surface_says_when_a_note_changed_since_it_was_listed() {
+        let home = tempfile::tempdir().unwrap();
+        let _redirect = crate::history::redirect_test_orca_home(home.path());
+        let memory = home.path().join("memory");
+        fs::create_dir_all(&memory).unwrap();
+        let user = memory.join("user.md");
+        let secret = ["sk", "fixture"].join("-");
+        fs::write(&user, format!("- {secret}\n")).unwrap();
+        let page = RuntimeSurfaceHostHandle::list_memory(home.path(), true).unwrap();
+        let note = page.failures[0].removable.clone().unwrap();
+        // Edited after the page listed the note.
+        let edited = format!("- prefix {secret} suffix\n");
+        fs::write(&user, &edited).unwrap();
+
+        assert_eq!(
+            RuntimeSurfaceHostHandle::remove_skipped_memory_note(&user, &note, "~/notes.md"),
+            Ok(Some(
+                "That note is no longer in ~/notes.md as listed, so nothing was removed. The page now lists the file's notes as they are.".into()
+            ))
+        );
+        assert_eq!(fs::read_to_string(&user).unwrap(), edited);
+        let page = RuntimeSurfaceHostHandle::list_memory(home.path(), true).unwrap();
+        let [skipped] = page.failures.as_slice() else {
+            panic!("{:?}", page.failures)
+        };
+        assert!(skipped.removable.is_some());
+        assert_ne!(skipped.removable, Some(note));
+    }
+
+    #[test]
+    fn memory_page_surface_names_the_old_file_in_a_failed_removal() {
+        let home = tempfile::tempdir().unwrap();
+        let _redirect = crate::history::redirect_test_orca_home(home.path());
+        let memory = home.path().join("memory");
+        fs::create_dir_all(&memory).unwrap();
+        let user = memory.join("user.md");
+        let secret = ["sk", "fixture"].join("-");
+        let (head, tail) = secret.split_at(5);
+        // Taking the copy out of the second note would join its halves into
+        // the note again, so nothing is removed.
+        let content = format!("- {secret}\n- {head}{secret}{tail}\n");
+        fs::write(&user, &content).unwrap();
+        RuntimeSurfaceHostHandle::list_memory(home.path(), true).unwrap();
+        let note: String = {
+            use sha2::Digest;
+            sha2::Sha256::digest(secret.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
+
+        let error =
+            RuntimeSurfaceHostHandle::remove_skipped_memory_note(&user, &note, "~/notes.md")
+                .unwrap_err();
+        assert_eq!(
+            error,
+            "~/notes.md still holds the note. A copy of it could not be removed safely, so the file was not changed."
+        );
+        assert!(!error.contains(&secret));
+        assert_eq!(fs::read_to_string(&user).unwrap(), content);
+    }
+
+    #[test]
+    fn memory_page_surface_gives_the_project_of_old_project_notes() {
+        let home = tempfile::tempdir().unwrap();
+        let _redirect = crate::history::redirect_test_orca_home(home.path());
+        let memory = home.path().join("memory");
+        let secret = ["sk", "fixture"].join("-");
+        let id = "0123456789abcdef".repeat(4);
+        let known = memory.join("projects").join(&id);
+        fs::create_dir_all(&known).unwrap();
+        let cwd = home.path().join("code").join("app");
+        fs::write(
+            known.join("project.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "project_identity": "path:/code/app",
+                "last_seen_cwd": cwd,
+                "updated_at_ms": 0,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(known.join("memory.md"), format!("- {secret}\n")).unwrap();
+        let unknown = memory.join("projects").join("legacy");
+        fs::create_dir_all(&unknown).unwrap();
+        fs::write(unknown.join("project.json"), "invalid").unwrap();
+        fs::write(unknown.join("memory.md"), "- old").unwrap();
+        fs::write(memory.join("user.md"), format!("- {secret}\n")).unwrap();
+
+        let page = RuntimeSurfaceHostHandle::list_memory(home.path(), true).unwrap();
+        let failure = |source: PathBuf| {
+            page.failures
+                .iter()
+                .find(|failure| failure.source == source)
+                .unwrap_or_else(|| panic!("{} in {:?}", source.display(), page.failures))
+        };
+        let named = failure(known.join("memory.md"));
+        assert!(named.item);
+        assert_eq!(named.project_id.as_deref(), Some(id.as_str()));
+        assert_eq!(named.project_dir.as_deref(), Some(cwd.as_path()));
+        let unnamed = failure(unknown.join("memory.md"));
+        assert!(!unnamed.item);
+        assert_eq!(unnamed.project_id.as_deref(), Some("legacy"));
+        assert_eq!(unnamed.project_dir, None);
+        let user = failure(memory.join("user.md"));
+        assert_eq!(user.project_id, None);
+        assert_eq!(user.project_dir, None);
     }
 }

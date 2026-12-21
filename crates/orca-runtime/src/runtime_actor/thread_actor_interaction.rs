@@ -1684,10 +1684,18 @@ impl ThreadActor {
             .interactions
             .operation_origin_attachments
             .get(&fence.operation_id);
-        let attachment_id = self.resident_surface.hub.select_interaction_attachment_for(
+        // When no attached client can answer, refuse before anything is
+        // committed: the tool call fails and the turn goes on, instead of the
+        // interaction being cancelled as unavailable and failing the turn.
+        let Some(attachment_id) = self.resident_surface.hub.select_interaction_attachment_for(
             surface::SurfaceInteractionKind::UserInput,
             preferred,
-        );
+        ) else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "no runtime surface can answer user input",
+            ));
+        };
         let interaction_id =
             surface::SurfaceInteractionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
                 .expect("generated UUID is v7");
@@ -1711,14 +1719,14 @@ impl ThreadActor {
             route,
             revision,
             events,
-            unavailable,
+            unavailable: _,
         } = prepare_interaction_request(
             fence.clone(),
             interaction_id,
             surface::SurfaceInteractionKind::UserInput,
             interaction_request,
             recovery_disposition,
-            attachment_id,
+            Some(attachment_id),
         );
         let batch = self.surface_event_batch_with_commit_id(events, None);
         self.resident_surface
@@ -1727,13 +1735,6 @@ impl ThreadActor {
             .map_err(|error| {
                 io::Error::other(format!("failed to commit user-input request: {error:?}"))
             })?;
-        if unavailable {
-            active.surface_execution_failure =
-                Some(surface::GenerationExecutionFailureClass::ClientCapabilityUnavailable);
-            active.surface_execution_failure_diagnostic = None;
-            let _ = reply.send(Ok(None));
-            return Ok(());
-        }
         self.resident_surface.interactions.insert(
             interaction_id.clone(),
             ResidentSurfaceInteraction {

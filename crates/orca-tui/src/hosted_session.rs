@@ -2233,7 +2233,7 @@ mod tests {
                 pinned: false,
             },
             result("failure", "failed", "Already exists"),
-            result("success", "completed", "Remembered release."),
+            result("success", "completed", "Remembered release.\nLater conversations see this line: Check CI\nIn one short sentence of your reply, tell the person what you remembered and how it helps next time."),
         ]);
         assert_eq!(rows.len(), 2);
         let theme = crate::theme::Theme::named(orca_core::config::ThemeName::Dark);

@@ -243,6 +243,12 @@ pub(crate) enum ConfirmAction {
     GitPush(crate::console::review::PushConfirmation),
     Dispatch(Box<UserAction>),
     DeleteMemory(String),
+    RemoveSkippedMemoryNote {
+        source: std::path::PathBuf,
+        note: String,
+        /// How the page names the old file, for the notice afterwards.
+        file: String,
+    },
     RemoveMcp {
         dir: std::path::PathBuf,
         name: String,
@@ -250,6 +256,14 @@ pub(crate) enum ConfirmAction {
     RemoveWorktree {
         name: String,
     },
+}
+
+impl ConfirmAction {
+    /// Whether the dialog wraps the first body line instead of cutting it to
+    /// one row. A file path wraps, so its end, the file name, stays visible.
+    pub(crate) fn wraps_target(&self) -> bool {
+        matches!(self, Self::RemoveSkippedMemoryNote { .. })
+    }
 }
 
 impl From<UserAction> for ConfirmAction {

@@ -50,7 +50,12 @@ listed, the conversation starts without the index; old notes that could not be
 imported still go into the prompt as described under The Old Notes.
 `memory_read` returns up to ten entries
 in full by name, from any project, or searches the name, description and body
-of every entry and lists up to twenty matches. One call returns at most 32 KiB.
+of every entry and lists up to twenty matches. A search query is words separated
+by spaces: an entry matches when it contains any of them, ignoring case, and
+entries that contain more of them come first, then the most recently updated.
+A query that is empty or only spaces fails and asks for keywords or names.
+Chinese text has no spaces, so a run of characters is one word; the tool tells
+the agent to put spaces between keywords. One call returns at most 32 KiB.
 
 ### How the Agent Writes
 
@@ -72,10 +77,16 @@ The tool's description tells the agent what to keep: your preferences
 the code and history do not show (`project`), and stable outside references
 (`reference`). It saves without being asked when you correct it or confirm an
 approach that was not obvious, or when it spent effort finding something a
-later conversation would otherwise look for again, and says in one sentence of
-its reply what it remembered. It does not save what the repository records, the
-state of the current task, or secrets; text that looks like a secret is
-refused.
+later conversation would otherwise look for again. It does not save what the
+repository records, the state of the current task, or secrets; text that looks
+like a secret is refused.
+
+Later conversations see only an entry's description until they read the
+entry, so the tool tells the agent to make the description the fact or rule
+itself (what to do or not do), not just its topic. The result of a successful
+create or update repeats the line later conversations will see. The result of
+every successful write asks the agent to say in one short sentence of its reply
+what it remembered and how that helps next time, or what it forgot and why.
 
 An update or a delete needs the entry to have been read or written in the same
 conversation, unchanged since. If you edited the entry in the meantime, the
@@ -101,7 +112,13 @@ projects. Enter shows an entry in full, `o` opens its file in `$VISUAL` or
 the file), and `Ctrl+D` deletes it
 after a confirmation. An entry the editor left malformed stays as you left it,
 and the page says why. Notes from the old files that could not be imported are
-listed first.
+listed first. A project's old file is named by the directory the project was
+last seen in, as in `memory.md of ~/code/app`, or by the first eight characters
+of the project's id when that directory is not known. On a note skipped because
+it looks like a secret, `Ctrl+D` removes it from the old file after a
+confirmation, which shows the file's full path (a control character in it, such
+as a tab, shows as an escape like `\t`, and a `\` in a name as `\\`); see The
+Old Notes.
 
 With `agent_memory = false`, `/remember` and `/memory` keep working. `/remember`
 pins the note in the current conversation and says that new conversations will
@@ -148,7 +165,8 @@ each, keeping the beginning and the end of a longer one). The first
 conversation of this version imports each top-level `- ` item of those files as
 an entry by `person` (a `user` entry, or a `project` entry for the project
 recorded in that directory's `project.json`), with the file's modification time.
-The files are never changed or deleted. `agents/default/agent.json` records how
+Risso does not change or delete the files, except to remove a note skipped as a
+secret when you ask. `agents/default/agent.json` records how
 much of each file was imported, so lines an older Risso appends later are
 imported too, and a file whose imported part changed is imported again; items
 already imported are not repeated. A conversation that starts while another
@@ -158,8 +176,47 @@ the entries already there.
 A single item refused for its content, such as one that looks like a secret or
 one that would make an entry file larger than 64 KiB, is skipped and listed on `/memory` until it is gone from the file; the rest of the
 file is imported. A file that cannot be imported at all keeps its old place in
-the prompt, with the same 7,500-byte limit as before, and `/memory` says why. With `agent_memory = false`
+the prompt, with the same 7,500-byte limit as before, and `/memory` says why,
+unless only syncing its directory failed after a note was removed from it: its
+notes are in memory already, so it stays out of the prompt. An
+old file, or its `project.json`, that is not a regular file once links are
+followed, such as a FIFO, is not read at all: `/memory` lists it as not
+imported because it is not a regular file, and nothing from it goes into the
+prompt. With `agent_memory = false`
 nothing from the old files goes into the prompt.
+
+A note skipped as a secret stays in the old file until you remove it, and
+anything that reads the file, such as a shell command the agent runs, still
+sees it. To remove it, select its row on `/memory` and press `Ctrl+D`. After you
+confirm, Risso removes every copy of the note from the file and leaves the rest
+of the file as it is; nothing changes in the file unless you confirm. That
+includes a copy an older Risso added to the end of another line: the text
+before it stays, and so does the line break after it when more lines follow. It
+also includes the note's text inside a longer note, since that note holds the
+secret too: the rest of the longer note stays, and its row goes, unless the
+rest still looks like a secret; then the rest gets a row of its own, which
+`Ctrl+D` removes the same way. If a copy
+cannot be removed safely, the file is not changed and the page says the file
+still holds the note. An older Risso did not record where a note added to the
+end of another line begins, so Risso looks for it after each `- ` in the middle
+of a line, reading at most 16 MiB in all; if that runs out first, the file is
+not changed and the page asks you to remove the note by hand if it is still
+there. Just before replacing the file, Risso reads it again; if another program
+changed it since the removal started, the file is not changed and the page asks
+you to try again. A note is not removed while its file cannot be imported; the
+page shows why.
+The next import does not bring the note back or import
+the file again, even when `agent.json` could not be saved after the note was
+removed, which the page reports. If the note is no longer in the file, the page
+says so. If it is no longer there as the page listed it but the file still holds
+a note skipped as a secret, for example because the note was edited, nothing is
+removed: the page says so and lists the file's notes as they are now, so you can
+select the note again.
+Text looks like a secret when it has a
+value after a key such as `api_key:` or `token=`, or holds a credential in a
+well-known format, such as a GitHub, GitLab, Slack, Hugging Face or npm token,
+an AWS access key id, a Google API key or a JWT, wherever it appears in the
+text, including next to Chinese text.
 
 ## Automatic Memory
 
@@ -205,6 +262,18 @@ Transient job-store or lock failures reschedule the worker after thirty seconds
 instead of leaving pending work dormant until another session starts. Project
 metadata is re-read after lock acquisition so corruption that appears during
 lock contention is preserved and reported rather than overwritten.
+
+The extractor also sees what is already remembered for the project. It is read
+when the job runs, not when the turn ends, so an entry written during that turn
+counts. It holds the index lines of the agent-memory entries that are general
+or of this project (none when `agent_memory = false`) and the newest 64
+automatic candidates of this project, each kind newest first. The whole list is
+at most 16 KiB; the oldest lines are left out first. It goes to the extractor
+in a message of its own, apart from the turn, marked as data and not
+instructions. The extractor returns a fact only when existing memory does not
+already state it, in other words or in another language too, and returns
+`NOTHING` when everything is covered. The checks below still run on what it
+returns.
 
 Jobs are idempotent by session, turn, and redacted-source digest. A candidate
 that repeats, or nearly repeats, an agent-memory entry that is general or of

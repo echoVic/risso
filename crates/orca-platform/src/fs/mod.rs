@@ -8,7 +8,8 @@ mod path;
 mod rename;
 
 pub use atomic::{
-    AtomicWritePolicy, atomic_write, atomic_write_private, atomic_write_with, move_file_for_cleanup,
+    AtomicWritePolicy, atomic_write, atomic_write_private, atomic_write_with,
+    move_file_for_cleanup, sync_directory,
 };
 pub use confined::{
     confined_files_size, open_confined_regular, remove_confined_files, write_confined_private,

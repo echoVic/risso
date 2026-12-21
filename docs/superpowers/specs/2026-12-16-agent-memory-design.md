@@ -80,7 +80,7 @@ deleted from the terminal UI.
 ```text
 ~/.risso/memory/
 ├── user.md               old: read only to import it
-├── projects/<id>/        automatic memory unchanged; memory.md read only to import it
+├── projects/<id>/        automatic memory; memory.md read to import it (a secret skip can be removed)
 └── agents/default/
     ├── agent.json        schema version and import progress
     ├── .lock
@@ -196,10 +196,15 @@ The second paragraph and the mention of writing appear only where
 
 - `names`: read up to 10 entries in full, including entries of other
   projects. A broken entry comes back as its raw text with the reason.
-- `query`: a case-insensitive substring search over the name, description
-  and body of every readable entry, in every project. At most 20 results,
-  most recently updated first, each with its name, type, project and
-  description.
+- `query`: keywords separated by spaces, searched case-insensitively over the
+  name, description and body of every readable entry, in every project. An
+  entry matches when it contains any keyword; entries containing more of them
+  come first, then the most recently updated. At most 20 results, each with
+  its name, type, project and description. (v0.6.3 matched the whole query as
+  one substring, so a query of several keywords found nothing; changed in the
+  follow-up fixes.) A query with no keywords, empty or only spaces, fails with
+  `query needs at least one keyword; send keywords separated by spaces, or
+  names.` (v0.6.3 answered `No memory matches` for spaces.)
 - One call returns at most 32 KiB; longer output is cut with a note.
 
 **`memory_write`** is registered only in the main conversation of the
@@ -246,8 +251,10 @@ answer and not only from a row that may have scrolled past.
 
 A failed write shows as any failed tool call. `memory_read` shows as an
 ordinary tool row, such as `Read memory release-process` or
-`Searched memory "release"`. The rows come from the tool call records in the
-transcript, so the run history shows which turn wrote what.
+`Searched memory "release"`. A query without keywords is refused, so its row
+is the plain tool row with the error, not `Searched memory`. The rows come
+from the tool call records in the transcript, so the run history shows which
+turn wrote what.
 
 ## `/remember`
 
@@ -287,10 +294,82 @@ recorded bytes changed, the whole file is imported again; the naming rule
 makes repeated items no-ops, and items removed from the file are not removed
 from memory.
 
-The files are never changed or deleted. When a file cannot be imported (it
+The files are not changed or deleted, with one exception added in the
+follow-up fixes: an item skipped as a secret stays readable in the old file
+(a shell command the agent runs can see it), so on the memory page `Ctrl+D`
+removes every copy of that item from the file after a confirmation, keeps
+every other byte, and moves the import checkpoint so nothing is imported
+again. The removal imports first; if that cannot import the item's file (it
+cannot be read, its `project.json` is missing or broken, or its directory
+could not be synced after an earlier removal), the file's skips can be out of
+date and that removal still staged, so nothing is written, the skip stays,
+and the page says `The note was not removed: the file could not be imported:
+<reason>`.
+The copies are the item's lines where the import's split finds it, and
+every other place its text appears. A copy an older Risso appended to the end
+of another line loses its `- ` too; the text before it stays, and so does the
+line break after it when more lines follow. The item's text inside a longer
+item goes as well, since that item holds the secret too; the rest of the
+longer item stays, and its skip is dropped. The checkpoint then covers the
+rest, so the import does not look at it again: if the rest is still refused
+as a secret (the import's own check), it gets a skip of its own (the SHA-256
+of the new text, at the split the dropped skip used), so the page lists it and
+`Ctrl+D` can remove it. If the text would still be in the
+file afterwards (the text around a copy can join into a new copy), nothing is
+written and the page says `<file> still holds the note. A copy of it could not
+be removed safely, so the file was not changed.`
+When no item of the recorded splits matches (v0.6.3 kept no record of the
+offset a tail import began at, so an item it glued to the end of a line is in
+none of them), the item that starts at each `- ` in the middle of a line is
+tried, read only up to the next line that starts with `- `. One removal reads
+at most 16 MiB of these items in all, with no limit for one item, since an item
+skipped as a secret can be longer than an entry. A match is removed as above;
+no match is the note being gone, and its skip is dropped. Every other skip of
+the file whose item no recorded split matches is looked for the same way, from
+the same 16 MiB: a skip that stays keeps where its item starts, and the rest of
+such an item that held the note is judged from there. If the 16 MiB run out
+first, nothing is written, the skip stays, and the page says `<file> is too
+large to search for the note, so the file was not changed. Remove the note by
+hand if it is still there.`
+Just before replacing the file, the removal reads it again: if another program
+wrote it since it was read, nothing is written, the skip stays, and the page
+says `<file> changed while the note was being removed, so it was not changed.
+Try again.` A write in the moment after that read is not caught. Replacing
+the file can fail after the rename, while syncing its directory; the removal
+then reads the file again, and if it holds exactly the new bytes, the note is
+gone and the removal succeeds. It then tries to sync the directory once more:
+if that works, it goes on as below; if not, the rename may not last a crash, so
+`agent.json` stays as the first of the two saves below left it, and the next
+import settles it by what the file holds.
+The import's place moves in two saves. Before replacing the file, the
+removal saves `agent.json` with the file's new progress and skips beside the
+old ones, as `pending` on that file's progress (`{bytes, sha256, skipped}`,
+left out when there is none); after replacing it, it saves them in place of
+the old ones, without `pending`. If the first save fails, nothing is written
+and the page says `The note was not removed: <reason>`. If the file is not
+replaced after all, `agent.json` goes back to what it was; if even that
+fails, the old progress still matches the file. If the last save fails, the
+page says `The note was removed from <file>, but agent.json could not be
+saved: <reason>`, and the next import finds that the file matches the pending
+progress instead of the old one: it syncs the file's directory, then takes
+that progress and those skips, so it imports nothing again and no longer lists
+the note. If that sync fails, the import keeps both, as the rename may still
+not last a crash, and the page shows the file as not imported, with the
+reason. The file's notes are in agent memory already, so the prompt does not
+fall back to the file, which can still hold other notes skipped as secrets.
+When the file matches the old progress, that one is kept. Except
+while that sync fails, the import drops `pending`.
+v0.6.3 ignores the field and drops it when it saves `agent.json`.
+When a file cannot be imported (it
 cannot be read, or its `project.json` is missing or broken), that file keeps
 its old place in the prompt as today (bounded at 7,500 bytes, beginning and
-end kept), and the memory page shows why.
+end kept), and the memory page shows why; a file whose directory could not
+be synced after a removal does not, as above. An old file or `project.json` is
+opened following links, as v0.6.3 did, but without blocking, and only a
+regular file is read: a FIFO or a device would otherwise block the import
+while it holds the memory lock, or block the prompt that falls back to the
+file. Such a file fails with `not a regular file` and gives the prompt
+nothing.
 A single item the store refuses for its content (a secret, a description or
 name it cannot make, an entry file over 64 KiB) is skipped, not the file: the rest is imported, and
 `agent.json` keeps the skip (file, SHA-256 of the item, reason) so the memory
@@ -303,14 +382,21 @@ page keeps showing it until the item is gone from the file.
 - Three groups: this project, general, other projects. A row is
   `release-process · feedback · agent · Dec 16 · Release only after main CI…`.
   Broken entries are listed with their reason. Failed imports and skipped
-  notes are listed at the top.
+  notes are listed at the top. A project's old file is named `memory.md of
+  ~/code/app`, after the directory its `project.json` last saw, or
+  `memory.md of project 0123abcd`, the start of its id, when that is not known;
+  `user.md` is named by its path. The remove confirmation shows the full path,
+  with a control character in it written as an escape such as `\t`, and a
+  `\` that is not the separator written as `\\`, so two paths that differ only
+  there look different; the notice and errors after it use the row's name.
 - Enter shows the entry in full.
 - `o` opens the file in `$VISUAL` or `$EDITOR`, as Review does, and reads it
   again when the editor exits. When the edit broke the entry, the page says
   so and the file stays as the person left it. Without an editor the page
   says `Set $EDITOR to edit memory.`
 - Ctrl+D asks `Delete memory release-process?` and deletes on confirmation.
-- The last line shows the directory, for editing outside Risso.
+- The last line shows the directory, with the home directory as `~`, for
+  editing outside Risso.
 
 ## How it sits in the runtime
 
