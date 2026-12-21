@@ -8740,7 +8740,10 @@ fn a_changed_tool_is_marked_and_accepting_it_asks_first() {
     surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
     let frame = draw_surface_fixture(&mut fixture, 120, 34);
     assert!(frame.contains(change), "{frame}");
-    assert!(frame.contains("Ctrl+A to accept the new definition"), "{frame}");
+    assert!(
+        frame.contains("Ctrl+A to accept the new definition"),
+        "{frame}"
+    );
     surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
     assert!(fixture.state.confirm.is_some());
     let frame = draw_surface_fixture(&mut fixture, 120, 34);
