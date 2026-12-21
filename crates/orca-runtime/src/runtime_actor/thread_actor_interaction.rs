@@ -1262,6 +1262,7 @@ impl ThreadActor {
             .is_some()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn request_surface_tool_approval(
         &mut self,
         active: &mut ActiveOperation,
