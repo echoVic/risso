@@ -9,7 +9,8 @@
 //! (substitution, a heredoc, an unterminated quote). [`parse`] reads any
 //! input: it marks words whose value is only known when the shell runs, keeps
 //! the bodies of command substitutions so they can be read as commands of
-//! their own, and skips heredoc bodies and comments.
+//! their own, keeps heredoc bodies and here-strings as the input of their
+//! command, and skips comments.
 
 /// The shell a command is written for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -54,6 +55,9 @@ pub(crate) struct ShellScript {
     /// The bodies of command substitutions (`$(…)`, backticks, and process
     /// substitution), which run as commands of their own.
     pub(crate) substitutions: Vec<String>,
+    /// What a command reads on its input from a heredoc or a here-string,
+    /// by the command's index.
+    pub(crate) heredocs: Vec<(usize, String)>,
 }
 
 /// Splits `command` into simple commands of unquoted words. `Err` marks a
@@ -139,6 +143,22 @@ struct Scanner<'a> {
     words: Vec<ShellWord>,
     word: ShellWord,
     in_word: bool,
+    /// The heredocs opened on the current line, read after it ends.
+    heredocs: Vec<PendingHeredoc>,
+    /// The next word is a here-string: the input of the current command.
+    here_string: bool,
+}
+
+/// A heredoc whose body follows the line that opened it.
+struct PendingHeredoc {
+    /// The index of the command that reads it; `None` when no command does.
+    command: Option<usize>,
+    delimiter: String,
+    /// `<<-` strips leading tabs.
+    strip_tabs: bool,
+    /// A quoted delimiter keeps the body as text; otherwise the shell
+    /// expands it, running its command substitutions.
+    quoted: bool,
 }
 
 impl<'a> Scanner<'a> {
@@ -150,6 +170,8 @@ impl<'a> Scanner<'a> {
             words: Vec::new(),
             word: ShellWord::default(),
             in_word: false,
+            heredocs: Vec::new(),
+            here_string: false,
         }
     }
 
@@ -160,14 +182,32 @@ impl<'a> Scanner<'a> {
 
     fn end_word(&mut self) {
         if self.in_word {
-            self.words.push(std::mem::take(&mut self.word));
+            let word = std::mem::take(&mut self.word);
+            if std::mem::take(&mut self.here_string) {
+                let command = self.script.commands.len();
+                self.script.heredocs.push((command, word.text));
+            } else {
+                self.words.push(word);
+            }
             self.in_word = false;
         }
     }
 
     fn end_command(&mut self) {
         self.end_word();
-        if !self.words.is_empty() {
+        self.here_string = false;
+        let index = self.script.commands.len();
+        if self.words.is_empty() {
+            // Nothing reads a heredoc opened without a command.
+            for heredoc in &mut self.heredocs {
+                if heredoc.command == Some(index) {
+                    heredoc.command = None;
+                }
+            }
+            self.script
+                .heredocs
+                .retain(|(command, _)| *command != index);
+        } else {
             self.script.commands.push(std::mem::take(&mut self.words));
         }
     }
@@ -284,9 +324,9 @@ impl<'a> Scanner<'a> {
         Ok(())
     }
 
-    /// Consumes a heredoc's delimiter after `<<` and returns it with its
-    /// quotes removed, and whether `<<-` strips leading tabs.
-    fn heredoc_delimiter(&mut self) -> (String, bool) {
+    /// Consumes a heredoc's delimiter after `<<` and notes the heredoc for
+    /// the current command.
+    fn open_heredoc(&mut self) {
         let strip_tabs = self.chars.next_if_eq(&'-').is_some();
         while self
             .chars
@@ -294,21 +334,32 @@ impl<'a> Scanner<'a> {
             .is_some()
         {}
         let mut delimiter = String::new();
+        let mut quoted = false;
         while let Some(&next) = self.chars.peek() {
             if next.is_whitespace() || matches!(next, ';' | '|' | '&' | '<' | '>' | '(' | ')') {
                 break;
             }
             self.chars.next();
-            if !matches!(next, '\'' | '"' | '\\') {
+            if matches!(next, '\'' | '"' | '\\') {
+                quoted = true;
+            } else {
                 delimiter.push(next);
             }
         }
-        (delimiter, strip_tabs)
+        self.heredocs.push(PendingHeredoc {
+            command: Some(self.script.commands.len()),
+            delimiter,
+            strip_tabs,
+            quoted,
+        });
     }
 
-    /// Skips the bodies of the heredocs opened on the line that just ended.
-    fn skip_heredocs(&mut self, heredocs: &mut Vec<(String, bool)>) {
-        for (delimiter, strip_tabs) in heredocs.drain(..) {
+    /// Reads the bodies of the heredocs opened on the line that just ended:
+    /// each becomes the input of its command, and an unquoted one's command
+    /// substitutions run as commands of their own.
+    fn read_heredocs(&mut self) {
+        for heredoc in std::mem::take(&mut self.heredocs) {
+            let mut body = Vec::new();
             loop {
                 let mut line = String::new();
                 let mut ended = false;
@@ -319,20 +370,32 @@ impl<'a> Scanner<'a> {
                     }
                     line.push(character);
                 }
-                let line = if strip_tabs {
-                    line.trim_start_matches('\t')
+                let line = if heredoc.strip_tabs {
+                    line.trim_start_matches('\t').to_string()
                 } else {
-                    line.as_str()
+                    line
                 };
-                if line == delimiter || !ended {
+                if line == heredoc.delimiter {
                     break;
                 }
+                body.push(line);
+                if !ended {
+                    break;
+                }
+            }
+            let body = body.join("\n");
+            if !heredoc.quoted {
+                self.script
+                    .substitutions
+                    .extend(heredoc_substitutions(&body));
+            }
+            if let Some(command) = heredoc.command {
+                self.script.heredocs.push((command, body));
             }
         }
     }
 
     fn posix(mut self) -> Result<ShellScript, ()> {
-        let mut heredocs = Vec::new();
         while let Some(character) = self.chars.next() {
             match character {
                 '\\' => match self.chars.next() {
@@ -384,14 +447,12 @@ impl<'a> Scanner<'a> {
                         return Err(());
                     }
                     self.chars.next();
+                    self.end_word();
                     if self.chars.next_if_eq(&'<').is_some() {
                         // A here-string: its word is input, not an argument.
-                        self.end_word();
-                        self.push('<');
-                        self.end_word();
+                        self.here_string = true;
                     } else {
-                        self.end_word();
-                        heredocs.push(self.heredoc_delimiter());
+                        self.open_heredoc();
                     }
                 }
                 '<' | '>' if self.lenient && self.chars.peek() == Some(&'(') => {
@@ -416,8 +477,8 @@ impl<'a> Scanner<'a> {
                         self.chars.next();
                     }
                     self.end_command();
-                    if character == '\n' && !heredocs.is_empty() {
-                        self.skip_heredocs(&mut heredocs);
+                    if character == '\n' && !self.heredocs.is_empty() {
+                        self.read_heredocs();
                     }
                 }
                 space if space.is_whitespace() => self.end_word(),
@@ -686,6 +747,26 @@ impl<'a> Scanner<'a> {
     }
 }
 
+/// The command substitutions in an unquoted heredoc body, which the shell
+/// runs as it reads the heredoc.
+fn heredoc_substitutions(body: &str) -> Vec<String> {
+    let mut scanner = Scanner::new(body, true);
+    while let Some(character) = scanner.chars.next() {
+        match character {
+            '\\' => {
+                scanner.chars.next();
+            }
+            '`' => scanner.backtick_substitution(),
+            '$' => {
+                // Lenient mode never fails.
+                let _ = scanner.posix_dollar();
+            }
+            _ => {}
+        }
+    }
+    scanner.script.substitutions
+}
+
 /// Whether the inside of a `{…}` without commas is a sequence bash
 /// expands: `1..3`, `a..z`, `1..9..2`.
 fn is_brace_sequence(body: &str) -> bool {
@@ -827,6 +908,46 @@ mod tests {
             ),
             [vec!["cat"], vec!["ls"]]
         );
+    }
+
+    #[test]
+    fn heredoc_bodies_and_here_strings_are_kept_as_the_input_of_their_command() {
+        let script = parse(
+            "cat <<'EOF' | bash\nrm -rf /x\nEOF\nsh <<-END\n\tgit push\n\tEND\nbash <<< 'ls -l' && echo $(<<EOF cat\n$(date)\nEOF\n)",
+            ShellDialect::Posix,
+        );
+        assert_eq!(
+            script
+                .commands
+                .iter()
+                .map(|words| words
+                    .iter()
+                    .map(|word| word.text.as_str())
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            [
+                vec!["cat"],
+                vec!["bash"],
+                vec!["sh"],
+                vec!["bash"],
+                vec!["echo", "$(<<EOF cat\n$(date)\nEOF\n)"],
+            ]
+        );
+        assert_eq!(
+            script.heredocs,
+            [
+                (0, "rm -rf /x".to_string()),
+                (2, "git push".to_string()),
+                (3, "ls -l".to_string()),
+            ]
+        );
+        // An unquoted heredoc runs its substitutions while it is read; a
+        // quoted one keeps them as text.
+        let script = parse(
+            "cat <<EOF\n`whoami` $(git push --force) $((1 + 2))\nEOF\ncat <<'EOF'\n$(rm -rf /)\nEOF",
+            ShellDialect::Posix,
+        );
+        assert_eq!(script.substitutions, ["whoami", "git push --force"]);
     }
 
     #[test]

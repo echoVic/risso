@@ -359,8 +359,16 @@ impl Reader<'_> {
         depth: usize,
     ) {
         let script = crate::shell_words::parse(command, dialect);
-        for words in &script.commands {
-            self.simple(words, dialect, &mut cwd, depth);
+        for (index, words) in script.commands.iter().enumerate() {
+            // What the command reads on its input, from a heredoc or a
+            // here-string; the last one wins.
+            let input = script
+                .heredocs
+                .iter()
+                .rev()
+                .find(|(command, _)| *command == index)
+                .map(|(_, body)| body.as_str());
+            self.simple(words, input, dialect, &mut cwd, depth);
         }
         if depth < MAX_NESTING {
             for substitution in &script.substitutions {
@@ -375,11 +383,13 @@ impl Reader<'_> {
             .push(Irreversible { kind, command });
     }
 
-    /// Reads one simple command. Every program Risso recognizes as
-    /// irreversible is matched here; see [`IrreversibleKind`] for the list.
+    /// Reads one simple command, which reads `input` from a heredoc or a
+    /// here-string. Every program Risso recognizes as irreversible is
+    /// matched here; see [`IrreversibleKind`] for the list.
     fn simple(
         &mut self,
         words: &[ShellWord],
+        input: Option<&str>,
         dialect: ShellDialect,
         cwd: &mut Option<PathBuf>,
         depth: usize,
@@ -492,9 +502,15 @@ impl Reader<'_> {
                     self.found(kind, shown());
                 }
             }
-            // Nested shells are read one level deep.
+            // Nested shells are read one level deep: the `-c` script, or what
+            // they read on their input from a heredoc.
             "sh" | "bash" | "zsh" | "dash" | "ksh" if depth < MAX_NESTING => {
-                if let Some(script) = posix_shell_script(arguments) {
+                let script = match posix_shell_runs(arguments) {
+                    ShellRuns::Script(script) => Some(script),
+                    ShellRuns::Input => input.map(str::to_string),
+                    ShellRuns::File => None,
+                };
+                if let Some(script) = script {
                     self.script(&script, ShellDialect::Posix, cwd.clone(), depth + 1);
                 }
             }
@@ -1014,24 +1030,57 @@ fn deletes(program: &str) -> bool {
     matches!(program, "rm" | "rmdir" | "unlink" | "shred")
 }
 
-/// The script of `sh -c 'script'`.
-fn posix_shell_script(arguments: &[ShellWord]) -> Option<String> {
+/// What a `sh`, `bash`, `zsh`, `dash` or `ksh` call runs.
+enum ShellRuns {
+    /// The script of `-c 'script'`.
+    Script(String),
+    /// A script file, which Risso does not read.
+    File,
+    /// What it reads on its input: no script file was named, or `-s`.
+    Input,
+}
+
+/// Reads a POSIX shell's options the way the shell does: `-o`, `-O`, `+o`
+/// and `+O` take the next word, also at the end of a group such as `-euo`,
+/// and `-c` takes the first word after the options as its script.
+fn posix_shell_runs(arguments: &[ShellWord]) -> ShellRuns {
     let mut index = 0;
-    let mut has_command_option = false;
+    let mut command = false;
+    let mut input = false;
     while let Some(argument) = arguments.get(index) {
         let text = argument.text.as_str();
-        if text.starts_with('-') && !text.starts_with("--") {
-            has_command_option |= text.contains('c');
+        if text == "--" || text == "-" {
             index += 1;
+            break;
+        }
+        if let Some(long) = text.strip_prefix("--") {
+            index += 1 + usize::from(matches!(long, "rcfile" | "init-file"));
             continue;
         }
-        if text.starts_with("--") {
-            index += 1;
-            continue;
+        let Some(group) = text
+            .strip_prefix('-')
+            .or_else(|| text.strip_prefix('+'))
+            .filter(|group| !group.is_empty())
+        else {
+            break;
+        };
+        if text.starts_with('-') {
+            command |= group.contains('c');
+            input |= group.contains('s');
         }
-        return has_command_option.then(|| text.to_string());
+        index += 1 + group
+            .chars()
+            .filter(|option| matches!(option, 'o' | 'O'))
+            .count();
     }
-    None
+    let first = arguments.get(index).map(|argument| argument.text.clone());
+    match first {
+        Some(script) if command => ShellRuns::Script(script),
+        // `-c` without a script fails before it runs anything.
+        _ if command => ShellRuns::File,
+        Some(_) if !input => ShellRuns::File,
+        _ => ShellRuns::Input,
+    }
 }
 
 /// The script of `powershell -Command …`: everything after the option.
@@ -1646,6 +1695,80 @@ mod tests {
                 // Not a brace list: bash keeps these words as written.
                 (Posix, "rm -f 'a{b,c}' x{} y{z}".into(), vec![]),
                 (Posix, "rm -f $'notes.txt' $\"src\"".into(), vec![]),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn a_nested_shell_script_is_read_past_options_and_from_a_heredoc() {
+        use IrreversibleKind::*;
+        use ShellDialect::Posix;
+        let workspace = workspace();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (
+                    Posix,
+                    "bash -o pipefail -c 'rm -rf /srv/x'".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "bash -euo pipefail -c 'rm -rf /srv/x'".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "bash -O extglob -c 'git push --force'".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "bash +o posix -ec 'git push --force'".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "bash <<'EOF'\nrm -rf /srv/x\nEOF".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "sh <<EOF\ngit push --force\nEOF".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "zsh <<-END\n\trm -rf /srv/x\n\tEND\necho done".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "bash -s <<\"EOF\"\nrm -rf /srv/x\nEOF".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "bash <<< 'rm -rf /srv/x'".into(),
+                    vec![DeleteOutside],
+                ),
+                // An unquoted heredoc runs its substitutions as it is read.
+                (
+                    Posix,
+                    "cat <<EOF\n$(git push --force)\nEOF".into(),
+                    vec![ForcePush],
+                ),
+                // Neither runs the heredoc as a script.
+                (Posix, "cat <<'EOF'\nrm -rf /srv/x\nEOF".into(), vec![]),
+                (Posix, "cat <<'EOF'\n$(rm -rf /srv/x)\nEOF".into(), vec![]),
+                (
+                    Posix,
+                    "bash -c 'echo hi' <<'EOF'\nrm -rf /srv/x\nEOF".into(),
+                    vec![],
+                ),
+                (Posix, "bash -o pipefail build.sh".into(), vec![]),
             ],
         );
         assert!(failures.is_empty(), "{failures:#?}");
