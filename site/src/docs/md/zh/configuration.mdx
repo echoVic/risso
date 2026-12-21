@@ -55,7 +55,8 @@ max_wall_time_ms = 1800000
 `reasoning_effort` 支持 `low`、`high` 和 `max`。CLI 的资源限制是单次运行范围的：
 需要覆盖存储的预算默认值时，在 `risso exec` 上使用 `--max-turns`、
 `--max-tool-calls`、`--max-cost-usd` 或 `--max-wall-time-secs`。
-配置文件使用整数微美元和毫秒；CLI 分别使用美元和秒。
+配置文件使用整数微美元和毫秒；CLI 分别使用美元和秒。设置预算后，只要一批网络读取
+整体放得进剩余预算，它们仍会并行执行；详见[审批模式](#approval-modes)。
 
 ## 成本估算
 

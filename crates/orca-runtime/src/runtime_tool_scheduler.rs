@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use orca_approval::ApprovalPolicy;
 use orca_core::approval_types::ApprovalDecision;
 use orca_core::config::RunConfig;
-use orca_core::tool_types::{ToolCapability, ToolName, ToolRequest};
+use orca_core::tool_types::{ToolCapability, ToolName, ToolRequest, ToolServiceUsage};
 use orca_mcp::McpRegistry;
 
 use crate::runtime_readonly_tool_turn::{collect_readonly_batch, should_run_readonly_batch};
@@ -28,11 +28,32 @@ pub(crate) struct NetworkReadScheduling<'a> {
     pub(crate) tool_allowed: &'a dyn Fn(&ToolRequest) -> bool,
 }
 
+/// How an operation budget bounds a parallel batch of network reads.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NetworkReadBudget {
+    /// A budget is set but what it has left is not known here, so network
+    /// reads run one at a time.
+    Sequential,
+    /// What the budget has left; `None` is a dimension without a limit. A
+    /// batch of network reads runs in parallel only as far as it fits.
+    Remaining {
+        tool_calls: Option<usize>,
+        cost_usd_micros: Option<u64>,
+    },
+}
+
+impl NetworkReadBudget {
+    pub(crate) const UNLIMITED: Self = Self::Remaining {
+        tool_calls: None,
+        cost_usd_micros: None,
+    };
+}
+
 pub(crate) struct RuntimeToolDispatchScheduler<'a> {
     config: &'a RunConfig,
     subagent_depth: u32,
     parallel_limit: Option<usize>,
-    network_sequential: bool,
+    network_budget: NetworkReadBudget,
 }
 
 impl<'a> RuntimeToolDispatchScheduler<'a> {
@@ -41,7 +62,11 @@ impl<'a> RuntimeToolDispatchScheduler<'a> {
             config,
             subagent_depth,
             parallel_limit: None,
-            network_sequential: !config.budget.to_spec().is_unlimited(),
+            network_budget: if config.budget.to_spec().is_unlimited() {
+                NetworkReadBudget::UNLIMITED
+            } else {
+                NetworkReadBudget::Sequential
+            },
         }
     }
 
@@ -50,8 +75,8 @@ impl<'a> RuntimeToolDispatchScheduler<'a> {
         self
     }
 
-    pub(crate) fn with_network_sequential(mut self, network_sequential: bool) -> Self {
-        self.network_sequential = network_sequential;
+    pub(crate) fn with_network_budget(mut self, network_budget: NetworkReadBudget) -> Self {
+        self.network_budget = network_budget;
         self
     }
 
@@ -75,15 +100,24 @@ impl<'a> RuntimeToolDispatchScheduler<'a> {
             .map_or(self.config.tools.max_read_parallel, |limit| {
                 self.config.tools.max_read_parallel.min(limit.max(1))
             });
+        let network_sequential = self.network_budget == NetworkReadBudget::Sequential;
         if let Some(network) = network {
             let window = sampling_state.tool_dispatch_window(tool_requests, |requests, start| {
-                if self.network_sequential || start < *network.sequential_until || max_parallel <= 1
-                {
+                let NetworkReadBudget::Remaining {
+                    tool_calls: tool_calls_left,
+                    cost_usd_micros: cost_left,
+                } = self.network_budget
+                else {
+                    return start;
+                };
+                if start < *network.sequential_until || max_parallel <= 1 {
                     return start;
                 }
+                let max_batch = tool_calls_left.map_or(max_parallel, |left| max_parallel.min(left));
                 let mut count = 0;
+                let mut fees = 0_u64;
                 let mut document_targets = HashSet::new();
-                for request in requests[start..].iter().take(max_parallel) {
+                for request in requests[start..].iter().take(max_batch) {
                     if !((should_run_readonly_batch(max_parallel, request)
                         || is_network_read(request))
                         && (network.tool_allowed)(request))
@@ -99,6 +133,18 @@ impl<'a> RuntimeToolDispatchScheduler<'a> {
                             break;
                         }
                     }
+                    // A batch is admitted before any of its fees are charged,
+                    // so its worst-case fees must fit in the cost left. A call
+                    // whose fee is only known afterwards ends the batch.
+                    if let Some(cost_left) = cost_left {
+                        let Some(fee) = worst_case_service_fee_usd_micros(request) else {
+                            break;
+                        };
+                        fees = fees.saturating_add(fee);
+                        if fees > cost_left {
+                            break;
+                        }
+                    }
                     count += 1;
                 }
                 start + count
@@ -107,7 +153,7 @@ impl<'a> RuntimeToolDispatchScheduler<'a> {
             if start < *network.sequential_until {
                 return Some(RuntimeToolDispatch::Normal(current));
             }
-            if !self.network_sequential
+            if !network_sequential
                 && window.tool_requests().len() > 1
                 && window.tool_requests().iter().any(is_network_read)
             {
@@ -172,6 +218,31 @@ impl<'a> RuntimeToolDispatchScheduler<'a> {
             .decision
             == ApprovalDecision::Allow
     }
+}
+
+/// The most a call can be billed by a service apart from tokens, in USD
+/// micros, or `None` when the bill is only known after the call: DeepSeek OCR
+/// bills `read_document` by the page. Only these three tools report service
+/// usage; a search or a fetch is billed once at most.
+pub(crate) fn worst_case_service_fee_usd_micros(request: &ToolRequest) -> Option<u64> {
+    let usage = match request.name {
+        ToolName::WebSearch => ToolServiceUsage {
+            deepseek_searches: 1,
+            ..ToolServiceUsage::default()
+        },
+        ToolName::WebFetch => ToolServiceUsage {
+            deepseek_fetches: 1,
+            ..ToolServiceUsage::default()
+        },
+        ToolName::ReadDocument => return None,
+        _ => return Some(0),
+    };
+    // The tracker adds a fee to a running dollar total and charges the change
+    // in whole micros, which can round up by one.
+    Some(
+        crate::cost::usd_to_micros(crate::pricing::rates::service_cost_usd(usage))
+            .saturating_add(1),
+    )
 }
 
 pub(crate) fn is_network_read(request: &ToolRequest) -> bool {
@@ -430,6 +501,173 @@ mod tests {
             .expect("dispatch");
 
         assert!(matches!(dispatch, RuntimeToolDispatch::Normal(request) if request.id == "first"));
+    }
+
+    fn fetch(id: &str) -> ToolRequest {
+        ToolRequest {
+            raw_arguments: Some(json!({"url": format!("https://example.com/{id}")}).to_string()),
+            ..request(id, ToolName::WebFetch, ActionKind::Network)
+        }
+    }
+
+    fn document(id: &str) -> ToolRequest {
+        ToolRequest {
+            raw_arguments: Some(json!({"path": format!("{id}.pdf")}).to_string()),
+            target: Some(format!("{id}.pdf")),
+            ..request(id, ToolName::ReadDocument, ActionKind::Read)
+        }
+    }
+
+    fn budgeted_config() -> RunConfig {
+        let mut config = config();
+        config.approval_mode = ApprovalMode::FullAuto;
+        config.tools.max_read_parallel = 4;
+        config.budget.max_tool_calls = Some(10);
+        config.budget.max_cost_usd_micros = Some(1_000_000);
+        config
+    }
+
+    fn budgeted_dispatch<'r>(
+        config: &RunConfig,
+        state: &RuntimeSamplingRequestState,
+        requests: &'r [ToolRequest],
+        budget: NetworkReadBudget,
+    ) -> RuntimeToolDispatch<'r> {
+        let policy = crate::tool_execution::policy_for_tool_execution(config);
+        RuntimeToolDispatchScheduler::new(config, 0)
+            .with_network_budget(budget)
+            .next_dispatch(
+                state,
+                requests,
+                Some(NetworkReadScheduling {
+                    policy: &policy,
+                    mcp_registry: &McpRegistry::default(),
+                    sequential_until: &mut 0,
+                    tool_allowed: &|_| true,
+                }),
+            )
+            .expect("dispatch")
+    }
+
+    fn tool_calls_left(tool_calls: usize) -> NetworkReadBudget {
+        NetworkReadBudget::Remaining {
+            tool_calls: Some(tool_calls),
+            cost_usd_micros: None,
+        }
+    }
+
+    fn cost_left(cost_usd_micros: u64) -> NetworkReadBudget {
+        NetworkReadBudget::Remaining {
+            tool_calls: None,
+            cost_usd_micros: Some(cost_usd_micros),
+        }
+    }
+
+    #[test]
+    fn scheduler_runs_network_reads_in_parallel_when_the_tool_calls_left_cover_the_batch() {
+        let config = budgeted_config();
+        let requests = [fetch("a"), fetch("b"), fetch("c"), fetch("d")];
+        let dispatch = budgeted_dispatch(
+            &config,
+            &RuntimeSamplingRequestState::new(),
+            &requests,
+            tool_calls_left(10),
+        );
+
+        assert!(matches!(dispatch, RuntimeToolDispatch::NetworkReadBatch(_)));
+        assert_eq!(ids(&dispatch), ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn scheduler_shrinks_a_network_batch_to_the_tool_calls_left_then_runs_the_rest_one_by_one() {
+        let config = budgeted_config();
+        let requests = [fetch("a"), fetch("b"), fetch("c"), fetch("d")];
+        let mut state = RuntimeSamplingRequestState::new();
+        let first = budgeted_dispatch(&config, &state, &requests, tool_calls_left(2));
+        let RuntimeToolDispatch::NetworkReadBatch(window) = &first else {
+            panic!("two fetches fit the budget and run together");
+        };
+        assert_eq!(ids(&first), ["a", "b"]);
+        state.advance_tool_cursor_to_window_end(window);
+
+        // One call left, or none: the rest run one at a time, so admission
+        // stops the first call the budget cannot cover before it starts.
+        for left in [1, 0] {
+            let next = budgeted_dispatch(&config, &state, &requests, tool_calls_left(left));
+            assert!(
+                matches!(next, RuntimeToolDispatch::Normal(request) if request.id == "c"),
+                "{left} call(s) left"
+            );
+        }
+    }
+
+    #[test]
+    fn scheduler_runs_network_reads_in_parallel_only_while_their_fees_fit_the_cost_left() {
+        let config = budgeted_config();
+        let fee = worst_case_service_fee_usd_micros(&fetch("a")).expect("a fetch has a known fee");
+        // DeepSeek bills $0.75 per 1,000 fetches.
+        assert!((750..=751).contains(&fee), "{fee}");
+        let search = ToolRequest {
+            raw_arguments: Some(json!({"query": "rust"}).to_string()),
+            ..request("search", ToolName::WebSearch, ActionKind::Network)
+        };
+        assert_eq!(worst_case_service_fee_usd_micros(&search), Some(fee));
+        let requests = [fetch("a"), fetch("b"), fetch("c")];
+        let state = RuntimeSamplingRequestState::new();
+
+        let covered = budgeted_dispatch(&config, &state, &requests, cost_left(3 * fee));
+        assert!(matches!(covered, RuntimeToolDispatch::NetworkReadBatch(_)));
+        assert_eq!(ids(&covered), ["a", "b", "c"]);
+
+        let short = budgeted_dispatch(&config, &state, &requests, cost_left(3 * fee - 1));
+        assert!(matches!(short, RuntimeToolDispatch::NetworkReadBatch(_)));
+        assert_eq!(ids(&short), ["a", "b"]);
+
+        let one = budgeted_dispatch(&config, &state, &requests, cost_left(2 * fee - 1));
+        assert!(matches!(one, RuntimeToolDispatch::Normal(request) if request.id == "a"));
+    }
+
+    #[test]
+    fn scheduler_keeps_ocr_reads_sequential_under_a_cost_limit() {
+        let config = budgeted_config();
+        let state = RuntimeSamplingRequestState::new();
+        assert_eq!(worst_case_service_fee_usd_micros(&document("a")), None);
+
+        let documents = [document("a"), document("b")];
+        let dispatch = budgeted_dispatch(&config, &state, &documents, cost_left(1_000_000));
+        assert!(matches!(dispatch, RuntimeToolDispatch::Normal(request) if request.id == "a"));
+
+        // A batch stops before an OCR read, even when the fees before it fit.
+        let mixed = [fetch("x"), document("a"), fetch("y")];
+        let dispatch = budgeted_dispatch(&config, &state, &mixed, cost_left(1_000_000));
+        assert!(matches!(dispatch, RuntimeToolDispatch::Normal(request) if request.id == "x"));
+
+        // Without a cost limit the page count does not matter.
+        let dispatch = budgeted_dispatch(&config, &state, &documents, tool_calls_left(10));
+        assert!(matches!(dispatch, RuntimeToolDispatch::NetworkReadBatch(_)));
+        assert_eq!(ids(&dispatch), ["a", "b"]);
+    }
+
+    #[test]
+    fn scheduler_counts_local_reads_in_a_network_batch_against_the_tool_calls_left() {
+        let config = budgeted_config();
+        let requests = [
+            fetch("a"),
+            request("local", ToolName::ReadFile, ActionKind::Read),
+            fetch("b"),
+        ];
+        let dispatch = budgeted_dispatch(
+            &config,
+            &RuntimeSamplingRequestState::new(),
+            &requests,
+            NetworkReadBudget::Remaining {
+                tool_calls: Some(2),
+                cost_usd_micros: Some(1_000_000),
+            },
+        );
+
+        assert!(matches!(dispatch, RuntimeToolDispatch::NetworkReadBatch(_)));
+        assert_eq!(ids(&dispatch), ["a", "local"]);
     }
 
     #[test]

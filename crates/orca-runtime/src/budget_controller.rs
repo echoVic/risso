@@ -369,6 +369,44 @@ impl BudgetController {
             .collect())
     }
 
+    /// What calls admitted together may still use: the tool calls admission
+    /// still accepts, and the cost left after usage and every outstanding
+    /// reservation, so a batch never counts on headroom already promised.
+    pub(crate) fn batch_headroom(&self) -> BatchHeadroom {
+        let reserved = self
+            .reservations
+            .lock()
+            .expect("lease reservation pool")
+            .reserved;
+        BatchHeadroom {
+            tool_calls: self.spec.max_tool_calls.map(|limit| {
+                limit
+                    .saturating_sub(self.usage.tool_calls)
+                    .saturating_sub(self.external_reserved.tool_calls)
+            }),
+            cost_usd_micros: self.remaining_spec_after(reserved).max_cost_usd_micros,
+        }
+    }
+
+    /// Holds `cost_usd_micros` of the cost left for calls about to run
+    /// together, until the returned reservation is dropped; `None` when that
+    /// much is not left. Without a cost limit nothing needs holding. The
+    /// fees themselves are charged as receipts once the calls finish.
+    pub(crate) fn reserve_cost(&mut self, cost_usd_micros: u64) -> Option<CostReservation> {
+        let mut pool = self.reservations.lock().expect("lease reservation pool");
+        let held = match self.remaining_spec_after(pool.reserved).max_cost_usd_micros {
+            None => 0,
+            Some(left) if cost_usd_micros <= left => cost_usd_micros,
+            Some(_) => return None,
+        };
+        pool.reserved.add_cost_usd_micros(held);
+        drop(pool);
+        Some(CostReservation {
+            cost_usd_micros: held,
+            reservations: Arc::clone(&self.reservations),
+        })
+    }
+
     /// The typed operation terminal. `Completed` is returned while running;
     /// after a stop it is `Stopped` with the recorded checkpoint (empty and
     /// non-resumable when no checkpoint exists yet).
@@ -545,6 +583,38 @@ impl BudgetController {
         self.pending_soft_landing = Some(crate::budget_soft_landing::format_soft_landing_message(
             &reminder,
         ));
+    }
+}
+
+/// What calls admitted together may still use; `None` is a dimension
+/// without a limit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BatchHeadroom {
+    /// The tool calls admission still accepts.
+    pub(crate) tool_calls: Option<u32>,
+    /// The cost left after usage and every outstanding reservation.
+    pub(crate) cost_usd_micros: Option<u64>,
+}
+
+/// Cost held in the reservation pool for calls that run together. Dropping
+/// it returns the cost to the pool, exactly once.
+#[derive(Debug)]
+#[must_use = "dropping the reservation returns its cost at once"]
+pub(crate) struct CostReservation {
+    cost_usd_micros: u64,
+    reservations: SharedReservations,
+}
+
+impl Drop for CostReservation {
+    fn drop(&mut self) {
+        let mut pool = self
+            .reservations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pool.reserved.cost_usd_micros = pool
+            .reserved
+            .cost_usd_micros
+            .saturating_sub(self.cost_usd_micros);
     }
 }
 
@@ -1002,6 +1072,90 @@ mod tests {
             })
             .expect("later lease granted");
         assert_eq!(later.spec().max_turns, Some(2));
+    }
+
+    #[test]
+    fn batch_headroom_counts_what_admission_and_reservations_leave() {
+        assert_eq!(
+            BudgetController::new(spec()).batch_headroom(),
+            BatchHeadroom {
+                tool_calls: None,
+                cost_usd_micros: None
+            }
+        );
+        let mut controller = BudgetController::new(BudgetSpec {
+            max_tool_calls: Some(10),
+            max_cost_usd_micros: Some(10_000),
+            ..spec()
+        });
+        controller.admit_tool_call().unwrap();
+        controller.record_cost_usd_micros(1_000).unwrap();
+        assert_eq!(
+            controller.batch_headroom(),
+            BatchHeadroom {
+                tool_calls: Some(9),
+                cost_usd_micros: Some(9_000)
+            }
+        );
+
+        // Background children: what the journal reserves counts at admission,
+        // and a lease's cost is spoken for until it settles.
+        controller.set_external_reservations(BudgetUsage {
+            tool_calls: 2,
+            cost_usd_micros: 500,
+            ..BudgetUsage::default()
+        });
+        let lease = controller
+            .child_lease(BudgetSpec {
+                max_cost_usd_micros: Some(1_000),
+                ..spec()
+            })
+            .unwrap();
+        assert_eq!(
+            controller.batch_headroom(),
+            BatchHeadroom {
+                tool_calls: Some(7),
+                cost_usd_micros: Some(7_500)
+            }
+        );
+        drop(lease);
+        assert_eq!(controller.batch_headroom().cost_usd_micros, Some(8_500));
+    }
+
+    #[test]
+    fn a_cost_reservation_holds_its_headroom_until_it_is_dropped() {
+        let mut controller = BudgetController::new(BudgetSpec {
+            max_cost_usd_micros: Some(3_000),
+            ..spec()
+        });
+        let batch = controller.reserve_cost(2_000).expect("the fees fit");
+        assert_eq!(controller.batch_headroom().cost_usd_micros, Some(1_000));
+        assert!(
+            controller.reserve_cost(1_001).is_none(),
+            "a second batch cannot spend the same headroom"
+        );
+        let lease = controller
+            .child_lease(BudgetSpec {
+                max_cost_usd_micros: Some(3_000),
+                ..spec()
+            })
+            .unwrap();
+        assert_eq!(lease.spec().max_cost_usd_micros, Some(1_000));
+        drop(lease);
+
+        drop(batch);
+        assert_eq!(controller.batch_headroom().cost_usd_micros, Some(3_000));
+        assert_eq!(
+            controller.usage().cost_usd_micros,
+            0,
+            "a reservation is not a charge"
+        );
+        assert!(
+            BudgetController::new(spec())
+                .reserve_cost(u64::MAX)
+                .is_some(),
+            "without a cost limit any batch fits"
+        );
     }
 
     #[test]
