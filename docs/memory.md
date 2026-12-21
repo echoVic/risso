@@ -218,6 +218,44 @@ well-known format, such as a GitHub, GitLab, Slack, Hugging Face or npm token,
 an AWS access key id, a Google API key or a JWT, wherever it appears in the
 text, including next to Chinese text.
 
+### Past Conversations
+
+The agent can also search your earlier conversations with the
+`history_search` tool, when you refer to earlier work or to a decision that
+memory does not hold. It only reads, so it needs no approval in any mode, plan
+mode included. It comes with `memory_read`: the main conversation, child agents,
+recurring-task runs, workflows, `risso exec` and ACP can use it, and
+`agent_memory = false` removes it with the memory tools. A custom agent or a
+workflow step with a list of allowed tools needs `history_search` in that list.
+
+It searches your prompts, the agent's replies and the names of the tools the
+agent called, in the conversations `/resume` lists. It does not search tool
+results, the current conversation, child agent conversations, recurring-task
+runs or archived conversations. Messages removed with `/rewind` are not
+searched. In a conversation that is not saved, such as one started with
+`--no-history` or a side conversation, the tool searches nothing and says that
+history is off.
+
+Keywords work as in `memory_read`: a conversation matches when it contains any
+of them, ignoring case. Conversations that contain more of them come first,
+then the most recent. Separate Chinese keywords with spaces too. By default
+only conversations started in the current working directory are searched; with
+`scope` set to `all`, every project is searched and each result shows its
+project path.
+
+The result lists up to ten conversations. Each shows its id, date and title as
+`/resume` shows them, how many keywords and messages matched, and a few lines
+from the best matching message. To read more of one conversation, the agent
+passes its `session_id`: the result then quotes up to ten matching messages of
+that conversation, with more lines around each, in the order they were said.
+Text that looks like a secret is shown as `<redacted>`, by the same rules that
+keep secrets out of memory, and keywords never match the hidden text.
+
+One result is at most 32 KiB. One search reads at most 128 MiB of saved
+conversations, newest first, and stops early once the ten newest matches hold
+every keyword. If it stops at 128 MiB, the result says that older conversations
+were not searched.
+
 ## Automatic Memory
 
 ### What Is Captured

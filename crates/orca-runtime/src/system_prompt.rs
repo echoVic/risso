@@ -658,9 +658,13 @@ mod tests {
         // to 29,483 chars.
         // +500 (2026-12-18) for the concrete delete and overwrite rule
         // (#228); the measured prefix is 29,965 chars.
-        // +400 (2026-12-21) for the subagent reasoning_effort parameter; the
-        // measured prefix is 30,284 chars.
-        let limit = if cfg!(windows) { 31_100 } else { 30_400 };
+        // +250 (2026-12-22) for the merged safety and research follow-ups;
+        // the measured prefix is 30,215 chars. The subagent reasoning_effort
+        // parameter adds 160 and history_search in the tool lists of the six
+        // built-in roles adds 90; the irreversible shell command checks add
+        // nothing. Measure with TMPDIR outside any git checkout: inside one,
+        // the prompt gains git context and the prefix is 159 chars longer.
+        let limit = if cfg!(windows) { 30_950 } else { 30_250 };
         assert!(
             prefix <= limit,
             "system + tool prefix is {prefix} chars (limit {limit})"

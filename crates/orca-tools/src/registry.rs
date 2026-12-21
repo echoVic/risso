@@ -738,6 +738,20 @@ fn register_memory_tools(registry: &mut ToolRegistry) {
         false,
     );
     registry.register(BuiltinTool::new(write, BuiltinExecutor::Memory));
+    let history = safe_local_read_builtin_spec(
+        "history_search",
+        r#"Search your earlier conversations with the person: their prompts, your replies and the names of the tools you called. Use it when they refer to earlier work or a decision that memory does not hold. query is keywords separated by spaces; it lists up to 10 conversations that contain any of the keywords, ignoring case, those with more of them first, then the newest, each with an excerpt. Separate keywords with spaces in Chinese too: a run of characters without spaces is matched as one string. scope "project" (the default) searches this workspace; "all" searches every project. To see more matches in one conversation, pass its session_id. Tool results and the current conversation are not searched. What was said then may be out of date: check it before relying on it."#,
+        json!({"type":"object","properties":{
+            "query":{"type":"string","minLength":1},
+            "scope":{"type":"string","enum":["project","all"]},
+            "session_id":{"type":"string","minLength":1}},
+            "required":["query"],"additionalProperties":false}),
+        CapabilitySet::new(vec![ToolCapability::Memory]),
+        ToolExposure::Direct,
+        RendererHint::State,
+        true,
+    );
+    registry.register(BuiltinTool::new(history, BuiltinExecutor::Memory));
 }
 
 fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
@@ -2966,7 +2980,9 @@ impl ExternalTool {
     fn new(tool: ExternalToolConfig) -> Self {
         let spec = ToolSpec {
             name: match tool.name.as_str() {
-                "memory_read" | "memory_write" => ToolName::External(tool.name.clone()),
+                "memory_read" | "memory_write" | "history_search" => {
+                    ToolName::External(tool.name.clone())
+                }
                 _ => ToolName::plain(&tool.name),
             },
             aliases: Vec::new(),

@@ -104,6 +104,7 @@ pub enum ToolName {
     Alarm,
     MemoryRead,
     MemoryWrite,
+    HistorySearch,
     Schedule,
     ScheduleNotesWrite,
     ScheduleNothingToReport,
@@ -166,6 +167,7 @@ impl ToolName {
             "computer" => Self::Computer,
             "memory_read" => Self::MemoryRead,
             "memory_write" => Self::MemoryWrite,
+            "history_search" => Self::HistorySearch,
             "task_read_output" => Self::TaskReadOutput,
             "subagent_message" => Self::SubagentMessage,
             "task_send_input" => Self::TaskSendInput,
@@ -236,6 +238,7 @@ impl ToolName {
             Self::Computer => "computer",
             Self::MemoryRead => "memory_read",
             Self::MemoryWrite => "memory_write",
+            Self::HistorySearch => "history_search",
             Self::Alarm => "alarm",
             Self::Schedule => "schedule",
             Self::ScheduleNotesWrite => "schedule_notes_write",
@@ -297,6 +300,7 @@ impl ToolName {
             Self::Computer => "computer",
             Self::MemoryRead => "memory_read",
             Self::MemoryWrite => "memory_write",
+            Self::HistorySearch => "history_search",
             Self::Alarm => "alarm",
             Self::Schedule => "schedule",
             Self::ScheduleNotesWrite => "schedule_notes_write",
@@ -364,6 +368,7 @@ impl ToolName {
             "computer" => Self::Computer,
             "memory_read" => Self::MemoryRead,
             "memory_write" => Self::MemoryWrite,
+            "history_search" => Self::HistorySearch,
             "task_read_output" => Self::TaskReadOutput,
             "subagent_message" => Self::SubagentMessage,
             "task_send_input" => Self::TaskSendInput,
@@ -431,6 +436,7 @@ impl ToolName {
                 | Self::ReadSkill
                 | Self::MemoryRead
                 | Self::MemoryWrite
+                | Self::HistorySearch
                 | Self::Alarm
                 | Self::Schedule
                 | Self::ScheduleNotesWrite
@@ -1577,6 +1583,19 @@ mod tests {
             serde_json::from_str::<ToolName>("\"read_file\"").unwrap(),
             name
         );
+    }
+
+    #[test]
+    fn history_search_is_a_read_only_builtin_name() {
+        for name in [
+            ToolName::plain("history_search"),
+            ToolName::from_str("history_search").expect("known tool"),
+        ] {
+            assert_eq!(name.as_str(), "history_search");
+            assert_eq!(name.local_name(), "history_search");
+            assert!(!matches!(name, ToolName::Mcp(_) | ToolName::External(_)));
+            assert!(name.is_read_only());
+        }
     }
 
     #[test]

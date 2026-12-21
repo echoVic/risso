@@ -199,6 +199,7 @@ pub(crate) const SCHEDULED_RUN_TOOLS: &[&str] = &[
     "git_status",
     "glob",
     "grep",
+    "history_search",
     "memory_read",
     "read_file",
     "schedule_notes_write",
@@ -263,7 +264,12 @@ pub(crate) fn provider_config_for_agent_loop(
             tools.retain(|tool| tool.name != "memory_write");
         }
         if !config.agent_memory {
-            tools.retain(|tool| !matches!(tool.name.as_str(), "memory_read" | "memory_write"));
+            tools.retain(|tool| {
+                !matches!(
+                    tool.name.as_str(),
+                    "memory_read" | "memory_write" | "history_search"
+                )
+            });
         }
         if config.alarms.interactive
             && (subagent_depth > 0 || tool_policy.allowed_tools().is_some())
@@ -807,6 +813,11 @@ mod tests {
                 let names = schema_names(provider.tools_override.as_ref().unwrap());
                 assert_eq!(names.contains(&"memory_read"), enabled && read, "{scope}");
                 assert_eq!(names.contains(&"memory_write"), enabled && write, "{scope}");
+                assert_eq!(
+                    names.contains(&"history_search"),
+                    enabled && read,
+                    "{scope}"
+                );
             }
         }
     }
@@ -1159,14 +1170,15 @@ mod tests {
         // Includes byte paging for saved read_file results and background command notices.
         // A new digest means the serialized provider prefix changed, costing one prompt-cache
         // miss per session. For intended prompt or tool changes, update the digests below.
-        // The subagent tool description includes memory_read in the built-in role catalog.
+        // The subagent tool description includes memory_read and history_search in the
+        // built-in role catalog, and its schema has the reasoning_effort field.
         assert_eq!(
             patch_prefix_digests(),
             [
-                "da2f1a9befb81972ac3e9da3d09adc9713ef9eff7cd4b04f731ec35d4b93149f",
-                "c60fe2b74c97f9f6af194fc4436ddf46229cf4a1f0cf383b81466e0044624b21",
+                "957ed4cf35f5014eea11790923349b339f8aaaa19b6d1028f7eb08ec6be6efd0",
+                "c5083cd2f676e2f97a426b088b7cd9d165fd4450e0f88e2f81f566428b493144",
                 "dd5bfb2dcc2db8ae759018b15a50bdcc9ec804013a6f4e9ae24c02eb507c2b05",
-                "535c6453ce394a096dc863fd9f1b4cc4c694848d1fc8d82b5f6e25ce045949eb",
+                "cc03f51b525a3d4f9044f2c0096928b3a6234dbb80eba0a6035da7d2181bfdfb",
             ]
         );
     }

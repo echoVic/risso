@@ -4932,6 +4932,57 @@ mod scheduled_runs {
     }
 
     #[test]
+    fn hosted_history_search_finds_an_earlier_conversation_but_not_this_one() {
+        with_orca_home(|_| {
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.agent_memory = true;
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let first = host.start_thread(config.clone(), "walrus plan").unwrap();
+            let turn = first
+                .start_turn(
+                    HostedTurnRequest::new("Plan the walrus migration."),
+                    io::sink(),
+                )
+                .unwrap();
+            provider.next().finish();
+            turn.wait_timeout(LIVENESS).unwrap();
+            let earlier = first.session_id().unwrap().to_owned();
+
+            let second = host.start_thread(config, "walrus again").unwrap();
+            let turn = second
+                .start_turn(
+                    HostedTurnRequest::new("What did we plan for the walrus?"),
+                    io::sink(),
+                )
+                .unwrap();
+            let request = provider.next();
+            let tools = request.body()["tools"].as_array().unwrap().clone();
+            assert!(
+                tools
+                    .iter()
+                    .any(|t| t["function"]["name"] == "history_search")
+            );
+            request.call("search", "history_search", json!({"query":"walrus"}));
+            let next = provider.next();
+            let found = next.last_tool();
+            assert!(found.contains(&format!("## {earlier} · ")), "{found}");
+            assert!(
+                found.contains("user:\n> Plan the walrus migration.\n"),
+                "{found}"
+            );
+            assert!(!found.contains(second.session_id().unwrap()), "{found}");
+            next.finish();
+            assert_eq!(
+                turn.wait_timeout(LIVENESS).unwrap().outcome(),
+                &OperationOutcome::Completed(RunStatus::Success)
+            );
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
     fn agent_memory_tools_in_side_use_the_parent_prompt_and_offer_only_reads() {
         with_orca_home(|home| {
             let cwd = tempfile::tempdir().unwrap();
