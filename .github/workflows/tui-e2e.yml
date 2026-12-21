@@ -6,6 +6,10 @@ on:
     branches: [main]
     paths:
       - "tests/tui-e2e/**"
+      - "tests/e2e/**"
+      - "tests/interface/**"
+      - "tests/support/**"
+      - "docs/testing/**"
       - ".github/workflows/tui-e2e.yml"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -15,6 +19,10 @@ on:
     branches: [main]
     paths:
       - "tests/tui-e2e/**"
+      - "tests/e2e/**"
+      - "tests/interface/**"
+      - "tests/support/**"
+      - "docs/testing/**"
       - ".github/workflows/tui-e2e.yml"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -33,6 +41,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@4dc1969decfa71b34f25aa7f3dd4656654d9ad1e # nextest
       - uses: Swatinem/rust-cache@v2
       - name: Build orca
         run: cargo build --locked --bin risso
@@ -47,6 +56,8 @@ jobs:
           tui-test --version
       - name: Mark both default homes before the run
         run: touch "$RUNNER_TEMP/orca-home-before" "$RUNNER_TEMP/risso-home-before"
+      - name: Run the e2e and interface tests
+        run: cargo nextest run --test e2e --test interface --locked --retries 0
       - name: TUI smoke suite
         env:
           ORCA_BIN: ${{ github.workspace }}/target/debug/risso
