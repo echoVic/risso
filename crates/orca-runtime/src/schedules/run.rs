@@ -118,6 +118,16 @@ impl RuntimeApprovalHandler for RunApprovalHandler {
         });
         RefusingApprovalHandler.resolve_interactive(approval, request)
     }
+
+    /// A changed MCP tool is refused without ending the run: the model is
+    /// told why and goes on.
+    fn resolve_changed_mcp_definition(
+        &self,
+        approval: &ApprovalRequest,
+        request: &ToolRequest,
+    ) -> io::Result<ApprovalResolution> {
+        RefusingApprovalHandler.resolve_interactive(approval, request)
+    }
 }
 
 pub(crate) struct RunPermissionHandler(pub Arc<ScheduledRunContext>);
@@ -400,6 +410,41 @@ mod tests {
         let refusal = context.refusal().unwrap();
         assert_eq!(refusal.tool, "bash");
         assert_eq!(refusal.target.as_deref(), Some("git commit needs access"));
+    }
+
+    #[test]
+    fn a_changed_mcp_tool_is_refused_and_the_scheduled_run_goes_on() {
+        let cancel = CancelToken::new();
+        let context = Arc::new(ScheduledRunContext::new(
+            ScheduleStore::restore(None, None),
+            "s1".into(),
+            "run".into(),
+            cancel.clone(),
+        ));
+        let handler = RunApprovalHandler(Arc::clone(&context));
+        let request = ToolRequest {
+            id: "search-1".into(),
+            name: orca_core::tool_types::ToolName::Mcp("mcp__docs__search".into()),
+            action: orca_core::approval_types::ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let approval = ApprovalRequest {
+            id: "approval-search-1".into(),
+            action: orca_core::approval_types::ActionKind::Read,
+            description: "mcp__docs__search requested read".into(),
+            tool: Some("mcp__docs__search".into()),
+            target: None,
+            preview: None,
+        };
+
+        let error = handler
+            .resolve_changed_mcp_definition(&approval, &request)
+            .expect_err("nobody can confirm the change");
+
+        assert!(crate::child_refusal::refused_without_asking(&error));
+        assert!(!cancel.is_cancelled());
+        assert!(context.refusal().is_none());
     }
 
     fn due_run(mode: TaskMode, model: Option<&str>) -> DueRun {

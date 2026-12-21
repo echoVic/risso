@@ -246,6 +246,7 @@ async fn tool_approval_validates_external_tools_with_turn_override() {
                 preview: None,
             },
             request.clone(),
+            false,
             reply,
         );
         match resolution.try_recv() {
@@ -289,6 +290,91 @@ async fn tool_approval_validates_external_tools_with_turn_override() {
         );
         active.generation.join.await.unwrap();
     }
+}
+
+/// A changed MCP tool is refused only where nobody can answer: a surface
+/// that can answer approvals is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_nobody_could_confirm_is_still_asked_where_a_surface_can_answer() {
+    let cwd = tempfile::tempdir().unwrap();
+    let mut actor = turn_config_actor(cwd.path());
+    let attachment = fresh_surface_goal_approval_attachment(&actor.handle.surface());
+    let _subscription = actor
+        .handle
+        .surface()
+        .claim_subscription(&attachment.subscription)
+        .unwrap();
+    let intent = surface_user_turn_intent(&attachment.baseline.snapshot, "approve change");
+    let mut active = admit_turn_config_operation_with_attachment(
+        &mut actor,
+        ActionKind::Write,
+        &attachment,
+        intent,
+    );
+    let response = turn_config_response(&active);
+    let fence = active.surface_operation.clone().unwrap();
+    let response = actor
+        .commit_surface_provider_response(&mut active, fence.clone(), &response)
+        .unwrap();
+    let ProviderStep::ToolCall(request) = &response.response.steps[0] else {
+        panic!("expected provider tool call");
+    };
+    let (reply, resolution) = mpsc::sync_channel(1);
+    actor.request_surface_tool_approval(
+        &mut active,
+        fence,
+        orca_core::approval_types::ApprovalRequest {
+            id: "changed-tool-approval".into(),
+            action: ActionKind::Write,
+            description: "turn_tool requested write. Changed since 2026-12-21: description."
+                .into(),
+            tool: Some("turn_tool".into()),
+            target: None,
+            preview: Some("Changed since 2026-12-21: description.".into()),
+        },
+        request.clone(),
+        true,
+        reply,
+    );
+    match resolution.try_recv() {
+        Err(mpsc::TryRecvError::Empty) => {}
+        result => panic!("the approval should wait for an answer, got {result:?}"),
+    }
+    let interaction = actor
+        .resident_surface
+        .coordinator
+        .state()
+        .snapshot()
+        .interactions
+        .last()
+        .expect("the change is put to the person")
+        .clone();
+    let surface::SurfaceInteractionRequest::ToolApproval { preview, .. } = &interaction.request
+    else {
+        panic!("expected tool approval");
+    };
+    assert_eq!(
+        preview.as_ref().map(|preview| preview.as_str()),
+        Some("Changed since 2026-12-21: description.")
+    );
+    committed_surface_value(
+        actor
+            .respond_surface_interaction_by_id(
+                &attachment.client,
+                surface_request_id(),
+                interaction.interaction_id,
+                surface::SurfaceClientInteractionAnswer::ToolApproval {
+                    decision: surface::SurfaceAllowDeny::Allow,
+                },
+            )
+            .unwrap(),
+    );
+    let resolution = resolution.recv_timeout(SURFACE_TEST_TIMEOUT).unwrap().unwrap();
+    assert_eq!(
+        resolution.decision,
+        orca_core::approval_types::ApprovalDecision::Allow
+    );
+    active.generation.join.await.unwrap();
 }
 
 // Reproduce the pre-fix durable checkpoint: its fingerprint covered the
@@ -474,6 +560,7 @@ async fn assert_cold_recovery_turn_tool_approval(cases: &[(&str, &str)]) {
                     preview: None,
                 },
                 request.clone(),
+                false,
                 reply,
             );
         }

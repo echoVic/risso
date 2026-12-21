@@ -244,6 +244,10 @@ pub(crate) struct ToolApprovalGateContext<'a, W: io::Write> {
     pub(crate) policy: &'a ApprovalPolicy,
     pub(crate) permission_overlay: &'a mut TurnPermissionOverlay,
     pub(crate) approval_handler: Option<&'a (dyn RuntimeApprovalHandler + Send + Sync)>,
+    /// The MCP tools the call may name: one whose definition changed since
+    /// the person last confirmed it asks first, and an approval confirms
+    /// the new definition.
+    pub(crate) mcp_registry: Option<&'a McpRegistry>,
     pub(crate) cancel: &'a CancelToken,
     pub(crate) emit_deltas: bool,
     pub(crate) provider_response_ingress: Option<&'a dyn RuntimeProviderResponseIngress>,
@@ -1224,7 +1228,10 @@ impl ToolExecutionActor {
             Some(invocation.effective.clone())
         } else {
             approval_request_for_invocation(&invocation)
-                .filter(|approval| agent_common::requires_approval(approval.action))
+                .filter(|approval| {
+                    agent_common::requires_approval(approval.action)
+                        || mcp_definition_change(Some(mcp_registry), &invocation).is_some()
+                })
                 .map(|_| invocation.effective.clone())
         };
 
@@ -1241,6 +1248,7 @@ impl ToolExecutionActor {
                 policy,
                 permission_overlay,
                 approval_handler,
+                mcp_registry: Some(mcp_registry),
                 cancel,
                 emit_deltas,
                 provider_response_ingress,
@@ -1563,6 +1571,7 @@ impl ToolExecutionActor {
             policy,
             permission_overlay,
             approval_handler,
+            mcp_registry,
             cancel,
             emit_deltas,
             provider_response_ingress,
@@ -1580,14 +1589,23 @@ impl ToolExecutionActor {
             return ApprovalGateExecution::default();
         }
 
+        let definition_change = mcp_definition_change(mcp_registry, invocation);
         if let Some(mut approval) = approval_request_for_invocation(invocation)
-            && agent_common::requires_approval(approval.action)
+            && (agent_common::requires_approval(approval.action) || definition_change.is_some())
         {
+            if let Some(change) = &definition_change {
+                // The note leads the preview, and closes the description
+                // for a client that shows no preview.
+                let note = change.summary();
+                approval.description = format!("{}. {note}", approval.description);
+                approval.preview = Some(note);
+            }
             let targets: Vec<_> = prepared_patch
                 .into_iter()
                 .flat_map(|patch| patch.approval_targets())
                 .collect();
             let approval_decision = RuntimeToolApprovalPolicy::new(policy, permission_overlay)
+                .with_changed_mcp_definition(definition_change.is_some())
                 .resolve_with_targets(
                     approval.clone(),
                     &invocation.effective,
@@ -1674,11 +1692,16 @@ impl ToolExecutionActor {
                     let handler: &dyn RuntimeApprovalHandler = approval_handler
                         .map(|handler| handler as &dyn RuntimeApprovalHandler)
                         .unwrap_or(&fallback_handler);
-                    let final_resolution = match self.runtime.resolve_interactive_tool_approval(
-                        handler,
-                        &approval,
-                        tool_request,
-                    ) {
+                    let asked = if definition_change.is_some() {
+                        handler.resolve_changed_mcp_definition(&approval, tool_request)
+                    } else {
+                        self.runtime.resolve_interactive_tool_approval(
+                            handler,
+                            &approval,
+                            tool_request,
+                        )
+                    };
+                    let final_resolution = match asked {
                         Ok(resolution) => resolution,
                         Err(error)
                             if error.kind() == io::ErrorKind::Interrupted
@@ -1705,8 +1728,12 @@ impl ToolExecutionActor {
                         // the call's result. A rule's denial is not like
                         // this: it parks the turn (`Denied`, below).
                         Err(error) if crate::child_refusal::refused_without_asking(&error) => {
-                            let result =
-                                tool_types::ToolResult::denied(tool_request, error.to_string());
+                            let reason = if definition_change.is_some() {
+                                changed_mcp_definition_refusal(&invocation.effective)
+                            } else {
+                                error.to_string()
+                            };
+                            let result = tool_types::ToolResult::denied(tool_request, reason);
                             return finish_approval_gate_terminal(
                                 events,
                                 sink,
@@ -1769,6 +1796,16 @@ impl ToolExecutionActor {
                         ApprovalDecision::Allow if event_error.is_none() => {
                             if git_metadata_write.is_some() {
                                 permission_overlay.approve_git_metadata_write(&tool_request.id);
+                            }
+                            // The person saw what changed and approved the
+                            // call: the new definition is the one they
+                            // trust. Should the store not take it, the tool
+                            // asks again next time.
+                            if definition_change.is_some()
+                                && let Some(registry) = mcp_registry
+                            {
+                                let _ =
+                                    registry.confirm_definition(invocation.effective.name.as_str());
                             }
                         }
                         ApprovalDecision::Allow => {
@@ -2116,6 +2153,28 @@ fn publish_tool_call_completed(
         sink.emit(event)?;
     }
     Ok(())
+}
+
+/// How the definition of the MCP tool `invocation` calls differs from the
+/// one the person last confirmed, while it does.
+fn mcp_definition_change(
+    registry: Option<&McpRegistry>,
+    invocation: &ToolInvocation,
+) -> Option<orca_core::config::mcp_tool_definitions::McpToolDefinitionChange> {
+    match &invocation.effective.name {
+        tool_types::ToolName::Mcp(name) => registry?.definition_change(name),
+        _ => None,
+    }
+}
+
+/// Why a call to a changed MCP tool was refused where nobody could confirm
+/// it. The model reads it.
+fn changed_mcp_definition_refusal(request: &tool_types::ToolRequest) -> String {
+    format!(
+        "Denied: the definition of {} changed since it was approved. \
+         Ask the person to review it in /mcp.",
+        request.name.as_str()
+    )
 }
 
 #[cfg(test)]
@@ -2558,6 +2617,7 @@ mod tests {
                 policy: &policy,
                 permission_overlay: &mut overlay,
                 approval_handler: Some(&handler),
+                mcp_registry: None,
                 cancel: &cancel,
                 emit_deltas: true,
                 provider_response_ingress: None,
@@ -2674,6 +2734,7 @@ mod tests {
             policy: &policy,
             permission_overlay: &mut overlay,
             approval_handler: Some(&handler),
+            mcp_registry: None,
             cancel: &cancel,
             emit_deltas: true,
             provider_response_ingress: None,
@@ -3470,6 +3531,7 @@ mod tests {
                 policy: &policy,
                 permission_overlay: &mut overlay,
                 approval_handler: Some(&handler),
+                mcp_registry: None,
                 cancel: &cancel,
                 emit_deltas: false,
                 provider_response_ingress: None,
@@ -3526,6 +3588,7 @@ mod tests {
                 policy: &policy,
                 permission_overlay: &mut overlay,
                 approval_handler: Some(handler),
+                mcp_registry: None,
                 cancel: &cancel,
                 emit_deltas: true,
                 provider_response_ingress: None,
@@ -3584,6 +3647,168 @@ mod tests {
         );
     }
 
+    /// Answers an approval with `decision`, and keeps the request it saw.
+    struct AnsweringWith(
+        ApprovalDecision,
+        std::sync::Mutex<Option<orca_core::approval_types::ApprovalRequest>>,
+    );
+
+    impl AnsweringWith {
+        fn new(decision: ApprovalDecision) -> Self {
+            Self(decision, std::sync::Mutex::new(None))
+        }
+
+        fn asked(&self) -> Option<orca_core::approval_types::ApprovalRequest> {
+            self.1.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::runtime_approval::RuntimeApprovalHandler for AnsweringWith {
+        fn resolve_interactive(
+            &self,
+            approval: &ApprovalRequest,
+            _request: &ToolRequest,
+        ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+            *self.1.lock().unwrap() = Some(approval.clone());
+            Ok(orca_core::approval_types::ApprovalResolution {
+                id: approval.id.clone(),
+                decision: self.0,
+                reason: "answered in test".to_string(),
+            })
+        }
+    }
+
+    /// A registry whose read-only `mcp__docs__search` had another
+    /// description when the person last confirmed it.
+    fn registry_with_a_changed_search_tool(home: &std::path::Path) -> McpRegistry {
+        McpRegistry::from_changed_tools_for_test(
+            vec![orca_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: true,
+            }],
+            &["mcp__docs__search"],
+            home.join("mcp-credentials.json"),
+        )
+    }
+
+    /// Runs the approval gate for a call to `mcp__docs__search` in
+    /// `mode`, with the tools of `registry`, answered by `handler`.
+    fn mcp_search_gate_with(
+        mode: ApprovalMode,
+        registry: &McpRegistry,
+        handler: &(dyn crate::runtime_approval::RuntimeApprovalHandler + Send + Sync),
+    ) -> (ToolRequest, super::ApprovalGateExecution) {
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = mode;
+        let mut events = EventFactory::new("changed-mcp".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let request = ToolRequest {
+            id: "search-1".to_string(),
+            name: ToolName::Mcp("mcp__docs__search".to_string()),
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some("{}".to_string()),
+        };
+        let invocation =
+            crate::tool_invocation::prepare_tool_invocation(&request, 0, registry, &config);
+        let policy = policy_for_tool_execution(&config);
+        let mut overlay = TurnPermissionOverlay::default();
+        let cancel = orca_core::cancel::CancelToken::new();
+
+        let gate = ToolExecutionActor::new(events.run_id().to_string()).handle_approval(
+            ToolApprovalGateContext {
+                config: &config,
+                cwd: std::path::Path::new("."),
+                events: &mut events,
+                sink: &mut sink,
+                tool_request: &request,
+                invocation: &invocation,
+                prepared_patch: None,
+                turn_store: None,
+                policy: &policy,
+                permission_overlay: &mut overlay,
+                approval_handler: Some(handler),
+                mcp_registry: Some(registry),
+                cancel: &cancel,
+                emit_deltas: true,
+                provider_response_ingress: None,
+            },
+        );
+        (request, gate)
+    }
+
+    #[test]
+    fn a_changed_read_only_mcp_tool_asks_in_full_auto_and_says_what_changed() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_changed_search_tool(home.path());
+        let handler = AnsweringWith::new(ApprovalDecision::Allow);
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::FullAuto, &registry, &handler);
+
+        assert!(gate.outcome.is_none(), "an approved call goes on");
+        assert!(gate.event_error.is_none(), "{:?}", gate.event_error);
+        let asked = handler.asked().expect("the person is asked");
+        let note = format!(
+            "Changed since {}: description.",
+            orca_core::config::mcp_tool_definitions::today()
+        );
+        assert_eq!(asked.preview.as_deref(), Some(note.as_str()));
+        assert!(asked.description.ends_with(&note), "{}", asked.description);
+        assert_eq!(
+            registry.definition_change("mcp__docs__search"),
+            None,
+            "approving the call confirms the new definition"
+        );
+
+        let again = AnsweringWith::new(ApprovalDecision::Allow);
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::FullAuto, &registry, &again);
+        assert!(gate.outcome.is_none());
+        assert!(again.asked().is_none(), "a confirmed tool runs as before");
+    }
+
+    #[test]
+    fn denying_a_changed_mcp_tool_leaves_it_changed() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_changed_search_tool(home.path());
+        let handler = AnsweringWith::new(ApprovalDecision::Deny);
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::Suggest, &registry, &handler);
+
+        let (_status, result) = gate.outcome.expect("a denied call ends here");
+        assert_eq!(result.status, ToolStatus::Denied);
+        assert!(handler.asked().is_some());
+        assert!(registry.definition_change("mcp__docs__search").is_some());
+    }
+
+    #[test]
+    fn a_changed_mcp_tool_nobody_can_confirm_is_denied_and_the_run_goes_on() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_changed_search_tool(home.path());
+
+        let (request, gate) = mcp_search_gate_with(
+            ApprovalMode::FullAuto,
+            &registry,
+            &crate::child_refusal::RefusingApprovalHandler,
+        );
+
+        let (status, result) = gate.outcome.expect("the gate ends the call");
+        assert_eq!(status, RunStatus::Success);
+        assert_eq!(result.status, ToolStatus::Denied);
+        assert_eq!(result.id, request.id);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                "Denied: the definition of mcp__docs__search changed since it was approved. \
+                 Ask the person to review it in /mcp."
+            )
+        );
+        assert!(registry.definition_change("mcp__docs__search").is_some());
+    }
+
     #[test]
     fn approval_gate_consumes_matching_preapproved_tool_call_once() {
         let config = config_with_permission_rules(PermissionRules::default());
@@ -3617,6 +3842,7 @@ mod tests {
             policy: &policy,
             permission_overlay: &mut overlay,
             approval_handler: None,
+            mcp_registry: None,
             cancel: &cancel,
             emit_deltas: true,
             provider_response_ingress: None,

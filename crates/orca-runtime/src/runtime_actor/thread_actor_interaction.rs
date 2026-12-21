@@ -1251,8 +1251,33 @@ impl ThreadActor {
         fence: surface::SurfaceOperationFence,
         approval: orca_core::approval_types::ApprovalRequest,
         request: orca_core::tool_types::ToolRequest,
+        refuse_when_unanswerable: bool,
         reply: SyncSender<io::Result<orca_core::approval_types::ApprovalResolution>>,
     ) {
+        if refuse_when_unanswerable {
+            let preferred = self
+                .resident_surface
+                .interactions
+                .operation_origin_attachments
+                .get(&fence.operation_id);
+            if self
+                .resident_surface
+                .hub
+                .select_interaction_attachment_for(
+                    surface::SurfaceInteractionKind::ToolApproval,
+                    preferred,
+                )
+                .is_none()
+            {
+                // Nobody can confirm the call: it is refused, and the run
+                // goes on without it.
+                let _ = reply.send(Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    crate::child_refusal::RefusedWithoutAsking,
+                )));
+                return;
+            }
+        }
         let result = (|| -> io::Result<()> {
             let snapshot = self.resident_surface.coordinator.state().snapshot();
             let jsonl_compatibility_fallback = snapshot
