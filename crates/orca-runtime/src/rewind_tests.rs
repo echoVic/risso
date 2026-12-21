@@ -1137,3 +1137,79 @@ fn turn_capture_accepts_the_workspace_as_configured() {
         record.limitations
     );
 }
+
+#[cfg(unix)]
+fn deletion_of(path: &Path) -> crate::irreversible_command::Deletion {
+    crate::irreversible_command::Deletion {
+        command: format!("rm -rf {}", path.display()),
+        target: crate::irreversible_command::DeletionTarget::Path(path.to_path_buf()),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_deletion_copy_skips_links_and_folders_a_build_makes_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    // A virtualenv under another name: its python is a link.
+    std::fs::create_dir_all(root.join("env/bin")).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/python3", root.join("env/bin/python")).unwrap();
+    std::fs::write(root.join("env/pyvenv.cfg"), "home = /usr/bin").unwrap();
+    std::fs::write(root.join("main.py"), "print()").unwrap();
+    std::os::unix::fs::symlink("main.py", root.join("current")).unwrap();
+    // Folders a build or a tool makes again.
+    for folder in [
+        ".venv/bin",
+        "src/__pycache__",
+        "web/.next",
+        ".cache",
+        ".gradle",
+    ] {
+        std::fs::create_dir_all(root.join(folder)).unwrap();
+        std::fs::write(root.join(folder).join("x"), "x").unwrap();
+    }
+    // A cache folder marked with the standard CACHEDIR.TAG, and one
+    // whose tag is something else.
+    std::fs::create_dir_all(root.join("tagged/sub")).unwrap();
+    std::fs::write(
+        root.join("tagged/CACHEDIR.TAG"),
+        "Signature: 8a477f597d28d172789f06886806bc55\n# made by a tool\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("tagged/sub/blob"), "b").unwrap();
+    std::fs::create_dir_all(root.join("untagged")).unwrap();
+    std::fs::write(root.join("untagged/CACHEDIR.TAG"), "not a cache").unwrap();
+    // `dist` may hold files nothing makes again.
+    std::fs::create_dir_all(root.join("dist")).unwrap();
+    std::fs::write(root.join("dist/app.js"), "js").unwrap();
+    let (copy, refused) = crate::rewind::plan_deletion_copy(
+        &root,
+        &[
+            deletion_of(&root.join("env")),
+            deletion_of(&root.join("current")),
+            deletion_of(&root.join(".venv")),
+            deletion_of(&root.join("src")),
+            deletion_of(&root.join("web")),
+            deletion_of(&root.join(".cache")),
+            deletion_of(&root.join(".gradle")),
+            deletion_of(&root.join("tagged")),
+            deletion_of(&root.join("tagged/sub/blob")),
+            deletion_of(&root.join("untagged")),
+            deletion_of(&root.join("dist")),
+        ],
+    );
+    assert_eq!(refused, None);
+    assert_eq!(
+        copy.relative_paths(),
+        ["dist/app.js", "env/pyvenv.cfg", "untagged/CACHEDIR.TAG"]
+    );
+    // A socket cannot be copied.
+    let _socket = std::os::unix::net::UnixListener::bind(root.join("sock")).unwrap();
+    assert_eq!(
+        crate::rewind::plan_deletion_copy(&root, &[deletion_of(&root.join("sock"))]).1,
+        Some((
+            format!("rm -rf {}", root.join("sock").display()),
+            "a special file".to_string()
+        ))
+    );
+}
