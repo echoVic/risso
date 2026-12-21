@@ -133,6 +133,15 @@ impl ApprovalPolicy {
             reason,
         }
     }
+
+    /// Whether a call the runtime recognized as irreversible must still be
+    /// confirmed by a person: the mode (auto-edit or full-auto) would allow
+    /// it and no permission rule decides it. A matching rule still wins,
+    /// suggest already asks, and plan already denies.
+    pub fn requires_irreversible_confirmation(&self, tool: &str, target: Option<&str>) -> bool {
+        matches!(self.mode, ApprovalMode::AutoEdit | ApprovalMode::FullAuto)
+            && self.rules.matching_decision(tool, target).is_none()
+    }
 }
 
 #[cfg(test)]
@@ -692,5 +701,36 @@ mod tests {
                 .decision,
             ApprovalDecision::Ask
         );
+    }
+
+    #[test]
+    fn an_irreversible_call_needs_a_person_where_only_the_mode_would_allow_it() {
+        let command = Some("git push --force origin main");
+        for (mode, needed) in [
+            (ApprovalMode::Plan, false),
+            (ApprovalMode::Suggest, false),
+            (ApprovalMode::AutoEdit, true),
+            (ApprovalMode::FullAuto, true),
+        ] {
+            assert_eq!(
+                ApprovalPolicy::new(mode).requires_irreversible_confirmation("bash", command),
+                needed,
+                "{mode:?}"
+            );
+        }
+        for decision in [Decision::Allow, Decision::Prompt, Decision::Deny] {
+            let policy = ApprovalPolicy::new(ApprovalMode::FullAuto)
+                .with_rules(vec![PermissionRule::new("bash", "git push *", decision)]);
+            assert!(
+                !policy.requires_irreversible_confirmation("bash", command),
+                "{decision:?}"
+            );
+            assert!(
+                ApprovalPolicy::new(ApprovalMode::AutoEdit)
+                    .with_rules(vec![PermissionRule::new("bash", "cargo *", decision)])
+                    .requires_irreversible_confirmation("bash", command),
+                "{decision:?}"
+            );
+        }
     }
 }
