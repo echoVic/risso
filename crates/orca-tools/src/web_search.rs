@@ -57,6 +57,32 @@ struct SearchResult {
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(25);
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const EXA_ENDPOINT: &str = "https://mcp.exa.ai/mcp";
+
+/// An endpoint on this machine that answers the searches of this process as
+/// Exa does, set by a test. Without it searches go to Exa.
+#[cfg(feature = "test-utils")]
+static TEST_SEARCH_ENDPOINT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Sends the Exa searches of this process to `endpoint` until it is called
+/// with `None`, so a test can serve the results.
+#[cfg(feature = "test-utils")]
+pub fn answer_searches_at(endpoint: Option<String>) {
+    *TEST_SEARCH_ENDPOINT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = endpoint;
+}
+
+fn exa_endpoint() -> String {
+    #[cfg(feature = "test-utils")]
+    if let Some(endpoint) = TEST_SEARCH_ENDPOINT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+    {
+        return endpoint;
+    }
+    EXA_ENDPOINT.to_string()
+}
 /// DeepSeek rejects longer queries; the limit counts the operators too.
 const DEEPSEEK_QUERY_CHARS: usize = 128;
 /// DeepSeek summaries run to several thousand characters; this keeps five
@@ -135,10 +161,11 @@ pub(crate) fn execute_in_session(
 
     let brave_key = std::env::var("BRAVE_SEARCH_API_KEY").ok();
     let backend = choose_search_backend(brave_key.as_deref(), deepseek);
+    let exa_endpoint = exa_endpoint();
     let output = runtime.block_on(search_output(
         &args,
         backend,
-        EXA_ENDPOINT,
+        &exa_endpoint,
         // The user's own calendar day: in UTC+8 the UTC date lags until 08:00,
         // which would stretch every window by a day.
         chrono::Local::now().date_naive(),
@@ -438,7 +465,7 @@ async fn search_exa_at_or_cancel_async(
 
 fn search_client() -> Result<reqwest::Client, SearchError> {
     let builder = orca_mcp::http::client_builder().timeout(SEARCH_TIMEOUT);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     let builder = builder.no_proxy();
     builder.build().map_err(|error| {
         SearchError::Failed(format!(
