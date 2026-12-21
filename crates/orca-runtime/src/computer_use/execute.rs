@@ -86,6 +86,14 @@ fn execute_with_timeout(
     {
         result.append_error_note(&note);
     }
+    // What the screen shows (window titles, text, screenshots) is someone
+    // else's content.
+    if result.status == ToolStatus::Completed {
+        result = result.with_external(orca_core::external_content::ExternalSource::new(
+            "computer",
+            Some(app),
+        ));
+    }
     result
 }
 
@@ -1608,6 +1616,45 @@ mod tests {
             Some(1),
             14
         ));
+    }
+
+    #[test]
+    fn what_the_screen_shows_is_external_and_a_refusal_is_not() {
+        let launcher = FakeLauncher::new(FakeDesktop::with_textedit());
+        let (thread_store, turn_store) = (ExtensionData::new("thread"), ExtensionData::new("turn"));
+        insert_service(&thread_store, &launcher);
+        let run = |request: &ToolRequest| {
+            execute(
+                request,
+                &flash_config(),
+                0,
+                RuntimeExtensionStores::new(&thread_store, &turn_store),
+                Path::new("/"),
+                &CancelToken::new(),
+            )
+        };
+        let label = |result: &ToolResult| {
+            result
+                .external
+                .as_ref()
+                .map(|source| source.label().to_string())
+        };
+
+        let observed = run(&observe_request("com.apple.TextEdit"));
+        assert_eq!(observed.status, ToolStatus::Completed);
+        assert_eq!(
+            label(&observed).as_deref(),
+            Some("computer com.apple.TextEdit")
+        );
+        let apps = run(&request(json!({"action":"list_apps"}), None));
+        assert_eq!(apps.status, ToolStatus::Completed);
+        assert_eq!(label(&apps).as_deref(), Some("computer"));
+        let refused = run(&request(
+            json!({"action":"observe", "app":"TextEdit"}),
+            None,
+        ));
+        assert_eq!(refused.status, ToolStatus::Failed);
+        assert_eq!(label(&refused), None);
     }
 
     #[test]
