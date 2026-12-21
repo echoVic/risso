@@ -32,6 +32,8 @@ pub(crate) fn source_of(
     match name {
         ToolName::WebFetch if read => Some(ExternalSource::new("web_fetch", argument("url"))),
         ToolName::WebSearch if read => Some(ExternalSource::new("web_search", None)),
+        // Risso's loader of on-demand tools writes its own reply.
+        ToolName::Mcp(tool) if tool.ends_with("__load_tools") => None,
         ToolName::Mcp(tool) if answered => Some(ExternalSource::new(
             tool,
             Some(&from_server(orca_core::mcp_types::mcp_tool_server(tool))),
@@ -128,6 +130,14 @@ mod tests {
             label(ToolName::ListMcpResourceTemplates, "{}", completed),
             "list_mcp_resource_templates from MCP servers"
         );
+    }
+
+    #[test]
+    fn the_loader_of_on_demand_mcp_tools_writes_its_own_reply() {
+        // Risso reserves load_tools: a server tool of that name is skipped.
+        let loader = ToolName::Mcp("mcp__catalog__load_tools".to_string());
+        assert_eq!(label(loader.clone(), r#"{"names":["a"]}"#, completed), "");
+        assert_eq!(label(loader, r#"{"names":["a"]}"#, failed), "");
     }
 
     #[test]
