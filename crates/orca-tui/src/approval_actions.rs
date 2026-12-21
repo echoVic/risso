@@ -369,6 +369,7 @@ mod tests {
             rule_name: format!("mcp__docs__{name}"),
             read_only: true,
             definition_change: change.map(str::to_string),
+            definition_digest: None,
         };
         state.mcp_catalog.tools = vec![
             tool("search", Some("Changed since 2026-12-21: description.")),

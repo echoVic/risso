@@ -292,14 +292,21 @@ fn rows(state: &AppState, data: &McpSurfaceState, surface: &CommandSurface) -> V
 }
 
 /// The tool the catalog names `rule_name`, with what changed in its
-/// definition, while it has a change the person has not accepted.
-fn changed_tool<'a>(state: &'a AppState, rule_name: &str) -> Option<(&'a str, &'a str)> {
+/// definition and the digest of that definition, while it has a change
+/// the person has not accepted.
+fn changed_tool<'a>(state: &'a AppState, rule_name: &str) -> Option<(&'a str, &'a str, &'a str)> {
     state
         .mcp_catalog
         .tools
         .iter()
         .find(|tool| tool.rule_name == rule_name)
-        .and_then(|tool| Some((tool.rule_name.as_str(), tool.definition_change.as_deref()?)))
+        .and_then(|tool| {
+            Some((
+                tool.rule_name.as_str(),
+                tool.definition_change.as_deref()?,
+                tool.definition_digest.as_deref()?,
+            ))
+        })
 }
 
 fn meta(text: impl Into<String>, priority: u8) -> MetaField {
@@ -711,7 +718,7 @@ pub(super) fn on_command(
     }
     if surface.tab == 1
         && matches!(command, SurfaceCommand::Shortcut('a'))
-        && let Some((tool, change)) = changed_tool(state, &item.id)
+        && let Some((tool, change, digest)) = changed_tool(state, &item.id)
     {
         return SurfaceOutcome::Confirm(ConfirmRequest {
             title: "Accept the new definition?".into(),
@@ -723,6 +730,7 @@ pub(super) fn on_command(
             confirm_label: "Accept".into(),
             action: UserAction::McpAcceptToolDefinition {
                 tool: tool.to_string(),
+                digest: digest.to_string(),
             }
             .into(),
         });

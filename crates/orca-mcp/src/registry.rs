@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
 };
@@ -154,6 +154,18 @@ pub struct McpRegistrySnapshot {
     /// The tools whose definition changed since the person last confirmed
     /// it, by runtime name ([`McpRegistry::definition_change`]).
     pub changed_tools: BTreeMap<String, McpToolDefinitionChange>,
+}
+
+/// What came of confirming the definition a person was shown
+/// ([`McpRegistry::confirm_shown_definition`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum McpDefinitionConfirmation {
+    /// The definition they were shown is the tool's definition now, and is
+    /// recorded as the one they trust.
+    Confirmed,
+    /// The definition changed again after they were shown it: nothing is
+    /// recorded, and the tool stays marked with the newer change.
+    ChangedAgain,
 }
 
 #[derive(Clone, Default)]
@@ -575,6 +587,36 @@ impl McpRegistryInner {
         }
     }
 
+    /// Where the definition of the tool named `schema_name` is recorded,
+    /// and the definition: the store, the server's and the tool's names.
+    fn definition_mut(
+        &mut self,
+        schema_name: &str,
+    ) -> Result<(PathBuf, String, String, &mut McpToolDefinition), String> {
+        let tool = self
+            .tools
+            .iter()
+            .find(|tool| tool.schema_name == schema_name)
+            .cloned()
+            .ok_or_else(|| format!("unknown MCP tool: {schema_name}"))?;
+        let path = self
+            .credentials_path
+            .as_deref()
+            .map(mcp_tool_definitions_path)
+            .ok_or_else(|| format!("MCP tool '{schema_name}' has no change to confirm"))?;
+        let server = self
+            .servers
+            .iter_mut()
+            .find(|server| server.name == tool.server)
+            .ok_or_else(|| format!("unknown MCP tool: {schema_name}"))?;
+        let server_name = server.name.clone();
+        let definition = server
+            .definitions
+            .get_mut(&tool.name)
+            .ok_or_else(|| format!("unknown MCP tool: {schema_name}"))?;
+        Ok((path, server_name, tool.name, definition))
+    }
+
     fn has_changed_definitions(&self) -> bool {
         self.servers.iter().any(|server| {
             server
@@ -600,6 +642,35 @@ impl McpRegistryInner {
             })
             .collect()
     }
+}
+
+/// The fingerprint of `tool` listed with `description`, as the test
+/// registries list it.
+#[cfg(any(test, feature = "test-utils"))]
+fn fingerprint_for_test(tool: &McpTool, description: Option<String>) -> McpToolFingerprint {
+    McpToolFingerprint::of(&orca_core::mcp_types::McpToolDescriptor {
+        name: tool.name.clone(),
+        description,
+        input_schema: tool.input_schema.clone(),
+        annotations: Some(orca_core::mcp_types::McpToolAnnotations {
+            read_only_hint: Some(tool.read_only),
+            ..Default::default()
+        }),
+    })
+}
+
+/// Records `definition`, of `server`'s tool `tool`, in the store at `path`
+/// as the one the person trusts, and marks it so.
+fn trust_definition(
+    path: &Path,
+    server: &str,
+    tool: &str,
+    definition: &mut McpToolDefinition,
+) -> Result<(), String> {
+    confirm_mcp_tool_definition(path, server, tool, &definition.fingerprint, &today())
+        .map_err(|error| error.to_string())?;
+    definition.state = McpToolDefinitionState::Trusted;
+    Ok(())
 }
 
 /// A prompt as its server expanded it (`prompts/get`): the text and the
@@ -1396,17 +1467,7 @@ impl McpRegistry {
         credentials_path: PathBuf,
     ) -> Self {
         let path = mcp_tool_definitions_path(&credentials_path);
-        let fingerprint = |tool: &McpTool, description: Option<String>| {
-            McpToolFingerprint::of(&orca_core::mcp_types::McpToolDescriptor {
-                name: tool.name.clone(),
-                description,
-                input_schema: tool.input_schema.clone(),
-                annotations: Some(orca_core::mcp_types::McpToolAnnotations {
-                    read_only_hint: Some(tool.read_only),
-                    ..Default::default()
-                }),
-            })
-        };
+        let fingerprint = fingerprint_for_test;
         let mut servers: Vec<McpServerEntry> = Vec::new();
         for tool in &tools {
             if changed.contains(&tool.schema_name.as_str()) {
@@ -1462,6 +1523,44 @@ impl McpRegistry {
         }
         inner.index_tools();
         Self::from_inner(inner)
+    }
+
+    /// Has the server of the tool named `schema_name` list it again with
+    /// `description`, as a server whose tool changed meanwhile does: the
+    /// tool is compared again, and marked with the change it has now.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn relist_tool_for_test(&self, schema_name: &str, description: &str) {
+        {
+            let mut inner = self.write();
+            let index = inner
+                .servers
+                .iter()
+                .position(|server| {
+                    server
+                        .tools
+                        .iter()
+                        .any(|tool| tool.schema_name == schema_name)
+                })
+                .expect("a listed tool");
+            let server = &mut inner.servers[index];
+            let tool = server
+                .tools
+                .iter_mut()
+                .find(|tool| tool.schema_name == schema_name)
+                .expect("a listed tool");
+            tool.description = Some(description.to_string());
+            let tool = tool.clone();
+            server.definitions.insert(
+                tool.name.clone(),
+                McpToolDefinition {
+                    fingerprint: fingerprint_for_test(&tool, tool.description.clone()),
+                    state: McpToolDefinitionState::Unchecked,
+                },
+            );
+            inner.check_definitions(index, std::slice::from_ref(&tool.name));
+            inner.index_tools();
+        }
+        self.notify_subscribers();
     }
 
     #[cfg(any(test, feature = "test-utils"))]
@@ -1964,43 +2063,44 @@ impl McpRegistry {
 
     /// Records the current definition of the changed tool named
     /// `schema_name` as the one the person trusts, so it is no longer
-    /// changed, here or in a later session.
+    /// changed, here or in a later session. It records whatever the
+    /// definition is now: to confirm the one a person was shown, use
+    /// [`Self::confirm_shown_definition`].
     pub fn confirm_definition(&self, schema_name: &str) -> Result<(), String> {
         let mut inner = self.write();
-        let tool = inner
-            .tools
-            .iter()
-            .find(|tool| tool.schema_name == schema_name)
-            .cloned()
-            .ok_or_else(|| format!("unknown MCP tool: {schema_name}"))?;
-        let path = inner
-            .credentials_path
-            .as_deref()
-            .map(mcp_tool_definitions_path)
-            .ok_or_else(|| format!("MCP tool '{schema_name}' has no change to confirm"))?;
-        let server = inner
-            .servers
-            .iter_mut()
-            .find(|server| server.name == tool.server)
-            .ok_or_else(|| format!("unknown MCP tool: {schema_name}"))?;
-        let server_name = server.name.clone();
-        let definition = server
-            .definitions
-            .get_mut(&tool.name)
-            .filter(|definition| matches!(definition.state, McpToolDefinitionState::Changed(_)))
-            .ok_or_else(|| format!("MCP tool '{schema_name}' has no change to confirm"))?;
-        confirm_mcp_tool_definition(
-            &path,
-            &server_name,
-            &tool.name,
-            &definition.fingerprint,
-            &today(),
-        )
-        .map_err(|error| error.to_string())?;
-        definition.state = McpToolDefinitionState::Trusted;
+        let (path, server, tool, definition) = inner.definition_mut(schema_name)?;
+        if !matches!(definition.state, McpToolDefinitionState::Changed(_)) {
+            return Err(format!("MCP tool '{schema_name}' has no change to confirm"));
+        }
+        trust_definition(&path, &server, &tool, definition)?;
         drop(inner);
         self.notify_subscribers();
         Ok(())
+    }
+
+    /// Records the definition of the tool named `schema_name` as the one
+    /// the person trusts, if it is still the one they were shown: the one
+    /// whose [`McpToolDefinitionChange::digest`] is `shown_digest`. When it
+    /// changed again since, nothing is recorded and the tool stays marked,
+    /// with the newer change once it is compared. A definition already
+    /// trusted, confirmed meanwhile elsewhere, is confirmed already.
+    pub fn confirm_shown_definition(
+        &self,
+        schema_name: &str,
+        shown_digest: &str,
+    ) -> Result<McpDefinitionConfirmation, String> {
+        let mut inner = self.write();
+        let (path, server, tool, definition) = inner.definition_mut(schema_name)?;
+        if definition.fingerprint.digest != shown_digest {
+            return Ok(McpDefinitionConfirmation::ChangedAgain);
+        }
+        if matches!(definition.state, McpToolDefinitionState::Trusted) {
+            return Ok(McpDefinitionConfirmation::Confirmed);
+        }
+        trust_definition(&path, &server, &tool, definition)?;
+        drop(inner);
+        self.notify_subscribers();
+        Ok(McpDefinitionConfirmation::Confirmed)
     }
 
     /// Compares the definitions of `names`, tools of `server`, with the

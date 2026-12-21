@@ -4177,6 +4177,9 @@ SurfaceMcpTool {
   read_only: bool,          // omitted on the wire when false
   definition_change: Option<DisplayText>, // what changed since the person last
                             // confirmed the tool; omitted on the wire when absent
+  definition_digest: Option<NonEmptyText>, // names the definition
+                            // definition_change describes, so confirming it
+                            // confirms that one only; omitted when absent
 }
 
 SurfaceMcpPrompt {

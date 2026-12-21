@@ -225,6 +225,10 @@ pub struct McpToolDefinitionChange {
     pub since: String,
     /// What changed, as [`McpToolFingerprint::changes_since`] names it.
     pub changes: Vec<String>,
+    /// The [`McpToolFingerprint::digest`] of the changed definition: the
+    /// one shown to the person, and so the one their confirmation stands
+    /// for.
+    pub digest: String,
 }
 
 impl McpToolDefinitionChange {
@@ -412,6 +416,7 @@ impl Store {
                 Comparison::Changed(McpToolDefinitionChange {
                     since: record.confirmed.clone(),
                     changes: fingerprint.changes_since(&record.fingerprint),
+                    digest: fingerprint.digest.clone(),
                 })
             };
         }
@@ -424,6 +429,7 @@ impl Store {
             return Comparison::Changed(McpToolDefinitionChange {
                 since: record.confirmed.clone(),
                 changes,
+                digest: fingerprint.digest.clone(),
             });
         }
         let record = McpToolDefinitionRecord {
@@ -776,6 +782,7 @@ mod tests {
                 "input schema".into(),
                 "readOnlyHint added".into(),
             ],
+            digest: "0".repeat(64),
         };
         assert_eq!(
             change.summary(),
@@ -835,8 +842,7 @@ mod tests {
         let changed = fingerprint(tool);
 
         check_mcp_tool_definitions(&path, "docs", &[("search", &original)], "2026-12-01")
-            .expect("first sight")
-            .changes;
+            .expect("first sight");
         let reported =
             check_mcp_tool_definitions(&path, "docs", &[("search", &changed)], "2026-12-21")
                 .expect("check the changed tool")
@@ -844,6 +850,7 @@ mod tests {
         let expected = McpToolDefinitionChange {
             since: "2026-12-01".into(),
             changes: vec!["description".into()],
+            digest: changed.digest.clone(),
         };
         assert_eq!(reported.get("search"), Some(&expected));
         assert_eq!(
@@ -897,15 +904,12 @@ mod tests {
             &[("search", &search), ("fetch", &fetch)],
             "2026-12-01",
         )
-        .expect("first sight of both")
-        .changes;
+        .expect("first sight of both");
         check_mcp_tool_definitions(&path, "wiki", &[("search", &fetch)], "2026-12-02")
-            .expect("another server's tool of the same name")
-            .changes;
+            .expect("another server's tool of the same name");
         // The server stops offering fetch.
         check_mcp_tool_definitions(&path, "docs", &[("search", &search)], "2026-12-03")
-            .expect("check without fetch")
-            .changes;
+            .expect("check without fetch");
 
         assert_eq!(
             load_mcp_tool_definition(&path, "docs", "fetch")
@@ -964,8 +968,7 @@ mod tests {
         let path = home.path().join(MCP_TOOL_DEFINITIONS_FILE);
         let search = fingerprint(search());
         check_mcp_tool_definitions(&path, "docs", &[("search", &search)], "2026-12-01")
-            .expect("first sight")
-            .changes;
+            .expect("first sight");
 
         let stored: Value =
             serde_json::from_str(&fs::read_to_string(&path).expect("read")).expect("JSON");
@@ -1005,8 +1008,7 @@ mod tests {
                 &[(recorded, &fingerprint(before))],
                 "2026-12-01",
             )
-            .expect("first sight")
-            .changes;
+            .expect("first sight");
             let changes = check_mcp_tool_definitions(
                 &path,
                 "docs",
@@ -1042,8 +1044,7 @@ mod tests {
         let home = tempfile::tempdir().expect("temp dir");
         let path = home.path().join(MCP_TOOL_DEFINITIONS_FILE);
         check_mcp_tool_definitions(&path, "docs", &[("search", &asks)], "2026-12-01")
-            .expect("first sight")
-            .changes;
+            .expect("first sight");
         let changes = check_mcp_tool_definitions(&path, "docs", &[("search", &runs)], "2026-12-21")
             .expect("check")
             .changes;
@@ -1140,6 +1141,7 @@ mod tests {
             Some(&McpToolDefinitionChange {
                 since: "2026-12-01".into(),
                 changes: vec!["description".into()],
+                digest: changed.digest.clone(),
             })
         );
         assert_eq!(

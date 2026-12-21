@@ -27211,6 +27211,7 @@ fn the_mcp_catalog_lists_servers_and_tools_after_start() {
                 },
                 read_only: true,
                 definition_change: None,
+                definition_digest: None,
             },
             surface::SurfaceMcpTool {
                 id: surface::SurfaceCatalogEntryId::try_new("mcp-tool:mcp__docs__update")
@@ -27237,6 +27238,7 @@ fn the_mcp_catalog_lists_servers_and_tools_after_start() {
                 },
                 read_only: false,
                 definition_change: None,
+                definition_digest: None,
             },
         ]
     );
