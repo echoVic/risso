@@ -498,23 +498,18 @@ With the recommended answer to Task 1. For the alternative, drop this task and w
 
 ### Task 14: The case-list check
 
+Rebuilt by ruling R33 (see the ledger): the first, textual version parsed Rust source to find tests and grew to 1,618 lines with blind spots; the check now asks each test binary for its own list.
+
 **Files:**
-- Create: `tests/interface/case_lists.rs`
-- Modify: `tests/interface/main.rs`
+- Create: `tests/support/case_lists.rs`, included by `tests/e2e/main.rs` and `tests/interface/main.rs`
 
 **Interfaces:**
-- Consumes: `docs/testing/cases/*.md`, `tests/e2e/**/*.rs`, `tests/interface/**/*.rs` (read from `env!("CARGO_MANIFEST_DIR")`).
+- Consumes: `docs/testing/cases/NN-*.md` (not `*.break-it.md`), read from `env!("CARGO_MANIFEST_DIR")`; the binary's own test list from `std::env::current_exe()` with `--list --format terse` (and `--ignored`).
+- Produces: `harness_e2e_cases_match_the_tests` (E cases) and `harness_interface_cases_match_the_tests` (I cases).
 
-- [ ] **Step 1: Write** `harness_case_lists_match_the_tests`. It parses every table row whose first cell is an ID `<PREFIX>-<E|I|U|L>-<NNN>` and finds every `#[test]` function (allowing other attributes in between) in the two binaries. It fails, listing every problem at once, when:
-  - an E case has no test or more than one in `tests/e2e`, or an I case none or more than one in `tests/interface` (match on the name prefix `<prefix>_<layer>_<nnn>_`);
-  - a test name in the two binaries starts with neither a listed E or I ID of its own binary's layer nor `harness_`;
-  - a row's last cell is `待定`;
-  - a row is `阻塞 #N` and its test lacks `#[ignore = "blocked: #N"]`, or a test is ignored without such a row;
-  - an ID appears twice.
-- [ ] **Step 2:** Run `cargo nextest run --test interface --locked --retries 0 -E 'test(/(^|::)harness_case_lists_match_the_tests$/)'`. Expected: pass. Then rename one test's ID prefix locally, run again, expect a failure naming the case and the test, and restore it.
-- [ ] **Step 3:** Commit: `test(interface): keep the case lists and the tests in step`.
-
----
+- [x] **Step 1:** Each binary checks its own layer: every listed test starts with a listed ID of its layer or `harness_`; every case has exactly one test, unless its row excludes this platform (`仅 Unix`, `仅 Windows`: present iff the platform matches); a `阻塞 #N` row's test is ignored with the reason `blocked: #N` (read from the attribute above `fn <name>(`), and an ignored test needs such a row. List-level rules run in both: duplicate IDs, `待定`, unknown 状态 values, rows whose first cell is not an ID, open code fences. One line per problem.
+- [x] **Step 2:** `cargo nextest run --test e2e --test interface --locked --retries 0 -E 'test(/(^|::)harness_(e2e|interface)_cases_match_the_tests$/)'` passes; scratch controls for each rule fail with one line and are restored.
+- [x] **Step 3:** Commit.
 
 ### Task 15: CI and stability
 
