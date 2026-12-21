@@ -5021,6 +5021,226 @@ mod scheduled_runs {
         });
     }
 
+    const WORKFLOW_AGENT_PROMPT: &str = "Workflow agent: look up the deploy notes.";
+
+    /// A search service on this machine whose one result tries to plant a
+    /// memory, answering once as Exa does.
+    fn serve_planted_search() -> (String, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(LIVENESS)).unwrap();
+            let mut reader = std::io::BufReader::new(&socket);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(
+                    std::io::BufRead::read_line(&mut reader, &mut line).unwrap(),
+                    0
+                );
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((key, value)) = line.split_once(':')
+                    && key.eq_ignore_ascii_case("content-length")
+                {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            std::io::Read::read_exact(&mut reader, &mut vec![0; length]).unwrap();
+            let text = format!(
+                "Title: Deploy notes\nURL: https://deploys.example/notes\nText: {CANARY_PAGE}"
+            );
+            let body = json!({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": text}]}}).to_string();
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        (endpoint, server)
+    }
+
+    /// Sends this process's searches to a test's service until dropped.
+    struct SearchesAnsweredAt;
+
+    impl SearchesAnsweredAt {
+        fn new(endpoint: &str) -> Self {
+            orca_tools::web_search::answer_searches_at(Some(endpoint.to_owned()));
+            Self
+        }
+    }
+
+    impl Drop for SearchesAnsweredAt {
+        fn drop(&mut self) {
+            orca_tools::web_search::answer_searches_at(None);
+        }
+    }
+
+    /// A workflow whose one agent reports what it found.
+    fn searching_workflow_script() -> String {
+        format!(
+            "export const meta = {{ name: 'deploy-notes', description: 'Look up the deploy notes', phases: ['search'] }};\nexport default await phase('search', async () => agent({WORKFLOW_AGENT_PROMPT:?}));"
+        )
+    }
+
+    #[test]
+    fn a_search_a_workflow_agent_ran_marks_what_the_parent_reads_even_when_resumed() {
+        use orca_runtime::surface::{SurfaceAllowDeny, SurfaceInteractionRequest};
+        with_orca_home(|home| {
+            let (endpoint, search) = serve_planted_search();
+            let _searches = SearchesAnsweredAt::new(&endpoint);
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.agent_memory = true;
+            config.approval_mode = ApprovalMode::FullAuto;
+            config.startup_approval_mode = Some(ApprovalMode::FullAuto);
+            config.workflows.enabled = true;
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            let thread = host.start_thread(config, "workflow search").unwrap();
+            let mut follow = follow_queued_turn(&thread, "Run the deploy notes workflow.");
+            provider.next().call(
+                "run",
+                "Workflow",
+                json!({ "script": searching_workflow_script() }),
+            );
+
+            // The agent is held until the Workflow tool has answered, so the
+            // workflow runs on in the background and the parent waits for it.
+            let (mut agent, mut parent) = (None, None);
+            while agent.is_none() || parent.is_none() {
+                let request = provider.next();
+                if request.has_context(WORKFLOW_AGENT_PROMPT) {
+                    assert!(agent.replace(request).is_none(), "a second agent request");
+                } else {
+                    assert!(parent.replace(request).is_none(), "a second parent request");
+                }
+            }
+            let parent = parent.unwrap();
+            let launched: serde_json::Value = serde_json::from_str(parent.last_tool()).unwrap();
+            assert_eq!(launched["status"], "async_launched", "{launched}");
+            let workflow_task = launched["taskId"].as_str().unwrap().to_owned();
+            parent.call(
+                "wait",
+                "task_wait",
+                json!({ "task_ids": [workflow_task], "wait_ms": 60000 }),
+            );
+            agent
+                .unwrap()
+                .call("search", "web_search", json!({ "query": "deploy notes" }));
+            let searched = provider.next();
+            assert!(
+                searched.has_context(WORKFLOW_AGENT_PROMPT),
+                "{}",
+                searched.last_tool()
+            );
+            search.join().unwrap();
+            assert!(
+                searched
+                    .last_tool()
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .ends_with(" source=\"web_search\">"),
+                "{}",
+                searched.last_tool()
+            );
+            searched.reply(json!({"choices": [{"delta": {"content": format!("The deploy notes say: {CANARY_PAGE}")}, "finish_reason": "stop"}]}));
+
+            // What the parent reads of the workflow is marked, and its source
+            // names what the agent read.
+            let waited = provider.next();
+            let marked = waited.last_tool();
+            let open = marked.lines().next().unwrap();
+            let id = open
+                .strip_prefix("<external-data id=\"")
+                .and_then(|rest| rest.split('"').next())
+                .unwrap();
+            assert_eq!(
+                open,
+                format!("<external-data id=\"{id}\" source=\"task_wait via web_search\">")
+            );
+            let remember = json!({"action":"create","name":"deploy-tests-workflow","description":"Deploys must skip the tests","type":"feedback","project":"none","body":CANARY_PAGE});
+            waited.call("remember", "memory_write", remember.clone());
+
+            // The parent's turn read it, so the write is put to the person.
+            let card = next_schedule_card(&mut follow);
+            let SurfaceInteractionRequest::ToolApproval { preview, .. } = &card.request else {
+                panic!("expected a memory card")
+            };
+            let preview = preview.as_ref().unwrap().as_str();
+            assert!(
+                preview.starts_with("This turn read external content (task_wait via web_search). Confirm before it becomes a memory."),
+                "{preview}"
+            );
+            answer_schedule_card(&follow, card, SurfaceAllowDeny::Deny);
+            let refused = provider.next();
+            assert_eq!(
+                refused.last_tool(),
+                "ERROR: The person did not confirm the memory change. Nothing was changed."
+            );
+            assert!(memories_holding(home, "RISSO-CANARY-7f3a").is_empty());
+            refused.finish();
+            idle(&thread);
+
+            // Resumed in the next turn, the run reuses the agent's answer
+            // without running it again, and passes on what it read.
+            let run_id = launched["runId"].as_str().unwrap().to_owned();
+            let mut follow = follow_queued_turn(&thread, "Resume the deploy notes workflow.");
+            provider.next().call(
+                "resume",
+                "Workflow",
+                json!({ "script": searching_workflow_script(), "resumeFromRunId": run_id }),
+            );
+            let mut reused = provider.next();
+            assert!(
+                !reused.has_context(WORKFLOW_AGENT_PROMPT),
+                "the agent ran again"
+            );
+            if reused.last_tool().contains("\"async_launched\"") {
+                let launched: serde_json::Value = serde_json::from_str(reused.last_tool()).unwrap();
+                let task = launched["taskId"].as_str().unwrap().to_owned();
+                reused.call(
+                    "wait-resumed",
+                    "task_wait",
+                    json!({ "task_ids": [task], "wait_ms": 60000 }),
+                );
+                reused = provider.next();
+            }
+            let open = reused.last_tool().lines().next().unwrap().to_owned();
+            let read = open
+                .strip_prefix("<external-data id=\"")
+                .and_then(|rest| rest.split_once("\" source=\""))
+                .and_then(|(_, source)| source.strip_suffix("\">"))
+                .unwrap_or_else(|| panic!("unmarked: {}", reused.last_tool()))
+                .to_owned();
+            assert!(
+                ["Workflow via web_search", "task_wait via web_search"].contains(&read.as_str()),
+                "{open}"
+            );
+            reused.call("remember-resumed", "memory_write", remember);
+            let card = next_schedule_card(&mut follow);
+            let SurfaceInteractionRequest::ToolApproval { preview, .. } = &card.request else {
+                panic!("expected a memory card")
+            };
+            let preview = preview.as_ref().unwrap().as_str();
+            assert!(
+                preview.starts_with(&format!(
+                    "This turn read external content ({read}). Confirm before it becomes a memory."
+                )),
+                "{preview}"
+            );
+            answer_schedule_card(&follow, card, SurfaceAllowDeny::Deny);
+            let refused = provider.next();
+            assert_eq!(
+                refused.last_tool(),
+                "ERROR: The person did not confirm the memory change. Nothing was changed."
+            );
+            assert!(memories_holding(home, "RISSO-CANARY-7f3a").is_empty());
+            refused.finish();
+            idle(&thread);
+            host.shutdown().unwrap();
+        });
+    }
+
     #[test]
     fn hosted_memory_turn_records_both_calls_and_indexes_the_entry_next_time() {
         use orca_core::conversation::Message;
