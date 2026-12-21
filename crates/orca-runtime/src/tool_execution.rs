@@ -4208,6 +4208,76 @@ mod tests {
         assert!(!workspace.path().join("build").exists());
     }
 
+    /// Records each approval it is asked for and approves it.
+    #[derive(Default)]
+    struct ApproveAndRecord(Mutex<Vec<Option<String>>>);
+
+    impl super::RuntimeApprovalHandler for ApproveAndRecord {
+        fn resolve_interactive(
+            &self,
+            approval: &ApprovalRequest,
+            _: &ToolRequest,
+        ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+            self.0.lock().unwrap().push(approval.preview.clone());
+            Ok(orca_core::approval_types::ApprovalResolution {
+                id: approval.id.clone(),
+                decision: ApprovalDecision::Allow,
+                reason: "approved in test".into(),
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_approved_rm_with_a_target_outside_still_keeps_a_copy_of_the_inside_ones() {
+        let mut fixture = crate::rewind_tests::Fixture::new();
+        fixture.append_turn("clean up", "removed");
+        let cwd = fixture.cwd().canonicalize().unwrap();
+        std::fs::create_dir_all(cwd.join("dir")).unwrap();
+        std::fs::write(cwd.join("dir/a.txt"), "alpha\n").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("keep.txt");
+        std::fs::write(&kept, "kept").unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::FullAuto;
+        config.history_mode = orca_core::config::HistoryMode::Record;
+        let mut conversation = orca_core::conversation::Conversation::new();
+        conversation.add_user("clean up".into());
+        let turn = crate::rewind::begin_turn(
+            &config,
+            &cwd,
+            "rm-turn",
+            &conversation,
+            Some(&mut fixture.writer),
+        )
+        .unwrap();
+        let handler = ApproveAndRecord::default();
+        let completion = execute_bash_test(
+            &cwd,
+            &config,
+            &format!("rm -rf {} dir", kept.display()),
+            Some(&handler),
+            Some(turn.clone()),
+        );
+        assert_eq!(
+            completion.result.status,
+            ToolStatus::Completed,
+            "{:?}",
+            completion.result.error
+        );
+        assert_eq!(handler.0.lock().unwrap().len(), 1);
+        assert!(!kept.exists() && !cwd.join("dir").exists());
+        let snapshot = turn.finish_record().unwrap().unwrap();
+        assert_eq!(
+            snapshot
+                .files
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["dir/a.txt"]
+        );
+    }
+
     #[test]
     fn suggest_shows_why_a_command_is_irreversible() {
         let workspace = tempfile::tempdir().unwrap();

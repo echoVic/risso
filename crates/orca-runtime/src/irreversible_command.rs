@@ -74,13 +74,16 @@ pub(crate) fn check_shell_call(
     if let Some(root) = rewind_root
         && !assessment.deletions.is_empty()
     {
-        match crate::rewind::plan_deletion_copy(root, &assessment.deletions) {
-            Ok(copy) => check.deletion_copy = Some(copy),
-            Err((command, why)) => check.irreversible.push(Irreversible {
+        // The files it can copy are kept whenever the call goes ahead, also
+        // when another part of it asks.
+        let (copy, refused) = crate::rewind::plan_deletion_copy(root, &assessment.deletions);
+        if let Some((command, why)) = refused {
+            check.irreversible.push(Irreversible {
                 kind: IrreversibleKind::DeleteUncopied(why),
                 command,
-            }),
+            });
         }
+        check.deletion_copy = Some(copy);
     }
     Some(check)
 }
@@ -717,7 +720,8 @@ impl Reader<'_> {
     }
 
     /// Records a deletion: irreversible when any target is outside the
-    /// workspace or cannot be resolved, otherwise a deletion to copy first.
+    /// workspace or cannot be resolved. Its targets inside the workspace are
+    /// listed to copy first either way, since a person may let it run.
     fn deletion(
         &mut self,
         targets: &[ShellWord],
@@ -730,18 +734,14 @@ impl Reader<'_> {
         for target in targets {
             match self.resolve(target, dialect, cwd) {
                 Resolved::Inside(target) => inside.push(target),
-                Resolved::Outside => {
-                    irreversible = Some(IrreversibleKind::DeleteOutside);
-                    break;
-                }
+                Resolved::Outside => irreversible = Some(IrreversibleKind::DeleteOutside),
                 Resolved::Unresolved => {
                     irreversible.get_or_insert(IrreversibleKind::DeleteUnresolved);
                 }
             }
         }
         if let Some(kind) = irreversible {
-            self.found(kind, shown);
-            return;
+            self.found(kind, shown.clone());
         }
         self.assessment
             .deletions
@@ -2421,5 +2421,53 @@ mod tests {
             ],
         );
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn a_deletion_with_targets_outside_still_lists_the_ones_inside() {
+        use super::{Deletion, DeletionTarget};
+        let workspace = workspace();
+        let roots = [workspace.root.clone()];
+        for (command, kind) in [
+            (
+                "rm -rf /srv/outside src notes.txt",
+                IrreversibleKind::DeleteOutside,
+            ),
+            (
+                "rm -rf \"$X\" src notes.txt",
+                IrreversibleKind::DeleteUnresolved,
+            ),
+        ] {
+            let assessment = assess(
+                command,
+                ShellDialect::Posix,
+                &CommandScope {
+                    cwd: &workspace.root,
+                    roots: &roots,
+                    home: Some(&workspace.home),
+                },
+            );
+            assert_eq!(
+                assessment
+                    .irreversible
+                    .iter()
+                    .map(|irreversible| irreversible.kind.clone())
+                    .collect::<Vec<_>>(),
+                [kind],
+                "{command}"
+            );
+            assert_eq!(
+                assessment
+                    .deletions
+                    .iter()
+                    .map(|Deletion { target, .. }| target.clone())
+                    .collect::<Vec<_>>(),
+                [
+                    DeletionTarget::Path(workspace.root.join("src")),
+                    DeletionTarget::Path(workspace.root.join("notes.txt")),
+                ],
+                "{command}"
+            );
+        }
     }
 }

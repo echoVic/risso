@@ -506,25 +506,28 @@ pub(crate) struct DeletionCopy {
     files: BTreeMap<String, PathBuf>,
 }
 
-/// Lists every file `deletions` would remove below the checkpoint `root`.
-/// Fails with the deleting command and why when no copy can be kept: the
-/// reason reads after "deletes files Risso cannot keep a copy of".
+/// Lists every file `deletions` would remove below the checkpoint `root`,
+/// so a copy can be kept. Lists what it can, within the caps, and also
+/// returns the first deleting command whose files it could not all list,
+/// with why: the reason reads after "deletes files Risso cannot keep a copy
+/// of".
 pub(crate) fn plan_deletion_copy(
     root: &Path,
     deletions: &[crate::irreversible_command::Deletion],
-) -> Result<DeletionCopy, (String, String)> {
+) -> (DeletionCopy, Option<(String, String)>) {
     let mut lister = DeletionLister {
         root: root.to_path_buf(),
         copy: DeletionCopy::default(),
         entries: 0,
         bytes: 0,
     };
+    let mut refused = None;
     for deletion in deletions {
-        lister
-            .target(&deletion.target)
-            .map_err(|why| (deletion.command.clone(), why))?;
+        if let Err(why) = lister.target(&deletion.target) {
+            refused.get_or_insert((deletion.command.clone(), why));
+        }
     }
-    Ok(lister.copy)
+    (lister.copy, refused)
 }
 
 /// The folder a turn started now would record checkpoints for, or `None`
@@ -1673,20 +1676,60 @@ mod tests {
         std::fs::write(root.join("src/a.rs"), "a").unwrap();
         std::fs::write(root.join("notes.txt"), "n").unwrap();
         // `rm -rf *` deletes neither .git nor .env, but all of src.
-        let copy = plan_deletion_copy(&root, &[pattern_deletion(&root, "*")]).unwrap();
+        let (copy, None) = plan_deletion_copy(&root, &[pattern_deletion(&root, "*")]) else {
+            panic!("refused");
+        };
         assert_eq!(copied(&copy), ["notes.txt", "src/.hidden", "src/a.rs"]);
-        let copy = plan_deletion_copy(&root, &[pattern_deletion(&root, "*/*")]).unwrap();
+        let (copy, None) = plan_deletion_copy(&root, &[pattern_deletion(&root, "*/*")]) else {
+            panic!("refused");
+        };
         assert_eq!(copied(&copy), ["src/a.rs"]);
-        let copy = plan_deletion_copy(&root, &[pattern_deletion(&root, "src/.*")]).unwrap();
+        let (copy, None) = plan_deletion_copy(&root, &[pattern_deletion(&root, "src/.*")]) else {
+            panic!("refused");
+        };
         assert_eq!(copied(&copy), ["src/.hidden"]);
         // A pattern starting with `.` matches dotfiles, and .git is not
         // restored by rewind.
         assert_eq!(
-            plan_deletion_copy(&root, &[pattern_deletion(&root, ".*")]).unwrap_err(),
-            (
+            plan_deletion_copy(&root, &[pattern_deletion(&root, ".*")]).1,
+            Some((
                 "rm -rf .*".to_string(),
                 "files in .git, which rewind does not restore".to_string()
-            )
+            ))
+        );
+    }
+
+    fn path_deletion(path: &Path) -> crate::irreversible_command::Deletion {
+        crate::irreversible_command::Deletion {
+            command: format!("rm -rf {}", path.display()),
+            target: crate::irreversible_command::DeletionTarget::Path(path.to_path_buf()),
+        }
+    }
+
+    #[test]
+    fn a_deletion_copy_keeps_what_it_can_when_one_target_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/a.rs"), "a").unwrap();
+        std::fs::write(root.join("notes.txt"), "n").unwrap();
+        let (copy, refused) = plan_deletion_copy(
+            &root,
+            &[
+                path_deletion(&root.join("src")),
+                path_deletion(&root.join(".git")),
+                path_deletion(&root.join("notes.txt")),
+            ],
+        );
+        assert_eq!(copied(&copy), ["notes.txt", "src/a.rs"]);
+        assert_eq!(
+            refused,
+            Some((
+                format!("rm -rf {}", root.join(".git").display()),
+                "files in .git, which rewind does not restore".to_string()
+            ))
         );
     }
 
