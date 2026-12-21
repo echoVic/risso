@@ -468,6 +468,13 @@ Do not call update_goal unless the goal is complete or the strict blocked audit 
 }
 
 pub fn format_tool_result_for_model(result: &ToolResult) -> String {
+    // Text from outside the workspace is marked as data. Risso's own framing
+    // (the error prefix, the truncation and spill notes) stays outside the
+    // marker, so the model can tell the two apart.
+    let mark = |text: &str| match &result.external {
+        Some(source) => orca_core::external_content::mark(source, text),
+        None => text.to_owned(),
+    };
     match (&result.output, &result.error) {
         (Some(output), _) => {
             if let Some(spill) = result
@@ -475,14 +482,14 @@ pub fn format_tool_result_for_model(result: &ToolResult) -> String {
                 .as_ref()
                 .filter(|spill| spill.matches_call(&result.id))
             {
-                spill.render(spill.preview(output))
+                spill.render(&mark(spill.preview(output)))
             } else if result.truncated {
-                format!("{output}\n[output truncated]")
+                format!("{}\n[output truncated]", mark(output))
             } else {
-                output.clone()
+                mark(output)
             }
         }
-        (_, Some(error)) => format!("ERROR: {error}"),
+        (_, Some(error)) => format!("ERROR: {}", mark(error)),
         _ => "(no output)".to_string(),
     }
 }
@@ -547,6 +554,64 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(format_tool_result_for_model(&result), output);
+    }
+
+    #[test]
+    fn external_text_is_marked_and_risso_framing_stays_outside_the_marker() {
+        use orca_core::external_content::{ExternalSource, unmark};
+        let request = ToolRequest {
+            id: "page".into(),
+            name: ToolName::WebFetch,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let source = ExternalSource::new("web_fetch", Some("https://example.com/a"));
+        let marked = |result: &ToolResult| {
+            let text = format_tool_result_for_model(result);
+            assert!(
+                text.starts_with("<external-data id=\"",)
+                    && text.contains("\" source=\"web_fetch https://example.com/a\">\n"),
+                "{text}"
+            );
+            text
+        };
+
+        let whole = ToolResult::completed(&request, "Page text".into(), false)
+            .with_external(source.clone());
+        assert_eq!(unmark(&marked(&whole)), "Page text");
+
+        let cut =
+            ToolResult::completed(&request, "Page".into(), true).with_external(source.clone());
+        let text = marked(&cut);
+        let (block, framing) = text.rsplit_once('\n').unwrap();
+        assert_eq!((unmark(block), framing), ("Page", "[output truncated]"));
+
+        let path = std::env::temp_dir().join("spill").join("page.txt");
+        let notice =
+            orca_core::tool_types::tool_output_spill_notice(10, &path.display().to_string());
+        let mut spilled = ToolResult::completed(&request, "head\n\ntail".into(), true)
+            .with_external(source.clone());
+        spilled.set_spill(
+            orca_core::tool_types::ToolOutputSpill::new(
+                path.parent().unwrap().to_owned(),
+                request.id.clone(),
+                10,
+            )
+            .unwrap(),
+        );
+        let text = marked(&spilled);
+        let block = text.strip_suffix(&format!("\n\n{notice}")).unwrap();
+        assert_eq!(unmark(block), "head\n\ntail");
+
+        let error = ToolResult::failed(&request, "server said no", None).with_external(source);
+        let text = format_tool_result_for_model(&error);
+        let block = text.strip_prefix("ERROR: ").unwrap();
+        assert!(block.starts_with("<external-data id=\""), "{text}");
+        assert_eq!(unmark(block), "server said no");
+
+        let plain = ToolResult::completed(&request, "Page text".into(), false);
+        assert_eq!(format_tool_result_for_model(&plain), "Page text");
     }
 
     #[test]

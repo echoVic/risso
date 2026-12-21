@@ -1006,6 +1006,11 @@ pub struct ToolResult {
     /// Shell notices this result makes redundant after it joins the conversation.
     #[serde(skip)]
     pub observed_shell_completions: Vec<String>,
+    /// Where the result's text came from, when it came from outside the
+    /// workspace. The text the model reads is marked as such; what people and
+    /// clients see is not.
+    #[serde(skip)]
+    pub external: Option<crate::external_content::ExternalSource>,
 }
 
 impl Deref for ToolResult {
@@ -1087,6 +1092,7 @@ impl ToolResult {
             streamed_output: None,
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
+            external: None,
         }
     }
 
@@ -1111,6 +1117,7 @@ impl ToolResult {
             streamed_output: None,
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
+            external: None,
         }
     }
 
@@ -1150,6 +1157,7 @@ impl ToolResult {
             streamed_output: None,
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
+            external: None,
         }
     }
 
@@ -1207,6 +1215,7 @@ impl ToolResult {
             streamed_output: None,
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
+            external: None,
         }
     }
 
@@ -1231,6 +1240,7 @@ impl ToolResult {
             streamed_output: None,
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
+            external: None,
         }
     }
 
@@ -1255,6 +1265,7 @@ impl ToolResult {
             streamed_output: None,
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
+            external: None,
         }
     }
 
@@ -1292,6 +1303,7 @@ impl ToolResult {
             streamed_output: None,
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
+            external: None,
         }
     }
 
@@ -1340,6 +1352,7 @@ impl ToolResult {
             streamed_output: None,
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
+            external: None,
         }
     }
 
@@ -1355,6 +1368,11 @@ impl ToolResult {
 
     pub fn with_service_usage(mut self, usage: ToolServiceUsage) -> Self {
         self.service_usage = usage;
+        self
+    }
+
+    pub fn with_external(mut self, source: crate::external_content::ExternalSource) -> Self {
+        self.external = Some(source);
         self
     }
 

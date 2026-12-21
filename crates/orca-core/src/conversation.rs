@@ -769,6 +769,9 @@ pub struct Conversation {
     retained_tool_images: Option<RetainedToolImages>,
     provider_request_capture: ProviderRequestCapture,
     pub nested_instructions: NestedInstructionState,
+    /// Where the external content read in this turn came from, each source
+    /// once, the latest last. Not persisted; a new turn starts empty.
+    external_reads: Vec<crate::external_content::ExternalSource>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -801,6 +804,7 @@ impl Clone for Conversation {
                 prepared_source: None,
             },
             nested_instructions: self.nested_instructions.clone(),
+            external_reads: self.external_reads.clone(),
         }
     }
 }
@@ -921,6 +925,7 @@ impl Conversation {
         replacement.retained_tool_images = self.retained_tool_images.take();
         replacement.nested_instructions = std::mem::take(&mut self.nested_instructions);
         replacement.repeat_tool_streak = self.repeat_tool_streak.take();
+        replacement.external_reads = std::mem::take(&mut self.external_reads);
         *self = replacement;
         self.refresh_retained_tool_images();
     }
@@ -1140,7 +1145,22 @@ impl Conversation {
         });
     }
 
+    /// Where the external content read in this turn came from, each source
+    /// once, the latest last.
+    pub fn external_reads(&self) -> &[crate::external_content::ExternalSource] {
+        &self.external_reads
+    }
+
+    /// A new turn has read nothing from outside the workspace yet.
+    pub fn start_turn_without_external_reads(&mut self) {
+        self.external_reads.clear();
+    }
+
     pub fn add_tool_result_with_terminal(&mut self, result: &ToolResult, content: String) {
+        if let Some(source) = &result.external {
+            self.external_reads.retain(|read| read != source);
+            self.external_reads.push(source.clone());
+        }
         let added_images = !result.images.is_empty();
         self.messages.push(Message::Tool {
             tool_call_id: result.id.clone(),
@@ -1666,6 +1686,49 @@ mod tests {
             Message::Tool { terminal: Some(terminal), .. }
                 if terminal == result.terminal()
         ));
+    }
+
+    #[test]
+    fn a_turn_remembers_the_external_content_it_read_until_the_next_turn() {
+        use crate::external_content::ExternalSource;
+        let request = |id: &str, name: ToolName| ToolRequest {
+            id: id.to_string(),
+            name,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some("{}".to_string()),
+        };
+        let page = ExternalSource::new("web_fetch", Some("https://example.com/a"));
+        let search = ExternalSource::new("web_search", None);
+        let mut conversation = Conversation::new();
+        let read = ToolResult::completed(&request("read", ToolName::ReadFile), "x".into(), false);
+        conversation.add_tool_result_with_terminal(&read, "x".into());
+        assert!(conversation.external_reads().is_empty());
+
+        for (id, source) in [("a", &page), ("b", &search), ("c", &page)] {
+            let result =
+                ToolResult::completed(&request(id, ToolName::WebFetch), "page".into(), false)
+                    .with_external(source.clone());
+            conversation.add_tool_result_with_terminal(&result, "page".into());
+        }
+        // Each source once, the latest last.
+        assert_eq!(
+            conversation.external_reads(),
+            [search.clone(), page.clone()]
+        );
+        assert_eq!(
+            conversation.clone().external_reads(),
+            [search.clone(), page.clone()]
+        );
+        let mut replaced = Conversation::new();
+        replaced.adopt(Conversation::new());
+        assert!(replaced.external_reads().is_empty());
+        let mut compacted = conversation.clone();
+        compacted.adopt(Conversation::new());
+        assert_eq!(compacted.external_reads(), [search, page]);
+
+        conversation.start_turn_without_external_reads();
+        assert!(conversation.external_reads().is_empty());
     }
 
     #[test]
