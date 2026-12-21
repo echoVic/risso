@@ -176,8 +176,8 @@ pub(crate) enum IrreversibleKind {
     /// `del`, `erase`, `rd /s`, `rmdir /s` — on a target outside the workspace.
     DeleteOutside,
     /// The same deletions on a target Risso cannot resolve before the command
-    /// runs: a variable, a command substitution, `~user`, or a wildcard that
-    /// reaches outside the workspace.
+    /// runs: a variable, a command substitution, `~user`, a brace list, or a
+    /// wildcard that reaches outside the workspace.
     DeleteUnresolved,
     /// The same deletions inside the workspace, when Risso cannot keep a copy
     /// of what they delete. Holds why.
@@ -587,7 +587,7 @@ impl Reader<'_> {
         dialect: ShellDialect,
         cwd: Option<&Path>,
     ) -> Option<PathBuf> {
-        if word.expands || word.glob || word.text.is_empty() {
+        if word.expands || word.glob || word.brace || word.text.is_empty() {
             return None;
         }
         let text = host_path_text(&word.text, dialect)?;
@@ -620,7 +620,9 @@ impl Reader<'_> {
     }
 
     fn resolve(&self, word: &ShellWord, dialect: ShellDialect, cwd: Option<&Path>) -> Resolved {
-        if word.expands {
+        // A brace list stands for several words, each of which may lie
+        // anywhere.
+        if word.expands || word.brace {
             return Resolved::Unresolved;
         }
         if word.glob {
@@ -661,7 +663,7 @@ impl Reader<'_> {
         let components = text.split(separators).collect::<Vec<_>>();
         let Some(first_wildcard) = components
             .iter()
-            .position(|component| component.contains(['*', '?', '[', '{']))
+            .position(|component| component.contains(['*', '?', '[']))
         else {
             return Resolved::Unresolved;
         };
@@ -1276,6 +1278,24 @@ mod tests {
         .collect()
     }
 
+    /// The cases whose kinds differ from the expected ones, so one run shows
+    /// every miss.
+    fn mismatches(
+        workspace: &Workspace,
+        cwd: &Path,
+        cases: Vec<(ShellDialect, String, Vec<IrreversibleKind>)>,
+    ) -> Vec<String> {
+        cases
+            .into_iter()
+            .filter_map(|(dialect, command, expected)| {
+                let actual = kinds(workspace, cwd, &command, dialect);
+                (actual != expected).then(|| {
+                    format!("{dialect:?}: {command:?} gave {actual:?}, expected {expected:?}")
+                })
+            })
+            .collect()
+    }
+
     #[test]
     fn irreversible_commands_are_caught_and_ordinary_ones_are_not() {
         use IrreversibleKind::*;
@@ -1427,7 +1447,7 @@ mod tests {
             (Posix, "rm notes.txt".into()),
             (Posix, "rm -f does-not-exist.txt".into()),
             (Posix, format!("rm -rf {}/src", workspace.root.display())),
-            (Posix, "rm -rf src/*.o build/{a,b}".into()),
+            (Posix, "rm -rf src/*.o build/*".into()),
             (Posix, "cd src && rm -rf gen".into()),
             (Posix, "git rm --cached notes.txt".into()),
             (Posix, "git reset --soft HEAD~1".into()),
@@ -1592,5 +1612,42 @@ mod tests {
         assert_eq!(program_name_on_host("RD.EXE", Cmd, false), "rd");
         // Other Unix volumes keep case: `RM` is another program.
         assert_eq!(program_name_on_host("RM", Posix, false), "RM");
+    }
+
+    #[test]
+    fn brace_lists_and_ansi_c_quotes_are_not_read_as_plain_paths() {
+        use IrreversibleKind::*;
+        use ShellDialect::Posix;
+        let workspace = workspace();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (
+                    Posix,
+                    "rm -rf {/srv/outside,x}".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (
+                    Posix,
+                    "rm -rf {..,.}/sibling".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (
+                    Posix,
+                    "rm -rf src/*.o build/{a,b}".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (Posix, "rm -rf x{1..3}".into(), vec![DeleteUnresolved]),
+                (Posix, "rm -rf $'/srv/outside'".into(), vec![DeleteOutside]),
+                (Posix, "rm -rf $'\\x2fsrv'".into(), vec![DeleteOutside]),
+                (Posix, "rm -rf $'..'/sibling".into(), vec![DeleteOutside]),
+                (Posix, "rm -rf \"$'..'\"/x".into(), vec![]),
+                // Not a brace list: bash keeps these words as written.
+                (Posix, "rm -f 'a{b,c}' x{} y{z}".into(), vec![]),
+                (Posix, "rm -f $'notes.txt' $\"src\"".into(), vec![]),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
     }
 }

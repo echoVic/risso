@@ -38,8 +38,11 @@ pub(crate) struct ShellWord {
     /// Holds a variable, a command substitution, or another expansion whose
     /// value is only known when the shell runs.
     pub(crate) expands: bool,
-    /// Holds an unquoted wildcard (`*`, `?`, `[`, or a `{a,b}` list).
+    /// Holds an unquoted wildcard (`*`, `?`, `[`).
     pub(crate) glob: bool,
+    /// Holds an unquoted brace list (`{a,b}`) or sequence (`{1..3}`), which
+    /// the shell expands into several words.
+    pub(crate) brace: bool,
     /// Starts with an unquoted `~`.
     pub(crate) tilde: bool,
 }
@@ -370,6 +373,11 @@ impl<'a> Scanner<'a> {
                 }
                 '`' if self.lenient => self.backtick_substitution(),
                 '`' => return Err(()),
+                // `$'…'` decodes escapes; `$"…"` is a double-quoted string.
+                '$' if self.lenient && self.chars.next_if_eq(&'\'').is_some() => {
+                    self.ansi_c_quoted()
+                }
+                '$' if self.lenient && self.chars.peek() == Some(&'"') => {}
                 '$' => self.posix_dollar()?,
                 '<' if self.chars.peek() == Some(&'<') => {
                     if !self.lenient {
@@ -413,13 +421,136 @@ impl<'a> Scanner<'a> {
                     }
                 }
                 space if space.is_whitespace() => self.end_word(),
+                '{' if self.lenient && self.brace_list_ahead() => {
+                    self.word.brace = true;
+                    self.push('{');
+                }
                 other => {
-                    self.mark_unquoted(other, &['*', '?', '[', '{']);
+                    self.mark_unquoted(other, &['*', '?', '[']);
                     self.push(other);
                 }
             }
         }
         Ok(self.finish())
+    }
+
+    /// Whether the unquoted `{` just consumed opens a brace list (`{a,b}`)
+    /// or sequence (`{1..3}`) that ends in this word.
+    fn brace_list_ahead(&self) -> bool {
+        let mut ahead = self.chars.clone();
+        let mut depth = 1;
+        let mut comma = false;
+        let mut body = String::new();
+        while let Some(character) = ahead.next() {
+            match character {
+                '\\' => {
+                    ahead.next();
+                    body.push('\\');
+                }
+                '\'' | '"' => {
+                    for quoted in ahead.by_ref() {
+                        if quoted == character {
+                            break;
+                        }
+                    }
+                    body.push('\'');
+                }
+                '{' => {
+                    depth += 1;
+                    body.push('{');
+                }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return comma || is_brace_sequence(&body);
+                    }
+                    body.push('}');
+                }
+                ',' if depth == 1 => comma = true,
+                end if end.is_whitespace()
+                    || matches!(end, ';' | '|' | '&' | '(' | ')' | '<' | '>') =>
+                {
+                    return false;
+                }
+                other => body.push(other),
+            }
+        }
+        false
+    }
+
+    /// Reads a `$'…'` string after its opening quote was consumed, decoding
+    /// its escapes the way bash does. A byte that is not ASCII leaves the
+    /// word's value unknown.
+    fn ansi_c_quoted(&mut self) {
+        self.in_word = true;
+        while let Some(character) = self.chars.next() {
+            if character == '\'' {
+                break;
+            }
+            if character != '\\' {
+                self.word.text.push(character);
+                continue;
+            }
+            let Some(escaped) = self.chars.next() else {
+                break;
+            };
+            let decoded = match escaped {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'a' => '\u{7}',
+                'b' => '\u{8}',
+                'e' | 'E' => '\u{1b}',
+                'f' => '\u{c}',
+                'v' => '\u{b}',
+                '\\' | '\'' | '"' | '?' => escaped,
+                'c' => match self.chars.next() {
+                    Some(control) => char::from(control as u8 & 0x1f),
+                    None => break,
+                },
+                'x' | 'u' | 'U' | '0'..='7' => {
+                    let (radix, most) = match escaped {
+                        'x' => (16, 2),
+                        'u' => (16, 4),
+                        'U' => (16, 8),
+                        _ => (8, 2),
+                    };
+                    let mut digits = String::new();
+                    if escaped.is_digit(8) {
+                        digits.push(escaped);
+                    }
+                    while digits.len() < most + usize::from(escaped.is_digit(8))
+                        && let Some(digit) = self.chars.next_if(|next| next.is_digit(radix))
+                    {
+                        digits.push(digit);
+                    }
+                    let value = u32::from_str_radix(&digits, radix).ok();
+                    match value.and_then(char::from_u32) {
+                        // `\x` and octal escapes write bytes, not characters,
+                        // and bash ends the word at a NUL.
+                        Some(decoded)
+                            if decoded != '\0'
+                                && (decoded.is_ascii() || matches!(escaped, 'u' | 'U')) =>
+                        {
+                            decoded
+                        }
+                        _ if digits.is_empty() => {
+                            self.word.text.push('\\');
+                            escaped
+                        }
+                        _ => {
+                            self.word.expands = true;
+                            continue;
+                        }
+                    }
+                }
+                other => {
+                    self.word.text.push('\\');
+                    other
+                }
+            };
+            self.word.text.push(decoded);
+        }
     }
 
     /// Notes a PowerShell `$` expansion after its `$` was consumed.
@@ -555,6 +686,20 @@ impl<'a> Scanner<'a> {
     }
 }
 
+/// Whether the inside of a `{…}` without commas is a sequence bash
+/// expands: `1..3`, `a..z`, `1..9..2`.
+fn is_brace_sequence(body: &str) -> bool {
+    let parts = body.split("..").collect::<Vec<_>>();
+    matches!(parts.len(), 2 | 3)
+        && parts.iter().all(|part| {
+            let digits = part.strip_prefix('-').unwrap_or(part);
+            !digits.is_empty()
+                && digits
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric())
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ShellDialect, ShellWord, parse, simple_commands};
@@ -631,6 +776,39 @@ mod tests {
             ]
         );
         assert_eq!(script.substitutions, ["cat list", "pwd"]);
+    }
+
+    #[test]
+    fn a_lenient_posix_split_marks_brace_lists_and_decodes_ansi_c_quotes() {
+        let script = parse(
+            "rm {a,b} x{1..3} {a..z} a{,b} x{} y{z} 'a{b,c}' {a \\{a,b} $'\\x2fsrv\\tx\\'' $\"src\" \"$'a'\"",
+            ShellDialect::Posix,
+        );
+        let [words] = script.commands.as_slice() else {
+            panic!("{:?}", script.commands);
+        };
+        let marks: Vec<_> = words
+            .iter()
+            .map(|word| (word.text.as_str(), word.brace, word.expands))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                ("rm", false, false),
+                ("{a,b}", true, false),
+                ("x{1..3}", true, false),
+                ("{a..z}", true, false),
+                ("a{,b}", true, false),
+                ("x{}", false, false),
+                ("y{z}", false, false),
+                ("a{b,c}", false, false),
+                ("{a", false, false),
+                ("{a,b}", false, false),
+                ("/srv\tx'", false, false),
+                ("src", false, false),
+                ("$'a'", false, false),
+            ]
+        );
     }
 
     #[test]
