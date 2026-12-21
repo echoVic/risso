@@ -635,14 +635,15 @@ test("site, Pages, and release verification have no Cargo test name filters", ()
   }
 });
 
-test("TUI E2E runs the e2e and interface binaries by target and has no Cargo test name filter", () => {
-  // `--test <target>` fails the build when the target does not exist, so the selection cannot be empty.
+test("TUI E2E runs the e2e and interface binaries by target, fails on an empty selection and has no name filter", () => {
+  // `--test <target>` fails the build when the target does not exist, and `--no-tests=fail` makes a run that
+  // selects no test an error too, so the selection cannot be empty (the runtime contract's own gates do the same).
   const commands = tuiWorkflow
     .split(/\r?\n/)
     .map((line) => line.trim().replace(/^run:\s*/, ""))
     .filter((line) => /\bcargo\s+(?:test|nextest)\b/.test(line));
-  assert.deepEqual(commands, ["cargo nextest run --test e2e --test interface --locked --retries 0"],
-    "tui-e2e.yml must run exactly the e2e and interface binaries with no retries and no name filter");
+  assert.deepEqual(commands, ["cargo nextest run --test e2e --test interface --locked --no-tests=fail --retries 0"],
+    "tui-e2e.yml must run exactly the e2e and interface binaries, fail on an empty selection, allow no retries and use no name filter");
 });
 
 test("runtime contract watches the workflows and other inputs its gates read", () => {

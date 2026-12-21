@@ -57,7 +57,7 @@ jobs:
       - name: Mark both default homes before the run
         run: touch "$RUNNER_TEMP/orca-home-before" "$RUNNER_TEMP/risso-home-before"
       - name: Run the e2e and interface tests
-        run: cargo nextest run --test e2e --test interface --locked --retries 0
+        run: cargo nextest run --test e2e --test interface --locked --no-tests=fail --retries 0
       - name: TUI smoke suite
         env:
           ORCA_BIN: ${{ github.workspace }}/target/debug/risso
