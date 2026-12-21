@@ -219,6 +219,8 @@ A server can mark a tool read-only in its `tools/list` response
   the same as any other write.
 - A tool whose definition changed asks first until you confirm it, read-only
   or not. See [When a tool changes](#mcp-integration/when-a-tool-changes).
+- A `title`, `idempotentHint`, or `openWorldHint` of the wrong type is read as
+  left out. The tool is still listed, with the rest of the server's tools.
 
 ## Load tools on demand
 
@@ -320,11 +322,20 @@ The call still runs, and the rest of this session still skips the prompt.
 ## When a tool changes
 
 Risso remembers each MCP tool's definition the first time it sees it: its
-name, description, input schema, and the annotations `readOnlyHint`,
-`destructiveHint`, `idempotentHint`, `openWorldHint`, and `title`. It keeps
-them in `mcp-tool-definitions.json` in the Risso home, next to the MCP logins.
-The first definition is trusted without asking, so review a server before you
-add it. A tool of an on-demand server is remembered when it is loaded.
+name, description, input schema, its `title`, and the hints `readOnlyHint`,
+`destructiveHint`, `idempotentHint`, and `openWorldHint` as the server sent
+them. A hint the server left out is remembered as left out, not as its
+default. Risso also remembers whether it treats the tool as read-only. It keeps
+all this in `mcp-tool-definitions.json` in the Risso home, next to the MCP
+logins. The first definition is trusted without asking, so review a server
+before you add it. A tool of an on-demand server is remembered when it is
+loaded.
+
+A tool is remembered under its name in Risso, such as `mcp__docs__search`, so
+`Search` and `search` on one server are the same tool. A server that renames a
+tool to another spelling of that name changes its definition. If a server lists
+two tools that get the same name in Risso, Risso keeps the first one, and that
+is the one it compares.
 
 When a server later offers a different definition, Risso marks the tool as
 changed until you confirm it. Until then:
@@ -338,24 +349,47 @@ changed until you confirm it. Until then:
   itself.
 - The approval says what changed, for example
   `Changed since 2026-12-21: description, input schema, readOnlyHint added.`
+  A hint is `added` when it becomes true, `removed` when it is no longer true,
+  `set to false` when the server now sends `false` where it left the hint out,
+  and `left out` when the server stops sending a hint that was `false`.
 
-Approving the call, once or always, confirms the new definition. Denying it
-leaves the tool marked. In `/mcp`, the `tools` tab marks a changed tool and
-shows what changed. Press `Ctrl+A` and confirm to accept the new definition
-without calling the tool.
+Approving the call, once or always, confirms the definition the approval
+showed. Denying it leaves the tool marked. If the server changed the tool again
+while you were asked, nothing is confirmed. The call you approved still runs,
+but the tool stays marked with the newer change, and the next call asks again.
+When you approve a background session's waiting call, that confirms the
+definition it showed, and the call goes on without asking a second time.
 
-Where nobody can confirm, such as `risso exec`, a scheduled task, or a
-subagent, the call is denied and the run goes on. The model gets this
-result:
+In `/mcp`, the `tools` tab marks a changed tool and shows what changed. Press
+`Ctrl+A` and confirm to accept the new definition without calling the tool. If
+the definition changed again since the tab showed it, Risso says so and the
+tool stays marked with the newer change.
+
+Where nobody can confirm, the call is denied and the run goes on. That covers
+`risso exec`, a scheduled task, a subagent, and a text prompt whose input is
+not a terminal or ends before an answer. The model gets this result:
 
 ~~~text
 Denied: the definition of mcp__docs__search changed since it was approved. Ask the person to review it in /mcp.
 ~~~
 
 If the file cannot be read, Risso says so once among the MCP warnings, checks
-no tool for changes, and leaves the file as it is. A tool that a server stops
-offering keeps its entry. `risso mcp list` and `risso mcp get` do not connect
-to servers, so they check nothing.
+no tool for changes, and leaves the file as it is. A file that is not valid
+JSON is reported with the line and column where it breaks. If the file can be
+read but not written, for example because the Risso home is read-only, Risso
+still marks changed tools. Only the tools it sees for the first time go
+unrecorded, and it says so once. A tool that a server stops offering keeps its
+entry. `risso mcp list` and `risso mcp get` do not connect to servers, so they
+check nothing.
+
+The file's first format (`"version": 1`, written by pre-release builds) keeps
+each tool under the server's own name for it, and does not tell a left-out hint
+from one set to its default. Reading it does not mark tools as changed. Each tool is compared once the way the
+earlier version compared it, then recorded in the new form. If two entries in
+that file are the same tool in Risso, such as `Search` and `search`, the tool
+is marked changed since the older entry's date until you confirm it. A server
+that dropped `destructiveHint` before that first comparison is not caught.
+Changes after it are.
 
 ## Operate safely
 

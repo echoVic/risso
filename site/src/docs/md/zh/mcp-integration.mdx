@@ -170,6 +170,7 @@ incomplete resources/list result for '<server>': MCP server repeated a list curs
 - 一个工具是否只读，完全以服务器自己的声明为准。
 - 服务器同时标了 `destructiveHint` 的工具，仍会像其他写操作一样询问。
 - 定义有变化的工具，不论是否只读，在你确认之前每次调用都会先询问。参见[工具定义变化时](#mcp-integration/工具定义变化时)。
+- `title`、`idempotentHint` 或 `openWorldHint` 的类型不对时，当作没有提供。这个工具照样列出，服务器的其他工具也一样。
 
 ## 按需加载工具
 
@@ -241,24 +242,30 @@ decision = "allow"
 
 ## 工具定义变化时
 
-Risso 第一次见到某个 MCP 工具时，会记下它的定义：名称、描述、输入 schema，以及 `readOnlyHint`、`destructiveHint`、`idempotentHint`、`openWorldHint` 和 `title` 这几个注解。这些记录保存在 Risso 主目录的 `mcp-tool-definitions.json` 里，和 MCP 登录信息放在一起。第一次见到的定义直接信任、不会询问，所以添加服务器之前要先审查它。按需加载的服务器，工具在加载时才记录。
+Risso 第一次见到某个 MCP 工具时，会记下它的定义：名称、描述、输入 schema、`title`，以及服务器发来的 `readOnlyHint`、`destructiveHint`、`idempotentHint` 和 `openWorldHint` 这几个提示。服务器没有提供的提示，记为“没有提供”，而不是记成它的默认值。Risso 还会记下自己是否把这个工具当作只读。这些记录保存在 Risso 主目录的 `mcp-tool-definitions.json` 里，和 MCP 登录信息放在一起。第一次见到的定义直接信任、不会询问，所以添加服务器之前要先审查它。按需加载的服务器，工具在加载时才记录。
+
+工具按它在 Risso 里的名字记录，例如 `mcp__docs__search`，所以同一个服务器上的 `Search` 和 `search` 是同一个工具。服务器把工具改名为这个名字的另一种写法，也算定义变化。如果服务器列出的两个工具在 Risso 里名字相同，Risso 保留第一个，比较的也是这一个。
 
 之后服务器给出的定义如果不同，Risso 会把这个工具标为已变化，直到你确认为止。在此之前：
 
 - 每次调用都会先询问，所有模式都是如此，包括 `full-auto`。plan 模式下，声明只读的已变化工具同样会询问；其余 MCP 调用在 plan 模式下仍会被拒绝。
 - 它的 `readOnlyHint` 和已保存的允许规则都不能跳过询问，本会话早先的“本会话允许”也不能。`deny` 规则仍然会拒绝调用。
 - 后台会话对它的调用会等你处理，不会自己继续。
-- 审批会说明变化了什么，例如 `Changed since 2026-12-21: description, input schema, readOnlyHint added.`
+- 审批会说明变化了什么，例如 `Changed since 2026-12-21: description, input schema, readOnlyHint added.` 提示变为 true 时写 `added`，不再是 true 时写 `removed`；原来没提供、现在发来 `false` 时写 `set to false`；原来是 `false`、现在不再提供时写 `left out`。
 
-批准这次调用（单次或总是允许）即确认新定义；拒绝则工具仍保持已变化的标记。在 `/mcp` 的 `tools` 页签里，已变化的工具会带标记，并显示变化了什么。按 `Ctrl+A` 并确认，就能接受新定义，不必调用这个工具。
+批准这次调用（单次或总是允许）即确认审批里展示的那个定义；拒绝则工具仍保持已变化的标记。如果在询问你的时候服务器又改了这个工具，就什么也不确认：你批准的这次调用照常执行，但工具仍带着更新的变化标记，下一次调用还会询问。批准后台会话里等待的调用，确认的是它展示的那个定义，这次调用随后继续，不会再问第二次。
 
-在没人能确认的场合，比如 `risso exec`、定时任务或子代理，这次调用会被拒绝，运行继续。模型收到的结果是：
+在 `/mcp` 的 `tools` 页签里，已变化的工具会带标记，并显示变化了什么。按 `Ctrl+A` 并确认，就能接受新定义，不必调用这个工具。如果页签展示之后定义又变了，Risso 会提示这一点，工具仍带着更新的变化标记。
+
+在没人能确认的场合，这次调用会被拒绝，运行继续。这包括 `risso exec`、定时任务、子代理，以及输入不是终端、或者没等到回答就结束的文字询问。模型收到的结果是：
 
 ~~~text
 Denied: the definition of mcp__docs__search changed since it was approved. Ask the person to review it in /mcp.
 ~~~
 
-这个文件读不了时，Risso 会在 MCP 警告里提示一次，不检查任何工具的变化，也不改动这个文件。服务器不再提供的工具，记录会保留。`risso mcp list` 和 `risso mcp get` 不连接服务器，所以什么也不检查。
+这个文件读不了时，Risso 会在 MCP 警告里提示一次，不检查任何工具的变化，也不改动这个文件。文件不是有效的 JSON 时，提示里会给出出错的行和列。如果文件能读但写不了，比如 Risso 主目录是只读的，Risso 仍会标出已变化的工具，只是第一次见到的工具不会记录，并提示一次。服务器不再提供的工具，记录会保留。`risso mcp list` 和 `risso mcp get` 不连接服务器，所以什么也不检查。
+
+这个文件的第一版格式（`"version": 1`，由预发布版本写入）按服务器自己的工具名记录，也分不清没提供的提示和设为默认值的提示。读到这种文件不会把工具标为已变化：每个工具先按旧版本的方式比较一次，再以新格式记录。如果文件里有两条记录在 Risso 里是同一个工具，比如 `Search` 和 `search`，这个工具会被标为已变化（从较早那条的日期算起），直到你确认。服务器如果在第一次比较之前去掉了 `destructiveHint`，这一次发现不了；之后的变化都能发现。
 
 ## 安全操作
 
