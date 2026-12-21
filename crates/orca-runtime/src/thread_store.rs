@@ -2,6 +2,7 @@ mod assets;
 mod live_thread;
 mod local;
 pub(crate) use local::unarchive_session;
+pub(crate) mod message_scan;
 mod pagination;
 mod projection;
 mod reader;

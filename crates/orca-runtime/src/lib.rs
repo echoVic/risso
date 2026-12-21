@@ -55,6 +55,7 @@ pub mod goal_store;
 pub mod goal_tracker;
 pub mod goal_verifier;
 pub mod history;
+mod history_search;
 pub mod home_migration;
 pub mod hooks;
 mod image_routing;

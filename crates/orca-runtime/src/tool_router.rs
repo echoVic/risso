@@ -229,6 +229,16 @@ impl<'a> RuntimeToolRouter<'a> {
             );
             return Ok(RuntimeToolDispatchOutput::continue_model(result));
         }
+        if execution_request.name == tool_types::ToolName::HistorySearch {
+            let search = crate::history_search::Search {
+                cwd,
+                current: [events.run_id(), task_registry.session_id()],
+                history: !matches!(config.history_mode, HistoryMode::Disabled),
+            };
+            let result =
+                crate::history_search::execute(execution_request, &search, config.agent_memory);
+            return Ok(RuntimeToolDispatchOutput::continue_model(result));
+        }
         let mut dispatch_child_budget_usage = None;
         let result = match self.runtime.classify_dispatch(execution_request, goal_mode) {
             RuntimeSpecialToolDispatch::Computer => {
