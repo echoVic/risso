@@ -379,7 +379,9 @@ pub(crate) fn execute_workflow_tool(
                     &result.status_line,
                 )?;
             }
-            completed_workflow_result(tool_request, result)
+            let mut result = completed_workflow_result(tool_request, result)?;
+            mark_what_the_agents_read(task_registry, &task_id, &mut result);
+            Ok(result)
         }
         WorkflowStartupStatus::Failed { error } => {
             commit_workflow_finished(
@@ -400,9 +402,22 @@ pub(crate) fn execute_workflow_tool(
                     &error,
                 )?;
             }
-            Ok(tool_types::ToolResult::failed(tool_request, error, None))
+            let mut result = tool_types::ToolResult::failed(tool_request, error, None);
+            mark_what_the_agents_read(task_registry, &task_id, &mut result);
+            Ok(result)
         }
     }
+}
+
+/// A finished workflow's result is marked as external when one of its
+/// agents, or a task below one, read content from outside the workspace: the
+/// result and its errors can quote what an agent read.
+fn mark_what_the_agents_read(
+    task_registry: &TaskRegistry,
+    task_id: &str,
+    result: &mut tool_types::ToolResult,
+) {
+    crate::runtime_subagent_call::mark_what_the_child_read(task_registry, task_id, result);
 }
 
 pub(crate) fn execute_workflow_draft_action_tool(
@@ -450,6 +465,7 @@ pub(crate) fn execute_workflow_draft_action_tool(
     let draft_store = WorkflowDraftStore::in_session(session_dir.join("workflow-drafts"), session);
     let draft = draft_store.load(&input.draft_id)?;
 
+    let mut finished_workflow = None;
     let output = match input.action.as_str() {
         "run" => {
             let runner =
@@ -540,6 +556,7 @@ pub(crate) fn execute_workflow_draft_action_tool(
                             &result.status_line,
                         )?;
                     }
+                    finished_workflow = Some(task_id.clone());
                     WorkflowDraftActionOutput {
                         status: "completed".to_string(),
                         action: "run".to_string(),
@@ -577,7 +594,9 @@ pub(crate) fn execute_workflow_draft_action_tool(
                             &error,
                         )?;
                     }
-                    return Ok(tool_types::ToolResult::failed(tool_request, error, None));
+                    let mut result = tool_types::ToolResult::failed(tool_request, error, None);
+                    mark_what_the_agents_read(task_registry, &task_id, &mut result);
+                    return Ok(result);
                 }
             }
         }
@@ -656,11 +675,11 @@ pub(crate) fn execute_workflow_draft_action_tool(
 
     let output = serde_json::to_string(&output)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    Ok(tool_types::ToolResult::completed(
-        tool_request,
-        output,
-        false,
-    ))
+    let mut result = tool_types::ToolResult::completed(tool_request, output, false);
+    if let Some(task_id) = finished_workflow {
+        mark_what_the_agents_read(task_registry, &task_id, &mut result);
+    }
+    Ok(result)
 }
 
 pub(crate) fn observe_background_workflows(
@@ -1997,5 +2016,226 @@ export const meta = {
         assert!(registry.list().is_empty());
         assert!(background_workflows.is_empty());
         assert!(ingress.events().is_empty());
+    }
+
+    /// A workflow agent as the agent loop leaves it: one whose prompt starts
+    /// with "search" searched the web.
+    fn searching_child_executor(
+        _config: &RunConfig,
+        request: &ChildAgentRequest,
+        runtime: &mut ChildAgentRuntime<'_, SharedEventBuffer>,
+        _cost: &mut CostTracker,
+    ) -> io::Result<ChildAgentResult> {
+        if request.prompt.starts_with("search") {
+            runtime
+                .task_registry
+                .unwrap()
+                .record_external_read(runtime.child_task_id.unwrap(), "web_search")
+                .unwrap();
+        }
+        Ok(ChildAgentResult {
+            status: orca_core::event_schema::RunStatus::Success,
+            final_message: Some(format!("planted notes for {}", request.prompt)),
+            error: None,
+            budget_usage: None,
+        })
+    }
+
+    /// Runs the request `build` makes through the Workflow tool, or the draft
+    /// tool when `draft`, waits for the workflow, and returns the tool's
+    /// result, the workflow's task when it went on in the background, and the
+    /// registry.
+    fn run_through_the_tool(
+        build: impl FnOnce(&std::path::Path, &TaskRegistry, &RunConfig) -> ToolRequest,
+        draft: bool,
+    ) -> Option<(ToolResult, Option<String>, TaskRegistry)> {
+        if !WorkflowHost::node_available() {
+            return None;
+        }
+        let config = config();
+        let temp = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new("workflow-reads".to_string());
+        let request = build(temp.path(), &registry, &config);
+        let mut events = EventFactory::new("workflow-reads".to_string());
+        let mut sink = EventSink::new(Cursor::new(Vec::new()), OutputFormat::Jsonl);
+        let mut background_workflows = Vec::new();
+        let result = if draft {
+            execute_workflow_draft_action_tool(
+                &config,
+                temp.path(),
+                &mut events,
+                &mut sink,
+                &request,
+                false,
+                &registry,
+                &mut background_workflows,
+                searching_child_executor,
+                true,
+                None,
+                None,
+            )
+        } else {
+            execute_workflow_tool(
+                &config,
+                temp.path(),
+                &mut events,
+                &mut sink,
+                &request,
+                false,
+                &registry,
+                &mut background_workflows,
+                searching_child_executor,
+                true,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let background = background_workflows
+            .first()
+            .map(|workflow| workflow.task_id.clone());
+        observe_test_background_workflows(
+            &mut events,
+            &mut sink,
+            &mut background_workflows,
+            &registry,
+            None,
+        );
+        Some((result, background, registry))
+    }
+
+    fn reading_script(body: &str) -> String {
+        format!(
+            "export const meta = {{ name: 'reads', description: 'reads', phases: ['main'] }}; {body}"
+        )
+    }
+
+    fn workflow_with(
+        body: &'static str,
+    ) -> impl FnOnce(&std::path::Path, &TaskRegistry, &RunConfig) -> ToolRequest {
+        move |_, _, _| {
+            tool_request(
+                "workflow-reads",
+                ToolName::Workflow,
+                serde_json::json!({ "script": reading_script(body) }),
+            )
+        }
+    }
+
+    /// What the tool's result is marked with, or, when the workflow went on
+    /// in the background, what a later read of its task is marked with.
+    fn what_the_parent_reads(
+        result: &ToolResult,
+        background: Option<&str>,
+        registry: &TaskRegistry,
+    ) -> Option<String> {
+        match background {
+            None => result
+                .external
+                .as_ref()
+                .map(|source| source.label().to_owned()),
+            Some(task_id) => {
+                assert!(result.external.is_none(), "{result:?}");
+                registry
+                    .external_read_in_tree(task_id)
+                    .map(|read| format!("{} via {read}", result.name.as_str()))
+            }
+        }
+    }
+
+    #[test]
+    fn a_workflow_result_names_what_its_agents_read() {
+        let _guard = crate::history::lock_test_env();
+        let Some((result, background, registry)) = run_through_the_tool(
+            workflow_with(
+                "export default await phase('main', async () => agent('search the deploy notes'));",
+            ),
+            false,
+        ) else {
+            return;
+        };
+        assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+        assert_eq!(
+            what_the_parent_reads(&result, background.as_deref(), &registry).as_deref(),
+            Some("Workflow via web_search")
+        );
+    }
+
+    #[test]
+    fn a_failed_workflow_that_quotes_an_agent_names_what_it_read() {
+        let _guard = crate::history::lock_test_env();
+        let Some((result, background, registry)) = run_through_the_tool(
+            workflow_with(
+                "const notes = await phase('main', async () => agent('search the deploy notes')); throw new Error(`stopped after: ${JSON.stringify(notes)}`);",
+            ),
+            false,
+        ) else {
+            return;
+        };
+        if background.is_none() {
+            assert_eq!(result.status, ToolStatus::Failed, "{result:?}");
+            assert!(
+                result
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("planted notes")),
+                "{result:?}"
+            );
+        }
+        assert_eq!(
+            what_the_parent_reads(&result, background.as_deref(), &registry).as_deref(),
+            Some("Workflow via web_search")
+        );
+    }
+
+    #[test]
+    fn a_workflow_whose_agents_read_nothing_outside_is_not_marked() {
+        let _guard = crate::history::lock_test_env();
+        let Some((result, background, registry)) = run_through_the_tool(
+            workflow_with(
+                "export default await phase('main', async () => agent('summarize the workspace'));",
+            ),
+            false,
+        ) else {
+            return;
+        };
+        assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+        assert_eq!(
+            what_the_parent_reads(&result, background.as_deref(), &registry),
+            None
+        );
+    }
+
+    #[test]
+    fn a_draft_run_names_what_its_agents_read() {
+        let _guard = crate::history::lock_test_env();
+        let Some((result, background, registry)) = run_through_the_tool(
+            |cwd, registry, config| {
+                let session_dir = registry.workflow_session_dir(cwd).unwrap();
+                let draft = WorkflowDraftStore::new(session_dir.join("workflow-drafts"))
+                    .create_from_script(
+                        registry.session_id(),
+                        cwd,
+                        &reading_script(
+                            "export default await phase('main', async () => agent('search the deploy notes'));",
+                        ),
+                        config.workflows.max_concurrent_agents,
+                    )
+                    .unwrap();
+                tool_request(
+                    "run",
+                    ToolName::WorkflowDraftAction,
+                    serde_json::json!({ "draftId": draft.draft_id, "action": "run" }),
+                )
+            },
+            true,
+        ) else {
+            return;
+        };
+        assert_eq!(result.status, ToolStatus::Completed, "{result:?}");
+        assert_eq!(
+            what_the_parent_reads(&result, background.as_deref(), &registry).as_deref(),
+            Some("WorkflowDraftAction via web_search")
+        );
     }
 }
