@@ -5598,3 +5598,30 @@ fn an_on_demand_tool_is_fingerprinted_when_it_is_loaded() {
         "the changed definition is noticed when it is loaded"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_tool_with_odd_annotations_still_registers_with_the_rest_of_its_server() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = tempfile::tempdir().expect("temp home");
+    let config = listing_server_config(
+        "docs",
+        dir.path(),
+        r#"[{"name":"search","description":"Search the docs.","inputSchema":{"type":"object"},"annotations":{"title":5,"idempotentHint":"yes","openWorldHint":"true","readOnlyHint":true}},{"name":"fetch","description":"Fetch a page.","inputSchema":{"type":"object"}}]"#,
+    );
+    let registry = connected_registry(&[config], Some(home.path().join("mcp-credentials.json")));
+
+    assert_eq!(
+        schema_names(&registry),
+        ["mcp__docs__search", "mcp__docs__fetch"],
+        "{:?}",
+        registry.errors()
+    );
+    assert!(
+        registry
+            .tools()
+            .iter()
+            .any(|tool| tool.schema_name == "mcp__docs__search" && tool.read_only),
+        "readOnlyHint still reads"
+    );
+}
