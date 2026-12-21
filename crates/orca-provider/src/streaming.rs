@@ -105,6 +105,26 @@ pub struct StreamUsage {
     total_tokens: Option<u64>,
     prompt_cache_hit_tokens: Option<u64>,
     prompt_cache_miss_tokens: Option<u64>,
+    prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+/// The OpenAI-compatible `usage.prompt_tokens_details` object. vLLM,
+/// gateways and OpenAI report prompt cache hits here.
+#[derive(Debug, Deserialize)]
+pub(crate) struct PromptTokensDetails {
+    cached_tokens: Option<u64>,
+}
+
+/// Prompt tokens served from the cache: DeepSeek's `prompt_cache_hit_tokens`
+/// when present, else the OpenAI-compatible
+/// `prompt_tokens_details.cached_tokens`, else 0.
+pub(crate) fn prompt_cache_hit_tokens(
+    deepseek_hit_tokens: Option<u64>,
+    details: Option<&PromptTokensDetails>,
+) -> u64 {
+    deepseek_hit_tokens
+        .or_else(|| details.and_then(|details| details.cached_tokens))
+        .unwrap_or(0)
 }
 
 impl From<StreamUsage> for Usage {
@@ -121,7 +141,10 @@ impl From<StreamUsage> for Usage {
         Self {
             input_tokens,
             output_tokens,
-            cache_tokens: usage.prompt_cache_hit_tokens.unwrap_or(0),
+            cache_tokens: prompt_cache_hit_tokens(
+                usage.prompt_cache_hit_tokens,
+                usage.prompt_tokens_details.as_ref(),
+            ),
         }
     }
 }
@@ -781,6 +804,48 @@ mod tests {
         assert_eq!(usage.input_tokens, 120);
         assert_eq!(usage.output_tokens, 30);
         assert_eq!(usage.cache_tokens, 10);
+    }
+
+    fn streamed_usage(usage_json: &str) -> Usage {
+        let sse_data = format!(
+            "data: {{\"choices\":[{{\"delta\":{{\"content\":\"answer\"}},\"finish_reason\":\"stop\"}}]}}\n\n\
+             data: {{\"choices\":[],\"usage\":{usage_json}}}\n\n\
+             data: [DONE]\n\n"
+        );
+        let cancel = CancelToken::new();
+        let result = parse_sse_stream(sse_data.as_bytes(), &cancel, |_| {}).unwrap();
+        result.usage.expect("usage")
+    }
+
+    #[test]
+    fn parse_usage_chunk_reads_openai_cached_tokens() {
+        let usage = streamed_usage(
+            r#"{"prompt_tokens":120,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":96}}"#,
+        );
+        assert_eq!(usage.input_tokens, 120);
+        assert_eq!(usage.output_tokens, 30);
+        assert_eq!(usage.cache_tokens, 96);
+    }
+
+    #[test]
+    fn parse_usage_chunk_prefers_deepseek_cache_hit_tokens() {
+        let usage = streamed_usage(
+            r#"{"prompt_tokens":120,"completion_tokens":30,"prompt_cache_hit_tokens":10,"prompt_tokens_details":{"cached_tokens":96}}"#,
+        );
+        assert_eq!(usage.cache_tokens, 10);
+    }
+
+    #[test]
+    fn parse_usage_chunk_without_cache_fields_reports_zero_cache_tokens() {
+        for usage_json in [
+            r#"{"prompt_tokens":120,"completion_tokens":30}"#,
+            r#"{"prompt_tokens":120,"completion_tokens":30,"prompt_tokens_details":null}"#,
+            r#"{"prompt_tokens":120,"completion_tokens":30,"prompt_tokens_details":{"cached_tokens":null}}"#,
+        ] {
+            let usage = streamed_usage(usage_json);
+            assert_eq!(usage.input_tokens, 120, "{usage_json}");
+            assert_eq!(usage.cache_tokens, 0, "{usage_json}");
+        }
     }
 
     #[test]

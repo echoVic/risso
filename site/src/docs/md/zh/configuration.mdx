@@ -73,6 +73,8 @@ output = 1.5
 
 `[models."<名称>".pricing]` 必须写全三个价格，且不分时段。估算方法见[模型](#models/成本估算)。
 
+缓存命中的输入 token 数取自端点返回的用量。有 DeepSeek 的 `prompt_cache_hit_tokens` 时用它，否则用 `prompt_tokens_details.cached_tokens`，vLLM、API 网关等 OpenAI 兼容端点会返回这个字段。两者都没有时，Risso 把所有输入 token 都算作缓存未命中。
+
 ## Computer use（macOS）
 
 在 macOS 14 及以上，交互式 TUI 的主会话可以操作其他应用。唯一的配置项写在

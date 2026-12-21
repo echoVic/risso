@@ -82,6 +82,12 @@ output = 1.5
 A `[models."<name>".pricing]` table needs all three prices and applies at every
 hour. See [Models](#models/cost-estimates) for how estimates are made.
 
+Cache-hit input tokens come from the usage the endpoint reports. Risso reads
+DeepSeek's `prompt_cache_hit_tokens` when it is there, and otherwise
+`prompt_tokens_details.cached_tokens`, which OpenAI-compatible endpoints such as
+vLLM and API gateways send. If the endpoint reports neither, Risso counts every
+input token as a cache miss.
+
 ## Computer use (macOS)
 
 The interactive TUI's main session can operate other apps on macOS 14 or
