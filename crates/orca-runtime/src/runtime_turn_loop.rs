@@ -312,6 +312,7 @@ impl RuntimeTurnLoopStep {
             .thread_store()
             .get::<Arc<crate::schedules::run::ScheduledRunContext>>();
 
+        let mut recorded_read = None;
         loop {
             if scheduled_run
                 .as_ref()
@@ -321,6 +322,7 @@ impl RuntimeTurnLoopStep {
             }
             park_pending_task_wait(&mut input)?;
             deliver_loop_notices(&mut input, true)?;
+            record_external_read_so_far(&input, &mut recorded_read);
             if let Some(task_id) = input.request.turn_context.task_id.as_deref() {
                 let registry = input.loop_state.runtime.task_registry;
                 let messages = registry.pending_child_messages(task_id);
@@ -585,6 +587,41 @@ pub(crate) struct BoundaryNoticeSources<'a> {
     pub feed: Option<&'a DeliveryFeed>,
     pub terminal: Option<&'a TerminalService>,
     pub surface: Option<&'a crate::surface::SurfaceHub>,
+}
+
+/// Records on the turn's task what it has read from outside so far, as each
+/// step's results arrive, so what others see of it while it runs (its
+/// activity through `task_read_output`, say) is marked. The loop's end
+/// records it again.
+fn record_external_read_so_far<W: io::Write>(
+    input: &RuntimeTurnLoopInput<'_, '_, W>,
+    recorded: &mut Option<String>,
+) {
+    let Some(task_id) = input.request.turn_context.task_id.as_deref() else {
+        return;
+    };
+    let Some(read) = input
+        .prepared_conversation
+        .checkpoint_parts()
+        .0
+        .external_read_to_pass_on()
+    else {
+        return;
+    };
+    if recorded.as_deref() == Some(read.label()) {
+        return;
+    }
+    match input
+        .loop_state
+        .runtime
+        .task_registry
+        .record_external_read(task_id, read.label())
+    {
+        Ok(()) => *recorded = Some(read.label().to_owned()),
+        Err(error) => {
+            tracing::warn!(%task_id, %error, "could not record the turn's external read");
+        }
+    }
 }
 
 /// Append and acknowledge notices at a settled tool boundary, child results first.

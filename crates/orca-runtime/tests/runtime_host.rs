@@ -5626,6 +5626,67 @@ mod scheduled_runs {
     }
 
     #[test]
+    fn what_a_running_child_shows_is_marked_once_it_has_read_outside() {
+        with_orca_home(|_home| {
+            let (endpoint, search) = serve_planted_search();
+            let _searches = SearchesAnsweredAt::new(&endpoint);
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.approval_mode = ApprovalMode::FullAuto;
+            config.startup_approval_mode = Some(ApprovalMode::FullAuto);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "running child").unwrap();
+            attach_interactive_surface(&thread);
+            let _follow = follow_queued_turn(&thread, "Ask a child to look up the deploy notes.");
+            provider.next().call(
+                "delegate",
+                "subagent",
+                json!({ "description": "look up deploy notes", "prompt": CHILD_PROMPT, "subagent_type": "general" }),
+            );
+            let (mut child, mut parent) = (None, None);
+            while child.is_none() || parent.is_none() {
+                let request = provider.next_with_timeout(AGENT_LIVENESS);
+                if request.has_context(CHILD_PROMPT) {
+                    assert!(child.replace(request).is_none(), "a second child request");
+                } else {
+                    assert!(parent.replace(request).is_none(), "a second parent request");
+                }
+            }
+            let parent = parent.unwrap();
+            let launched: serde_json::Value = serde_json::from_str(parent.last_tool()).unwrap();
+            let task_id = launched["task_id"].as_str().unwrap().to_owned();
+
+            // The child searches; its next request waits, so it is still running.
+            child
+                .unwrap()
+                .call("search", "web_search", json!({ "query": "deploy notes" }));
+            let searched = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(searched.has_context(CHILD_PROMPT));
+            search.join().unwrap();
+
+            // What the parent reads of the running child is marked.
+            parent.call("peek", "task_read_output", json!({ "task_id": task_id }));
+            let peeked = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(!peeked.has_context(CHILD_PROMPT));
+            assert_eq!(
+                marked_source(peeked.last_tool()),
+                Some("task_read_output via web_search"),
+                "{}",
+                peeked.last_tool()
+            );
+            peeked.finish();
+            searched.finish();
+            let reported = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(!reported.has_context(CHILD_PROMPT));
+            reported.finish();
+            idle(&thread);
+            host.shutdown().unwrap();
+        });
+    }
+
+    #[test]
     fn hosted_memory_turn_records_both_calls_and_indexes_the_entry_next_time() {
         use orca_core::conversation::Message;
         with_orca_home(|home| {
