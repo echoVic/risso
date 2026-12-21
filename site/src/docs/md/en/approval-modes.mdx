@@ -21,8 +21,12 @@ When the model requests consecutive reads such as `web_search`, `web_fetch`,
 and `read_document`, Risso can run them alongside local read tools in a batch
 of up to `tools.max_read_parallel` calls. Every call in the batch must already
 be allowed by the active approval policy. If any call needs approval, Risso
-processes that batch one call at a time. Network reads also run one at a time
-under a cost cap, such as `--max-cost-usd`. Reads of the same document run
+processes that batch one call at a time. Under a budget, such as
+`--max-tool-calls` or `--max-cost-usd`, a batch with network reads must fit in
+what is left. Each call counts as one tool call and as the most DeepSeek can
+bill for it. If the batch does not fit, Risso shortens it to the calls that fit;
+a single call runs on its own. Under a cost cap, `read_document` runs one at a
+time, because its fee depends on the page count. Reads of the same document run
 sequentially. Risso records results in the model's request order.
 
 ## Select a mode

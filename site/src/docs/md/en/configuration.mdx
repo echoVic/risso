@@ -59,7 +59,9 @@ max_wall_time_ms = 1800000
 operation-scoped: set `--max-turns`, `--max-tool-calls`, `--max-cost-usd`, or
 `--max-wall-time-secs` for a specific `risso exec` run when you do not want a
 stored budget default. The file uses integer microdollars and milliseconds;
-the CLI accepts USD and seconds.
+the CLI accepts USD and seconds. Under a budget, network reads still run in
+parallel when the whole batch fits in what is left of it; see
+[Approval modes](#approval-modes).
 
 ## Cost estimates
 
