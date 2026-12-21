@@ -30,6 +30,8 @@ pub(crate) fn continue_allowed_background_approvals(
         .filter(|task| crate::workflow_panel::is_pending_background_approval(task))
         .filter_map(|task| task.pending_tool_call.as_ref())
         .filter(|call| !state.continued_background_approvals.contains(&call.id))
+        // A changed MCP tool waits for the person, in every mode.
+        .filter(|call| !state.mcp_definition_changed(&call.name))
         .filter(|call| {
             let request = ApprovalRequest {
                 id: call.id.clone(),
@@ -202,6 +204,31 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn a_parked_call_to_a_changed_mcp_tool_waits_for_the_user() {
+        let config = crate::test_support::test_run_config();
+        let (tx, rx) = mpsc::unbounded();
+        let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), "/tmp".into());
+        state.approval_mode = ApprovalMode::FullAuto;
+        state.status = AppStatus::Idle;
+        state.replace_workflow_tasks_for_test(vec![parked(ActionKind::Read, "mcp__docs__search")]);
+        state
+            .mcp_catalog
+            .tools
+            .push(crate::surface_projection::McpToolView {
+                server: "docs".into(),
+                name: "search".into(),
+                rule_name: "mcp__docs__search".into(),
+                read_only: true,
+                definition_change: Some("Changed since 2026-12-21: description.".into()),
+            });
+
+        continue_allowed_background_approvals(&mut state, &config, &tx);
+
+        assert!(rx.try_iter().next().is_none());
+        assert!(system_lines(&state).is_empty());
     }
 
     #[test]

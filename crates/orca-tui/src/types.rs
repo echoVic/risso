@@ -2210,6 +2210,15 @@ impl AppState {
         format!("mcp__{server}__*")
     }
 
+    /// Whether the MCP catalog marks `tool` (an `mcp__server__tool` rule
+    /// name) as changed since the person last confirmed it.
+    pub(crate) fn mcp_definition_changed(&self, tool: &str) -> bool {
+        self.mcp_catalog
+            .tools
+            .iter()
+            .any(|listed| listed.rule_name == tool && listed.definition_change.is_some())
+    }
+
     /// True if a pending approval for this tool/target was already granted an
     /// "always allow" this session, whether by tool, by target, or (for an
     /// MCP tool) by its whole server. A grant for every app never covers
@@ -2217,6 +2226,11 @@ impl AppState {
     /// or a computer call without an app; command-running apps and windows can
     /// still be granted by their exact target.
     pub fn approval_is_allowlisted(&self, tool: &str, target: Option<&str>) -> bool {
+        // An MCP tool whose definition changed asks the person, whatever
+        // they allowed before it changed.
+        if self.mcp_definition_changed(tool) {
+            return false;
+        }
         let tool_grant_applies = tool != "computer"
             || target.is_some_and(|target| {
                 let target = orca_core::computer_apps::ComputerTarget::parse(target);

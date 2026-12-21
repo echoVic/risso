@@ -1337,6 +1337,12 @@ pub enum UserAction {
     McpLogout {
         server: String,
     },
+    /// `a` in `/mcp`'s tools tab, confirmed: trust the new definition of
+    /// the MCP tool named `tool` (`mcp__<server>__<tool>`), which changed
+    /// since the person last confirmed it.
+    McpAcceptToolDefinition {
+        tool: String,
+    },
     /// `/mcp__{server}__{prompt} args…` in the conversation `attachment`:
     /// have the MCP server the catalog names `server` expand its prompt
     /// `prompt` with `arguments` (name, value), which `McpPromptExpanded`

@@ -88,6 +88,10 @@ pub(crate) struct McpToolView {
     /// a permission rule names it by.
     pub(crate) rule_name: String,
     pub(crate) read_only: bool,
+    /// What changed in the tool's definition since the person last
+    /// confirmed it, such as `Changed since 2026-12-21: description.`,
+    /// while it is not confirmed.
+    pub(crate) definition_change: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -124,6 +128,10 @@ impl McpCatalogView {
                     name: tool.name.as_str().to_string(),
                     rule_name: tool.schema_name.as_str().to_string(),
                     read_only: tool.read_only,
+                    definition_change: tool
+                        .definition_change
+                        .as_ref()
+                        .map(|change| change.as_str().to_string()),
                 })
                 .collect(),
             prompts: catalog
@@ -3857,7 +3865,10 @@ mod tests {
             },
         ];
         snapshot.mcp_catalog.tools = vec![
-            tool("docs", "search", true),
+            SurfaceMcpTool {
+                definition_change: Some(DisplayText::new("Changed since 2026-12-21: description.")),
+                ..tool("docs", "search", true)
+            },
             tool("docs", "write_page", false),
         ];
         snapshot.mcp_catalog.prompts = vec![SurfaceMcpPrompt {
@@ -3918,12 +3929,16 @@ mod tests {
                         name: "search".to_string(),
                         rule_name: "mcp__docs__search".to_string(),
                         read_only: true,
+                        definition_change: Some(
+                            "Changed since 2026-12-21: description.".to_string()
+                        ),
                     },
                     McpToolView {
                         server: "docs".to_string(),
                         name: "write_page".to_string(),
                         rule_name: "mcp__docs__write_page".to_string(),
                         read_only: false,
+                        definition_change: None,
                     },
                 ],
                 prompts: vec![McpPromptView {

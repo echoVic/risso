@@ -4161,6 +4161,8 @@ SurfaceMcpTool {
   description: Option<DisplayText>,
   input_schema: SurfaceSchema,
   read_only: bool,          // omitted on the wire when false
+  definition_change: Option<DisplayText>, // what changed since the person last
+                            // confirmed the tool; omitted on the wire when absent
 }
 
 SurfaceMcpPrompt {

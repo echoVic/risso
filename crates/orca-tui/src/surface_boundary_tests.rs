@@ -6,7 +6,7 @@ use crate::protocol::UserAction;
 const MANIFEST: &str = include_str!(
     "../../../docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract.manifest.json"
 );
-const CURRENT_ACTIONS: [(&str, &str); 65] = [
+const CURRENT_ACTIONS: [(&str, &str); 66] = [
     ("OpenToolImages", "authoritative_read"),
     ("StartSideConversation", "host_session_lifecycle_mutation"),
     ("ToggleSideConversation", "host_session_lifecycle_mutation"),
@@ -70,6 +70,7 @@ const CURRENT_ACTIONS: [(&str, &str); 65] = [
     ("McpReconnect", "settings_mutation"),
     ("McpLogin", "host_store_and_thread_mutation"),
     ("McpLogout", "host_store_and_thread_mutation"),
+    ("McpAcceptToolDefinition", "host_store_and_thread_mutation"),
     ("RunMcpPrompt", "authoritative_read"),
     ("SetupFinished", "host_lifecycle_mutation"),
 ];
@@ -141,6 +142,7 @@ fn current_user_action_name(action: &UserAction) -> &'static str {
         UserAction::McpReconnect { .. } => "McpReconnect",
         UserAction::McpLogin { .. } => "McpLogin",
         UserAction::McpLogout { .. } => "McpLogout",
+        UserAction::McpAcceptToolDefinition { .. } => "McpAcceptToolDefinition",
         UserAction::RunMcpPrompt { .. } => "RunMcpPrompt",
         UserAction::SetupFinished => "SetupFinished",
     }

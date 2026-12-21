@@ -8719,6 +8719,47 @@ fn removing_a_server_asks_first() {
 }
 
 #[test]
+fn a_changed_tool_is_marked_and_accepting_it_asks_first() {
+    let mut fixture = mcp_surface_fixture();
+    let change = "Changed since 2026-12-21: description.";
+    let tool =
+        |name: &str, definition_change: Option<&str>| crate::surface_projection::McpToolView {
+            server: "docs".into(),
+            name: name.into(),
+            rule_name: format!("mcp__docs__{name}"),
+            read_only: true,
+            definition_change: definition_change.map(str::to_string),
+        };
+    fixture.state.mcp_catalog.tools = vec![tool("search", Some(change)), tool("fetch", None)];
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(
+        frame.contains("search changed · read-only · mcp__docs__search"),
+        "{frame}"
+    );
+
+    surface_key(&mut fixture, KeyCode::Tab, KeyModifiers::NONE);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains(change), "{frame}");
+    assert!(frame.contains("Ctrl+A to accept the new definition"), "{frame}");
+    surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    assert!(fixture.state.confirm.is_some());
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(frame.contains("Accept the new definition?"), "{frame}");
+    surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
+    assert!(matches!(
+        fixture.action_rx.try_recv(),
+        Ok(UserAction::McpAcceptToolDefinition { tool }) if tool == "mcp__docs__search"
+    ));
+
+    surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);
+    let frame = draw_surface_fixture(&mut fixture, 120, 34);
+    assert!(!frame.contains("Ctrl+A to accept"), "{frame}");
+    surface_key(&mut fixture, KeyCode::Char('a'), KeyModifiers::CONTROL);
+    assert!(fixture.state.confirm.is_none());
+    assert!(fixture.action_rx.try_recv().is_err());
+}
+
+#[test]
 fn prompts_tab_prefills_the_prompt_command() {
     let mut fixture = mcp_surface_fixture();
     surface_key(&mut fixture, KeyCode::BackTab, KeyModifiers::SHIFT);

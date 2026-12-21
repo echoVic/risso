@@ -222,6 +222,21 @@ fn reconnect_notice(server: &str, catalog: &McpCatalogView, result: Result<(), S
     }
 }
 
+/// Trusts the new definition of `tool`, an MCP tool on `servers` whose
+/// definition changed (`mcp__<server>__<tool>`), and says how that went.
+/// The `/mcp` list loses the tool's mark with the next MCP catalog.
+pub(crate) fn accept_tool_definition(servers: Option<McpServers>, tool: &str) -> String {
+    let accepted = match servers {
+        Some(McpServers::Thread(thread)) => thread.mcp_registry().confirm_definition(tool),
+        Some(McpServers::Prestarted(registry)) => registry.confirm_definition(tool),
+        None => Err(MCP_SERVERS_UNAVAILABLE.to_string()),
+    };
+    match accepted {
+        Ok(()) => format!("accepted the new definition of MCP tool {tool}"),
+        Err(error) => format!("failed to accept the new definition of MCP tool {tool}: {error}"),
+    }
+}
+
 /// How often a reconnect a newer one overtook looks at how the server
 /// stands.
 const OVERTAKEN_RECONNECT_POLL: std::time::Duration = std::time::Duration::from_millis(25);
@@ -963,6 +978,53 @@ mod tests {
         assert_eq!(
             reconnect_failed("docs", "the conversation is unavailable"),
             "failed to reconnect MCP server docs: the conversation is unavailable"
+        );
+    }
+
+    #[test]
+    fn accepting_a_changed_tool_clears_its_mark() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = orca_mcp::McpRegistry::from_changed_tools_for_test(
+            vec![orca_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: true,
+            }],
+            &["mcp__docs__search"],
+            home.path().join("mcp-credentials.json"),
+        );
+        let marked = |registry: &orca_mcp::McpRegistry| {
+            McpCatalogView::from_registry(registry).tools[0]
+                .definition_change
+                .is_some()
+        };
+        assert!(marked(&registry));
+
+        let notice = accept_tool_definition(
+            Some(McpServers::Prestarted(registry.clone())),
+            "mcp__docs__search",
+        );
+
+        assert_eq!(
+            notice,
+            "accepted the new definition of MCP tool mcp__docs__search"
+        );
+        assert!(!marked(&registry));
+        assert_eq!(
+            accept_tool_definition(
+                Some(McpServers::Prestarted(registry.clone())),
+                "mcp__docs__search"
+            ),
+            "failed to accept the new definition of MCP tool mcp__docs__search: \
+             MCP tool 'mcp__docs__search' has no change to confirm"
+        );
+        assert_eq!(
+            accept_tool_definition(None, "mcp__docs__search"),
+            "failed to accept the new definition of MCP tool mcp__docs__search: \
+             the conversation is unavailable"
         );
     }
 
