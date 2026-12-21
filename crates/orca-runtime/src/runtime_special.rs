@@ -845,6 +845,7 @@ mod tests {
                 action: ActionKind::Read,
                 target: None,
                 arguments: "{}".to_string(),
+                mcp_definition_changed: false,
             }),
             name: None,
             workflow_run_id: None,

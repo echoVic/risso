@@ -631,6 +631,11 @@ pub enum TuiEvent {
         tool: String,
         target: Option<String>,
         preview: Option<String>,
+        /// The runtime says this call is to an MCP tool whose definition
+        /// changed since the person last confirmed it. Only the person may
+        /// answer it: no session "always allow" does, whatever the MCP
+        /// catalog says yet.
+        mcp_definition_changed: bool,
     },
     SurfaceRequestSettled(String),
     OperationReleased,

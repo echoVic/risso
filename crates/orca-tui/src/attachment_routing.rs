@@ -579,6 +579,7 @@ pub(crate) mod tests {
             tool: "bash".to_string(),
             target: None,
             preview: None,
+            mcp_definition_changed: false,
         }
     }
 

@@ -974,6 +974,7 @@ mod tests {
             action: orca_core::approval_types::ActionKind::Write,
             target: Some("README.md".to_string()),
             arguments: "{}".to_string(),
+            mcp_definition_changed: false,
         });
         let (mut state, _rx) = conversation_with(vec![deploy]);
         state.tasks_dock_expanded = true;

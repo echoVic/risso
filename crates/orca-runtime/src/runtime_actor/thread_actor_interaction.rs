@@ -1251,10 +1251,10 @@ impl ThreadActor {
         fence: surface::SurfaceOperationFence,
         approval: orca_core::approval_types::ApprovalRequest,
         request: orca_core::tool_types::ToolRequest,
-        refuse_when_unanswerable: bool,
+        mcp_definition_changed: bool,
         reply: SyncSender<io::Result<orca_core::approval_types::ApprovalResolution>>,
     ) {
-        if refuse_when_unanswerable {
+        if mcp_definition_changed {
             let preferred = self
                 .resident_surface
                 .interactions
@@ -1329,6 +1329,7 @@ impl ThreadActor {
                 description: surface::DisplayText::new(approval.description.clone()),
                 preview: approval.preview.clone().map(surface::DisplayText::new),
                 authority: authority.clone(),
+                mcp_definition_changed,
             };
             let interaction_id =
                 surface::SurfaceInteractionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())

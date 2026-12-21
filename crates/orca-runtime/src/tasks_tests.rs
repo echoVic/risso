@@ -1259,6 +1259,7 @@ fn persistent_terminal_reconciliation_receipt_filters_and_sorts_records() {
         action: orca_core::approval_types::ActionKind::Read,
         target: None,
         arguments: "{}".to_string(),
+        mcp_definition_changed: false,
     });
     pending_tool.publication_revision = 13;
     registry
@@ -1467,6 +1468,7 @@ fn persistent_active_main_session_adoption_receipt_filters_and_sorts_records() {
         action: orca_core::approval_types::ActionKind::Read,
         target: None,
         arguments: "{}".to_string(),
+        mcp_definition_changed: false,
     });
     pending_tool.publication_revision = 13;
     registry
@@ -2379,6 +2381,7 @@ fn registry_lists_approval_required_tool_name() {
                 action: ActionKind::Read,
                 target: None,
                 arguments: "{}".to_string(),
+                mcp_definition_changed: false,
             }),
         )
         .unwrap();
@@ -2414,6 +2417,7 @@ fn registry_records_pending_tool_approval_response_once() {
                 action: ActionKind::Read,
                 target: None,
                 arguments: "{}".to_string(),
+                mcp_definition_changed: false,
             }),
         )
         .unwrap();
@@ -2463,6 +2467,7 @@ fn registry_records_pending_tool_approval_response_by_request_id() {
                 action: ActionKind::Read,
                 target: None,
                 arguments: "{}".to_string(),
+                mcp_definition_changed: false,
             }),
         )
         .unwrap();
@@ -2506,6 +2511,7 @@ fn registry_finishes_denied_pending_tool_approval() {
                 action: ActionKind::Read,
                 target: None,
                 arguments: "{}".to_string(),
+                mcp_definition_changed: false,
             }),
         )
         .unwrap();

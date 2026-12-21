@@ -1793,7 +1793,7 @@ impl RuntimeSurfaceApprovalHandler {
         &self,
         approval: &orca_core::approval_types::ApprovalRequest,
         request: &orca_core::tool_types::ToolRequest,
-        refuse_when_unanswerable: bool,
+        mcp_definition_changed: bool,
     ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.command_tx
@@ -1801,7 +1801,7 @@ impl RuntimeSurfaceApprovalHandler {
                 fence: self.fence.clone(),
                 approval: approval.clone(),
                 request: request.clone(),
-                refuse_when_unanswerable,
+                mcp_definition_changed,
                 reply: reply_tx,
             })
             .map_err(|error| match error {
@@ -5900,10 +5900,13 @@ enum ThreadCommand {
         fence: surface::SurfaceOperationFence,
         approval: orca_core::approval_types::ApprovalRequest,
         request: orca_core::tool_types::ToolRequest,
-        /// Where no surface can answer, refuse the call
-        /// ([`crate::child_refusal::RefusedWithoutAsking`]) and let the run
-        /// go on, rather than park it.
-        refuse_when_unanswerable: bool,
+        /// The call is to an MCP tool whose definition changed since the
+        /// person last confirmed it. The approval says so to the surface
+        /// that answers it, so no earlier allowance there answers for the
+        /// person; where no surface can answer, the call is refused
+        /// ([`crate::child_refusal::RefusedWithoutAsking`]) and the run goes
+        /// on, rather than park it.
+        mcp_definition_changed: bool,
         reply: SyncSender<io::Result<orca_core::approval_types::ApprovalResolution>>,
     },
     SurfaceRequestPermission {
@@ -9028,6 +9031,9 @@ fn reconcile_durable_provider_outcomes_on_start(
                     task_revision: next_task_revision,
                     background_owner: Some(background_fence.clone()),
                 },
+                mcp_definition_changed: mcp_registry
+                    .definition_change(tool.name.as_str())
+                    .is_some(),
                 tool,
                 authority,
             };
@@ -22488,7 +22494,7 @@ impl ThreadActor {
                 fence,
                 approval,
                 request,
-                refuse_when_unanswerable,
+                mcp_definition_changed,
                 reply,
             } => {
                 self.request_surface_tool_approval(
@@ -22496,7 +22502,7 @@ impl ThreadActor {
                     fence,
                     approval,
                     request,
-                    refuse_when_unanswerable,
+                    mcp_definition_changed,
                     reply,
                 );
             }

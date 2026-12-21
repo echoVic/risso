@@ -1169,6 +1169,7 @@ impl AppState {
                 tool,
                 target,
                 preview,
+                ..
             } => {
                 self.clear_command_surface();
                 self.user_input_dialog = None;

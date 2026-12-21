@@ -1268,6 +1268,8 @@ enum StoredInteractionRequestV1 {
         description: DisplayText,
         preview: Option<DisplayText>,
         authority: StoredAuthorityFingerprintV1,
+        #[serde(default, skip_serializing_if = "super::interaction::is_false")]
+        mcp_definition_changed: bool,
     },
     PermissionRequest {
         tool_call_id: SurfaceToolCallId,
@@ -1293,6 +1295,8 @@ enum StoredInteractionRequestV1 {
         task: StoredTaskFenceV1,
         tool: SurfaceToolRequest,
         authority: StoredAuthorityFingerprintV1,
+        #[serde(default, skip_serializing_if = "super::interaction::is_false")]
+        mcp_definition_changed: bool,
     },
 }
 
@@ -1304,11 +1308,13 @@ impl StoredInteractionRequestV1 {
                 description,
                 preview,
                 authority,
+                mcp_definition_changed,
             } => Self::ToolApproval {
                 tool: tool.clone(),
                 description: description.clone(),
                 preview: preview.clone(),
                 authority: StoredAuthorityFingerprintV1::from_live(authority),
+                mcp_definition_changed: *mcp_definition_changed,
             },
             SurfaceInteractionRequest::PermissionRequest {
                 tool_call_id,
@@ -1350,10 +1356,12 @@ impl StoredInteractionRequestV1 {
                 task,
                 tool,
                 authority,
+                mcp_definition_changed,
             } => Self::BackgroundApproval {
                 task: StoredTaskFenceV1::from_live(task)?,
                 tool: tool.clone(),
                 authority: StoredAuthorityFingerprintV1::from_live(authority),
+                mcp_definition_changed: *mcp_definition_changed,
             },
         })
     }
@@ -1365,11 +1373,13 @@ impl StoredInteractionRequestV1 {
                 description,
                 preview,
                 authority,
+                mcp_definition_changed,
             } => SurfaceInteractionRequest::ToolApproval {
                 tool,
                 description,
                 preview,
                 authority: authority.into_live(),
+                mcp_definition_changed,
             },
             Self::PermissionRequest {
                 tool_call_id,
@@ -1409,10 +1419,12 @@ impl StoredInteractionRequestV1 {
                 task,
                 tool,
                 authority,
+                mcp_definition_changed,
             } => SurfaceInteractionRequest::BackgroundApproval {
                 task: task.into_live(),
                 tool,
                 authority: authority.into_live(),
+                mcp_definition_changed,
             },
         }
     }
@@ -5224,4 +5236,39 @@ fn lease_paths_match(lock_path: &Path, epoch_path: &Path) -> bool {
         && epoch_path
             .extension()
             .is_some_and(|extension| extension == "epoch")
+}
+
+#[cfg(test)]
+mod interaction_request_tests {
+    use super::*;
+
+    /// The ledger leaves the changed-tool flag out when false, so a request
+    /// recorded before the flag existed reads back the same, and keeps it
+    /// when true.
+    #[test]
+    fn a_recorded_request_keeps_the_changed_mcp_definition_flag_only_when_set() {
+        let plain = crate::runtime_host::test_support::computer_approval_view("fixture").request;
+        let mut flagged = plain.clone();
+        let SurfaceInteractionRequest::ToolApproval {
+            mcp_definition_changed,
+            ..
+        } = &mut flagged
+        else {
+            unreachable!("the fixture is a tool approval");
+        };
+        *mcp_definition_changed = true;
+        for (request, changed) in [(plain, false), (flagged, true)] {
+            let stored =
+                serde_json::to_value(StoredInteractionRequestV1::from_live(&request).unwrap())
+                    .unwrap();
+            assert_eq!(
+                stored["ToolApproval"]
+                    .get("mcp_definition_changed")
+                    .is_some(),
+                changed
+            );
+            let read: StoredInteractionRequestV1 = serde_json::from_value(stored).unwrap();
+            assert!(read.into_live() == request);
+        }
+    }
 }

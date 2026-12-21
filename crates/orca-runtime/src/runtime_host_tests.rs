@@ -854,6 +854,7 @@ fn recovery_matrix_request_and_intent(
                     description: surface::DisplayText::new("run check"),
                     preview: None,
                     authority: authority.clone(),
+                    mcp_definition_changed: false,
                 },
                 surface::DurableInteractionContinuationIntent::ToolInvocation(
                     surface::ToolInvocationIntent::before_invocation(tool, authority),

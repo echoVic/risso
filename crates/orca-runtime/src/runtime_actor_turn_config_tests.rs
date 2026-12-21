@@ -108,7 +108,10 @@ fn admit_turn_config_operation_with_attachment(
 }
 
 fn turn_config_response(active: &ActiveOperation) -> RuntimeModelResponse {
-    let tool_name = &active.config.external_tools[0].name;
+    response_calling(active, &active.config.external_tools[0].name)
+}
+
+fn response_calling(active: &ActiveOperation, tool_name: &str) -> RuntimeModelResponse {
     RuntimeModelResponse::new(
         ProviderResponse {
             steps: vec![ProviderStep::ToolCall(ToolRequest {
@@ -122,7 +125,7 @@ fn turn_config_response(active: &ActiveOperation) -> RuntimeModelResponse {
             assistant_reasoning: None,
             tool_calls: vec![orca_core::conversation::RawToolCall {
                 id: "turn-tool-call".to_string(),
-                function_name: tool_name.clone(),
+                function_name: tool_name.to_string(),
                 arguments: "{}".to_string(),
             }],
             usage: None,
@@ -262,11 +265,16 @@ async fn tool_approval_validates_external_tools_with_turn_override() {
             .last()
             .expect("turn-only tool approval was requested")
             .clone();
-        let surface::SurfaceInteractionRequest::ToolApproval { tool, .. } = &interaction.request
+        let surface::SurfaceInteractionRequest::ToolApproval {
+            tool,
+            mcp_definition_changed,
+            ..
+        } = &interaction.request
         else {
             panic!("expected tool approval");
         };
         assert_eq!(tool.action, expected);
+        assert!(!*mcp_definition_changed, "an ordinary call is not flagged");
         if name == "apply_patch" {
             assert_eq!(interaction.recovery_disposition, surface::InteractionUnavailableDisposition::FailOperation);
         }
@@ -349,7 +357,11 @@ async fn a_call_nobody_could_confirm_is_still_asked_where_a_surface_can_answer()
         .last()
         .expect("the change is put to the person")
         .clone();
-    let surface::SurfaceInteractionRequest::ToolApproval { preview, .. } = &interaction.request
+    let surface::SurfaceInteractionRequest::ToolApproval {
+        preview,
+        mcp_definition_changed,
+        ..
+    } = &interaction.request
     else {
         panic!("expected tool approval");
     };
@@ -357,6 +369,9 @@ async fn a_call_nobody_could_confirm_is_still_asked_where_a_surface_can_answer()
         preview.as_ref().map(|preview| preview.as_str()),
         Some("Changed since 2026-12-21: description.")
     );
+    // The surface learns of the change from the request itself, not from
+    // whatever its MCP catalog says yet.
+    assert!(*mcp_definition_changed);
     committed_surface_value(
         actor
             .respond_surface_interaction_by_id(
@@ -397,6 +412,7 @@ fn record_legacy_turn_tool_approval(
         description: surface::DisplayText::new("legacy turn-tool approval"),
         preview: None,
         authority,
+        mcp_definition_changed: false,
     };
     let interaction_id =
         surface::SurfaceInteractionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
@@ -773,6 +789,139 @@ async fn acp_read_validates_external_tools_with_turn_override() {
     active.generation.join.await.unwrap();
 }
 
+/// Completes `active`'s model request with `response` as a turn moved to
+/// the background while it ran: a call needing approval parks the turn.
+fn complete_in_background(
+    actor: &mut ThreadActor,
+    active: &ActiveOperation,
+    response: RuntimeModelResponse,
+    status: RunStatus,
+) -> PendingTypedProviderCompletion {
+    let fence = active.surface_operation.clone().unwrap();
+    let background_fence = surface::SurfaceBackgroundFence {
+        operation_fence: fence.clone(),
+        background_owner_token: surface::SurfaceBackgroundOwnerToken::new([1; 32]),
+    };
+    let task_id =
+        surface::SurfaceTaskId::try_new(active.main_session_task_id.clone().unwrap()).unwrap();
+    let task = surface::SurfaceTask {
+        task_id: task_id.clone(),
+        revision: surface::TaskRevision::try_new(1).unwrap(),
+        task_type: surface::SurfaceTaskType::MainSession,
+        status: surface::SurfaceTaskStatus::Running,
+        backgrounded: true,
+        description: surface::DisplayText::new("turn override"),
+        created_at: surface::UnixMillis::new(1),
+        started_at: None,
+        completed_at: None,
+        parent_operation: Some(fence.operation_id.clone()),
+        parent_task_id: None,
+        background_fence: Some(background_fence.clone()),
+        workflow_run_id: None,
+        subagent_id: None,
+        pending_interaction_id: None,
+        usage: None,
+        result: None,
+        error: None,
+        retry_count: 0,
+        output_truncated: false,
+    };
+    let batch = actor.surface_event_batch_with_commit_id(
+        vec![
+            (
+                surface::SurfaceScope::Generation {
+                    fence: fence.clone(),
+                },
+                surface::SurfaceEvent::Operation(
+                    surface::OperationPatch::GenerationTransferred {
+                        fence,
+                        background_fence: background_fence.clone(),
+                        task_id: Some(task_id.clone()),
+                    },
+                ),
+            ),
+            (
+                surface::SurfaceScope::Thread,
+                surface::SurfaceEvent::Task(surface::TaskPatch::Upserted {
+                    expected_revision: None,
+                    task,
+                }),
+            ),
+        ],
+        None,
+    );
+    actor
+        .resident_surface
+        .coordinator
+        .commit_actor_batch(&batch)
+        .unwrap();
+    let typed = TypedProviderBackground {
+        fence: background_fence,
+        task_id,
+        task_registry: active.task_registry.clone(),
+        external_tools: active.config.external_tools.clone(),
+        reply_journal: None,
+        apply_patch: active.config.tools.apply_patch,
+        alarms: active.config.alarms,
+        outcome: Arc::new(Mutex::new(Some(TypedProviderBackgroundOutcome {
+            response: Some(response),
+            status,
+            error: None,
+            usage: None,
+            completed_at_ms: 2,
+            operation_terminal: None,
+        }))),
+    };
+    actor
+        .prepare_typed_provider_completion(typed, None)
+        .unwrap()
+}
+
+/// A backgrounded turn's call to an MCP tool whose definition changed
+/// parks saying so, so a surface waits for the person whatever its MCP
+/// catalog has heard of the change yet.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parked_call_to_a_changed_mcp_tool_says_the_tool_changed() {
+    for changed in [true, false] {
+        let cwd = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut actor = turn_config_actor(cwd.path());
+        actor.handle.mcp_registry = orca_mcp::McpRegistry::from_changed_tools_for_test(
+            vec![orca_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: true,
+            }],
+            if changed { &["mcp__docs__search"] } else { &[] },
+            home.path().join("mcp-credentials.json"),
+        );
+        let active = admit_turn_config_operation(&mut actor, ActionKind::Read);
+        let response = response_calling(&active, "mcp__docs__search");
+
+        let pending =
+            complete_in_background(&mut actor, &active, response, RunStatus::ApprovalRequired);
+
+        let parked = pending
+            .background_approval
+            .as_ref()
+            .expect("the call parks the turn");
+        let surface::SurfaceInteractionRequest::BackgroundApproval {
+            tool,
+            mcp_definition_changed,
+            ..
+        } = &parked.record.request
+        else {
+            panic!("expected a background approval");
+        };
+        assert_eq!(tool.name.as_str(), "mcp__docs__search");
+        assert_eq!(*mcp_definition_changed, changed);
+        active.generation.join.await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn background_response_classifies_external_tools_with_turn_override() {
     for (action, expected) in [
@@ -783,84 +932,7 @@ async fn background_response_classifies_external_tools_with_turn_override() {
         let mut actor = turn_config_actor(cwd.path());
         let active = admit_turn_config_operation(&mut actor, action);
         let response = turn_config_response(&active);
-        let fence = active.surface_operation.clone().unwrap();
-        let background_fence = surface::SurfaceBackgroundFence {
-            operation_fence: fence.clone(),
-            background_owner_token: surface::SurfaceBackgroundOwnerToken::new([1; 32]),
-        };
-        let task_id =
-            surface::SurfaceTaskId::try_new(active.main_session_task_id.clone().unwrap()).unwrap();
-        let task = surface::SurfaceTask {
-            task_id: task_id.clone(),
-            revision: surface::TaskRevision::try_new(1).unwrap(),
-            task_type: surface::SurfaceTaskType::MainSession,
-            status: surface::SurfaceTaskStatus::Running,
-            backgrounded: true,
-            description: surface::DisplayText::new("turn override"),
-            created_at: surface::UnixMillis::new(1),
-            started_at: None,
-            completed_at: None,
-            parent_operation: Some(fence.operation_id.clone()),
-            parent_task_id: None,
-            background_fence: Some(background_fence.clone()),
-            workflow_run_id: None,
-            subagent_id: None,
-            pending_interaction_id: None,
-            usage: None,
-            result: None,
-            error: None,
-            retry_count: 0,
-            output_truncated: false,
-        };
-        let batch = actor.surface_event_batch_with_commit_id(
-            vec![
-                (
-                    surface::SurfaceScope::Generation {
-                        fence: fence.clone(),
-                    },
-                    surface::SurfaceEvent::Operation(
-                        surface::OperationPatch::GenerationTransferred {
-                            fence,
-                            background_fence: background_fence.clone(),
-                            task_id: Some(task_id.clone()),
-                        },
-                    ),
-                ),
-                (
-                    surface::SurfaceScope::Thread,
-                    surface::SurfaceEvent::Task(surface::TaskPatch::Upserted {
-                        expected_revision: None,
-                        task,
-                    }),
-                ),
-            ],
-            None,
-        );
-        actor
-            .resident_surface
-            .coordinator
-            .commit_actor_batch(&batch)
-            .unwrap();
-        let typed = TypedProviderBackground {
-            fence: background_fence,
-            task_id,
-            task_registry: active.task_registry.clone(),
-            external_tools: active.config.external_tools.clone(),
-            reply_journal: None,
-            apply_patch: active.config.tools.apply_patch,
-            alarms: active.config.alarms,
-            outcome: Arc::new(Mutex::new(Some(TypedProviderBackgroundOutcome {
-                response: Some(response),
-                status: RunStatus::Success,
-                error: None,
-                usage: None,
-                completed_at_ms: 2,
-                operation_terminal: None,
-            }))),
-        };
-        let pending = actor
-            .prepare_typed_provider_completion(typed, None)
-            .unwrap();
+        let pending = complete_in_background(&mut actor, &active, response, RunStatus::Success);
         let action = pending
             .completion_batch
             .events

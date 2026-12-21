@@ -654,6 +654,10 @@ pub enum SurfaceInteractionRequest {
         description: DisplayText,
         preview: Option<DisplayText>,
         authority: AuthorityFingerprint,
+        /// The call is to an MCP tool whose definition changed since the
+        /// person last confirmed it: only a person may answer it, so no
+        /// earlier allowance answers for them.
+        mcp_definition_changed: bool,
     },
     PermissionRequest {
         tool_call_id: SurfaceToolCallId,
@@ -679,7 +683,16 @@ pub enum SurfaceInteractionRequest {
         task: SurfaceTaskFence,
         tool: SurfaceToolRequest,
         authority: AuthorityFingerprint,
+        /// As for `ToolApproval`: the parked call is to an MCP tool whose
+        /// definition changed, so it waits for a person.
+        mcp_definition_changed: bool,
     },
+}
+
+/// Leaves a `false` flag off the wire, so a request without it keeps the
+/// bytes, and the digest, it had before the flag existed.
+pub(crate) fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl SurfaceInteractionRequest {
@@ -1117,6 +1130,8 @@ pub(crate) enum DurableInteractionContinuationRequest {
         description: DisplayText,
         preview: Option<DisplayText>,
         authority: AuthorityFingerprint,
+        #[serde(default, skip_serializing_if = "is_false")]
+        mcp_definition_changed: bool,
     },
     PermissionRequest {
         tool_call_id: SurfaceToolCallId,
@@ -1749,11 +1764,13 @@ impl DurableInteractionContinuationRequest {
                 description,
                 preview,
                 authority,
+                mcp_definition_changed,
             } => SurfaceInteractionRequest::ToolApproval {
                 tool: tool.clone(),
                 description: description.clone(),
                 preview: preview.clone(),
                 authority: authority.clone(),
+                mcp_definition_changed: *mcp_definition_changed,
             },
             Self::PermissionRequest {
                 tool_call_id,
@@ -1805,11 +1822,13 @@ impl TryFrom<SurfaceInteractionRequest> for DurableInteractionContinuationReques
                 description,
                 preview,
                 authority,
+                mcp_definition_changed,
             } => Ok(Self::ToolApproval {
                 tool,
                 description,
                 preview,
                 authority,
+                mcp_definition_changed,
             }),
             SurfaceInteractionRequest::PermissionRequest {
                 tool_call_id,
@@ -2592,6 +2611,8 @@ enum CanonicalInteractionRequestV1<'a> {
         description: &'a DisplayText,
         preview: &'a Option<DisplayText>,
         authority: CanonicalAuthorityFingerprintV1<'a>,
+        #[serde(skip_serializing_if = "is_false")]
+        mcp_definition_changed: bool,
     },
     PermissionRequest {
         tool_call_id: &'a SurfaceToolCallId,
@@ -2617,6 +2638,8 @@ enum CanonicalInteractionRequestV1<'a> {
         task: CanonicalTaskFenceV1<'a>,
         tool: &'a SurfaceToolRequest,
         authority: CanonicalAuthorityFingerprintV1<'a>,
+        #[serde(skip_serializing_if = "is_false")]
+        mcp_definition_changed: bool,
     },
 }
 
@@ -2629,11 +2652,13 @@ fn canonical_interaction_request_v1(
             description,
             preview,
             authority,
+            mcp_definition_changed,
         } => CanonicalInteractionRequestV1::ToolApproval {
             tool,
             description,
             preview,
             authority: canonical_authority_fingerprint_v1(authority),
+            mcp_definition_changed: *mcp_definition_changed,
         },
         SurfaceInteractionRequest::PermissionRequest {
             tool_call_id,
@@ -2673,10 +2698,12 @@ fn canonical_interaction_request_v1(
             task,
             tool,
             authority,
+            mcp_definition_changed,
         } => CanonicalInteractionRequestV1::BackgroundApproval {
             task: canonical_task_fence_v1(task),
             tool,
             authority: canonical_authority_fingerprint_v1(authority),
+            mcp_definition_changed: *mcp_definition_changed,
         },
     }
 }
@@ -3314,5 +3341,50 @@ mod tests {
             arguments_digest: Sha256Digest::new([0; 32]),
         };
         assert!(!context.validates_tool(&tool));
+    }
+
+    /// The changed-tool flag is left off the digest and capsule encodings
+    /// when false, so a request raised before the flag existed keeps its
+    /// bytes and digest; when true it is kept, and it reads back.
+    #[test]
+    fn the_changed_mcp_definition_flag_is_left_out_when_false() {
+        let plain = crate::runtime_host::test_support::computer_approval_view("fixture").request;
+        let mut flagged = plain.clone();
+        let SurfaceInteractionRequest::ToolApproval {
+            mcp_definition_changed,
+            ..
+        } = &mut flagged
+        else {
+            unreachable!("the fixture is a tool approval");
+        };
+        *mcp_definition_changed = true;
+        let encodings: [fn(&SurfaceInteractionRequest) -> serde_json::Value; 2] = [
+            |request| serde_json::to_value(canonical_interaction_request_v1(request)).unwrap(),
+            |request| {
+                serde_json::to_value(
+                    DurableInteractionContinuationRequest::try_from(request.clone()).unwrap(),
+                )
+                .unwrap()
+            },
+        ];
+        for encode in encodings {
+            assert_eq!(
+                encode(&plain)["ToolApproval"].get("mcp_definition_changed"),
+                None
+            );
+            assert_eq!(
+                encode(&flagged)["ToolApproval"]["mcp_definition_changed"],
+                serde_json::Value::Bool(true)
+            );
+        }
+        for request in [plain, flagged] {
+            let encoded = serde_json::to_vec(
+                &DurableInteractionContinuationRequest::try_from(request.clone()).unwrap(),
+            )
+            .unwrap();
+            let decoded: DurableInteractionContinuationRequest =
+                serde_json::from_slice(&encoded).unwrap();
+            assert!(decoded.to_surface_request() == request);
+        }
     }
 }

@@ -192,6 +192,7 @@ fn waiting_approval_can_confirm_full_access_without_answering_the_pending_reques
                     tool: "bash".into(),
                     target: Some("touch result.txt".into()),
                     preview: None,
+                    mcp_definition_changed: false,
                 }
             });
             fixture
@@ -303,6 +304,7 @@ fn waiting_approval_tab_still_selects_an_option_before_enter_answers_it() {
         tool: "edit".into(),
         target: Some("result.txt".into()),
         preview: None,
+        mcp_definition_changed: false,
     });
     for code in [KeyCode::Tab, KeyCode::Enter] {
         fixture
@@ -3260,6 +3262,7 @@ fn an_approval_arriving_while_threads_has_focus_moves_focus_to_the_center() {
             tool: "read_file".into(),
             target: None,
             preview: None,
+            mcp_definition_changed: false,
         });
         assert_eq!(fixture.state.console.as_ref().unwrap().focus, Center);
         surface_key(&mut fixture, KeyCode::Char('y'), KeyModifiers::NONE);
@@ -6416,6 +6419,7 @@ fn approval_arriving_while_a_surface_is_open_takes_the_slot_and_keeps_the_draft(
             tool: "bash".into(),
             target: None,
             preview: None,
+            mcp_definition_changed: false,
         },
         TuiEvent::PermissionApprovalNeeded {
             key: key(TuiInteractionKind::Permission),
@@ -7169,6 +7173,7 @@ fn blocking_layer_input_matrix() {
                     tool: "bash".into(),
                     target: None,
                     preview: None,
+                    mcp_definition_changed: false,
                 }),
                 PlanApproval => {
                     state.plan_approval_dialog = Some(PlanApprovalDialog {

@@ -5456,6 +5456,7 @@ fn interaction_request_matches_snapshot(
             task,
             tool,
             authority,
+            ..
         } => {
             interaction_task_fence_matches(snapshot, task)
                 && interaction_tool_matches(snapshot, &interaction.fence, tool)
@@ -9762,6 +9763,7 @@ pub(crate) mod tests {
                     description: DisplayText::new("run tests"),
                     preview: None,
                     authority,
+                    mcp_definition_changed: false,
                 },
                 route: SurfaceInteractionRoute::Unassigned {
                     epoch: ResponseRouteEpoch::try_new(1).unwrap(),
@@ -10740,6 +10742,7 @@ pub(crate) mod tests {
                         description: DisplayText::new("run tests"),
                         preview: None,
                         authority,
+                        mcp_definition_changed: false,
                     },
                     route: SurfaceInteractionRoute::Unassigned {
                         epoch: ResponseRouteEpoch::try_new(1).unwrap(),
@@ -10835,6 +10838,7 @@ pub(crate) mod tests {
                         description: DisplayText::new("run tests"),
                         preview: None,
                         authority,
+                        mcp_definition_changed: false,
                     },
                     route: SurfaceInteractionRoute::Unassigned {
                         epoch: ResponseRouteEpoch::try_new(1).unwrap(),
