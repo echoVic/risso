@@ -44,6 +44,8 @@ pub(crate) struct RuntimeToolInvocationContext<'a, W: io::Write> {
     pub(crate) cwd: &'a Path,
     pub(crate) events: &'a mut EventFactory,
     pub(crate) sink: &'a mut EventSink<W>,
+    /// Who confirms a recurring task, or a memory change in a turn that read
+    /// external content, with the call as the model made it.
     pub(crate) schedule_approval: Option<(
         &'a tool_types::ToolRequest,
         &'a (dyn crate::runtime_approval::RuntimeApprovalHandler + Send + Sync),
@@ -220,12 +222,22 @@ impl<'a> RuntimeToolRouter<'a> {
             let thread = extension_stores
                 .map(|stores| stores.thread_store())
                 .unwrap_or(&self.runtime.thread_extensions);
+            let ask = |change: &crate::memory::agent_tools::Confirmation| {
+                confirm_memory_change(config, execution_request, schedule_approval, change)
+            };
+            let confirm = crate::memory::agent_tools::Confirm {
+                reads: parent_conversation
+                    .map(orca_core::conversation::Conversation::external_reads)
+                    .unwrap_or_default(),
+                ask: &ask,
+            };
             let result = crate::memory::agent_tools::execute(
                 execution_request,
                 cwd,
                 thread,
                 config.agent_memory,
                 main_conversation,
+                Some(confirm),
             );
             return Ok(RuntimeToolDispatchOutput::continue_model(result));
         }
@@ -776,6 +788,53 @@ where
         Ok(output) => tool_types::ToolResult::completed(request, output, false),
         Err(error) => tool_types::ToolResult::failed(request, error, None),
     }
+}
+
+/// Puts a memory change to the person: it is made only when they allow it.
+/// A deny rule for `memory_write` refuses it without asking, and no rule
+/// allows it without asking.
+fn confirm_memory_change(
+    config: &RunConfig,
+    request: &tool_types::ToolRequest,
+    approval: Option<(
+        &tool_types::ToolRequest,
+        &(dyn crate::runtime_approval::RuntimeApprovalHandler + Send + Sync),
+    )>,
+    change: &crate::memory::agent_tools::Confirmation,
+) -> Result<(), String> {
+    use crate::memory::agent_tools::{NO_ONE_TO_CONFIRM, NOT_CONFIRMED};
+    use orca_core::approval_types::{ActionKind, ApprovalDecision, ApprovalRequest};
+    let tool = tool_types::ToolName::MemoryWrite.as_str();
+    let approval_request = ApprovalRequest {
+        id: format!("approval-{}", request.id),
+        action: ActionKind::Read,
+        description: change.name.clone(),
+        tool: Some(tool.into()),
+        target: Some(change.name.clone()),
+        preview: Some(change.preview.clone()),
+    };
+    let resolution = crate::tool_execution::policy_for_tool_execution(config).resolve_for_tool(
+        &approval_request,
+        tool,
+        approval_request.target.as_deref(),
+    );
+    if resolution.decision == ApprovalDecision::Deny {
+        return Err(resolution.reason);
+    }
+    let (original, handler) = approval.ok_or(NO_ONE_TO_CONFIRM)?;
+    let answer = handler
+        .resolve_interactive(&approval_request, original)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotConnected {
+                NO_ONE_TO_CONFIRM.to_owned()
+            } else {
+                error.to_string()
+            }
+        })?;
+    if answer.decision != ApprovalDecision::Allow || answer.id != approval_request.id {
+        return Err(NOT_CONFIRMED.into());
+    }
+    Ok(())
 }
 
 const SCHEDULE_NO_RECIPIENT: &str =

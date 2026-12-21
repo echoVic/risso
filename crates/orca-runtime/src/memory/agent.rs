@@ -252,7 +252,11 @@ pub(super) fn refused_as_secret(text: &str) -> bool {
     matches!(validate(&base, &draft, false), Err(MemoryError::Secret))
 }
 
-fn validate(name: &str, draft: &EntryDraft, limit_body: bool) -> Result<(), MemoryError> {
+pub(super) fn validate(
+    name: &str,
+    draft: &EntryDraft,
+    limit_body: bool,
+) -> Result<(), MemoryError> {
     if !valid_name(name) {
         return Err(MemoryError::InvalidName);
     }

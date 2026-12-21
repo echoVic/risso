@@ -2146,6 +2146,7 @@ mod tests {
             &crate::extension::ExtensionData::new("memory-test"),
             true,
             true,
+            None,
         );
         assert!(
             written
