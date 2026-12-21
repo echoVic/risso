@@ -2,6 +2,7 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -107,20 +108,25 @@ fn read_request(stream: &TcpStream) -> io::Result<Value> {
     serde_json::from_slice(&body).map_err(io::Error::other)
 }
 
-struct ExecRun {
-    status: ExitStatus,
-    events: Vec<Value>,
-    stdout: String,
-    stderr: String,
-    requests: Vec<Value>,
+pub(crate) struct ExecRun {
+    pub(crate) status: ExitStatus,
+    pub(crate) events: Vec<Value>,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) requests: Vec<Value>,
 }
 
 fn exec_against(replies: Vec<(Value, &'static str)>) -> ExecRun {
-    let home = tempfile::tempdir().unwrap();
     let cwd = tempfile::tempdir().unwrap();
+    exec_in(cwd.path(), replies)
+}
+
+/// Runs `risso exec --mode full-auto` in `cwd` against scripted replies.
+pub(crate) fn exec_in(cwd: &Path, replies: Vec<(Value, &'static str)>) -> ExecRun {
+    let home = tempfile::tempdir().unwrap();
     let mut endpoint = ScriptedEndpoint::start(replies);
     let mut child = Command::new(env!("CARGO_BIN_EXE_risso"))
-        .current_dir(cwd.path())
+        .current_dir(cwd)
         .env("ORCA_HOME", home.path())
         .env_remove("RISSO_HOME")
         .env_remove("RISSO_INVOKED_AS")
@@ -191,7 +197,7 @@ fn exec_against(replies: Vec<(Value, &'static str)>) -> ExecRun {
     }
 }
 
-fn text_reply(content: &str) -> (Value, &'static str) {
+pub(crate) fn text_reply(content: &str) -> (Value, &'static str) {
     (json!({"content": content}), "stop")
 }
 
