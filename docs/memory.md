@@ -61,9 +61,25 @@ the agent to put spaces between keywords. One call returns at most 32 KiB.
 
 Only the main conversation of the terminal UI writes, with `memory_write`:
 create, update or delete one entry. Child agents, recurring-task runs,
-workflows, `exec` and ACP only read. The tool needs no approval in any mode,
-plan mode included, because it changes nothing in the workspace. Each
-successful write shows one row in the conversation, live and when the
+workflows, `exec` and ACP only read. The tool changes nothing in the
+workspace, so it needs no approval in any mode, plan mode included, unless
+the turn read text from outside the workspace: a `web_search` or `web_fetch`
+result, an MCP result, what computer use read from the screen, or the report
+of a child agent that read any of these. Then every create, update or delete
+asks you first, in every mode, `full-auto` included. The card names the
+latest source and shows the memory:
+
+```text
+This turn read external content (web_fetch https://example.com/notes). Confirm before it becomes a memory.
+```
+
+**Confirm** makes the change. **Refuse**, or Esc, tells the agent the change
+was not confirmed, and the turn goes on. There is no "always allow". A deny
+rule for `memory_write` still refuses without asking, and when nobody can be
+asked the change is not made. Each new turn starts unmarked, an alarm or wake
+turn included, and so does a turn continued after Risso restarts. Command
+output, such as `curl` in `bash`, and files in the workspace do not count.
+Each successful write shows one row in the conversation, live and when the
 conversation is reopened:
 
 ```text

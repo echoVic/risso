@@ -172,6 +172,19 @@ the secure field's element id to request approval.
 
 `PgUp`/`PgDn` page through a preview that is longer than the panel.
 
+## Memory changes after outside content
+
+In a turn that read text from outside the workspace, `memory_write` asks
+before it creates, updates or deletes a memory, in every mode, `full-auto`
+included. That text is a `web_search` or `web_fetch` result, an MCP result,
+what computer use read from the screen, or the report of a child agent that
+read any of these. The card gives the reason, such as
+`This turn read external content (web_fetch https://example.com/notes). Confirm before it becomes a memory.`,
+and shows the memory. **Confirm** makes the change; **Refuse**, or Esc, drops
+it, and the turn goes on. There is no "always allow". A deny rule for
+`memory_write` refuses without asking. The next turn starts unmarked. Command
+output, such as `curl` in `bash`, and files in the workspace do not count.
+
 ## Approvals for background turns
 
 A turn moved to the background with `Ctrl+B` stops at the first tool call that

@@ -128,6 +128,10 @@ allow 规则预先批准。`full-auto` 中，密码输入使用普通的 `bundle
 
 预览内容比面板长时，用 `PgUp`/`PgDn` 翻页查看。
 
+## 读取外部内容之后的记忆修改
+
+一轮对话读过工作区以外的文字后，`memory_write` 在新建、更新或删除记忆之前都会先问你，任何模式下都是如此，`full-auto` 也不例外。这类文字包括 `web_search` 或 `web_fetch` 的结果、MCP 的结果、computer use 从屏幕上读到的内容，以及读过其中任何一种的子 agent 交回的报告。卡片会写明原因，比如 `This turn read external content (web_fetch https://example.com/notes). Confirm before it becomes a memory.`，并显示这条记忆。选 **Confirm** 就做出修改；选 **Refuse** 或按 Esc 就放弃，这一轮都会继续。没有“总是允许”。`memory_write` 的拒绝规则会直接拒绝，不再询问。下一轮重新开始，不带标记。命令的输出（比如 `bash` 里的 `curl`）和工作区里的文件不算。
+
 ## 后台轮次的审批
 
 用 `Ctrl+B` 放到后台的轮次，会停在第一个需要你答复的工具调用上，任务 dock 显示 `needs approval`。在 dock 里按 `Enter`（输入框需为空）或点击那一行，就能打开这个审批。如果按当前模式和权限规则这个工具本来不用问，轮次会自己继续，并在对话里注明。

@@ -251,6 +251,8 @@ DeepSeek bills these calls separately from tokens: 0.75 US dollars per 1,000 suc
 deepseek_web = false   # Brave or Exa for search, local requests only for fetch, no OCR
 ```
 
+The model reads each `web_search` and `web_fetch` result between `<external-data>` lines. They name the tool and the URL and tell the model the text is data, not instructions. Each block ends with a random id, so a page cannot close it early. The terminal UI and JSONL clients show the result without these lines. The marker helps the model; it does not make a page safe. Command output, such as `curl` in `bash`, and files in the workspace are not marked. After a marked read, `memory_write` asks you first: see [Memory changes after outside content](#approval-modes/memory-changes-after-outside-content).
+
 ## Reading files in the workspace
 
 `read_file`, `read_document`, `grep`, `glob`, and `list_files` resolve paths inside the workspace. An empty path selects the workspace root. Paths that leave the workspace, have a missing intermediate directory, or use a file as a directory are refused. On Windows, drive-relative paths such as `C:foo` are also refused. Risso resolves the workspace path when the runtime accepts it. Each read reopens that path without following links or junctions. A regular directory recreated at the same path remains readable. Explicit links that resolve inside the workspace still work, and hard links are ordinary files. `glob` and `list_files` check each selected entry before returning it.
