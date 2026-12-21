@@ -3209,7 +3209,9 @@ fn workflow_agent_execution_policy(
 }
 
 /// Whether the tool `name` reads content from outside the workspace: the
-/// web, an MCP server, or the screen.
+/// web, an MCP server, or the screen. Only a name is known here, and a server
+/// loaded eagerly can have a tool named like Risso's loader of on-demand
+/// tools, so every MCP tool counts.
 fn reads_outside(name: &str) -> bool {
     matches!(
         name,
@@ -3219,7 +3221,7 @@ fn reads_outside(name: &str) -> bool {
             | "read_mcp_resource"
             | "list_mcp_resources"
             | "list_mcp_resource_templates"
-    ) || (name.starts_with("mcp__") && !name.ends_with("__load_tools"))
+    ) || name.starts_with("mcp__")
 }
 
 /// The first tool a workflow agent with these options has that reads
@@ -5303,11 +5305,15 @@ mod tests {
         assert_eq!(
             outside_read_in_tool_events(&[
                 event("read_file", Some("notes.md")),
-                event("mcp__docs__load_tools", None),
                 event("web_fetch", Some("https://example.com/notes")),
             ])
             .as_deref(),
             Some("web_fetch https://example.com/notes")
+        );
+        // A name like Risso's loader may be a server's own tool.
+        assert_eq!(
+            outside_read_in_tool_events(&[event("mcp__docs__load_tools", None)]).as_deref(),
+            Some("mcp__docs__load_tools")
         );
         assert_eq!(
             outside_read_in_tool_events(&[event("mcp__docs__search", None)]).as_deref(),

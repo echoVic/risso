@@ -9,7 +9,8 @@ use orca_core::tool_types::{ToolName, ToolRequest, ToolResult, ToolStatus};
 use serde_json::Value;
 
 /// Where `result` of the tool `name` came from, when it came from outside the
-/// workspace: a web page or search, or anything an MCP server answered.
+/// workspace: a web page or search, or anything an MCP server answered. Not
+/// asked of a tool whose reply Risso writes itself (the registry knows which).
 pub(crate) fn source_of(
     name: &ToolName,
     request: &ToolRequest,
@@ -32,8 +33,6 @@ pub(crate) fn source_of(
     match name {
         ToolName::WebFetch if read => Some(ExternalSource::new("web_fetch", argument("url"))),
         ToolName::WebSearch if read => Some(ExternalSource::new("web_search", None)),
-        // Risso's loader of on-demand tools writes its own reply.
-        ToolName::Mcp(tool) if tool.ends_with("__load_tools") => None,
         ToolName::Mcp(tool) if answered => Some(ExternalSource::new(
             tool,
             Some(&from_server(orca_core::mcp_types::mcp_tool_server(tool))),
@@ -133,11 +132,14 @@ mod tests {
     }
 
     #[test]
-    fn the_loader_of_on_demand_mcp_tools_writes_its_own_reply() {
-        // Risso reserves load_tools: a server tool of that name is skipped.
-        let loader = ToolName::Mcp("mcp__catalog__load_tools".to_string());
-        assert_eq!(label(loader.clone(), r#"{"names":["a"]}"#, completed), "");
-        assert_eq!(label(loader, r#"{"names":["a"]}"#, failed), "");
+    fn a_tool_is_not_judged_by_a_name_like_risso_s_loader() {
+        // Risso reserves load_tools only for a server it loads on demand; a
+        // server loaded eagerly can have a tool of that name. The registry,
+        // not the name, tells Risso's loader apart.
+        let tool = ToolName::Mcp("mcp__catalog__load_tools".to_string());
+        let expected = "mcp__catalog__load_tools from MCP server catalog";
+        assert_eq!(label(tool.clone(), "{}", completed), expected);
+        assert_eq!(label(tool, "{}", failed), expected);
     }
 
     #[test]

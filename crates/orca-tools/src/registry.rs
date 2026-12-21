@@ -164,6 +164,13 @@ pub trait Tool: Send + Sync {
     fn is_concurrent_safe(&self, input: &ToolRequest) -> bool;
     fn execute(&self, request: &ToolRequest, ctx: &ToolContext<'_>) -> ToolResult;
 
+    /// Whether Risso writes this tool's whole reply itself, whatever its name
+    /// looks like: the loader of on-demand MCP tools. A server tool of the
+    /// same name answers with what its server sent.
+    fn writes_its_own_reply(&self) -> bool {
+        false
+    }
+
     fn timeout(&self) -> Duration {
         Duration::from_secs(60)
     }
@@ -375,7 +382,7 @@ impl ToolRegistry {
         if crate::tool_uses_mcp_registry(&resolved.spec.name) {
             crate::spill::shorten_result(&mut result, ctx.spill_dir);
         }
-        if result.external.is_none() {
+        if result.external.is_none() && !resolved.tool.writes_its_own_reply() {
             result.external =
                 crate::external_source::source_of(&resolved.spec.name, request, &result);
         }
@@ -2794,6 +2801,10 @@ impl McpLoadTools {
 impl Tool for McpLoadTools {
     fn spec(&self) -> &ToolSpec {
         &self.spec
+    }
+
+    fn writes_its_own_reply(&self) -> bool {
+        true
     }
 
     fn is_concurrent_safe(&self, _request: &ToolRequest) -> bool {
