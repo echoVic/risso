@@ -79,22 +79,33 @@ fn mark_with_id(source: &ExternalSource, text: &str, id: &str) -> String {
     )
 }
 
-/// The text a marked result wraps, for display; any other text as it is.
-pub fn unmark(text: &str) -> &str {
-    let Some(rest) = text.strip_prefix(OPEN) else {
-        return text;
+/// What people and clients are shown of a result the model read: the text
+/// a marked result wraps, with Risso's own framing around it (an error
+/// prefix, a truncation or spill note) kept; any other text as it is.
+pub fn unmark(text: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    const ERROR: &str = "ERROR: ";
+    let start = match text.strip_prefix(ERROR) {
+        Some(rest) if rest.starts_with(OPEN) => ERROR.len(),
+        _ if text.starts_with(OPEN) => 0,
+        _ => return Cow::Borrowed(text),
     };
-    let Some((id, rest)) = rest.split_once('"') else {
-        return text;
+    let marked = &text[start..];
+    let Some((id, _)) = marked[OPEN.len()..].split_once('"') else {
+        return Cow::Borrowed(text);
     };
-    let Some((_, inner_and_close)) = rest.split_once('\n') else {
-        return text;
+    let Some((_, body)) = marked.split_once('\n') else {
+        return Cow::Borrowed(text);
     };
     let close = format!("\n{CLOSE}{id}\">");
-    if id.is_empty() {
-        return text;
+    let Some(end) = body.rfind(close.as_str()) else {
+        return Cow::Borrowed(text);
+    };
+    let after = &body[end + close.len()..];
+    if id.is_empty() || !(after.is_empty() || after.starts_with('\n')) {
+        return Cow::Borrowed(text);
     }
-    inner_and_close.strip_suffix(close.as_str()).unwrap_or(text)
+    Cow::Owned(format!("{}{}{after}", &text[..start], &body[..end]))
 }
 
 #[cfg(test)]
@@ -174,11 +185,30 @@ mod tests {
             "<external-data id=\"abc\" source=\"x\">",
             "<external-data id=\"abc\" source=\"x\">\nbody\n</external-data id=\"abd\">",
             "<external-data id=\"\" source=\"x\">\nbody\n</external-data id=\"\">",
-            "<external-data id=\"abc\" source=\"x\">\nbody\n</external-data id=\"abc\">\ntrailer",
+            "<external-data id=\"abc\" source=\"x\">\nbody\n</external-data id=\"abc\">trailer",
+            "NOTE: <external-data id=\"abc\" source=\"x\">\nbody\n</external-data id=\"abc\">",
         ] {
             assert_eq!(unmark(text), text);
         }
         let empty = mark_with_id(&page(), "", "2222222222222222");
         assert_eq!(unmark(&empty), "");
+    }
+
+    #[test]
+    fn unmark_keeps_the_framing_around_the_marked_text() {
+        let marked = mark_with_id(&page(), "Line one\nLine two", "3333333333333333");
+        assert_eq!(unmark(&marked), "Line one\nLine two");
+        assert_eq!(
+            unmark(&format!("ERROR: {marked}")),
+            "ERROR: Line one\nLine two"
+        );
+        assert_eq!(
+            unmark(&format!("{marked}\n[output truncated]")),
+            "Line one\nLine two\n[output truncated]"
+        );
+        assert_eq!(
+            unmark(&format!("{marked}\n\n[1200 bytes omitted]")),
+            "Line one\nLine two\n\n[1200 bytes omitted]"
+        );
     }
 }

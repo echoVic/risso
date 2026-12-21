@@ -3241,10 +3241,13 @@ fn surface_history_messages(
                     .map_err(|error| RuntimeHostError::ThreadStartFailed {
                         message: format!("invalid persisted tool call id: {error:?}"),
                     })?;
+                // The model reads external text marked as data; people see it as it came.
                 Ok(crate::runtime_surface::SurfaceHistoryMessage::Tool {
                     role: crate::runtime_surface::SurfaceHistoryToolRole::Tool,
                     tool_call_id: id,
-                    content: crate::runtime_surface::DisplayText::new(content.clone()),
+                    content: crate::runtime_surface::DisplayText::new(
+                        orca_core::external_content::unmark(content).into_owned(),
+                    ),
                 })
             }
         })

@@ -585,7 +585,10 @@ mod tests {
             ToolResult::completed(&request, "Page".into(), true).with_external(source.clone());
         let text = marked(&cut);
         let (block, framing) = text.rsplit_once('\n').unwrap();
-        assert_eq!((unmark(block), framing), ("Page", "[output truncated]"));
+        assert_eq!(
+            (unmark(block).as_ref(), framing),
+            ("Page", "[output truncated]")
+        );
 
         let path = std::env::temp_dir().join("spill").join("page.txt");
         let notice =
