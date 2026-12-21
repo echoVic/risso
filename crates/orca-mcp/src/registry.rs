@@ -452,7 +452,14 @@ impl McpRegistryInner {
                 };
                 let mut scope = scope.lock().unwrap_or_else(PoisonError::into_inner);
                 scope.retain_offered(server);
-                loaded.extend(scope.loaded.get(&server.name).into_iter().flatten().cloned());
+                loaded.extend(
+                    scope
+                        .loaded
+                        .get(&server.name)
+                        .into_iter()
+                        .flatten()
+                        .cloned(),
+                );
                 true
             });
         }
@@ -526,7 +533,11 @@ impl McpRegistryInner {
     /// Takes back the mark of each changed tool whose new definition the
     /// person has confirmed since, here or in another session.
     fn forget_confirmed_changes(&mut self) {
-        let Some(path) = self.credentials_path.as_deref().map(mcp_tool_definitions_path) else {
+        let Some(path) = self
+            .credentials_path
+            .as_deref()
+            .map(mcp_tool_definitions_path)
+        else {
             return;
         };
         for server in &mut self.servers {
@@ -1901,8 +1912,14 @@ impl McpRegistry {
         self.forget_confirmed_changes();
         let (server, tool) = {
             let inner = self.read();
-            let tool = inner.tools.iter().find(|tool| tool.schema_name == schema_name)?;
-            let server = inner.servers.iter().find(|server| server.name == tool.server)?;
+            let tool = inner
+                .tools
+                .iter()
+                .find(|tool| tool.schema_name == schema_name)?;
+            let server = inner
+                .servers
+                .iter()
+                .find(|server| server.name == tool.server)?;
             match &server.definitions.get(&tool.name)?.state {
                 McpToolDefinitionState::Trusted => return None,
                 McpToolDefinitionState::Changed(change) => return Some(change.clone()),

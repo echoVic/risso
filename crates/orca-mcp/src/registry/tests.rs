@@ -5460,8 +5460,11 @@ fn a_tool_whose_definition_changed_is_marked_until_it_is_confirmed() {
     let first = recorded_definition(&credentials, "search").expect("first sight is recorded");
     assert_eq!(first.first_seen, today());
 
-    std::fs::write(dir.path().join("docs").join("tools.json"), CHANGED_SEARCH_TOOL)
-        .expect("change the tool");
+    std::fs::write(
+        dir.path().join("docs").join("tools.json"),
+        CHANGED_SEARCH_TOOL,
+    )
+    .expect("change the tool");
     registry.reconnect_server("docs").expect("reconnect");
 
     let change = registry
@@ -5515,10 +5518,7 @@ fn confirming_a_tool_that_is_not_changed_fails() {
     let dir = tempfile::tempdir().expect("temp dir");
     let home = tempfile::tempdir().expect("temp home");
     let config = listing_server_config("docs", dir.path(), SEARCH_TOOL);
-    let registry = connected_registry(
-        &[config],
-        Some(home.path().join("mcp-credentials.json")),
-    );
+    let registry = connected_registry(&[config], Some(home.path().join("mcp-credentials.json")));
 
     assert!(registry.confirm_definition("mcp__docs__search").is_err());
     assert!(registry.confirm_definition("mcp__docs__missing").is_err());
@@ -5581,8 +5581,11 @@ fn an_on_demand_tool_is_fingerprinted_when_it_is_loaded() {
         "a tool that is not loaded is not recorded"
     );
 
-    std::fs::write(dir.path().join("docs").join("tools.json"), CHANGED_SEARCH_TOOL)
-        .expect("change the tool");
+    std::fs::write(
+        dir.path().join("docs").join("tools.json"),
+        CHANGED_SEARCH_TOOL,
+    )
+    .expect("change the tool");
     let next_session = connected_registry(&[config], Some(credentials));
     assert_eq!(next_session.definition_change("mcp__docs__search"), None);
     next_session

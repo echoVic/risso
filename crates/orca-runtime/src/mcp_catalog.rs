@@ -671,7 +671,11 @@ mod tests {
 
         registry.confirm_definition("mcp__docs__search").unwrap();
         let next = next_mcp_catalog(&registry, &catalog).expect("confirming changes the catalog");
-        assert!(next.tools.iter().all(|tool| tool.definition_change.is_none()));
+        assert!(
+            next.tools
+                .iter()
+                .all(|tool| tool.definition_change.is_none())
+        );
     }
 
     #[test]
