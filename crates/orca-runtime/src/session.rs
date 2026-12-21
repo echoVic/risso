@@ -1215,8 +1215,8 @@ impl InteractiveSession {
         let compaction = orca_provider::context::compact_with_summary_settled(
             config.provider,
             &candidate,
-            &orca_provider::context::ContextConfig::for_model_with_runtime(
-                provider_config.model.as_deref(),
+            &orca_provider::context::ContextConfig::for_selection(
+                &config.model,
                 &config.model_runtime,
                 config.reasoning_effort,
             ),

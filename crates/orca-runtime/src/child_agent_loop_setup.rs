@@ -179,9 +179,8 @@ fn build_child_agent_loop_setup(
     crate::mcp_startup::refresh_request_instructions(&mut conversation, &mcp_registry);
     provider_config.model = Some(orca_core::model::FLASH_MODEL.to_string());
 
-    let budget_model = config.model.as_option();
-    let context_config = ContextConfig::for_model_with_runtime(
-        budget_model.as_deref(),
+    let context_config = ContextConfig::for_selection(
+        &config.model,
         &config.model_runtime,
         config.reasoning_effort,
     );

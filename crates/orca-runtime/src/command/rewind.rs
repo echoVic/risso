@@ -484,8 +484,8 @@ fn execute_summarize(
         return Ok(report);
     }
     let config = summary_run_config(transcript)?;
-    let context_config = orca_provider::context::ContextConfig::for_model_with_runtime(
-        config.model.as_option().as_deref(),
+    let context_config = orca_provider::context::ContextConfig::for_selection(
+        &config.model,
         &config.model_runtime,
         config.reasoning_effort,
     );

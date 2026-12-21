@@ -75,6 +75,23 @@ output = 1.5
 
 缓存命中的输入 token 数取自端点返回的用量。有 DeepSeek 的 `prompt_cache_hit_tokens` 时用它，否则用 `prompt_tokens_details.cached_tokens`，vLLM、API 网关等 OpenAI 兼容端点会返回这个字段。两者都没有时，Risso 把所有输入 token 都算作缓存未命中。
 
+## 按模型设置上下文窗口
+
+Risso 默认模型的上下文窗口能容纳 1,000,000 个 token。模型的窗口更小时，在该模型的表里设置它，Risso 就会在端点拒绝请求之前压缩对话：
+
+```toml
+[model_runtime]
+context_window = 1000000    # 没有单独设置的模型都用这个值
+
+[models."my-model"]
+context_window = 128000     # 模型上下文窗口能容纳的 token 数
+max_output_tokens = 32000   # 每个请求为回复预留的 token 数
+```
+
+对请求发往的模型，Risso 先取该模型 `[models."<名称>"]` 表里的 `context_window` 和 `max_output_tokens`，没有时取 `[model_runtime]` 里的，再没有时用内置默认值：窗口 1,000,000 个 token，回复预留量由推理强度决定，最多占窗口的 15%。`auto` 实际使用 `deepseek-flash`，所以用该模型的表。用 `/model` 切换模型后，这两个值随之改变；在其他模型上运行的子代理使用该模型的值。`[model_runtime]` 里的 `auto_compact_token_limit` 和 `soft_compact_token_limit` 对所有模型生效。
+
+`context_window` 至少为 32768，`max_output_tokens` 须在 16384 到 384000 之间。取其他值时，Risso 会跳过该配置文件并给出警告，和处理其他读不了的值一样。与价格不同，受信任项目的 `.risso/config.toml` 可以设置这两个值。
+
 ## Computer use（macOS）
 
 在 macOS 14 及以上，交互式 TUI 的主会话可以操作其他应用。唯一的配置项写在

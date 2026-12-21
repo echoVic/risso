@@ -662,6 +662,59 @@ fn run_child_agent_provider_turn_returns_child_failure_for_model_hook_errors() {
 }
 
 #[test]
+fn a_child_agent_on_another_model_uses_that_models_context_window() {
+    const SMALL_MODEL: &str = "vendor/small-model";
+    let mut runtime_config = config(Some(FLASH_MODEL));
+    runtime_config.model = ModelSelection::parse_with_models(
+        Some(FLASH_MODEL.to_string()),
+        std::collections::BTreeMap::from([(
+            SMALL_MODEL.to_string(),
+            orca_core::model::ModelDefinition {
+                context_window: Some(128_000),
+                ..orca_core::model::ModelDefinition::default()
+            },
+        )]),
+    )
+    .expect("selection");
+    runtime_config.model_runtime.context_window = Some(400_000);
+    let window_for = |model: Option<&str>| {
+        let request = ChildAgentRequest::new(
+            "inspect repo".to_string(),
+            SubagentType::General,
+            model.map(str::to_string),
+            1,
+            false,
+        );
+        let mut window = None;
+        let (result, _) =
+            run_child_agent_with_executor(&runtime_config, &request, |child_config, request, _| {
+                let setup = prepare_child_agent_loop(
+                    child_config,
+                    request,
+                    std::env::temp_dir().as_path(),
+                    &ProjectInstructions::default(),
+                    &MemoryBlock::default(),
+                );
+                window = Some(setup.context_config.max_tokens);
+                Ok(ChildAgentResult {
+                    status: RunStatus::Success,
+                    final_message: None,
+                    error: None,
+                    budget_usage: None,
+                })
+            });
+        assert_eq!(result.status, RunStatus::Success);
+        window.expect("the executor ran")
+    };
+
+    assert_eq!(window_for(Some(SMALL_MODEL)), 128_000);
+    // A child on the parent's model, or on one without its own window,
+    // takes the global window.
+    assert_eq!(window_for(None), 400_000);
+    assert_eq!(window_for(Some(PRO_MODEL)), 400_000);
+}
+
+#[test]
 fn compact_child_agent_conversation_uses_runtime_compaction_step() {
     let request = ChildAgentRequest::new(
         "inspect repo".to_string(),
