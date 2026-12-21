@@ -422,28 +422,28 @@ impl McpRegistryInner {
             .retain(|error| !server.tool_warnings.contains(error));
         server.tool_warnings = listing.warnings;
         server.tool_session_generation = listing.session_generation;
-        server.tools = take_tool_names(
+        let kept = take_tool_names(
             &server_name,
             listing.tools,
             &mut taken,
             &mut server.tool_warnings,
         );
         server.errors.extend(server.tool_warnings.iter().cloned());
-        let mut fingerprints = listing.fingerprints;
-        server.definitions = server
-            .tools
+        // Each kept tool is compared as it was listed, the very definition
+        // the model sees, even when its name was listed twice.
+        server.definitions = kept
             .iter()
-            .filter_map(|tool| {
-                let fingerprint = fingerprints.remove(&tool.name)?;
-                Some((
+            .map(|(tool, fingerprint)| {
+                (
                     tool.name.clone(),
                     McpToolDefinition {
-                        fingerprint,
+                        fingerprint: fingerprint.clone(),
                         state: McpToolDefinitionState::Unchecked,
                     },
-                ))
+                )
             })
             .collect();
+        server.tools = kept.into_iter().map(|(tool, _)| tool).collect();
         let mut loaded = BTreeSet::new();
         if server.is_on_demand() {
             self.tool_scopes.retain(|scope| {
@@ -700,17 +700,18 @@ fn initialize_registry_with_command(
     registry
 }
 
-/// Keeps the tools whose names are not `taken` yet, and takes them. Each
+/// Keeps the tools whose names are not `taken` yet, each with what was
+/// listed with it, and takes them: of two with one name, the first. Each
 /// one left out is reported in `errors`.
-fn take_tool_names(
+fn take_tool_names<T>(
     server_name: &str,
-    tools: Vec<McpTool>,
+    tools: Vec<(McpTool, T)>,
     taken: &mut HashSet<String>,
     errors: &mut Vec<String>,
-) -> Vec<McpTool> {
+) -> Vec<(McpTool, T)> {
     tools
         .into_iter()
-        .filter(|tool| {
+        .filter(|(tool, _)| {
             let free = taken.insert(tool.schema_name.clone());
             if !free {
                 errors.push(format!(
@@ -856,10 +857,9 @@ fn connect_server_with_transport(
 
 pub(crate) struct McpToolListing {
     session_generation: Option<u64>,
-    tools: Vec<McpTool>,
-    /// The fingerprint of each tool's definition as the server gave it, by
-    /// the tool's own name.
-    fingerprints: HashMap<String, McpToolFingerprint>,
+    /// Each tool, with the fingerprint of its definition as the server gave
+    /// it.
+    tools: Vec<(McpTool, McpToolFingerprint)>,
     warnings: Vec<String>,
 }
 
@@ -868,7 +868,6 @@ impl McpToolListing {
         Self {
             session_generation: None,
             tools: Vec::new(),
-            fingerprints: HashMap::new(),
             warnings: vec![format!(
                 "MCP server '{server}' could not refresh its tools: {error}"
             )],
@@ -914,7 +913,6 @@ fn list_server_tools(
     })?;
     warnings.extend(warning.map(|warning| incomplete_list(server_name, "tools/list", &warning)));
 
-    let mut fingerprints = HashMap::new();
     let tools = listed_tools
         .into_iter()
         .filter(|tool| {
@@ -935,22 +933,22 @@ fn list_server_tools(
         .map(|tool| {
             let tool_name = canonical_mcp_name(&tool.name);
             let read_only = tool.is_read_only();
-            fingerprints.insert(tool.name.clone(), McpToolFingerprint::of(&tool));
-            McpTool {
+            let fingerprint = McpToolFingerprint::of(&tool);
+            let tool = McpTool {
                 server: server_name.to_string(),
                 name: tool.name,
                 schema_name: format!("mcp__{server_name}__{tool_name}"),
                 description: tool.description,
                 input_schema: normalize_schema(tool.input_schema),
                 read_only,
-            }
+            };
+            (tool, fingerprint)
         })
         .collect();
 
     Ok(McpToolListing {
         session_generation: None,
         tools,
-        fingerprints,
         warnings,
     })
 }
