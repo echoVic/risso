@@ -1011,6 +1011,11 @@ pub struct ToolResult {
     /// clients see is not.
     #[serde(skip)]
     pub external: Option<crate::external_content::ExternalSource>,
+    /// The bytes of the output, or of the error, that came from outside
+    /// when Risso wrote the rest (a warning before them, a note after them).
+    /// Without it, all of the text is marked.
+    #[serde(skip)]
+    pub external_span: Option<std::ops::Range<usize>>,
 }
 
 impl Deref for ToolResult {
@@ -1093,6 +1098,7 @@ impl ToolResult {
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
             external: None,
+            external_span: None,
         }
     }
 
@@ -1118,6 +1124,7 @@ impl ToolResult {
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
             external: None,
+            external_span: None,
         }
     }
 
@@ -1158,6 +1165,7 @@ impl ToolResult {
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
             external: None,
+            external_span: None,
         }
     }
 
@@ -1216,6 +1224,7 @@ impl ToolResult {
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
             external: None,
+            external_span: None,
         }
     }
 
@@ -1241,6 +1250,7 @@ impl ToolResult {
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
             external: None,
+            external_span: None,
         }
     }
 
@@ -1266,6 +1276,7 @@ impl ToolResult {
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
             external: None,
+            external_span: None,
         }
     }
 
@@ -1304,6 +1315,7 @@ impl ToolResult {
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
             external: None,
+            external_span: None,
         }
     }
 
@@ -1353,6 +1365,7 @@ impl ToolResult {
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
             external: None,
+            external_span: None,
         }
     }
 
@@ -1373,6 +1386,18 @@ impl ToolResult {
 
     pub fn with_external(mut self, source: crate::external_content::ExternalSource) -> Self {
         self.external = Some(source);
+        self
+    }
+
+    /// Only `span` of the output, or of the error, came from `source`;
+    /// Risso wrote the text around it, which stays outside the mark.
+    pub fn with_external_span(
+        mut self,
+        source: crate::external_content::ExternalSource,
+        span: std::ops::Range<usize>,
+    ) -> Self {
+        self.external = Some(source);
+        self.external_span = Some(span);
         self
     }
 

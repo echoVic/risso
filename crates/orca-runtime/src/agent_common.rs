@@ -472,7 +472,28 @@ pub fn format_tool_result_for_model(result: &ToolResult) -> String {
     // (the error prefix, the truncation and spill notes) stays outside the
     // marker, so the model can tell the two apart.
     let mark = |text: &str| match &result.external {
-        Some(source) => orca_core::external_content::mark(source, text),
+        Some(source) => {
+            // Only the span came from outside, when Risso wrote the rest; a
+            // span the text no longer holds marks all of it.
+            let span = result
+                .external_span
+                .clone()
+                .map(|span| span.start..span.end.min(text.len()))
+                .filter(|span| {
+                    span.start <= span.end
+                        && text.is_char_boundary(span.start)
+                        && text.is_char_boundary(span.end)
+                });
+            match span {
+                Some(span) => format!(
+                    "{}{}{}",
+                    &text[..span.start],
+                    orca_core::external_content::mark(source, &text[span.clone()]),
+                    &text[span.end..]
+                ),
+                None => orca_core::external_content::mark(source, text),
+            }
+        }
         None => text.to_owned(),
     };
     match (&result.output, &result.error) {
@@ -510,6 +531,41 @@ mod tests {
     use super::*;
     use orca_core::goal_types::{ThreadGoal, ThreadGoalStatus};
     use orca_core::tool_types::{ToolName, ToolRequest};
+
+    #[test]
+    fn only_the_span_from_outside_is_marked() {
+        use orca_core::external_content::{ExternalSource, unmark};
+        let request = ToolRequest {
+            id: "screen".into(),
+            name: ToolName::Computer,
+            action: ActionKind::Computer,
+            target: None,
+            raw_arguments: None,
+        };
+        let source = ExternalSource::new("computer", Some("Code"));
+        let mut failed = ToolResult::failed(&request, "warning: risky\nApp list", None)
+            .with_external_span(source.clone(), 15..23);
+        failed.append_error_note("Stop using this app.");
+        let read = format_tool_result_for_model(&failed);
+        assert!(
+            read.starts_with("ERROR: warning: risky\n<external-data id=\"")
+                && read.contains("\">\nApp list\n</external-data id=\"")
+                && read.ends_with("\">\nStop using this app."),
+            "{read}"
+        );
+        assert_eq!(
+            unmark(&read),
+            "ERROR: warning: risky\nApp list\nStop using this app."
+        );
+        // A span the text does not hold marks all of it.
+        let odd = ToolResult::completed(&request, "short".into(), false)
+            .with_external_span(source, 9..30);
+        assert!(
+            format_tool_result_for_model(&odd).starts_with("<external-data id=\""),
+            "{}",
+            format_tool_result_for_model(&odd)
+        );
+    }
 
     #[test]
     fn spill_like_tool_text_keeps_the_truncation_notice() {
