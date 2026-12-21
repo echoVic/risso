@@ -821,16 +821,24 @@ fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> usize {
     index
 }
 
+/// Whether this host's volumes usually ignore case, so `RM` runs `rm`.
+const CASE_INSENSITIVE_HOST: bool = cfg!(windows) || cfg!(target_os = "macos");
+
 /// The program a command runs: its file name, lowercased without a Windows
-/// executable suffix outside sh, where names are case-sensitive.
+/// executable suffix. Only sh on a host whose volumes keep case (Unix other
+/// than macOS) keeps the name as written.
 fn program_name(text: &str, dialect: ShellDialect) -> String {
+    program_name_on_host(text, dialect, CASE_INSENSITIVE_HOST)
+}
+
+fn program_name_on_host(text: &str, dialect: ShellDialect, case_insensitive: bool) -> String {
     let name = text
         .rsplit(|character| {
             character == '/' || (dialect != ShellDialect::Posix && character == '\\')
         })
         .next()
         .unwrap_or(text);
-    let name = if dialect == ShellDialect::Posix && !cfg!(windows) {
+    let name = if dialect == ShellDialect::Posix && !case_insensitive {
         name.to_string()
     } else {
         name.to_ascii_lowercase()
@@ -1568,5 +1576,21 @@ mod tests {
             irreversible.denial(),
             "Denied: git push --force rewrites the remote branch, and nobody is here to confirm it. Do not retry it; push without --force, or tell the person what needs a force push."
         );
+    }
+
+    #[test]
+    fn program_names_ignore_case_where_the_filesystem_does() {
+        use super::program_name_on_host;
+        use ShellDialect::{Cmd, Posix, PowerShell};
+        // macOS and Windows volumes ignore case: `RM` runs rm.
+        assert_eq!(program_name_on_host("RM", Posix, true), "rm");
+        assert_eq!(program_name_on_host("/bin/GIT", Posix, true), "git");
+        assert_eq!(
+            program_name_on_host("Remove-Item", PowerShell, false),
+            "remove-item"
+        );
+        assert_eq!(program_name_on_host("RD.EXE", Cmd, false), "rd");
+        // Other Unix volumes keep case: `RM` is another program.
+        assert_eq!(program_name_on_host("RM", Posix, false), "RM");
     }
 }
