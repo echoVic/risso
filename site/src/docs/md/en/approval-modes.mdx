@@ -177,8 +177,11 @@ the secure field's element id to request approval.
 In a turn that read text from outside the workspace, `memory_write` asks
 before it creates, updates or deletes a memory, in every mode, `full-auto`
 included. That text is a `web_search` or `web_fetch` result, an MCP result,
-what computer use read from the screen, or the report of a child agent that
-read any of these. The card gives the reason, such as
+what computer use read from the screen, or what a child agent or a workflow
+reports when one of its agents read any of these. A resumed workflow that
+reuses an agent's earlier answer counts what that agent read when it ran, or,
+when Risso has no record of that, whether the agent could search the web or
+start a child agent. The card gives the reason, such as
 `This turn read external content (web_fetch https://example.com/notes). Confirm before it becomes a memory.`,
 and shows the memory. **Confirm** makes the change; **Refuse**, or Esc, drops
 it, and the turn goes on. There is no "always allow". A deny rule for

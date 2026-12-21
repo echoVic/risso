@@ -64,10 +64,14 @@ create, update or delete one entry. Child agents, recurring-task runs,
 workflows, `exec` and ACP only read. The tool changes nothing in the
 workspace, so it needs no approval in any mode, plan mode included, unless
 the turn read text from outside the workspace: a `web_search` or `web_fetch`
-result, an MCP result, what computer use read from the screen, or the report
-of a child agent that read any of these. Then every create, update or delete
-asks you first, in every mode, `full-auto` included. The card names the
-latest source and shows the memory:
+result, an MCP result, what computer use read from the screen, or what a
+child agent or a workflow reports when it, or an agent below it, read any of
+these. A resumed workflow that reuses an agent's earlier answer counts what
+that agent read when it ran; when Risso has no record of that, the answer
+counts whenever the agent could search the web or start a child agent, as a
+workflow agent can unless its team's `allowed_tools` leave both out. Then
+every create, update or delete asks you first, in every mode, `full-auto`
+included. The card names the latest source and shows the memory:
 
 ```text
 This turn read external content (web_fetch https://example.com/notes). Confirm before it becomes a memory.
