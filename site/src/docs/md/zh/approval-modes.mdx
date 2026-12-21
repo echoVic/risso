@@ -135,7 +135,7 @@ allow 规则预先批准。`full-auto` 中，密码输入使用普通的 `bundle
 有些 shell 命令做了就无法撤销。Risso 在运行这类命令前会先问你，`auto-edit` 和 `full-auto` 下也一样，用的是 `suggest` 下同样的审批面板。预览里写明原因，每个原因一行，例如
 `Irreversible: git push --force rewrites the remote branch.`
 
-Risso 会检查命令的每一部分：用 `;`、`&&`、`||` 或管道连起来的每条命令，`sudo`、`env`、`command`、`nohup`、`setsid`、`time` 后面的命令，shell 函数的函数体，以及下面这些脚本（只看一层）：`sh -c '…'`、`bash -c '…'`（包括带 `-o pipefail` 这类选项时）、`su -c '…'`、`find … -exec sh -c '…'` 和 `xargs sh -c '…'`。从 heredoc 或 here-string 读脚本的 shell，比如 `bash <<'EOF'`，也一样检查。`env -C <dir>` 和 `sudo -D <dir>` 会改变命令运行的位置。以下算作无法撤销：
+Risso 会检查命令的每一部分：用 `;`、`&&`、`||` 或管道连起来的每条命令，`sudo`、`env`、`command`、`nohup`、`setsid`、`time` 后面的命令，shell 函数的函数体，以及下面这些脚本（只看一层）：`sh -c '…'`、`bash -c '…'`（包括带 `-o pipefail` 这类选项时）、`su -c '…'`、`find … -exec sh -c '…'` 和 `xargs sh -c '…'`。从 heredoc 或 here-string 读脚本的 shell，比如 `bash <<'EOF'`，也一样检查。`env -C <dir>` 和 `sudo -D <dir>` 会改变命令运行的位置，`env -S '…'` 的字符串按它拆分出的命令检查。以下算作无法撤销：
 
 - `rm`、`rmdir`、`unlink` 的目标在工作区外，或 Risso 无法判断它在哪里：变量、命令替换、`~`、`{a,b}` 这样的花括号列表、工作区外的绝对路径、离开工作区的 `..`、匹配到工作区外或穿过指向文件夹的链接的通配符，以及 `cd` 到还不存在的文件夹之后的相对路径。PowerShell 的 `Remove-Item`（以及 `rm`、`del`、`rd`、`rmdir`、`erase`，包括由管道传入、不带路径的情况）和 cmd 的 `del`、`rd /s`、`rmdir /s`（包括 `rd /s/q` 这种写法）规则相同。
 - `find … -delete`、`find … -exec rm`、`xargs rm`（包括 `xargs -I`、`-J`）和 `shred`。

@@ -583,7 +583,23 @@ impl Reader<'_> {
         cwd: &mut Option<PathBuf>,
         depth: usize,
     ) {
-        let (start, directories) = skip_prefixes(&words, dialect);
+        // `env -S '…'` splits its string into the program and its first
+        // arguments: read them in its place, then skip the prefixes again.
+        // Each pass takes out an option word, so this ends.
+        let (start, directories) = loop {
+            let prefixes = skip_prefixes(&words, dialect);
+            match prefixes.split_string {
+                Some((range, string)) => {
+                    let split = crate::shell_words::parse(&string.text, ShellDialect::Posix)
+                        .commands
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>();
+                    words.splice(range, split);
+                }
+                None => break (prefixes.program, prefixes.directories),
+            }
+        };
         if dialect == ShellDialect::Cmd {
             split_cmd_switches(&mut words, start);
         }
@@ -986,11 +1002,22 @@ impl Reader<'_> {
     }
 }
 
+/// What [`skip_prefixes`] found before the program.
+struct Prefixes {
+    /// Where the program is.
+    program: usize,
+    /// The folders a wrapper moves to before it runs the program
+    /// (`env -C dir`, `sudo -D dir`), in order.
+    directories: Vec<ShellWord>,
+    /// An `env -S` split string and the words its option takes up. When
+    /// there is one, `program` is where the option starts.
+    split_string: Option<(std::ops::Range<usize>, ShellWord)>,
+}
+
 /// Skips assignments, shell keywords, function heads, and wrappers that
-/// run the program after them (`sudo`, `env`, `nohup`, …). Returns where
-/// the program is, and the folders a wrapper moves to before it runs it
-/// (`env -C dir`, `sudo -D dir`), in order.
-fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> (usize, Vec<ShellWord>) {
+/// run the program after them (`sudo`, `env`, `nohup`, …), up to the
+/// program or an `env -S` split string.
+fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> Prefixes {
     let mut index = 0;
     let mut directories = Vec::new();
     while let Some(word) = words.get(index) {
@@ -1086,13 +1113,17 @@ fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> (usize, Vec<Shel
             "env" => {
                 index += 1;
                 while let Some(word) = words.get(index) {
+                    if let Some(split_string) = env_split_string(words, index) {
+                        return Prefixes {
+                            program: index,
+                            directories,
+                            split_string: Some(split_string),
+                        };
+                    }
                     if let Some(directory) = option_value(words, index, "-C", "--chdir") {
                         directories.push(directory);
                     }
-                    if matches!(
-                        word.text.as_str(),
-                        "-u" | "--unset" | "-C" | "--chdir" | "-S"
-                    ) {
+                    if matches!(word.text.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
                         index += 2;
                     } else if word.text.starts_with('-')
                         || crate::shell_words::assignment_name(&word.text).is_some()
@@ -1103,10 +1134,52 @@ fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> (usize, Vec<Shel
                     }
                 }
             }
-            _ => return (index, directories),
+            _ => break,
         }
     }
-    (index, directories)
+    Prefixes {
+        program: index,
+        directories,
+        split_string: None,
+    }
+}
+
+/// The split string of `env` at `words[index]`, with the words it takes up:
+/// `-S string`, `-Sstring`, `--split-string string`, `--split-string=string`,
+/// or `-S` closing a group of options without a value (`-iS string`).
+fn env_split_string(
+    words: &[ShellWord],
+    index: usize,
+) -> Option<(std::ops::Range<usize>, ShellWord)> {
+    let word = words.get(index)?;
+    let text = word.text.as_str();
+    let attached = |value: &str| {
+        Some((
+            index..index + 1,
+            ShellWord {
+                text: value.to_string(),
+                ..word.clone()
+            },
+        ))
+    };
+    if text == "--split-string" {
+        return Some((index..index + 2, words.get(index + 1)?.clone()));
+    }
+    if let Some(value) = text.strip_prefix("--split-string=") {
+        return attached(value);
+    }
+    let group = text
+        .strip_prefix('-')
+        .filter(|group| !group.starts_with('-'))?;
+    let (flags, value) = group.split_once('S')?;
+    if !flags.chars().all(|flag| matches!(flag, 'i' | '0' | 'v')) {
+        return None;
+    }
+    if value.is_empty() {
+        Some((index..index + 2, words.get(index + 1)?.clone()))
+    } else {
+        attached(value)
+    }
 }
 
 /// The value of the option at `words[index]` when it is `short` or `long`:
@@ -2513,6 +2586,64 @@ mod tests {
                 (Posix, "cd \"$X\" && git checkout main".into(), vec![]),
                 (Posix, "git checkout -b notes.txt".into(), vec![]),
                 (Posix, "git checkout -B feature origin/main".into(), vec![]),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn an_env_split_string_is_read_as_the_command() {
+        use IrreversibleKind::*;
+        use ShellDialect::Posix;
+        let workspace = workspace();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (Posix, "env -S 'rm -rf /srv/x'".into(), vec![DeleteOutside]),
+                (
+                    Posix,
+                    "env -S \"git push --force origin main\"".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "env --split-string='git push --force'".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "env --split-string 'rm -rf /srv/x'".into(),
+                    vec![DeleteOutside],
+                ),
+                (Posix, "env -S'rm -rf /srv/x'".into(), vec![DeleteOutside]),
+                (Posix, "env -iS 'rm -rf /srv/x'".into(), vec![DeleteOutside]),
+                // The split string starts the command; the words after it
+                // follow.
+                (Posix, "env -S 'rm -rf' /srv/x".into(), vec![DeleteOutside]),
+                (
+                    Posix,
+                    "env -S 'FOO=1 sudo git push --force'".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "env -S 'bash -c \"rm -rf /srv/x\"'".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "env -C .. -S 'rm -rf sibling'".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "env -S 'env -S \"rm -rf /srv/x\"'".into(),
+                    vec![DeleteOutside],
+                ),
+                (Posix, "env -S 'rm -rf src/gen'".into(), vec![]),
+                (Posix, "env -S 'echo rm -rf /srv/x'".into(), vec![]),
+                (Posix, "env -u -S git push --force".into(), vec![ForcePush]),
             ],
         );
         assert!(failures.is_empty(), "{failures:#?}");

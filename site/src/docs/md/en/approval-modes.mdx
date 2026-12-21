@@ -196,7 +196,8 @@ Risso looks at every part of a command: each command joined with `;`, `&&`,
 `su -c '…'`, `find … -exec sh -c '…'` and `xargs sh -c '…'`. A shell that
 reads its script from a heredoc or a here-string, such as `bash <<'EOF'`, is
 read the same way. `env -C <dir>` and `sudo -D <dir>` move where the command
-runs. These count as irreversible:
+runs, and the string of `env -S '…'` is read as the command it splits into.
+These count as irreversible:
 
 - `rm`, `rmdir` and `unlink` when a target is outside the workspace or Risso
   cannot tell where it is: a variable, a command substitution, `~`, a brace
