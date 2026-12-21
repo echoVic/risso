@@ -325,6 +325,7 @@ pub(crate) fn assess(
         roots: &roots,
         home: scope.home,
         assessment: CommandAssessment::default(),
+        placeholders: Vec::new(),
     };
     reader.script(command, dialect, Some(cwd), 0);
     reader.assessment
@@ -339,6 +340,9 @@ struct Reader<'a> {
     roots: &'a [PathBuf],
     home: Option<&'a Path>,
     assessment: CommandAssessment,
+    /// Text that `find -exec` or `xargs` replaces with what it found, in the
+    /// script they run: a target holding it cannot be resolved.
+    placeholders: Vec<String>,
 }
 
 /// What a deletion target resolves to.
@@ -395,13 +399,28 @@ impl Reader<'_> {
         depth: usize,
     ) {
         let words = crate::shell_words::strip_word_redirections(words);
-        let start = skip_prefixes(&words, dialect);
+        let (start, directories) = skip_prefixes(&words, dialect);
         let Some(program_word) = words.get(start) else {
             return;
         };
         if program_word.expands {
             return;
         }
+        // `env -C dir` and `sudo -D dir` run the program in another folder.
+        let mut wrapped_cwd;
+        let cwd = if directories.is_empty() {
+            cwd
+        } else {
+            wrapped_cwd = cwd.clone();
+            for directory in &directories {
+                wrapped_cwd = self.changed_directory(
+                    std::slice::from_ref(directory),
+                    dialect,
+                    wrapped_cwd.as_deref(),
+                );
+            }
+            &mut wrapped_cwd
+        };
         let program = program_name(&program_word.text, dialect);
         let arguments = &words[start + 1..];
         let shown = || shown_command(&program, arguments);
@@ -443,6 +462,24 @@ impl Reader<'_> {
             }
             "xargs" if xargs_deletes(arguments) => {
                 self.found(IrreversibleKind::HiddenDelete, shown())
+            }
+            // The shell scripts they run, where `{}` or the replace text
+            // stands for what they found.
+            "find" if depth < MAX_NESTING => {
+                for (script, in_cwd) in find_shell_scripts(arguments) {
+                    let script_cwd = if in_cwd { cwd.clone() } else { None };
+                    self.placeholder_script(&script, vec!["{}".into()], script_cwd, depth);
+                }
+            }
+            "xargs" if depth < MAX_NESTING => {
+                if let Some((script, placeholder)) = xargs_shell_script(arguments) {
+                    self.placeholder_script(
+                        &script,
+                        placeholder.into_iter().collect(),
+                        cwd.clone(),
+                        depth,
+                    );
+                }
             }
             "shred" => self.found(IrreversibleKind::Shred, shown()),
             // git commands that discard work or rewrite a remote.
@@ -514,6 +551,14 @@ impl Reader<'_> {
                     self.script(&script, ShellDialect::Posix, cwd.clone(), depth + 1);
                 }
             }
+            // `su -c` runs its script in the user's shell; a login shell
+            // starts in that user's home.
+            "su" if dialect == ShellDialect::Posix && depth < MAX_NESTING => {
+                if let Some((script, login)) = su_script(arguments) {
+                    let script_cwd = if login { None } else { cwd.clone() };
+                    self.script(&script, ShellDialect::Posix, script_cwd, depth + 1);
+                }
+            }
             "eval" if dialect == ShellDialect::Posix && depth < MAX_NESTING => {
                 let script = joined(arguments);
                 self.script(&script, ShellDialect::Posix, cwd.clone(), depth + 1);
@@ -530,6 +575,20 @@ impl Reader<'_> {
             }
             _ => {}
         }
+    }
+
+    /// Reads the POSIX script a `find -exec` or `xargs` runs for each thing
+    /// it finds, with `placeholders` standing for it.
+    fn placeholder_script(
+        &mut self,
+        script: &str,
+        placeholders: Vec<String>,
+        cwd: Option<PathBuf>,
+        depth: usize,
+    ) {
+        let outer = std::mem::replace(&mut self.placeholders, placeholders);
+        self.script(script, ShellDialect::Posix, cwd, depth + 1);
+        self.placeholders = outer;
     }
 
     /// Records a deletion: irreversible when any target is outside the
@@ -638,7 +697,13 @@ impl Reader<'_> {
     fn resolve(&self, word: &ShellWord, dialect: ShellDialect, cwd: Option<&Path>) -> Resolved {
         // A brace list stands for several words, each of which may lie
         // anywhere.
-        if word.expands || word.brace {
+        if word.expands
+            || word.brace
+            || self
+                .placeholders
+                .iter()
+                .any(|placeholder| !placeholder.is_empty() && word.text.contains(placeholder))
+        {
             return Resolved::Unresolved;
         }
         if word.glob {
@@ -729,10 +794,13 @@ impl Reader<'_> {
     }
 }
 
-/// Skips assignments, shell keywords, and wrappers that run the program
-/// after them (`sudo`, `env`, `nohup`, …) and returns where the program is.
-fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> usize {
+/// Skips assignments, shell keywords, function heads, and wrappers that
+/// run the program after them (`sudo`, `env`, `nohup`, …). Returns where
+/// the program is, and the folders a wrapper moves to before it runs it
+/// (`env -C dir`, `sudo -D dir`), in order.
+fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> (usize, Vec<ShellWord>) {
     let mut index = 0;
+    let mut directories = Vec::new();
     while let Some(word) = words.get(index) {
         let text = word.text.as_str();
         let lower = text.to_ascii_lowercase();
@@ -746,9 +814,11 @@ fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> usize {
             {
                 index += 1;
             }
+            // `function name { …; }`: the body follows the name.
+            "function" if dialect == ShellDialect::Posix => index += 2,
             "call" | "@" if dialect == ShellDialect::Cmd => index += 1,
             "." | "&" if dialect == ShellDialect::PowerShell => index += 1,
-            "command" | "builtin" | "exec" | "nohup" | "time" => {
+            "command" | "builtin" | "exec" | "nohup" | "time" | "setsid" => {
                 index += 1;
                 while words
                     .get(index)
@@ -799,6 +869,11 @@ fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> usize {
                     ],
                 };
                 while let Some(word) = words.get(index) {
+                    if lower == "sudo"
+                        && let Some(directory) = option_value(words, index, "-D", "--chdir")
+                    {
+                        directories.push(directory);
+                    }
                     if with_value.contains(&word.text.as_str()) {
                         index += 2;
                     } else if word.text.starts_with('-') {
@@ -819,6 +894,9 @@ fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> usize {
             "env" => {
                 index += 1;
                 while let Some(word) = words.get(index) {
+                    if let Some(directory) = option_value(words, index, "-C", "--chdir") {
+                        directories.push(directory);
+                    }
                     if matches!(
                         word.text.as_str(),
                         "-u" | "--unset" | "-C" | "--chdir" | "-S"
@@ -833,10 +911,28 @@ fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> usize {
                     }
                 }
             }
-            _ => return index,
+            _ => return (index, directories),
         }
     }
-    index
+    (index, directories)
+}
+
+/// The value of the option at `words[index]` when it is `short` or `long`:
+/// `-C dir`, `-Cdir`, `--chdir dir`, or `--chdir=dir`.
+fn option_value(words: &[ShellWord], index: usize, short: &str, long: &str) -> Option<ShellWord> {
+    let word = words.get(index)?;
+    let text = word.text.as_str();
+    if text == short || text == long {
+        return words.get(index + 1).cloned();
+    }
+    let value = text
+        .strip_prefix(long)
+        .and_then(|rest| rest.strip_prefix('='))
+        .or_else(|| text.strip_prefix(short).filter(|_| !text.starts_with("--")))?;
+    Some(ShellWord {
+        text: value.to_string(),
+        ..word.clone()
+    })
 }
 
 /// Whether this host's volumes usually ignore case, so `RM` runs `rm`.
@@ -998,8 +1094,19 @@ fn find_deletes(arguments: &[ShellWord]) -> bool {
 
 /// Whether an `xargs` runs a deletion.
 fn xargs_deletes(arguments: &[ShellWord]) -> bool {
+    xargs_program(arguments).is_some_and(|(index, _)| {
+        deletes(&program_name(&arguments[index].text, ShellDialect::Posix))
+    })
+}
+
+/// Where the program an `xargs` runs starts, and the text it replaces with
+/// each input (`-I`, `-J`, `-i`, `--replace`).
+fn xargs_program(arguments: &[ShellWord]) -> Option<(usize, Option<String>)> {
     const WITH_VALUE: &[&str] = &[
         "-I",
+        "-J",
+        "-R",
+        "-S",
         "-L",
         "-n",
         "-P",
@@ -1011,19 +1118,126 @@ fn xargs_deletes(arguments: &[ShellWord]) -> bool {
         "--delimiter",
         "--max-args",
         "--max-procs",
-        "--replace",
     ];
     let mut index = 0;
+    let mut placeholder = None;
     while let Some(argument) = arguments.get(index) {
-        if WITH_VALUE.contains(&argument.text.as_str()) {
+        let text = argument.text.as_str();
+        if matches!(text, "-I" | "-J") {
+            placeholder = arguments.get(index + 1).map(|value| value.text.clone());
+        } else if let Some(value) = text.strip_prefix("--replace") {
+            placeholder = Some(value.strip_prefix('=').unwrap_or("{}").to_string());
+        } else if let Some(value) = text.strip_prefix("-i") {
+            placeholder = Some(if value.is_empty() { "{}" } else { value }.to_string());
+        }
+        if WITH_VALUE.contains(&text) {
             index += 2;
-        } else if argument.text.starts_with('-') {
+        } else if text.starts_with('-') {
             index += 1;
         } else {
-            return deletes(&program_name(&argument.text, ShellDialect::Posix));
+            return Some((index, placeholder));
         }
     }
-    false
+    None
+}
+
+/// The script of `xargs … sh -c 'script'`, with the text xargs replaces in
+/// it.
+fn xargs_shell_script(arguments: &[ShellWord]) -> Option<(String, Option<String>)> {
+    let (index, placeholder) = xargs_program(arguments)?;
+    if !is_posix_shell(&program_name(&arguments[index].text, ShellDialect::Posix)) {
+        return None;
+    }
+    match posix_shell_runs(&arguments[index + 1..]) {
+        ShellRuns::Script(script) => Some((script, placeholder)),
+        _ => None,
+    }
+}
+
+/// The scripts `find … -exec sh -c 'script' … ;` runs, each with whether it
+/// runs in find's folder (`-exec`, `-ok`) rather than in the folder of what
+/// it found (`-execdir`, `-okdir`).
+fn find_shell_scripts(arguments: &[ShellWord]) -> Vec<(String, bool)> {
+    let mut scripts = Vec::new();
+    for (index, argument) in arguments.iter().enumerate() {
+        let in_cwd = match argument.text.as_str() {
+            "-exec" | "-ok" => true,
+            "-execdir" | "-okdir" => false,
+            _ => continue,
+        };
+        let command = &arguments[index + 1..];
+        let end = command
+            .iter()
+            .position(|word| matches!(word.text.as_str(), ";" | "+"))
+            .unwrap_or(command.len());
+        let Some((program, rest)) = command[..end].split_first() else {
+            continue;
+        };
+        if is_posix_shell(&program_name(&program.text, ShellDialect::Posix))
+            && let ShellRuns::Script(script) = posix_shell_runs(rest)
+        {
+            scripts.push((script, in_cwd));
+        }
+    }
+    scripts
+}
+
+/// The script of `su -c 'script'`, and whether it runs in a login shell
+/// (`-`, `-l`), which starts in the user's home.
+fn su_script(arguments: &[ShellWord]) -> Option<(String, bool)> {
+    let mut login = false;
+    let mut script = None;
+    let mut index = 0;
+    while let Some(argument) = arguments.get(index) {
+        index += 1;
+        let text = argument.text.as_str();
+        match text {
+            "-" | "-l" | "--login" => login = true,
+            "-c" | "--command" | "--session-command" => {
+                script = arguments.get(index).map(|value| value.text.clone());
+                index += 1;
+            }
+            "-s"
+            | "--shell"
+            | "-g"
+            | "--group"
+            | "-G"
+            | "--supp-group"
+            | "-w"
+            | "--whitelist-environment" => index += 1,
+            _ => {
+                if let Some(value) = text
+                    .strip_prefix("--command=")
+                    .or_else(|| text.strip_prefix("--session-command="))
+                {
+                    script = Some(value.to_string());
+                } else if let Some(group) = text
+                    .strip_prefix('-')
+                    .filter(|group| !group.starts_with('-'))
+                {
+                    // A group of short options: `c` takes the rest or the
+                    // next word.
+                    login |= group
+                        .split('c')
+                        .next()
+                        .is_some_and(|before| before.contains('l'));
+                    if let Some((_, rest)) = group.split_once('c') {
+                        if rest.is_empty() {
+                            script = arguments.get(index).map(|value| value.text.clone());
+                            index += 1;
+                        } else {
+                            script = Some(rest.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    script.map(|script| (script, login))
+}
+
+fn is_posix_shell(program: &str) -> bool {
+    matches!(program, "sh" | "bash" | "zsh" | "dash" | "ksh")
 }
 
 fn deletes(program: &str) -> bool {
@@ -1769,6 +1983,105 @@ mod tests {
                     vec![],
                 ),
                 (Posix, "bash -o pipefail build.sh".into(), vec![]),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn functions_and_wrappers_are_read_through() {
+        use IrreversibleKind::*;
+        use ShellDialect::Posix;
+        let workspace = workspace();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (
+                    Posix,
+                    "function f { rm -rf /srv/x; }; f".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "function f() { git push --force; }".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "f() { rm -rf /srv/x; }; f".into(),
+                    vec![DeleteOutside],
+                ),
+                (Posix, "f(){ rm -rf /srv/x;}".into(), vec![DeleteOutside]),
+                (
+                    Posix,
+                    "env -C .. rm -rf sibling".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "env --chdir=.. rm -rf sibling".into(),
+                    vec![DeleteOutside],
+                ),
+                (Posix, "env -C/srv rm -rf data".into(), vec![DeleteOutside]),
+                (Posix, "env -C src rm -rf gen".into(), vec![]),
+                (Posix, "setsid rm -rf /srv/x".into(), vec![DeleteOutside]),
+                (Posix, "setsid -f git push --force".into(), vec![ForcePush]),
+                (Posix, "su -c 'rm -rf /srv/x'".into(), vec![DeleteOutside]),
+                (
+                    Posix,
+                    "su - root -c 'git push --force'".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "su --command='rm -rf /srv/x' root".into(),
+                    vec![DeleteOutside],
+                ),
+                (Posix, "su -lc 'rm -rf /srv/x'".into(), vec![DeleteOutside]),
+                (Posix, "xargs -J % rm %".into(), vec![HiddenDelete]),
+                (
+                    Posix,
+                    "xargs --replace rm -rf {}".into(),
+                    vec![HiddenDelete],
+                ),
+                (Posix, "xargs -R 2 -J % rm -rf %".into(), vec![HiddenDelete]),
+                (
+                    Posix,
+                    "xargs -I % sh -c 'rm -rf %'".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (
+                    Posix,
+                    "xargs sh -c 'git push --force \"$@\"' _".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "su - root -c 'rm -rf build'".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (Posix, "sudo -D / rm -rf srv".into(), vec![DeleteOutside]),
+                (
+                    Posix,
+                    "find . -exec sh -c 'rm -rf /srv/x' \\;".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "find . -name '*.tmp' -exec sh -c 'rm -f {}' \\;".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (
+                    Posix,
+                    "find . -execdir bash -c 'git push --force' \\;".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "find . -exec sh -c 'echo \"$1\"' _ {} \\;".into(),
+                    vec![],
+                ),
             ],
         );
         assert!(failures.is_empty(), "{failures:#?}");
