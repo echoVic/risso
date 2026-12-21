@@ -53,7 +53,14 @@ fn present_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<S
 fn present_effort<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<ReasoningEffort>, D::Error> {
-    ReasoningEffort::deserialize(deserializer).map(Some)
+    match serde_yaml_ng::Value::deserialize(deserializer)? {
+        serde_yaml_ng::Value::String(value) if value == "low" => Ok(Some(ReasoningEffort::Low)),
+        serde_yaml_ng::Value::String(value) if value == "high" => Ok(Some(ReasoningEffort::High)),
+        serde_yaml_ng::Value::String(value) if value == "max" => Ok(Some(ReasoningEffort::Max)),
+        _ => Err(serde::de::Error::custom(
+            "reasoning_effort must be low, high or max",
+        )),
+    }
 }
 
 fn present_tools<'de, D: Deserializer<'de>>(
@@ -720,6 +727,20 @@ mod tests {
                 .ends_with("Parent policy.\n\nChild policy.")
         );
         assert!(catalog.agents["empty"].allowed_tools.is_empty());
+    }
+
+    #[test]
+    fn an_invalid_reasoning_effort_names_the_accepted_values() {
+        for value in ["medium", "null", "[low]", "3"] {
+            let text = format!(
+                "---\nname: audit\ndescription: Review source\nreasoning_effort: {value}\n---\nInspect code.\n"
+            );
+            let error = parse_definition(&text, Path::new("audit.md"), &tools(), &[]).unwrap_err();
+            assert!(
+                error.contains("reasoning_effort must be low, high or max"),
+                "{value}: {error}"
+            );
+        }
     }
 
     #[test]
