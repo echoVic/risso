@@ -486,6 +486,249 @@ impl RewindTurn {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Copies of what a shell command deletes
+// ---------------------------------------------------------------------------
+
+/// Most files and folders one shell command may delete with a copy kept.
+const MAX_DELETION_COPY_ENTRIES: usize = 1000;
+/// Most bytes one shell command may delete with a copy kept.
+const MAX_DELETION_COPY_BYTES: u64 = 64 * 1024 * 1024;
+/// Folders of build output: a command may delete their files without a copy,
+/// because rewind never restores them and a build makes them again.
+const REBUILT_DIRECTORIES: [&str; 2] = ["target", "node_modules"];
+
+/// The files a shell command will delete inside the checkpoint root, listed
+/// before it runs so a copy can be kept for rewind.
+#[derive(Debug, Default)]
+pub(crate) struct DeletionCopy {
+    /// Workspace-relative path (`/`-separated) to absolute path.
+    files: BTreeMap<String, PathBuf>,
+}
+
+/// Lists every file `deletions` would remove below the checkpoint `root`.
+/// Fails with the deleting command and why when no copy can be kept: the
+/// reason reads after "deletes files Risso cannot keep a copy of".
+pub(crate) fn plan_deletion_copy(
+    root: &Path,
+    deletions: &[crate::irreversible_command::Deletion],
+) -> Result<DeletionCopy, (String, String)> {
+    let mut lister = DeletionLister {
+        root: root.to_path_buf(),
+        copy: DeletionCopy::default(),
+        entries: 0,
+        bytes: 0,
+    };
+    for deletion in deletions {
+        lister
+            .target(&deletion.target)
+            .map_err(|why| (deletion.command.clone(), why))?;
+    }
+    Ok(lister.copy)
+}
+
+/// The folder a turn started now would record checkpoints for, or `None`
+/// when rewind would not record it.
+pub(crate) fn checkpoint_root(config: &RunConfig, cwd: &Path) -> Option<PathBuf> {
+    if matches!(config.history_mode, HistoryMode::Disabled) || !is_rewind_enabled(cwd) {
+        return None;
+    }
+    cwd.canonicalize().ok()
+}
+
+impl RewindTurn {
+    /// The folder this turn records checkpoints for.
+    pub(crate) fn root(&self) -> PathBuf {
+        lock_state(&self.inner).root.clone()
+    }
+
+    /// Keeps a copy of each listed file in the turn's checkpoint. Runs after
+    /// approval, right before the command. A file this turn already captured
+    /// keeps its first copy.
+    pub(crate) fn keep_deletion_copy(&self, copy: &DeletionCopy) -> io::Result<()> {
+        let mut state = lock_state(&self.inner);
+        let store = RewindStore::open(&state.store_dir)?;
+        for (relative, absolute) in &copy.files {
+            if state.files.contains_key(relative) {
+                continue;
+            }
+            let pre = store.put_pre_image(absolute)?;
+            state.files.insert(
+                relative.clone(),
+                CapturedFile {
+                    pre,
+                    post_sha256: None,
+                },
+            );
+        }
+        Ok(())
+    }
+}
+
+struct DeletionLister {
+    root: PathBuf,
+    copy: DeletionCopy,
+    entries: usize,
+    bytes: u64,
+}
+
+const UNREADABLE: &str = "a file or folder it cannot read";
+
+impl DeletionLister {
+    fn target(
+        &mut self,
+        target: &crate::irreversible_command::DeletionTarget,
+    ) -> Result<(), String> {
+        use crate::irreversible_command::DeletionTarget;
+        match target {
+            DeletionTarget::Path(path) => self.entry(path),
+            DeletionTarget::Pattern { base, pattern } => {
+                let matcher = globset::GlobBuilder::new(pattern)
+                    .literal_separator(true)
+                    .build()
+                    .map_err(|_| "a pattern it cannot read".to_string())?
+                    .compile_matcher();
+                let base = match base.canonicalize() {
+                    Ok(base) => base,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                    Err(_) => return Err(UNREADABLE.into()),
+                };
+                let depth = pattern.split('/').count();
+                for entry in walkdir::WalkDir::new(&base)
+                    .min_depth(1)
+                    .max_depth(depth)
+                    .follow_links(false)
+                {
+                    let entry = entry.map_err(|_| UNREADABLE.to_string())?;
+                    let relative = entry
+                        .path()
+                        .strip_prefix(&base)
+                        .map_err(|_| UNREADABLE.to_string())?;
+                    if matcher.is_match(relative) {
+                        self.entry(entry.path())?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Lists the entry `path` names: the link itself when it is one.
+    fn entry(&mut self, path: &Path) -> Result<(), String> {
+        let path = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => match parent.canonicalize() {
+                Ok(parent) => parent.join(name),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(_) => return Err(UNREADABLE.into()),
+            },
+            _ => path.to_path_buf(),
+        };
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(_) => return Err(UNREADABLE.into()),
+        };
+        let relative = self.relative(&path)?;
+        if self.skipped(&relative)? {
+            return Ok(());
+        }
+        if !metadata.is_dir() {
+            return self.file(&path, relative, &metadata);
+        }
+        let walk = walkdir::WalkDir::new(&path)
+            .follow_links(false)
+            .into_iter()
+            .filter_entry(|entry| {
+                entry.depth() == 0
+                    || !entry.file_type().is_dir()
+                    || !entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| REBUILT_DIRECTORIES.contains(&name))
+            });
+        for entry in walk {
+            let entry = entry.map_err(|_| UNREADABLE.to_string())?;
+            let metadata = entry.metadata().map_err(|_| UNREADABLE.to_string())?;
+            let relative = self.relative(entry.path())?;
+            if self.skipped(&relative)? {
+                continue;
+            }
+            if metadata.is_dir() {
+                self.count(0)?;
+                if !orca_platform::fs::same_volume(entry.path(), &self.root).unwrap_or(false) {
+                    return Err("a mount point".into());
+                }
+            } else {
+                self.file(entry.path(), relative, &metadata)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn file(
+        &mut self,
+        path: &Path,
+        relative: String,
+        metadata: &std::fs::Metadata,
+    ) -> Result<(), String> {
+        if !metadata.is_file() {
+            return Err("a link or special file".into());
+        }
+        if metadata.len() > orca_rewind::MAX_SNAPSHOT_FILE_BYTES {
+            return Err("a file over 16 MiB".into());
+        }
+        std::fs::File::open(path).map_err(|_| UNREADABLE.to_string())?;
+        self.count(metadata.len())?;
+        self.copy.files.insert(relative, path.to_path_buf());
+        Ok(())
+    }
+
+    fn count(&mut self, bytes: u64) -> Result<(), String> {
+        self.entries += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+        if self.entries > MAX_DELETION_COPY_ENTRIES {
+            return Err(format!(
+                "more than {MAX_DELETION_COPY_ENTRIES} files and folders"
+            ));
+        }
+        if self.bytes > MAX_DELETION_COPY_BYTES {
+            return Err("more than 64 MiB in all".into());
+        }
+        Ok(())
+    }
+
+    /// `path` relative to the checkpoint root, `/`-separated.
+    fn relative(&self, path: &Path) -> Result<String, String> {
+        let relative = path
+            .strip_prefix(&self.root)
+            .map_err(|_| "files outside the folder rewind covers".to_string())?;
+        let mut parts = Vec::new();
+        for component in relative.components() {
+            let Component::Normal(part) = component else {
+                return Err("files outside the folder rewind covers".into());
+            };
+            parts.push(
+                part.to_str()
+                    .ok_or_else(|| "a file name that is not UTF-8".to_string())?,
+            );
+        }
+        if parts.is_empty() {
+            return Err("the workspace folder itself".into());
+        }
+        Ok(parts.join("/"))
+    }
+
+    /// Whether `relative` lies in build output, which needs no copy. Fails
+    /// for the other folders rewind never restores, such as `.git`.
+    fn skipped(&self, relative: &str) -> Result<bool, String> {
+        match orca_rewind::excluded_directory(&format!("{relative}/-")) {
+            Some(folder) if REBUILT_DIRECTORIES.contains(&folder) => Ok(true),
+            Some(folder) => Err(format!("files in {folder}, which rewind does not restore")),
+            None => Ok(false),
+        }
+    }
+}
+
 /// Resolves a tool argument path against the turn's `cwd` and the checkpoint
 /// root. Returns `(workspace_relative, absolute)` or a snapshot limitation.
 ///

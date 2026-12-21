@@ -118,6 +118,16 @@ impl RuntimeApprovalHandler for RunApprovalHandler {
         });
         RefusingApprovalHandler.resolve_interactive(approval, request)
     }
+
+    /// Nobody can confirm an irreversible call in a scheduled run: only that
+    /// call is denied, and the run goes on.
+    fn resolve_interactive_if_answerable(
+        &self,
+        _approval: &ApprovalRequest,
+        _request: &ToolRequest,
+    ) -> io::Result<ApprovalResolution> {
+        Err(crate::runtime_approval::nobody_to_confirm())
+    }
 }
 
 pub(crate) struct RunPermissionHandler(pub Arc<ScheduledRunContext>);
@@ -400,6 +410,39 @@ mod tests {
         let refusal = context.refusal().unwrap();
         assert_eq!(refusal.tool, "bash");
         assert_eq!(refusal.target.as_deref(), Some("git commit needs access"));
+    }
+
+    #[test]
+    fn an_irreversible_call_in_a_scheduled_run_is_denied_without_stopping_the_run() {
+        let cancel = CancelToken::new();
+        let context = Arc::new(ScheduledRunContext::new(
+            ScheduleStore::restore(None, None),
+            "s1".into(),
+            "run".into(),
+            cancel.clone(),
+        ));
+        let handler = RunApprovalHandler(Arc::clone(&context));
+        let approval = ApprovalRequest {
+            id: "push".into(),
+            action: orca_core::approval_types::ActionKind::Shell,
+            description: "run shell command".into(),
+            tool: Some("bash".into()),
+            target: Some("git push --force".into()),
+            preview: None,
+        };
+        let request = ToolRequest {
+            id: "push".into(),
+            name: orca_core::tool_types::ToolName::Bash,
+            action: orca_core::approval_types::ActionKind::Shell,
+            target: Some("git push --force".into()),
+            raw_arguments: None,
+        };
+        let error = handler
+            .resolve_interactive_if_answerable(&approval, &request)
+            .unwrap_err();
+        assert!(crate::runtime_approval::is_nobody_to_confirm(&error));
+        assert!(!cancel.is_cancelled());
+        assert!(context.refusal().is_none());
     }
 
     fn due_run(mode: TaskMode, model: Option<&str>) -> DueRun {
