@@ -583,30 +583,16 @@ impl DeletionLister {
         match target {
             DeletionTarget::Path(path) => self.entry(path),
             DeletionTarget::Pattern { base, pattern } => {
-                let matcher = globset::GlobBuilder::new(pattern)
-                    .literal_separator(true)
-                    .build()
-                    .map_err(|_| "a pattern it cannot read".to_string())?
-                    .compile_matcher();
                 let base = match base.canonicalize() {
                     Ok(base) => base,
                     Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
                     Err(_) => return Err(UNREADABLE.into()),
                 };
-                let depth = pattern.split('/').count();
-                for entry in walkdir::WalkDir::new(&base)
-                    .min_depth(1)
-                    .max_depth(depth)
-                    .follow_links(false)
-                {
-                    let entry = entry.map_err(|_| UNREADABLE.to_string())?;
-                    let relative = entry
-                        .path()
-                        .strip_prefix(&base)
-                        .map_err(|_| UNREADABLE.to_string())?;
-                    if matcher.is_match(relative) {
-                        self.entry(entry.path())?;
-                    }
+                // The same matches the shell will delete.
+                let matches = crate::irreversible_command::expand_pattern(&base, pattern)
+                    .map_err(|_| UNREADABLE.to_string())?;
+                for path in matches {
+                    self.entry(&path)?;
                 }
                 Ok(())
             }
@@ -1660,6 +1646,49 @@ fn stored_warning(warning: &PlanWarning) -> RewindWarning {
 mod tests {
     use super::*;
     use orca_core::conversation::{ImageDetail, ImageInput, ImageSource};
+
+    fn copied(copy: &DeletionCopy) -> Vec<&str> {
+        copy.files.keys().map(String::as_str).collect()
+    }
+
+    fn pattern_deletion(base: &Path, pattern: &str) -> crate::irreversible_command::Deletion {
+        crate::irreversible_command::Deletion {
+            command: format!("rm -rf {pattern}"),
+            target: crate::irreversible_command::DeletionTarget::Pattern {
+                base: base.to_path_buf(),
+                pattern: pattern.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn a_wildcard_deletion_copy_leaves_dotfiles_alone_like_bash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/HEAD"), "ref").unwrap();
+        std::fs::write(root.join(".env"), "secret").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/.hidden"), "h").unwrap();
+        std::fs::write(root.join("src/a.rs"), "a").unwrap();
+        std::fs::write(root.join("notes.txt"), "n").unwrap();
+        // `rm -rf *` deletes neither .git nor .env, but all of src.
+        let copy = plan_deletion_copy(&root, &[pattern_deletion(&root, "*")]).unwrap();
+        assert_eq!(copied(&copy), ["notes.txt", "src/.hidden", "src/a.rs"]);
+        let copy = plan_deletion_copy(&root, &[pattern_deletion(&root, "*/*")]).unwrap();
+        assert_eq!(copied(&copy), ["src/a.rs"]);
+        let copy = plan_deletion_copy(&root, &[pattern_deletion(&root, "src/.*")]).unwrap();
+        assert_eq!(copied(&copy), ["src/.hidden"]);
+        // A pattern starting with `.` matches dotfiles, and .git is not
+        // restored by rewind.
+        assert_eq!(
+            plan_deletion_copy(&root, &[pattern_deletion(&root, ".*")]).unwrap_err(),
+            (
+                "rm -rf .*".to_string(),
+                "files in .git, which rewind does not restore".to_string()
+            )
+        );
+    }
 
     #[test]
     fn pending_rewind_guidance_uses_the_legacy_command() {

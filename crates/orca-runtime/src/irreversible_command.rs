@@ -165,8 +165,129 @@ pub(crate) struct Deletion {
 pub(crate) enum DeletionTarget {
     /// The entry this path names, with links in its folders resolved.
     Path(PathBuf),
-    /// The entries a wildcard pattern matches below `base`.
+    /// The entries a wildcard pattern matches below `base`: `/`-separated
+    /// components; a trailing `/` matches folders only. See
+    /// [`expand_pattern`].
     Pattern { base: PathBuf, pattern: String },
+}
+
+/// Why the matches of a wildcard could not be listed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PatternWalkError {
+    /// It passes through a link to a folder, or may reach `..`: what it
+    /// matches may lie anywhere.
+    LeavesBase,
+    /// A folder or a name could not be read, or there are too many entries
+    /// to look at.
+    Unreadable,
+}
+
+/// Most entries a wildcard walk looks at before it gives up.
+const MAX_PATTERN_ENTRIES: usize = 100_000;
+
+/// The entries `pattern` matches below `base`, found the way bash expands
+/// it: one folder level per component; a name starting with `.` only
+/// matches a component that starts with `.`; a component followed by
+/// another (or by a trailing `/`) only matches folders, and fails with
+/// [`PatternWalkError::LeavesBase`] when one it would pass through is a
+/// link, because what lies behind the link may be anywhere.
+pub(crate) fn expand_pattern(base: &Path, pattern: &str) -> Result<Vec<PathBuf>, PatternWalkError> {
+    use PatternWalkError::{LeavesBase, Unreadable};
+    let trailing = pattern.ends_with('/');
+    let components = pattern
+        .split('/')
+        .filter(|component| !component.is_empty() && *component != ".")
+        .collect::<Vec<_>>();
+    let mut current = vec![base.to_path_buf()];
+    let mut visited = 0;
+    for (index, component) in components.iter().enumerate() {
+        if *component == ".." {
+            return Err(LeavesBase);
+        }
+        let through = index + 1 < components.len() || trailing;
+        let matcher = if component.contains(['*', '?', '[']) {
+            Some(component_matcher(component).ok_or(Unreadable)?)
+        } else {
+            None
+        };
+        // `.*` matches `..` in dash and in bash before 5.2.
+        if through
+            && component.starts_with('.')
+            && matcher
+                .as_ref()
+                .is_some_and(|matcher| matcher.is_match(".."))
+        {
+            return Err(LeavesBase);
+        }
+        let mut next = Vec::new();
+        for folder in &current {
+            let mut found = Vec::new();
+            if let Some(matcher) = &matcher {
+                let entries = match std::fs::read_dir(folder) {
+                    Ok(entries) => entries,
+                    Err(error) if is_missing(&error) => continue,
+                    Err(_) => return Err(Unreadable),
+                };
+                for entry in entries {
+                    let entry = entry.map_err(|_| Unreadable)?;
+                    visited += 1;
+                    if visited > MAX_PATTERN_ENTRIES {
+                        return Err(Unreadable);
+                    }
+                    let name = entry.file_name();
+                    let name = name.to_str().ok_or(Unreadable)?;
+                    if (name.starts_with('.') && !component.starts_with('.'))
+                        || !matcher.is_match(name)
+                    {
+                        continue;
+                    }
+                    found.push((entry.path(), entry.file_type().map_err(|_| Unreadable)?));
+                }
+            } else {
+                let path = folder.join(component);
+                match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) => found.push((path, metadata.file_type())),
+                    Err(error) if is_missing(&error) => continue,
+                    Err(_) => return Err(Unreadable),
+                }
+            }
+            for (path, file_type) in found {
+                if !through {
+                    next.push(path);
+                } else if file_type.is_symlink() {
+                    // Passing through a link to a file fails in the shell too.
+                    if path.is_dir() {
+                        return Err(LeavesBase);
+                    }
+                } else if file_type.is_dir() {
+                    next.push(path);
+                }
+            }
+        }
+        current = next;
+    }
+    current.sort();
+    Ok(current)
+}
+
+/// A matcher for one component of a wildcard: `*`, `?` and `[…]` as in
+/// bash; braces are plain characters.
+fn component_matcher(component: &str) -> Option<globset::GlobMatcher> {
+    let escaped = component.replace('{', "[{]").replace('}', "[}]");
+    globset::GlobBuilder::new(&escaped)
+        .literal_separator(true)
+        .backslash_escape(false)
+        .case_insensitive(CASE_INSENSITIVE_HOST)
+        .build()
+        .ok()
+        .map(|glob| glob.compile_matcher())
+}
+
+fn is_missing(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 /// Why a command cannot be undone. Each kind names the commands it covers.
@@ -652,11 +773,14 @@ impl Reader<'_> {
             // The previous directory.
             return None;
         }
-        match self.resolve(target, dialect, cwd) {
-            Resolved::Inside(DeletionTarget::Path(path)) => Some(path),
-            Resolved::Outside => self.path_of(target, dialect, cwd),
-            _ => None,
-        }
+        let path = match self.resolve(target, dialect, cwd) {
+            Resolved::Inside(DeletionTarget::Path(path)) => path,
+            Resolved::Outside => self.path_of(target, dialect, cwd)?,
+            _ => return None,
+        };
+        // Where the shell ends up, with a link to a folder resolved; a
+        // folder that does not exist yet cannot be followed.
+        path.canonicalize().ok()
     }
 
     /// The physical path `word` names, when it can be known statically.
@@ -752,13 +876,17 @@ impl Reader<'_> {
         else {
             return Resolved::Unresolved;
         };
-        let pattern = components[first_wildcard..]
+        let mut pattern = components[first_wildcard..]
             .iter()
             .filter(|component| !component.is_empty())
             .copied()
-            .collect::<Vec<_>>();
-        if pattern.contains(&"..") {
+            .collect::<Vec<_>>()
+            .join("/");
+        if pattern.split('/').any(|component| component == "..") {
             return Resolved::Unresolved;
+        }
+        if text.ends_with(separators) {
+            pattern.push('/');
         }
         let base_text = components[..first_wildcard].join("/");
         let base_word = ShellWord {
@@ -766,7 +894,7 @@ impl Reader<'_> {
                 if text.starts_with(separators) {
                     "/".into()
                 } else {
-                    ".".into()
+                    "./".into()
                 }
             } else {
                 format!("{base_text}/")
@@ -781,13 +909,13 @@ impl Reader<'_> {
         let Some(base) = self.path_of(&base_word, dialect, cwd) else {
             return Resolved::Unresolved;
         };
-        if self.inside(&base) {
-            Resolved::Inside(DeletionTarget::Pattern {
-                base,
-                pattern: pattern.join("/"),
-            })
-        } else {
-            Resolved::Outside
+        if !self.inside(&base) {
+            return Resolved::Outside;
+        }
+        // What it matches must stay below the base.
+        match expand_pattern(&base, &pattern) {
+            Ok(_) => Resolved::Inside(DeletionTarget::Pattern { base, pattern }),
+            Err(_) => Resolved::Unresolved,
         }
     }
 
@@ -2256,6 +2384,40 @@ mod tests {
                 (Posix, "cd \"$X\" && git checkout main".into(), vec![]),
                 (Posix, "git checkout -b notes.txt".into(), vec![]),
                 (Posix, "git checkout -B feature origin/main".into(), vec![]),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wildcard_or_a_cd_through_a_link_is_not_read_as_inside() {
+        use IrreversibleKind::*;
+        use ShellDialect::Posix;
+        let workspace = workspace();
+        let outside = workspace.home.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("a.log"), "kept").unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.root.join("ext")).unwrap();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (Posix, "rm -f */*.log".into(), vec![DeleteUnresolved]),
+                (Posix, "rm -f e*/a.log".into(), vec![DeleteUnresolved]),
+                (Posix, "rm -rf */".into(), vec![DeleteUnresolved]),
+                (Posix, "rm -rf .*/x".into(), vec![DeleteUnresolved]),
+                (Posix, "cd ext && rm -rf *".into(), vec![DeleteOutside]),
+                (Posix, "cd ext/ && rm -f *.log".into(), vec![DeleteOutside]),
+                (
+                    Posix,
+                    "cd missing && rm -rf x".into(),
+                    vec![DeleteUnresolved],
+                ),
+                // The link itself is inside.
+                (Posix, "rm -rf *".into(), vec![]),
+                (Posix, "rm -f src/*.rs".into(), vec![]),
+                (Posix, "cd src && rm -rf *".into(), vec![]),
             ],
         );
         assert!(failures.is_empty(), "{failures:#?}");
