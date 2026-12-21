@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::config::folder_trust;
+use crate::config::{ReasoningEffort, folder_trust};
 use crate::model;
 use crate::subagent_types::SubagentType;
 
@@ -28,6 +28,8 @@ struct Frontmatter {
     tools: Option<Vec<String>>,
     #[serde(default, deserialize_with = "present_string")]
     model: Option<String>,
+    #[serde(default, deserialize_with = "present_effort")]
+    reasoning_effort: Option<ReasoningEffort>,
 }
 
 fn ascii_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
@@ -46,6 +48,12 @@ fn yaml_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::
 
 fn present_string<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     ascii_string(deserializer).map(Some)
+}
+
+fn present_effort<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ReasoningEffort>, D::Error> {
+    ReasoningEffort::deserialize(deserializer).map(Some)
 }
 
 fn present_tools<'de, D: Deserializer<'de>>(
@@ -78,6 +86,9 @@ pub struct EffectiveAgentDefinition {
     pub system_prompt: String,
     pub allowed_tools: Vec<String>,
     pub model: Option<String>,
+    /// Absent when the agent sets none, so older frozen snapshots keep their bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl EffectiveAgentDefinition {
@@ -457,6 +468,7 @@ fn resolve(
                 .map(|name| canonical_tool_name(name).to_string())
                 .collect(),
             model: None,
+            reasoning_effort: None,
         }
     } else {
         resolve(parent_name, definitions, visiting)?
@@ -473,6 +485,9 @@ fn resolve(
     }
     if definition.header.model.is_some() {
         effective.model = definition.header.model.clone();
+    }
+    if definition.header.reasoning_effort.is_some() {
+        effective.reasoning_effort = definition.header.reasoning_effort;
     }
     effective.allowed_tools.sort();
     effective.allowed_tools.dedup();
@@ -535,6 +550,9 @@ mod tests {
             valid.replace("name: audit", "name: audit\ntools: null"),
             valid.replace("name: audit", "name: audit\nmodel: not-a-model"),
             valid.replace("name: audit", "name: audit\nmodel: null"),
+            valid.replace("name: audit", "name: audit\nreasoning_effort: medium"),
+            valid.replace("name: audit", "name: audit\nreasoning_effort: null"),
+            valid.replace("name: audit", "name: audit\nreasoning_effort: [low]"),
             valid.replace("description: Review source", "description: ''"),
             valid.replace("description: Review source", "description: 42"),
             valid.replace("Review source", "Review\u{1b} source"),
@@ -702,6 +720,82 @@ mod tests {
                 .ends_with("Parent policy.\n\nChild policy.")
         );
         assert!(catalog.agents["empty"].allowed_tools.is_empty());
+    }
+
+    #[test]
+    fn reasoning_effort_is_read_from_frontmatter_and_inherited() {
+        use crate::config::ReasoningEffort;
+
+        let home = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let directory = home.path().join("agents");
+        write_agent(
+            &directory,
+            "parent.md",
+            "finder",
+            "reasoning_effort: low\n",
+            "Search quickly.",
+        );
+        write_agent(
+            &directory,
+            "child.md",
+            "deep-finder",
+            "extends: finder\nreasoning_effort: max\n",
+            "Think it through.",
+        );
+        write_agent(
+            &directory,
+            "inherit.md",
+            "quick-finder",
+            "extends: finder\n",
+            "Stay brief.",
+        );
+        write_agent(&directory, "plain.md", "plain", "", "No effort set.");
+        let catalog = AgentCatalog::discover_in(project.path(), Some(home.path()), &tools(), &[]);
+        assert!(catalog.diagnostics.is_empty(), "{:?}", catalog.diagnostics);
+
+        assert_eq!(
+            catalog.agents["finder"].reasoning_effort,
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(
+            catalog.agents["deep-finder"].reasoning_effort,
+            Some(ReasoningEffort::Max)
+        );
+        assert_eq!(
+            catalog.agents["quick-finder"].reasoning_effort,
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(catalog.agents["plain"].reasoning_effort, None);
+    }
+
+    #[test]
+    fn a_frozen_definition_without_effort_keeps_its_old_shape() {
+        use crate::config::ReasoningEffort;
+
+        // Frozen definitions are hashed into continuation records, so an agent
+        // that sets no effort must serialize exactly as it did before.
+        let old = serde_json::json!({
+            "name": "audit",
+            "description": "Review source",
+            "system_prompt": "Inspect code.",
+            "allowed_tools": ["read_file"],
+            "model": null
+        });
+        let definition: EffectiveAgentDefinition = serde_json::from_value(old.clone()).unwrap();
+        assert_eq!(definition.reasoning_effort, None);
+        assert_eq!(serde_json::to_value(&definition).unwrap(), old);
+
+        let with_effort = EffectiveAgentDefinition {
+            reasoning_effort: Some(ReasoningEffort::High),
+            ..definition
+        };
+        let value = serde_json::to_value(&with_effort).unwrap();
+        assert_eq!(value["reasoning_effort"], "high");
+        assert_eq!(
+            serde_json::from_value::<EffectiveAgentDefinition>(value).unwrap(),
+            with_effort
+        );
     }
 
     #[test]

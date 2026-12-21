@@ -2409,6 +2409,7 @@ impl WorkflowRunner {
             prompt: call.prompt.clone(),
             subagent_type: SubagentType::General,
             model: None,
+            reasoning_effort: None,
             depth: 1,
             emit_deltas: true,
             headless_root: false,

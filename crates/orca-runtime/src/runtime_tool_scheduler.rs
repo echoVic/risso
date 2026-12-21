@@ -306,6 +306,7 @@ mod tests {
                 system_prompt: "Inspect the workspace".to_string(),
                 allowed_tools: vec!["read_file".to_string()],
                 model: None,
+                reasoning_effort: None,
             },
         );
         let fetch = |id| ToolRequest {

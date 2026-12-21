@@ -427,11 +427,13 @@ mod tests {
             system_prompt: "Report source findings.".to_string(),
             allowed_tools: allowed_tools.clone(),
             model: None,
+            reasoning_effort: None,
         });
         let request = ChildAgentRequest {
             prompt: "inspect source".to_string(),
             subagent_type: SubagentType::Custom("desktop-audit".to_string()),
             model: None,
+            reasoning_effort: None,
             depth: 1,
             emit_deltas: false,
             headless_root: false,

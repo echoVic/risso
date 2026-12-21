@@ -221,6 +221,26 @@ fork history for queued launches and resumes. If that saved history is damaged,
 other tasks can still run. To continue an existing child, use `resume_from` and
 omit `context`.
 
+A child runs at its parent's reasoning effort unless you set its own. The
+`subagent` tool takes `reasoning_effort` (`low`, `high`, or `max`). A custom
+agent file in a trusted project's `.risso/agents/`, or in `agents/` under the
+Risso home, can set the same key in its front matter, next to `model`:
+
+```markdown
+---
+name: finder
+description: Find files and symbols quickly
+reasoning_effort: low
+---
+Search the repository and report the paths you find.
+```
+
+The effort in the call wins. Next comes the agent file, or the agent it
+extends. Otherwise the child uses the parent's effort. A fork always uses the
+parent's effort. When you resume a custom agent, an effort set by its file or by
+the call that started it still applies. Otherwise a resumed child uses the
+effort in the resume call, or the parent's.
+
 ## Credentials
 
 Prefer an environment variable:

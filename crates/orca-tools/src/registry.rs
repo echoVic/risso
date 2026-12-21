@@ -1167,6 +1167,11 @@ fn register_builtin_tools(registry: &mut ToolRegistry, apply_patch: bool) {
                         ],
                         "description": "Override: auto routes, flash favors speed, pro deep reasoning."
                     },
+                    "reasoning_effort": {
+                        "type": "string",
+                        "enum": ["low", "high", "max"],
+                        "description": "Reasoning effort; omit to inherit, use low for quick lookups and simple edits."
+                    },
                     "context": {
                         "type": "string",
                         "enum": ["fresh", "fork"],

@@ -714,6 +714,92 @@ fn a_child_agent_on_another_model_uses_that_models_context_window() {
     assert_eq!(window_for(Some(PRO_MODEL)), 400_000);
 }
 
+/// The effort the child's provider requests are sent with.
+fn child_effort(
+    parent: &RunConfig,
+    request: &ChildAgentRequest,
+) -> orca_core::config::ReasoningEffort {
+    let mut effort = None;
+    let (result, _) = run_child_agent_with_executor(parent, request, |child_config, request, _| {
+        let setup = prepare_child_agent_loop(
+            child_config,
+            request,
+            std::env::temp_dir().as_path(),
+            &ProjectInstructions::default(),
+            &MemoryBlock::default(),
+        );
+        effort = Some(setup.provider_config.reasoning_effort);
+        Ok(ChildAgentResult {
+            status: RunStatus::Success,
+            final_message: None,
+            error: None,
+            budget_usage: None,
+        })
+    });
+    assert_eq!(result.status, RunStatus::Success, "{:?}", result.error);
+    effort.expect("the executor ran")
+}
+
+#[test]
+fn a_child_agent_runs_at_the_requested_reasoning_effort_or_the_parents() {
+    use orca_core::config::ReasoningEffort;
+
+    let mut parent = config(Some(PRO_MODEL));
+    parent.reasoning_effort = ReasoningEffort::Max;
+    let mut request = ChildAgentRequest::new(
+        "inspect repo".to_string(),
+        SubagentType::Explorer,
+        None,
+        1,
+        false,
+    );
+    assert_eq!(request.reasoning_effort, None);
+    assert_eq!(child_effort(&parent, &request), ReasoningEffort::Max);
+
+    request.reasoning_effort = Some(ReasoningEffort::Low);
+    assert_eq!(child_effort(&parent, &request), ReasoningEffort::Low);
+
+    parent.reasoning_effort = ReasoningEffort::High;
+    request.reasoning_effort = None;
+    assert_eq!(child_effort(&parent, &request), ReasoningEffort::High);
+}
+
+#[test]
+fn a_custom_agent_runs_at_the_effort_frozen_in_its_definition() {
+    use orca_core::config::ReasoningEffort;
+    use orca_core::subagent_types::agent_definition::EffectiveAgentDefinition;
+
+    let mut parent = config(Some(PRO_MODEL));
+    parent.reasoning_effort = ReasoningEffort::Max;
+    let definition = |effort| EffectiveAgentDefinition {
+        name: "finder".into(),
+        description: "Search quickly".into(),
+        system_prompt: "Search the tree.".into(),
+        allowed_tools: vec!["read_file".into()],
+        model: None,
+        reasoning_effort: effort,
+    };
+    let mut request = ChildAgentRequest::new(
+        "inspect repo".to_string(),
+        SubagentType::Custom("finder".into()),
+        None,
+        1,
+        false,
+    );
+
+    parent.subagents.effective_definition = Some(definition(Some(ReasoningEffort::Low)));
+    assert_eq!(child_effort(&parent, &request), ReasoningEffort::Low);
+    // The frozen choice is the agent's identity; a later call cannot change it.
+    request.reasoning_effort = Some(ReasoningEffort::High);
+    assert_eq!(child_effort(&parent, &request), ReasoningEffort::Low);
+
+    // An agent frozen without an effort runs like a built-in child.
+    parent.subagents.effective_definition = Some(definition(None));
+    assert_eq!(child_effort(&parent, &request), ReasoningEffort::High);
+    request.reasoning_effort = None;
+    assert_eq!(child_effort(&parent, &request), ReasoningEffort::Max);
+}
+
 #[test]
 fn compact_child_agent_conversation_uses_runtime_compaction_step() {
     let request = ChildAgentRequest::new(
@@ -2215,6 +2301,7 @@ fn run_child_agent_applies_subagent_model_override() {
         prompt: "inspect repo".to_string(),
         subagent_type: SubagentType::General,
         model: Some(FLASH_MODEL.to_string()),
+        reasoning_effort: None,
         depth: 1,
         emit_deltas: false,
         headless_root: false,
@@ -2248,6 +2335,7 @@ fn run_child_agent_ignores_auto_override() {
         prompt: "inspect repo".to_string(),
         subagent_type: SubagentType::General,
         model: Some(AUTO_MODEL.to_string()),
+        reasoning_effort: None,
         depth: 1,
         emit_deltas: false,
         headless_root: false,
@@ -2279,6 +2367,7 @@ fn run_child_agent_preserves_cost_tracker_on_loop_error() {
         prompt: "inspect repo".to_string(),
         subagent_type: SubagentType::General,
         model: None,
+        reasoning_effort: None,
         depth: 1,
         emit_deltas: false,
         headless_root: false,

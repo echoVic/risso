@@ -2177,6 +2177,7 @@ mod tests {
                     system_prompt: "Report source findings.".to_string(),
                     allowed_tools: vec!["computer".to_string(), "read_file".to_string()],
                     model: None,
+                    reasoning_effort: None,
                 },
             );
             let session = InteractiveSession::new_with_preloaded_and_mcp_registry(
@@ -2547,6 +2548,7 @@ mod tests {
                     system_prompt: "Report source findings.".into(),
                     allowed_tools: vec!["read_file".into()],
                     model: None,
+                    reasoning_effort: None,
                 },
             );
             assert!(

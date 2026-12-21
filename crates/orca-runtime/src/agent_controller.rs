@@ -241,6 +241,8 @@ pub(crate) struct AgentLaunchRequest {
     pub(crate) description: String,
     pub(crate) prompt: String,
     pub(crate) model: Option<String>,
+    /// `None` keeps the effort in `config`.
+    pub(crate) reasoning_effort: Option<orca_core::config::ReasoningEffort>,
     pub(crate) subagent_type: SubagentType,
     pub(crate) mode: AgentRunMode,
     pub(crate) config: RunConfig,
@@ -367,6 +369,9 @@ impl AgentController {
                     return Err(io::Error::other(message));
                 }
             };
+        }
+        if let Some(effort) = request.reasoning_effort {
+            child_config.reasoning_effort = effort;
         }
 
         let child = match self.host.start_agent_thread(

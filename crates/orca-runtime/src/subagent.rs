@@ -18,6 +18,9 @@ pub struct SubagentRequest {
     pub prompt: String,
     pub subagent_type: SubagentType,
     pub model: Option<String>,
+    /// `None` keeps the parent's effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<orca_core::config::ReasoningEffort>,
     #[serde(default, skip_serializing_if = "is_fresh")]
     pub(crate) context: RoleContextPolicy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -84,6 +87,8 @@ pub fn create_subagent_request(tool_request: &ToolRequest) -> SubagentRequest {
         .unwrap_or_default();
     let model = extract_subagent_field(tool_request, "model")
         .filter(|model| orca_core::model::validate_model(model).is_ok());
+    let reasoning_effort = extract_subagent_json_field(tool_request, "reasoning_effort")
+        .and_then(|value| serde_json::from_value(value).ok());
     let context = match extract_subagent_field(tool_request, "context").as_deref() {
         Some("fork") => RoleContextPolicy::Fork,
         _ => RoleContextPolicy::Fresh,
@@ -113,6 +118,7 @@ pub fn create_subagent_request(tool_request: &ToolRequest) -> SubagentRequest {
         prompt,
         subagent_type,
         model,
+        reasoning_effort,
         context,
         fork_prefix_ref: None,
         captured_fork_prefix: None,
@@ -293,6 +299,10 @@ pub(crate) fn freeze_agent_request(
         .with_subagent_override(request.model.clone())
         .as_option();
     request.model = definition.model.clone();
+    // Unlike the model, an effort left unset is not frozen: the child keeps
+    // whatever its parent runs at when it starts.
+    request.reasoning_effort = request.reasoning_effort.or(definition.reasoning_effort);
+    definition.reasoning_effort = request.reasoning_effort;
     request.delegation = Some(delegation.clone());
     request.frozen_agent = Some(FrozenAgentConfig {
         definition,
@@ -531,5 +541,117 @@ mod tests {
         let result = create_subagent_request(&req);
         assert_eq!(result.description, "fallback desc");
         assert_eq!(result.prompt, "fallback desc");
+    }
+
+    fn request_with(arguments: serde_json::Value) -> SubagentRequest {
+        create_subagent_request(&ToolRequest {
+            id: "effort".to_string(),
+            name: ToolName::Subagent,
+            action: ActionKind::Agent,
+            target: None,
+            raw_arguments: Some(arguments.to_string()),
+        })
+    }
+
+    #[test]
+    fn create_request_reads_the_reasoning_effort() {
+        use orca_core::config::ReasoningEffort;
+
+        for (value, expected) in [
+            ("low", Some(ReasoningEffort::Low)),
+            ("high", Some(ReasoningEffort::High)),
+            ("max", Some(ReasoningEffort::Max)),
+            // Like an unknown model, an unknown effort leaves the parent's.
+            ("medium", None),
+        ] {
+            let request = request_with(serde_json::json!({
+                "description": "scan", "prompt": "scan", "reasoning_effort": value
+            }));
+            assert_eq!(request.reasoning_effort, expected, "{value}");
+        }
+        let request = request_with(serde_json::json!({"description": "scan", "prompt": "scan"}));
+        assert_eq!(request.reasoning_effort, None);
+    }
+
+    #[test]
+    fn a_launch_request_carries_the_reasoning_effort_to_a_detached_worker() {
+        use orca_core::config::ReasoningEffort;
+
+        let request = request_with(serde_json::json!({
+            "description": "scan", "prompt": "scan", "reasoning_effort": "low"
+        }));
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert_eq!(encoded["reasoning_effort"], "low");
+        let decoded: SubagentRequest = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.reasoning_effort, Some(ReasoningEffort::Low));
+
+        // A request written without an effort reads back as "inherit".
+        let mut encoded = serde_json::to_value(request_with(
+            serde_json::json!({"description": "scan", "prompt": "scan"}),
+        ))
+        .unwrap();
+        assert!(encoded.get("reasoning_effort").is_none(), "{encoded}");
+        encoded.as_object_mut().unwrap().remove("reasoning_effort");
+        let decoded: SubagentRequest = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.reasoning_effort, None);
+    }
+
+    #[test]
+    fn a_custom_agent_freezes_the_effort_the_call_or_its_file_chose() {
+        use orca_core::config::ReasoningEffort;
+        use orca_core::subagent_types::agent_definition::{AgentCatalog, EffectiveAgentDefinition};
+
+        let catalog = |effort: Option<ReasoningEffort>| {
+            let definition = EffectiveAgentDefinition {
+                name: "finder".into(),
+                description: "Search quickly".into(),
+                system_prompt: "Search the tree.".into(),
+                allowed_tools: vec!["read_file".into()],
+                model: None,
+                reasoning_effort: effort,
+            };
+            std::sync::Arc::new(AgentCatalog {
+                agents: [("finder".to_string(), definition)].into(),
+                diagnostics: Vec::new(),
+            })
+        };
+        let cwd = tempfile::tempdir().unwrap();
+        let config = RunConfig {
+            reasoning_effort: ReasoningEffort::Max,
+            ..RunConfig::default()
+        };
+        let freeze = |file: Option<ReasoningEffort>, call: Option<&str>| {
+            let mut arguments = serde_json::json!({
+                "description": "scan", "prompt": "scan", "subagent_type": "finder"
+            });
+            if let Some(call) = call {
+                arguments["reasoning_effort"] = call.into();
+            }
+            let mut request = request_with(arguments);
+            freeze_agent_request(
+                Some(catalog(file)),
+                &config,
+                cwd.path(),
+                &McpRegistry::default(),
+                &mut request,
+            )
+            .unwrap();
+            let frozen = request.frozen_agent.as_ref().unwrap();
+            assert_eq!(frozen.definition.reasoning_effort, request.reasoning_effort);
+            request.reasoning_effort
+        };
+
+        // The call wins over the file, the file over the parent; with
+        // neither, nothing is frozen and the child runs at the parent's.
+        assert_eq!(
+            freeze(Some(ReasoningEffort::Low), Some("high")),
+            Some(ReasoningEffort::High)
+        );
+        assert_eq!(
+            freeze(Some(ReasoningEffort::Low), None),
+            Some(ReasoningEffort::Low)
+        );
+        assert_eq!(freeze(None, Some("low")), Some(ReasoningEffort::Low));
+        assert_eq!(freeze(None, None), None);
     }
 }

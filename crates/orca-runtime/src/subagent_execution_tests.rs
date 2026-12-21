@@ -1337,6 +1337,76 @@ fn sync_subagent_uses_injected_child_executor() {
     );
 }
 
+fn effort_reporting_child_executor<W: io::Write>(
+    config: &RunConfig,
+    _request: &ChildAgentRequest,
+    _runtime: &mut ChildAgentRuntime<'_, W>,
+    _child_cost_tracker: &mut CostTracker,
+) -> io::Result<ChildAgentResult> {
+    Ok(ChildAgentResult {
+        status: RunStatus::Success,
+        final_message: Some(format!("effort={}", config.reasoning_effort.as_str())),
+        error: None,
+        budget_usage: None,
+    })
+}
+
+#[test]
+fn sync_subagent_runs_at_the_reasoning_effort_the_call_names() {
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let config = config(SubagentConfig::default());
+    let run = |arguments: serde_json::Value| {
+        let mut events = EventFactory::new("subagent-effort".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let request = tool_types::ToolRequest {
+            raw_arguments: Some(arguments.to_string()),
+            ..subagent_request("effort")
+        };
+        let mut cost_tracker = CostTracker::new(None);
+        let task_registry = TaskRegistry::new("subagent-effort".to_string());
+        let mut event_error = None;
+        let (result, _receipt) = super::execute_subagent_tool(
+            &config,
+            cwd.path(),
+            &mut events,
+            &mut sink,
+            &request,
+            0,
+            &ProjectInstructions::default(),
+            &MemoryBlock::default(),
+            &McpRegistry::default(),
+            &HookRunner::default(),
+            false,
+            &mut cost_tracker,
+            &CancelToken::new(),
+            &task_registry,
+            None,
+            None,
+            effort_reporting_child_executor::<io::Sink>,
+            &mut event_error,
+            None,
+        )
+        .expect("subagent tool");
+        assert_eq!(
+            result.status,
+            tool_types::ToolStatus::Completed,
+            "{:?}",
+            result.error
+        );
+        result.output.unwrap_or_default()
+    };
+
+    let low = run(serde_json::json!({"mode": "sync",
+        "description": "scan", "prompt": "scan", "reasoning_effort": "low"
+    }));
+    assert!(low.contains("effort=low"), "{low}");
+    // The parent in `config` runs at max; omitting the effort keeps it.
+    let inherited = run(serde_json::json!({"mode": "sync",
+        "description": "scan", "prompt": "scan"
+    }));
+    assert!(inherited.contains("effort=max"), "{inherited}");
+}
+
 #[test]
 fn sync_subagent_child_executor_receives_scoped_permission_handler() {
     let cwd = tempfile::tempdir().expect("temp cwd");
@@ -2588,9 +2658,19 @@ fn launch_hosted_sync_child_with(
     label: &str,
     prompt: &str,
 ) -> (tool_types::ToolResult, String) {
+    let request = hosted_request(label, "delegated child", prompt);
+    launch_hosted_sync_child_for(controller, config, cwd, label, request)
+}
+
+fn launch_hosted_sync_child_for(
+    controller: crate::agent_controller::AgentController,
+    config: RunConfig,
+    cwd: &std::path::Path,
+    label: &str,
+    request: tool_types::ToolRequest,
+) -> (tool_types::ToolResult, String) {
     let mut events = EventFactory::new(label.to_string());
     let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
-    let request = hosted_request(label, "delegated child", prompt);
     let instructions = ProjectInstructions::default();
     let memory = MemoryBlock::default();
     let mcp_registry = McpRegistry::default();
@@ -2751,6 +2831,57 @@ fn child_session_record_types(home: &std::path::Path, child_thread_id: &str) -> 
         .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
         .filter_map(|record| record["type"].as_str().map(str::to_string))
         .collect()
+}
+
+/// A child the host runs on its own thread takes the effort the call
+/// names; without one it keeps the parent's.
+#[test]
+fn a_hosted_child_runs_at_the_reasoning_effort_the_call_names() {
+    let home = tempfile::tempdir().expect("temp home");
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().expect("temp cwd");
+    let host = crate::runtime_host::RuntimeHost::start().expect("start runtime host");
+    let host_handle = host.handle();
+    let effort_of_child = |label: &str, effort: Option<&str>| {
+        let mut arguments = serde_json::json!({"mode": "sync",
+            "description": "delegated child",
+            "prompt": "mock_stream_delay_ms 1",
+        });
+        if let Some(effort) = effort {
+            arguments["reasoning_effort"] = effort.into();
+        }
+        let request = tool_types::ToolRequest {
+            raw_arguments: Some(arguments.to_string()),
+            ..subagent_request(label)
+        };
+        let (result, child_thread_id) = launch_hosted_sync_child_for(
+            parent_controller(&host_handle, label, false),
+            config_in(cwd.path(), SubagentConfig::default()),
+            cwd.path(),
+            label,
+            request,
+        );
+        assert_eq!(
+            result.status,
+            tool_types::ToolStatus::Completed,
+            "{:?}",
+            result.error
+        );
+        child_surface_snapshot(&host_handle, &child_thread_id)
+            .settings
+            .effective
+            .reasoning_effort
+    };
+
+    assert_eq!(
+        effort_of_child("hosted-effort-low", Some("low")),
+        crate::surface::SurfaceReasoningEffort::Low
+    );
+    assert_eq!(
+        effort_of_child("hosted-effort-inherited", None),
+        crate::surface::SurfaceReasoningEffort::Max
+    );
+    host.shutdown().expect("shutdown runtime host");
 }
 
 /// Under a host that was not asked to keep its subagents, a delegated

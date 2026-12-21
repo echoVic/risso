@@ -174,6 +174,23 @@ max_investigation_tool_calls = 8
 
 `subagent` 默认使用 `context: "fresh"`，子代理从一份独立的任务说明开始。任务需要父代理已完成的对话时，可传入 `context: "fork"`。Risso 会沿用父代理发给 DeepSeek 的系统提示词、工具及其顺序、模型和推理强度，再用一条用户消息加入子任务和角色要求。父代理当前轮次不会传给子代理，子代理只报告自己的工作。工具调用超出子代理的角色权限时，Risso 会在执行时拒绝。启动时如果父代理还没有完成任何一轮，或 Risso 无法取得父代理的请求前缀，Risso 会提示本次从空白上下文开始。Risso 会脱敏并私密保存继承的对话，供排队启动和恢复使用。保存的对话损坏时，其他任务仍可运行。续跑已有子代理时，使用 `resume_from` 并省略 `context`。
 
+子代理默认沿用父代理的推理强度，也可以单独设置。`subagent` 工具接受
+`reasoning_effort`（`low`、`high` 或 `max`）。放在受信任项目的 `.risso/agents/` 或 Risso 主目录下
+`agents/` 中的自定义代理文件，也可以在 front matter 里设置同一个键，写在 `model` 旁边：
+
+```markdown
+---
+name: finder
+description: Find files and symbols quickly
+reasoning_effort: low
+---
+Search the repository and report the paths you find.
+```
+
+调用里给出的推理强度优先，其次是代理文件或它所继承（extends）的代理，否则使用父代理的推理强度。
+fork 子代理始终使用父代理的推理强度。续跑自定义代理时，代理文件或启动调用设置的推理强度仍然有效。
+其他情况下，续跑的子代理使用续跑调用里给出的推理强度，没有给出时使用父代理的。
+
 ## 凭据
 
 优先使用环境变量：
