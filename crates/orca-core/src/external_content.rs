@@ -155,6 +155,20 @@ pub fn redact_around_markers(text: &str, redact: impl Fn(&str) -> String) -> Opt
     Some(saved)
 }
 
+/// The source each marked block in `text` names, in order, as Risso would
+/// make it: a label written into the text by hand is cleaned and redacted
+/// the same way a new one is.
+pub fn marked_sources(text: &str) -> Vec<ExternalSource> {
+    blocks(text)
+        .into_iter()
+        .filter_map(|block| {
+            let open = &text[block.start..block.body.start - 1];
+            let (_, label) = open.rsplit_once(SOURCE)?;
+            Some(ExternalSource::new(label.strip_suffix("\">")?, None))
+        })
+        .collect()
+}
+
 /// A well-formed marked block in a text: where it starts and ends, and where
 /// its body lies.
 struct Block {
@@ -347,6 +361,30 @@ mod tests {
         for source in [&page, &quoted, &passed_on] {
             assert_eq!(redact_sensitive_text(source.label()), source.label());
         }
+    }
+
+    #[test]
+    fn the_sources_a_text_marks_are_read_back_as_they_were_made() {
+        let page = page();
+        let search = ExternalSource::new("web_search", Some("deploy \"notes\" <now>"));
+        let text = format!(
+            "ERROR: {}\nnot a block: {}\n{}",
+            mark(&page, "Gone"),
+            mark(&search, "inline"),
+            mark(&search, "Found"),
+        );
+        assert_eq!(marked_sources(&text), [page, search.clone()]);
+        assert_eq!(search.label(), "web_search deploy %22notes%22 %3Cnow%3E");
+        assert!(marked_sources("no blocks here").is_empty());
+        // A block not made by Risso still names a clean, redacted source.
+        let forged = "<external-data id=\"1\" source=\"web_fetch https://x?token=abc123\">\nbody\n</external-data id=\"1\">";
+        assert_eq!(
+            marked_sources(forged)
+                .iter()
+                .map(ExternalSource::label)
+                .collect::<Vec<_>>(),
+            ["web_fetch https://x?token=<redacted>"]
+        );
     }
 
     #[test]
