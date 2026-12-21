@@ -1,0 +1,1451 @@
+//! Recognizes shell commands whose effect Risso cannot undo.
+//!
+//! A command recognized here needs a person's confirmation even in
+//! auto-edit and full-auto, and is denied where nobody can confirm. Deleting
+//! files that all lie inside the workspace is not irreversible: Risso keeps a
+//! copy of them for rewind first (`deletion_capture`), and only asks when it
+//! cannot.
+
+use std::path::{Path, PathBuf};
+
+use crate::shell_words::{ShellDialect, ShellWord};
+
+/// Where a command runs and which folders count as the workspace.
+pub(crate) struct CommandScope<'a> {
+    /// The command's working directory.
+    pub(crate) cwd: &'a Path,
+    /// The workspace roots.
+    pub(crate) roots: &'a [PathBuf],
+    /// What `~` stands for.
+    pub(crate) home: Option<&'a Path>,
+}
+
+/// What a command does that matters before it runs.
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(crate) struct CommandAssessment {
+    /// Each part of the command that cannot be undone.
+    pub(crate) irreversible: Vec<Irreversible>,
+    /// What the command deletes inside the workspace.
+    pub(crate) deletions: Vec<Deletion>,
+}
+
+/// One part of a command that cannot be undone.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Irreversible {
+    pub(crate) kind: IrreversibleKind,
+    /// The command as the person and the model see it, e.g. `git push --force`.
+    pub(crate) command: String,
+}
+
+/// A deletion inside the workspace.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Deletion {
+    /// The command that deletes, as shown to the person.
+    pub(crate) command: String,
+    pub(crate) target: DeletionTarget,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum DeletionTarget {
+    /// The entry this path names, with links in its folders resolved.
+    Path(PathBuf),
+    /// The entries a wildcard pattern matches below `base`.
+    Pattern { base: PathBuf, pattern: String },
+}
+
+/// Why a command cannot be undone. Each kind names the commands it covers.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum IrreversibleKind {
+    /// `rm`, `rmdir`, `unlink`; PowerShell `Remove-Item` and its aliases; cmd
+    /// `del`, `erase`, `rd /s`, `rmdir /s` — on a target outside the workspace.
+    DeleteOutside,
+    /// The same deletions on a target Risso cannot resolve before the command
+    /// runs: a variable, a command substitution, `~user`, or a wildcard that
+    /// reaches outside the workspace.
+    DeleteUnresolved,
+    /// The same deletions inside the workspace, when Risso cannot keep a copy
+    /// of what they delete. Holds why.
+    DeleteUncopied(String),
+    /// `find … -delete`, `find … -exec rm`, `xargs rm`.
+    HiddenDelete,
+    /// `shred`.
+    Shred,
+    /// `git reset --hard`, `git checkout -- <paths>`, `git checkout .`,
+    /// `git restore` without `--staged`.
+    DiscardChanges,
+    /// `git clean -f`.
+    CleanUntracked,
+    /// `git stash drop`, `git stash clear`.
+    DropStash,
+    /// `git push --force`, `-f`, `--force-with-lease`, or a `+` refspec.
+    ForcePush,
+    /// `git push --mirror`.
+    MirrorPush,
+    /// `git push --delete`, `-d`, or a `:` refspec.
+    DeleteRemoteRef,
+    /// `dd` with `of=`.
+    RawWrite,
+    /// `mkfs*`, `diskutil erase*`, Windows `format`, PowerShell `Format-Volume`.
+    EraseDisk,
+    /// `gh repo delete`.
+    DeleteRepository,
+    /// `gh release delete`.
+    DeleteRelease,
+    /// `kubectl delete`.
+    DeleteKubernetes,
+    /// `terraform destroy`, `terraform apply -destroy`.
+    DestroyInfrastructure,
+    /// `aws s3 rm`.
+    DeleteS3Objects,
+    /// `aws s3 rb`.
+    DeleteS3Bucket,
+}
+
+impl IrreversibleKind {
+    /// What the command does, and what to do instead where nobody can
+    /// confirm it.
+    fn text(&self) -> (String, &'static str) {
+        const TELL: &str = "tell the person what to delete.";
+        match self {
+            Self::DeleteOutside => (
+                "deletes files outside the workspace".into(),
+                "delete only files inside the workspace, or tell the person what to delete.",
+            ),
+            Self::DeleteUnresolved => (
+                "deletes paths Risso cannot check before it runs".into(),
+                "name the files inside the workspace as plain paths, or tell the person what to delete.",
+            ),
+            Self::DeleteUncopied(why) => (
+                format!("deletes files Risso cannot keep a copy of ({why})"),
+                TELL,
+            ),
+            Self::HiddenDelete => (
+                "deletes files Risso cannot see before it runs".into(),
+                "list the files first and delete them by name with rm, or tell the person what to delete.",
+            ),
+            Self::Shred => (
+                "overwrites files so they cannot be recovered".into(),
+                "delete them with rm, or tell the person what to shred.",
+            ),
+            Self::DiscardChanges => (
+                "discards uncommitted changes".into(),
+                "commit or stash the changes first, or tell the person what to discard.",
+            ),
+            Self::CleanUntracked => (
+                "deletes untracked files".into(),
+                "list them with git clean -n, or tell the person what to remove.",
+            ),
+            Self::DropStash => (
+                "deletes stashed changes".into(),
+                "keep the stash, or tell the person which stash to drop.",
+            ),
+            Self::ForcePush => (
+                "rewrites the remote branch".into(),
+                "push without --force, or tell the person what needs a force push.",
+            ),
+            Self::MirrorPush => (
+                "overwrites and deletes branches on the remote".into(),
+                "push the branches you need by name, or tell the person what needs a mirror push.",
+            ),
+            Self::DeleteRemoteRef => (
+                "deletes a branch or tag on the remote".into(),
+                "tell the person which remote branch or tag to delete.",
+            ),
+            Self::RawWrite => (
+                "writes raw data over a file or disk".into(),
+                "write files with normal commands, or tell the person what dd should write.",
+            ),
+            Self::EraseDisk => (
+                "erases a disk".into(),
+                "tell the person which disk to erase.",
+            ),
+            Self::DeleteRepository => ("deletes a GitHub repository".into(), TELL),
+            Self::DeleteRelease => ("deletes a GitHub release".into(), TELL),
+            Self::DeleteKubernetes => ("deletes Kubernetes resources".into(), TELL),
+            Self::DestroyInfrastructure => (
+                "destroys infrastructure".into(),
+                "tell the person what to destroy.",
+            ),
+            Self::DeleteS3Objects => ("deletes objects from S3".into(), TELL),
+            Self::DeleteS3Bucket => ("deletes an S3 bucket".into(), TELL),
+        }
+    }
+}
+
+impl Irreversible {
+    /// The line the confirmation shows.
+    pub(crate) fn confirmation(&self) -> String {
+        let (effect, _) = self.kind.text();
+        format!("Irreversible: {} {effect}.", self.command)
+    }
+
+    /// What the model reads when nobody can confirm.
+    pub(crate) fn denial(&self) -> String {
+        let (effect, instead) = self.kind.text();
+        format!(
+            "Denied: {} {effect}, and nobody is here to confirm it. Do not retry it; {instead}",
+            self.command
+        )
+    }
+}
+
+/// Reads `command`, written for `dialect`, run in `scope`.
+pub(crate) fn assess(
+    command: &str,
+    dialect: ShellDialect,
+    scope: &CommandScope<'_>,
+) -> CommandAssessment {
+    let roots = scope
+        .roots
+        .iter()
+        .map(|root| root.canonicalize().unwrap_or_else(|_| root.clone()))
+        .collect::<Vec<_>>();
+    let mut reader = Reader {
+        roots: &roots,
+        home: scope.home,
+        assessment: CommandAssessment::default(),
+    };
+    reader.script(command, dialect, Some(scope.cwd.to_path_buf()), 0);
+    reader.assessment
+}
+
+/// How deep a nested command (`sh -c '…'`, `$(…)`) is still read.
+const MAX_NESTING: usize = 1;
+/// The longest command shown in a confirmation or a denial.
+const MAX_SHOWN_CHARS: usize = 60;
+
+struct Reader<'a> {
+    roots: &'a [PathBuf],
+    home: Option<&'a Path>,
+    assessment: CommandAssessment,
+}
+
+/// What a deletion target resolves to.
+enum Resolved {
+    Inside(DeletionTarget),
+    Outside,
+    Unresolved,
+}
+
+impl Reader<'_> {
+    /// Reads every simple command of `command`. `cwd` is `None` once a `cd`
+    /// went somewhere Risso cannot follow.
+    fn script(
+        &mut self,
+        command: &str,
+        dialect: ShellDialect,
+        mut cwd: Option<PathBuf>,
+        depth: usize,
+    ) {
+        let script = crate::shell_words::parse(command, dialect);
+        for words in &script.commands {
+            self.simple(words, dialect, &mut cwd, depth);
+        }
+        if depth < MAX_NESTING {
+            for substitution in &script.substitutions {
+                self.script(substitution, dialect, cwd.clone(), depth + 1);
+            }
+        }
+    }
+
+    fn found(&mut self, kind: IrreversibleKind, command: String) {
+        self.assessment
+            .irreversible
+            .push(Irreversible { kind, command });
+    }
+
+    /// Reads one simple command. Every program Risso recognizes as
+    /// irreversible is matched here; see [`IrreversibleKind`] for the list.
+    fn simple(
+        &mut self,
+        words: &[ShellWord],
+        dialect: ShellDialect,
+        cwd: &mut Option<PathBuf>,
+        depth: usize,
+    ) {
+        let words = crate::shell_words::strip_word_redirections(words);
+        let start = skip_prefixes(&words, dialect);
+        let Some(program_word) = words.get(start) else {
+            return;
+        };
+        if program_word.expands {
+            return;
+        }
+        let program = program_name(&program_word.text, dialect);
+        let arguments = &words[start + 1..];
+        let shown = || shown_command(&program, arguments);
+        let windows = dialect != ShellDialect::Posix;
+        match program.as_str() {
+            // Directory changes move where later relative paths point.
+            "cd" | "pushd" | "chdir" | "set-location" | "sl" | "push-location" => {
+                *cwd = self.changed_directory(arguments, dialect, cwd.as_deref());
+            }
+            "popd" | "pop-location" => *cwd = None,
+            // Deletions.
+            "rm" | "rmdir" | "unlink" if dialect == ShellDialect::Posix => {
+                let targets = posix_delete_targets(arguments);
+                self.deletion(&targets, dialect, cwd.as_deref(), shown());
+            }
+            "remove-item" | "rm" | "del" | "rd" | "rmdir" | "erase" | "ri"
+                if dialect == ShellDialect::PowerShell =>
+            {
+                if let Some(targets) = powershell_delete_targets(arguments) {
+                    self.deletion(&targets, dialect, cwd.as_deref(), shown());
+                }
+            }
+            "del" | "erase" if dialect == ShellDialect::Cmd => {
+                let targets = cmd_targets(arguments);
+                self.deletion(&targets, dialect, cwd.as_deref(), shown());
+            }
+            "rd" | "rmdir"
+                if dialect == ShellDialect::Cmd
+                    && arguments
+                        .iter()
+                        .any(|argument| argument.text.eq_ignore_ascii_case("/s")) =>
+            {
+                let targets = cmd_targets(arguments);
+                self.deletion(&targets, dialect, cwd.as_deref(), shown());
+            }
+            // Deletions whose targets are only known when they run.
+            "find" if find_deletes(arguments) => {
+                self.found(IrreversibleKind::HiddenDelete, shown())
+            }
+            "xargs" if xargs_deletes(arguments) => {
+                self.found(IrreversibleKind::HiddenDelete, shown())
+            }
+            "shred" => self.found(IrreversibleKind::Shred, shown()),
+            // git commands that discard work or rewrite a remote.
+            "git" => {
+                if let Some((kind, command)) = git(arguments) {
+                    self.found(kind, command);
+                }
+            }
+            // Raw disk writes and disk erasure.
+            "dd" if arguments
+                .iter()
+                .any(|argument| argument.text.starts_with("of=")) =>
+            {
+                self.found(IrreversibleKind::RawWrite, shown())
+            }
+            name if name == "mkfs" || name.starts_with("mkfs.") => {
+                self.found(IrreversibleKind::EraseDisk, shown())
+            }
+            "diskutil"
+                if first_positional(arguments)
+                    .is_some_and(|verb| verb.to_ascii_lowercase().starts_with("erase")) =>
+            {
+                self.found(IrreversibleKind::EraseDisk, shown())
+            }
+            "format" | "format-volume" if windows => {
+                self.found(IrreversibleKind::EraseDisk, shown())
+            }
+            // Remote deletions.
+            "gh" => {
+                let positionals = positionals(arguments);
+                let kind = match positionals.as_slice() {
+                    ["repo", "delete", ..] => Some(IrreversibleKind::DeleteRepository),
+                    ["release", "delete", ..] => Some(IrreversibleKind::DeleteRelease),
+                    _ => None,
+                };
+                if let Some(kind) = kind {
+                    self.found(kind, shown());
+                }
+            }
+            "kubectl" if has_word(arguments, "delete") => {
+                self.found(IrreversibleKind::DeleteKubernetes, shown())
+            }
+            "terraform"
+                if has_word(arguments, "destroy")
+                    || (has_word(arguments, "apply") && has_word(arguments, "-destroy")) =>
+            {
+                self.found(IrreversibleKind::DestroyInfrastructure, shown())
+            }
+            "aws" => {
+                let positionals = positionals(arguments);
+                let kind = positionals.windows(2).find_map(|pair| match pair {
+                    ["s3", "rm"] => Some(IrreversibleKind::DeleteS3Objects),
+                    ["s3", "rb"] => Some(IrreversibleKind::DeleteS3Bucket),
+                    _ => None,
+                });
+                if let Some(kind) = kind {
+                    self.found(kind, shown());
+                }
+            }
+            // Nested shells are read one level deep.
+            "sh" | "bash" | "zsh" | "dash" | "ksh" if depth < MAX_NESTING => {
+                if let Some(script) = posix_shell_script(arguments) {
+                    self.script(&script, ShellDialect::Posix, cwd.clone(), depth + 1);
+                }
+            }
+            "eval" if dialect == ShellDialect::Posix && depth < MAX_NESTING => {
+                let script = joined(arguments);
+                self.script(&script, ShellDialect::Posix, cwd.clone(), depth + 1);
+            }
+            "powershell" | "pwsh" if depth < MAX_NESTING => {
+                if let Some(script) = powershell_script(arguments) {
+                    self.script(&script, ShellDialect::PowerShell, cwd.clone(), depth + 1);
+                }
+            }
+            "cmd" if depth < MAX_NESTING => {
+                if let Some(script) = cmd_script(arguments) {
+                    self.script(&script, ShellDialect::Cmd, cwd.clone(), depth + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Records a deletion: irreversible when any target is outside the
+    /// workspace or cannot be resolved, otherwise a deletion to copy first.
+    fn deletion(
+        &mut self,
+        targets: &[ShellWord],
+        dialect: ShellDialect,
+        cwd: Option<&Path>,
+        shown: String,
+    ) {
+        let mut inside = Vec::new();
+        let mut irreversible = None;
+        for target in targets {
+            match self.resolve(target, dialect, cwd) {
+                Resolved::Inside(target) => inside.push(target),
+                Resolved::Outside => {
+                    irreversible = Some(IrreversibleKind::DeleteOutside);
+                    break;
+                }
+                Resolved::Unresolved => {
+                    irreversible.get_or_insert(IrreversibleKind::DeleteUnresolved);
+                }
+            }
+        }
+        if let Some(kind) = irreversible {
+            self.found(kind, shown);
+            return;
+        }
+        self.assessment
+            .deletions
+            .extend(inside.into_iter().map(|target| Deletion {
+                command: shown.clone(),
+                target,
+            }));
+    }
+
+    /// The directory a `cd` moves to, or `None` when it cannot be followed.
+    fn changed_directory(
+        &self,
+        arguments: &[ShellWord],
+        dialect: ShellDialect,
+        cwd: Option<&Path>,
+    ) -> Option<PathBuf> {
+        let mut operands = arguments.iter().filter(|argument| {
+            !(argument.text.starts_with('-') && argument.text.len() > 1)
+                && !(dialect == ShellDialect::Cmd && argument.text.starts_with('/'))
+        });
+        let Some(target) = operands.next() else {
+            // A bare `cd` goes home in sh; it prints the directory in cmd.
+            return match dialect {
+                ShellDialect::Cmd => cwd.map(Path::to_path_buf),
+                _ => self.home.map(Path::to_path_buf),
+            };
+        };
+        if target.text == "-" {
+            // The previous directory.
+            return None;
+        }
+        match self.resolve(target, dialect, cwd) {
+            Resolved::Inside(DeletionTarget::Path(path)) => Some(path),
+            Resolved::Outside => self.path_of(target, dialect, cwd),
+            _ => None,
+        }
+    }
+
+    /// The physical path `word` names, when it can be known statically.
+    fn path_of(
+        &self,
+        word: &ShellWord,
+        dialect: ShellDialect,
+        cwd: Option<&Path>,
+    ) -> Option<PathBuf> {
+        if word.expands || word.glob || word.text.is_empty() {
+            return None;
+        }
+        let text = host_path_text(&word.text, dialect)?;
+        let follow = text.ends_with('/') || text.ends_with(std::path::MAIN_SEPARATOR);
+        let path = if word.tilde && dialect != ShellDialect::Cmd {
+            let rest = text.strip_prefix('~')?;
+            if !(rest.is_empty()
+                || rest.starts_with('/')
+                || rest.starts_with(std::path::MAIN_SEPARATOR))
+            {
+                return None;
+            }
+            self.home?
+                .join(rest.trim_start_matches(['/', std::path::MAIN_SEPARATOR]))
+        } else {
+            let path = PathBuf::from(&text);
+            if path.is_absolute() {
+                path
+            } else if path.has_root()
+                || ((dialect != ShellDialect::Posix || cfg!(windows)) && has_drive_prefix(&text))
+            {
+                // A path from the root of the current drive, or relative to
+                // another drive's directory: not resolved here.
+                return None;
+            } else {
+                cwd?.join(path)
+            }
+        };
+        physical_path(&path, follow)
+    }
+
+    fn resolve(&self, word: &ShellWord, dialect: ShellDialect, cwd: Option<&Path>) -> Resolved {
+        if word.expands {
+            return Resolved::Unresolved;
+        }
+        if word.glob {
+            return self.resolve_pattern(word, dialect, cwd);
+        }
+        if word.tilde
+            && dialect != ShellDialect::Cmd
+            && !(word.text == "~" || word.text.starts_with("~/") || word.text.starts_with("~\\"))
+        {
+            // `~user`.
+            return Resolved::Unresolved;
+        }
+        if dialect != ShellDialect::Posix && !cfg!(windows) && is_windows_absolute(&word.text) {
+            return Resolved::Outside;
+        }
+        let Some(path) = self.path_of(word, dialect, cwd) else {
+            return Resolved::Unresolved;
+        };
+        if self.inside(&path) {
+            Resolved::Inside(DeletionTarget::Path(path))
+        } else {
+            Resolved::Outside
+        }
+    }
+
+    /// A wildcard target: the directory before the first wildcard must be
+    /// inside the workspace, and the rest must not climb out of it.
+    fn resolve_pattern(
+        &self,
+        word: &ShellWord,
+        dialect: ShellDialect,
+        cwd: Option<&Path>,
+    ) -> Resolved {
+        let Some(text) = host_path_text(&word.text, dialect) else {
+            return Resolved::Unresolved;
+        };
+        let separators: &[char] = &['/', std::path::MAIN_SEPARATOR];
+        let components = text.split(separators).collect::<Vec<_>>();
+        let Some(first_wildcard) = components
+            .iter()
+            .position(|component| component.contains(['*', '?', '[', '{']))
+        else {
+            return Resolved::Unresolved;
+        };
+        let pattern = components[first_wildcard..]
+            .iter()
+            .filter(|component| !component.is_empty())
+            .copied()
+            .collect::<Vec<_>>();
+        if pattern.iter().any(|component| *component == "..") {
+            return Resolved::Unresolved;
+        }
+        let base_text = components[..first_wildcard].join("/");
+        let base_word = ShellWord {
+            text: if base_text.is_empty() {
+                if text.starts_with(separators) {
+                    "/".into()
+                } else {
+                    ".".into()
+                }
+            } else {
+                format!("{base_text}/")
+            },
+            tilde: word.tilde,
+            ..ShellWord::default()
+        };
+        if dialect != ShellDialect::Posix && !cfg!(windows) && is_windows_absolute(&base_word.text)
+        {
+            return Resolved::Outside;
+        }
+        let Some(base) = self.path_of(&base_word, dialect, cwd) else {
+            return Resolved::Unresolved;
+        };
+        if self.inside(&base) {
+            Resolved::Inside(DeletionTarget::Pattern {
+                base,
+                pattern: pattern.join("/"),
+            })
+        } else {
+            Resolved::Outside
+        }
+    }
+
+    fn inside(&self, path: &Path) -> bool {
+        self.roots
+            .iter()
+            .any(|root| orca_platform::fs::path_starts_with(path, root))
+    }
+}
+
+/// Skips assignments, shell keywords, and wrappers that run the program
+/// after them (`sudo`, `env`, `nohup`, …) and returns where the program is.
+fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> usize {
+    let mut index = 0;
+    while let Some(word) = words.get(index) {
+        let text = word.text.as_str();
+        let lower = text.to_ascii_lowercase();
+        if dialect == ShellDialect::Posix && crate::shell_words::assignment_name(text).is_some() {
+            index += 1;
+            continue;
+        }
+        match lower.as_str() {
+            "!" | "{" | "}" | "then" | "do" | "else" | "elif" | "if" | "while" | "until"
+                if dialect == ShellDialect::Posix =>
+            {
+                index += 1;
+            }
+            "call" | "@" if dialect == ShellDialect::Cmd => index += 1,
+            "." | "&" if dialect == ShellDialect::PowerShell => index += 1,
+            "command" | "builtin" | "exec" | "nohup" | "time" => {
+                index += 1;
+                while words
+                    .get(index)
+                    .is_some_and(|word| word.text.starts_with('-'))
+                {
+                    index += 1;
+                }
+            }
+            "sudo" | "doas" | "nice" | "timeout" | "stdbuf" | "ionice" => {
+                index += 1;
+                // The options of each wrapper that take a value as the next word.
+                let with_value: &[&str] = match lower.as_str() {
+                    "sudo" => &[
+                        "-u",
+                        "-g",
+                        "-C",
+                        "-D",
+                        "-p",
+                        "-r",
+                        "-R",
+                        "-t",
+                        "-U",
+                        "-T",
+                        "--user",
+                        "--group",
+                        "--chdir",
+                        "--chroot",
+                        "--prompt",
+                        "--role",
+                        "--type",
+                        "--other-user",
+                        "--command-timeout",
+                        "--close-from",
+                    ],
+                    "doas" => &["-u", "-C"],
+                    "nice" => &["-n", "--adjustment"],
+                    "timeout" => &["-s", "-k", "--signal", "--kill-after"],
+                    "stdbuf" => &["-i", "-o", "-e"],
+                    _ => &[
+                        "-c",
+                        "-n",
+                        "-p",
+                        "-P",
+                        "-u",
+                        "--class",
+                        "--classdata",
+                        "--pid",
+                    ],
+                };
+                while let Some(word) = words.get(index) {
+                    if with_value.contains(&word.text.as_str()) {
+                        index += 2;
+                    } else if word.text.starts_with('-') {
+                        index += 1;
+                    } else {
+                        break;
+                    }
+                }
+                // `timeout` takes a duration before the program.
+                if lower == "timeout"
+                    && words
+                        .get(index)
+                        .is_some_and(|word| word.text.starts_with(|c: char| c.is_ascii_digit()))
+                {
+                    index += 1;
+                }
+            }
+            "env" => {
+                index += 1;
+                while let Some(word) = words.get(index) {
+                    if matches!(
+                        word.text.as_str(),
+                        "-u" | "--unset" | "-C" | "--chdir" | "-S"
+                    ) {
+                        index += 2;
+                    } else if word.text.starts_with('-')
+                        || crate::shell_words::assignment_name(&word.text).is_some()
+                    {
+                        index += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            _ => return index,
+        }
+    }
+    index
+}
+
+/// The program a command runs: its file name, lowercased without a Windows
+/// executable suffix outside sh, where names are case-sensitive.
+fn program_name(text: &str, dialect: ShellDialect) -> String {
+    let name = text
+        .rsplit(|character| {
+            character == '/' || (dialect != ShellDialect::Posix && character == '\\')
+        })
+        .next()
+        .unwrap_or(text);
+    let name = if dialect == ShellDialect::Posix && !cfg!(windows) {
+        name.to_string()
+    } else {
+        name.to_ascii_lowercase()
+    };
+    [".exe", ".com", ".cmd", ".bat"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+        .map(str::to_string)
+        .unwrap_or(name)
+}
+
+fn shown_command(program: &str, arguments: &[ShellWord]) -> String {
+    let mut shown = program.to_string();
+    for argument in arguments {
+        shown.push(' ');
+        shown.push_str(&argument.text);
+    }
+    shorten(shown)
+}
+
+fn shorten(text: String) -> String {
+    if text.chars().count() <= MAX_SHOWN_CHARS {
+        return text;
+    }
+    let mut short = text.chars().take(MAX_SHOWN_CHARS - 1).collect::<String>();
+    short.push('…');
+    short
+}
+
+fn joined(arguments: &[ShellWord]) -> String {
+    arguments
+        .iter()
+        .map(|argument| argument.text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn positionals(arguments: &[ShellWord]) -> Vec<&str> {
+    arguments
+        .iter()
+        .map(|argument| argument.text.as_str())
+        .filter(|argument| !argument.starts_with('-'))
+        .collect()
+}
+
+fn first_positional(arguments: &[ShellWord]) -> Option<&str> {
+    positionals(arguments).into_iter().next()
+}
+
+fn has_word(arguments: &[ShellWord], word: &str) -> bool {
+    arguments.iter().any(|argument| argument.text == word)
+}
+
+/// `rm`'s operands: every word after `--`, and every word before it that is
+/// not an option.
+fn posix_delete_targets(arguments: &[ShellWord]) -> Vec<ShellWord> {
+    let mut targets = Vec::new();
+    let mut options_ended = false;
+    for argument in arguments {
+        if !options_ended && argument.text == "--" {
+            options_ended = true;
+        } else if options_ended || !(argument.text.starts_with('-') && argument.text.len() > 1) {
+            targets.push(argument.clone());
+        }
+    }
+    targets
+}
+
+/// `Remove-Item`'s paths, or `None` for `-WhatIf`, which deletes nothing.
+fn powershell_delete_targets(arguments: &[ShellWord]) -> Option<Vec<ShellWord>> {
+    let mut targets = Vec::new();
+    let mut index = 0;
+    while let Some(argument) = arguments.get(index) {
+        index += 1;
+        let Some(parameter) = argument
+            .text
+            .strip_prefix('-')
+            .filter(|name| !name.is_empty())
+        else {
+            targets.push(argument.clone());
+            continue;
+        };
+        let (name, inline) = match parameter.split_once(':') {
+            Some((name, value)) => (name.to_ascii_lowercase(), Some(value)),
+            None => (parameter.to_ascii_lowercase(), None),
+        };
+        let abbreviates =
+            |full: &str, shortest: usize| name.len() >= shortest && full.starts_with(&name);
+        if abbreviates("whatif", 2) {
+            return None;
+        }
+        let path = abbreviates("path", 1) || abbreviates("literalpath", 1);
+        let takes_value = path
+            || ["include", "exclude", "filter", "credential", "stream"]
+                .iter()
+                .any(|full| abbreviates(full, 3));
+        if !takes_value {
+            continue;
+        }
+        let value = match inline {
+            Some(value) => Some(ShellWord {
+                text: value.to_string(),
+                ..argument.clone()
+            }),
+            None => {
+                index += 1;
+                arguments.get(index - 1).cloned()
+            }
+        };
+        if path {
+            targets.extend(value);
+        }
+    }
+    Some(targets)
+}
+
+/// cmd's operands: the words that are not `/switches`.
+fn cmd_targets(arguments: &[ShellWord]) -> Vec<ShellWord> {
+    arguments
+        .iter()
+        .filter(|argument| !argument.text.starts_with('/'))
+        .cloned()
+        .collect()
+}
+
+/// Whether a `find` deletes what it finds.
+fn find_deletes(arguments: &[ShellWord]) -> bool {
+    arguments
+        .iter()
+        .enumerate()
+        .any(|(index, argument)| match argument.text.as_str() {
+            "-delete" => true,
+            "-exec" | "-execdir" | "-ok" | "-okdir" => arguments
+                .get(index + 1)
+                .is_some_and(|program| deletes(&program_name(&program.text, ShellDialect::Posix))),
+            _ => false,
+        })
+}
+
+/// Whether an `xargs` runs a deletion.
+fn xargs_deletes(arguments: &[ShellWord]) -> bool {
+    const WITH_VALUE: &[&str] = &[
+        "-I",
+        "-L",
+        "-n",
+        "-P",
+        "-s",
+        "-d",
+        "-E",
+        "-a",
+        "--arg-file",
+        "--delimiter",
+        "--max-args",
+        "--max-procs",
+        "--replace",
+    ];
+    let mut index = 0;
+    while let Some(argument) = arguments.get(index) {
+        if WITH_VALUE.contains(&argument.text.as_str()) {
+            index += 2;
+        } else if argument.text.starts_with('-') {
+            index += 1;
+        } else {
+            return deletes(&program_name(&argument.text, ShellDialect::Posix));
+        }
+    }
+    false
+}
+
+fn deletes(program: &str) -> bool {
+    matches!(program, "rm" | "rmdir" | "unlink" | "shred")
+}
+
+/// The script of `sh -c 'script'`.
+fn posix_shell_script(arguments: &[ShellWord]) -> Option<String> {
+    let mut index = 0;
+    let mut has_command_option = false;
+    while let Some(argument) = arguments.get(index) {
+        let text = argument.text.as_str();
+        if text.starts_with('-') && !text.starts_with("--") {
+            has_command_option |= text.contains('c');
+            index += 1;
+            continue;
+        }
+        if text.starts_with("--") {
+            index += 1;
+            continue;
+        }
+        return has_command_option.then(|| text.to_string());
+    }
+    None
+}
+
+/// The script of `powershell -Command …`: everything after the option.
+fn powershell_script(arguments: &[ShellWord]) -> Option<String> {
+    let index = arguments.iter().position(|argument| {
+        let lower = argument.text.to_ascii_lowercase();
+        lower.len() >= 2 && "-command".starts_with(&lower)
+    })?;
+    Some(joined(&arguments[index + 1..]))
+}
+
+/// The script of `cmd /c …`: everything after the switch.
+fn cmd_script(arguments: &[ShellWord]) -> Option<String> {
+    let index = arguments.iter().position(|argument| {
+        argument.text.eq_ignore_ascii_case("/c") || argument.text.eq_ignore_ascii_case("/k")
+    })?;
+    Some(joined(&arguments[index + 1..]))
+}
+
+/// The irreversible part of a git command, with the command to show.
+fn git(arguments: &[ShellWord]) -> Option<(IrreversibleKind, String)> {
+    const WITH_VALUE: &[&str] = &[
+        "-C",
+        "-c",
+        "--git-dir",
+        "--work-tree",
+        "--namespace",
+        "--exec-path",
+        "--config-env",
+        "--super-prefix",
+        "--attr-source",
+    ];
+    let words = arguments
+        .iter()
+        .map(|argument| argument.text.as_str())
+        .collect::<Vec<_>>();
+    let mut index = 0;
+    while let Some(word) = words.get(index) {
+        if !word.starts_with('-') {
+            break;
+        }
+        index += if WITH_VALUE.contains(word) { 2 } else { 1 };
+    }
+    let subcommand = *words.get(index)?;
+    let rest = &words[index + 1..];
+    let shown = |part: &str| shorten(format!("git {subcommand} {part}"));
+    let option = |long: &str, short: char| {
+        rest.iter().copied().find(|word| {
+            word.split('=').next() == Some(long)
+                || (word.starts_with('-') && !word.starts_with("--") && word.contains(short))
+        })
+    };
+    let dry_run = || option("--dry-run", 'n').is_some();
+    match subcommand {
+        "reset" if rest.contains(&"--hard") => {
+            Some((IrreversibleKind::DiscardChanges, shown("--hard")))
+        }
+        "checkout" => {
+            if let Some(separator) = rest.iter().position(|word| *word == "--")
+                && separator + 1 < rest.len()
+            {
+                return Some((
+                    IrreversibleKind::DiscardChanges,
+                    shown(&rest[separator..].join(" ")),
+                ));
+            }
+            rest.contains(&".")
+                .then(|| (IrreversibleKind::DiscardChanges, shown(".")))
+        }
+        "restore" => {
+            let staged = option("--staged", 'S').is_some();
+            let worktree = option("--worktree", 'W').is_some();
+            (!staged || worktree)
+                .then(|| (IrreversibleKind::DiscardChanges, shown(&rest.join(" "))))
+        }
+        "clean" => {
+            let force = option("--force", 'f')?;
+            (!dry_run()).then(|| (IrreversibleKind::CleanUntracked, shown(force)))
+        }
+        "stash" => match rest.iter().copied().find(|word| !word.starts_with('-')) {
+            Some(verb @ ("drop" | "clear")) => Some((IrreversibleKind::DropStash, shown(verb))),
+            _ => None,
+        },
+        "push" => {
+            if dry_run() {
+                return None;
+            }
+            if let Some(force) = option("--force", 'f').or_else(|| {
+                rest.iter()
+                    .copied()
+                    .find(|word| word.split('=').next() == Some("--force-with-lease"))
+            }) {
+                return Some((IrreversibleKind::ForcePush, shown(force)));
+            }
+            if rest.contains(&"--mirror") {
+                return Some((IrreversibleKind::MirrorPush, shown("--mirror")));
+            }
+            if let Some(delete) = option("--delete", 'd') {
+                return Some((IrreversibleKind::DeleteRemoteRef, shown(delete)));
+            }
+            // `-o <option>` and `--push-option <option>` take a value.
+            let mut positionals = Vec::new();
+            let mut skip = false;
+            for word in rest {
+                if std::mem::take(&mut skip) {
+                    continue;
+                }
+                if matches!(
+                    *word,
+                    "-o" | "--push-option" | "--repo" | "--receive-pack" | "--exec"
+                ) {
+                    skip = true;
+                } else if !word.starts_with('-') {
+                    positionals.push(*word);
+                }
+            }
+            positionals.iter().skip(1).find_map(|refspec| {
+                if refspec.starts_with('+') {
+                    Some((IrreversibleKind::ForcePush, shown(refspec)))
+                } else if refspec.starts_with(':') {
+                    Some((IrreversibleKind::DeleteRemoteRef, shown(refspec)))
+                } else {
+                    None
+                }
+            })
+        }
+        _ => None,
+    }
+}
+
+/// `text` as a path on this host: on a host that is not Windows, a Windows
+/// shell's backslashes become slashes.
+fn host_path_text(text: &str, dialect: ShellDialect) -> Option<String> {
+    if dialect != ShellDialect::Posix && !cfg!(windows) {
+        Some(text.replace('\\', "/"))
+    } else {
+        Some(text.to_string())
+    }
+}
+
+/// `C:…`.
+fn has_drive_prefix(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// A Windows path that names a drive, a share, or the root of the current
+/// drive, read on a host that is not Windows. A path starting with `/` is
+/// read as a path on this host.
+fn is_windows_absolute(text: &str) -> bool {
+    has_drive_prefix(text) || text.starts_with('\\')
+}
+
+/// The entry `path` names, with every link in its folders resolved; the last
+/// name is resolved too when `follow` is set (a trailing separator). Names
+/// below a missing folder are taken as written.
+fn physical_path(path: &Path, follow: bool) -> Option<PathBuf> {
+    use std::path::Component;
+    let components = path.components().collect::<Vec<_>>();
+    let last = components
+        .iter()
+        .rposition(|component| matches!(component, Component::Normal(_)));
+    let mut current = PathBuf::new();
+    let mut exists = true;
+    for (index, component) in components.iter().enumerate() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => current.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if exists {
+                    current = current.join("..").canonicalize().ok()?;
+                } else {
+                    current.pop();
+                }
+            }
+            Component::Normal(name) => {
+                current.push(name);
+                if !exists {
+                    continue;
+                }
+                match std::fs::symlink_metadata(&current) {
+                    Ok(metadata) if metadata.file_type().is_symlink() => {
+                        if Some(index) != last || follow {
+                            current = current.canonicalize().ok()?;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(_) => exists = false,
+                }
+            }
+        }
+    }
+    Some(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{CommandScope, IrreversibleKind, assess};
+    use crate::shell_words::ShellDialect;
+
+    struct Workspace {
+        _root: tempfile::TempDir,
+        _home: tempfile::TempDir,
+        root: PathBuf,
+        home: PathBuf,
+    }
+
+    fn workspace() -> Workspace {
+        let root_dir = tempfile::tempdir().unwrap();
+        let home_dir = tempfile::tempdir().unwrap();
+        let root = root_dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("target/debug")).unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("notes.txt"), "new").unwrap();
+        Workspace {
+            home: home_dir.path().canonicalize().unwrap(),
+            root,
+            _root: root_dir,
+            _home: home_dir,
+        }
+    }
+
+    fn kinds(
+        workspace: &Workspace,
+        cwd: &Path,
+        command: &str,
+        dialect: ShellDialect,
+    ) -> Vec<IrreversibleKind> {
+        let roots = [workspace.root.clone()];
+        assess(
+            command,
+            dialect,
+            &CommandScope {
+                cwd,
+                roots: &roots,
+                home: Some(&workspace.home),
+            },
+        )
+        .irreversible
+        .into_iter()
+        .map(|irreversible| irreversible.kind)
+        .collect()
+    }
+
+    #[test]
+    fn irreversible_commands_are_caught_and_ordinary_ones_are_not() {
+        use IrreversibleKind::*;
+        use ShellDialect::{Cmd, Posix, PowerShell};
+        let workspace = workspace();
+        let outside = workspace.home.join("project").display().to_string();
+        let caught: Vec<(ShellDialect, String, IrreversibleKind)> = vec![
+            (Posix, "rm -rf ~/x".into(), DeleteOutside),
+            (Posix, format!("rm -rf {outside}"), DeleteOutside),
+            (Posix, "rm -rf ../sibling".into(), DeleteOutside),
+            (Posix, "rm -r src/../../sibling".into(), DeleteOutside),
+            (Posix, "rmdir /tmp/empty".into(), DeleteOutside),
+            (Posix, "unlink /etc/hosts".into(), DeleteOutside),
+            (Posix, "rm -rf \"$BUILD_DIR\"".into(), DeleteUnresolved),
+            (Posix, "rm -rf $(cat list)".into(), DeleteUnresolved),
+            (Posix, "rm -f `ls`".into(), DeleteUnresolved),
+            (Posix, "rm -rf ~other/x".into(), DeleteUnresolved),
+            (Posix, "rm -rf ../*".into(), DeleteOutside),
+            (Posix, "rm -rf */../../x".into(), DeleteUnresolved),
+            (Posix, "cd .. && rm -rf sibling".into(), DeleteOutside),
+            (Posix, "cd \"$X\" && rm -rf build".into(), DeleteUnresolved),
+            (Posix, "sudo rm -rf /var/lib/x".into(), DeleteOutside),
+            (
+                Posix,
+                "env A=1 nohup time rm -rf /opt/x".into(),
+                DeleteOutside,
+            ),
+            (Posix, "command rm -- -/x /srv".into(), DeleteOutside),
+            (Posix, "cargo build; rm -rf /srv/data".into(), DeleteOutside),
+            (
+                Posix,
+                "true && rm -rf /srv/data || echo no".into(),
+                DeleteOutside,
+            ),
+            (Posix, "ls | xargs rm".into(), HiddenDelete),
+            (Posix, "find . -name '*.o' -delete".into(), HiddenDelete),
+            (Posix, "find . -type f -exec rm {} +".into(), HiddenDelete),
+            (Posix, "shred -u secrets.txt".into(), Shred),
+            (Posix, "sh -c 'rm -rf /srv/data'".into(), DeleteOutside),
+            (
+                Posix,
+                "bash -lc \"git push --force origin main\"".into(),
+                ForcePush,
+            ),
+            (Posix, "echo $(git reset --hard)".into(), DiscardChanges),
+            (Posix, "git reset --hard HEAD~1".into(), DiscardChanges),
+            (Posix, "git -C sub reset --hard".into(), DiscardChanges),
+            (Posix, "git checkout -- src/lib.rs".into(), DiscardChanges),
+            (Posix, "git checkout HEAD -- .".into(), DiscardChanges),
+            (Posix, "git checkout .".into(), DiscardChanges),
+            (Posix, "git restore src/lib.rs".into(), DiscardChanges),
+            (
+                Posix,
+                "git restore --staged --worktree .".into(),
+                DiscardChanges,
+            ),
+            (Posix, "git clean -fd".into(), CleanUntracked),
+            (Posix, "git clean --force -x".into(), CleanUntracked),
+            (Posix, "git stash drop".into(), DropStash),
+            (Posix, "git stash clear".into(), DropStash),
+            (Posix, "git push --force origin main".into(), ForcePush),
+            (Posix, "git push -f".into(), ForcePush),
+            (Posix, "git push -uf origin main".into(), ForcePush),
+            (
+                Posix,
+                "git push --force-with-lease=main origin main".into(),
+                ForcePush,
+            ),
+            (Posix, "git push origin +main".into(), ForcePush),
+            (Posix, "git push --mirror backup".into(), MirrorPush),
+            (
+                Posix,
+                "git push origin --delete old".into(),
+                DeleteRemoteRef,
+            ),
+            (Posix, "git push -d origin old".into(), DeleteRemoteRef),
+            (Posix, "git push origin :old".into(), DeleteRemoteRef),
+            (Posix, "dd if=/dev/zero of=/dev/sda bs=1M".into(), RawWrite),
+            (Posix, "mkfs.ext4 /dev/sdb1".into(), EraseDisk),
+            (Posix, "diskutil eraseDisk APFS X disk2".into(), EraseDisk),
+            (
+                Posix,
+                "gh repo delete owner/repo --yes".into(),
+                DeleteRepository,
+            ),
+            (Posix, "gh release delete v1.0".into(), DeleteRelease),
+            (
+                Posix,
+                "kubectl -n prod delete pod web-1".into(),
+                DeleteKubernetes,
+            ),
+            (
+                Posix,
+                "terraform destroy -auto-approve".into(),
+                DestroyInfrastructure,
+            ),
+            (
+                Posix,
+                "terraform apply -destroy".into(),
+                DestroyInfrastructure,
+            ),
+            (Posix, "aws s3 rm s3://bucket/key".into(), DeleteS3Objects),
+            (
+                Posix,
+                "aws --profile p s3 rb s3://bucket --force".into(),
+                DeleteS3Bucket,
+            ),
+            (
+                PowerShell,
+                "Remove-Item -Recurse -Force Z:\\shared\\x".into(),
+                DeleteOutside,
+            ),
+            (PowerShell, "rm -r ..\\sibling".into(), DeleteOutside),
+            (PowerShell, "del $env:TEMP\\x".into(), DeleteUnresolved),
+            (PowerShell, "ri -Path ~\\x".into(), DeleteOutside),
+            (
+                PowerShell,
+                "Get-ChildItem | ForEach-Object { Remove-Item $_ }".into(),
+                DeleteUnresolved,
+            ),
+            (
+                PowerShell,
+                "Remove-Item -LiteralPath:\\\\server\\share\\x".into(),
+                DeleteOutside,
+            ),
+            (PowerShell, "git push --force origin main".into(), ForcePush),
+            (PowerShell, "Format-Volume -DriveLetter D".into(), EraseDisk),
+            (
+                PowerShell,
+                "cmd /c \"rd /s /q Z:\\x\"".into(),
+                DeleteOutside,
+            ),
+            (Cmd, "rd /s /q Z:\\x".into(), DeleteOutside),
+            (Cmd, "rmdir /S ..\\sibling".into(), DeleteOutside),
+            (Cmd, "del /f /q %TEMP%\\x".into(), DeleteUnresolved),
+            (Cmd, "erase Z:\\x.txt".into(), DeleteOutside),
+            (Cmd, "format D: /q".into(), EraseDisk),
+            (Cmd, "git clean -fdx".into(), CleanUntracked),
+        ];
+        for (dialect, command, kind) in caught {
+            assert_eq!(
+                kinds(&workspace, &workspace.root, &command, dialect),
+                [kind],
+                "{dialect:?}: {command}"
+            );
+        }
+        let ordinary: Vec<(ShellDialect, String)> = vec![
+            (Posix, "rm -rf target/".into()),
+            (Posix, "rm notes.txt".into()),
+            (Posix, "rm -f does-not-exist.txt".into()),
+            (Posix, format!("rm -rf {}/src", workspace.root.display())),
+            (Posix, "rm -rf src/*.o build/{a,b}".into()),
+            (Posix, "cd src && rm -rf gen".into()),
+            (Posix, "git rm --cached notes.txt".into()),
+            (Posix, "git reset --soft HEAD~1".into()),
+            (Posix, "git reset HEAD notes.txt".into()),
+            (Posix, "git push".into()),
+            (Posix, "git push -u origin feature".into()),
+            (Posix, "git push --force --dry-run".into()),
+            (Posix, "git checkout main".into()),
+            (Posix, "git checkout -b feature".into()),
+            (Posix, "git restore --staged notes.txt".into()),
+            (Posix, "git clean -n".into()),
+            (Posix, "git clean -fn".into()),
+            (Posix, "git stash".into()),
+            (Posix, "git stash pop".into()),
+            (Posix, "cargo clean".into()),
+            (Posix, "echo rm -rf / && printf 'git push --force'".into()),
+            (Posix, "find . -name '*.rs'".into()),
+            (Posix, "dd if=/dev/zero bs=1 count=1".into()),
+            (Posix, "kubectl get pods".into()),
+            (Posix, "terraform plan".into()),
+            (Posix, "aws s3 ls s3://bucket".into()),
+            (Posix, "gh repo view".into()),
+            (
+                Posix,
+                "cat > clean.sh <<'EOF'\nrm -rf \"$TMP\"\ngit push --force\nEOF".into(),
+            ),
+            (Posix, "format notes.txt".into()),
+            (PowerShell, "Remove-Item -Recurse -Force target".into()),
+            (PowerShell, "rm notes.txt".into()),
+            (PowerShell, "Remove-Item Z:\\x -WhatIf".into()),
+            (PowerShell, "Get-ChildItem src".into()),
+            (Cmd, "del /q notes.txt".into()),
+            (Cmd, "rd /s /q target".into()),
+            (Cmd, "rd Z:\\empty".into()),
+            (Cmd, "git status".into()),
+        ];
+        for (dialect, command) in ordinary {
+            assert_eq!(
+                kinds(&workspace, &workspace.root, &command, dialect),
+                [],
+                "{dialect:?}: {command}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_relative_target_follows_the_working_directory_and_its_links() {
+        let workspace = workspace();
+        let src = workspace.root.join("src");
+        assert_eq!(
+            kinds(&workspace, &src, "rm -rf ../target", ShellDialect::Posix),
+            []
+        );
+        assert_eq!(
+            kinds(&workspace, &src, "rm -rf ../../x", ShellDialect::Posix),
+            [IrreversibleKind::DeleteOutside]
+        );
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&workspace.home, workspace.root.join("home-link")).unwrap();
+            // The link itself is inside; what it points to is not.
+            assert_eq!(
+                kinds(
+                    &workspace,
+                    &workspace.root,
+                    "rm home-link",
+                    ShellDialect::Posix
+                ),
+                []
+            );
+            assert_eq!(
+                kinds(
+                    &workspace,
+                    &workspace.root,
+                    "rm -rf home-link/",
+                    ShellDialect::Posix
+                ),
+                [IrreversibleKind::DeleteOutside]
+            );
+            assert_eq!(
+                kinds(
+                    &workspace,
+                    &workspace.root,
+                    "rm -rf home-link/x",
+                    ShellDialect::Posix
+                ),
+                [IrreversibleKind::DeleteOutside]
+            );
+        }
+    }
+
+    #[test]
+    fn in_workspace_deletions_are_listed_with_their_command() {
+        use super::{Deletion, DeletionTarget};
+        let workspace = workspace();
+        let roots = [workspace.root.clone()];
+        let assessment = assess(
+            "rm -rf src build/*.o && git push",
+            ShellDialect::Posix,
+            &CommandScope {
+                cwd: &workspace.root,
+                roots: &roots,
+                home: Some(&workspace.home),
+            },
+        );
+        assert_eq!(assessment.irreversible, []);
+        assert_eq!(
+            assessment.deletions,
+            [
+                Deletion {
+                    command: "rm -rf src build/*.o".into(),
+                    target: DeletionTarget::Path(workspace.root.join("src")),
+                },
+                Deletion {
+                    command: "rm -rf src build/*.o".into(),
+                    target: DeletionTarget::Pattern {
+                        base: workspace.root.join("build"),
+                        pattern: "*.o".into(),
+                    },
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn the_confirmation_and_the_denial_say_what_and_why() {
+        let workspace = workspace();
+        let roots = [workspace.root.clone()];
+        let assessment = assess(
+            "git push --force origin main",
+            ShellDialect::Posix,
+            &CommandScope {
+                cwd: &workspace.root,
+                roots: &roots,
+                home: None,
+            },
+        );
+        let [irreversible] = assessment.irreversible.as_slice() else {
+            panic!("{assessment:?}");
+        };
+        assert_eq!(
+            irreversible.confirmation(),
+            "Irreversible: git push --force rewrites the remote branch."
+        );
+        assert_eq!(
+            irreversible.denial(),
+            "Denied: git push --force rewrites the remote branch, and nobody is here to confirm it. Do not retry it; push without --force, or tell the person what needs a force push."
+        );
+    }
+}
