@@ -268,10 +268,15 @@ A turn is eligible only after all of these are true:
 1. automatic memory is enabled;
 2. session history is persistent;
 3. the root turn finishes successfully, including its verifier;
-4. the transcript completion record commits durably.
+4. the transcript completion record commits durably;
+5. the turn read no external content, as `memory_write` counts it (see
+   [How the Agent Writes](#how-the-agent-writes)).
 
 Failed, cancelled, verifier-failed, history-disabled, subagent, and intermediate
-tool turns do not create automatic candidates.
+tool turns do not create automatic candidates. Nor does a turn that read
+external content: a page could tell the agent what to remember, and automatic
+capture asks nobody. Such a turn is skipped in the terminal UI, `exec` and ACP
+alike; a later turn that reads nothing outside is captured as usual.
 
 ### Capture and Recovery
 

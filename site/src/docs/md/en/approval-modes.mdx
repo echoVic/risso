@@ -187,7 +187,8 @@ start a child agent. The card gives the reason, such as
 `This turn read external content (web_fetch https://example.com/notes). Confirm before it becomes a memory.`,
 and shows the memory. **Confirm** makes the change; **Refuse**, or Esc, drops
 it, and the turn goes on. There is no "always allow". A deny rule for
-`memory_write` refuses without asking. The next turn starts unmarked, except
+`memory_write` refuses without asking. Automatic memory does not capture
+such a turn at all. The next turn starts unmarked, except
 for the reports delivered into it; after a restart, it starts unmarked. Command
 output, such as `curl` in `bash`, and files in the workspace do not count.
 

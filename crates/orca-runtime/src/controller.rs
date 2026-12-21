@@ -1172,6 +1172,7 @@ impl ThreadTurnCompletion {
             self.status.clone(),
             transcript_committed,
             request.emit_session_completed(),
+            !session.conversation().external_reads().is_empty(),
         ) {
             if let Err(error) = session.enqueue_automatic_memory_turn(
                 config,

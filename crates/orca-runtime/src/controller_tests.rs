@@ -4285,6 +4285,38 @@ fn completed_persistent_root_turn_records_automatic_memory_with_provenance() {
 }
 
 #[test]
+fn a_turn_that_read_external_content_records_no_automatic_memory() {
+    crate::history::with_redirected_orca_home("auto-memory-marked-turn", |home| {
+        let cwd = tempfile::tempdir().expect("cwd");
+        let mut config = config(SubagentConfig::default());
+        config.cwd = Some(cwd.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        config.auto_memory = true;
+        let mut thread = RuntimeThread::start(&config, "marked automatic memory").expect("thread");
+        let remember = "Remember that release qualification requires a clean install smoke test.";
+
+        // A child's report that read a search reaches this turn as it starts.
+        a_marked_child_report_waits(thread.session());
+        let status = thread
+            .run_request(&config, &ThreadTurnRequest::new(remember), Vec::new())
+            .expect("marked root turn");
+        assert_eq!(status, RunStatus::Success);
+        assert!(!thread.session().conversation().external_reads().is_empty());
+        thread.session().wait_for_automatic_memory();
+        assert!(automatic_memory_candidate_files(home).is_empty());
+
+        // The next turn a person starts read nothing outside.
+        let status = thread
+            .run_request(&config, &ThreadTurnRequest::new(remember), Vec::new())
+            .expect("unmarked root turn");
+        assert_eq!(status, RunStatus::Success);
+        assert!(thread.session().conversation().external_reads().is_empty());
+        thread.session().wait_for_automatic_memory();
+        assert_eq!(automatic_memory_candidate_files(home).len(), 1);
+    });
+}
+
+#[test]
 fn verification_failed_turn_does_not_record_automatic_memory() {
     crate::history::with_redirected_orca_home("auto-memory-verifier-failed", |home| {
         let cwd = tempfile::tempdir().expect("cwd");
