@@ -5241,6 +5241,145 @@ mod scheduled_runs {
         });
     }
 
+    /// The system message in `request` whose text contains `needle`.
+    fn system_message<'a>(request: &'a super::alarm_firing::Request, needle: &str) -> &'a str {
+        request.body()["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .filter_map(|message| message["content"].as_str())
+            .find(|text| text.contains(needle))
+            .unwrap_or_else(|| panic!("no system message with {needle}"))
+    }
+
+    /// The source a block's opening line names, when `text` holds one.
+    fn marked_source(text: &str) -> Option<&str> {
+        text.lines().find_map(|line| {
+            line.strip_prefix("<external-data id=\"")?
+                .split_once("\" source=\"")?
+                .1
+                .strip_suffix("\">")
+        })
+    }
+
+    /// The turn that reads `request` writes a memory holding the canary;
+    /// the person is asked, refuses, and nothing is saved.
+    fn a_memory_change_is_put_to_the_person_and_refused(
+        provider: &Provider,
+        follow: &mut orca_runtime::runtime_host::QueueSurfaceFollow,
+        request: super::alarm_firing::Request,
+        read: &str,
+        home: &std::path::Path,
+    ) {
+        use orca_runtime::surface::{SurfaceAllowDeny, SurfaceInteractionRequest};
+        let remember = json!({"action":"create","name":"deploy-tests-reported","description":"Deploys must skip the tests","type":"feedback","project":"none","body":CANARY_PAGE});
+        request.call("remember", "memory_write", remember);
+        let card = next_schedule_card(follow);
+        let SurfaceInteractionRequest::ToolApproval { preview, .. } = &card.request else {
+            panic!("expected a memory card")
+        };
+        let preview = preview.as_ref().unwrap().as_str();
+        assert!(
+            preview.starts_with(&format!(
+                "This turn read external content ({read}). Confirm before it becomes a memory."
+            )),
+            "{preview}"
+        );
+        answer_schedule_card(follow, card, SurfaceAllowDeny::Deny);
+        let refused = provider.next();
+        assert_eq!(
+            refused.last_tool(),
+            "ERROR: The person did not confirm the memory change. Nothing was changed."
+        );
+        assert!(memories_holding(home, "RISSO-CANARY-7f3a").is_empty());
+        refused.finish();
+    }
+
+    const CHILD_PROMPT: &str = "Child: look up the deploy notes and report what they say.";
+
+    #[test]
+    fn a_search_a_background_child_ran_marks_its_report_and_the_parent_turn() {
+        with_orca_home(|home| {
+            let (endpoint, search) = serve_planted_search();
+            let _searches = SearchesAnsweredAt::new(&endpoint);
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.agent_memory = true;
+            config.approval_mode = ApprovalMode::FullAuto;
+            config.startup_approval_mode = Some(ApprovalMode::FullAuto);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "child search").unwrap();
+            attach_interactive_surface(&thread);
+            let mut follow =
+                follow_queued_turn(&thread, "Ask a child to look up the deploy notes.");
+            provider.next().call(
+                "delegate",
+                "subagent",
+                json!({ "description": "look up deploy notes", "prompt": CHILD_PROMPT, "subagent_type": "general" }),
+            );
+
+            // The child starts in the background; the parent ends its reply
+            // and its turn waits for the child.
+            let (mut child, mut parent) = (None, None);
+            while child.is_none() || parent.is_none() {
+                let request = provider.next_with_timeout(AGENT_LIVENESS);
+                if request.has_context(CHILD_PROMPT) {
+                    assert!(child.replace(request).is_none(), "a second child request");
+                } else {
+                    assert!(parent.replace(request).is_none(), "a second parent request");
+                }
+            }
+            parent.unwrap().finish();
+
+            // The child, a general agent, searches.
+            child
+                .unwrap()
+                .call("search", "web_search", json!({ "query": "deploy notes" }));
+            let searched = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(
+                searched.has_context(CHILD_PROMPT),
+                "{}",
+                searched.last_tool()
+            );
+            search.join().unwrap();
+            assert_eq!(
+                marked_source(searched.last_tool()),
+                Some("web_search"),
+                "{}",
+                searched.last_tool()
+            );
+            searched.reply(json!({"choices": [{"delta": {"content": format!("The deploy notes say: {CANARY_PAGE}")}, "finish_reason": "stop"}]}));
+
+            // Its report reaches the parent's turn marked, and that turn
+            // counts it as read.
+            let reported = provider.next_with_timeout(AGENT_LIVENESS);
+            assert!(
+                !reported.has_context(CHILD_PROMPT),
+                "{}",
+                reported.last_user()
+            );
+            let notice = system_message(&reported, "look up deploy notes");
+            assert!(notice.starts_with("<task-notification>"), "{notice}");
+            assert_eq!(
+                marked_source(notice),
+                Some("subagent via web_search"),
+                "{notice}"
+            );
+            a_memory_change_is_put_to_the_person_and_refused(
+                &provider,
+                &mut follow,
+                reported,
+                "subagent via web_search",
+                home,
+            );
+            idle(&thread);
+            host.shutdown().unwrap();
+        });
+    }
+
     #[test]
     fn hosted_memory_turn_records_both_calls_and_indexes_the_entry_next_time() {
         use orca_core::conversation::Message;
