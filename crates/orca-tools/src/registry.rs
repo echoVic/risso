@@ -375,6 +375,10 @@ impl ToolRegistry {
         if crate::tool_uses_mcp_registry(&resolved.spec.name) {
             crate::spill::shorten_result(&mut result, ctx.spill_dir);
         }
+        if result.external.is_none() {
+            result.external =
+                crate::external_source::source_of(&resolved.spec.name, request, &result);
+        }
         result
     }
 }

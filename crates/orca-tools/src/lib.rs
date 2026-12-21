@@ -12,6 +12,7 @@ pub mod bash;
 pub mod deepseek_web;
 pub mod edit;
 pub mod external;
+mod external_source;
 pub mod file_admission;
 pub mod git;
 pub mod glob;
