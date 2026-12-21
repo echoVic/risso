@@ -8,6 +8,7 @@ mod dependency_architecture_contract;
 mod doctor_cli_contract;
 mod exec_jsonl;
 mod exec_jsonl_coalescing_contract;
+mod exec_text_tool_call_contract;
 mod exec_tool_requested_contract;
 mod history_contract;
 #[cfg(unix)]

@@ -38,6 +38,11 @@ const EMPTY_RESPONSE_RETRIES: usize = 1;
 const STREAM_INTEGRITY_RETRIES: usize = 1;
 const EMPTY_RESPONSE_ERROR: &str = "response did not contain content or tool calls";
 const EMPTY_RESPONSE_RECOVERY_PROMPT: &str = "Continue the current turn. The previous response ended without visible assistant content or tool calls. Return a user-facing answer in content, or call an available tool. Do not return reasoning only.";
+const TEXT_TOOL_CALL_RETRIES: usize = 1;
+/// A malformed response, so the runtime does not retry it again.
+const TEXT_TOOL_CALL_ERROR: &str =
+    "malformed response: the model wrote a tool call as text instead of calling the tool";
+const TEXT_TOOL_CALL_RECOVERY_PROMPT: &str = "Continue the current turn. The previous response wrote a tool call as plain text in its content instead of calling the tool. To use a tool, call it through the tool-calling interface. Otherwise return a user-facing answer. Do not write tool-call markup in content.";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct DeepSeekRequestError {
@@ -321,7 +326,18 @@ impl Default for ThinkingConfig {
     }
 }
 
-fn add_empty_response_recovery_instruction(request: &mut ChatRequest) -> Option<usize> {
+/// Adds a recovery instruction to the request and keeps `recovery_edit` at
+/// the earliest message it rewrote.
+fn add_recovery_instruction(
+    request: &mut ChatRequest,
+    prompt: &str,
+    recovery_edit: &mut Option<usize>,
+) {
+    let edit = recovery_instruction_edit(request, prompt);
+    *recovery_edit = recovery_edit.iter().copied().chain(edit).min();
+}
+
+fn recovery_instruction_edit(request: &mut ChatRequest, prompt: &str) -> Option<usize> {
     let messages = match &mut request.messages {
         ChatMessages::Conversation(messages) => messages,
         ChatMessages::Fork(messages) => &mut messages.child,
@@ -337,19 +353,166 @@ fn add_empty_response_recovery_instruction(request: &mut ChatRequest) -> Option<
         && let Some(content) = &mut last.content
     {
         content.push_str("\n\n");
-        content.push_str(EMPTY_RESPONSE_RECOVERY_PROMPT);
+        content.push_str(prompt);
         return Some(index);
     }
 
     messages.push(ApiMessage {
         role: "user".to_string(),
-        content: Some(EMPTY_RESPONSE_RECOVERY_PROMPT.to_string()),
+        content: Some(prompt.to_string()),
         images: Vec::new(),
         reasoning_content: None,
         tool_calls: None,
         tool_call_id: None,
     });
     None
+}
+
+/// Whether the whole reply is a tool call written as text, in one of the
+/// forms DeepSeek uses. Prose before or after the markup makes it an answer,
+/// so replies that only talk about the markup are not caught.
+fn is_text_tool_call(content: &str, offered_tools: &[&str]) -> bool {
+    let reply = content.trim();
+    is_dsml_tool_call(reply)
+        || is_tagged_tool_call(reply)
+        || named_tool_tags(offered_tools).any(|name| is_named_tool_call(reply, name))
+}
+
+/// `<｜｜DSML｜｜ calls>…</｜｜DSML｜｜ calls>` with at least one `invoke`.
+fn is_dsml_tool_call(reply: &str) -> bool {
+    let Some(opening) = reply.strip_prefix('<').and_then(strip_dsml_marker) else {
+        return false;
+    };
+    let Some((name, _)) = opening.split_once('>') else {
+        return false;
+    };
+    let name = name.trim();
+    if !name.ends_with("calls") {
+        return false;
+    }
+    let closing = reply
+        .strip_suffix('>')
+        .and_then(|body| body.rfind("</").map(|start| &body[start + 2..]))
+        .and_then(strip_dsml_marker);
+    if closing.map(str::trim) != Some(name) {
+        return false;
+    }
+    reply.match_indices('<').any(|(start, _)| {
+        strip_dsml_marker(&reply[start + 1..])
+            .is_some_and(|tag| tag.trim_start().starts_with("invoke"))
+    })
+}
+
+/// Strips `｜｜DSML｜｜` (full-width or ASCII bars, any number) from the start
+/// of a tag.
+fn strip_dsml_marker(tag: &str) -> Option<&str> {
+    const BARS: [char; 2] = ['｜', '|'];
+    let marked = tag.trim_start_matches(BARS);
+    let rest = marked
+        .strip_prefix("DSML")
+        .filter(|_| marked.len() < tag.len())?;
+    let name = rest.trim_start_matches(BARS);
+    (name.len() < rest.len()).then_some(name)
+}
+
+/// `<tool_call><function=…>…</tool_call>` or `<tool_call>{"name": …}</tool_call>`.
+fn is_tagged_tool_call(reply: &str) -> bool {
+    reply
+        .strip_prefix("<tool_call>")
+        .and_then(|rest| rest.strip_suffix("</tool_call>"))
+        .map(str::trim_start)
+        .is_some_and(|call| call.starts_with("<function=") || call.starts_with('{'))
+}
+
+/// `<bash>…</bash>`, or the same with another offered tool's name.
+fn is_named_tool_call(reply: &str, name: &str) -> bool {
+    reply
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_prefix(name))
+        .and_then(|rest| rest.strip_prefix('>'))
+        .and_then(|rest| rest.strip_suffix('>'))
+        .and_then(|rest| rest.strip_suffix(name))
+        .is_some_and(|rest| rest.ends_with("</"))
+}
+
+fn named_tool_tags<'a>(offered_tools: &'a [&'a str]) -> impl Iterator<Item = &'a str> {
+    std::iter::once("bash").chain(offered_tools.iter().copied())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReplyStart {
+    /// Too short to tell.
+    Undecided,
+    /// Opens like a tool call written as text; only the whole reply tells.
+    Opened,
+    /// Cannot be one.
+    Answer,
+}
+
+fn reply_start(start: &str, offered_tools: &[&str]) -> ReplyStart {
+    let start = start.trim_start();
+    if start.is_empty() {
+        return ReplyStart::Undecided;
+    }
+    let mut openings = ["<｜", "<|", "<tool_call>"]
+        .into_iter()
+        .map(str::to_owned)
+        .chain(named_tool_tags(offered_tools).map(|name| format!("<{name}>")));
+    let mut undecided = false;
+    for opening in &mut openings {
+        if start.starts_with(&opening) {
+            return ReplyStart::Opened;
+        }
+        undecided |= opening.starts_with(start);
+    }
+    if undecided {
+        ReplyStart::Undecided
+    } else {
+        ReplyStart::Answer
+    }
+}
+
+/// Holds back the start of a reply while it may still be a tool call written
+/// as text, so a reply that is retried never reaches the screen. Other
+/// replies pass once they show they are not one.
+struct ReplyStartHold<'a> {
+    offered_tools: &'a [&'a str],
+    held: String,
+    start: ReplyStart,
+}
+
+impl<'a> ReplyStartHold<'a> {
+    fn new(enabled: bool, offered_tools: &'a [&'a str]) -> Self {
+        Self {
+            offered_tools,
+            held: String::new(),
+            start: if enabled {
+                ReplyStart::Undecided
+            } else {
+                ReplyStart::Answer
+            },
+        }
+    }
+
+    /// The text to show now, if any.
+    fn push(&mut self, text: String) -> Option<String> {
+        match self.start {
+            ReplyStart::Answer => return Some(text),
+            ReplyStart::Opened => {
+                self.held.push_str(&text);
+                return None;
+            }
+            ReplyStart::Undecided => self.held.push_str(&text),
+        }
+        self.start = reply_start(&self.held, self.offered_tools);
+        (self.start == ReplyStart::Answer).then(|| std::mem::take(&mut self.held))
+    }
+
+    /// The text still held, once the reply is known to be shown.
+    fn release(&mut self) -> Option<String> {
+        self.start = ReplyStart::Answer;
+        (!self.held.is_empty()).then(|| std::mem::take(&mut self.held))
+    }
 }
 
 fn merge_usage(total: &mut Option<Usage>, usage: Option<Usage>) {
@@ -898,7 +1061,19 @@ async fn request_chat_streaming_with_budget(
         reasoning_effort: (!auxiliary).then_some(config.reasoning_effort),
     };
 
+    let offered_tools = request
+        .tools
+        .iter()
+        .flatten()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .map(str::to_owned)
+        .collect::<Vec<_>>();
+    let offered_tools = offered_tools.iter().map(String::as_str).collect::<Vec<_>>();
+    // Without tools there is no real call to ask for.
+    let detect_text_tool_calls = interactive && !offered_tools.is_empty();
+
     let mut empty_response_retries = 0;
+    let mut text_tool_call_retries = 0;
     let mut recovery_edit = None;
     let mut stream_integrity_retries = 0;
     let mut suppress_retry_reasoning = false;
@@ -959,13 +1134,20 @@ async fn request_chat_streaming_with_budget(
         let mut steps = Vec::new();
         let mut emitted_step = false;
         let mut emitted_reasoning = false;
+        let mut reply_start = ReplyStartHold::new(detect_text_tool_calls, &offered_tools);
 
         let stream_result = match crate::streaming::parse_sse_response_with_partial(
             response,
             cancel,
             crate::http_client::streaming_idle_read_timeout(),
             |delta| {
-                let step = provider_step_from_stream_event(delta);
+                let step = match provider_step_from_stream_event(delta) {
+                    ProviderStep::MessageDelta(text) => match reply_start.push(text) {
+                        Some(text) => ProviderStep::MessageDelta(text),
+                        None => return,
+                    },
+                    step => step,
+                };
                 let is_reasoning_delta = matches!(&step, ProviderStep::ReasoningDelta(_));
                 if is_reasoning_delta {
                     emitted_reasoning = true;
@@ -1008,6 +1190,15 @@ async fn request_chat_streaming_with_budget(
         };
 
         merge_usage(&mut accumulated_usage, stream_result.usage);
+
+        let text_tool_call = detect_text_tool_calls
+            && stream_result.tool_calls.is_empty()
+            && is_text_tool_call(&stream_result.content, &offered_tools);
+        if !text_tool_call && let Some(text) = reply_start.release() {
+            let step = ProviderStep::MessageDelta(text);
+            on_step(&step);
+            steps.push(step);
+        }
 
         let bounded_summary_truncated =
             accept_truncated_partial && stream_result.finish_reason.as_deref() == Some("length");
@@ -1083,8 +1274,12 @@ async fn request_chat_streaming_with_budget(
                 && !cancel.is_cancelled()
             {
                 empty_response_retries += 1;
-                suppress_retry_reasoning = emitted_reasoning;
-                recovery_edit = add_empty_response_recovery_instruction(&mut request);
+                suppress_retry_reasoning |= emitted_reasoning;
+                add_recovery_instruction(
+                    &mut request,
+                    EMPTY_RESPONSE_RECOVERY_PROMPT,
+                    &mut recovery_edit,
+                );
                 recovery = Some(DeepSeekRequestError::with_usage(
                     EMPTY_RESPONSE_ERROR,
                     accumulated_usage,
@@ -1093,6 +1288,30 @@ async fn request_chat_streaming_with_budget(
             }
             return Err(DeepSeekRequestError::with_usage(
                 EMPTY_RESPONSE_ERROR,
+                accumulated_usage,
+            ));
+        }
+
+        if text_tool_call {
+            if text_tool_call_retries < TEXT_TOOL_CALL_RETRIES
+                && retry_budget.can_retry()
+                && !cancel.is_cancelled()
+            {
+                text_tool_call_retries += 1;
+                suppress_retry_reasoning |= emitted_reasoning;
+                add_recovery_instruction(
+                    &mut request,
+                    TEXT_TOOL_CALL_RECOVERY_PROMPT,
+                    &mut recovery_edit,
+                );
+                recovery = Some(DeepSeekRequestError::with_usage(
+                    TEXT_TOOL_CALL_ERROR,
+                    accumulated_usage,
+                ));
+                continue;
+            }
+            return Err(DeepSeekRequestError::with_usage(
+                TEXT_TOOL_CALL_ERROR,
                 accumulated_usage,
             ));
         }
@@ -1228,7 +1447,11 @@ fn request_chat(
         merge_usage(&mut accumulated_usage, usage);
         let Some(choice) = response.choices.into_iter().next() else {
             if empty_attempt < EMPTY_RESPONSE_RETRIES && retry_budget.can_retry() {
-                recovery_edit = add_empty_response_recovery_instruction(&mut request);
+                add_recovery_instruction(
+                    &mut request,
+                    EMPTY_RESPONSE_RECOVERY_PROMPT,
+                    &mut recovery_edit,
+                );
                 continue;
             }
             return Err(DeepSeekRequestError::with_usage(
@@ -1309,7 +1532,11 @@ fn request_chat(
                 .any(|step| matches!(step, ProviderStep::Error(_)))
         {
             if empty_attempt < EMPTY_RESPONSE_RETRIES && retry_budget.can_retry() {
-                recovery_edit = add_empty_response_recovery_instruction(&mut request);
+                add_recovery_instruction(
+                    &mut request,
+                    EMPTY_RESPONSE_RECOVERY_PROMPT,
+                    &mut recovery_edit,
+                );
                 continue;
             }
             return Err(DeepSeekRequestError::with_usage(
@@ -4337,6 +4564,281 @@ done
                 .expect("serialize unchanged messages"),
             original_messages
         );
+    }
+
+    // Replies DeepSeek sent as text instead of a tool call (goal verifier
+    // fixtures, 2026-12-10).
+    const DSML_TEXT_TOOL_CALL: &str = "\n\n<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name=\"bash\">\n<｜｜DSML｜｜ parameter name=\"command\" string=\"true\">cargo test</｜｜DSML｜｜ parameter>\n</｜｜DSML｜｜ invoke>\n</｜｜DSML｜｜ calls>";
+    const BASH_TEXT_TOOL_CALL: &str = "\n\n<bash>\ncargo test\n</bash>";
+    const TAGGED_TEXT_TOOL_CALL: &str = "\n\n<tool_call>\n<function=bash>\n<parameter=command>\ncargo test\n</parameter>\n</function>\n</tool_call>";
+
+    fn text_tool_call_config(base_url: String) -> ProviderConfig {
+        let tool = |name: &str| crate::tool_schema::ProviderToolDefinition {
+            name: name.into(),
+            description: name.into(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            strict_capable: false,
+        };
+        ProviderConfig {
+            api_key: Some("test-key".to_string()),
+            base_url: Some(base_url),
+            model: Some("deepseek-flash".to_string()),
+            reasoning_effort: orca_core::config::ReasoningEffort::default(),
+            tools_override: Some(vec![tool("bash"), tool("read_file")]),
+            mcp_registry: None,
+            external_tools: Vec::new(),
+            max_output_tokens: None,
+        }
+    }
+
+    fn sse_reply(deltas: &[Value], finish_reason: &str) -> String {
+        let mut body = String::new();
+        for delta in deltas {
+            body.push_str(&format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices": [{"delta": delta, "finish_reason": null}]})
+            ));
+        }
+        body.push_str(&format!(
+            "data: {}\n\n",
+            serde_json::json!({"choices": [{"delta": {}, "finish_reason": finish_reason}]})
+        ));
+        body.push_str("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":3,\"prompt_cache_hit_tokens\":5}}\n\n");
+        body.push_str("data: [DONE]\n\n");
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn content_deltas(content: &str, chars_per_delta: usize) -> Vec<Value> {
+        let chars = content.chars().collect::<Vec<_>>();
+        chars
+            .chunks(chars_per_delta)
+            .map(|piece| serde_json::json!({"content": piece.iter().collect::<String>()}))
+            .collect()
+    }
+
+    fn text_reply(content: &str) -> String {
+        let mut deltas = vec![serde_json::json!({"reasoning_content": "first attempt thinking"})];
+        deltas.extend(content_deltas(content, 3));
+        sse_reply(&deltas, "stop")
+    }
+
+    fn real_bash_call_reply() -> String {
+        sse_reply(
+            &[serde_json::json!({
+                "reasoning_content": "retry thinking",
+                "tool_calls": [{"index": 0, "id": "call_bash", "type": "function",
+                    "function": {"name": "bash", "arguments": "{\"command\":\"cargo test\"}"}}]
+            })],
+            "tool_calls",
+        )
+    }
+
+    fn streamed_text(emitted: &[ProviderStep]) -> String {
+        emitted
+            .iter()
+            .filter_map(|step| match step {
+                ProviderStep::MessageDelta(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn text_tool_call_detection_matches_only_whole_replies_of_tool_markup() {
+        let offered = ["bash", "read_file"];
+        for reply in [
+            DSML_TEXT_TOOL_CALL,
+            BASH_TEXT_TOOL_CALL,
+            TAGGED_TEXT_TOOL_CALL,
+            "<tool_call>\n{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}\n</tool_call>",
+            "<tool_call>\n<function=bash>\n<parameter=command>ls</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=read_file>\n<parameter=path>a</parameter>\n</function>\n</tool_call>",
+            "<read_file>\n<path>src/main.rs</path>\n</read_file>",
+            "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"bash\">\n<｜DSML｜parameter name=\"command\" string=\"true\">ls</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>",
+        ] {
+            assert!(is_text_tool_call(reply, &offered), "{reply}");
+        }
+        for reply in [
+            "Use `<tool_call>` tags only when the model has no tool API.",
+            "DeepSeek sometimes writes <｜｜DSML｜｜ calls> blocks as text.",
+            "<tool_call> tags appear when a model writes a tool call as text.",
+            "I will run the tests.\n\n<bash>\ncargo test\n</bash>",
+            "<bash>\ncargo test\n</bash>\n\nThat command runs the tests.",
+            "```xml\n<tool_call>\n<function=bash>\n</function>\n</tool_call>\n```",
+            "<bash>\ncargo test\n",
+            "<tool_call>plain words inside the tags</tool_call>",
+            "<write_file>\n<path>a</path>\n</write_file>",
+            "<｜｜DSML｜｜ calls>\nno invocation here\n</｜｜DSML｜｜ calls>",
+            "<b>bold</b>",
+            "",
+        ] {
+            assert!(!is_text_tool_call(reply, &offered), "{reply}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_text_tool_call_is_retried_once_with_a_recovery_instruction() {
+        let (base_url, bodies) = spawn_raw_response_sequence_server(vec![
+            text_reply(DSML_TEXT_TOOL_CALL),
+            real_bash_call_reply(),
+        ]);
+        let mut conversation = Conversation::new();
+        conversation.add_user("run the tests".to_string());
+        let config = text_tool_call_config(base_url);
+        let cancel = CancelToken::new();
+        let mut emitted = Vec::new();
+
+        let response = request_chat_streaming(&conversation, &config, &cancel, &mut |step| {
+            emitted.push(step.clone())
+        })
+        .await
+        .expect("the retried request makes a real tool call");
+
+        assert_eq!(response.assistant_content, None);
+        assert!(matches!(
+            response.tool_calls.as_slice(),
+            [call] if call.function_name == "bash"
+        ));
+        assert_eq!(streamed_text(&emitted), "", "{emitted:?}");
+        assert!(emitted.iter().any(|step| matches!(
+            step,
+            ProviderStep::Retry(Some(retry))
+                if retry.kind == ProviderErrorKind::MalformedResponse
+                    && retry.reason.contains(TEXT_TOOL_CALL_ERROR)
+        )));
+        let bodies = bodies.lock().expect("lock captured bodies");
+        assert_eq!(bodies.len(), 2);
+        let first: Value = serde_json::from_str(&bodies[0]).expect("first request json");
+        let retry: Value = serde_json::from_str(&bodies[1]).expect("retry request json");
+        let last_message = |request: &Value| {
+            request["messages"]
+                .as_array()
+                .and_then(|messages| messages.last())
+                .and_then(|message| message["content"].as_str())
+                .unwrap_or_default()
+                .to_owned()
+        };
+        assert!(!last_message(&first).contains(TEXT_TOOL_CALL_RECOVERY_PROMPT));
+        assert!(last_message(&retry).ends_with(TEXT_TOOL_CALL_RECOVERY_PROMPT));
+        assert!(!bodies[1].contains("DSML"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_text_tool_call_after_the_recovery_instruction_fails() {
+        let (base_url, bodies) = spawn_raw_response_sequence_server(vec![
+            text_reply(DSML_TEXT_TOOL_CALL),
+            text_reply(TAGGED_TEXT_TOOL_CALL),
+        ]);
+        let mut conversation = Conversation::new();
+        conversation.add_user("run the tests".to_string());
+        let config = text_tool_call_config(base_url);
+        let cancel = CancelToken::new();
+        let mut emitted = Vec::new();
+
+        let error = request_chat_streaming(&conversation, &config, &cancel, &mut |step| {
+            emitted.push(step.clone())
+        })
+        .await
+        .expect_err("a second text tool call fails the request");
+
+        assert_eq!(error.message, TEXT_TOOL_CALL_ERROR);
+        let (error, usage) = error.into_provider_error();
+        assert_eq!(error.kind, ProviderErrorKind::MalformedResponse);
+        assert!(!error.is_retryable());
+        assert_eq!(
+            usage,
+            Some(Usage {
+                input_tokens: 22,
+                output_tokens: 6,
+                cache_tokens: 10,
+            })
+        );
+        assert_eq!(streamed_text(&emitted), "", "{emitted:?}");
+        assert_eq!(bodies.lock().expect("lock captured bodies").len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_text_tool_call_without_offered_tools_is_returned_as_text() {
+        let (base_url, bodies) =
+            spawn_raw_response_sequence_server(vec![text_reply(BASH_TEXT_TOOL_CALL)]);
+        let mut conversation = Conversation::new();
+        conversation.add_user("judge the evidence".to_string());
+        let mut config = text_tool_call_config(base_url);
+        config.tools_override = Some(Vec::new());
+        let cancel = CancelToken::new();
+        let mut emitted = Vec::new();
+
+        let response = request_chat_streaming(&conversation, &config, &cancel, &mut |step| {
+            emitted.push(step.clone())
+        })
+        .await
+        .expect("without tools there is no call to ask for");
+
+        assert_eq!(
+            response.assistant_content.as_deref(),
+            Some(BASH_TEXT_TOOL_CALL)
+        );
+        assert_eq!(streamed_text(&emitted), BASH_TEXT_TOOL_CALL);
+        assert_eq!(bodies.lock().expect("lock captured bodies").len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_answers_that_mention_tool_markup_are_kept_and_streamed() {
+        for (content, chars_per_delta) in [
+            (
+                "<tool_call> tags appear when a model writes a tool call as text.",
+                4,
+            ),
+            ("<b>Bold</b> answer that starts with markup.", 2),
+            ("\n\nI will run `<bash>` next.", 3),
+            ("Plain answer streamed as it arrives.", 5),
+        ] {
+            let mut deltas = vec![serde_json::json!({"reasoning_content": "thinking"})];
+            deltas.extend(content_deltas(content, chars_per_delta));
+            let (base_url, bodies) =
+                spawn_raw_response_sequence_server(vec![sse_reply(&deltas, "stop")]);
+            let mut conversation = Conversation::new();
+            conversation.add_user("explain".to_string());
+            let config = text_tool_call_config(base_url);
+            let cancel = CancelToken::new();
+            let mut emitted = Vec::new();
+
+            let response = request_chat_streaming(&conversation, &config, &cancel, &mut |step| {
+                emitted.push(step.clone())
+            })
+            .await
+            .expect("an answer about markup is a normal answer");
+
+            assert_eq!(response.assistant_content.as_deref(), Some(content));
+            assert_eq!(streamed_text(&emitted), content, "{emitted:?}");
+            assert_eq!(bodies.lock().expect("lock captured bodies").len(), 1);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_plain_answers_are_not_held_back() {
+        let content = "Plain answer streamed as it arrives.";
+        let deltas = content_deltas(content, 5);
+        let (base_url, _) = spawn_raw_response_sequence_server(vec![sse_reply(&deltas, "stop")]);
+        let mut conversation = Conversation::new();
+        conversation.add_user("explain".to_string());
+        let config = text_tool_call_config(base_url);
+        let cancel = CancelToken::new();
+        let mut emitted = Vec::new();
+
+        request_chat_streaming(&conversation, &config, &cancel, &mut |step| {
+            emitted.push(step.clone())
+        })
+        .await
+        .expect("plain answer");
+
+        let pieces = emitted
+            .iter()
+            .filter(|step| matches!(step, ProviderStep::MessageDelta(_)))
+            .count();
+        assert_eq!(pieces, deltas.len());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
