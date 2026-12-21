@@ -1169,8 +1169,8 @@ fn a_deletion_copy_skips_links_and_folders_a_build_makes_again() {
         std::fs::create_dir_all(root.join(folder)).unwrap();
         std::fs::write(root.join(folder).join("x"), "x").unwrap();
     }
-    // A cache folder marked with the standard CACHEDIR.TAG, and one
-    // whose tag is something else.
+    // A folder with a standard CACHEDIR.TAG is copied like any other:
+    // writing one file must not let a folder go without a copy.
     std::fs::create_dir_all(root.join("tagged/sub")).unwrap();
     std::fs::write(
         root.join("tagged/CACHEDIR.TAG"),
@@ -1178,8 +1178,6 @@ fn a_deletion_copy_skips_links_and_folders_a_build_makes_again() {
     )
     .unwrap();
     std::fs::write(root.join("tagged/sub/blob"), "b").unwrap();
-    std::fs::create_dir_all(root.join("untagged")).unwrap();
-    std::fs::write(root.join("untagged/CACHEDIR.TAG"), "not a cache").unwrap();
     // `dist` may hold files nothing makes again.
     std::fs::create_dir_all(root.join("dist")).unwrap();
     std::fs::write(root.join("dist/app.js"), "js").unwrap();
@@ -1192,15 +1190,18 @@ fn a_deletion_copy_skips_links_and_folders_a_build_makes_again() {
         deletion_of(&root.join(".cache")),
         deletion_of(&root.join(".gradle")),
         deletion_of(&root.join("tagged")),
-        deletion_of(&root.join("tagged/sub/blob")),
-        deletion_of(&root.join("untagged")),
         deletion_of(&root.join("dist")),
     ];
     let (copy, refused) = crate::rewind::plan_deletion_copy(&root, &deletions);
     assert_eq!(refused, None);
     assert_eq!(
         copy.relative_paths(),
-        ["dist/app.js", "env/pyvenv.cfg", "untagged/CACHEDIR.TAG"]
+        [
+            "dist/app.js",
+            "env/pyvenv.cfg",
+            "tagged/CACHEDIR.TAG",
+            "tagged/sub/blob"
+        ]
     );
     // A socket cannot be copied.
     let _socket = std::os::unix::net::UnixListener::bind(root.join("sock")).unwrap();

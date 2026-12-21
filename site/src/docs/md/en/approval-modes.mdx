@@ -240,9 +240,8 @@ Some files are deleted without a copy, and without asking:
 - Files in folders a build or a tool makes again: `target`, `node_modules`,
   `.venv`, `venv`, `__pycache__`, `.pytest_cache`, `.mypy_cache`,
   `.ruff_cache`, `.tox`, `.nox`, `.next`, `.nuxt`, `.turbo`, `.parcel-cache`,
-  `.gradle` and `.cache`, and any folder with a `CACHEDIR.TAG` file. `dist`,
-  `build` and `out` are not on this list, since they may hold files nothing
-  makes again.
+  `.gradle` and `.cache`. `dist`, `build` and `out` are not on this list,
+  since they may hold files nothing makes again.
 
 Without rewind (`[rewind] enabled = false`, or a session that records no
 history) no copy is kept and a deletion inside the workspace runs without

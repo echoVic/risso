@@ -149,7 +149,7 @@ Risso 会检查命令的每一部分：用 `;`、`&&`、`||` 或管道连起来�
 下面这些文件直接删除，不保留副本，也不会问你：
 
 - 链接。删除链接不会删除它指向的内容，回退也不会恢复链接本身。
-- 构建或工具会重新生成的文件夹里的文件：`target`、`node_modules`、`.venv`、`venv`、`__pycache__`、`.pytest_cache`、`.mypy_cache`、`.ruff_cache`、`.tox`、`.nox`、`.next`、`.nuxt`、`.turbo`、`.parcel-cache`、`.gradle` 和 `.cache`，以及含有 `CACHEDIR.TAG` 文件的文件夹。`dist`、`build` 和 `out` 不在其中，因为里面可能有无法重新生成的文件。
+- 构建或工具会重新生成的文件夹里的文件：`target`、`node_modules`、`.venv`、`venv`、`__pycache__`、`.pytest_cache`、`.mypy_cache`、`.ruff_cache`、`.tox`、`.nox`、`.next`、`.nuxt`、`.turbo`、`.parcel-cache`、`.gradle` 和 `.cache`。`dist`、`build` 和 `out` 不在其中，因为里面可能有无法重新生成的文件。
 
 没有开启回退时（`[rewind] enabled = false`，或会话不记录历史），不保留副本，工作区内的删除和以前一样直接运行。
 

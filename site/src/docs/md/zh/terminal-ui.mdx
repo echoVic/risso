@@ -338,7 +338,7 @@ Risso 请服务器填好这个 prompt，把返回的内容当作你的消息发�
 
 没有检查点时显示 “No checkpoints yet. They appear after Risso edits files.”。关闭文件历史时显示 “Rewind is off in this session's settings.”。没有文件快照的消息仍可提供对话类操作。检查点覆盖 `edit`、`write_file` 或 `apply_patch` 记录的改动，以及 shell 命令在工作区内删除的文件。命令行等价命令是 `risso rewind`。
 
-像 `rm -rf build` 这样的 shell 命令运行前，Risso 会把它要删除的每个文件的副本存进本轮的检查点，文件夹按其中的文件逐个保存。回退会恢复这些文件和内容，并重新创建它们所在的文件夹；空文件夹不会恢复。如果命令要删除超过 1,000 个文件和文件夹、总共超过 64 MiB、单个超过 16 MiB 的文件、Risso 无法读取的文件、socket 这类特殊文件、挂载点，或 `.git` 里的文件，就无法保留完整副本，Risso 会在运行前先问你（见[无法撤销的 shell 命令](#approval-modes/无法撤销的-shell-命令)），能保留的文件仍会保留副本。链接，以及构建会重新生成的文件夹（`target`、`node_modules`、`.venv`、`__pycache__`、`.cache`、含有 `CACHEDIR.TAG` 文件的文件夹等）里的文件直接删除，不保留副本，回退也不会恢复它们。
+像 `rm -rf build` 这样的 shell 命令运行前，Risso 会把它要删除的每个文件的副本存进本轮的检查点，文件夹按其中的文件逐个保存。回退会恢复这些文件和内容，并重新创建它们所在的文件夹；空文件夹不会恢复。如果命令要删除超过 1,000 个文件和文件夹、总共超过 64 MiB、单个超过 16 MiB 的文件、Risso 无法读取的文件、socket 这类特殊文件、挂载点，或 `.git` 里的文件，就无法保留完整副本，Risso 会在运行前先问你（见[无法撤销的 shell 命令](#approval-modes/无法撤销的-shell-命令)），能保留的文件仍会保留副本。链接，以及构建会重新生成的文件夹（`target`、`node_modules`、`.venv`、`__pycache__`、`.cache` 等）里的文件直接删除，不保留副本，回退也不会恢复它们。
 
 ## 工作位置
 

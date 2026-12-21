@@ -515,9 +515,6 @@ const REBUILT_DIRECTORIES: [&str; 16] = [
     ".gradle",
     ".cache",
 ];
-/// How a `CACHEDIR.TAG` file starts in a folder a tool marked as a cache it
-/// can make again (<https://bford.info/cachedir/>).
-const CACHEDIR_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
 /// The files a shell command will delete inside the checkpoint root, listed
 /// before it runs so a copy can be kept for rewind.
@@ -660,10 +657,8 @@ impl DeletionLister {
         } else {
             parts.len() - 1
         };
-        let mut folder = self.root.clone();
         for part in &parts[..folders] {
-            folder.push(part);
-            if rebuilt_folder(part, &folder)? {
+            if rebuilt_folder(part)? {
                 return Ok(());
             }
         }
@@ -683,7 +678,7 @@ impl DeletionLister {
                         .file_name()
                         .to_str()
                         .ok_or_else(|| "a file name that is not UTF-8".to_string())?;
-                    if rebuilt_folder(name, entry.path())? {
+                    if rebuilt_folder(name)? {
                         walk.skip_current_dir();
                         continue;
                     }
@@ -755,27 +750,19 @@ impl DeletionLister {
     }
 }
 
-/// Whether the folder `path`, named `name`, needs no copy because a build or
-/// a tool makes it again: a name in [`REBUILT_DIRECTORIES`], or a folder
-/// with a standard `CACHEDIR.TAG`. Fails for the other folders rewind never
+/// Whether a folder named `name` needs no copy because a build or a tool
+/// makes it again: a name in [`REBUILT_DIRECTORIES`]. A file in the folder,
+/// such as a `CACHEDIR.TAG`, does not count: writing one would let any
+/// folder go without a copy. Fails for the other folders rewind never
 /// restores, such as `.git`.
-fn rebuilt_folder(name: &str, path: &Path) -> Result<bool, String> {
-    if REBUILT_DIRECTORIES.contains(&name) || has_cachedir_tag(path) {
+fn rebuilt_folder(name: &str) -> Result<bool, String> {
+    if REBUILT_DIRECTORIES.contains(&name) {
         return Ok(true);
     }
     match orca_rewind::excluded_directory(&format!("{name}/-")) {
         Some(folder) => Err(format!("files in {folder}, which rewind does not restore")),
         None => Ok(false),
     }
-}
-
-fn has_cachedir_tag(folder: &Path) -> bool {
-    use std::io::Read;
-    let mut start = [0; CACHEDIR_TAG_SIGNATURE.len()];
-    std::fs::File::open(folder.join("CACHEDIR.TAG"))
-        .and_then(|mut tag| tag.read_exact(&mut start))
-        .is_ok()
-        && start == CACHEDIR_TAG_SIGNATURE
 }
 
 /// Resolves a tool argument path against the turn's `cwd` and the checkpoint
