@@ -640,6 +640,10 @@ mod tests {
         );
         let tools =
             orca_provider::tool_schema::deepseek_tools_schema(&provider.tools_override.unwrap());
+        // The prompt names the working directory, a temp dir whose path is
+        // 15 chars on Linux and about 59 on macOS. Count it at the Linux
+        // length so the budget does not depend on where the test runs.
+        let prompt = prompt.replace(&cwd.path().display().to_string(), "/tmp/.tmpXXXXXX");
         let prefix =
             prompt.chars().count() + serde_json::to_string(&tools).unwrap().chars().count();
         // The measured #143 prefix was 32.9k chars. Leave room for request
