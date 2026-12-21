@@ -522,6 +522,8 @@ impl<'a> ThreadTurnContext<'a> {
         crate::skill_context::refresh_catalog(parts.conversation, &cwd);
         if request.prompt_placement() != ThreadTurnPromptPlacement::ExistingTurn {
             parts.conversation.replace_skill_context(None);
+            // Each new turn, alarms and wakes included, starts unmarked.
+            parts.conversation.start_turn_without_external_reads();
             if let Some(note) =
                 agent_common::plan_mode_switch_note(parts.conversation, config.approval_mode)
             {

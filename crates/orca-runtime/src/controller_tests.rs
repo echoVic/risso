@@ -456,6 +456,48 @@ fn a_mentioned_skill_body_survives_the_next_prompt() {
 }
 
 #[test]
+fn a_new_turn_starts_without_the_external_content_the_last_one_read() {
+    use orca_core::external_content::ExternalSource;
+    use orca_core::tool_types::{ToolName, ToolRequest, ToolResult};
+    let page = ExternalSource::new("web_fetch", Some("https://example.com/a"));
+    let read_page = |session: &mut InteractiveSession, id: &str| {
+        let request = ToolRequest {
+            id: id.to_string(),
+            name: ToolName::WebFetch,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some("{}".to_string()),
+        };
+        let result =
+            ToolResult::completed(&request, "page".into(), false).with_external(page.clone());
+        session
+            .conversation_mut()
+            .add_tool_result_with_terminal(&result, "page".into());
+    };
+    with_skill_session(|_, config, session| {
+        ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new("start")).unwrap();
+        read_page(session, "first");
+        let request = ThreadTurnRequest::new("start").with_existing_turn_prompt();
+        ThreadTurnContext::prepare(config, session, &request).unwrap();
+        assert_eq!(session.conversation().external_reads(), [page.clone()]);
+
+        for placement in [
+            ThreadTurnPromptPlacement::BacktrackableUser,
+            ThreadTurnPromptPlacement::PinnedUser,
+            ThreadTurnPromptPlacement::PinnedSystem,
+        ] {
+            read_page(session, &format!("{placement:?}"));
+            let request = ThreadTurnRequest::new("next").with_prompt_placement(placement);
+            ThreadTurnContext::prepare(config, session, &request).unwrap();
+            assert!(
+                session.conversation().external_reads().is_empty(),
+                "{placement:?}"
+            );
+        }
+    });
+}
+
+#[test]
 fn a_skill_argument_never_becomes_system_text() {
     with_skill_session(|home, config, session| {
         write_test_skill(
