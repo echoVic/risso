@@ -16,7 +16,7 @@ use crate::connection_stop::McpConnectionStop;
 use crate::transport::{self, McpElicitationHandler, McpTransport};
 use orca_core::config::mcp_tool_definitions::{
     McpToolDefinitionChange, McpToolDefinitionCheck, McpToolFingerprint,
-    check_mcp_tool_definitions, confirm_mcp_tool_definition, load_mcp_tool_definition,
+    check_mcp_tool_definitions, confirm_mcp_tool_definition, load_mcp_tool_definitions,
     mcp_tool_definitions_path, today,
 };
 use orca_core::conversation::ImageInput;
@@ -562,7 +562,8 @@ impl McpRegistryInner {
     }
 
     /// Takes back the mark of each changed tool whose new definition the
-    /// person has confirmed since, here or in another session.
+    /// person has confirmed since, here or in another session. The store is
+    /// read once, whatever the number of marked tools.
     fn forget_confirmed_changes(&mut self) {
         let Some(path) = self
             .credentials_path
@@ -571,12 +572,18 @@ impl McpRegistryInner {
         else {
             return;
         };
+        note_definitions_store_read();
+        let Ok(records) = load_mcp_tool_definitions(&path) else {
+            return;
+        };
         for server in &mut self.servers {
+            let Some(records) = records.get(&server.name) else {
+                continue;
+            };
             for (name, definition) in &mut server.definitions {
                 if matches!(definition.state, McpToolDefinitionState::Changed(_))
-                    && load_mcp_tool_definition(&path, &server.name, name)
-                        .ok()
-                        .flatten()
+                    && records
+                        .get(&canonical_mcp_name(name))
                         .is_some_and(|record| {
                             record.fingerprint.digest == definition.fingerprint.digest
                         })
@@ -657,6 +664,19 @@ fn fingerprint_for_test(tool: &McpTool, description: Option<String>) -> McpToolF
             ..Default::default()
         }),
     })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread had the registry read the definitions store
+    /// to take back the marks of confirmed tools.
+    static DEFINITIONS_STORE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a read of the definitions store, in tests.
+fn note_definitions_store_read() {
+    #[cfg(test)]
+    DEFINITIONS_STORE_READS.with(|reads| reads.set(reads.get() + 1));
 }
 
 /// Records `definition`, of `server`'s tool `tool`, in the store at `path`

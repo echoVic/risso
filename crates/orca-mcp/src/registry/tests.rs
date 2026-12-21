@@ -5578,6 +5578,34 @@ fn a_definition_that_changed_again_after_it_was_shown_is_not_confirmed() {
     );
 }
 
+/// Taking back the marks of tools confirmed elsewhere, which every
+/// snapshot does while a tool is marked, reads the store once however many
+/// tools are marked.
+#[test]
+fn taking_back_confirmed_marks_reads_the_store_once() {
+    let home = tempfile::tempdir().expect("temp home");
+    let tool = |name: &str| McpTool {
+        server: "docs".to_string(),
+        name: name.to_string(),
+        schema_name: format!("mcp__docs__{name}"),
+        description: Some("Search the docs.".to_string()),
+        input_schema: serde_json::json!({"type": "object"}),
+        read_only: true,
+    };
+    let registry = McpRegistry::from_changed_tools_for_test(
+        vec![tool("search"), tool("fetch"), tool("list")],
+        &["mcp__docs__search", "mcp__docs__fetch", "mcp__docs__list"],
+        home.path().join("mcp-credentials.json"),
+    );
+    let reads = || super::DEFINITIONS_STORE_READS.with(std::cell::Cell::get);
+    let before = reads();
+
+    let snapshot = registry.snapshot();
+
+    assert_eq!(snapshot.changed_tools.len(), 3);
+    assert_eq!(reads() - before, 1);
+}
+
 #[cfg(unix)]
 #[test]
 fn confirming_a_tool_that_is_not_changed_fails() {

@@ -351,6 +351,16 @@ pub fn load_mcp_tool_definition(
         .and_then(|mut records| records.remove(&canonical_mcp_name(tool))))
 }
 
+/// The records of every tool the store holds in the current form, read at
+/// once: by server, then by the tool's runtime name. A record of version 1
+/// not yet compared again is left out, as [`load_mcp_tool_definition`]
+/// leaves it out.
+pub fn load_mcp_tool_definitions(
+    path: &Path,
+) -> io::Result<BTreeMap<String, BTreeMap<String, McpToolDefinitionRecord>>> {
+    Ok(read_store(path)?.servers)
+}
+
 /// The file, by server and by each tool's runtime name.
 ///
 /// Version 1 keyed each tool by its own name, and recorded a hint that was
@@ -829,6 +839,41 @@ mod tests {
                 .confirmed,
             "2026-12-01",
             "the same definition leaves the record as it was"
+        );
+    }
+
+    #[test]
+    fn every_current_record_loads_at_once() {
+        let home = tempfile::tempdir().expect("temp dir");
+        let path = home.path().join(MCP_TOOL_DEFINITIONS_FILE);
+        let search = fingerprint(search());
+        check_mcp_tool_definitions(&path, "docs", &[("Search", &search)], "2026-12-01")
+            .expect("first sight on docs");
+        check_mcp_tool_definitions(&path, "wiki", &[("search", &search)], "2026-12-02")
+            .expect("first sight on wiki");
+
+        let records = load_mcp_tool_definitions(&path).expect("load");
+
+        assert_eq!(
+            records
+                .iter()
+                .map(|(server, tools)| (
+                    server.as_str(),
+                    tools.keys().map(String::as_str).collect::<Vec<_>>()
+                ))
+                .collect::<Vec<_>>(),
+            [("docs", vec!["search"]), ("wiki", vec!["search"])]
+        );
+        assert_eq!(
+            records["docs"].get("search"),
+            load_mcp_tool_definition(&path, "docs", "Search")
+                .expect("load one")
+                .as_ref()
+        );
+        assert!(
+            load_mcp_tool_definitions(&home.path().join("missing.json"))
+                .expect("no store")
+                .is_empty()
         );
     }
 
