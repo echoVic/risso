@@ -230,3 +230,13 @@ Totals: 60 kept as unit subjects, 157 deleted.
 | provider_contract.rs | `deepseek_provider_without_api_key_emits_error_and_fails` | E | delete |
 | verification_contract.rs | `verifier_success_keeps_success_status` | E | delete |
 | verification_contract.rs | `verifier_failure_maps_to_verification_failed` | E | delete |
+
+## Added after the merge of v0.6.5 (ruling R31)
+
+`tests/cli_contracts/exec_text_tool_call_contract.rs` came from main's fix for #230 (PR #231). Its two tests guard the same promise as TURN-E-017 (runs A and B). Task 16 runs them with the block's old tests; Task 17 deletes them if TURN-E-017 catches every breakage they catch.
+
+| file | test | inventory kind | fate |
+|---|---|---|---|
+| exec_text_tool_call_contract.rs | `exec_asks_once_for_a_real_call_after_a_text_tool_call` | E | delete (after break-it) |
+| exec_text_tool_call_contract.rs | `exec_fails_when_the_model_writes_a_tool_call_as_text_twice` | E | delete (after break-it) |
+

@@ -551,7 +551,6 @@ fn turn_e_016_an_id_reused_in_a_later_turn_still_runs() {
 }
 
 #[test]
-#[ignore = "blocked: #230"]
 fn turn_e_017_a_tool_call_written_as_text_is_asked_again_then_fails() {
     const PROMPT: &str = "Write out.txt.";
     let env = TestEnv::new();
