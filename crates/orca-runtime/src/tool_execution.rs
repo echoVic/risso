@@ -1653,7 +1653,7 @@ impl ToolExecutionActor {
                     &invocation.effective,
                     &targets,
                     prepared_patch,
-                    !irreversible.is_empty(),
+                    irreversible,
                 );
             let (approval_decision, irreversible_ask) = (gate.decision, gate.irreversible_ask);
             if matches!(approval_decision, RuntimeApprovalDecision::Ask(_))
@@ -1745,8 +1745,9 @@ impl ToolExecutionActor {
                     let handler: &dyn RuntimeApprovalHandler = approval_handler
                         .map(|handler| handler as &dyn RuntimeApprovalHandler)
                         .unwrap_or(&fallback_handler);
-                    // A changed MCP tool, and an irreversible call only the
-                    // mode would allow, ask only where a person can answer.
+                    // A changed MCP tool, and an irreversible call no allow
+                    // rule names part by part, ask only where a person can
+                    // answer.
                     let needs_person = if definition_change.is_some() {
                         Some(NeedsPerson::ChangedMcpDefinition)
                     } else if irreversible_ask {
@@ -4486,6 +4487,135 @@ mod tests {
         assert_eq!(completion.result.status, ToolStatus::Completed);
         assert!(handler.0.lock().unwrap().is_empty());
         assert!(!workspace.path().join("build").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_allow_rule_lets_an_irreversible_command_run_only_when_it_names_each_part() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("keep.txt");
+        // git fails before it reaches a remote: the folder does not exist.
+        let push = format!(
+            "git -C {} push --force origin main",
+            outside.path().join("no-repo").display()
+        );
+        let remove = format!("rm -rf {}", kept.display());
+        let run = |rules: &[&str], mode: ApprovalMode, command: &str| {
+            let mut config = config_with_permission_rules(PermissionRules {
+                rules: rules
+                    .iter()
+                    .map(|pattern| PermissionRule::new("bash", *pattern, Decision::Allow))
+                    .collect(),
+            });
+            config.approval_mode = mode;
+            let handler = DenyAndRecord::default();
+            let completion =
+                execute_bash_test(workspace.path(), &config, command, Some(&handler), None);
+            let asked = handler.0.lock().unwrap().len();
+            (completion.result.status, asked)
+        };
+        // A rule for the first command matches the whole line, but not the
+        // irreversible command chained after it.
+        for mode in [
+            ApprovalMode::Suggest,
+            ApprovalMode::AutoEdit,
+            ApprovalMode::FullAuto,
+        ] {
+            std::fs::write(&kept, "kept").unwrap();
+            assert_eq!(
+                run(&["cargo *"], mode, &format!("cargo --version && {push}")),
+                (ToolStatus::Denied, 1),
+                "{mode:?}"
+            );
+            assert_eq!(
+                run(&["echo *"], mode, &format!("echo start; {remove}")),
+                (ToolStatus::Denied, 1),
+                "{mode:?}"
+            );
+            assert!(kept.exists(), "{mode:?}");
+        }
+        // A rule naming the irreversible command itself lets it run.
+        assert_eq!(
+            run(
+                &["echo *", &remove],
+                ApprovalMode::FullAuto,
+                &format!("echo start; {remove}")
+            ),
+            (ToolStatus::Completed, 0)
+        );
+        assert!(!kept.exists());
+        assert_eq!(run(&[&push], ApprovalMode::FullAuto, &push).1, 0);
+    }
+
+    /// Records each approval it is asked for and approves it.
+    #[derive(Default)]
+    struct ApproveAndRecord(Mutex<Vec<Option<String>>>);
+
+    impl super::RuntimeApprovalHandler for ApproveAndRecord {
+        fn resolve_interactive(
+            &self,
+            approval: &ApprovalRequest,
+            _: &ToolRequest,
+        ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+            self.0.lock().unwrap().push(approval.preview.clone());
+            Ok(orca_core::approval_types::ApprovalResolution {
+                id: approval.id.clone(),
+                decision: ApprovalDecision::Allow,
+                reason: "approved in test".into(),
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_approved_rm_with_a_target_outside_still_keeps_a_copy_of_the_inside_ones() {
+        let mut fixture = crate::rewind_tests::Fixture::new();
+        fixture.append_turn("clean up", "removed");
+        let cwd = fixture.cwd().canonicalize().unwrap();
+        std::fs::create_dir_all(cwd.join("dir")).unwrap();
+        std::fs::write(cwd.join("dir/a.txt"), "alpha\n").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("keep.txt");
+        std::fs::write(&kept, "kept").unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::FullAuto;
+        config.history_mode = orca_core::config::HistoryMode::Record;
+        let mut conversation = orca_core::conversation::Conversation::new();
+        conversation.add_user("clean up".into());
+        let turn = crate::rewind::begin_turn(
+            &config,
+            &cwd,
+            "rm-turn",
+            &conversation,
+            Some(&mut fixture.writer),
+        )
+        .unwrap();
+        let handler = ApproveAndRecord::default();
+        let completion = execute_bash_test(
+            &cwd,
+            &config,
+            &format!("rm -rf {} dir", kept.display()),
+            Some(&handler),
+            Some(turn.clone()),
+        );
+        assert_eq!(
+            completion.result.status,
+            ToolStatus::Completed,
+            "{:?}",
+            completion.result.error
+        );
+        assert_eq!(handler.0.lock().unwrap().len(), 1);
+        assert!(!kept.exists() && !cwd.join("dir").exists());
+        let snapshot = turn.finish_record().unwrap().unwrap();
+        assert_eq!(
+            snapshot
+                .files
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["dir/a.txt"]
+        );
     }
 
     #[test]

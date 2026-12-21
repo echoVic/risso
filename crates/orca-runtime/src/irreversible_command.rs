@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use orca_approval::ApprovalPolicy;
 use orca_core::config::RunConfig;
 use orca_core::tool_types::{ToolName, ToolRequest};
 
@@ -74,21 +75,27 @@ pub(crate) fn check_shell_call(
     if let Some(root) = rewind_root
         && !assessment.deletions.is_empty()
     {
-        match crate::rewind::plan_deletion_copy(root, &assessment.deletions) {
-            Ok(copy) => check.deletion_copy = Some(copy),
-            Err((command, why)) => check.irreversible.push(Irreversible {
+        // The files it can copy are kept whenever the call goes ahead, also
+        // when another part of it asks.
+        let (copy, refused) = crate::rewind::plan_deletion_copy(root, &assessment.deletions);
+        if let Some((deletion, why)) = refused {
+            check.irreversible.push(Irreversible {
                 kind: IrreversibleKind::DeleteUncopied(why),
-                command,
-            }),
+                command: deletion.command.clone(),
+                written: deletion.written.clone(),
+            });
         }
+        check.deletion_copy = Some(copy);
     }
     Some(check)
 }
 
 /// Whether a bash call parked by a background turn must wait for a person
-/// although the approval mode would run it: it does something that cannot
-/// be undone. `arguments` is the call's JSON; `workspace` is where it runs.
+/// although `policy` would run it: it does something that cannot be undone,
+/// and no allow rule names each part that does. `arguments` is the call's
+/// JSON; `workspace` is where it runs.
 pub fn background_shell_call_needs_person(
+    policy: &ApprovalPolicy,
     config: &RunConfig,
     workspace: &Path,
     tool: &str,
@@ -103,7 +110,24 @@ pub fn background_shell_call_needs_person(
     };
     let rewind_root = crate::rewind::checkpoint_root(config, workspace);
     check_shell_call(config, workspace, &request, rewind_root.as_deref())
-        .is_some_and(|check| !check.irreversible.is_empty())
+        .is_some_and(|check| needs_confirmation(policy, tool, &check.irreversible))
+}
+
+/// Whether the irreversible parts of a `tool` call need a person: unless an
+/// allow rule names each of them, as written or as shown, they do. A rule
+/// that only matches the whole line does not count, since its `*` also
+/// covers what is chained after the command it names.
+pub(crate) fn needs_confirmation(
+    policy: &ApprovalPolicy,
+    tool: &str,
+    irreversible: &[Irreversible],
+) -> bool {
+    let texts = irreversible
+        .iter()
+        .map(|part| [part.written.as_str(), part.command.as_str()])
+        .collect::<Vec<_>>();
+    let parts = texts.iter().map(|texts| &texts[..]).collect::<Vec<_>>();
+    policy.requires_irreversible_confirmation(tool, &parts)
 }
 
 /// The lines a person reads in the confirmation, without repeats.
@@ -151,6 +175,10 @@ pub(crate) struct Irreversible {
     pub(crate) kind: IrreversibleKind,
     /// The command as the person and the model see it, e.g. `git push --force`.
     pub(crate) command: String,
+    /// The simple command it is part of, as written: the whole line when
+    /// the line is that one command, else its words joined with spaces. An
+    /// allow rule lets the part run when it names this text or `command`.
+    pub(crate) written: String,
 }
 
 /// A deletion inside the workspace.
@@ -158,6 +186,8 @@ pub(crate) struct Irreversible {
 pub(crate) struct Deletion {
     /// The command that deletes, as shown to the person.
     pub(crate) command: String,
+    /// The command as written; see [`Irreversible::written`].
+    pub(crate) written: String,
     pub(crate) target: DeletionTarget,
 }
 
@@ -165,8 +195,129 @@ pub(crate) struct Deletion {
 pub(crate) enum DeletionTarget {
     /// The entry this path names, with links in its folders resolved.
     Path(PathBuf),
-    /// The entries a wildcard pattern matches below `base`.
+    /// The entries a wildcard pattern matches below `base`: `/`-separated
+    /// components; a trailing `/` matches folders only. See
+    /// [`expand_pattern`].
     Pattern { base: PathBuf, pattern: String },
+}
+
+/// Why the matches of a wildcard could not be listed.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PatternWalkError {
+    /// It passes through a link to a folder, or may reach `..`: what it
+    /// matches may lie anywhere.
+    LeavesBase,
+    /// A folder or a name could not be read, or there are too many entries
+    /// to look at.
+    Unreadable,
+}
+
+/// Most entries a wildcard walk looks at before it gives up.
+const MAX_PATTERN_ENTRIES: usize = 100_000;
+
+/// The entries `pattern` matches below `base`, found the way bash expands
+/// it: one folder level per component; a name starting with `.` only
+/// matches a component that starts with `.`; a component followed by
+/// another (or by a trailing `/`) only matches folders, and fails with
+/// [`PatternWalkError::LeavesBase`] when one it would pass through is a
+/// link, because what lies behind the link may be anywhere.
+pub(crate) fn expand_pattern(base: &Path, pattern: &str) -> Result<Vec<PathBuf>, PatternWalkError> {
+    use PatternWalkError::{LeavesBase, Unreadable};
+    let trailing = pattern.ends_with('/');
+    let components = pattern
+        .split('/')
+        .filter(|component| !component.is_empty() && *component != ".")
+        .collect::<Vec<_>>();
+    let mut current = vec![base.to_path_buf()];
+    let mut visited = 0;
+    for (index, component) in components.iter().enumerate() {
+        if *component == ".." {
+            return Err(LeavesBase);
+        }
+        let through = index + 1 < components.len() || trailing;
+        let matcher = if component.contains(['*', '?', '[']) {
+            Some(component_matcher(component).ok_or(Unreadable)?)
+        } else {
+            None
+        };
+        // `.*` matches `..` in dash and in bash before 5.2.
+        if through
+            && component.starts_with('.')
+            && matcher
+                .as_ref()
+                .is_some_and(|matcher| matcher.is_match(".."))
+        {
+            return Err(LeavesBase);
+        }
+        let mut next = Vec::new();
+        for folder in &current {
+            let mut found = Vec::new();
+            if let Some(matcher) = &matcher {
+                let entries = match std::fs::read_dir(folder) {
+                    Ok(entries) => entries,
+                    Err(error) if is_missing(&error) => continue,
+                    Err(_) => return Err(Unreadable),
+                };
+                for entry in entries {
+                    let entry = entry.map_err(|_| Unreadable)?;
+                    visited += 1;
+                    if visited > MAX_PATTERN_ENTRIES {
+                        return Err(Unreadable);
+                    }
+                    let name = entry.file_name();
+                    let name = name.to_str().ok_or(Unreadable)?;
+                    if (name.starts_with('.') && !component.starts_with('.'))
+                        || !matcher.is_match(name)
+                    {
+                        continue;
+                    }
+                    found.push((entry.path(), entry.file_type().map_err(|_| Unreadable)?));
+                }
+            } else {
+                let path = folder.join(component);
+                match std::fs::symlink_metadata(&path) {
+                    Ok(metadata) => found.push((path, metadata.file_type())),
+                    Err(error) if is_missing(&error) => continue,
+                    Err(_) => return Err(Unreadable),
+                }
+            }
+            for (path, file_type) in found {
+                if !through {
+                    next.push(path);
+                } else if file_type.is_symlink() {
+                    // Passing through a link to a file fails in the shell too.
+                    if path.is_dir() {
+                        return Err(LeavesBase);
+                    }
+                } else if file_type.is_dir() {
+                    next.push(path);
+                }
+            }
+        }
+        current = next;
+    }
+    current.sort();
+    Ok(current)
+}
+
+/// A matcher for one component of a wildcard: `*`, `?` and `[…]` as in
+/// bash; braces are plain characters.
+fn component_matcher(component: &str) -> Option<globset::GlobMatcher> {
+    let escaped = component.replace('{', "[{]").replace('}', "[}]");
+    globset::GlobBuilder::new(&escaped)
+        .literal_separator(true)
+        .backslash_escape(false)
+        .case_insensitive(CASE_INSENSITIVE_HOST)
+        .build()
+        .ok()
+        .map(|glob| glob.compile_matcher())
+}
+
+fn is_missing(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+    )
 }
 
 /// Why a command cannot be undone. Each kind names the commands it covers.
@@ -176,8 +327,9 @@ pub(crate) enum IrreversibleKind {
     /// `del`, `erase`, `rd /s`, `rmdir /s` — on a target outside the workspace.
     DeleteOutside,
     /// The same deletions on a target Risso cannot resolve before the command
-    /// runs: a variable, a command substitution, `~user`, or a wildcard that
-    /// reaches outside the workspace.
+    /// runs: a variable, a command substitution, `~user`, a brace list, a
+    /// wildcard that reaches outside the workspace, or what a pipeline sends
+    /// PowerShell's `Remove-Item`.
     DeleteUnresolved,
     /// The same deletions inside the workspace, when Risso cannot keep a copy
     /// of what they delete. Holds why.
@@ -187,7 +339,7 @@ pub(crate) enum IrreversibleKind {
     /// `shred`.
     Shred,
     /// `git reset --hard`, `git checkout -- <paths>`, `git checkout .`,
-    /// `git restore` without `--staged`.
+    /// `git checkout <path>`, `git restore` without `--staged`.
     DiscardChanges,
     /// `git clean -f`.
     CleanUntracked,
@@ -209,7 +361,7 @@ pub(crate) enum IrreversibleKind {
     DeleteRelease,
     /// `kubectl delete`.
     DeleteKubernetes,
-    /// `terraform destroy`, `terraform apply -destroy`.
+    /// `terraform destroy`, `terraform apply -destroy` (or `--destroy`).
     DestroyInfrastructure,
     /// `aws s3 rm`.
     DeleteS3Objects,
@@ -325,6 +477,9 @@ pub(crate) fn assess(
         roots: &roots,
         home: scope.home,
         assessment: CommandAssessment::default(),
+        placeholders: Vec::new(),
+        whole_line: None,
+        written: String::new(),
     };
     reader.script(command, dialect, Some(cwd), 0);
     reader.assessment
@@ -339,6 +494,13 @@ struct Reader<'a> {
     roots: &'a [PathBuf],
     home: Option<&'a Path>,
     assessment: CommandAssessment,
+    /// Text that `find -exec` or `xargs` replaces with what it found, in the
+    /// script they run: a target holding it cannot be resolved.
+    placeholders: Vec<String>,
+    /// The line, when it is one simple command and nothing else.
+    whole_line: Option<String>,
+    /// The simple command being read, as written.
+    written: String,
 }
 
 /// What a deletion target resolves to.
@@ -359,8 +521,23 @@ impl Reader<'_> {
         depth: usize,
     ) {
         let script = crate::shell_words::parse(command, dialect);
-        for words in &script.commands {
-            self.simple(words, dialect, &mut cwd, depth);
+        if depth == 0
+            && script.commands.len() == 1
+            && script.substitutions.is_empty()
+            && script.heredocs.is_empty()
+        {
+            self.whole_line = Some(command.trim().to_string());
+        }
+        for (index, words) in script.commands.iter().enumerate() {
+            // What the command reads on its input, from a heredoc or a
+            // here-string; the last one wins.
+            let input = script
+                .heredocs
+                .iter()
+                .rev()
+                .find(|(command, _)| *command == index)
+                .map(|(_, body)| body.as_str());
+            self.simple(words, input, dialect, &mut cwd, depth);
         }
         if depth < MAX_NESTING {
             for substitution in &script.substitutions {
@@ -370,28 +547,66 @@ impl Reader<'_> {
     }
 
     fn found(&mut self, kind: IrreversibleKind, command: String) {
-        self.assessment
-            .irreversible
-            .push(Irreversible { kind, command });
+        self.assessment.irreversible.push(Irreversible {
+            kind,
+            command,
+            written: self.written.clone(),
+        });
     }
 
-    /// Reads one simple command. Every program Risso recognizes as
-    /// irreversible is matched here; see [`IrreversibleKind`] for the list.
+    /// Reads one simple command, which reads `input` from a heredoc or a
+    /// here-string. Every program Risso recognizes as irreversible is
+    /// matched here; see [`IrreversibleKind`] for the list.
     fn simple(
         &mut self,
         words: &[ShellWord],
+        input: Option<&str>,
         dialect: ShellDialect,
         cwd: &mut Option<PathBuf>,
         depth: usize,
     ) {
         let words = crate::shell_words::strip_word_redirections(words);
-        let start = skip_prefixes(&words, dialect);
+        let written = self.whole_line.take().unwrap_or_else(|| joined(&words));
+        // A nested script read below has its own; this one is restored for
+        // what is found after it.
+        let outer = std::mem::replace(&mut self.written, written);
+        self.simple_command(words, input, dialect, cwd, depth);
+        self.written = outer;
+    }
+
+    fn simple_command(
+        &mut self,
+        mut words: Vec<ShellWord>,
+        input: Option<&str>,
+        dialect: ShellDialect,
+        cwd: &mut Option<PathBuf>,
+        depth: usize,
+    ) {
+        let (start, directories) = skip_prefixes(&words, dialect);
+        if dialect == ShellDialect::Cmd {
+            split_cmd_switches(&mut words, start);
+        }
         let Some(program_word) = words.get(start) else {
             return;
         };
         if program_word.expands {
             return;
         }
+        // `env -C dir` and `sudo -D dir` run the program in another folder.
+        let mut wrapped_cwd;
+        let cwd = if directories.is_empty() {
+            cwd
+        } else {
+            wrapped_cwd = cwd.clone();
+            for directory in &directories {
+                wrapped_cwd = self.changed_directory(
+                    std::slice::from_ref(directory),
+                    dialect,
+                    wrapped_cwd.as_deref(),
+                );
+            }
+            &mut wrapped_cwd
+        };
         let program = program_name(&program_word.text, dialect);
         let arguments = &words[start + 1..];
         let shown = || shown_command(&program, arguments);
@@ -410,20 +625,20 @@ impl Reader<'_> {
             "remove-item" | "rm" | "del" | "rd" | "rmdir" | "erase" | "ri"
                 if dialect == ShellDialect::PowerShell =>
             {
-                if let Some(targets) = powershell_delete_targets(arguments) {
-                    self.deletion(&targets, dialect, cwd.as_deref(), shown());
+                match powershell_delete_targets(arguments) {
+                    // Without a path it deletes what a pipeline sends it.
+                    Some(targets) if targets.is_empty() => {
+                        self.found(IrreversibleKind::DeleteUnresolved, shown())
+                    }
+                    Some(targets) => self.deletion(&targets, dialect, cwd.as_deref(), shown()),
+                    None => {}
                 }
             }
             "del" | "erase" if dialect == ShellDialect::Cmd => {
                 let targets = cmd_targets(arguments);
                 self.deletion(&targets, dialect, cwd.as_deref(), shown());
             }
-            "rd" | "rmdir"
-                if dialect == ShellDialect::Cmd
-                    && arguments
-                        .iter()
-                        .any(|argument| argument.text.eq_ignore_ascii_case("/s")) =>
-            {
+            "rd" | "rmdir" if dialect == ShellDialect::Cmd && has_cmd_switch(arguments, "s") => {
                 let targets = cmd_targets(arguments);
                 self.deletion(&targets, dialect, cwd.as_deref(), shown());
             }
@@ -434,10 +649,28 @@ impl Reader<'_> {
             "xargs" if xargs_deletes(arguments) => {
                 self.found(IrreversibleKind::HiddenDelete, shown())
             }
+            // The shell scripts they run, where `{}` or the replace text
+            // stands for what they found.
+            "find" if depth < MAX_NESTING => {
+                for (script, in_cwd) in find_shell_scripts(arguments) {
+                    let script_cwd = if in_cwd { cwd.clone() } else { None };
+                    self.placeholder_script(&script, vec!["{}".into()], script_cwd, depth);
+                }
+            }
+            "xargs" if depth < MAX_NESTING => {
+                if let Some((script, placeholder)) = xargs_shell_script(arguments) {
+                    self.placeholder_script(
+                        &script,
+                        placeholder.into_iter().collect(),
+                        cwd.clone(),
+                        depth,
+                    );
+                }
+            }
             "shred" => self.found(IrreversibleKind::Shred, shown()),
             // git commands that discard work or rewrite a remote.
             "git" => {
-                if let Some((kind, command)) = git(arguments) {
+                if let Some((kind, command)) = git(arguments, cwd.as_deref()) {
                     self.found(kind, command);
                 }
             }
@@ -477,7 +710,7 @@ impl Reader<'_> {
             }
             "terraform"
                 if has_word(arguments, "destroy")
-                    || (has_word(arguments, "apply") && has_word(arguments, "-destroy")) =>
+                    || (has_word(arguments, "apply") && has_go_flag(arguments, "destroy")) =>
             {
                 self.found(IrreversibleKind::DestroyInfrastructure, shown())
             }
@@ -492,10 +725,24 @@ impl Reader<'_> {
                     self.found(kind, shown());
                 }
             }
-            // Nested shells are read one level deep.
+            // Nested shells are read one level deep: the `-c` script, or what
+            // they read on their input from a heredoc.
             "sh" | "bash" | "zsh" | "dash" | "ksh" if depth < MAX_NESTING => {
-                if let Some(script) = posix_shell_script(arguments) {
+                let script = match posix_shell_runs(arguments) {
+                    ShellRuns::Script(script) => Some(script),
+                    ShellRuns::Input => input.map(str::to_string),
+                    ShellRuns::File => None,
+                };
+                if let Some(script) = script {
                     self.script(&script, ShellDialect::Posix, cwd.clone(), depth + 1);
+                }
+            }
+            // `su -c` runs its script in the user's shell; a login shell
+            // starts in that user's home.
+            "su" if dialect == ShellDialect::Posix && depth < MAX_NESTING => {
+                if let Some((script, login)) = su_script(arguments) {
+                    let script_cwd = if login { None } else { cwd.clone() };
+                    self.script(&script, ShellDialect::Posix, script_cwd, depth + 1);
                 }
             }
             "eval" if dialect == ShellDialect::Posix && depth < MAX_NESTING => {
@@ -516,8 +763,23 @@ impl Reader<'_> {
         }
     }
 
+    /// Reads the POSIX script a `find -exec` or `xargs` runs for each thing
+    /// it finds, with `placeholders` standing for it.
+    fn placeholder_script(
+        &mut self,
+        script: &str,
+        placeholders: Vec<String>,
+        cwd: Option<PathBuf>,
+        depth: usize,
+    ) {
+        let outer = std::mem::replace(&mut self.placeholders, placeholders);
+        self.script(script, ShellDialect::Posix, cwd, depth + 1);
+        self.placeholders = outer;
+    }
+
     /// Records a deletion: irreversible when any target is outside the
-    /// workspace or cannot be resolved, otherwise a deletion to copy first.
+    /// workspace or cannot be resolved. Its targets inside the workspace are
+    /// listed to copy first either way, since a person may let it run.
     fn deletion(
         &mut self,
         targets: &[ShellWord],
@@ -530,23 +792,20 @@ impl Reader<'_> {
         for target in targets {
             match self.resolve(target, dialect, cwd) {
                 Resolved::Inside(target) => inside.push(target),
-                Resolved::Outside => {
-                    irreversible = Some(IrreversibleKind::DeleteOutside);
-                    break;
-                }
+                Resolved::Outside => irreversible = Some(IrreversibleKind::DeleteOutside),
                 Resolved::Unresolved => {
                     irreversible.get_or_insert(IrreversibleKind::DeleteUnresolved);
                 }
             }
         }
         if let Some(kind) = irreversible {
-            self.found(kind, shown);
-            return;
+            self.found(kind, shown.clone());
         }
         self.assessment
             .deletions
             .extend(inside.into_iter().map(|target| Deletion {
                 command: shown.clone(),
+                written: self.written.clone(),
                 target,
             }));
     }
@@ -573,11 +832,14 @@ impl Reader<'_> {
             // The previous directory.
             return None;
         }
-        match self.resolve(target, dialect, cwd) {
-            Resolved::Inside(DeletionTarget::Path(path)) => Some(path),
-            Resolved::Outside => self.path_of(target, dialect, cwd),
-            _ => None,
-        }
+        let path = match self.resolve(target, dialect, cwd) {
+            Resolved::Inside(DeletionTarget::Path(path)) => path,
+            Resolved::Outside => self.path_of(target, dialect, cwd)?,
+            _ => return None,
+        };
+        // Where the shell ends up, with a link to a folder resolved; a
+        // folder that does not exist yet cannot be followed.
+        path.canonicalize().ok()
     }
 
     /// The physical path `word` names, when it can be known statically.
@@ -587,7 +849,7 @@ impl Reader<'_> {
         dialect: ShellDialect,
         cwd: Option<&Path>,
     ) -> Option<PathBuf> {
-        if word.expands || word.glob || word.text.is_empty() {
+        if word.expands || word.glob || word.brace || word.text.is_empty() {
             return None;
         }
         let text = host_path_text(&word.text, dialect)?;
@@ -620,7 +882,15 @@ impl Reader<'_> {
     }
 
     fn resolve(&self, word: &ShellWord, dialect: ShellDialect, cwd: Option<&Path>) -> Resolved {
-        if word.expands {
+        // A brace list stands for several words, each of which may lie
+        // anywhere.
+        if word.expands
+            || word.brace
+            || self
+                .placeholders
+                .iter()
+                .any(|placeholder| !placeholder.is_empty() && word.text.contains(placeholder))
+        {
             return Resolved::Unresolved;
         }
         if word.glob {
@@ -661,17 +931,21 @@ impl Reader<'_> {
         let components = text.split(separators).collect::<Vec<_>>();
         let Some(first_wildcard) = components
             .iter()
-            .position(|component| component.contains(['*', '?', '[', '{']))
+            .position(|component| component.contains(['*', '?', '[']))
         else {
             return Resolved::Unresolved;
         };
-        let pattern = components[first_wildcard..]
+        let mut pattern = components[first_wildcard..]
             .iter()
             .filter(|component| !component.is_empty())
             .copied()
-            .collect::<Vec<_>>();
-        if pattern.contains(&"..") {
+            .collect::<Vec<_>>()
+            .join("/");
+        if pattern.split('/').any(|component| component == "..") {
             return Resolved::Unresolved;
+        }
+        if text.ends_with(separators) {
+            pattern.push('/');
         }
         let base_text = components[..first_wildcard].join("/");
         let base_word = ShellWord {
@@ -679,7 +953,7 @@ impl Reader<'_> {
                 if text.starts_with(separators) {
                     "/".into()
                 } else {
-                    ".".into()
+                    "./".into()
                 }
             } else {
                 format!("{base_text}/")
@@ -694,13 +968,13 @@ impl Reader<'_> {
         let Some(base) = self.path_of(&base_word, dialect, cwd) else {
             return Resolved::Unresolved;
         };
-        if self.inside(&base) {
-            Resolved::Inside(DeletionTarget::Pattern {
-                base,
-                pattern: pattern.join("/"),
-            })
-        } else {
-            Resolved::Outside
+        if !self.inside(&base) {
+            return Resolved::Outside;
+        }
+        // What it matches must stay below the base.
+        match expand_pattern(&base, &pattern) {
+            Ok(_) => Resolved::Inside(DeletionTarget::Pattern { base, pattern }),
+            Err(_) => Resolved::Unresolved,
         }
     }
 
@@ -711,10 +985,13 @@ impl Reader<'_> {
     }
 }
 
-/// Skips assignments, shell keywords, and wrappers that run the program
-/// after them (`sudo`, `env`, `nohup`, …) and returns where the program is.
-fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> usize {
+/// Skips assignments, shell keywords, function heads, and wrappers that
+/// run the program after them (`sudo`, `env`, `nohup`, …). Returns where
+/// the program is, and the folders a wrapper moves to before it runs it
+/// (`env -C dir`, `sudo -D dir`), in order.
+fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> (usize, Vec<ShellWord>) {
     let mut index = 0;
+    let mut directories = Vec::new();
     while let Some(word) = words.get(index) {
         let text = word.text.as_str();
         let lower = text.to_ascii_lowercase();
@@ -728,9 +1005,11 @@ fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> usize {
             {
                 index += 1;
             }
+            // `function name { …; }`: the body follows the name.
+            "function" if dialect == ShellDialect::Posix => index += 2,
             "call" | "@" if dialect == ShellDialect::Cmd => index += 1,
             "." | "&" if dialect == ShellDialect::PowerShell => index += 1,
-            "command" | "builtin" | "exec" | "nohup" | "time" => {
+            "command" | "builtin" | "exec" | "nohup" | "time" | "setsid" => {
                 index += 1;
                 while words
                     .get(index)
@@ -781,6 +1060,11 @@ fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> usize {
                     ],
                 };
                 while let Some(word) = words.get(index) {
+                    if lower == "sudo"
+                        && let Some(directory) = option_value(words, index, "-D", "--chdir")
+                    {
+                        directories.push(directory);
+                    }
                     if with_value.contains(&word.text.as_str()) {
                         index += 2;
                     } else if word.text.starts_with('-') {
@@ -801,6 +1085,9 @@ fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> usize {
             "env" => {
                 index += 1;
                 while let Some(word) = words.get(index) {
+                    if let Some(directory) = option_value(words, index, "-C", "--chdir") {
+                        directories.push(directory);
+                    }
                     if matches!(
                         word.text.as_str(),
                         "-u" | "--unset" | "-C" | "--chdir" | "-S"
@@ -815,22 +1102,48 @@ fn skip_prefixes(words: &[ShellWord], dialect: ShellDialect) -> usize {
                     }
                 }
             }
-            _ => return index,
+            _ => return (index, directories),
         }
     }
-    index
+    (index, directories)
 }
 
+/// The value of the option at `words[index]` when it is `short` or `long`:
+/// `-C dir`, `-Cdir`, `--chdir dir`, or `--chdir=dir`.
+fn option_value(words: &[ShellWord], index: usize, short: &str, long: &str) -> Option<ShellWord> {
+    let word = words.get(index)?;
+    let text = word.text.as_str();
+    if text == short || text == long {
+        return words.get(index + 1).cloned();
+    }
+    let value = text
+        .strip_prefix(long)
+        .and_then(|rest| rest.strip_prefix('='))
+        .or_else(|| text.strip_prefix(short).filter(|_| !text.starts_with("--")))?;
+    Some(ShellWord {
+        text: value.to_string(),
+        ..word.clone()
+    })
+}
+
+/// Whether this host's volumes usually ignore case, so `RM` runs `rm`.
+const CASE_INSENSITIVE_HOST: bool = cfg!(windows) || cfg!(target_os = "macos");
+
 /// The program a command runs: its file name, lowercased without a Windows
-/// executable suffix outside sh, where names are case-sensitive.
+/// executable suffix. Only sh on a host whose volumes keep case (Unix other
+/// than macOS) keeps the name as written.
 fn program_name(text: &str, dialect: ShellDialect) -> String {
+    program_name_on_host(text, dialect, CASE_INSENSITIVE_HOST)
+}
+
+fn program_name_on_host(text: &str, dialect: ShellDialect, case_insensitive: bool) -> String {
     let name = text
         .rsplit(|character| {
             character == '/' || (dialect != ShellDialect::Posix && character == '\\')
         })
         .next()
         .unwrap_or(text);
-    let name = if dialect == ShellDialect::Posix && !cfg!(windows) {
+    let name = if dialect == ShellDialect::Posix && !case_insensitive {
         name.to_string()
     } else {
         name.to_ascii_lowercase()
@@ -947,6 +1260,62 @@ fn powershell_delete_targets(arguments: &[ShellWord]) -> Option<Vec<ShellWord>> 
     Some(targets)
 }
 
+/// Whether a cmd command has the switch `/name`, alone or joined with
+/// others (`/s/q`).
+fn has_cmd_switch(arguments: &[ShellWord], name: &str) -> bool {
+    arguments.iter().any(|argument| {
+        argument.text.starts_with('/')
+            && argument
+                .text
+                .split('/')
+                .skip(1)
+                .any(|switch| switch.eq_ignore_ascii_case(name))
+    })
+}
+
+/// cmd reads `rd/s/q` as `rd /s/q`: splits the switches off a built-in
+/// command's name at `words[start]`.
+fn split_cmd_switches(words: &mut Vec<ShellWord>, start: usize) {
+    let Some(word) = words.get(start) else {
+        return;
+    };
+    let Some((name, switches)) = word.text.split_once('/') else {
+        return;
+    };
+    if !["rd", "rmdir", "del", "erase", "cd", "chdir"]
+        .iter()
+        .any(|builtin| name.eq_ignore_ascii_case(builtin))
+    {
+        return;
+    }
+    let switches = ShellWord {
+        text: format!("/{switches}"),
+        ..word.clone()
+    };
+    words[start].text = name.to_string();
+    words.insert(start + 1, switches);
+}
+
+/// Whether a Go-style boolean flag is set: `-name`, `--name`, or
+/// `-name=true`.
+fn has_go_flag(arguments: &[ShellWord], name: &str) -> bool {
+    arguments.iter().any(|argument| {
+        let Some(flag) = argument
+            .text
+            .strip_prefix("--")
+            .or_else(|| argument.text.strip_prefix('-'))
+        else {
+            return false;
+        };
+        match flag.split_once('=') {
+            None => flag == name,
+            Some((flag, value)) => {
+                flag == name && matches!(value, "1" | "t" | "T" | "true" | "TRUE" | "True")
+            }
+        }
+    })
+}
+
 /// cmd's operands: the words that are not `/switches`.
 fn cmd_targets(arguments: &[ShellWord]) -> Vec<ShellWord> {
     arguments
@@ -972,8 +1341,19 @@ fn find_deletes(arguments: &[ShellWord]) -> bool {
 
 /// Whether an `xargs` runs a deletion.
 fn xargs_deletes(arguments: &[ShellWord]) -> bool {
+    xargs_program(arguments).is_some_and(|(index, _)| {
+        deletes(&program_name(&arguments[index].text, ShellDialect::Posix))
+    })
+}
+
+/// Where the program an `xargs` runs starts, and the text it replaces with
+/// each input (`-I`, `-J`, `-i`, `--replace`).
+fn xargs_program(arguments: &[ShellWord]) -> Option<(usize, Option<String>)> {
     const WITH_VALUE: &[&str] = &[
         "-I",
+        "-J",
+        "-R",
+        "-S",
         "-L",
         "-n",
         "-P",
@@ -985,43 +1365,183 @@ fn xargs_deletes(arguments: &[ShellWord]) -> bool {
         "--delimiter",
         "--max-args",
         "--max-procs",
-        "--replace",
     ];
     let mut index = 0;
+    let mut placeholder = None;
     while let Some(argument) = arguments.get(index) {
-        if WITH_VALUE.contains(&argument.text.as_str()) {
+        let text = argument.text.as_str();
+        if matches!(text, "-I" | "-J") {
+            placeholder = arguments.get(index + 1).map(|value| value.text.clone());
+        } else if let Some(value) = text.strip_prefix("--replace") {
+            placeholder = Some(value.strip_prefix('=').unwrap_or("{}").to_string());
+        } else if let Some(value) = text.strip_prefix("-i") {
+            placeholder = Some(if value.is_empty() { "{}" } else { value }.to_string());
+        }
+        if WITH_VALUE.contains(&text) {
             index += 2;
-        } else if argument.text.starts_with('-') {
+        } else if text.starts_with('-') {
             index += 1;
         } else {
-            return deletes(&program_name(&argument.text, ShellDialect::Posix));
+            return Some((index, placeholder));
         }
     }
-    false
+    None
+}
+
+/// The script of `xargs … sh -c 'script'`, with the text xargs replaces in
+/// it.
+fn xargs_shell_script(arguments: &[ShellWord]) -> Option<(String, Option<String>)> {
+    let (index, placeholder) = xargs_program(arguments)?;
+    if !is_posix_shell(&program_name(&arguments[index].text, ShellDialect::Posix)) {
+        return None;
+    }
+    match posix_shell_runs(&arguments[index + 1..]) {
+        ShellRuns::Script(script) => Some((script, placeholder)),
+        _ => None,
+    }
+}
+
+/// The scripts `find … -exec sh -c 'script' … ;` runs, each with whether it
+/// runs in find's folder (`-exec`, `-ok`) rather than in the folder of what
+/// it found (`-execdir`, `-okdir`).
+fn find_shell_scripts(arguments: &[ShellWord]) -> Vec<(String, bool)> {
+    let mut scripts = Vec::new();
+    for (index, argument) in arguments.iter().enumerate() {
+        let in_cwd = match argument.text.as_str() {
+            "-exec" | "-ok" => true,
+            "-execdir" | "-okdir" => false,
+            _ => continue,
+        };
+        let command = &arguments[index + 1..];
+        let end = command
+            .iter()
+            .position(|word| matches!(word.text.as_str(), ";" | "+"))
+            .unwrap_or(command.len());
+        let Some((program, rest)) = command[..end].split_first() else {
+            continue;
+        };
+        if is_posix_shell(&program_name(&program.text, ShellDialect::Posix))
+            && let ShellRuns::Script(script) = posix_shell_runs(rest)
+        {
+            scripts.push((script, in_cwd));
+        }
+    }
+    scripts
+}
+
+/// The script of `su -c 'script'`, and whether it runs in a login shell
+/// (`-`, `-l`), which starts in the user's home.
+fn su_script(arguments: &[ShellWord]) -> Option<(String, bool)> {
+    let mut login = false;
+    let mut script = None;
+    let mut index = 0;
+    while let Some(argument) = arguments.get(index) {
+        index += 1;
+        let text = argument.text.as_str();
+        match text {
+            "-" | "-l" | "--login" => login = true,
+            "-c" | "--command" | "--session-command" => {
+                script = arguments.get(index).map(|value| value.text.clone());
+                index += 1;
+            }
+            "-s"
+            | "--shell"
+            | "-g"
+            | "--group"
+            | "-G"
+            | "--supp-group"
+            | "-w"
+            | "--whitelist-environment" => index += 1,
+            _ => {
+                if let Some(value) = text
+                    .strip_prefix("--command=")
+                    .or_else(|| text.strip_prefix("--session-command="))
+                {
+                    script = Some(value.to_string());
+                } else if let Some(group) = text
+                    .strip_prefix('-')
+                    .filter(|group| !group.starts_with('-'))
+                {
+                    // A group of short options: `c` takes the rest or the
+                    // next word.
+                    login |= group
+                        .split('c')
+                        .next()
+                        .is_some_and(|before| before.contains('l'));
+                    if let Some((_, rest)) = group.split_once('c') {
+                        if rest.is_empty() {
+                            script = arguments.get(index).map(|value| value.text.clone());
+                            index += 1;
+                        } else {
+                            script = Some(rest.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    script.map(|script| (script, login))
+}
+
+fn is_posix_shell(program: &str) -> bool {
+    matches!(program, "sh" | "bash" | "zsh" | "dash" | "ksh")
 }
 
 fn deletes(program: &str) -> bool {
     matches!(program, "rm" | "rmdir" | "unlink" | "shred")
 }
 
-/// The script of `sh -c 'script'`.
-fn posix_shell_script(arguments: &[ShellWord]) -> Option<String> {
+/// What a `sh`, `bash`, `zsh`, `dash` or `ksh` call runs.
+enum ShellRuns {
+    /// The script of `-c 'script'`.
+    Script(String),
+    /// A script file, which Risso does not read.
+    File,
+    /// What it reads on its input: no script file was named, or `-s`.
+    Input,
+}
+
+/// Reads a POSIX shell's options the way the shell does: `-o`, `-O`, `+o`
+/// and `+O` take the next word, also at the end of a group such as `-euo`,
+/// and `-c` takes the first word after the options as its script.
+fn posix_shell_runs(arguments: &[ShellWord]) -> ShellRuns {
     let mut index = 0;
-    let mut has_command_option = false;
+    let mut command = false;
+    let mut input = false;
     while let Some(argument) = arguments.get(index) {
         let text = argument.text.as_str();
-        if text.starts_with('-') && !text.starts_with("--") {
-            has_command_option |= text.contains('c');
+        if text == "--" || text == "-" {
             index += 1;
+            break;
+        }
+        if let Some(long) = text.strip_prefix("--") {
+            index += 1 + usize::from(matches!(long, "rcfile" | "init-file"));
             continue;
         }
-        if text.starts_with("--") {
-            index += 1;
-            continue;
+        let Some(group) = text
+            .strip_prefix('-')
+            .or_else(|| text.strip_prefix('+'))
+            .filter(|group| !group.is_empty())
+        else {
+            break;
+        };
+        if text.starts_with('-') {
+            command |= group.contains('c');
+            input |= group.contains('s');
         }
-        return has_command_option.then(|| text.to_string());
+        index += 1 + group
+            .chars()
+            .filter(|option| matches!(option, 'o' | 'O'))
+            .count();
     }
-    None
+    let first = arguments.get(index).map(|argument| argument.text.clone());
+    match first {
+        Some(script) if command => ShellRuns::Script(script),
+        // `-c` without a script fails before it runs anything.
+        _ if command => ShellRuns::File,
+        Some(_) if !input => ShellRuns::File,
+        _ => ShellRuns::Input,
+    }
 }
 
 /// The script of `powershell -Command …`: everything after the option.
@@ -1041,8 +1561,9 @@ fn cmd_script(arguments: &[ShellWord]) -> Option<String> {
     Some(joined(&arguments[index + 1..]))
 }
 
-/// The irreversible part of a git command, with the command to show.
-fn git(arguments: &[ShellWord]) -> Option<(IrreversibleKind, String)> {
+/// The irreversible part of a git command run in `cwd`, with the command to
+/// show.
+fn git(arguments: &[ShellWord], cwd: Option<&Path>) -> Option<(IrreversibleKind, String)> {
     const WITH_VALUE: &[&str] = &[
         "-C",
         "-c",
@@ -1059,9 +1580,19 @@ fn git(arguments: &[ShellWord]) -> Option<(IrreversibleKind, String)> {
         .map(|argument| argument.text.as_str())
         .collect::<Vec<_>>();
     let mut index = 0;
+    // `-C dir` moves where git runs, one after another.
+    let mut git_cwd = cwd.map(Path::to_path_buf);
     while let Some(word) = words.get(index) {
         if !word.starts_with('-') {
             break;
+        }
+        if *word == "-C" {
+            git_cwd = match arguments.get(index + 1) {
+                Some(directory) if !directory.expands && !directory.glob && !directory.brace => {
+                    git_cwd.map(|cwd| cwd.join(&directory.text))
+                }
+                _ => None,
+            };
         }
         index += if WITH_VALUE.contains(word) { 2 } else { 1 };
     }
@@ -1088,8 +1619,43 @@ fn git(arguments: &[ShellWord]) -> Option<(IrreversibleKind, String)> {
                     shown(&rest[separator..].join(" ")),
                 ));
             }
-            rest.contains(&".")
-                .then(|| (IrreversibleKind::DiscardChanges, shown(".")))
+            if rest.contains(&".") {
+                return Some((IrreversibleKind::DiscardChanges, shown(".")));
+            }
+            if let Some(list) = rest
+                .iter()
+                .find(|word| word.starts_with("--pathspec-from-file"))
+            {
+                return Some((IrreversibleKind::DiscardChanges, shown(list)));
+            }
+            // A new or detached branch is not a path.
+            if rest.iter().any(|word| {
+                matches!(*word, "--orphan" | "--detach")
+                    || (word.starts_with('-')
+                        && !word.starts_with("--")
+                        && word.contains(['b', 'B']))
+            }) {
+                return None;
+            }
+            // Without `--`, git reads the words after a commit as paths, and
+            // a lone word naming a file or folder as a path too.
+            let positionals = rest
+                .iter()
+                .copied()
+                .filter(|word| !word.starts_with('-'))
+                .collect::<Vec<_>>();
+            let path = match positionals.as_slice() {
+                [] => None,
+                [_, paths @ ..] if !paths.is_empty() => Some(paths.join(" ")),
+                [only] => match &git_cwd {
+                    Some(cwd) => std::fs::symlink_metadata(cwd.join(only))
+                        .is_ok()
+                        .then(|| only.to_string()),
+                    None => None,
+                },
+                _ => None,
+            };
+            path.map(|path| (IrreversibleKind::DiscardChanges, shown(&path)))
         }
         "restore" => {
             let staged = option("--staged", 'S').is_some();
@@ -1268,6 +1834,24 @@ mod tests {
         .collect()
     }
 
+    /// The cases whose kinds differ from the expected ones, so one run shows
+    /// every miss.
+    fn mismatches(
+        workspace: &Workspace,
+        cwd: &Path,
+        cases: Vec<(ShellDialect, String, Vec<IrreversibleKind>)>,
+    ) -> Vec<String> {
+        cases
+            .into_iter()
+            .filter_map(|(dialect, command, expected)| {
+                let actual = kinds(workspace, cwd, &command, dialect);
+                (actual != expected).then(|| {
+                    format!("{dialect:?}: {command:?} gave {actual:?}, expected {expected:?}")
+                })
+            })
+            .collect()
+    }
+
     #[test]
     fn irreversible_commands_are_caught_and_ordinary_ones_are_not() {
         use IrreversibleKind::*;
@@ -1419,7 +2003,7 @@ mod tests {
             (Posix, "rm notes.txt".into()),
             (Posix, "rm -f does-not-exist.txt".into()),
             (Posix, format!("rm -rf {}/src", workspace.root.display())),
-            (Posix, "rm -rf src/*.o build/{a,b}".into()),
+            (Posix, "rm -rf src/*.o build/*".into()),
             (Posix, "cd src && rm -rf gen".into()),
             (Posix, "git rm --cached notes.txt".into()),
             (Posix, "git reset --soft HEAD~1".into()),
@@ -1531,10 +2115,12 @@ mod tests {
             [
                 Deletion {
                     command: "rm -rf src build/*.o".into(),
+                    written: "rm -rf src build/*.o".into(),
                     target: DeletionTarget::Path(workspace.root.join("src")),
                 },
                 Deletion {
                     command: "rm -rf src build/*.o".into(),
+                    written: "rm -rf src build/*.o".into(),
                     target: DeletionTarget::Pattern {
                         base: workspace.root.join("build"),
                         pattern: "*.o".into(),
@@ -1568,5 +2154,424 @@ mod tests {
             irreversible.denial(),
             "Denied: git push --force rewrites the remote branch, and nobody is here to confirm it. Do not retry it; push without --force, or tell the person what needs a force push."
         );
+    }
+
+    #[test]
+    fn program_names_ignore_case_where_the_filesystem_does() {
+        use super::program_name_on_host;
+        use ShellDialect::{Cmd, Posix, PowerShell};
+        // macOS and Windows volumes ignore case: `RM` runs rm.
+        assert_eq!(program_name_on_host("RM", Posix, true), "rm");
+        assert_eq!(program_name_on_host("/bin/GIT", Posix, true), "git");
+        assert_eq!(
+            program_name_on_host("Remove-Item", PowerShell, false),
+            "remove-item"
+        );
+        assert_eq!(program_name_on_host("RD.EXE", Cmd, false), "rd");
+        // Other Unix volumes keep case: `RM` is another program.
+        assert_eq!(program_name_on_host("RM", Posix, false), "RM");
+    }
+
+    #[test]
+    fn brace_lists_and_ansi_c_quotes_are_not_read_as_plain_paths() {
+        use IrreversibleKind::*;
+        use ShellDialect::Posix;
+        let workspace = workspace();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (
+                    Posix,
+                    "rm -rf {/srv/outside,x}".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (
+                    Posix,
+                    "rm -rf {..,.}/sibling".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (
+                    Posix,
+                    "rm -rf src/*.o build/{a,b}".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (Posix, "rm -rf x{1..3}".into(), vec![DeleteUnresolved]),
+                (Posix, "rm -rf $'/srv/outside'".into(), vec![DeleteOutside]),
+                (Posix, "rm -rf $'\\x2fsrv'".into(), vec![DeleteOutside]),
+                (Posix, "rm -rf $'..'/sibling".into(), vec![DeleteOutside]),
+                (Posix, "rm -rf \"$'..'\"/x".into(), vec![]),
+                // Not a brace list: bash keeps these words as written.
+                (Posix, "rm -f 'a{b,c}' x{} y{z}".into(), vec![]),
+                (Posix, "rm -f $'notes.txt' $\"src\"".into(), vec![]),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn a_nested_shell_script_is_read_past_options_and_from_a_heredoc() {
+        use IrreversibleKind::*;
+        use ShellDialect::Posix;
+        let workspace = workspace();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (
+                    Posix,
+                    "bash -o pipefail -c 'rm -rf /srv/x'".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "bash -euo pipefail -c 'rm -rf /srv/x'".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "bash -O extglob -c 'git push --force'".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "bash +o posix -ec 'git push --force'".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "bash <<'EOF'\nrm -rf /srv/x\nEOF".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "sh <<EOF\ngit push --force\nEOF".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "zsh <<-END\n\trm -rf /srv/x\n\tEND\necho done".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "bash -s <<\"EOF\"\nrm -rf /srv/x\nEOF".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "bash <<< 'rm -rf /srv/x'".into(),
+                    vec![DeleteOutside],
+                ),
+                // An unquoted heredoc runs its substitutions as it is read.
+                (
+                    Posix,
+                    "cat <<EOF\n$(git push --force)\nEOF".into(),
+                    vec![ForcePush],
+                ),
+                // Neither runs the heredoc as a script.
+                (Posix, "cat <<'EOF'\nrm -rf /srv/x\nEOF".into(), vec![]),
+                (Posix, "cat <<'EOF'\n$(rm -rf /srv/x)\nEOF".into(), vec![]),
+                (
+                    Posix,
+                    "bash -c 'echo hi' <<'EOF'\nrm -rf /srv/x\nEOF".into(),
+                    vec![],
+                ),
+                (Posix, "bash -o pipefail build.sh".into(), vec![]),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn each_irreversible_part_keeps_the_command_it_was_written_in() {
+        let workspace = workspace();
+        let roots = [workspace.root.clone()];
+        let written = |command: &str| {
+            let assessment = assess(
+                command,
+                ShellDialect::Posix,
+                &CommandScope {
+                    cwd: &workspace.root,
+                    roots: &roots,
+                    home: Some(&workspace.home),
+                },
+            );
+            assessment
+                .irreversible
+                .into_iter()
+                .map(|part| part.written)
+                .chain(assessment.deletions.into_iter().map(|part| part.written))
+                .collect::<Vec<_>>()
+        };
+        // Each simple command of a line, with its prefixes.
+        assert_eq!(
+            written("cargo build && git push --force origin main"),
+            ["git push --force origin main"]
+        );
+        assert_eq!(
+            written("echo start; sudo rm -rf /srv/x"),
+            ["sudo rm -rf /srv/x"]
+        );
+        assert_eq!(written("echo start; rm -rf src"), ["rm -rf src"]);
+        // A line that is one command is kept as written.
+        assert_eq!(
+            written("git push --force origin 'main' 2>&1"),
+            ["git push --force origin 'main' 2>&1"]
+        );
+        // A nested script's commands are their own.
+        assert_eq!(
+            written("bash -c 'git push --force'; rm -rf /srv/x"),
+            ["git push --force", "rm -rf /srv/x"]
+        );
+    }
+
+    #[test]
+    fn functions_and_wrappers_are_read_through() {
+        use IrreversibleKind::*;
+        use ShellDialect::Posix;
+        let workspace = workspace();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (
+                    Posix,
+                    "function f { rm -rf /srv/x; }; f".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "function f() { git push --force; }".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "f() { rm -rf /srv/x; }; f".into(),
+                    vec![DeleteOutside],
+                ),
+                (Posix, "f(){ rm -rf /srv/x;}".into(), vec![DeleteOutside]),
+                (
+                    Posix,
+                    "env -C .. rm -rf sibling".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "env --chdir=.. rm -rf sibling".into(),
+                    vec![DeleteOutside],
+                ),
+                (Posix, "env -C/srv rm -rf data".into(), vec![DeleteOutside]),
+                (Posix, "env -C src rm -rf gen".into(), vec![]),
+                (Posix, "setsid rm -rf /srv/x".into(), vec![DeleteOutside]),
+                (Posix, "setsid -f git push --force".into(), vec![ForcePush]),
+                (Posix, "su -c 'rm -rf /srv/x'".into(), vec![DeleteOutside]),
+                (
+                    Posix,
+                    "su - root -c 'git push --force'".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "su --command='rm -rf /srv/x' root".into(),
+                    vec![DeleteOutside],
+                ),
+                (Posix, "su -lc 'rm -rf /srv/x'".into(), vec![DeleteOutside]),
+                (Posix, "xargs -J % rm %".into(), vec![HiddenDelete]),
+                (
+                    Posix,
+                    "xargs --replace rm -rf {}".into(),
+                    vec![HiddenDelete],
+                ),
+                (Posix, "xargs -R 2 -J % rm -rf %".into(), vec![HiddenDelete]),
+                (
+                    Posix,
+                    "xargs -I % sh -c 'rm -rf %'".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (
+                    Posix,
+                    "xargs sh -c 'git push --force \"$@\"' _".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "su - root -c 'rm -rf build'".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (Posix, "sudo -D / rm -rf srv".into(), vec![DeleteOutside]),
+                (
+                    Posix,
+                    "find . -exec sh -c 'rm -rf /srv/x' \\;".into(),
+                    vec![DeleteOutside],
+                ),
+                (
+                    Posix,
+                    "find . -name '*.tmp' -exec sh -c 'rm -f {}' \\;".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (
+                    Posix,
+                    "find . -execdir bash -c 'git push --force' \\;".into(),
+                    vec![ForcePush],
+                ),
+                (
+                    Posix,
+                    "find . -exec sh -c 'echo \"$1\"' _ {} \\;".into(),
+                    vec![],
+                ),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn listed_forms_the_first_reading_missed_are_caught() {
+        use IrreversibleKind::*;
+        use ShellDialect::{Cmd, Posix, PowerShell};
+        let workspace = workspace();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (
+                    PowerShell,
+                    "Get-ChildItem *.log | Remove-Item".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (
+                    PowerShell,
+                    "ls | rm -Recurse -Force".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (PowerShell, "Remove-Item -WhatIf".into(), vec![]),
+                (Cmd, "rd /s/q Z:\\x".into(), vec![DeleteOutside]),
+                (Cmd, "rmdir /S/Q ..\\sibling".into(), vec![DeleteOutside]),
+                (Cmd, "rd /q/s Z:\\x".into(), vec![DeleteOutside]),
+                (Cmd, "rd/s/q Z:\\x".into(), vec![DeleteOutside]),
+                (Cmd, "rd /s/q target".into(), vec![]),
+                (Cmd, "rd /q Z:\\empty".into(), vec![]),
+                (
+                    Posix,
+                    "terraform apply --destroy".into(),
+                    vec![DestroyInfrastructure],
+                ),
+                (
+                    Posix,
+                    "terraform apply -destroy=true -auto-approve".into(),
+                    vec![DestroyInfrastructure],
+                ),
+                (Posix, "terraform apply -destroy=false".into(), vec![]),
+                (Posix, "git checkout notes.txt".into(), vec![DiscardChanges]),
+                (Posix, "git checkout src".into(), vec![DiscardChanges]),
+                (
+                    Posix,
+                    "git checkout HEAD~1 notes.txt".into(),
+                    vec![DiscardChanges],
+                ),
+                (
+                    Posix,
+                    "git -C src checkout ../notes.txt".into(),
+                    vec![DiscardChanges],
+                ),
+                (Posix, "git checkout main".into(), vec![]),
+                (
+                    Posix,
+                    "git checkout --pathspec-from-file=list".into(),
+                    vec![DiscardChanges],
+                ),
+                (
+                    Posix,
+                    "cd \"$X\" && git checkout HEAD a b".into(),
+                    vec![DiscardChanges],
+                ),
+                (Posix, "cd \"$X\" && git checkout main".into(), vec![]),
+                (Posix, "git checkout -b notes.txt".into(), vec![]),
+                (Posix, "git checkout -B feature origin/main".into(), vec![]),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_wildcard_or_a_cd_through_a_link_is_not_read_as_inside() {
+        use IrreversibleKind::*;
+        use ShellDialect::Posix;
+        let workspace = workspace();
+        let outside = workspace.home.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("a.log"), "kept").unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.root.join("ext")).unwrap();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (Posix, "rm -f */*.log".into(), vec![DeleteUnresolved]),
+                (Posix, "rm -f e*/a.log".into(), vec![DeleteUnresolved]),
+                (Posix, "rm -rf */".into(), vec![DeleteUnresolved]),
+                (Posix, "rm -rf .*/x".into(), vec![DeleteUnresolved]),
+                (Posix, "cd ext && rm -rf *".into(), vec![DeleteOutside]),
+                (Posix, "cd ext/ && rm -f *.log".into(), vec![DeleteOutside]),
+                (
+                    Posix,
+                    "cd missing && rm -rf x".into(),
+                    vec![DeleteUnresolved],
+                ),
+                // The link itself is inside.
+                (Posix, "rm -rf *".into(), vec![]),
+                (Posix, "rm -f src/*.rs".into(), vec![]),
+                (Posix, "cd src && rm -rf *".into(), vec![]),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn a_deletion_with_targets_outside_still_lists_the_ones_inside() {
+        use super::{Deletion, DeletionTarget};
+        let workspace = workspace();
+        let roots = [workspace.root.clone()];
+        for (command, kind) in [
+            (
+                "rm -rf /srv/outside src notes.txt",
+                IrreversibleKind::DeleteOutside,
+            ),
+            (
+                "rm -rf \"$X\" src notes.txt",
+                IrreversibleKind::DeleteUnresolved,
+            ),
+        ] {
+            let assessment = assess(
+                command,
+                ShellDialect::Posix,
+                &CommandScope {
+                    cwd: &workspace.root,
+                    roots: &roots,
+                    home: Some(&workspace.home),
+                },
+            );
+            assert_eq!(
+                assessment
+                    .irreversible
+                    .iter()
+                    .map(|irreversible| irreversible.kind.clone())
+                    .collect::<Vec<_>>(),
+                [kind],
+                "{command}"
+            );
+            assert_eq!(
+                assessment
+                    .deletions
+                    .iter()
+                    .map(|Deletion { target, .. }| target.clone())
+                    .collect::<Vec<_>>(),
+                [
+                    DeletionTarget::Path(workspace.root.join("src")),
+                    DeletionTarget::Path(workspace.root.join("notes.txt")),
+                ],
+                "{command}"
+            );
+        }
     }
 }

@@ -432,7 +432,7 @@
       "irreversible-command-home-link-fixture",
       "crates/orca-runtime/src/irreversible_command.rs",
       "unix_std_api",
-      1,
+      2,
       "windows-test-portability"
     ],
     [
@@ -1020,7 +1020,7 @@
       "rewind-capture-test-symlink",
       "crates/orca-runtime/src/rewind_tests.rs",
       "unix_std_api",
-      1,
+      4,
       "windows-test-portability"
     ],
     [

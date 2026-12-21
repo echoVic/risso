@@ -73,9 +73,9 @@ pub(crate) fn continue_allowed_background_approvals(
 /// - a call to an MCP tool whose definition changed, whatever the mode,
 ///   rules or tools allowed for this session say. The runtime says so when
 ///   it parks the call; the MCP catalog may hear of the change only later;
-/// - an irreversible shell command only the mode would run, as it would ask
-///   in the foreground. A permission rule or a tool allowed for this session
-///   still covers it.
+/// - an irreversible shell command, as it would ask in the foreground,
+///   unless an allow rule names each of its irreversible parts or a tool
+///   allowed for this session covers it.
 fn parked_call_needs_person(
     state: &AppState,
     config: &RunConfig,
@@ -85,10 +85,9 @@ fn parked_call_needs_person(
     if call.mcp_definition_changed || state.mcp_definition_changed(&call.name) {
         return true;
     }
-    let target = call.target.as_deref();
-    !state.approval_is_allowlisted(&call.name, target)
-        && policy.requires_irreversible_confirmation(&call.name, target)
+    !state.approval_is_allowlisted(&call.name, call.target.as_deref())
         && orca_runtime::background_shell_call_needs_person(
+            policy,
             config,
             Path::new(&state.workspace_path),
             &call.name,
@@ -327,6 +326,40 @@ mod tests {
 
         assert!(rx.try_iter().next().is_none());
         assert!(system_lines(&state).is_empty());
+    }
+
+    #[test]
+    fn a_rule_for_the_start_of_a_line_does_not_let_a_chained_irreversible_command_continue() {
+        let command = "cargo build && git push --force origin main";
+        let mut call = parked(ActionKind::Shell, "bash");
+        let pending = call.pending_tool_call.as_mut().unwrap();
+        pending.target = Some(command.to_string());
+        pending.arguments = serde_json::json!({ "command": command }).to_string();
+        let mut config = crate::test_support::test_run_config();
+        let allow = |pattern: &str| {
+            orca_core::approval_rules::PermissionRule::new(
+                "bash",
+                pattern,
+                orca_core::approval_types::Decision::Allow,
+            )
+        };
+        config.permission_rules.rules.push(allow("cargo *"));
+        for mode in [
+            ApprovalMode::Suggest,
+            ApprovalMode::AutoEdit,
+            ApprovalMode::FullAuto,
+        ] {
+            assert!(
+                resumed(mode, call.clone(), AppStatus::Idle, &config).is_empty(),
+                "{mode:?}"
+            );
+        }
+        // A rule naming the push itself lets it continue.
+        config.permission_rules.rules.push(allow("git push *"));
+        assert_eq!(
+            resumed(ApprovalMode::FullAuto, call, AppStatus::Idle, &config),
+            [("deploy-call".to_string(), true)]
+        );
     }
 
     #[test]

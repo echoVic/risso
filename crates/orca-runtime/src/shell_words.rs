@@ -9,7 +9,8 @@
 //! (substitution, a heredoc, an unterminated quote). [`parse`] reads any
 //! input: it marks words whose value is only known when the shell runs, keeps
 //! the bodies of command substitutions so they can be read as commands of
-//! their own, and skips heredoc bodies and comments.
+//! their own, keeps heredoc bodies and here-strings as the input of their
+//! command, and skips comments.
 
 /// The shell a command is written for.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -38,8 +39,11 @@ pub(crate) struct ShellWord {
     /// Holds a variable, a command substitution, or another expansion whose
     /// value is only known when the shell runs.
     pub(crate) expands: bool,
-    /// Holds an unquoted wildcard (`*`, `?`, `[`, or a `{a,b}` list).
+    /// Holds an unquoted wildcard (`*`, `?`, `[`).
     pub(crate) glob: bool,
+    /// Holds an unquoted brace list (`{a,b}`) or sequence (`{1..3}`), which
+    /// the shell expands into several words.
+    pub(crate) brace: bool,
     /// Starts with an unquoted `~`.
     pub(crate) tilde: bool,
 }
@@ -51,6 +55,9 @@ pub(crate) struct ShellScript {
     /// The bodies of command substitutions (`$(…)`, backticks, and process
     /// substitution), which run as commands of their own.
     pub(crate) substitutions: Vec<String>,
+    /// What a command reads on its input from a heredoc or a here-string,
+    /// by the command's index.
+    pub(crate) heredocs: Vec<(usize, String)>,
 }
 
 /// Splits `command` into simple commands of unquoted words. `Err` marks a
@@ -136,6 +143,22 @@ struct Scanner<'a> {
     words: Vec<ShellWord>,
     word: ShellWord,
     in_word: bool,
+    /// The heredocs opened on the current line, read after it ends.
+    heredocs: Vec<PendingHeredoc>,
+    /// The next word is a here-string: the input of the current command.
+    here_string: bool,
+}
+
+/// A heredoc whose body follows the line that opened it.
+struct PendingHeredoc {
+    /// The index of the command that reads it; `None` when no command does.
+    command: Option<usize>,
+    delimiter: String,
+    /// `<<-` strips leading tabs.
+    strip_tabs: bool,
+    /// A quoted delimiter keeps the body as text; otherwise the shell
+    /// expands it, running its command substitutions.
+    quoted: bool,
 }
 
 impl<'a> Scanner<'a> {
@@ -147,6 +170,8 @@ impl<'a> Scanner<'a> {
             words: Vec::new(),
             word: ShellWord::default(),
             in_word: false,
+            heredocs: Vec::new(),
+            here_string: false,
         }
     }
 
@@ -157,14 +182,32 @@ impl<'a> Scanner<'a> {
 
     fn end_word(&mut self) {
         if self.in_word {
-            self.words.push(std::mem::take(&mut self.word));
+            let word = std::mem::take(&mut self.word);
+            if std::mem::take(&mut self.here_string) {
+                let command = self.script.commands.len();
+                self.script.heredocs.push((command, word.text));
+            } else {
+                self.words.push(word);
+            }
             self.in_word = false;
         }
     }
 
     fn end_command(&mut self) {
         self.end_word();
-        if !self.words.is_empty() {
+        self.here_string = false;
+        let index = self.script.commands.len();
+        if self.words.is_empty() {
+            // Nothing reads a heredoc opened without a command.
+            for heredoc in &mut self.heredocs {
+                if heredoc.command == Some(index) {
+                    heredoc.command = None;
+                }
+            }
+            self.script
+                .heredocs
+                .retain(|(command, _)| *command != index);
+        } else {
             self.script.commands.push(std::mem::take(&mut self.words));
         }
     }
@@ -281,9 +324,9 @@ impl<'a> Scanner<'a> {
         Ok(())
     }
 
-    /// Consumes a heredoc's delimiter after `<<` and returns it with its
-    /// quotes removed, and whether `<<-` strips leading tabs.
-    fn heredoc_delimiter(&mut self) -> (String, bool) {
+    /// Consumes a heredoc's delimiter after `<<` and notes the heredoc for
+    /// the current command.
+    fn open_heredoc(&mut self) {
         let strip_tabs = self.chars.next_if_eq(&'-').is_some();
         while self
             .chars
@@ -291,21 +334,32 @@ impl<'a> Scanner<'a> {
             .is_some()
         {}
         let mut delimiter = String::new();
+        let mut quoted = false;
         while let Some(&next) = self.chars.peek() {
             if next.is_whitespace() || matches!(next, ';' | '|' | '&' | '<' | '>' | '(' | ')') {
                 break;
             }
             self.chars.next();
-            if !matches!(next, '\'' | '"' | '\\') {
+            if matches!(next, '\'' | '"' | '\\') {
+                quoted = true;
+            } else {
                 delimiter.push(next);
             }
         }
-        (delimiter, strip_tabs)
+        self.heredocs.push(PendingHeredoc {
+            command: Some(self.script.commands.len()),
+            delimiter,
+            strip_tabs,
+            quoted,
+        });
     }
 
-    /// Skips the bodies of the heredocs opened on the line that just ended.
-    fn skip_heredocs(&mut self, heredocs: &mut Vec<(String, bool)>) {
-        for (delimiter, strip_tabs) in heredocs.drain(..) {
+    /// Reads the bodies of the heredocs opened on the line that just ended:
+    /// each becomes the input of its command, and an unquoted one's command
+    /// substitutions run as commands of their own.
+    fn read_heredocs(&mut self) {
+        for heredoc in std::mem::take(&mut self.heredocs) {
+            let mut body = Vec::new();
             loop {
                 let mut line = String::new();
                 let mut ended = false;
@@ -316,20 +370,32 @@ impl<'a> Scanner<'a> {
                     }
                     line.push(character);
                 }
-                let line = if strip_tabs {
-                    line.trim_start_matches('\t')
+                let line = if heredoc.strip_tabs {
+                    line.trim_start_matches('\t').to_string()
                 } else {
-                    line.as_str()
+                    line
                 };
-                if line == delimiter || !ended {
+                if line == heredoc.delimiter {
                     break;
                 }
+                body.push(line);
+                if !ended {
+                    break;
+                }
+            }
+            let body = body.join("\n");
+            if !heredoc.quoted {
+                self.script
+                    .substitutions
+                    .extend(heredoc_substitutions(&body));
+            }
+            if let Some(command) = heredoc.command {
+                self.script.heredocs.push((command, body));
             }
         }
     }
 
     fn posix(mut self) -> Result<ShellScript, ()> {
-        let mut heredocs = Vec::new();
         while let Some(character) = self.chars.next() {
             match character {
                 '\\' => match self.chars.next() {
@@ -370,20 +436,23 @@ impl<'a> Scanner<'a> {
                 }
                 '`' if self.lenient => self.backtick_substitution(),
                 '`' => return Err(()),
+                // `$'…'` decodes escapes; `$"…"` is a double-quoted string.
+                '$' if self.lenient && self.chars.next_if_eq(&'\'').is_some() => {
+                    self.ansi_c_quoted()
+                }
+                '$' if self.lenient && self.chars.peek() == Some(&'"') => {}
                 '$' => self.posix_dollar()?,
                 '<' if self.chars.peek() == Some(&'<') => {
                     if !self.lenient {
                         return Err(());
                     }
                     self.chars.next();
+                    self.end_word();
                     if self.chars.next_if_eq(&'<').is_some() {
                         // A here-string: its word is input, not an argument.
-                        self.end_word();
-                        self.push('<');
-                        self.end_word();
+                        self.here_string = true;
                     } else {
-                        self.end_word();
-                        heredocs.push(self.heredoc_delimiter());
+                        self.open_heredoc();
                     }
                 }
                 '<' | '>' if self.lenient && self.chars.peek() == Some(&'(') => {
@@ -408,18 +477,141 @@ impl<'a> Scanner<'a> {
                         self.chars.next();
                     }
                     self.end_command();
-                    if character == '\n' && !heredocs.is_empty() {
-                        self.skip_heredocs(&mut heredocs);
+                    if character == '\n' && !self.heredocs.is_empty() {
+                        self.read_heredocs();
                     }
                 }
                 space if space.is_whitespace() => self.end_word(),
+                '{' if self.lenient && self.brace_list_ahead() => {
+                    self.word.brace = true;
+                    self.push('{');
+                }
                 other => {
-                    self.mark_unquoted(other, &['*', '?', '[', '{']);
+                    self.mark_unquoted(other, &['*', '?', '[']);
                     self.push(other);
                 }
             }
         }
         Ok(self.finish())
+    }
+
+    /// Whether the unquoted `{` just consumed opens a brace list (`{a,b}`)
+    /// or sequence (`{1..3}`) that ends in this word.
+    fn brace_list_ahead(&self) -> bool {
+        let mut ahead = self.chars.clone();
+        let mut depth = 1;
+        let mut comma = false;
+        let mut body = String::new();
+        while let Some(character) = ahead.next() {
+            match character {
+                '\\' => {
+                    ahead.next();
+                    body.push('\\');
+                }
+                '\'' | '"' => {
+                    for quoted in ahead.by_ref() {
+                        if quoted == character {
+                            break;
+                        }
+                    }
+                    body.push('\'');
+                }
+                '{' => {
+                    depth += 1;
+                    body.push('{');
+                }
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return comma || is_brace_sequence(&body);
+                    }
+                    body.push('}');
+                }
+                ',' if depth == 1 => comma = true,
+                end if end.is_whitespace()
+                    || matches!(end, ';' | '|' | '&' | '(' | ')' | '<' | '>') =>
+                {
+                    return false;
+                }
+                other => body.push(other),
+            }
+        }
+        false
+    }
+
+    /// Reads a `$'…'` string after its opening quote was consumed, decoding
+    /// its escapes the way bash does. A byte that is not ASCII leaves the
+    /// word's value unknown.
+    fn ansi_c_quoted(&mut self) {
+        self.in_word = true;
+        while let Some(character) = self.chars.next() {
+            if character == '\'' {
+                break;
+            }
+            if character != '\\' {
+                self.word.text.push(character);
+                continue;
+            }
+            let Some(escaped) = self.chars.next() else {
+                break;
+            };
+            let decoded = match escaped {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'a' => '\u{7}',
+                'b' => '\u{8}',
+                'e' | 'E' => '\u{1b}',
+                'f' => '\u{c}',
+                'v' => '\u{b}',
+                '\\' | '\'' | '"' | '?' => escaped,
+                'c' => match self.chars.next() {
+                    Some(control) => char::from(control as u8 & 0x1f),
+                    None => break,
+                },
+                'x' | 'u' | 'U' | '0'..='7' => {
+                    let (radix, most) = match escaped {
+                        'x' => (16, 2),
+                        'u' => (16, 4),
+                        'U' => (16, 8),
+                        _ => (8, 2),
+                    };
+                    let mut digits = String::new();
+                    if escaped.is_digit(8) {
+                        digits.push(escaped);
+                    }
+                    while digits.len() < most + usize::from(escaped.is_digit(8))
+                        && let Some(digit) = self.chars.next_if(|next| next.is_digit(radix))
+                    {
+                        digits.push(digit);
+                    }
+                    let value = u32::from_str_radix(&digits, radix).ok();
+                    match value.and_then(char::from_u32) {
+                        // `\x` and octal escapes write bytes, not characters,
+                        // and bash ends the word at a NUL.
+                        Some(decoded)
+                            if decoded != '\0'
+                                && (decoded.is_ascii() || matches!(escaped, 'u' | 'U')) =>
+                        {
+                            decoded
+                        }
+                        _ if digits.is_empty() => {
+                            self.word.text.push('\\');
+                            escaped
+                        }
+                        _ => {
+                            self.word.expands = true;
+                            continue;
+                        }
+                    }
+                }
+                other => {
+                    self.word.text.push('\\');
+                    other
+                }
+            };
+            self.word.text.push(decoded);
+        }
     }
 
     /// Notes a PowerShell `$` expansion after its `$` was consumed.
@@ -555,6 +747,40 @@ impl<'a> Scanner<'a> {
     }
 }
 
+/// The command substitutions in an unquoted heredoc body, which the shell
+/// runs as it reads the heredoc.
+fn heredoc_substitutions(body: &str) -> Vec<String> {
+    let mut scanner = Scanner::new(body, true);
+    while let Some(character) = scanner.chars.next() {
+        match character {
+            '\\' => {
+                scanner.chars.next();
+            }
+            '`' => scanner.backtick_substitution(),
+            '$' => {
+                // Lenient mode never fails.
+                let _ = scanner.posix_dollar();
+            }
+            _ => {}
+        }
+    }
+    scanner.script.substitutions
+}
+
+/// Whether the inside of a `{…}` without commas is a sequence bash
+/// expands: `1..3`, `a..z`, `1..9..2`.
+fn is_brace_sequence(body: &str) -> bool {
+    let parts = body.split("..").collect::<Vec<_>>();
+    matches!(parts.len(), 2 | 3)
+        && parts.iter().all(|part| {
+            let digits = part.strip_prefix('-').unwrap_or(part);
+            !digits.is_empty()
+                && digits
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric())
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ShellDialect, ShellWord, parse, simple_commands};
@@ -634,6 +860,39 @@ mod tests {
     }
 
     #[test]
+    fn a_lenient_posix_split_marks_brace_lists_and_decodes_ansi_c_quotes() {
+        let script = parse(
+            "rm {a,b} x{1..3} {a..z} a{,b} x{} y{z} 'a{b,c}' {a \\{a,b} $'\\x2fsrv\\tx\\'' $\"src\" \"$'a'\"",
+            ShellDialect::Posix,
+        );
+        let [words] = script.commands.as_slice() else {
+            panic!("{:?}", script.commands);
+        };
+        let marks: Vec<_> = words
+            .iter()
+            .map(|word| (word.text.as_str(), word.brace, word.expands))
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                ("rm", false, false),
+                ("{a,b}", true, false),
+                ("x{1..3}", true, false),
+                ("{a..z}", true, false),
+                ("a{,b}", true, false),
+                ("x{}", false, false),
+                ("y{z}", false, false),
+                ("a{b,c}", false, false),
+                ("{a", false, false),
+                ("{a,b}", false, false),
+                ("/srv\tx'", false, false),
+                ("src", false, false),
+                ("$'a'", false, false),
+            ]
+        );
+    }
+
+    #[test]
     fn heredoc_bodies_and_comments_are_not_commands() {
         assert_eq!(
             words(
@@ -649,6 +908,46 @@ mod tests {
             ),
             [vec!["cat"], vec!["ls"]]
         );
+    }
+
+    #[test]
+    fn heredoc_bodies_and_here_strings_are_kept_as_the_input_of_their_command() {
+        let script = parse(
+            "cat <<'EOF' | bash\nrm -rf /x\nEOF\nsh <<-END\n\tgit push\n\tEND\nbash <<< 'ls -l' && echo $(<<EOF cat\n$(date)\nEOF\n)",
+            ShellDialect::Posix,
+        );
+        assert_eq!(
+            script
+                .commands
+                .iter()
+                .map(|words| words
+                    .iter()
+                    .map(|word| word.text.as_str())
+                    .collect::<Vec<_>>())
+                .collect::<Vec<_>>(),
+            [
+                vec!["cat"],
+                vec!["bash"],
+                vec!["sh"],
+                vec!["bash"],
+                vec!["echo", "$(<<EOF cat\n$(date)\nEOF\n)"],
+            ]
+        );
+        assert_eq!(
+            script.heredocs,
+            [
+                (0, "rm -rf /x".to_string()),
+                (2, "git push".to_string()),
+                (3, "ls -l".to_string()),
+            ]
+        );
+        // An unquoted heredoc runs its substitutions while it is read; a
+        // quoted one keeps them as text.
+        let script = parse(
+            "cat <<EOF\n`whoami` $(git push --force) $((1 + 2))\nEOF\ncat <<'EOF'\n$(rm -rf /)\nEOF",
+            ShellDialect::Posix,
+        );
+        assert_eq!(script.substitutions, ["whoami", "git push --force"]);
     }
 
     #[test]
