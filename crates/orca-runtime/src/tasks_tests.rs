@@ -105,6 +105,42 @@ fn the_notice_of_a_subagent_a_person_stopped_is_the_runtimes_own() {
     }
 }
 
+/// The stop statement is Risso's own: it is not marked as text from
+/// outside, and the parent reads nothing of the child with it.
+#[test]
+fn a_persons_stop_is_not_marked_after_the_child_read_outside() {
+    let registry = TaskRegistry::new("persons-stop-read".into());
+    let child = registry.create_subagent("read the notes".into(), Some("general".into()));
+    registry.mark_running(&child.id).expect("child runs");
+    assert!(registry.mark_subagent_result_pending(&child.id));
+    registry
+        .record_external_read(&child.id, "web_fetch http://127.0.0.1/page")
+        .expect("read");
+    registry
+        .get(&child.id)
+        .expect("the child")
+        .control
+        .mark_stopped_by_person(super::StopOrigin::AgentsPanel);
+    registry
+        .stop(&child.id, super::SUBAGENT_STOPPED_BY_PERSON.to_string())
+        .expect("stop");
+    let outstanding = registry.outstanding_subagent_results();
+    let claimed = registry.claim_pending_subagent_results();
+    for result in outstanding.iter().chain(&claimed) {
+        assert!(result.stopped_by_person);
+        assert_eq!(result.external_source, None);
+        let notice = result.model_notification();
+        assert!(!notice.contains("external-data"), "{notice}");
+        assert!(
+            notice.ends_with(&format!(
+                "\n{}</task-notification>",
+                super::SUBAGENT_STOPPED_BY_PERSON
+            )),
+            "{notice}"
+        );
+    }
+}
+
 #[test]
 fn a_persons_stop_notice_survives_resume_for_both_origins() {
     use super::StopOrigin::{AgentConversation, AgentsPanel};

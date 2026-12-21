@@ -1251,8 +1251,13 @@ impl PendingSubagentResult {
     }
 
     /// Names what the child's tree read from outside the workspace, if
-    /// anything, so the report is marked as such.
+    /// anything, so the report is marked as such. A person's stop carries
+    /// only Risso's own statement, nothing the child wrote.
     fn with_external_source(mut self, registry: &TaskRegistry) -> Self {
+        if self.stopped_by_person {
+            self.external_source = None;
+            return self;
+        }
         self.external_source = registry.external_read_in_tree(&self.task_id).map(|read| {
             orca_core::external_content::ExternalSource::new(
                 "subagent",
@@ -1285,8 +1290,10 @@ impl PendingSubagentResult {
             (body, "")
         };
         let body = match &self.external_source {
-            Some(source) => orca_core::external_content::mark_repeatably(source, &body),
-            None => body,
+            Some(source) if !self.stopped_by_person => {
+                orca_core::external_content::mark_repeatably(source, &body)
+            }
+            _ => body,
         };
         let continuation = self
             .continuation_id
