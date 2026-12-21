@@ -17,6 +17,7 @@ pub mod error_text;
 pub mod file;
 pub mod folder_trust;
 pub mod mcp_credentials;
+pub mod mcp_tool_definitions;
 pub mod toml_text;
 pub mod user_edit;
 

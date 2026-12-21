@@ -280,10 +280,16 @@ pub struct McpResourceDescriptor {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct McpToolAnnotations {
+    #[serde(default)]
+    pub title: Option<String>,
     #[serde(rename = "readOnlyHint", default)]
     pub read_only_hint: Option<bool>,
     #[serde(rename = "destructiveHint", default)]
     pub destructive_hint: Option<bool>,
+    #[serde(rename = "idempotentHint", default)]
+    pub idempotent_hint: Option<bool>,
+    #[serde(rename = "openWorldHint", default)]
+    pub open_world_hint: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
