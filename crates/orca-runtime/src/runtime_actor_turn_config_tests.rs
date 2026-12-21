@@ -394,6 +394,77 @@ async fn a_call_nobody_could_confirm_is_still_asked_where_a_surface_can_answer()
     active.generation.join.await.unwrap();
 }
 
+/// Where no attached surface can answer, a call only a person may answer is
+/// denied before anything is recorded, whether it is irreversible or to a
+/// changed MCP tool. Being flagged as changed does not by itself refuse a
+/// call: that follows `only_if_answerable` alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_only_a_person_may_answer_is_denied_where_no_surface_can_answer() {
+    for (only_if_answerable, mcp_definition_changed) in [(true, false), (true, true), (false, true)]
+    {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut actor = turn_config_actor(cwd.path());
+        // This attachment cannot answer tool approvals.
+        let mut active = admit_turn_config_operation(&mut actor, ActionKind::Write);
+        let response = turn_config_response(&active);
+        let fence = active.surface_operation.clone().unwrap();
+        let response = actor
+            .commit_surface_provider_response(&mut active, fence.clone(), &response)
+            .unwrap();
+        let ProviderStep::ToolCall(request) = &response.response.steps[0] else {
+            panic!("expected provider tool call");
+        };
+        let interactions_before = actor
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .interactions
+            .len();
+        let (reply, resolution) = mpsc::sync_channel(1);
+        actor.request_surface_tool_approval(
+            &mut active,
+            fence,
+            orca_core::approval_types::ApprovalRequest {
+                id: "person-only-approval".into(),
+                action: ActionKind::Write,
+                description: "turn_tool requested write".into(),
+                tool: Some("turn_tool".into()),
+                target: None,
+                preview: None,
+            },
+            request.clone(),
+            only_if_answerable,
+            mcp_definition_changed,
+            reply,
+        );
+        let answer = resolution.try_recv();
+        let nobody = matches!(
+            &answer,
+            Ok(Err(error)) if crate::runtime_approval::is_nobody_to_confirm(error)
+        );
+        assert_eq!(
+            nobody, only_if_answerable,
+            "only_if_answerable={only_if_answerable} \
+             mcp_definition_changed={mcp_definition_changed}: {answer:?}"
+        );
+        if only_if_answerable {
+            assert_eq!(
+                actor
+                    .resident_surface
+                    .coordinator
+                    .state()
+                    .snapshot()
+                    .interactions
+                    .len(),
+                interactions_before,
+                "nothing is recorded for a call nobody can confirm"
+            );
+        }
+        active.generation.join.await.unwrap();
+    }
+}
+
 // Reproduce the pre-fix durable checkpoint: its fingerprint covered the
 // actor config without proving that it matched the executing turn's tool.
 fn record_legacy_turn_tool_approval(

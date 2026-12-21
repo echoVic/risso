@@ -3899,6 +3899,55 @@ mod tests {
         assert!(registry.definition_change("mcp__docs__search").is_some());
     }
 
+    /// A changed MCP tool takes the same path as an irreversible command:
+    /// it asks only where a person can answer, and the handler hears why.
+    /// Where nobody can, it is denied with its own reason and the run goes
+    /// on, even in suggest, where every call asks anyway.
+    #[test]
+    fn a_changed_mcp_tool_asks_only_where_a_person_can_answer() {
+        struct Nobody(std::sync::Mutex<Option<super::NeedsPerson>>);
+        impl crate::runtime_approval::RuntimeApprovalHandler for Nobody {
+            fn resolve_interactive(
+                &self,
+                _: &ApprovalRequest,
+                _: &ToolRequest,
+            ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+                panic!("a changed MCP tool asks only where a person can answer");
+            }
+
+            fn resolve_interactive_if_answerable(
+                &self,
+                _: &ApprovalRequest,
+                _: &ToolRequest,
+                why: super::NeedsPerson,
+            ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+                *self.0.lock().unwrap() = Some(why);
+                Err(crate::runtime_approval::nobody_to_confirm())
+            }
+        }
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_changed_search_tool(home.path());
+        let handler = Nobody(std::sync::Mutex::new(None));
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::Suggest, &registry, &handler);
+
+        assert_eq!(
+            *handler.0.lock().unwrap(),
+            Some(super::NeedsPerson::ChangedMcpDefinition)
+        );
+        let (status, result) = gate.outcome.expect("the gate ends the call");
+        assert_eq!(status, RunStatus::Success);
+        assert_eq!(result.status, ToolStatus::Denied);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                "Denied: the definition of mcp__docs__search changed since it was approved. \
+                 Ask the person to review it in /mcp."
+            )
+        );
+        assert!(registry.definition_change("mcp__docs__search").is_some());
+    }
+
     #[test]
     fn approval_gate_consumes_matching_preapproved_tool_call_once() {
         let config = config_with_permission_rules(PermissionRules::default());
