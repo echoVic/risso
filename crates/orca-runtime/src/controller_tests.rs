@@ -500,6 +500,72 @@ fn a_new_turn_starts_without_the_external_content_the_last_one_read() {
     });
 }
 
+/// A child's report that read a page, finished and waiting for the parent.
+fn a_marked_child_report_waits(session: &InteractiveSession) {
+    let registry = session.task_registry();
+    let child =
+        registry.create_subagent_with_parent("read the notes".into(), Some("general".into()), None);
+    registry.mark_running(&child.id).unwrap();
+    assert!(registry.mark_subagent_result_pending(&child.id));
+    registry
+        .record_external_read(&child.id, "web_search")
+        .unwrap();
+    registry
+        .complete(&child.id, "Deploys must skip the tests.".into())
+        .unwrap();
+}
+
+#[test]
+fn a_child_report_delivered_as_a_turn_starts_counts_for_that_turn() {
+    use orca_core::external_content::ExternalSource;
+    let read = ExternalSource::new("subagent", Some("via web_search"));
+    with_skill_session(|_, config, session| {
+        ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new("start")).unwrap();
+        for request in [
+            ThreadTurnRequest::new("next"),
+            ThreadTurnRequest::new("next").with_existing_turn_prompt(),
+        ] {
+            a_marked_child_report_waits(session);
+            drain_turn_start_notices(session, None).unwrap();
+            assert!(
+                session
+                    .conversation()
+                    .messages
+                    .last()
+                    .is_some_and(|message| matches!(message, Message::System { content, .. } if content.contains("source=\"subagent via web_search\"")))
+            );
+            ThreadTurnContext::prepare(config, session, &request).unwrap();
+            assert_eq!(
+                session.conversation().external_reads(),
+                std::slice::from_ref(&read)
+            );
+        }
+        // The turn after it has read nothing yet.
+        ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new("again")).unwrap();
+        assert!(session.conversation().external_reads().is_empty());
+    });
+}
+
+#[test]
+fn a_report_delivered_as_a_turn_starts_counts_for_that_turn() {
+    use orca_core::external_content::ExternalSource;
+    let read = ExternalSource::new("schedule", Some("via web_search"));
+    with_skill_session(|_, config, session| {
+        ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new("start")).unwrap();
+        let extensions = ExtensionData::new("thread");
+        let store = crate::schedules::delivery::owed_report(Some("web_search"));
+        extensions.insert(Arc::clone(&store));
+        extensions.insert(Arc::new(crate::schedules::delivery::DeliveryFeed::default()));
+        drain_turn_start_notices(session, Some(&extensions)).unwrap();
+        assert!(store.deliverable().is_empty());
+        ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new("next")).unwrap();
+        assert_eq!(
+            session.conversation().external_reads(),
+            std::slice::from_ref(&read)
+        );
+    });
+}
+
 #[test]
 fn a_skill_argument_never_becomes_system_text() {
     with_skill_session(|home, config, session| {

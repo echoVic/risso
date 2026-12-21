@@ -24,7 +24,8 @@ use crate::runtime_turn_iteration::{
 };
 use crate::schedules::ScheduleStore;
 use crate::schedules::delivery::{
-    DeliveryFeed, DeliveryKind, PresentedDelivery, alarm_label, append_presented_delivery,
+    DeliveryFeed, DeliveryKind, NoticeReader, PresentedDelivery, alarm_label,
+    append_presented_delivery,
 };
 use crate::terminal_service::TerminalService;
 use crate::tool_invocation::AgentToolPolicyContext;
@@ -565,6 +566,7 @@ fn deliver_loop_notices<W: io::Write>(
         writer,
         registry,
         parent,
+        NoticeReader::ThisTurn,
         BoundaryNoticeSources {
             alarms: alarms.as_deref().map(Arc::as_ref),
             schedules: schedules.as_deref().map(Arc::as_ref),
@@ -591,6 +593,7 @@ pub(crate) fn deliver_boundary_notices(
     mut writer: Option<&mut crate::thread_store::SessionWriter>,
     registry: &crate::tasks::TaskRegistry,
     parent: Option<&str>,
+    reader: NoticeReader,
     BoundaryNoticeSources {
         alarms,
         schedules,
@@ -624,7 +627,7 @@ pub(crate) fn deliver_boundary_notices(
     while let Some(child) = children.next() {
         let ack = crate::tasks::DeliveryAck::from(&child);
         if let Some(source) = &child.external_source {
-            conversation.note_external_read(source);
+            reader.note(conversation, source);
         }
         if let Err(error) = append(
             child.model_notification(),
@@ -674,6 +677,7 @@ pub(crate) fn deliver_boundary_notices(
             writer.as_deref_mut(),
             surface_seq,
             &mut checkpoint,
+            reader,
         )
     {
         tracing::warn!(%error, "recurring task delivery could not be saved");
@@ -1092,6 +1096,7 @@ mod tests {
             Some(&mut writer),
             &registry,
             None,
+            NoticeReader::ThisTurn,
             BoundaryNoticeSources {
                 alarms: Some(&store),
                 ..Default::default()

@@ -5081,6 +5081,7 @@ mod tests {
                     outcome: Outcome::Report,
                     run_session: None,
                     paused_after: None,
+                    external_read: None,
                 },
                 text: text.into(),
             };

@@ -520,10 +520,13 @@ impl<'a> ThreadTurnContext<'a> {
             request.prompt_placement() == ThreadTurnPromptPlacement::ExistingTurn,
         );
         crate::skill_context::refresh_catalog(parts.conversation, &cwd);
-        if request.prompt_placement() != ThreadTurnPromptPlacement::ExistingTurn {
+        if request.prompt_placement() == ThreadTurnPromptPlacement::ExistingTurn {
+            parts.conversation.continue_turn_external_reads();
+        } else {
             parts.conversation.replace_skill_context(None);
-            // Each new turn, alarms and wakes included, starts unmarked.
-            parts.conversation.start_turn_without_external_reads();
+            // Each new turn, alarms and wakes included, starts unmarked but
+            // for the notices delivered since the last one.
+            parts.conversation.start_turn_external_reads();
             if let Some(note) =
                 agent_common::plan_mode_switch_note(parts.conversation, config.approval_mode)
             {
@@ -2404,11 +2407,13 @@ fn drain_turn_start_notices(
         .and_then(ExtensionData::get::<Arc<crate::schedules::delivery::DeliveryFeed>>);
     let surface = thread_extensions.and_then(ExtensionData::get::<crate::surface::SurfaceHub>);
     let parts = session.runtime_parts();
+    // The turn has not started: it reads these once it clears the last one's.
     crate::runtime_turn_loop::deliver_boundary_notices(
         parts.conversation,
         parts.writer,
         parts.task_registry,
         None,
+        crate::schedules::delivery::NoticeReader::NextTurn,
         crate::runtime_turn_loop::BoundaryNoticeSources {
             alarms: alarms.as_deref().map(Arc::as_ref),
             schedules: schedules.as_deref().map(Arc::as_ref),

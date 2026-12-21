@@ -245,6 +245,10 @@ pub struct PendingDelivery {
     pub outcome: Outcome,
     pub run_session: Option<String>,
     pub paused_after: Option<u32>,
+    /// What the run, or an agent under it, read from outside the workspace,
+    /// redacted as it is saved. Its report is marked with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_read: Option<String>,
 }
 
 pub struct Report {
@@ -820,7 +824,7 @@ impl ScheduleStore {
         end: RunEnd,
         tz: &Tz,
     ) -> Result<(Task, RunRecord), ScheduleError> {
-        self.settle_run_with_details(run_id, end, tz, None, 0)
+        self.settle_run_with_details(run_id, end, tz, None, 0, None)
     }
 
     pub(crate) fn settle_run_with_details<Tz: TimeZone>(
@@ -830,6 +834,7 @@ impl ScheduleStore {
         tz: &Tz,
         duration: Option<Duration>,
         background_stopped: u32,
+        external_read: Option<&str>,
     ) -> Result<(Task, RunRecord), ScheduleError> {
         if end.outcome == Outcome::Failed
             && let Some(reason) = end.reason.as_deref()
@@ -885,6 +890,7 @@ impl ScheduleStore {
                                 by: PausedBy::Failures,
                             })
                     .then_some(task.failures_in_a_row),
+                    external_read: external_read.map(crate::thread_store::redact_sensitive_text),
                 });
             }
             Ok((task.clone(), record))
@@ -2753,6 +2759,39 @@ mod tests {
                 .filter(|row| row.outcome != Outcome::Report)
                 .all(|row| row.text.is_none())
         );
+    }
+
+    #[test]
+    fn a_report_keeps_what_its_run_read_from_outside_the_workspace() {
+        let session = tempfile::NamedTempFile::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let restore = || ScheduleStore::restore(Some(session.path()), Some(dir.path().into()));
+        let store = restore();
+        clock(&store, 0);
+        create(&store, interval());
+        for read in [Some("web_fetch https://example.com/a token=\"demo"), None] {
+            let run = store.run_now("s1", &Utc).unwrap();
+            store
+                .settle_run_with_details(&run.run_id, end(Outcome::Report, 0), &Utc, None, 0, read)
+                .unwrap();
+        }
+        // Saved as people may see it, the same in memory and on disk.
+        for store in [store, restore()] {
+            let reads = store
+                .deliverable()
+                .into_iter()
+                .map(|report| report.pending.external_read)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                reads,
+                [
+                    Some("web_fetch https://example.com/a token=\"<redacted>".to_owned()),
+                    None
+                ]
+            );
+            let unread = serde_json::to_value(&store.deliverable()[1].pending).unwrap();
+            assert!(unread.get("external_read").is_none(), "{unread}");
+        }
     }
 
     #[test]

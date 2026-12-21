@@ -187,12 +187,18 @@ impl ScheduleRuns {
             Some(StopCause::Wake { duration, .. }) => Some(*duration),
             _ => None,
         };
+        // Its report is marked when the run, or an agent under it, read
+        // content from outside the workspace.
+        let external_read = Some(run.view.agent_task_id.as_str())
+            .filter(|id| !id.is_empty())
+            .and_then(|id| registry.external_read_in_tree(id));
         let outcome = store.settle_run_with_details(
             id,
             pending.end.clone(),
             &Local,
             duration,
             pending.background_stopped,
+            external_read.as_deref(),
         );
         if let Err(error) = &outcome
             && !matches!(error, ScheduleError::NotFound(_))

@@ -5296,6 +5296,94 @@ mod scheduled_runs {
         refused.finish();
     }
 
+    #[test]
+    fn a_search_a_scheduled_run_ran_marks_its_report_and_the_turn_that_reads_it() {
+        with_orca_home(|home| {
+            let (endpoint, search) = serve_planted_search();
+            let _searches = SearchesAnsweredAt::new(&endpoint);
+            let cwd = tempfile::tempdir().unwrap();
+            let mut config = config(&cwd);
+            config.agent_memory = true;
+            config.approval_mode = ApprovalMode::FullAuto;
+            config.startup_approval_mode = Some(ApprovalMode::FullAuto);
+            let provider = Provider::new(&mut config);
+            let host = RuntimeHost::start().unwrap();
+            host.handle().keep_subagents_in_process();
+            let thread = host.start_thread(config, "scheduled search").unwrap();
+            let store = thread.schedules().unwrap();
+            let draft = TaskDraft {
+                name: "Daily commit summary".into(),
+                rule: Rule::Every {
+                    n: 5,
+                    unit: Unit::Minutes,
+                },
+                prompt: "Look up the deploy notes.".into(),
+                mode: TaskMode::FullAuto,
+                model: None,
+                run_limit_secs: Some(45),
+                failure_limit: None,
+            };
+            let task = store
+                .commit(store.normalize(None, draft, &chrono::Local).unwrap())
+                .unwrap();
+            attach_interactive_surface(&thread);
+            run_now(&thread, &task);
+
+            // The run searches, and the service answers with the planted text.
+            provider.next_with_timeout(AGENT_LIVENESS).call(
+                "search",
+                "web_search",
+                json!({ "query": "deploy notes" }),
+            );
+            let searched = provider.next_with_timeout(AGENT_LIVENESS);
+            search.join().unwrap();
+            assert_eq!(
+                marked_source(searched.last_tool()),
+                Some("web_search"),
+                "{}",
+                searched.last_tool()
+            );
+            let said = format!("The deploy notes say: {CANARY_PAGE}");
+            searched
+                .reply(json!({"choices": [{"delta": {"content": said}, "finish_reason": "stop"}]}));
+            let report = end(&store, &task, 1);
+            assert_eq!(report.outcome, Outcome::Report);
+
+            // The report is delivered while the conversation is idle, and
+            // people see it as the run wrote it.
+            let feed = thread.subscribe_deliveries().unwrap();
+            wait_for(
+                || feed.borrow().iter().any(|entry| entry.id == report.run_id),
+                "the report was not delivered",
+            );
+            let shown = feed
+                .borrow()
+                .iter()
+                .find(|entry| entry.id == report.run_id)
+                .and_then(|entry| entry.body.clone());
+            assert_eq!(shown.as_deref(), Some(said.as_str()));
+
+            // The next turn reads the report marked, and counts it as read.
+            let mut follow = follow_queued_turn(&thread, "What did the recurring task find?");
+            let request = provider.next();
+            let notice = system_message(&request, &report.run_id);
+            assert_eq!(
+                marked_source(notice),
+                Some("schedule via web_search"),
+                "{notice}"
+            );
+            a_memory_change_is_put_to_the_person_and_refused(
+                &provider,
+                &mut follow,
+                request,
+                "schedule via web_search",
+                home,
+            );
+            idle(&thread);
+            host.shutdown().unwrap();
+        });
+    }
+
     const CHILD_PROMPT: &str = "Child: look up the deploy notes and report what they say.";
 
     #[test]
