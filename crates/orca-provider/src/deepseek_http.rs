@@ -400,10 +400,15 @@ fn dsml_tool_call_block(reply: &str) -> Option<&str> {
     if !name.ends_with("calls") {
         return None;
     }
+    // Match the name in place rather than scanning ahead for `>`, so a long
+    // reply full of unmatched closing tags stays linear.
     let (body, after) = body.match_indices("</").find_map(|(start, _)| {
-        let closing = strip_dsml_marker(&body[start + 2..])?;
-        let (closing_name, after) = closing.split_once('>')?;
-        (closing_name.trim() == name).then_some((&body[..start], after))
+        let after = strip_dsml_marker(&body[start + 2..])?
+            .trim_start()
+            .strip_prefix(name)?
+            .trim_start()
+            .strip_prefix('>')?;
+        Some((&body[..start], after))
     })?;
     body.match_indices('<')
         .any(|(start, _)| {
@@ -1193,9 +1198,10 @@ async fn request_chat_streaming_with_budget(
             }
             Err(error) => {
                 // The request fails, so nothing is retried here: show what
-                // was held, as it would have streamed, unless it is a tool
-                // call written as text.
-                if let Some(text) = reply_start.release()
+                // was held, as it would have streamed, unless the request was
+                // cancelled or the text is a tool call written as text.
+                if !cancel.is_cancelled()
+                    && let Some(text) = reply_start.release()
                     && !is_text_tool_call(&text, &offered_tools)
                 {
                     on_step(&ProviderStep::MessageDelta(text));
@@ -4704,6 +4710,19 @@ done
         }
     }
 
+    #[test]
+    fn text_tool_call_detection_stays_linear_in_unmatched_closing_tags() {
+        let reply = format!("<｜DSML｜function_calls>{}>", "</｜DSML｜x".repeat(200_000));
+        let started = std::time::Instant::now();
+
+        assert!(!is_text_tool_call(&reply, &["bash"]));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn streaming_text_tool_call_is_retried_once_with_a_recovery_instruction() {
         let (base_url, bodies) = spawn_raw_response_sequence_server(vec![
@@ -4875,6 +4894,31 @@ done
 
         assert_eq!(streamed_text(&emitted), content, "{emitted:?}");
         assert_eq!(bodies.lock().expect("lock captured bodies").len(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_answer_held_back_is_dropped_when_the_request_is_cancelled() {
+        let mut deltas = content_deltas("<tool_call> tags describe textual calls.", 4);
+        deltas.push(serde_json::json!({"reasoning_content": "late thinking"}));
+        deltas.extend(content_deltas(" More text.", 4));
+        let (base_url, _) = spawn_raw_response_sequence_server(vec![sse_reply(&deltas, "stop")]);
+        let mut conversation = Conversation::new();
+        conversation.add_user("explain".to_string());
+        let config = text_tool_call_config(base_url);
+        let cancel = CancelToken::new();
+        let mut emitted = Vec::new();
+
+        request_chat_streaming(&conversation, &config, &cancel, &mut |step| {
+            if matches!(step, ProviderStep::ReasoningDelta(_)) {
+                cancel.cancel();
+            }
+            emitted.push(step.clone())
+        })
+        .await
+        .expect_err("a cancelled request fails");
+
+        assert!(cancel.is_cancelled());
+        assert_eq!(streamed_text(&emitted), "", "{emitted:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
