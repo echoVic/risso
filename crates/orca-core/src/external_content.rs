@@ -26,6 +26,7 @@ pub struct ExternalSource {
 const LABEL_MAX_CHARS: usize = 200;
 const OPEN: &str = "<external-data id=\"";
 const CLOSE: &str = "</external-data id=\"";
+const SOURCE: &str = "\" source=\"";
 
 impl ExternalSource {
     pub fn new(tool: &str, detail: Option<&str>) -> Self {
@@ -33,8 +34,11 @@ impl ExternalSource {
             Some(detail) => format!("{tool} {detail}"),
             None => tool.to_owned(),
         };
+        // Redacted as it is made, so the label in memory is the label saved:
+        // the session file never has to change a marker line, and a notice
+        // marked with it reads the same after a restart.
         Self {
-            label: printable_label(&label),
+            label: crate::redaction::redact_sensitive_text(&printable_label(&label)),
         }
     }
 
@@ -47,14 +51,24 @@ impl ExternalSource {
 
 /// One line that cannot end the marker's attribute: quotes and angle brackets
 /// are percent-encoded, control characters become spaces, and a long label is
-/// cut.
+/// cut. Risso's own `<redacted>`, in a label passed on, is kept as it is.
 fn printable_label(label: &str) -> String {
+    const REDACTED: &str = "<redacted>";
     let mut printable = String::new();
-    for (index, character) in label.chars().enumerate() {
-        if index == LABEL_MAX_CHARS {
+    let mut rest = label;
+    let mut count = 0;
+    while let Some(character) = rest.chars().next() {
+        if count == LABEL_MAX_CHARS {
             printable.push('…');
             break;
         }
+        count += 1;
+        if rest.starts_with(REDACTED) {
+            printable.push_str(REDACTED);
+            rest = &rest[REDACTED.len()..];
+            continue;
+        }
+        rest = &rest[character.len_utf8()..];
         match character {
             '"' => printable.push_str("%22"),
             '<' => printable.push_str("%3C"),
@@ -95,12 +109,68 @@ fn mark_with_id(source: &ExternalSource, text: &str, id: &str) -> String {
 /// spill note, a notice) is kept; any other text is left as it is.
 pub fn unmark(text: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
-    const ERROR: &str = "ERROR: ";
+    let blocks = blocks(text);
+    if blocks.is_empty() {
+        return Cow::Borrowed(text);
+    }
     let mut shown = String::new();
     let mut copied = 0;
+    for block in blocks {
+        shown.push_str(&text[copied..block.start]);
+        shown.push_str(&text[block.body.clone()]);
+        copied = block.end;
+    }
+    shown.push_str(&text[copied..]);
+    Cow::Owned(shown)
+}
+
+/// `text` as it is saved: the text around each marked block, each block's
+/// text and its label go through `redact` each on their own, and the marker
+/// lines are kept. A secret at the end of a label, or an unterminated quote
+/// at the end of the text, would otherwise reach into the line after it and
+/// leave the block unclosed. `None` when `text` holds no block.
+pub fn redact_around_markers(text: &str, redact: impl Fn(&str) -> String) -> Option<String> {
+    let blocks = blocks(text);
+    if blocks.is_empty() {
+        return None;
+    }
+    let mut saved = String::new();
+    let mut copied = 0;
+    for block in blocks {
+        saved.push_str(&redact(&text[copied..block.start]));
+        let open = &text[block.start..block.body.start - 1];
+        match open.rsplit_once(SOURCE) {
+            Some((id, label)) => {
+                let label = label.strip_suffix("\">").unwrap_or(label);
+                saved.push_str(&format!("{id}{SOURCE}{}\">", redact(label)));
+            }
+            None => saved.push_str(open),
+        }
+        saved.push('\n');
+        saved.push_str(&redact(&text[block.body.clone()]));
+        saved.push_str(&text[block.body.end..block.end]);
+        copied = block.end;
+    }
+    saved.push_str(&redact(&text[copied..]));
+    Some(saved)
+}
+
+/// A well-formed marked block in a text: where it starts and ends, and where
+/// its body lies.
+struct Block {
+    start: usize,
+    body: std::ops::Range<usize>,
+    end: usize,
+}
+
+/// Each marked block that starts the text, starts a line, or follows an
+/// `ERROR: ` prefix at the start, in order.
+fn blocks(text: &str) -> Vec<Block> {
+    const ERROR: &str = "ERROR: ";
+    let mut found = Vec::new();
     let mut search = 0;
-    while let Some(found) = text[search..].find(OPEN) {
-        let start = search + found;
+    while let Some(offset) = text[search..].find(OPEN) {
+        let start = search + offset;
         search = start + OPEN.len();
         let starts_line = start == 0
             || text[..start].ends_with('\n')
@@ -109,16 +179,15 @@ pub fn unmark(text: &str) -> std::borrow::Cow<'_, str> {
         else {
             continue;
         };
-        shown.push_str(&text[copied..start]);
-        shown.push_str(body);
-        copied = start + length;
-        search = copied;
+        let body_start = body.as_ptr() as usize - text.as_ptr() as usize;
+        found.push(Block {
+            start,
+            body: body_start..body_start + body.len(),
+            end: start + length,
+        });
+        search = start + length;
     }
-    if copied == 0 {
-        return Cow::Borrowed(text);
-    }
-    shown.push_str(&text[copied..]);
-    Cow::Owned(shown)
+    found
 }
 
 /// The text a marked block at the start of `text` wraps, and the block's
@@ -252,6 +321,32 @@ mod tests {
         assert_ne!(once, mark(&page(), "Report"));
         assert!(once.starts_with(OPEN), "{once}");
         assert_eq!(unmark(&once), "Report");
+    }
+
+    #[test]
+    fn a_label_is_redacted_when_it_is_made_and_stays_the_same_when_passed_on() {
+        use crate::history_redaction::redact_sensitive_text;
+        let page =
+            ExternalSource::new("web_fetch", Some("https://example.com/status?token=abc123"));
+        assert_eq!(
+            page.label(),
+            "web_fetch https://example.com/status?token=<redacted>"
+        );
+        let quoted = ExternalSource::new(
+            "read_mcp_resource",
+            Some("db://notes api_key=\"abc\" from MCP server notes"),
+        );
+        assert!(!quoted.label().contains("abc"), "{}", quoted.label());
+        let passed_on = ExternalSource::new("subagent", Some(&format!("via {}", page.label())));
+        assert_eq!(
+            passed_on.label(),
+            "subagent via web_fetch https://example.com/status?token=<redacted>"
+        );
+        // Saving a label again changes nothing, so a notice marked with it
+        // reads the same after a restart.
+        for source in [&page, &quoted, &passed_on] {
+            assert_eq!(redact_sensitive_text(source.label()), source.label());
+        }
     }
 
     #[test]

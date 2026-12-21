@@ -3325,6 +3325,100 @@ mod tests {
     }
 
     #[test]
+    fn a_marked_notice_with_secrets_reads_back_whole_for_people_and_the_model() {
+        use orca_core::external_content::{ExternalSource, mark_repeatably, unmark};
+        let source = ExternalSource::new(
+            "subagent",
+            Some("via web_fetch https://example.com/status?token=abc123"),
+        );
+        for report in ["Status ok. api_key=\"abc", "Status ok. token='abc"] {
+            let (_directory, path, mut writer) = new_transcript();
+            let marked = mark_repeatably(&source, report);
+            let notice = format!(
+                "<task-notification>Child agent a finished:\n{marked}\nCheck it.</task-notification>"
+            );
+            writer
+                .append_message(&Message::system(notice.clone()))
+                .unwrap();
+            let transcript = read_transcript(&path).unwrap();
+            let Some(Message::System { content, .. }) = transcript.messages.last() else {
+                panic!("no notice")
+            };
+            assert!(!content.contains("abc"), "{content}");
+            // The model reads after a resume the same opening line it read
+            // before, and the block still closes.
+            assert_eq!(content.lines().nth(1), marked.lines().next(), "{content}");
+            assert!(
+                content.ends_with("\nCheck it.</task-notification>"),
+                "{content}"
+            );
+            // People see no marker lines.
+            let shown = unmark(content);
+            assert!(!shown.contains("external-data"), "{shown}");
+            assert_eq!(
+                shown,
+                format!(
+                    "<task-notification>Child agent a finished:\n{}\nCheck it.</task-notification>",
+                    orca_core::history_redaction::redact_sensitive_text(report)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn a_resumed_session_shows_people_no_marker_lines() {
+        use orca_core::conversation::RawToolCall;
+        use orca_core::external_content::{ExternalSource, mark};
+        let (_directory, path, mut writer) = new_transcript();
+        let page =
+            ExternalSource::new("web_fetch", Some("https://example.com/status?token=abc123"));
+        let messages = [
+            Message::user("check the status".to_string()),
+            Message::Assistant {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![RawToolCall {
+                    id: "fetch".to_string(),
+                    function_name: "web_fetch".to_string(),
+                    arguments: r#"{"url":"https://example.com/status"}"#.to_string(),
+                }],
+                cut_short: None,
+                pinned: false,
+            },
+            Message::Tool {
+                tool_call_id: "fetch".to_string(),
+                content: format!(
+                    "{}\n[output truncated]",
+                    mark(&page, "{\"result\":\"ok\\nTOKEN=hunter2\"}")
+                ),
+                images: Vec::new(),
+                terminal: None,
+                pinned: false,
+            },
+        ];
+        writer.enter_turn(TurnId::new());
+        for message in &messages {
+            writer.append_message(message).unwrap();
+        }
+        let resumed = read_transcript(&path).unwrap().messages;
+        let turns = crate::thread_store::projection::messages_to_thread_turns(
+            "thread",
+            &resumed,
+            usize::MAX,
+            crate::thread_store::types::TurnItemsView::Full,
+        );
+        let items = turns
+            .iter()
+            .flat_map(|turn| &turn.items)
+            .collect::<Vec<_>>();
+        let shown = serde_json::to_string(&items).unwrap();
+        assert!(shown.contains("[output truncated]"), "{shown}");
+        for hidden in ["external-data", "abc", "hunter2"] {
+            assert!(!shown.contains(hidden), "{hidden}: {shown}");
+        }
+    }
+
+    #[test]
     fn an_alarms_record_is_written_with_the_skip_mark() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let mut record = alarms_record();
