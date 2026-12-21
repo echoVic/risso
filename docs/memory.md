@@ -65,8 +65,10 @@ workflows, `exec` and ACP only read. The tool changes nothing in the
 workspace, so it needs no approval in any mode, plan mode included, unless
 the turn read text from outside the workspace: a `web_search` or `web_fetch`
 result, an MCP result, what computer use read from the screen, or what a
-child agent or a workflow reports when it, or an agent below it, read any of
-these. A resumed workflow that reuses an agent's earlier answer counts what
+child agent, a workflow or a recurring-task run reports when it, or an agent
+below it, read any of these. A report that arrives while no turn runs, or as
+a turn starts, counts for the turn it is delivered into: the next one to
+start. A resumed workflow that reuses an agent's earlier answer counts what
 that agent read when it ran; when Risso has no record of that, the answer
 counts whenever the agent could search the web or start a child agent, as a
 workflow agent can unless its team's `allowed_tools` leave both out. Then
@@ -81,7 +83,11 @@ This turn read external content (web_fetch https://example.com/notes). Confirm b
 was not confirmed, and the turn goes on. There is no "always allow". A deny
 rule for `memory_write` still refuses without asking, and when nobody can be
 asked the change is not made. Each new turn starts unmarked, an alarm or wake
-turn included, and so does a turn continued after Risso restarts. Command
+turn included, except for the reports delivered into it. Risso does not keep
+this across a restart: a turn continued after Risso restarts starts unmarked,
+and so does the first turn after a restart that follows a report delivered
+before it. A report still waiting to be delivered keeps what its run read.
+Command
 output, such as `curl` in `bash`, and files in the workspace do not count.
 Each successful write shows one row in the conversation, live and when the
 conversation is reopened:
