@@ -590,7 +590,7 @@ fn a_turn_continued_after_a_reload_still_asks_before_it_writes_memory() {
             &ThreadTurnRequest::new("continue").with_existing_turn_prompt(),
         )
         .unwrap();
-        assert_eq!(resumed.conversation().external_reads(), [page.clone()]);
+        assert_eq!(resumed.conversation().external_reads(), [page]);
         let asked = std::cell::RefCell::new(Vec::new());
         let ask = |change: &Confirmation| {
             asked.borrow_mut().push(change.preview.clone());

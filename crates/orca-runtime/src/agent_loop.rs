@@ -177,15 +177,14 @@ pub(crate) fn run_agent_loop(
     );
     // A child's report to its parent is marked when the child read content
     // from outside the workspace; its task carries that to the parent.
-    if let Some(task_id) = own_task_id.as_deref() {
-        if let Some(read) = prepared_conversation
+    if let Some(task_id) = own_task_id.as_deref()
+        && let Some(read) = prepared_conversation
             .parts_mut()
             .0
             .external_read_to_pass_on()
-            && let Err(error) = task_registry.record_external_read(task_id, read.label())
-        {
-            tracing::warn!(%task_id, %error, "could not record the agent's external read");
-        }
+        && let Err(error) = task_registry.record_external_read(task_id, read.label())
+    {
+        tracing::warn!(%task_id, %error, "could not record the agent's external read");
     }
     let outcome = match outcome {
         Ok(outcome) => outcome,

@@ -1427,7 +1427,14 @@ mod tests {
             result("c0", mark(&older, "Old.")),
             answer("Read it."),
         ];
-        let cases: Vec<(&str, Vec<Message>, Vec<ExternalSource>, Vec<ExternalSource>)> = vec![
+        // What a case is called, its messages, then the reads of the turn and of the next one.
+        type Case = (
+            &'static str,
+            Vec<Message>,
+            Vec<ExternalSource>,
+            Vec<ExternalSource>,
+        );
+        let cases: Vec<Case> = vec![
             (
                 "a turn cut off after it read a page",
                 vec![
