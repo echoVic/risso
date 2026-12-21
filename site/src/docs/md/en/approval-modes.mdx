@@ -209,8 +209,10 @@ runs. These count as irreversible:
 - `find … -delete`, `find … -exec rm`, `xargs rm` (also `xargs -I` or `-J`),
   and `shred`.
 - `git reset --hard`, `git checkout -- <paths>`, `git checkout .`,
-  `git checkout <path>` when the path exists, `git restore` without
-  `--staged`, `git clean -f`, `git stash drop`, and `git stash clear`.
+  `git checkout <path>` when the path exists, `git checkout -f` (or
+  `--force`), `git switch -f` (or `--force`, `--discard-changes`),
+  `git restore` without `--staged`, `git clean -f`, `git stash drop`, and
+  `git stash clear`.
 - `git push` with `--force`, `-f`, `--force-with-lease`, `--mirror`,
   `--delete`, `-d`, or a refspec that starts with `+` or `:`.
 - `dd` with `of=`, `mkfs`, `diskutil erase…`, Windows `format`, and

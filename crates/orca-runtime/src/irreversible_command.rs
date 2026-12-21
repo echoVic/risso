@@ -339,7 +339,8 @@ pub(crate) enum IrreversibleKind {
     /// `shred`.
     Shred,
     /// `git reset --hard`, `git checkout -- <paths>`, `git checkout .`,
-    /// `git checkout <path>`, `git restore` without `--staged`.
+    /// `git checkout <path>`, `git checkout -f`, `git switch -f` or
+    /// `--discard-changes`, `git restore` without `--staged`.
     DiscardChanges,
     /// `git clean -f`.
     CleanUntracked,
@@ -1561,6 +1562,24 @@ fn cmd_script(arguments: &[ShellWord]) -> Option<String> {
     Some(joined(&arguments[index + 1..]))
 }
 
+/// The word of a `git checkout` or `git switch` that makes it throw away
+/// uncommitted changes: `--<long>` for one of `longs`, or `-f` in a group of
+/// short options before one that takes the rest as its value (`with_value`,
+/// as in `-bfix`).
+fn forcing_word<'w>(rest: &[&'w str], longs: &[&str], with_value: &[char]) -> Option<&'w str> {
+    rest.iter()
+        .copied()
+        .find(|word| match word.strip_prefix("--") {
+            Some(long) => longs.contains(&long),
+            None => word.strip_prefix('-').is_some_and(|short| {
+                short
+                    .chars()
+                    .take_while(|option| !with_value.contains(option))
+                    .any(|option| option == 'f')
+            }),
+        })
+}
+
 /// The irreversible part of a git command run in `cwd`, with the command to
 /// show.
 fn git(arguments: &[ShellWord], cwd: Option<&Path>) -> Option<(IrreversibleKind, String)> {
@@ -1628,6 +1647,10 @@ fn git(arguments: &[ShellWord], cwd: Option<&Path>) -> Option<(IrreversibleKind,
             {
                 return Some((IrreversibleKind::DiscardChanges, shown(list)));
             }
+            // `-f` switches over uncommitted changes, throwing them away.
+            if let Some(force) = forcing_word(rest, &["force"], &['b', 'B']) {
+                return Some((IrreversibleKind::DiscardChanges, shown(force)));
+            }
             // A new or detached branch is not a path.
             if rest.iter().any(|word| {
                 matches!(*word, "--orphan" | "--detach")
@@ -1657,6 +1680,8 @@ fn git(arguments: &[ShellWord], cwd: Option<&Path>) -> Option<(IrreversibleKind,
             };
             path.map(|path| (IrreversibleKind::DiscardChanges, shown(&path)))
         }
+        "switch" => forcing_word(rest, &["discard-changes", "force"], &['c', 'C'])
+            .map(|force| (IrreversibleKind::DiscardChanges, shown(force))),
         "restore" => {
             let staged = option("--staged", 'S').is_some();
             let worktree = option("--worktree", 'W').is_some();
@@ -2491,6 +2516,83 @@ mod tests {
             ],
         );
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn a_forced_checkout_or_switch_discards_changes_like_a_reset() {
+        use IrreversibleKind::*;
+        use ShellDialect::Posix;
+        let workspace = workspace();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (Posix, "git checkout -f main".into(), vec![DiscardChanges]),
+                (
+                    Posix,
+                    "git checkout --force main".into(),
+                    vec![DiscardChanges],
+                ),
+                (Posix, "git checkout -f".into(), vec![DiscardChanges]),
+                (Posix, "git checkout -qf main".into(), vec![DiscardChanges]),
+                (
+                    Posix,
+                    "git checkout -f -b feature".into(),
+                    vec![DiscardChanges],
+                ),
+                (
+                    Posix,
+                    "git -C src checkout -f main".into(),
+                    vec![DiscardChanges],
+                ),
+                (
+                    Posix,
+                    "git switch --discard-changes main".into(),
+                    vec![DiscardChanges],
+                ),
+                (Posix, "git switch -f main".into(), vec![DiscardChanges]),
+                (
+                    Posix,
+                    "git switch --force main".into(),
+                    vec![DiscardChanges],
+                ),
+                (Posix, "git switch -fc feature".into(), vec![DiscardChanges]),
+                (
+                    Posix,
+                    "bash -c 'git switch -f main'".into(),
+                    vec![DiscardChanges],
+                ),
+                // A value that holds an `f` is not the option.
+                (Posix, "git checkout -bfix".into(), vec![]),
+                (Posix, "git switch -cfix".into(), vec![]),
+                (Posix, "git switch -c feature".into(), vec![]),
+                (Posix, "git switch main".into(), vec![]),
+                (Posix, "git switch --detach v1.0".into(), vec![]),
+                (Posix, "git checkout main".into(), vec![]),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+        let roots = [workspace.root.clone()];
+        let scope = CommandScope {
+            cwd: &workspace.root,
+            roots: &roots,
+            home: Some(&workspace.home),
+        };
+        let shown = |command: &str| {
+            assess(command, ShellDialect::Posix, &scope)
+                .irreversible
+                .into_iter()
+                .map(|irreversible| irreversible.confirmation())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            shown("git switch --discard-changes main"),
+            ["Irreversible: git switch --discard-changes discards uncommitted changes."]
+        );
+        assert_eq!(
+            shown("git checkout -f main"),
+            ["Irreversible: git checkout -f discards uncommitted changes."]
+        );
     }
 
     #[cfg(unix)]

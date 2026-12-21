@@ -139,7 +139,7 @@ Risso 会检查命令的每一部分：用 `;`、`&&`、`||` 或管道连起来�
 
 - `rm`、`rmdir`、`unlink` 的目标在工作区外，或 Risso 无法判断它在哪里：变量、命令替换、`~`、`{a,b}` 这样的花括号列表、工作区外的绝对路径、离开工作区的 `..`、匹配到工作区外或穿过指向文件夹的链接的通配符，以及 `cd` 到还不存在的文件夹之后的相对路径。PowerShell 的 `Remove-Item`（以及 `rm`、`del`、`rd`、`rmdir`、`erase`，包括由管道传入、不带路径的情况）和 cmd 的 `del`、`rd /s`、`rmdir /s`（包括 `rd /s/q` 这种写法）规则相同。
 - `find … -delete`、`find … -exec rm`、`xargs rm`（包括 `xargs -I`、`-J`）和 `shred`。
-- `git reset --hard`、`git checkout -- <paths>`、`git checkout .`、路径存在时的 `git checkout <path>`、不带 `--staged` 的 `git restore`、`git clean -f`、`git stash drop` 和 `git stash clear`。
+- `git reset --hard`、`git checkout -- <paths>`、`git checkout .`、路径存在时的 `git checkout <path>`、`git checkout -f`（或 `--force`）、`git switch -f`（或 `--force`、`--discard-changes`）、不带 `--staged` 的 `git restore`、`git clean -f`、`git stash drop` 和 `git stash clear`。
 - 带 `--force`、`-f`、`--force-with-lease`、`--mirror`、`--delete`、`-d`，或 refspec 以 `+`、`:` 开头的 `git push`。
 - 带 `of=` 的 `dd`、`mkfs`、`diskutil erase…`、Windows 的 `format` 和 PowerShell 的 `Format-Volume`。
 - `gh repo delete`、`gh release delete`、`kubectl delete`、`terraform destroy`、`terraform apply -destroy`（或 `--destroy`）、`aws s3 rm` 和 `aws s3 rb`。
