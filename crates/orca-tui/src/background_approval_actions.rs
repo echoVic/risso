@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use crossbeam_channel as mpsc;
 use orca_approval::ApprovalPolicy;
 use orca_core::approval_types::{ApprovalDecision, ApprovalRequest};
@@ -13,7 +15,8 @@ use crate::types::{AppState, AppStatus};
 /// policy would have run in the foreground without asking (the approval
 /// mode, the configured permission rules, or a tool allowed for this
 /// session) resume by themselves once no turn runs here; the rest wait for
-/// the user, as before.
+/// the user, as before. An irreversible shell command waits too, unless a
+/// permission rule or a tool allowed for this session covers it.
 pub(crate) fn continue_allowed_background_approvals(
     state: &mut AppState,
     config: &RunConfig,
@@ -39,11 +42,22 @@ pub(crate) fn continue_allowed_background_approvals(
                 target: call.target.clone(),
                 preview: None,
             };
-            policy
-                .resolve_for_tool(&request, &call.name, call.target.as_deref())
+            let target = call.target.as_deref();
+            let allowed = policy
+                .resolve_for_tool(&request, &call.name, target)
                 .decision
-                == ApprovalDecision::Allow
-                || state.approval_is_allowlisted(&call.name, call.target.as_deref())
+                == ApprovalDecision::Allow;
+            // Only the mode would run an irreversible command: it waits for
+            // the user, as it would ask in the foreground.
+            let needs_person = allowed
+                && policy.requires_irreversible_confirmation(&call.name, target)
+                && orca_runtime::background_shell_call_needs_person(
+                    config,
+                    Path::new(&state.workspace_path),
+                    &call.name,
+                    &call.arguments,
+                );
+            (allowed && !needs_person) || state.approval_is_allowlisted(&call.name, target)
         })
         .map(|call| (call.id.clone(), call.name.clone(), call.target.clone()))
         .collect::<Vec<_>>();
@@ -201,6 +215,36 @@ mod tests {
                 &config
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_parked_irreversible_command_waits_for_the_user_in_every_mode() {
+        let config = crate::test_support::test_run_config();
+        let mut call = parked(ActionKind::Shell, "bash");
+        let pending = call.pending_tool_call.as_mut().unwrap();
+        pending.target = Some("git push --force origin main".to_string());
+        pending.arguments =
+            serde_json::json!({ "command": "git push --force origin main" }).to_string();
+        for mode in [ApprovalMode::AutoEdit, ApprovalMode::FullAuto] {
+            assert!(
+                resumed(mode, call.clone(), AppStatus::Idle, &config).is_empty(),
+                "{mode:?}"
+            );
+        }
+        // A saved allow rule still lets it continue.
+        let mut config = config;
+        config
+            .permission_rules
+            .rules
+            .push(orca_core::approval_rules::PermissionRule::new(
+                "bash",
+                "git push *",
+                orca_core::approval_types::Decision::Allow,
+            ));
+        assert_eq!(
+            resumed(ApprovalMode::FullAuto, call, AppStatus::Idle, &config),
+            [("deploy-call".to_string(), true)]
         );
     }
 
