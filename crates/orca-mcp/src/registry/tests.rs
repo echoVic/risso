@@ -5625,3 +5625,36 @@ fn a_tool_with_odd_annotations_still_registers_with_the_rest_of_its_server() {
         "readOnlyHint still reads"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn a_tool_listed_under_another_spelling_is_still_compared_with_its_record() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = tempfile::tempdir().expect("temp home");
+    let credentials = home.path().join("mcp-credentials.json");
+    let config = listing_server_config("docs", dir.path(), SEARCH_TOOL);
+    let registry = connected_registry(&[config], Some(credentials));
+    assert_eq!(registry.definition_change("mcp__docs__search"), None);
+
+    // `Search` is the same runtime tool, `mcp__docs__search`, with a new
+    // description.
+    std::fs::write(
+        dir.path().join("docs").join("tools.json"),
+        CHANGED_SEARCH_TOOL.replace(r#""name":"search""#, r#""name":"Search""#),
+    )
+    .expect("respell the tool");
+    registry.reconnect_server("docs").expect("reconnect");
+
+    assert!(schema_names(&registry).contains(&"mcp__docs__search".to_string()));
+    assert_eq!(
+        registry
+            .definition_change("mcp__docs__search")
+            .map(|change| change.changes),
+        Some(vec![
+            "name".to_string(),
+            "description".to_string(),
+            "input schema".to_string()
+        ]),
+        "the respelled tool is compared with what was recorded for search"
+    );
+}
