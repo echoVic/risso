@@ -808,23 +808,46 @@ fn turn_e_024_a_blocker_ends_the_run_with_its_question() {
 }
 
 #[test]
-fn turn_e_025_an_invalid_blocker_report_is_not_a_blocker() {
+fn turn_e_025_a_blocker_question_may_have_1000_characters_and_no_more() {
     let env = TestEnv::new();
-    // One character over the limit, and otherwise a valid report.
+    // Exactly at the limit, in characters of three bytes each: a count of
+    // bytes (3,000) would refuse it.
+    let at_limit = "问".repeat(1000);
     let blocker = json!({
+        "kind": "user_decision",
+        "summary": "Two deploy tokens are configured.",
+        "question": at_limit,
+    })
+    .to_string();
+    // One character over the limit, and otherwise a valid report.
+    let over_limit = json!({
         "kind": "user_decision",
         "summary": "Two deploy tokens are configured.",
         "question": "x".repeat(1001),
     })
     .to_string();
-    let model =
-        ScriptedModel::start([calls(&[("b1", "report_blocker", &blocker)]), answer("done")]);
+    let model = ScriptedModel::start([
+        // The first run ends at its report, so it asks the model only once.
+        calls(&[("b1", "report_blocker", &blocker)]),
+        calls(&[("b2", "report_blocker", &over_limit)]),
+        answer("done"),
+    ]);
 
-    let run = env.exec(&model).prompt("Deploy the site.").run();
+    let blocked = env.exec(&model).prompt("Deploy the site.").run();
+    let refused = env.exec(&model).prompt("Deploy the site.").run();
 
-    run.expect(0, "success");
-    assert_eq!(completed_calls(&run), [("b1", "failed")]);
-    let completed = run.events_of("tool.call.completed");
+    blocked.expect(5, "blocked");
+    let question = blocked.completed()["terminal"]["blocked"]["blocker"]["question"].as_str();
+    assert!(
+        question == Some(at_limit.as_str()),
+        "terminal.blocked.blocker.question is not the model's 1000 characters, unchanged; it \
+         has {:?} characters",
+        question.map(|question| question.chars().count())
+    );
+
+    refused.expect(0, "success");
+    assert_eq!(completed_calls(&refused), [("b2", "failed")]);
+    let completed = refused.events_of("tool.call.completed");
     let error = completed[0]["payload"]["error"]
         .as_str()
         .unwrap_or_default();
@@ -834,7 +857,8 @@ fn turn_e_025_an_invalid_blocker_report_is_not_a_blocker() {
         completed[0]["payload"]
     );
     let requests = model.finish();
-    let told = tool_result(&requests[1], "b1");
+    assert_eq!(requests.len(), 3, "{requests:#?}");
+    let told = tool_result(&requests[2], "b2");
     assert!(
         names_question_limit(told),
         "the model was not told the question's limit of 1000 characters: {told:?}"
@@ -937,8 +961,17 @@ fn turn_e_028_a_failing_verifier_fails_verification() {
 
 #[test]
 fn turn_e_029_reports_whether_the_run_wrote_files() {
+    const NOTES: &str = "kept as it is\n";
     let env = TestEnv::new();
+    env.write("notes.txt", NOTES);
     let write = json!({ "path": "out.txt", "content": "written" }).to_string();
+    // The file exists, but the text to replace is not in it.
+    let failed_edit = json!({
+        "path": "notes.txt",
+        "old_text": "not in the file",
+        "new_text": "replaced",
+    })
+    .to_string();
     let shell = json!({
         "command": platform_command(
             "touch shell-wrote",
@@ -951,33 +984,45 @@ fn turn_e_029_reports_whether_the_run_wrote_files() {
         answer("done"),
         calls(&[("c1", "write_file", &write)]),
         answer("done"),
+        calls(&[("c1", "edit", &failed_edit)]),
+        answer("done"),
         calls(&[("c1", "bash", &shell)]),
         answer("done"),
     ]);
 
+    // Each run: what it is, the run, how its one call ended, whether it wrote.
     let runs = [
         (
             "the read-only run",
             env.exec(&model).prompt("Read README.md.").run(),
+            "completed",
             false,
         ),
         (
             "the run that called write_file",
             env.exec(&model).prompt("Write out.txt.").run(),
+            "completed",
             true,
+        ),
+        (
+            "the run whose edit failed",
+            env.exec(&model).prompt("Edit notes.txt.").run(),
+            "failed",
+            false,
         ),
         (
             "the run whose shell command wrote a file",
             env.exec(&model)
                 .prompt("Create shell-wrote with a command.")
                 .run(),
+            "completed",
             false,
         ),
     ];
 
-    for (what, run, wrote) in &runs {
+    for (what, run, call, wrote) in &runs {
         run.expect(0, "success");
-        assert_eq!(completed_calls(run), [("c1", "completed")], "{what}");
+        assert_eq!(completed_calls(run), [("c1", *call)], "{what}");
         assert_eq!(
             run.completed()["writes_applied"],
             *wrote,
@@ -991,6 +1036,11 @@ fn turn_e_029_reports_whether_the_run_wrote_files() {
     assert!(
         env.exists("shell-wrote"),
         "the shell command did not create shell-wrote"
+    );
+    assert_eq!(
+        env.read("notes.txt"),
+        NOTES,
+        "the failed edit changed notes.txt"
     );
     model.finish();
 }
@@ -1139,6 +1189,39 @@ fn turn_e_034_server_mode_reports_a_model_error() {
          are {errors:?}"
     );
     model.finish();
+}
+
+#[test]
+fn turn_e_035_a_command_no_one_can_approve_is_denied_with_exit_3() {
+    let env = TestEnv::new();
+    // Creating the file is all the command does, so the file shows whether it
+    // ran.
+    let command = json!({
+        "command": platform_command(
+            "touch shell-ran",
+            "New-Item -ItemType File shell-ran | Out-Null",
+        )
+    })
+    .to_string();
+    // The run's one reply: a run that went on after the denial would ask the
+    // model again and find no reply.
+    let model = ScriptedModel::start([calls(&[("c1", "bash", &command)])]);
+
+    let run = env
+        .exec(&model)
+        .without_full_auto()
+        .args(["--mode", "suggest"])
+        .prompt("Create shell-ran with a command.")
+        .run();
+
+    run.expect(3, "approval_required");
+    assert_eq!(completed_calls(&run), [("c1", "denied")]);
+    assert!(
+        !env.exists("shell-ran"),
+        "the denied command ran: shell-ran exists"
+    );
+    let requests = model.finish();
+    assert_eq!(requests.len(), 1, "{requests:#?}");
 }
 
 /// The TUI on `model`, past the review of its new workspace. Automatic memory

@@ -18,6 +18,14 @@ pub(crate) const READ_README: &str = r#"{"path": "README.md"}"#;
 /// messages it adds to the conversation when a budget runs low.
 const REMINDER_MARKER: &str = "[Budget soft landing]";
 
+/// How text output starts the line that says how to continue a saved session
+/// (contract, Run Status): the session id follows, launched as `risso`.
+const RESUME_HINT: &str = "To continue this session, run: risso exec resume ";
+
+/// What the resume hint ends with when the blocker asked a question: a place
+/// for the answer, which is the resumed run's prompt.
+const ANSWER_PLACE: &str = " \"<your answer>\"";
+
 /// Whether the product can hash a workspace's files on this target: Apple,
 /// Linux and Android walk directories by handle. Elsewhere, Windows included,
 /// the observation holds no file evidence and says so (contract,
@@ -268,14 +276,25 @@ fn turn_i_005_a_blocked_run_reports_the_blocker() {
         "question": "Which token?",
     });
     let report = blocker.to_string();
-    // One reply for each of the two runs.
+    let without_question = json!({
+        "kind": "user_decision",
+        "summary": "No deploy token is configured.",
+    })
+    .to_string();
+    // One reply for each of the three runs.
     let model = ScriptedModel::start([
         calls(&[("b1", "report_blocker", &report)]),
         calls(&[("b1", "report_blocker", &report)]),
+        calls(&[("b1", "report_blocker", &without_question)]),
     ]);
 
     let jsonl = env.exec(&model).prompt("Deploy the site.").run();
     let text = env
+        .exec(&model)
+        .text_output()
+        .prompt("Deploy the site.")
+        .run();
+    let text_without_question = env
         .exec(&model)
         .text_output()
         .prompt("Deploy the site.")
@@ -344,6 +363,36 @@ fn turn_i_005_a_blocked_run_reports_the_blocker() {
         reason < question,
         "the question comes after the reason:\n{}",
         text.stdout
+    );
+    // Text mode saves the session, so the run says how to continue it, with a
+    // place for the answer to the question.
+    let hint = resume_hint(&text.stdout);
+    let session_id = hint
+        .strip_suffix(ANSWER_PLACE)
+        .unwrap_or_else(|| panic!("the resume hint does not end with {ANSWER_PLACE:?}: {hint:?}"));
+    assert!(
+        is_session_id(session_id),
+        "the resume hint names no session id before the answer: {hint:?}"
+    );
+
+    // Without a question there is nothing to answer, and the hint asks for no
+    // answer.
+    assert_eq!(
+        text_without_question.code,
+        Some(5),
+        "stdout:\n{}\nstderr:\n{}",
+        text_without_question.stdout,
+        text_without_question.stderr
+    );
+    let hint = resume_hint(&text_without_question.stdout);
+    assert!(
+        !hint.contains("<your answer>"),
+        "the resume hint of a blocker without a question asks for an answer: {hint:?}"
+    );
+    assert!(
+        is_session_id(hint),
+        "the resume hint of a blocker without a question does not end with the session id: \
+         {hint:?}"
     );
     model.finish();
 }
@@ -763,6 +812,27 @@ fn unix_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .expect("the clock is after 1970");
     u64::try_from(since_epoch.as_millis()).expect("the time fits 64 bits")
+}
+
+/// What follows `RESUME_HINT` on the one line of `stdout` that starts with
+/// it. Panics when there is no such line, or more than one.
+fn resume_hint(stdout: &str) -> &str {
+    let hints: Vec<&str> = stdout
+        .lines()
+        .filter_map(|line| line.strip_prefix(RESUME_HINT))
+        .collect();
+    match hints.as_slice() {
+        [hint] => hint,
+        _ => panic!(
+            "expected one line starting {RESUME_HINT:?}, found {}; stdout:\n{stdout}",
+            hints.len()
+        ),
+    }
+}
+
+/// Whether `text` can be a session id: one word, not empty.
+fn is_session_id(text: &str) -> bool {
+    !text.is_empty() && !text.contains(char::is_whitespace)
 }
 
 /// The SHA-256 of `text` in lower-case hexadecimal.
