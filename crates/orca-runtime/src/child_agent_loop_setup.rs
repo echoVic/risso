@@ -179,9 +179,8 @@ fn build_child_agent_loop_setup(
     crate::mcp_startup::refresh_request_instructions(&mut conversation, &mcp_registry);
     provider_config.model = Some(orca_core::model::FLASH_MODEL.to_string());
 
-    let budget_model = config.model.as_option();
-    let context_config = ContextConfig::for_model_with_runtime(
-        budget_model.as_deref(),
+    let context_config = ContextConfig::for_selection(
+        &config.model,
         &config.model_runtime,
         config.reasoning_effort,
     );
@@ -428,11 +427,13 @@ mod tests {
             system_prompt: "Report source findings.".to_string(),
             allowed_tools: allowed_tools.clone(),
             model: None,
+            reasoning_effort: None,
         });
         let request = ChildAgentRequest {
             prompt: "inspect source".to_string(),
             subagent_type: SubagentType::Custom("desktop-audit".to_string()),
             model: None,
+            reasoning_effort: None,
             depth: 1,
             emit_deltas: false,
             headless_root: false,

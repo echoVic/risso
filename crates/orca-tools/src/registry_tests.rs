@@ -1213,6 +1213,33 @@ fn workflow_and_subagent_schemas_document_runtime_contracts() {
 }
 
 #[test]
+fn subagent_schema_offers_a_reasoning_effort_for_the_child() {
+    let registry = default_tool_registry();
+    let subagent = registry.get("subagent").expect("subagent tool");
+    let effort = &subagent.spec().input_schema["properties"]["reasoning_effort"];
+
+    assert_eq!(effort["type"], "string");
+    assert_eq!(effort["enum"], json!(["low", "high", "max"]));
+    let description = effort["description"]
+        .as_str()
+        .expect("reasoning_effort description");
+    assert!(description.contains("low"), "{description}");
+    assert_eq!(
+        description.matches(". ").count(),
+        0,
+        "one short sentence: {description}"
+    );
+    assert!(description.len() <= 100, "{description}");
+    assert!(
+        !subagent.spec().input_schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("reasoning_effort")),
+        "omitting the effort inherits the parent's"
+    );
+}
+
+#[test]
 fn workflow_draft_save_scope_names_the_orca_homes_workflows_directory() {
     let registry = default_tool_registry();
     let action = registry

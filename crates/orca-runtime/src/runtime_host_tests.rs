@@ -588,6 +588,49 @@ fn context_meter_counts_down_to_the_compaction_line() {
 }
 
 #[test]
+fn context_meter_follows_the_model_window_after_a_model_switch() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let mut run_config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled);
+    run_config.reasoning_effort = orca_core::config::ReasoningEffort::Max;
+    run_config.model = ModelSelection::parse_with_models(
+        None,
+        std::collections::BTreeMap::from([(
+            "vendor/small-model".to_string(),
+            orca_core::model::ModelDefinition {
+                context_window: Some(128_000),
+                ..orca_core::model::ModelDefinition::default()
+            },
+        )]),
+    )
+    .expect("selection");
+    assert_eq!(surface_context_limit_tokens(&run_config), 768_928);
+
+    let mut settings = initial_surface_snapshot(
+        surface::SurfaceThreadId::try_from_bytes(*uuid::Uuid::new_v4().as_bytes()).unwrap(),
+        surface::SurfaceIncarnation::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap(),
+        surface::ThreadOwnerEpoch::new(1),
+        surface::ThreadPersistence::EphemeralAttached,
+        &run_config,
+        "model switch",
+        None,
+    )
+    .unwrap()
+    .settings
+    .effective;
+    apply_runtime_settings_patch(
+        &mut run_config,
+        &mut settings,
+        &surface::RuntimeSettingsPatch::SetModel {
+            model: surface::NonEmptyText::try_new("vendor/small-model".to_string()).unwrap(),
+        },
+    )
+    .unwrap();
+    // 0.9 x 128_000 - 0.15 x 128_000: the reply takes at most 15% of a
+    // small window.
+    assert_eq!(surface_context_limit_tokens(&run_config), 96_000);
+}
+
+#[test]
 fn context_limit_event_clamps_usage_above_a_current_ceiling() {
     let cwd = tempfile::tempdir().expect("cwd");
     let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled);

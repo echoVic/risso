@@ -82,6 +82,41 @@ output = 1.5
 A `[models."<name>".pricing]` table needs all three prices and applies at every
 hour. See [Models](#models/cost-estimates) for how estimates are made.
 
+Cache-hit input tokens come from the usage the endpoint reports. Risso reads
+DeepSeek's `prompt_cache_hit_tokens` when it is there, and otherwise
+`prompt_tokens_details.cached_tokens`, which OpenAI-compatible endpoints such as
+vLLM and API gateways send. If the endpoint reports neither, Risso counts every
+input token as a cache miss.
+
+## Context window per model
+
+Risso assumes a model's context window holds 1,000,000 tokens. For a model
+with a smaller window, set it in that model's table, so that Risso compacts the
+conversation before the endpoint rejects a request:
+
+```toml
+[model_runtime]
+context_window = 1000000    # every model without its own value
+
+[models."my-model"]
+context_window = 128000     # tokens the model's context window holds
+max_output_tokens = 32000   # reply tokens each request reserves
+```
+
+For the model a request goes to, Risso takes `context_window` and
+`max_output_tokens` from that model's `[models."<name>"]` table first, then from
+`[model_runtime]`, then the built-in defaults: a 1,000,000-token window, and a
+reply reservation set by the reasoning effort and capped at 15% of the window.
+`auto` runs on `deepseek-flash`, so it uses that model's table. The values
+follow the model when you switch with `/model`, and a subagent that runs on
+another model uses that model's values. `auto_compact_token_limit` and
+`soft_compact_token_limit` in `[model_runtime]` apply to every model.
+
+`context_window` must be at least 32768, and `max_output_tokens` from 16384 to
+384000. Risso leaves out a config file with another value, with a warning, as it
+does for any value it cannot read. Unlike prices, a trusted project's
+`.risso/config.toml` can set these two values.
+
 ## Computer use (macOS)
 
 The interactive TUI's main session can operate other apps on macOS 14 or
@@ -185,6 +220,26 @@ starts a fresh child with a note. Risso saves a private, redacted copy of the
 fork history for queued launches and resumes. If that saved history is damaged,
 other tasks can still run. To continue an existing child, use `resume_from` and
 omit `context`.
+
+A child runs at its parent's reasoning effort unless you set its own. The
+`subagent` tool takes `reasoning_effort` (`low`, `high`, or `max`). A custom
+agent file in a trusted project's `.risso/agents/`, or in `agents/` under the
+Risso home, can set the same key in its front matter, next to `model`:
+
+```markdown
+---
+name: finder
+description: Find files and symbols quickly
+reasoning_effort: low
+---
+Search the repository and report the paths you find.
+```
+
+The effort in the call wins. Next comes the agent file, or the agent it
+extends. Otherwise the child uses the parent's effort. A fork always uses the
+parent's effort. When you resume a custom agent, an effort set by its file or by
+the call that started it still applies. Otherwise a resumed child uses the
+effort in the resume call, or the parent's.
 
 ## Credentials
 

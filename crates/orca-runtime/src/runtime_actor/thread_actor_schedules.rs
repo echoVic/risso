@@ -443,6 +443,7 @@ impl ThreadActor {
                 description,
                 prompt: run_prompt(&run, &notes, &Local),
                 model: None,
+                reasoning_effort: None,
                 subagent_type: SubagentType::General,
                 mode: AgentRunMode::Sync,
                 config: run_config(&self.config, &run.task),

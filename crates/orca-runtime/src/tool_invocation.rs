@@ -1163,10 +1163,10 @@ mod tests {
         assert_eq!(
             patch_prefix_digests(),
             [
-                "35cec33b8582a35f044e76661311980824c20e897e17de7448268e60c7af3dc0",
-                "0e22742f8b93194d83309126ea4704934e2c18d99caa3db609816f9d46184e01",
+                "da2f1a9befb81972ac3e9da3d09adc9713ef9eff7cd4b04f731ec35d4b93149f",
+                "c60fe2b74c97f9f6af194fc4436ddf46229cf4a1f0cf383b81466e0044624b21",
                 "dd5bfb2dcc2db8ae759018b15a50bdcc9ec804013a6f4e9ae24c02eb507c2b05",
-                "8ca58088b50c66a07f2a41024b63e33f875498dee8dc2ff08c1d5b29473610e8",
+                "535c6453ce394a096dc863fd9f1b4cc4c694848d1fc8d82b5f6e25ce045949eb",
             ]
         );
     }
@@ -1724,6 +1724,7 @@ mod tests {
                     system_prompt: "Follow the definition.".to_string(),
                     allowed_tools: allowed,
                     model: None,
+                    reasoning_effort: None,
                 };
             let policy = AgentToolPolicyContext::new(
                 Some(&definition.allowed_tools),

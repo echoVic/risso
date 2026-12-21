@@ -211,6 +211,8 @@ pub struct ChildAgentRequest {
     pub prompt: String,
     pub subagent_type: SubagentType,
     pub model: Option<String>,
+    /// The child's effort; `None` keeps the parent's.
+    pub reasoning_effort: Option<orca_core::config::ReasoningEffort>,
     pub depth: u32,
     pub emit_deltas: bool,
     /// Whether this child belongs to a headless exec root (never goal mode).
@@ -236,6 +238,7 @@ impl ChildAgentRequest {
             prompt,
             subagent_type,
             model,
+            reasoning_effort: None,
             depth,
             emit_deltas,
             headless_root: false,

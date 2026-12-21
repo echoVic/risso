@@ -3303,6 +3303,7 @@ mod tests {
                             system_prompt: "Read sources".into(),
                             allowed_tools: vec!["computer".into()],
                             model: None,
+                            reasoning_effort: None,
                         },
                     )
                 }

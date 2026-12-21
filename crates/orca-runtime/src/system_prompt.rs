@@ -658,7 +658,9 @@ mod tests {
         // to 29,483 chars.
         // +500 (2026-12-18) for the concrete delete and overwrite rule
         // (#228); the measured prefix is 29,965 chars.
-        let limit = if cfg!(windows) { 30_700 } else { 30_000 };
+        // +400 (2026-12-21) for the subagent reasoning_effort parameter; the
+        // measured prefix is 30,284 chars.
+        let limit = if cfg!(windows) { 31_100 } else { 30_400 };
         assert!(
             prefix <= limit,
             "system + tool prefix is {prefix} chars (limit {limit})"

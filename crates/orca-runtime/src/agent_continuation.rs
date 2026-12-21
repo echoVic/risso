@@ -5762,6 +5762,7 @@ mod tests {
                     system_prompt: "Original instructions.".into(),
                     allowed_tools: Vec::new(),
                     model: None,
+                    reasoning_effort: None,
                 },
                 delegation: DelegationSnapshot::default(),
             }),

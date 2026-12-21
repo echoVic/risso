@@ -1215,8 +1215,8 @@ impl InteractiveSession {
         let compaction = orca_provider::context::compact_with_summary_settled(
             config.provider,
             &candidate,
-            &orca_provider::context::ContextConfig::for_model_with_runtime(
-                provider_config.model.as_deref(),
+            &orca_provider::context::ContextConfig::for_selection(
+                &config.model,
                 &config.model_runtime,
                 config.reasoning_effort,
             ),
@@ -2177,6 +2177,7 @@ mod tests {
                     system_prompt: "Report source findings.".to_string(),
                     allowed_tools: vec!["computer".to_string(), "read_file".to_string()],
                     model: None,
+                    reasoning_effort: None,
                 },
             );
             let session = InteractiveSession::new_with_preloaded_and_mcp_registry(
@@ -2547,6 +2548,7 @@ mod tests {
                     system_prompt: "Report source findings.".into(),
                     allowed_tools: vec!["read_file".into()],
                     model: None,
+                    reasoning_effort: None,
                 },
             );
             assert!(

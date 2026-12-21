@@ -31,9 +31,8 @@ impl<'a> RuntimeTurnSetupStep<'a> {
         tool_policy: AgentToolPolicyContext<'_>,
         mcp_registry: &McpRegistry,
     ) -> RuntimeTurnSetup {
-        let budget_model = config.model.as_option();
-        let context_config = context::ContextConfig::for_model_with_runtime(
-            budget_model.as_deref(),
+        let context_config = context::ContextConfig::for_selection(
+            &config.model,
             &config.model_runtime,
             config.reasoning_effort,
         );
@@ -117,6 +116,48 @@ mod tests {
         .unwrap();
         assert!(fresh.contains("audit: Review after edit"));
         assert!(fresh.contains("new_agent: A new agent"));
+    }
+
+    #[test]
+    fn turn_setup_uses_the_window_of_the_session_model() {
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let mut config = RunConfig {
+            cwd: Some(cwd.path().to_path_buf()),
+            ..RunConfig::default()
+        };
+        config.model = orca_core::model::ModelSelection::parse_with_models(
+            Some("vendor/small-model".to_string()),
+            std::collections::BTreeMap::from([(
+                "vendor/small-model".to_string(),
+                orca_core::model::ModelDefinition {
+                    context_window: Some(128_000),
+                    ..orca_core::model::ModelDefinition::default()
+                },
+            )]),
+        )
+        .unwrap();
+        config.model_runtime.context_window = Some(400_000);
+        let mcp = McpRegistry::default();
+        let session = crate::extension::ExtensionData::new("session-window");
+        let window = |config: &RunConfig| {
+            RuntimeTurnSetupStep::new(&session)
+                .prepare(
+                    config,
+                    cwd.path(),
+                    0,
+                    &SubagentType::General,
+                    AgentToolPolicyContext::unrestricted(),
+                    &mcp,
+                )
+                .context_config
+                .max_tokens
+        };
+
+        assert_eq!(window(&config), 128_000);
+        config.model = config.model.with_value(None).unwrap();
+        assert_eq!(window(&config), 400_000);
     }
 
     #[test]

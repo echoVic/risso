@@ -533,6 +533,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
         prompt: request.prompt,
         subagent_type: request.subagent_type,
         model: request.model,
+        reasoning_effort: request.reasoning_effort,
         depth: child_depth,
         emit_deltas: true,
         headless_root: config.tools.headless_exec,

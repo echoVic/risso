@@ -3248,6 +3248,72 @@ workflowKeywordTriggerEnabled = true
     }
 
     #[test]
+    fn model_context_window_and_max_output_tokens_parse_per_model() {
+        let config: FileConfig = toml::from_str(
+            "[models.\"my-model\"]\ncontext_window = 128000\nmax_output_tokens = 32000\n\n[models.\"other\"]\nsupports_images = true\n",
+        )
+        .unwrap();
+        assert_eq!(config.models["my-model"].context_window, Some(128_000));
+        assert_eq!(config.models["my-model"].max_output_tokens, Some(32_000));
+        assert_eq!(config.models["other"].context_window, None);
+        assert_eq!(config.models["other"].max_output_tokens, None);
+
+        let smallest: FileConfig =
+            toml::from_str("[models.m]\ncontext_window = 32768\nmax_output_tokens = 16384\n")
+                .unwrap();
+        assert_eq!(smallest.models["m"].context_window, Some(32_768));
+        assert_eq!(smallest.models["m"].max_output_tokens, Some(16_384));
+        let largest: FileConfig =
+            toml::from_str("[models.m]\nmax_output_tokens = 384000\n").unwrap();
+        assert_eq!(largest.models["m"].max_output_tokens, Some(384_000));
+    }
+
+    #[test]
+    fn model_context_window_and_max_output_tokens_reject_unusable_values() {
+        let error = |source: &str| {
+            let value: Value = toml::from_str(source).unwrap();
+            file_config_from_value(value).expect_err(source)
+        };
+        for bad in ["0", "-1", "1000", "32767"] {
+            assert_eq!(
+                error(&format!("[models.\"my-model\"]\ncontext_window = {bad}\n")),
+                "invalid value in `models.my-model.context_window`, expected at least 32768 tokens",
+                "{bad}"
+            );
+        }
+        for bad in ["0", "-1", "16383", "384001"] {
+            assert_eq!(
+                error(&format!(
+                    "[models.\"my-model\"]\nmax_output_tokens = {bad}\n"
+                )),
+                "invalid value in `models.my-model.max_output_tokens`, expected 16384 to 384000 tokens",
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            error("[models.m]\ncontext_window = \"128k\"\n"),
+            "invalid type in `models.m.context_window`, expected at least 32768 tokens"
+        );
+    }
+
+    #[test]
+    fn project_layer_keeps_model_context_settings() {
+        let mut project: Value = toml::from_str(
+            "[models.\"small-model\"]\ncontext_window = 128000\nmax_output_tokens = 32000\n",
+        )
+        .unwrap();
+        remove_project_denied_fields(&mut project);
+        assert_eq!(
+            project["models"]["small-model"]["context_window"].as_integer(),
+            Some(128_000)
+        );
+        assert_eq!(
+            project["models"]["small-model"]["max_output_tokens"].as_integer(),
+            Some(32_000)
+        );
+    }
+
+    #[test]
     fn pricing_refresh_defaults_on_and_can_be_disabled() {
         assert!(FileConfig::default().pricing.refresh);
         let config: FileConfig = toml::from_str("[pricing]\nrefresh = false\n").unwrap();

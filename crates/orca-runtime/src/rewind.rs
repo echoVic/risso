@@ -1043,9 +1043,8 @@ pub(crate) fn summarize_messages(
             "nothing to summarize in the selected range",
         ));
     }
-    let model = config.model.as_option();
-    let context_config = context::ContextConfig::for_model_with_runtime(
-        model.as_deref(),
+    let context_config = context::ContextConfig::for_selection(
+        &config.model,
         &config.model_runtime,
         config.reasoning_effort,
     );
