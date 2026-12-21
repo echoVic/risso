@@ -203,7 +203,7 @@ impl RuntimeApprovalHandler for RuntimeConfigApprovalHandler<'_> {
             return crate::child_refusal::RefusingApprovalHandler
                 .resolve_interactive(approval, request);
         }
-        self.resolve_interactive(approval, request)
+        crate::approval_resolution::resolve_changed_mcp_definition(approval, request)
     }
 }
 
