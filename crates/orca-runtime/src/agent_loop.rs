@@ -59,6 +59,8 @@ pub(crate) fn run_agent_loop(
     let turn_state = turn_state.expect("agent loop turn state");
     let loop_state = turn_state.into_loop_state();
     let cancel = loop_state.runtime.cancel;
+    let task_registry = loop_state.runtime.task_registry;
+    let own_task_id = turn_context.task_id.clone();
     let RuntimeTurnExecution {
         background_workflows,
         workflow_ipc,
@@ -173,6 +175,21 @@ pub(crate) fn run_agent_loop(
         },
         RuntimeTurnLoopExecutors::new(execute_child_agent_loop, execute_child_agent_loop),
     );
+    // A child's report to its parent is marked when the child read content
+    // from outside the workspace; its task carries that to the parent.
+    if let Some(task_id) = own_task_id.as_deref() {
+        let reads = prepared_conversation.parts_mut().0.external_reads();
+        let read = reads
+            .iter()
+            .rev()
+            .find(|read| !read.label().contains(" via "))
+            .or(reads.last());
+        if let Some(read) = read
+            && let Err(error) = task_registry.record_external_read(task_id, read.label())
+        {
+            tracing::warn!(%task_id, %error, "could not record the agent's external read");
+        }
+    }
     let outcome = match outcome {
         Ok(outcome) => outcome,
         // Once it cancels a generation, the runtime refuses whatever the loop
@@ -428,6 +445,72 @@ mod tests {
         assert!(prompt.contains("`read_file`, `glob`, and `grep`"));
         assert!(!prompt.contains("### computer"));
         assert!(!prompt.contains("### bash"));
+    }
+
+    #[test]
+    fn a_child_loop_that_read_a_page_leaves_the_read_on_its_task() {
+        use orca_core::external_content::ExternalSource;
+        let _env = crate::history::lock_test_env();
+        let home = tempfile::Builder::new()
+            .prefix("orca-child-read-")
+            .tempdir()
+            .unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let mut config = RunConfig::default();
+        config.cwd = Some(home.path().to_path_buf());
+        config.provider = orca_core::config::ProviderKind::Mock;
+        config.history_mode = orca_core::config::HistoryMode::Disabled;
+        let subagent_type = SubagentType::General;
+        let instructions = ProjectInstructions::default();
+        let memory = MemoryBlock::default();
+        let registry = McpRegistry::default();
+        let hooks = HookRunner::default();
+        let task_registry = TaskRegistry::new("child-read".to_string());
+        let root = task_registry.create_main_session("root".into());
+        let reader =
+            task_registry.create_subagent_with_parent("reader".into(), None, Some(root.id.clone()));
+        let quiet =
+            task_registry.create_subagent_with_parent("quiet".into(), None, Some(root.id.clone()));
+        let page = ExternalSource::new("web_fetch", Some("http://127.0.0.1/page"));
+        let passed_on = ExternalSource::new("subagent", Some("via web_search"));
+        for (task_id, reads) in [
+            (&reader.id, vec![page.clone(), passed_on.clone()]),
+            (&quiet.id, Vec::new()),
+        ] {
+            let mut conversation = orca_core::conversation::Conversation::new();
+            conversation.add_user("Read the deploy notes.".into());
+            for read in &reads {
+                conversation.note_external_read(read);
+            }
+            let mut cost_tracker = CostTracker::new(None);
+            let cancel = CancelToken::new();
+            let mut background_workflows = Vec::new();
+            run_agent_loop(
+                &config,
+                AgentLoopContext::new(
+                    home.path(),
+                    "Read the deploy notes.",
+                    1,
+                    false,
+                    &subagent_type,
+                )
+                .with_services(&instructions, &memory, &registry, &hooks)
+                .with_runtime(&mut cost_tracker, &cancel, &task_registry)
+                .with_execution(&mut background_workflows, None, None)
+                .with_task_id(Some(task_id)),
+                &mut EventFactory::new("child-read".to_string()),
+                &mut EventSink::new(Vec::new(), OutputFormat::Jsonl),
+                AgentConversationContext::borrowed(&mut conversation, None, false),
+                AgentToolPolicyContext::new(None, None),
+            )
+            .expect("child loop");
+        }
+        // The page itself is named, not a read some child passed on.
+        assert_eq!(
+            task_registry.get(&reader.id).unwrap().external_read,
+            Some(page.label().to_string())
+        );
+        assert_eq!(task_registry.get(&quiet.id).unwrap().external_read, None);
     }
 
     #[test]

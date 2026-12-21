@@ -72,6 +72,16 @@ pub fn mark(source: &ExternalSource, text: &str) -> String {
     mark_with_id(source, text, &id[..16])
 }
 
+/// `text` marked with an id drawn from a hash of the source and the text, for
+/// a notice that must read the same each time it is delivered. The text
+/// cannot hold a hash of itself, so it still cannot close the block.
+pub fn mark_repeatably(source: &ExternalSource, text: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let seed = format!("{}\n{text}", source.label());
+    let id = crate::hex::lower(&Sha256::digest(seed.as_bytes()));
+    mark_with_id(source, text, &id[..16])
+}
+
 fn mark_with_id(source: &ExternalSource, text: &str, id: &str) -> String {
     format!(
         "{OPEN}{id}\" source=\"{}\">\n{text}\n{CLOSE}{id}\">",
@@ -79,33 +89,52 @@ fn mark_with_id(source: &ExternalSource, text: &str, id: &str) -> String {
     )
 }
 
-/// What people and clients are shown of a result the model read: the text
-/// a marked result wraps, with Risso's own framing around it (an error
-/// prefix, a truncation or spill note) kept; any other text as it is.
+/// What people and clients are shown of text the model read: each marked
+/// block that starts a line (or follows an `ERROR: ` prefix) becomes the text
+/// it wraps. Risso's own framing around it (an error prefix, a truncation or
+/// spill note, a notice) is kept; any other text is left as it is.
 pub fn unmark(text: &str) -> std::borrow::Cow<'_, str> {
     use std::borrow::Cow;
     const ERROR: &str = "ERROR: ";
-    let start = match text.strip_prefix(ERROR) {
-        Some(rest) if rest.starts_with(OPEN) => ERROR.len(),
-        _ if text.starts_with(OPEN) => 0,
-        _ => return Cow::Borrowed(text),
-    };
-    let marked = &text[start..];
-    let Some((id, _)) = marked[OPEN.len()..].split_once('"') else {
-        return Cow::Borrowed(text);
-    };
-    let Some((_, body)) = marked.split_once('\n') else {
-        return Cow::Borrowed(text);
-    };
-    let close = format!("\n{CLOSE}{id}\">");
-    let Some(end) = body.rfind(close.as_str()) else {
-        return Cow::Borrowed(text);
-    };
-    let after = &body[end + close.len()..];
-    if id.is_empty() || !(after.is_empty() || after.starts_with('\n')) {
+    let mut shown = String::new();
+    let mut copied = 0;
+    let mut search = 0;
+    while let Some(found) = text[search..].find(OPEN) {
+        let start = search + found;
+        search = start + OPEN.len();
+        let starts_line = start == 0
+            || text[..start].ends_with('\n')
+            || (start == ERROR.len() && text.starts_with(ERROR));
+        let Some((body, length)) = starts_line.then(|| marked_block(&text[start..])).flatten()
+        else {
+            continue;
+        };
+        shown.push_str(&text[copied..start]);
+        shown.push_str(body);
+        copied = start + length;
+        search = copied;
+    }
+    if copied == 0 {
         return Cow::Borrowed(text);
     }
-    Cow::Owned(format!("{}{}{after}", &text[..start], &body[..end]))
+    shown.push_str(&text[copied..]);
+    Cow::Owned(shown)
+}
+
+/// The text a marked block at the start of `text` wraps, and the block's
+/// length in bytes.
+fn marked_block(text: &str) -> Option<(&str, usize)> {
+    let (id, _) = text.strip_prefix(OPEN)?.split_once('"')?;
+    if id.is_empty() || id.contains(char::is_whitespace) {
+        return None;
+    }
+    let (open, body) = text.split_once('\n')?;
+    if !open.ends_with("\">") {
+        return None;
+    }
+    let close = format!("\n{CLOSE}{id}\">");
+    let end = body.find(close.as_str())?;
+    Some((&body[..end], open.len() + 1 + end + close.len()))
 }
 
 #[cfg(test)]
@@ -185,7 +214,6 @@ mod tests {
             "<external-data id=\"abc\" source=\"x\">",
             "<external-data id=\"abc\" source=\"x\">\nbody\n</external-data id=\"abd\">",
             "<external-data id=\"\" source=\"x\">\nbody\n</external-data id=\"\">",
-            "<external-data id=\"abc\" source=\"x\">\nbody\n</external-data id=\"abc\">trailer",
             "NOTE: <external-data id=\"abc\" source=\"x\">\nbody\n</external-data id=\"abc\">",
         ] {
             assert_eq!(unmark(text), text);
@@ -209,6 +237,32 @@ mod tests {
         assert_eq!(
             unmark(&format!("{marked}\n\n[1200 bytes omitted]")),
             "Line one\nLine two\n\n[1200 bytes omitted]"
+        );
+        assert_eq!(
+            unmark(&format!("{marked}</notice>")),
+            "Line one\nLine two</notice>"
+        );
+    }
+
+    #[test]
+    fn a_repeatable_mark_reads_the_same_each_time_and_differs_with_the_text() {
+        let once = mark_repeatably(&page(), "Report");
+        assert_eq!(once, mark_repeatably(&page(), "Report"));
+        assert_ne!(once, mark_repeatably(&page(), "Report two"));
+        assert_ne!(once, mark(&page(), "Report"));
+        assert!(once.starts_with(OPEN), "{once}");
+        assert_eq!(unmark(&once), "Report");
+    }
+
+    #[test]
+    fn unmark_finds_marked_text_that_starts_a_line_inside_a_notice() {
+        let first = mark_with_id(&page(), "Report one", "4444444444444444");
+        let second = mark_with_id(&page(), "Report two", "5555555555555555");
+        assert_eq!(
+            unmark(&format!(
+                "<task-notification>Child agent a finished:\n{first}\nCheck it.\n{second}</task-notification>"
+            )),
+            "<task-notification>Child agent a finished:\nReport one\nCheck it.\nReport two</task-notification>"
         );
     }
 }

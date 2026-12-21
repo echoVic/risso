@@ -1156,10 +1156,16 @@ impl Conversation {
         self.external_reads.clear();
     }
 
+    /// This turn read content from `source`, outside a tool result of its
+    /// own: a child agent's report delivered as a notice, say.
+    pub fn note_external_read(&mut self, source: &crate::external_content::ExternalSource) {
+        self.external_reads.retain(|read| read != source);
+        self.external_reads.push(source.clone());
+    }
+
     pub fn add_tool_result_with_terminal(&mut self, result: &ToolResult, content: String) {
         if let Some(source) = &result.external {
-            self.external_reads.retain(|read| read != source);
-            self.external_reads.push(source.clone());
+            self.note_external_read(source);
         }
         let added_images = !result.images.is_empty();
         self.messages.push(Message::Tool {

@@ -4940,6 +4940,58 @@ fn task_read_output_serves_a_child_agent_result() {
 }
 
 #[test]
+fn a_child_result_read_through_a_task_tool_is_external_when_the_child_read_a_page() {
+    let registry = TaskRegistry::new("session-child-external".to_string());
+    let reader = registry.create_subagent("read the notes".to_string(), None);
+    let local = registry.create_subagent("count files".to_string(), None);
+    registry
+        .record_external_read(&reader.id, "web_fetch http://127.0.0.1/page")
+        .unwrap();
+    for task in [&reader, &local] {
+        registry
+            .complete(&task.id, "the report".to_string())
+            .unwrap();
+    }
+    let invocation = normal_invocation_with_registry(&registry);
+    let run = |name, arguments: serde_json::Value| {
+        let request = tool_types::ToolRequest {
+            id: "child".to_string(),
+            name,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some(arguments.to_string()),
+        };
+        crate::runtime_normal_tool::execute_runtime_normal_tool_for_test(&invocation, &request)
+            .external
+            .map(|source| source.label().to_owned())
+    };
+
+    assert_eq!(
+        run(
+            tool_types::ToolName::TaskReadOutput,
+            serde_json::json!({ "task_id": reader.id })
+        )
+        .as_deref(),
+        Some("task_read_output via web_fetch http://127.0.0.1/page")
+    );
+    assert_eq!(
+        run(
+            tool_types::ToolName::TaskWait,
+            serde_json::json!({ "task_ids": [local.id, reader.id], "wait_ms": 0 })
+        )
+        .as_deref(),
+        Some("task_wait via web_fetch http://127.0.0.1/page")
+    );
+    assert_eq!(
+        run(
+            tool_types::ToolName::TaskReadOutput,
+            serde_json::json!({ "task_id": local.id })
+        ),
+        None
+    );
+}
+
+#[test]
 fn task_read_output_pages_a_child_result_on_character_boundaries() {
     let registry = TaskRegistry::new("session-child-page".to_string());
     let task = registry.create_subagent("inspect large output".to_string(), None);

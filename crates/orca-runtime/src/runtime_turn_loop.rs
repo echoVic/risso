@@ -623,6 +623,9 @@ pub(crate) fn deliver_boundary_notices(
     let delivered_children = children.len() != 0;
     while let Some(child) = children.next() {
         let ack = crate::tasks::DeliveryAck::from(&child);
+        if let Some(source) = &child.external_source {
+            conversation.note_external_read(source);
+        }
         if let Err(error) = append(
             child.model_notification(),
             conversation,

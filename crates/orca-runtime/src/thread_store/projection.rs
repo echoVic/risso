@@ -36,9 +36,9 @@ pub(crate) fn is_surface_coordinator_record(record: &SessionRecord) -> bool {
 
 pub(crate) fn message_to_thread_json(message: &Message) -> Value {
     match message {
-        Message::System { content, .. } => {
-            persisted_message_thread_item(ProjectedPersistedMessageThreadItem::system(content))
-        }
+        Message::System { content, .. } => persisted_message_thread_item(
+            ProjectedPersistedMessageThreadItem::system(unmark(content)),
+        ),
         Message::User { content, .. } => {
             persisted_message_thread_item(ProjectedPersistedMessageThreadItem::user(content))
         }
@@ -65,9 +65,9 @@ pub(crate) fn message_to_thread_json(message: &Message) -> Value {
 
 pub(crate) fn stored_message_to_thread_json(message: &StoredMessage) -> Value {
     match message {
-        StoredMessage::System { content, .. } => {
-            persisted_message_thread_item(ProjectedPersistedMessageThreadItem::system(content))
-        }
+        StoredMessage::System { content, .. } => persisted_message_thread_item(
+            ProjectedPersistedMessageThreadItem::system(unmark(content)),
+        ),
         StoredMessage::User { content, .. } => {
             persisted_message_thread_item(ProjectedPersistedMessageThreadItem::user(content))
         }
@@ -304,6 +304,27 @@ mod tests {
             let shown = shown.expect("serialize projection");
             assert!(shown.contains("page text"), "{shown}");
             assert!(!shown.contains("external-data"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn thread_reads_show_a_childs_marked_report_without_the_marker() {
+        let source =
+            orca_core::external_content::ExternalSource::new("subagent", Some("via web_search"));
+        let notice = Message::system(format!(
+            "<task-notification>Child agent a finished:\n{}\nCheck it.</task-notification>",
+            orca_core::external_content::mark_repeatably(&source, "the report")
+        ));
+        let stored = StoredMessage::from(&notice);
+        for shown in [
+            message_to_thread_json(&notice),
+            stored_message_to_thread_json(&stored),
+        ] {
+            assert_eq!(
+                shown["content"],
+                "<task-notification>Child agent a finished:\nthe report\nCheck it.</task-notification>",
+                "{shown}"
+            );
         }
     }
 }
