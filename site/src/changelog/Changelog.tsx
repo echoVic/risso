@@ -78,6 +78,8 @@ const copy = {
       ],
     },
     summaries: {
+      "v0.6.5":
+        "When a turn offers tools and the model's whole reply is a tool call written as text, such as DeepSeek's DSML block, <tool_call>…</tool_call> or <bash>…</bash>, Risso asks once more for a real tool call. If the model writes it as text again, the turn fails with a malformed-response error, and risso exec exits with 1 and status failed instead of 0 and success. A reply with prose before, between or after the blocks is still an answer, and a retried reply is never shown.",
       "v0.6.4":
         "memory_read splits its query on spaces and finds an entry that matches any keyword, most matches first; a query with no keywords fails and asks for keywords. memory_write asks for the rule itself in an entry's one-line description, and the agent says in one sentence what it remembered or forgot. GitHub, GitLab, Slack, AWS, Google API, Hugging Face and npm tokens and JSON Web Tokens are masked wherever they appear, also inside Chinese text, and only the token is replaced. On /memory, Ctrl+D on a note the import skipped as a secret removes every copy of it from user.md or the project's memory.md after a confirmation that shows the file; a project's file is named memory.md of <project directory>. Automatic memory sees the entries and automatic memory that apply, up to 16 KiB, and skips facts already there. Safety rule 5 limits a cleanup to build output, caches and installed dependencies: anything else you did not name is asked about with ask_user_question where someone can answer, and otherwise kept and listed in the reply (#228). Each turn offers ask_user_question only if a client attached when it starts can answer it; a call that finds nobody to answer fails as a tool result and the turn goes on.",
       "v0.6.3":
@@ -755,6 +757,8 @@ const copy = {
       ],
     },
     summaries: {
+      "v0.6.5":
+        "一轮对话提供了工具，而模型的整段回复只是写成文字的工具调用（例如 DeepSeek 的 DSML 块、<tool_call>…</tool_call> 或 <bash>…</bash>）时，Risso 会再要一次真正的工具调用。模型第二次仍写成文字，这一轮就以 malformed response 失败，risso exec 退出码为 1、状态为 failed，不再是 0 和 success。调用块前后或中间有正文的回复仍算回答，被重试的回复不会显示出来。",
       "v0.6.4":
         "memory_read 按空格拆分查询，条目命中任一关键词就返回，命中多的排在前面；没有关键词的查询会失败，并提示给出关键词。memory_write 要求条目的一行描述直接写规则本身，agent 会用一句话说明记住或忘掉了什么。GitHub、GitLab、Slack、AWS、Google API、Hugging Face、npm 令牌和 JSON Web Token 出现在任何位置都会被遮盖，包括夹在中文里的，只替换令牌本身。在 /memory 上，对导入时因疑似密钥而跳过的笔记按 Ctrl+D，在显示文件路径的确认框里确认后，会从 user.md 或项目的 memory.md 里删掉它的所有副本；项目的旧文件显示为 memory.md of <项目目录>。自动记忆会看到适用的记忆条目和自动记忆，最多 16 KiB，已有的事实不再重复记录。安全规则 5 把清理限定在构建产物、缓存和已安装的依赖：你没点名的其他东西，能提问时先用 ask_user_question 问，不能提问时保留，并在回复里列出（#228）。每一轮开始时，只有连着的客户端里有能回答的，才提供 ask_user_question；没人能回答时，调用作为工具结果失败，这一轮继续。",
       "v0.6.3":
