@@ -347,7 +347,10 @@ fn memory_read_description_explains_keywords_separated_by_spaces() {
 #[test]
 fn history_search_is_a_read_only_tool_offered_with_memory() {
     let registry = tool_registry_with_memory(None, &[], false, Default::default(), true);
-    let spec = registry.get("history_search").expect("history_search").spec();
+    let spec = registry
+        .get("history_search")
+        .expect("history_search")
+        .spec();
     assert_eq!(spec.name, ToolName::HistorySearch);
     assert!(spec.capabilities.is_read_only());
     assert_eq!(spec.capabilities.action_kind(), ActionKind::Read);

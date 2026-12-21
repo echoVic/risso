@@ -132,7 +132,7 @@ where
     if !child_config.agent_memory
         && let Some(allowed) = request.allowed_tools.as_mut()
     {
-        allowed.retain(|tool| tool != "memory_read");
+        allowed.retain(|tool| tool != "memory_read" && tool != "history_search");
     }
     if request.headless_root && !matches!(request.subagent_type, SubagentType::Custom(_)) {
         request
@@ -280,6 +280,7 @@ mod tests {
                         let tools = setup.provider_config.tools_override.unwrap();
                         let offers = |name: &str| tools.iter().any(|tool| tool.name == name);
                         assert_eq!(offers("memory_read"), expect_read, "{case}");
+                        assert_eq!(offers("history_search"), expect_read, "{case}");
                         assert!(!offers("memory_write"), "{case}");
                         assert_eq!(
                             offers("workflow_list_tasks"),
@@ -293,6 +294,16 @@ mod tests {
                                 .unwrap()
                                 .iter()
                                 .any(|tool| tool == "memory_read"),
+                            expect_read,
+                            "{case}"
+                        );
+                        assert_eq!(
+                            request
+                                .allowed_tools
+                                .as_ref()
+                                .unwrap()
+                                .iter()
+                                .any(|tool| tool == "history_search"),
                             expect_read,
                             "{case}"
                         );

@@ -658,7 +658,9 @@ mod tests {
         // to 29,483 chars.
         // +500 (2026-12-18) for the concrete delete and overwrite rule
         // (#228); the measured prefix is 29,965 chars.
-        let limit = if cfg!(windows) { 30_700 } else { 30_000 };
+        // +90 (2026-12-22) for history_search in the tool lists of the six
+        // built-in roles; the measured prefix is 30,055 chars.
+        let limit = if cfg!(windows) { 30_790 } else { 30_090 };
         assert!(
             prefix <= limit,
             "system + tool prefix is {prefix} chars (limit {limit})"
