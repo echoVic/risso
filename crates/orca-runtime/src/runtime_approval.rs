@@ -473,15 +473,33 @@ mod tests {
         );
     }
 
+    /// Approving a parked card that showed the change confirms the
+    /// definition it showed (`confirm_parked_mcp_definition`), so the
+    /// resumed call is no longer to a changed tool and its preapproval runs
+    /// it without a second card. Only a definition that changed again after
+    /// the card was raised is still changed when the call resumes, and the
+    /// preapproval does not stand for confirming that one.
     #[test]
     fn a_background_preapproval_does_not_stand_for_confirming_a_changed_tool() {
-        let policy = ApprovalPolicy::new(ApprovalMode::FullAuto);
         let mut overlay = TurnPermissionOverlay::default();
         overlay.set_preapproved_tool_call_id(Some("mcp-1".to_string()));
+        assert_eq!(
+            decide(
+                &ApprovalPolicy::new(ApprovalMode::Suggest),
+                &mut overlay,
+                ActionKind::Write,
+                false
+            ),
+            ApprovalDecision::Allow,
+            "the card confirmed the definition it showed: no second card"
+        );
 
+        let policy = ApprovalPolicy::new(ApprovalMode::FullAuto);
+        overlay.set_preapproved_tool_call_id(Some("mcp-1".to_string()));
         assert_eq!(
             decide(&policy, &mut overlay, ActionKind::Read, true),
-            ApprovalDecision::Ask
+            ApprovalDecision::Ask,
+            "the definition changed after the card"
         );
         assert!(!overlay.consume_preapproved_tool_call_id("mcp-1"));
     }

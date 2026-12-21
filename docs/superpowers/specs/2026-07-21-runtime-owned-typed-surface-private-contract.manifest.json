@@ -5401,7 +5401,7 @@
       "current",
       [
         "crates/orca-tui/src/protocol.rs:1345",
-        "crates/orca-tui/src/surfaces/mcp.rs:730",
+        "crates/orca-tui/src/surfaces/mcp.rs:731",
         "crates/orca-tui/src/action_dispatcher.rs:852",
         "crates/orca-tui/src/mcp_server_actions.rs:230"
       ],
@@ -10778,7 +10778,7 @@
   },
   "artifact_bundle": {
     "private_contract_path": "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract.md",
-    "private_contract_sha256": "00f235f2f6c8373b1de1e55f668bf868fcc74aae2a02e134060bb3c7ff53fdc4",
+    "private_contract_sha256": "65f2375efca1949943452c39c6cc3eb2e37bf838bb2698439961c7f918f5fe1e",
     "parent_design_path": "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-contract-design.md",
     "parent_design_commit": "89979d6062246ec4a9b98032ee62cc6d45c1e3ba",
     "parent_design_blob": "bf80af4ce1fde3607af3fd75874abddfaf79b450",

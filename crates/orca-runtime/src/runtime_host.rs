@@ -9025,15 +9025,16 @@ fn reconcile_durable_provider_outcomes_on_start(
                     .expect("generated UUID is v7");
             let revision = surface::InteractionRevision::try_new(1).expect("one is valid");
             let route_epoch = surface::ResponseRouteEpoch::try_new(1).expect("one is valid");
+            let change = mcp_registry.definition_change(tool.name.as_str());
             let request = surface::SurfaceInteractionRequest::BackgroundApproval {
                 task: surface::SurfaceTaskFence {
                     task_id: task.task_id.clone(),
                     task_revision: next_task_revision,
                     background_owner: Some(background_fence.clone()),
                 },
-                mcp_definition_changed: mcp_registry
-                    .definition_change(tool.name.as_str())
-                    .is_some(),
+                mcp_definition_changed: change.is_some(),
+                mcp_definition_digest: change
+                    .and_then(|change| surface::NonEmptyText::try_new(change.digest).ok()),
                 tool,
                 authority,
             };

@@ -3075,6 +3075,9 @@ SurfaceInteractionRequest =
       tool: SurfaceToolRequest,
       authority: AuthorityFingerprint,
       mcp_definition_changed: bool, // as for ToolApproval; omitted when false
+      mcp_definition_digest: Option<NonEmptyText>, // with the flag, the changed
+                                  // definition when the call parked; omitted
+                                  // when absent
     }
 
 SurfaceMcpElicitationRequest =
@@ -3231,6 +3234,14 @@ holds (a session "always allow", or an approval mode that runs the call without
 asking) answers for them. The flag is omitted on the wire, in the durable
 continuation capsule and in the ledger when false, so a request without it keeps
 the bytes and digest it had before the flag existed.
+
+`mcp_definition_digest` on a `BackgroundApproval` names the changed definition
+as it stood when the call parked, the one the card stands for. When the person
+allows the card, runtime confirms that definition in its MCP registry, if the
+tool still has it, before the call resumes: the resumed call then runs without
+a second card. A definition that changed again after the call parked is not
+confirmed, and the resumed call asks again. The digest is omitted on the wire
+and in the ledger when absent.
 
 ```text
 SurfaceInteractionSafeProjection =

@@ -686,6 +686,11 @@ pub enum SurfaceInteractionRequest {
         /// As for `ToolApproval`: the parked call is to an MCP tool whose
         /// definition changed, so it waits for a person.
         mcp_definition_changed: bool,
+        /// With `mcp_definition_changed`, the digest of the changed
+        /// definition when the call parked: approving the card confirms
+        /// that definition, so the call resumes without asking again,
+        /// unless it changed since.
+        mcp_definition_digest: Option<NonEmptyText>,
     },
 }
 
@@ -2640,6 +2645,8 @@ enum CanonicalInteractionRequestV1<'a> {
         authority: CanonicalAuthorityFingerprintV1<'a>,
         #[serde(skip_serializing_if = "is_false")]
         mcp_definition_changed: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mcp_definition_digest: &'a Option<NonEmptyText>,
     },
 }
 
@@ -2699,11 +2706,13 @@ fn canonical_interaction_request_v1(
             tool,
             authority,
             mcp_definition_changed,
+            mcp_definition_digest,
         } => CanonicalInteractionRequestV1::BackgroundApproval {
             task: canonical_task_fence_v1(task),
             tool,
             authority: canonical_authority_fingerprint_v1(authority),
             mcp_definition_changed: *mcp_definition_changed,
+            mcp_definition_digest,
         },
     }
 }

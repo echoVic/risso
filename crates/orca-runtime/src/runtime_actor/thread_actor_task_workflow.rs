@@ -714,20 +714,22 @@ impl ThreadActor {
                     .expect("generated UUID is v7");
             let revision = surface::InteractionRevision::try_new(1).expect("one is valid");
             let route_epoch = surface::ResponseRouteEpoch::try_new(1).expect("one is valid");
+            // Asked of the registry when the call parks: a parked call to a
+            // changed tool waits for a person, whatever the surface's MCP
+            // catalog knows of the change yet.
+            let change = self
+                .handle
+                .mcp_registry
+                .definition_change(tool.name.as_str());
             let request = surface::SurfaceInteractionRequest::BackgroundApproval {
                 task: surface::SurfaceTaskFence {
                     task_id: typed.task_id.clone(),
                     task_revision: next_task_revision,
                     background_owner: Some(typed.fence.clone()),
                 },
-                // Asked of the registry when the call parks: a parked call
-                // to a changed tool waits for a person, whatever the
-                // surface's MCP catalog knows of the change yet.
-                mcp_definition_changed: self
-                    .handle
-                    .mcp_registry
-                    .definition_change(tool.name.as_str())
-                    .is_some(),
+                mcp_definition_changed: change.is_some(),
+                mcp_definition_digest: change
+                    .and_then(|change| surface::NonEmptyText::try_new(change.digest).ok()),
                 tool,
                 authority,
             };
