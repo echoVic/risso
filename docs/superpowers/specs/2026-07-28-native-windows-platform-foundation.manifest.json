@@ -607,7 +607,7 @@
       "mcp-client-unix-fixtures",
       "crates/orca-mcp/src/registry/tests.rs",
       "unix_std_api",
-      5,
+      6,
       "process-ownership-plan"
     ],
     [
@@ -839,6 +839,13 @@
       "crates/orca-tools/src/registry_tests.rs",
       "unix_std_api",
       3,
+      "windows-test-portability"
+    ],
+    [
+      "mcp-tool-definitions-test-unix-fixture",
+      "crates/orca-core/src/config/mcp_tool_definitions.rs",
+      "unix_std_api",
+      1,
       "windows-test-portability"
     ],
     [

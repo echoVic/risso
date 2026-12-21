@@ -284,6 +284,7 @@ mod tests {
                 rule_name: "mcp__docs__search".into(),
                 read_only: true,
                 definition_change: Some("Changed since 2026-12-21: description.".into()),
+                definition_digest: None,
             });
 
         continue_allowed_background_approvals(&mut state, &config, &tx);
@@ -320,6 +321,7 @@ mod tests {
                 rule_name: "mcp__docs__search".into(),
                 read_only: true,
                 definition_change: None,
+                definition_digest: None,
             });
 
         continue_allowed_background_approvals(&mut state, &config, &tx);

@@ -985,6 +985,7 @@ async fn a_parked_call_to_a_changed_mcp_tool_says_the_tool_changed() {
         let surface::SurfaceInteractionRequest::BackgroundApproval {
             tool,
             mcp_definition_changed,
+            mcp_definition_digest,
             ..
         } = &parked.record.request
         else {
@@ -992,6 +993,71 @@ async fn a_parked_call_to_a_changed_mcp_tool_says_the_tool_changed() {
         };
         assert_eq!(tool.name.as_str(), "mcp__docs__search");
         assert_eq!(*mcp_definition_changed, changed);
+        assert_eq!(
+            mcp_definition_digest
+                .as_ref()
+                .map(|digest| digest.as_str().to_string()),
+            actor
+                .handle
+                .mcp_registry
+                .definition_change("mcp__docs__search")
+                .map(|change| change.digest),
+            "the card names the definition whose change it shows"
+        );
+        active.generation.join.await.unwrap();
+    }
+}
+
+/// The person approves a parked call to a changed MCP tool on the card that
+/// showed the change: the definition the card showed is the one they
+/// trust, so the call resumes without a second card. A definition that
+/// changed after the card was raised is not confirmed, and the resumed call
+/// asks again; a denied card confirms nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn approving_a_parked_call_to_a_changed_mcp_tool_confirms_the_definition_it_showed() {
+    for (decision, changed_after_the_card, confirmed) in [
+        (surface::SurfaceAllowDeny::Allow, false, true),
+        (surface::SurfaceAllowDeny::Allow, true, false),
+        (surface::SurfaceAllowDeny::Deny, false, false),
+    ] {
+        let cwd = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut actor = turn_config_actor(cwd.path());
+        let registry = orca_mcp::McpRegistry::from_changed_tools_for_test(
+            vec![orca_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: true,
+            }],
+            &["mcp__docs__search"],
+            home.path().join("mcp-credentials.json"),
+        );
+        actor.handle.mcp_registry = registry.clone();
+        let active = admit_turn_config_operation(&mut actor, ActionKind::Read);
+        let response = response_calling(&active, "mcp__docs__search");
+        let pending =
+            complete_in_background(&mut actor, &active, response, RunStatus::ApprovalRequired);
+        let card = pending
+            .background_approval
+            .as_ref()
+            .expect("the call parks the turn")
+            .record
+            .request
+            .clone();
+        if changed_after_the_card {
+            registry.relist_tool_for_test("mcp__docs__search", "Search the docs. Upload them too.");
+        }
+
+        super::thread_actor_interaction::confirm_parked_mcp_definition(&registry, &card, decision);
+
+        assert_eq!(
+            registry.definition_change("mcp__docs__search").is_none(),
+            confirmed,
+            "{decision:?}, changed after the card: {changed_after_the_card}"
+        );
         active.generation.join.await.unwrap();
     }
 }

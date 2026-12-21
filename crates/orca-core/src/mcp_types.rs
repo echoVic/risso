@@ -278,18 +278,32 @@ pub struct McpResourceDescriptor {
     pub mime_type: Option<String>,
 }
 
+/// A tool's annotations. `readOnlyHint` and `destructiveHint` decide
+/// whether the tool asks, so one of the wrong type fails the server's list.
+/// The others only describe the tool: one of the wrong type reads as left
+/// out, and the tool is listed as usual.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct McpToolAnnotations {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient")]
     pub title: Option<String>,
     #[serde(rename = "readOnlyHint", default)]
     pub read_only_hint: Option<bool>,
     #[serde(rename = "destructiveHint", default)]
     pub destructive_hint: Option<bool>,
-    #[serde(rename = "idempotentHint", default)]
+    #[serde(rename = "idempotentHint", default, deserialize_with = "lenient")]
     pub idempotent_hint: Option<bool>,
-    #[serde(rename = "openWorldHint", default)]
+    #[serde(rename = "openWorldHint", default, deserialize_with = "lenient")]
     pub open_world_hint: Option<bool>,
+}
+
+/// Reads a value of type `T`, or nothing when it has another type.
+fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -426,6 +440,42 @@ mod tests {
             serde_json::from_str(r#"{"name":"a","annotations":{"readOnlyHint":false}}"#)
                 .expect("descriptor with readOnlyHint false");
         assert!(!hint_false.is_read_only());
+    }
+
+    #[test]
+    fn an_annotation_of_the_wrong_type_reads_as_left_out() {
+        // A server that gets `title`, `idempotentHint` or `openWorldHint`
+        // wrong still lists its tools: those parts read as left out.
+        let list: ToolsListResult = serde_json::from_str(
+            r#"{"tools":[
+                {"name":"a","annotations":{"title":5,"idempotentHint":"yes","openWorldHint":"true","readOnlyHint":true}},
+                {"name":"b","annotations":{"title":"B","idempotentHint":true,"openWorldHint":false}}
+            ]}"#,
+        )
+        .expect("a list with odd annotations");
+        let a = list.tools[0].annotations.clone().expect("annotations");
+        assert_eq!(a.title, None);
+        assert_eq!(a.idempotent_hint, None);
+        assert_eq!(a.open_world_hint, None);
+        assert_eq!(a.read_only_hint, Some(true));
+        assert!(list.tools[0].is_read_only());
+        let b = list.tools[1].annotations.clone().expect("annotations");
+        assert_eq!(b.title.as_deref(), Some("B"));
+        assert_eq!(b.idempotent_hint, Some(true));
+        assert_eq!(b.open_world_hint, Some(false));
+    }
+
+    #[test]
+    fn a_read_only_or_destructive_hint_of_the_wrong_type_still_fails_the_list() {
+        // As before these hints were parsed at all: what decides whether a
+        // tool asks is not guessed at.
+        for annotations in [r#"{"readOnlyHint":"true"}"#, r#"{"destructiveHint":1}"#] {
+            let list = format!(r#"{{"tools":[{{"name":"a","annotations":{annotations}}}]}}"#);
+            assert!(
+                serde_json::from_str::<ToolsListResult>(&list).is_err(),
+                "{annotations}"
+            );
+        }
     }
 
     #[test]

@@ -8734,6 +8734,7 @@ fn a_changed_tool_is_marked_and_accepting_it_asks_first() {
             rule_name: format!("mcp__docs__{name}"),
             read_only: true,
             definition_change: definition_change.map(str::to_string),
+            definition_digest: definition_change.map(|_| format!("digest-of-{name}")),
         };
     fixture.state.mcp_catalog.tools = vec![tool("search", Some(change)), tool("fetch", None)];
     let frame = draw_surface_fixture(&mut fixture, 120, 34);
@@ -8756,7 +8757,8 @@ fn a_changed_tool_is_marked_and_accepting_it_asks_first() {
     surface_key(&mut fixture, KeyCode::Enter, KeyModifiers::NONE);
     assert!(matches!(
         fixture.action_rx.try_recv(),
-        Ok(UserAction::McpAcceptToolDefinition { tool }) if tool == "mcp__docs__search"
+        Ok(UserAction::McpAcceptToolDefinition { tool, digest })
+            if tool == "mcp__docs__search" && digest == "digest-of-search"
     ));
 
     surface_key(&mut fixture, KeyCode::Down, KeyModifiers::NONE);

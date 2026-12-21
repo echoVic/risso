@@ -13,8 +13,9 @@ pub mod transport;
 pub use auth::{MCP_AUTH_REQUIRED, McpAuthKind, is_auth_required, model_auth_error};
 pub use client::McpRequestError;
 pub use registry::{
-    McpChangeSubscription, McpLoadedTools, McpPromptExpansion, McpRegistry, McpRegistrySnapshot,
-    McpServerState, McpServerStatus, canonical_server_name, initialize_registry,
+    McpChangeSubscription, McpDefinitionConfirmation, McpLoadedTools, McpPromptExpansion,
+    McpRegistry, McpRegistrySnapshot, McpServerState, McpServerStatus, canonical_server_name,
+    initialize_registry,
 };
 pub use transport::{
     McpElicitationHandler, McpElicitationMode, McpElicitationRequest, McpElicitationResponse,

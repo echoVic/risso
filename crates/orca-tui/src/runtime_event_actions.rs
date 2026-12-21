@@ -1773,6 +1773,7 @@ mod tests {
             rule_name: "mcp__docs__search".into(),
             read_only: true,
             definition_change: None,
+            definition_digest: None,
         }];
         assert!(
             state.approval_is_allowlisted("mcp__docs__search", None),

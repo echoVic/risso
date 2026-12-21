@@ -3,6 +3,28 @@ use super::*;
 
 const DETACHED_PERMISSION_DRAIN_LIMIT: usize = 32;
 
+/// The person answered `decision` on the parked card `request`. A card for
+/// a call to an MCP tool whose definition changed names the definition it
+/// showed; approving it confirms that definition, so the call resumes
+/// without asking again. A definition that changed after the card was
+/// raised is not confirmed, and the resumed call asks again.
+pub(super) fn confirm_parked_mcp_definition(
+    registry: &orca_mcp::McpRegistry,
+    request: &surface::SurfaceInteractionRequest,
+    decision: surface::SurfaceAllowDeny,
+) {
+    if let surface::SurfaceInteractionRequest::BackgroundApproval {
+        tool,
+        mcp_definition_changed: true,
+        mcp_definition_digest: Some(digest),
+        ..
+    } = request
+        && decision == surface::SurfaceAllowDeny::Allow
+    {
+        let _ = registry.confirm_shown_definition(tool.name.as_str(), digest.as_str());
+    }
+}
+
 enum DetachedPermissionAdmissionError {
     Deferred(String),
     Denied(String),
@@ -3007,6 +3029,7 @@ impl ThreadActor {
             surface::SurfaceClientInteractionAnswer::BackgroundApproval { decision },
         ) = (&record.request, winner_answer)
         {
+            confirm_parked_mcp_definition(&self.handle.mcp_registry, &record.request, *decision);
             let mut pending = PendingBackgroundApprovalResolution {
                 fence: record.fence.clone(),
                 task: task.clone(),

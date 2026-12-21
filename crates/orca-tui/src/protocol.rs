@@ -1344,9 +1344,11 @@ pub enum UserAction {
     },
     /// `a` in `/mcp`'s tools tab, confirmed: trust the new definition of
     /// the MCP tool named `tool` (`mcp__<server>__<tool>`), which changed
-    /// since the person last confirmed it.
+    /// since the person last confirmed it. `digest` names the definition
+    /// they were shown; one that changed again since is not trusted.
     McpAcceptToolDefinition {
         tool: String,
+        digest: String,
     },
     /// `/mcp__{server}__{prompt} args…` in the conversation `attachment`:
     /// have the MCP server the catalog names `server` expand its prompt

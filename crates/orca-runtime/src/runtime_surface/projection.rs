@@ -2125,6 +2125,11 @@ pub struct SurfaceMcpTool {
     /// they have not confirmed the new one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition_change: Option<DisplayText>,
+    /// Which definition `definition_change` describes: confirming the
+    /// change names it, so that a definition that changed again since the
+    /// person was shown it is not confirmed in its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_digest: Option<NonEmptyText>,
 }
 
 /// A prompt an MCP server offers, which a client can have the thread expand

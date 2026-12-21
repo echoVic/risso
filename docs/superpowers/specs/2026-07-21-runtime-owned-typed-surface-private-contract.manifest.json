@@ -5400,21 +5400,21 @@
       "McpAcceptToolDefinition",
       "current",
       [
-        "crates/orca-tui/src/protocol.rs:1343",
-        "crates/orca-tui/src/surfaces/mcp.rs:724",
+        "crates/orca-tui/src/protocol.rs:1345",
+        "crates/orca-tui/src/surfaces/mcp.rs:731",
         "crates/orca-tui/src/action_dispatcher.rs:852",
-        "crates/orca-tui/src/mcp_server_actions.rs:228"
+        "crates/orca-tui/src/mcp_server_actions.rs:230"
       ],
       "host_store_and_thread_mutation",
-      "UserAction::McpAcceptToolDefinition{tool}",
-      "McpRegistry::confirm_definition(tool) on the conversation's MCP registry, or on the MCP servers that started with the TUI before it, on a worker thread: it records the tool's definition in mcp-tool-definitions.json and wakes the MCP catalog",
-      "orca_mcp::McpRegistry::confirm_definition(tool)",
+      "UserAction::McpAcceptToolDefinition{tool,digest}",
+      "McpRegistry::confirm_shown_definition(tool, digest) on the conversation's MCP registry, or on the MCP servers that started with the TUI before it, on a worker thread: when the tool's definition is still the one /mcp showed (digest, the catalog's definition_digest), it records it in mcp-tool-definitions.json and wakes the MCP catalog; a definition that changed again since is not recorded",
+      "orca_mcp::McpRegistry::confirm_shown_definition(tool, digest)",
       [
         "ManageThreadSettings"
       ],
       [],
-      "Result<(), String>",
-      "TuiEvent::Notice says how it went; the /mcp list loses the tool's mark with the next projection's MCP catalog",
+      "Result<McpDefinitionConfirmation, String>",
+      "TuiEvent::Notice says how it went, or that the definition changed again; the /mcp list loses the tool's mark with the next projection's MCP catalog, or keeps it with the newer change",
       "none"
     ],
     [
@@ -10778,7 +10778,7 @@
   },
   "artifact_bundle": {
     "private_contract_path": "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract.md",
-    "private_contract_sha256": "9a323e737a0ad66cbb163db25d45895d1aa5f22385f41ba81ed1d5b7aa243b0c",
+    "private_contract_sha256": "65f2375efca1949943452c39c6cc3eb2e37bf838bb2698439961c7f918f5fe1e",
     "parent_design_path": "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-contract-design.md",
     "parent_design_commit": "89979d6062246ec4a9b98032ee62cc6d45c1e3ba",
     "parent_design_blob": "bf80af4ce1fde3607af3fd75874abddfaf79b450",

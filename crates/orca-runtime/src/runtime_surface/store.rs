@@ -1297,6 +1297,8 @@ enum StoredInteractionRequestV1 {
         authority: StoredAuthorityFingerprintV1,
         #[serde(default, skip_serializing_if = "super::interaction::is_false")]
         mcp_definition_changed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_definition_digest: Option<NonEmptyText>,
     },
 }
 
@@ -1357,11 +1359,13 @@ impl StoredInteractionRequestV1 {
                 tool,
                 authority,
                 mcp_definition_changed,
+                mcp_definition_digest,
             } => Self::BackgroundApproval {
                 task: StoredTaskFenceV1::from_live(task)?,
                 tool: tool.clone(),
                 authority: StoredAuthorityFingerprintV1::from_live(authority),
                 mcp_definition_changed: *mcp_definition_changed,
+                mcp_definition_digest: mcp_definition_digest.clone(),
             },
         })
     }
@@ -1420,11 +1424,13 @@ impl StoredInteractionRequestV1 {
                 tool,
                 authority,
                 mcp_definition_changed,
+                mcp_definition_digest,
             } => SurfaceInteractionRequest::BackgroundApproval {
                 task: task.into_live(),
                 tool,
                 authority: authority.into_live(),
                 mcp_definition_changed,
+                mcp_definition_digest,
             },
         }
     }
@@ -5266,6 +5272,51 @@ mod interaction_request_tests {
                     .get("mcp_definition_changed")
                     .is_some(),
                 changed
+            );
+            let read: StoredInteractionRequestV1 = serde_json::from_value(stored).unwrap();
+            assert!(read.into_live() == request);
+        }
+    }
+
+    /// A parked card names the changed definition it showed, so that its
+    /// approval confirms that one after a restart too; a card without one
+    /// is recorded as before.
+    #[test]
+    fn a_recorded_background_approval_keeps_the_definition_it_showed() {
+        let SurfaceInteractionRequest::ToolApproval {
+            tool, authority, ..
+        } = crate::runtime_host::test_support::computer_approval_view("fixture").request
+        else {
+            unreachable!("the fixture is a tool approval");
+        };
+        let parked = |digest: Option<&str>| SurfaceInteractionRequest::BackgroundApproval {
+            task: SurfaceTaskFence {
+                task_id: crate::runtime_surface::SurfaceTaskId::try_new("task-1").unwrap(),
+                task_revision: crate::runtime_surface::TaskRevision::try_new(1).unwrap(),
+                background_owner: None,
+            },
+            tool: tool.clone(),
+            authority: authority.clone(),
+            mcp_definition_changed: digest.is_some(),
+            mcp_definition_digest: digest.map(|digest| NonEmptyText::try_new(digest).unwrap()),
+        };
+        for request in [parked(None), parked(Some("digest-of-the-change"))] {
+            let stored =
+                serde_json::to_value(StoredInteractionRequestV1::from_live(&request).unwrap())
+                    .unwrap();
+            let SurfaceInteractionRequest::BackgroundApproval {
+                mcp_definition_digest,
+                ..
+            } = &request
+            else {
+                unreachable!("a parked card");
+            };
+            assert_eq!(
+                stored["BackgroundApproval"].get("mcp_definition_digest"),
+                mcp_definition_digest
+                    .as_ref()
+                    .map(|digest| serde_json::json!(digest.as_str()))
+                    .as_ref()
             );
             let read: StoredInteractionRequestV1 = serde_json::from_value(stored).unwrap();
             assert!(read.into_live() == request);

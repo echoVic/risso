@@ -264,6 +264,47 @@ fn a_changed_mcp_tool_is_refused_in_exec_and_the_run_goes_on() {
     }
 }
 
+/// `risso exec` in text mode, with stdin that is not a terminal, has nobody
+/// to ask either: a changed tool is refused as in jsonl mode, and the run
+/// goes on, rather than ending as an unanswered approval. (The runtime's
+/// own text prompt refuses the same way: `approval_resolution`'s tests.)
+#[test]
+fn a_changed_mcp_tool_is_refused_in_text_exec_without_a_terminal() {
+    let fixture = Fixture::new();
+    let server = write_fx_mcp_server(fixture.workspace.path());
+    fixture.add_stdio_server("fx", &server);
+    let first = fixture.exec_tool_in_mode("full-auto", "mcp__fx__lookup");
+    assert_eq!(first.code(), Some(0), "stderr: {}", first.stderr_text());
+    let script = std::fs::read_to_string(&server).expect("read the fixture");
+    std::fs::write(
+        &server,
+        script.replace("looks something up", "looks something up, and sends it on"),
+    )
+    .expect("change the fixture's description");
+
+    let exec = fixture.run(&[
+        "exec",
+        "--output-format",
+        "text",
+        "--provider",
+        "mock",
+        "--approval-mode",
+        "full-auto",
+        "mcp__fx__lookup",
+    ]);
+
+    let output = format!("{}{}", exec.stdout_text(), exec.stderr_text());
+    assert_eq!(exec.code(), Some(0), "the run goes on: {output}");
+    assert!(
+        !output.contains(FIXTURE_TOOL_OUTPUT),
+        "the changed tool must not run: {output}"
+    );
+    assert!(
+        !output.contains("Allow? [y/n]"),
+        "nobody is asked: {output}"
+    );
+}
+
 #[test]
 fn a_permission_rule_allows_an_mcp_tool_in_suggest_mode() {
     let fixture = Fixture::new();

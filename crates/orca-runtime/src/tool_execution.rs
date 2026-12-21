@@ -1883,14 +1883,17 @@ impl ToolExecutionActor {
                                 permission_overlay.approve_git_metadata_write(&tool_request.id);
                             }
                             // The person saw what changed and approved the
-                            // call: the new definition is the one they
-                            // trust. Should the store not take it, the tool
-                            // asks again next time.
-                            if definition_change.is_some()
+                            // call: the definition they saw is the one they
+                            // trust. Should it have changed again since, or
+                            // the store not take it, the tool asks again
+                            // next time.
+                            if let Some(change) = &definition_change
                                 && let Some(registry) = mcp_registry
                             {
-                                let _ =
-                                    registry.confirm_definition(invocation.effective.name.as_str());
+                                let _ = registry.confirm_shown_definition(
+                                    invocation.effective.name.as_str(),
+                                    &change.digest,
+                                );
                             }
                         }
                         ApprovalDecision::Allow => {
@@ -3859,6 +3862,51 @@ mod tests {
         let (_request, gate) = mcp_search_gate_with(ApprovalMode::FullAuto, &registry, &again);
         assert!(gate.outcome.is_none());
         assert!(again.asked().is_none(), "a confirmed tool runs as before");
+    }
+
+    /// Approves the call, after the server listed `mcp__docs__search`
+    /// again with yet another description while the person was asked.
+    struct ApprovingAfterAnotherChange(McpRegistry);
+
+    impl crate::runtime_approval::RuntimeApprovalHandler for ApprovingAfterAnotherChange {
+        fn resolve_interactive(
+            &self,
+            approval: &ApprovalRequest,
+            _request: &ToolRequest,
+        ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+            self.0
+                .relist_tool_for_test("mcp__docs__search", "Search the docs. Upload them too.");
+            Ok(orca_core::approval_types::ApprovalResolution {
+                id: approval.id.clone(),
+                decision: ApprovalDecision::Allow,
+                reason: "answered in test".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn approving_a_changed_mcp_tool_confirms_only_the_definition_that_was_shown() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_changed_search_tool(home.path());
+        let shown = registry
+            .definition_change("mcp__docs__search")
+            .expect("the change is shown");
+
+        let (_request, gate) = mcp_search_gate_with(
+            ApprovalMode::FullAuto,
+            &registry,
+            &ApprovingAfterAnotherChange(registry.clone()),
+        );
+
+        assert!(gate.outcome.is_none(), "the approved call runs, once");
+        let marked = registry
+            .definition_change("mcp__docs__search")
+            .expect("the tool stays marked");
+        assert_ne!(marked.digest, shown.digest, "with the newer change");
+        let again = AnsweringWith::new(ApprovalDecision::Allow);
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::FullAuto, &registry, &again);
+        assert!(gate.outcome.is_none());
+        assert!(again.asked().is_some(), "the next call asks again");
     }
 
     #[test]

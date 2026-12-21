@@ -92,6 +92,9 @@ pub(crate) struct McpToolView {
     /// confirmed it, such as `Changed since 2026-12-21: description.`,
     /// while it is not confirmed.
     pub(crate) definition_change: Option<String>,
+    /// Which definition `definition_change` describes, so that accepting
+    /// it accepts that one only.
+    pub(crate) definition_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -132,6 +135,10 @@ impl McpCatalogView {
                         .definition_change
                         .as_ref()
                         .map(|change| change.as_str().to_string()),
+                    definition_digest: tool
+                        .definition_digest
+                        .as_ref()
+                        .map(|digest| digest.as_str().to_string()),
                 })
                 .collect(),
             prompts: catalog
@@ -3846,6 +3853,7 @@ mod tests {
             },
             read_only,
             definition_change: None,
+            definition_digest: None,
         };
         let listed = |name: &str, status| SurfaceMcpServer {
             name: text(name),
@@ -3872,6 +3880,7 @@ mod tests {
         snapshot.mcp_catalog.tools = vec![
             SurfaceMcpTool {
                 definition_change: Some(DisplayText::new("Changed since 2026-12-21: description.")),
+                definition_digest: Some(text("digest-of-the-change")),
                 ..tool("docs", "search", true)
             },
             tool("docs", "write_page", false),
@@ -3937,6 +3946,7 @@ mod tests {
                         definition_change: Some(
                             "Changed since 2026-12-21: description.".to_string()
                         ),
+                        definition_digest: Some("digest-of-the-change".to_string()),
                     },
                     McpToolView {
                         server: "docs".to_string(),
@@ -3944,6 +3954,7 @@ mod tests {
                         rule_name: "mcp__docs__write_page".to_string(),
                         read_only: false,
                         definition_change: None,
+                        definition_digest: None,
                     },
                 ],
                 prompts: vec![McpPromptView {
