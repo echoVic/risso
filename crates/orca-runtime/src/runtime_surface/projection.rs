@@ -2120,6 +2120,11 @@ pub struct SurfaceMcpTool {
     /// The server declared the tool read-only and not destructive.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// What changed in the tool's definition since the person last
+    /// confirmed it, such as `Changed since 2026-12-21: description.`, while
+    /// they have not confirmed the new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_change: Option<DisplayText>,
 }
 
 /// A prompt an MCP server offers, which a client can have the thread expand

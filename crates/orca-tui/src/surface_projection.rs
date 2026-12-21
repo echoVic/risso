@@ -3832,6 +3832,7 @@ mod tests {
                 description: None,
             },
             read_only,
+            definition_change: None,
         };
         let listed = |name: &str, status| SurfaceMcpServer {
             name: text(name),
