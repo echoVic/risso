@@ -5,6 +5,7 @@ mod risso;
 #[path = "../support/scripted_model.rs"]
 mod scripted_model;
 
+mod case_lists;
 mod harness;
 mod model;
 mod turn;
