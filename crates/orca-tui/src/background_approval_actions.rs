@@ -4,6 +4,7 @@ use crossbeam_channel as mpsc;
 use orca_approval::ApprovalPolicy;
 use orca_core::approval_types::{ApprovalDecision, ApprovalRequest};
 use orca_core::config::RunConfig;
+use orca_core::task_types::PendingToolCallSummary;
 
 use crate::protocol::UserAction;
 use crate::transcript_state::ChatMessage;
@@ -15,8 +16,8 @@ use crate::types::{AppState, AppStatus};
 /// policy would have run in the foreground without asking (the approval
 /// mode, the configured permission rules, or a tool allowed for this
 /// session) resume by themselves once no turn runs here; the rest wait for
-/// the user, as before. An irreversible shell command waits too, unless a
-/// permission rule or a tool allowed for this session covers it.
+/// the user, as before. Some calls wait although the policy would run them
+/// ([`parked_call_needs_person`]).
 pub(crate) fn continue_allowed_background_approvals(
     state: &mut AppState,
     config: &RunConfig,
@@ -46,18 +47,9 @@ pub(crate) fn continue_allowed_background_approvals(
             let allowed = policy
                 .resolve_for_tool(&request, &call.name, target)
                 .decision
-                == ApprovalDecision::Allow;
-            // Only the mode would run an irreversible command: it waits for
-            // the user, as it would ask in the foreground.
-            let needs_person = allowed
-                && policy.requires_irreversible_confirmation(&call.name, target)
-                && orca_runtime::background_shell_call_needs_person(
-                    config,
-                    Path::new(&state.workspace_path),
-                    &call.name,
-                    &call.arguments,
-                );
-            (allowed && !needs_person) || state.approval_is_allowlisted(&call.name, target)
+                == ApprovalDecision::Allow
+                || state.approval_is_allowlisted(&call.name, target);
+            allowed && !parked_call_needs_person(state, config, &policy, call)
         })
         .map(|call| (call.id.clone(), call.name.clone(), call.target.clone()))
         .collect::<Vec<_>>();
@@ -75,6 +67,33 @@ pub(crate) fn continue_allowed_background_approvals(
         });
         let _ = action_tx.send(UserAction::ResolveBackgroundApproval { id, approved: true });
     }
+}
+
+/// Whether a parked call the policy would run still waits for the user:
+/// - a call to an MCP tool whose definition changed, whatever the mode,
+///   rules or tools allowed for this session say. The runtime says so when
+///   it parks the call; the MCP catalog may hear of the change only later;
+/// - an irreversible shell command only the mode would run, as it would ask
+///   in the foreground. A permission rule or a tool allowed for this session
+///   still covers it.
+fn parked_call_needs_person(
+    state: &AppState,
+    config: &RunConfig,
+    policy: &ApprovalPolicy,
+    call: &PendingToolCallSummary,
+) -> bool {
+    if call.mcp_definition_changed || state.mcp_definition_changed(&call.name) {
+        return true;
+    }
+    let target = call.target.as_deref();
+    !state.approval_is_allowlisted(&call.name, target)
+        && policy.requires_irreversible_confirmation(&call.name, target)
+        && orca_runtime::background_shell_call_needs_person(
+            config,
+            Path::new(&state.workspace_path),
+            &call.name,
+            &call.arguments,
+        )
 }
 
 #[cfg(test)]
@@ -111,6 +130,7 @@ mod tests {
                 action,
                 target: Some("README.md".to_string()),
                 arguments: "{}".to_string(),
+                mcp_definition_changed: false,
             }),
             name: None,
             workflow_run_id: None,
@@ -246,6 +266,67 @@ mod tests {
             resumed(ApprovalMode::FullAuto, call, AppStatus::Idle, &config),
             [("deploy-call".to_string(), true)]
         );
+    }
+
+    #[test]
+    fn a_parked_call_to_a_changed_mcp_tool_waits_for_the_user() {
+        let config = crate::test_support::test_run_config();
+        let (tx, rx) = mpsc::unbounded();
+        let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), "/tmp".into());
+        state.approval_mode = ApprovalMode::FullAuto;
+        state.status = AppStatus::Idle;
+        state.replace_workflow_tasks_for_test(vec![parked(ActionKind::Read, "mcp__docs__search")]);
+        state
+            .mcp_catalog
+            .tools
+            .push(crate::surface_projection::McpToolView {
+                server: "docs".into(),
+                name: "search".into(),
+                rule_name: "mcp__docs__search".into(),
+                read_only: true,
+                definition_change: Some("Changed since 2026-12-21: description.".into()),
+            });
+
+        continue_allowed_background_approvals(&mut state, &config, &tx);
+
+        assert!(rx.try_iter().next().is_none());
+        assert!(system_lines(&state).is_empty());
+    }
+
+    /// The runtime parked the call saying the tool changed, while the TUI's
+    /// MCP catalog still shows the tool unchanged and a session "always
+    /// allow" covers it: the call waits for the person all the same.
+    #[test]
+    fn a_parked_call_flagged_as_changed_waits_before_the_catalog_knows() {
+        let config = crate::test_support::test_run_config();
+        let (tx, rx) = mpsc::unbounded();
+        let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), "/tmp".into());
+        state.approval_mode = ApprovalMode::FullAuto;
+        state.status = AppStatus::Idle;
+        let mut task = parked(ActionKind::Read, "mcp__docs__search");
+        task.pending_tool_call
+            .as_mut()
+            .expect("a parked call")
+            .mcp_definition_changed = true;
+        state.replace_workflow_tasks_for_test(vec![task]);
+        state
+            .approval_allowlist
+            .insert(AppState::approval_key_tool("mcp__docs__search"));
+        state
+            .mcp_catalog
+            .tools
+            .push(crate::surface_projection::McpToolView {
+                server: "docs".into(),
+                name: "search".into(),
+                rule_name: "mcp__docs__search".into(),
+                read_only: true,
+                definition_change: None,
+            });
+
+        continue_allowed_background_approvals(&mut state, &config, &tx);
+
+        assert!(rx.try_iter().next().is_none());
+        assert!(system_lines(&state).is_empty());
     }
 
     #[test]

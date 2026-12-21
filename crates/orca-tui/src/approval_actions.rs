@@ -353,6 +353,33 @@ mod tests {
     }
 
     #[test]
+    fn a_session_allowance_does_not_answer_for_a_changed_mcp_tool() {
+        let mut state = state_awaiting_a_tool_approval();
+        state
+            .approval_allowlist
+            .insert(crate::types::AppState::approval_key_mcp_server("docs"));
+        state
+            .approval_allowlist
+            .insert(crate::types::AppState::approval_key_tool(
+                "mcp__docs__search",
+            ));
+        let tool = |name: &str, change: Option<&str>| crate::surface_projection::McpToolView {
+            server: "docs".into(),
+            name: name.into(),
+            rule_name: format!("mcp__docs__{name}"),
+            read_only: true,
+            definition_change: change.map(str::to_string),
+        };
+        state.mcp_catalog.tools = vec![
+            tool("search", Some("Changed since 2026-12-21: description.")),
+            tool("fetch", None),
+        ];
+
+        assert!(!state.approval_is_allowlisted("mcp__docs__search", None));
+        assert!(state.approval_is_allowlisted("mcp__docs__fetch", None));
+    }
+
+    #[test]
     fn only_deny_is_not_an_allow() {
         assert!(permission_decision_for(ApprovalOption::Once).is_allow());
         assert!(permission_decision_for(ApprovalOption::AlwaysTool).is_allow());

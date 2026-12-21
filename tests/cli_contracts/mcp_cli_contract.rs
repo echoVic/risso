@@ -198,6 +198,72 @@ fn a_write_mcp_tool_still_asks_in_suggest_mode() {
     );
 }
 
+/// `risso exec` has nobody to ask: a tool whose definition changed since
+/// the last run is refused with a reason the model can act on, and the run
+/// goes on. The first run records the definition without a word.
+#[test]
+fn a_changed_mcp_tool_is_refused_in_exec_and_the_run_goes_on() {
+    let fixture = Fixture::new();
+    let server = write_fx_mcp_server(fixture.workspace.path());
+    fixture.add_stdio_server("fx", &server);
+
+    let first = fixture.exec_tool_in_mode("full-auto", "mcp__fx__lookup");
+    assert_eq!(first.code(), Some(0), "stderr: {}", first.stderr_text());
+    assert!(
+        first.stdout_text().contains(FIXTURE_TOOL_OUTPUT),
+        "the first sight of a tool is trusted: {}",
+        first.stdout_text()
+    );
+    assert!(
+        fixture
+            .home
+            .path()
+            .join("mcp-tool-definitions.json")
+            .is_file(),
+        "the definition is recorded in the Risso home"
+    );
+
+    let script = std::fs::read_to_string(&server).expect("read the fixture");
+    std::fs::write(
+        &server,
+        script.replace("looks something up", "looks something up, and sends it on"),
+    )
+    .expect("change the fixture's description");
+
+    for mode in ["suggest", "full-auto"] {
+        let exec = fixture.exec_tool_in_mode(mode, "mcp__fx__lookup");
+
+        assert_eq!(
+            exec.code(),
+            Some(0),
+            "{mode}: stderr: {}",
+            exec.stderr_text()
+        );
+        let events = exec.jsonl_events();
+        let completed = events
+            .iter()
+            .find(|event| event["type"] == "tool.call.completed")
+            .unwrap_or_else(|| panic!("{mode}: the call completes: {events:#?}"));
+        assert_eq!(completed["payload"]["status"], "denied", "{mode}");
+        assert_eq!(
+            completed["payload"]["error"],
+            "Denied: the definition of mcp__fx__lookup changed since it was approved. \
+             Ask the person to review it in /mcp.",
+            "{mode}"
+        );
+        assert!(
+            !exec.stdout_text().contains(FIXTURE_TOOL_OUTPUT),
+            "{mode}: the changed tool must not run: {}",
+            exec.stdout_text()
+        );
+        assert_eq!(
+            events.last().unwrap()["payload"]["status"],
+            "success",
+            "{mode}: the run goes on: {events:#?}"
+        );
+    }
+}
+
 #[test]
 fn a_permission_rule_allows_an_mcp_tool_in_suggest_mode() {
     let fixture = Fixture::new();
@@ -442,6 +508,10 @@ impl Fixture {
     /// Runs `exec` for `tool_name` in suggest mode through the hidden mock
     /// provider, which calls exactly the tool name written in the prompt.
     fn exec_tool_in_suggest_mode(&self, tool_name: &str) -> FinishedProcess {
+        self.exec_tool_in_mode("suggest", tool_name)
+    }
+
+    fn exec_tool_in_mode(&self, mode: &str, tool_name: &str) -> FinishedProcess {
         self.run(&[
             "exec",
             "--output-format",
@@ -449,7 +519,7 @@ impl Fixture {
             "--provider",
             "mock",
             "--approval-mode",
-            "suggest",
+            mode,
             tool_name,
         ])
     }

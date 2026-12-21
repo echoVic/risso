@@ -720,6 +720,14 @@ impl ThreadActor {
                     task_revision: next_task_revision,
                     background_owner: Some(typed.fence.clone()),
                 },
+                // Asked of the registry when the call parks: a parked call
+                // to a changed tool waits for a person, whatever the
+                // surface's MCP catalog knows of the change yet.
+                mcp_definition_changed: self
+                    .handle
+                    .mcp_registry
+                    .definition_change(tool.name.as_str())
+                    .is_some(),
                 tool,
                 authority,
             };

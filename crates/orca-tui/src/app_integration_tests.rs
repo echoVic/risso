@@ -2354,6 +2354,7 @@ fn routed_rotation_replays_hidden_parent_interaction_after_side_return() {
             tool: "bash".to_string(),
             target: None,
             preview: None,
+            mcp_definition_changed: false,
         })
         .unwrap();
     assert!(matches!(
@@ -2495,6 +2496,7 @@ fn every_workflow_panel_action_is_reachable_from_the_surface() {
         action: orca_core::approval_types::ActionKind::Read,
         target: None,
         arguments: "{}".into(),
+        mcp_definition_changed: false,
     });
     state.replace_workflow_tasks_for_test(vec![parent, child]);
     open(&mut state, &mut config);
@@ -2704,6 +2706,7 @@ fn foreground_approval_resolution_sends_runtime_interaction_id() {
         tool: "bash".to_string(),
         target: Some("cargo test".to_string()),
         preview: None,
+        mcp_definition_changed: false,
     });
 
     resolve_approval_option(&mut state, &action_tx, ApprovalOption::Once);
@@ -2736,6 +2739,7 @@ fn registry_only_background_approval_is_not_presented_as_typed_recoverable() {
                 action: orca_core::approval_types::ActionKind::Read,
                 target: None,
                 arguments: "{}".to_string(),
+                mcp_definition_changed: false,
             }),
         )
         .unwrap();
@@ -2772,6 +2776,7 @@ fn resumed_registry_only_approval_is_not_advertised_as_actionable() {
                     action: orca_core::approval_types::ActionKind::Read,
                     target: None,
                     arguments: "{}".to_string(),
+                    mcp_definition_changed: false,
                 }),
             )
             .unwrap();

@@ -466,6 +466,7 @@ fn approval_closes_search_but_preserves_query() {
         tool: "bash".to_string(),
         target: None,
         preview: None,
+        mcp_definition_changed: false,
     });
 
     assert!(!state.transcript.search.open);
@@ -2487,6 +2488,7 @@ fn approval_needed_event_populates_dialog_options_and_diff() {
         tool: "edit".to_string(),
         target: Some("src/auth/token.rs".to_string()),
         preview: Some("@@ token.rs @@\n- a\n+ b".to_string()),
+        mcp_definition_changed: false,
     });
     let dialog = state.approval_dialog.expect("dialog present");
     assert_eq!(dialog.id, "approval-1");
@@ -2512,6 +2514,7 @@ fn schedule_card_ignores_session_grants_and_refuses_always_options() {
         tool: "schedule".into(),
         target: None,
         preview: None,
+        mcp_definition_changed: false,
     };
     assert!(
         crate::runtime_event_actions::terminal_notification_for_event(&ordinary, &state).is_none()
@@ -2530,6 +2533,7 @@ fn schedule_card_ignores_session_grants_and_refuses_always_options() {
         tool: "schedule".into(),
         target: Some("Daily commit summary".into()),
         preview: Some("New recurring task".into()),
+        mcp_definition_changed: false,
     });
     let (tx, rx) = mpsc::unbounded();
     let saved = state.approval_allowlist.clone();
@@ -3654,6 +3658,7 @@ fn end_a_turn_with_your_denial(state: &mut AppState) {
         tool: "bash".to_string(),
         target: Some("pwd".to_string()),
         preview: Some("bash requested shell".to_string()),
+        mcp_definition_changed: false,
     });
     crate::approval_actions::resolve_approval_option(state, &action_tx, ApprovalOption::Deny);
     state.update(TuiEvent::ToolCompleted {
@@ -3996,6 +4001,7 @@ fn fix4_recovery_closes_the_owners_approval() {
             tool: "edit".into(),
             target: None,
             preview: None,
+            mcp_definition_changed: false,
         }
         .at_operation_cursor(true, &cursor, &owner),
     );
@@ -4067,6 +4073,7 @@ fn committed_lifecycle_keeps_the_newer_operations_dialog() {
                 tool: "edit".into(),
                 target: None,
                 preview: None,
+                mcp_definition_changed: false,
             },
         );
         deliver(
@@ -6087,6 +6094,7 @@ fn selected_background_approval_task_opens_approval_dialog() {
         action: orca_core::approval_types::ActionKind::Read,
         target: Some("background task".to_string()),
         arguments: "{\"limit\":1}".to_string(),
+        mcp_definition_changed: false,
     });
     state.replace_workflow_tasks_for_test(vec![task]);
 
@@ -6113,6 +6121,7 @@ fn foreground_claimed_background_approval_can_reopen_dialog() {
         action: orca_core::approval_types::ActionKind::Read,
         target: Some("foreground claimed task".to_string()),
         arguments: "{}".to_string(),
+        mcp_definition_changed: false,
     });
     state.replace_workflow_tasks_for_test(vec![task]);
 
@@ -6696,6 +6705,7 @@ fn backgrounded_approval_update_expands_the_dock_and_selects_the_task_once() {
         action: orca_core::approval_types::ActionKind::Read,
         target: None,
         arguments: "{}".to_string(),
+        mcp_definition_changed: false,
     });
     approval.last_activity_at_ms = Some(8_000);
     let mut workflow = workflow_task_summary("task-workflow", "workflow");
@@ -7170,6 +7180,7 @@ fn approval_round_trip_preserves_running_timer() {
         tool: "bash".to_string(),
         target: Some("cargo test".to_string()),
         preview: None,
+        mcp_definition_changed: false,
     });
     assert_eq!(state.status, AppStatus::WaitingApproval);
     assert_eq!(state.running_started_at, Some(started_at));

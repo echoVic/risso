@@ -217,6 +217,8 @@ A server can mark a tool read-only in its `tools/list` response
   declaration.
 - A tool the server also marks `destructiveHint` is still asked about,
   the same as any other write.
+- A tool whose definition changed asks first until you confirm it, read-only
+  or not. See [When a tool changes](#mcp-integration/when-a-tool-changes).
 
 ## Load tools on demand
 
@@ -314,6 +316,46 @@ later sessions, beside the saved allow rule. Risso checks for one when it
 saves the rule, matching rules as it does for a call, and the conversation
 then says `saved, but a stricter rule in your config still applies to <tool>`.
 The call still runs, and the rest of this session still skips the prompt.
+
+## When a tool changes
+
+Risso remembers each MCP tool's definition the first time it sees it: its
+name, description, input schema, and the annotations `readOnlyHint`,
+`destructiveHint`, `idempotentHint`, `openWorldHint`, and `title`. It keeps
+them in `mcp-tool-definitions.json` in the Risso home, next to the MCP logins.
+The first definition is trusted without asking, so review a server before you
+add it. A tool of an on-demand server is remembered when it is loaded.
+
+When a server later offers a different definition, Risso marks the tool as
+changed until you confirm it. Until then:
+
+- Every call to it asks first, in every mode, `full-auto` included. In plan
+  mode a changed tool that says it is read-only asks too; other MCP calls are
+  still denied there.
+- Its `readOnlyHint` and saved allow rules do not skip the prompt, and neither
+  does an earlier "allow this session". A `deny` rule still denies the call.
+- A background session's call to it waits for you; it does not go on by
+  itself.
+- The approval says what changed, for example
+  `Changed since 2026-12-21: description, input schema, readOnlyHint added.`
+
+Approving the call, once or always, confirms the new definition. Denying it
+leaves the tool marked. In `/mcp`, the `tools` tab marks a changed tool and
+shows what changed. Press `Ctrl+A` and confirm to accept the new definition
+without calling the tool.
+
+Where nobody can confirm, such as `risso exec`, a scheduled task, or a
+subagent, the call is denied and the run goes on. The model gets this
+result:
+
+~~~text
+Denied: the definition of mcp__docs__search changed since it was approved. Ask the person to review it in /mcp.
+~~~
+
+If the file cannot be read, Risso says so once among the MCP warnings, checks
+no tool for changes, and leaves the file as it is. A tool that a server stops
+offering keeps its entry. `risso mcp list` and `risso mcp get` do not connect
+to servers, so they check nothing.
 
 ## Operate safely
 

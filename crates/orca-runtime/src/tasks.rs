@@ -7886,6 +7886,9 @@ pub(crate) fn pending_tool_call_from_provider_response(
                     .raw_arguments
                     .clone()
                     .unwrap_or_else(|| "{}".to_string()),
+                // The background approval the actor raises for the call
+                // says whether its MCP definition changed.
+                mcp_definition_changed: false,
             }),
             _ => None,
         })
@@ -7899,6 +7902,7 @@ pub(crate) fn pending_tool_call_from_provider_response(
                     action: orca_core::approval_types::ActionKind::Read,
                     target: None,
                     arguments: tool_call.arguments.clone(),
+                    mcp_definition_changed: false,
                 })
         })
 }

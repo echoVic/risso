@@ -3050,6 +3050,9 @@ SurfaceInteractionRequest =
     description: DisplayText,
     preview: Option<DisplayText>,
     authority: AuthorityFingerprint,
+    mcp_definition_changed: bool, // the call is to an MCP tool whose definition
+                                  // changed since the person last confirmed it;
+                                  // omitted on the wire when false
   }
   | PermissionRequest {
       tool_call_id: SurfaceToolCallId,
@@ -3071,6 +3074,7 @@ SurfaceInteractionRequest =
       task: SurfaceTaskFence,
       tool: SurfaceToolRequest,
       authority: AuthorityFingerprint,
+      mcp_definition_changed: bool, // as for ToolApproval; omitted when false
     }
 
 SurfaceMcpElicitationRequest =
@@ -3217,6 +3221,16 @@ URL schemas remain lossless closed data rather than a digest-only public
 placeholder. A
 `BackgroundApproval` resolution is accepted only against the task fence already
 bound to the persisted request; the response cannot nominate or replace it.
+
+`mcp_definition_changed` on a `ToolApproval` or `BackgroundApproval` says the
+call is to an MCP tool whose definition changed since the person last confirmed
+it. Runtime sets it from its MCP registry when it raises the request, so it is
+current even when the surface's MCP catalog has not yet heard of the change. A
+surface must let only the person answer such a request: no earlier allowance it
+holds (a session "always allow", or an approval mode that runs the call without
+asking) answers for them. The flag is omitted on the wire, in the durable
+continuation capsule and in the ledger when false, so a request without it keeps
+the bytes and digest it had before the flag existed.
 
 ```text
 SurfaceInteractionSafeProjection =
@@ -4161,6 +4175,8 @@ SurfaceMcpTool {
   description: Option<DisplayText>,
   input_schema: SurfaceSchema,
   read_only: bool,          // omitted on the wire when false
+  definition_change: Option<DisplayText>, // what changed since the person last
+                            // confirmed the tool; omitted on the wire when absent
 }
 
 SurfaceMcpPrompt {

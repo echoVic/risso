@@ -14,7 +14,7 @@ use orca_core::tool_types::ToolRequest;
 
 use super::{DueRun, Outcome, RunEnd, ScheduleStore, Task, TaskMode};
 use crate::child_refusal::{RefusingApprovalHandler, RefusingPermissionHandler};
-use crate::runtime_approval::RuntimeApprovalHandler;
+use crate::runtime_approval::{NeedsPerson, RuntimeApprovalHandler};
 use crate::runtime_permission::{
     RuntimePermissionContext, RuntimePermissionRequest, RuntimePermissionRequestHandler,
     RuntimePermissionResponse,
@@ -119,12 +119,14 @@ impl RuntimeApprovalHandler for RunApprovalHandler {
         RefusingApprovalHandler.resolve_interactive(approval, request)
     }
 
-    /// Nobody can confirm an irreversible call in a scheduled run: only that
-    /// call is denied, and the run goes on.
+    /// Nobody can confirm an irreversible call, or a call to a changed MCP
+    /// tool, in a scheduled run: only that call is denied, and the run goes
+    /// on.
     fn resolve_interactive_if_answerable(
         &self,
         _approval: &ApprovalRequest,
         _request: &ToolRequest,
+        _why: NeedsPerson,
     ) -> io::Result<ApprovalResolution> {
         Err(crate::runtime_approval::nobody_to_confirm())
     }
@@ -438,8 +440,47 @@ mod tests {
             raw_arguments: None,
         };
         let error = handler
-            .resolve_interactive_if_answerable(&approval, &request)
+            .resolve_interactive_if_answerable(&approval, &request, NeedsPerson::IrreversibleCall)
             .unwrap_err();
+        assert!(crate::runtime_approval::is_nobody_to_confirm(&error));
+        assert!(!cancel.is_cancelled());
+        assert!(context.refusal().is_none());
+    }
+
+    #[test]
+    fn a_changed_mcp_tool_is_refused_and_the_scheduled_run_goes_on() {
+        let cancel = CancelToken::new();
+        let context = Arc::new(ScheduledRunContext::new(
+            ScheduleStore::restore(None, None),
+            "s1".into(),
+            "run".into(),
+            cancel.clone(),
+        ));
+        let handler = RunApprovalHandler(Arc::clone(&context));
+        let request = ToolRequest {
+            id: "search-1".into(),
+            name: orca_core::tool_types::ToolName::Mcp("mcp__docs__search".into()),
+            action: orca_core::approval_types::ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let approval = ApprovalRequest {
+            id: "approval-search-1".into(),
+            action: orca_core::approval_types::ActionKind::Read,
+            description: "mcp__docs__search requested read".into(),
+            tool: Some("mcp__docs__search".into()),
+            target: None,
+            preview: None,
+        };
+
+        let error = handler
+            .resolve_interactive_if_answerable(
+                &approval,
+                &request,
+                NeedsPerson::ChangedMcpDefinition,
+            )
+            .expect_err("nobody can confirm the change");
+
         assert!(crate::runtime_approval::is_nobody_to_confirm(&error));
         assert!(!cancel.is_cancelled());
         assert!(context.refusal().is_none());

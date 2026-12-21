@@ -16,7 +16,7 @@ use orca_mcp::{
 };
 use orca_runtime::history;
 use orca_runtime::lifecycle::{
-    RuntimeApprovalHandler, RuntimePermissionRequestHandler, RuntimeUserInputHandler,
+    NeedsPerson, RuntimeApprovalHandler, RuntimePermissionRequestHandler, RuntimeUserInputHandler,
     RuntimeUserInputRequest,
 };
 use orca_runtime::protocol::{PermissionGrantScope, PermissionResponseDecision};
@@ -59,13 +59,12 @@ impl QueueInteractionRoute {
         self.control
             .await_queue_interaction(&self.thread_id, &self.sender, request_id, kind, event)
     }
-}
 
-impl RuntimeApprovalHandler for QueueInteractionRoute {
-    fn resolve_interactive(
+    fn ask_for_approval(
         &self,
         approval: &orca_core::approval_types::ApprovalRequest,
         request: &orca_core::tool_types::ToolRequest,
+        mcp_definition_changed: bool,
     ) -> io::Result<ApprovalResolution> {
         let tool = approval
             .tool
@@ -82,6 +81,7 @@ impl RuntimeApprovalHandler for QueueInteractionRoute {
                         .preview
                         .clone()
                         .or_else(|| Some(approval.description.clone())),
+                    mcp_definition_changed,
                 }
             })?;
         match response {
@@ -103,6 +103,25 @@ impl RuntimeApprovalHandler for QueueInteractionRoute {
                 "queued approval response kind did not match the request",
             )),
         }
+    }
+}
+
+impl RuntimeApprovalHandler for QueueInteractionRoute {
+    fn resolve_interactive(
+        &self,
+        approval: &orca_core::approval_types::ApprovalRequest,
+        request: &orca_core::tool_types::ToolRequest,
+    ) -> io::Result<ApprovalResolution> {
+        self.ask_for_approval(approval, request, false)
+    }
+
+    fn resolve_interactive_if_answerable(
+        &self,
+        approval: &orca_core::approval_types::ApprovalRequest,
+        request: &orca_core::tool_types::ToolRequest,
+        why: NeedsPerson,
+    ) -> io::Result<ApprovalResolution> {
+        self.ask_for_approval(approval, request, why.mcp_definition_changed())
     }
 }
 
@@ -2426,6 +2445,68 @@ mod tests {
             ),
             "{rows:?}"
         );
+    }
+
+    /// A queued turn's call to a changed MCP tool asks the TUI saying the
+    /// tool changed, so no session "always allow" answers for the person.
+    #[test]
+    fn a_queued_call_to_a_changed_mcp_tool_asks_saying_the_tool_changed() {
+        for changed in [true, false] {
+            let control = TuiSurfaceTaskControl::isolated_for_test();
+            let (sender, events) = mpsc::unbounded();
+            let route = QueueInteractionRoute {
+                control: control.clone(),
+                thread_id: "main".to_string(),
+                sender,
+            };
+            let asking = std::thread::spawn(move || {
+                let approval = orca_core::approval_types::ApprovalRequest {
+                    id: "search-call".into(),
+                    action: orca_core::approval_types::ActionKind::Read,
+                    description: "Search the docs".into(),
+                    tool: Some("mcp__docs__search".into()),
+                    target: None,
+                    preview: Some("Changed since 2026-12-21: description.".into()),
+                };
+                let request = orca_core::tool_types::ToolRequest {
+                    id: "search-call".into(),
+                    name: orca_core::tool_types::ToolName::Mcp("mcp__docs__search".into()),
+                    action: orca_core::approval_types::ActionKind::Read,
+                    target: None,
+                    raw_arguments: Some("{}".into()),
+                };
+                if changed {
+                    route.resolve_interactive_if_answerable(
+                        &approval,
+                        &request,
+                        NeedsPerson::ChangedMcpDefinition,
+                    )
+                } else {
+                    route.resolve_interactive(&approval, &request)
+                }
+            });
+
+            let TuiEvent::ApprovalNeeded {
+                key,
+                tool,
+                mcp_definition_changed,
+                ..
+            } = events.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected an approval");
+            };
+            assert_eq!(tool, "mcp__docs__search");
+            assert_eq!(mcp_definition_changed, changed);
+            assert!(
+                control
+                    .respond_queue_interaction(&key, &TuiInteractionResponse::Approval(false))
+                    .unwrap()
+            );
+            assert_eq!(
+                asking.join().unwrap().unwrap().decision,
+                ApprovalDecision::Deny
+            );
+        }
     }
 }
 

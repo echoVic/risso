@@ -73,6 +73,7 @@ pub(crate) fn computer_approval_view(target: &str) -> surface::SurfaceInteractio
             description: DisplayText::new("computer requested computer"),
             preview: Some(DisplayText::new(format!("observe in {target}"))),
             authority,
+            mcp_definition_changed: false,
         },
         route: SurfaceInteractionRoute::Unassigned {
             epoch: ResponseRouteEpoch::try_new(1).unwrap(),

@@ -1269,11 +1269,13 @@ impl ThreadActor {
         approval: orca_core::approval_types::ApprovalRequest,
         request: orca_core::tool_types::ToolRequest,
         only_if_answerable: bool,
+        mcp_definition_changed: bool,
         reply: SyncSender<io::Result<orca_core::approval_types::ApprovalResolution>>,
     ) {
         let result = (|| -> io::Result<()> {
-            // An irreversible call asks only a surface that can answer;
-            // without one it is denied and the operation goes on.
+            // An irreversible call, or a call to a changed MCP tool, asks
+            // only a surface that can answer; without one it is denied and
+            // the operation goes on.
             if only_if_answerable && !self.can_answer_tool_approval(&fence) {
                 return Err(crate::runtime_approval::nobody_to_confirm());
             }
@@ -1312,6 +1314,7 @@ impl ThreadActor {
                 description: surface::DisplayText::new(approval.description.clone()),
                 preview: approval.preview.clone().map(surface::DisplayText::new),
                 authority: authority.clone(),
+                mcp_definition_changed,
             };
             let interaction_id =
                 surface::SurfaceInteractionId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())

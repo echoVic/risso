@@ -849,6 +849,18 @@ fn route_action(
                 let _ = event_tx.try_send(TuiEvent::Notice(not_started.notice));
             }
         }
+        UserAction::McpAcceptToolDefinition { tool } => {
+            // Off the dispatcher: the definitions store is locked while it
+            // is written, and another Risso may hold it for a moment.
+            let servers = controller.mcp_servers();
+            let notices = event_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("orca-tui-mcp-accept".to_string())
+                .spawn(move || {
+                    let notice = crate::mcp_server_actions::accept_tool_definition(servers, &tool);
+                    let _ = notices.send(TuiEvent::Notice(notice));
+                });
+        }
         UserAction::RunMcpPrompt {
             target,
             server,

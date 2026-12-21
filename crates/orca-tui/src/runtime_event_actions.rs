@@ -104,8 +104,10 @@ pub(crate) fn terminal_notification_for_event(
             tool,
             target,
             preview,
+            mcp_definition_changed,
             ..
-        } if crate::types::ApprovalDialog::is_schedule_preview(tool, preview.as_deref())
+        } if *mcp_definition_changed
+            || crate::types::ApprovalDialog::is_schedule_preview(tool, preview.as_deref())
             || !state.approval_is_allowlisted(tool, target.as_deref()) =>
         {
             "Approval required"
@@ -267,11 +269,15 @@ pub(crate) fn handle_runtime_event(
     }
     let initial_status = state.status;
     let terminal_notification = terminal_notification_for_event(&tui_event, state);
+    // A call the runtime flags as to a changed MCP tool is never answered
+    // here: the flag comes with the approval, while the MCP catalog that
+    // `approval_is_allowlisted` also checks may learn of the change later.
     if let TuiEvent::ApprovalNeeded {
         key,
         tool,
         target,
         preview,
+        mcp_definition_changed: false,
     } = &tui_event
         && !crate::types::ApprovalDialog::is_schedule_preview(tool, preview.as_deref())
         && state.approval_is_allowlisted(tool, target.as_deref())
@@ -819,6 +825,7 @@ mod tests {
             tool: "bash".to_string(),
             target: Some("cargo test".to_string()),
             preview: None,
+            mcp_definition_changed: false,
         });
         let theme = Theme::named(ThemeName::Dark);
         let mut vim = VimState::new(false);
@@ -1628,6 +1635,7 @@ mod tests {
                     tool: "secret-tool".to_string(),
                     target: Some("secret-target".to_string()),
                     preview: Some("secret-preview".to_string()),
+                    mcp_definition_changed: false,
                 },
                 "Approval required",
             ),
@@ -1736,9 +1744,83 @@ mod tests {
             tool: "bash".to_string(),
             target: Some("cargo test".to_string()),
             preview: None,
+            mcp_definition_changed: false,
         };
 
         assert!(terminal_notification_for_event(&event, &state).is_none());
+    }
+
+    /// The race: an on-demand MCP server's tool changed, and the approval
+    /// arrives before the TUI's catalog has heard of the change, so the
+    /// catalog still shows the tool unchanged and the person's session
+    /// "always allow" for it still looks current. The approval says the
+    /// tool changed, and that alone makes the TUI ask the person.
+    #[test]
+    fn a_changed_mcp_tool_is_asked_even_before_the_catalog_knows_it_changed() {
+        let (action_tx, action_rx) = mpsc::unbounded();
+        let mut state = AppState::new(
+            action_tx.clone(),
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state
+            .approval_allowlist
+            .insert(AppState::approval_key_tool("mcp__docs__search"));
+        state.mcp_catalog.tools = vec![crate::surface_projection::McpToolView {
+            server: "docs".into(),
+            name: "search".into(),
+            rule_name: "mcp__docs__search".into(),
+            read_only: true,
+            definition_change: None,
+        }];
+        assert!(
+            state.approval_is_allowlisted("mcp__docs__search", None),
+            "the catalog has not heard of the change yet"
+        );
+        let key = interaction_key(TuiInteractionKind::Approval, "approval");
+        let event = TuiEvent::ApprovalNeeded {
+            key: key.clone(),
+            tool: "mcp__docs__search".to_string(),
+            target: None,
+            preview: Some("Changed since 2026-12-21: description.".to_string()),
+            mcp_definition_changed: true,
+        };
+
+        assert_eq!(
+            terminal_notification_for_event(&event, &state)
+                .map(|notification| notification.message().to_string())
+                .as_deref(),
+            Some("Approval required")
+        );
+        let pending = bridge::PendingWorkflowNotifications::new();
+        let theme = Theme::named(ThemeName::Dark);
+        let mut presentation = test_presentation();
+        let mut textarea = TextArea::default();
+        let mut vim = VimState::new(false);
+        handle_runtime_event(
+            event,
+            &mut state,
+            &action_tx,
+            &pending,
+            &mut textarea,
+            &mut vim,
+            &theme,
+            &mut presentation,
+        );
+
+        assert!(
+            action_rx.try_recv().is_err(),
+            "the session allowance answered for a changed tool"
+        );
+        assert_eq!(state.status, AppStatus::WaitingApproval);
+        assert_eq!(
+            state
+                .approval_dialog
+                .as_ref()
+                .and_then(|dialog| dialog.interaction.as_ref()),
+            Some(&key)
+        );
     }
 
     #[test]

@@ -897,6 +897,7 @@ fn recovery_matrix_request_and_intent(
                     description: surface::DisplayText::new("run check"),
                     preview: None,
                     authority: authority.clone(),
+                    mcp_definition_changed: false,
                 },
                 surface::DurableInteractionContinuationIntent::ToolInvocation(
                     surface::ToolInvocationIntent::before_invocation(tool, authority),
@@ -27252,6 +27253,7 @@ fn the_mcp_catalog_lists_servers_and_tools_after_start() {
                     additional_properties: (),
                 },
                 read_only: true,
+                definition_change: None,
             },
             surface::SurfaceMcpTool {
                 id: surface::SurfaceCatalogEntryId::try_new("mcp-tool:mcp__docs__update")
@@ -27277,6 +27279,7 @@ fn the_mcp_catalog_lists_servers_and_tools_after_start() {
                     additional_properties: (),
                 },
                 read_only: false,
+                definition_change: None,
             },
         ]
     );

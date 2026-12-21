@@ -55,7 +55,7 @@ use crate::goal_verifier::{
 };
 use crate::hooks::HookContext;
 use crate::lifecycle::{
-    RuntimeApprovalHandler, RuntimePermissionRequestHandler, RuntimeTaskKind,
+    NeedsPerson, RuntimeApprovalHandler, RuntimePermissionRequestHandler, RuntimeTaskKind,
     RuntimeUserInputHandler, ThreadSteerHandle,
 };
 use crate::provider_stream::{
@@ -1776,15 +1776,16 @@ impl RuntimeApprovalHandler for RuntimeSurfaceApprovalHandler {
         approval: &orca_core::approval_types::ApprovalRequest,
         request: &orca_core::tool_types::ToolRequest,
     ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
-        self.request_tool_approval(approval, request, false)
+        self.request_tool_approval(approval, request, None)
     }
 
     fn resolve_interactive_if_answerable(
         &self,
         approval: &orca_core::approval_types::ApprovalRequest,
         request: &orca_core::tool_types::ToolRequest,
+        why: NeedsPerson,
     ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
-        self.request_tool_approval(approval, request, true)
+        self.request_tool_approval(approval, request, Some(why))
     }
 }
 
@@ -1793,7 +1794,7 @@ impl RuntimeSurfaceApprovalHandler {
         &self,
         approval: &orca_core::approval_types::ApprovalRequest,
         request: &orca_core::tool_types::ToolRequest,
-        only_if_answerable: bool,
+        needs_person: Option<NeedsPerson>,
     ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.command_tx
@@ -1801,7 +1802,9 @@ impl RuntimeSurfaceApprovalHandler {
                 fence: self.fence.clone(),
                 approval: approval.clone(),
                 request: request.clone(),
-                only_if_answerable,
+                only_if_answerable: needs_person.is_some(),
+                mcp_definition_changed: needs_person
+                    .is_some_and(NeedsPerson::mcp_definition_changed),
                 reply: reply_tx,
             })
             .map_err(|error| match error {
@@ -5903,6 +5906,11 @@ enum ThreadCommand {
         /// Fail with "nobody to confirm", recording nothing, when no attached
         /// surface can answer.
         only_if_answerable: bool,
+        /// The call is to an MCP tool whose definition changed since the
+        /// person last confirmed it. The approval says so to the surface
+        /// that answers it, so no earlier allowance there answers for the
+        /// person.
+        mcp_definition_changed: bool,
         reply: SyncSender<io::Result<orca_core::approval_types::ApprovalResolution>>,
     },
     SurfaceRequestPermission {
@@ -9027,6 +9035,9 @@ fn reconcile_durable_provider_outcomes_on_start(
                     task_revision: next_task_revision,
                     background_owner: Some(background_fence.clone()),
                 },
+                mcp_definition_changed: mcp_registry
+                    .definition_change(tool.name.as_str())
+                    .is_some(),
                 tool,
                 authority,
             };
@@ -22487,6 +22498,7 @@ impl ThreadActor {
                 approval,
                 request,
                 only_if_answerable,
+                mcp_definition_changed,
                 reply,
             } => {
                 self.request_surface_tool_approval(
@@ -22495,6 +22507,7 @@ impl ThreadActor {
                     approval,
                     request,
                     only_if_answerable,
+                    mcp_definition_changed,
                     reply,
                 );
             }

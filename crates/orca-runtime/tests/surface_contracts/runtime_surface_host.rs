@@ -708,6 +708,7 @@ fn closed_thread_facade_owns_task_control_and_background_approval() {
                 action: ActionKind::Shell,
                 target: None,
                 arguments: "{}".to_string(),
+                mcp_definition_changed: false,
             }),
         )
         .expect("approval task");

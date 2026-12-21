@@ -631,6 +631,11 @@ pub enum TuiEvent {
         tool: String,
         target: Option<String>,
         preview: Option<String>,
+        /// The runtime says this call is to an MCP tool whose definition
+        /// changed since the person last confirmed it. Only the person may
+        /// answer it: no session "always allow" does, whatever the MCP
+        /// catalog says yet.
+        mcp_definition_changed: bool,
     },
     SurfaceRequestSettled(String),
     OperationReleased,
@@ -1336,6 +1341,12 @@ pub enum UserAction {
     /// config name, then reconnect it.
     McpLogout {
         server: String,
+    },
+    /// `a` in `/mcp`'s tools tab, confirmed: trust the new definition of
+    /// the MCP tool named `tool` (`mcp__<server>__<tool>`), which changed
+    /// since the person last confirmed it.
+    McpAcceptToolDefinition {
+        tool: String,
     },
     /// `/mcp__{server}__{prompt} args…` in the conversation `attachment`:
     /// have the MCP server the catalog names `server` expand its prompt

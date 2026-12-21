@@ -5271,6 +5271,7 @@ fn tool_execution_actor_approval_allows_read_tool_to_continue() {
         policy: &policy,
         permission_overlay: &mut permission_overlay,
         approval_handler: None,
+        mcp_registry: None,
         cancel: &cancel,
         emit_deltas: true,
         provider_response_ingress: None,

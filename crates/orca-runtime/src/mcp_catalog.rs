@@ -49,8 +49,15 @@ fn mcp_catalog(registry: &McpRegistry, revision: McpCatalogRevision) -> SurfaceM
         servers,
         tools,
         prompts,
+        changed_tools,
     } = registry.snapshot();
-    catalog_of(servers, tools, prompts, revision)
+    let mut catalog = catalog_of(servers, tools, prompts, revision);
+    for tool in &mut catalog.tools {
+        tool.definition_change = changed_tools
+            .get(tool.schema_name.as_str())
+            .map(|change| DisplayText::new(change.summary()));
+    }
+    catalog
 }
 
 fn catalog_of(
@@ -168,6 +175,7 @@ fn surface_tool(tool: &McpTool) -> Result<SurfaceMcpTool, Vec<SurfaceMcpCatalogD
             description: tool.description.clone().map(DisplayText::new),
             input_schema: surface_schema(&tool.input_schema),
             read_only: tool.read_only,
+            definition_change: None,
         }),
         (_, name, schema_name, _) => {
             let mut codes = Vec::new();
@@ -628,6 +636,49 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_tool_carries_what_changed() {
+        let home = tempfile::tempdir().unwrap();
+        let tool = |name: &str| McpTool {
+            server: "docs".to_string(),
+            name: name.to_string(),
+            schema_name: format!("mcp__docs__{name}"),
+            description: Some("Search the docs.".to_string()),
+            input_schema: serde_json::json!({"type": "object"}),
+            read_only: true,
+        };
+        let registry = McpRegistry::from_changed_tools_for_test(
+            vec![tool("search"), tool("fetch")],
+            &["mcp__docs__search"],
+            home.path().join("mcp-credentials.json"),
+        );
+
+        let catalog = mcp_catalog_snapshot(&registry);
+        let change = |name: &str| {
+            catalog
+                .tools
+                .iter()
+                .find(|tool| tool.name.as_str() == name)
+                .and_then(|tool| tool.definition_change.clone())
+        };
+        assert_eq!(
+            change("search"),
+            Some(DisplayText::new(format!(
+                "Changed since {}: description.",
+                orca_core::config::mcp_tool_definitions::today()
+            )))
+        );
+        assert_eq!(change("fetch"), None);
+
+        registry.confirm_definition("mcp__docs__search").unwrap();
+        let next = next_mcp_catalog(&registry, &catalog).expect("confirming changes the catalog");
+        assert!(
+            next.tools
+                .iter()
+                .all(|tool| tool.definition_change.is_none())
+        );
+    }
+
+    #[test]
     fn a_tool_that_is_not_read_only_serializes_as_before() {
         let tool = |read_only| SurfaceMcpTool {
             id: SurfaceCatalogEntryId::try_new("mcp-tool:mcp__docs__lookup").unwrap(),
@@ -640,10 +691,12 @@ mod tests {
                 description: None,
             },
             read_only,
+            definition_change: None,
         };
 
         let written = serde_json::to_value(tool(false)).unwrap();
         assert!(written.get("read_only").is_none(), "{written}");
+        assert!(written.get("definition_change").is_none(), "{written}");
         let read: SurfaceMcpTool = serde_json::from_value(written).unwrap();
         assert_eq!(read, tool(false));
         let written = serde_json::to_value(tool(true)).unwrap();

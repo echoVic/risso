@@ -879,6 +879,7 @@ pub(crate) fn hosted_tui_controller_loop(
             | Ok(UserAction::McpReconnect { .. })
             | Ok(UserAction::McpLogin { .. })
             | Ok(UserAction::McpLogout { .. })
+            | Ok(UserAction::McpAcceptToolDefinition { .. })
             | Ok(UserAction::RunMcpPrompt { .. }) => {}
             Ok(UserAction::SetupFinished) => {
                 if control.release_mcp_prestart() {

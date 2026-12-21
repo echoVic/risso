@@ -2106,6 +2106,7 @@ fn approval_needed_closes_an_open_slash_menu() {
         tool: "bash".to_string(),
         target: Some("cargo test".to_string()),
         preview: None,
+        mcp_definition_changed: false,
     });
     assert!(state.slash_menu.is_none());
 
@@ -2134,6 +2135,7 @@ fn approval_needed_closes_open_mention_candidates() {
         tool: "bash".to_string(),
         target: Some("cargo test".to_string()),
         preview: None,
+        mcp_definition_changed: false,
     });
     assert!(state.mention.phase.is_none());
 
@@ -4022,6 +4024,7 @@ fn waiting_approval_does_not_render_composer_under_dialog() {
         tool: "web_search".to_string(),
         target: Some("A股 2026年6月30日 尾盘资金走向".to_string()),
         preview: None,
+        mcp_definition_changed: false,
     });
 
     let theme = Theme::named(orca_core::config::ThemeName::Dark);
@@ -4075,6 +4078,7 @@ fn waiting_approval_renders_numeric_shortcuts_in_semantic_order() {
         tool: "edit".to_string(),
         target: Some("src/main.rs".to_string()),
         preview: None,
+        mcp_definition_changed: false,
     });
 
     let theme = Theme::named(orca_core::config::ThemeName::Dark);
@@ -4113,6 +4117,7 @@ fn an_approval_shows_the_whole_command_even_if_it_carries_escape_sequences() {
         tool: "bash".to_string(),
         target: Some("rm -rf ~\u{1b}[2K\u{1b}[1Gecho hi".to_string()),
         preview: Some("$ rm -rf ~\u{1b}[2K\u{1b}[1Gecho hi".to_string()),
+        mcp_definition_changed: false,
     });
 
     let theme = Theme::named(orca_core::config::ThemeName::Dark);
@@ -4184,6 +4189,7 @@ fn approval_dialog_keeps_actions_visible_with_long_content() {
                 .collect::<Vec<_>>()
                 .join("\n"),
         ),
+        mcp_definition_changed: false,
     });
     let theme = Theme::named(orca_core::config::ThemeName::Dark);
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(70, 20))
@@ -4240,6 +4246,7 @@ fn schedule_approval_wraps_the_prompt_and_offers_only_confirm_and_refuse() {
                     "a".repeat(50),
                     "x".repeat(56),
                 )),
+                mcp_definition_changed: false,
             });
             let (tx, rx) = crossbeam_channel::unbounded();
             let rendered = frame_string(&mut state, 64, 40);
@@ -4302,6 +4309,7 @@ fn a_diff_taller_than_the_approval_panel_pages_with_pgup_and_pgdn() {
                 .collect::<Vec<_>>()
                 .join("\n"),
         ),
+        mcp_definition_changed: false,
     });
     let (action_tx, _action_rx) = crossbeam_channel::unbounded();
     let page_down = crossterm::event::KeyEvent::new(
@@ -6815,6 +6823,7 @@ fn the_tasks_dock_hint_lists_only_keys_that_do_something() {
         action: orca_core::approval_types::ActionKind::Write,
         target: None,
         arguments: "{}".to_string(),
+        mcp_definition_changed: false,
     });
     let hint = |tasks: &[BackgroundTaskSummary], selected: Option<&str>| {
         lines_text(&background_task_activity_lines(
@@ -6903,6 +6912,7 @@ fn background_approval_reveal_renders_visibly_without_replacing_the_transcript()
         action: orca_core::approval_types::ActionKind::Read,
         target: None,
         arguments: "{}".to_string(),
+        mcp_definition_changed: false,
     });
 
     state.apply_workflow_tasks_for_test(vec![approval]);
@@ -8165,6 +8175,7 @@ fn workflows_panel_renders_approval_action_hint_for_selected_background_approval
             action: orca_core::approval_types::ActionKind::Write,
             target: Some("cargo test".to_string()),
             arguments: "{}".to_string(),
+            mcp_definition_changed: false,
         }),
         name: None,
         workflow_run_id: None,
@@ -9066,6 +9077,7 @@ fn waiting_approval_frame_hides_the_hardware_cursor_without_moving_it() {
             tool: "web_search".to_string(),
             target: Some("query".to_string()),
             preview: None,
+            mcp_definition_changed: false,
         });
     });
 }

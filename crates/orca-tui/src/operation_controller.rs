@@ -1523,6 +1523,7 @@ impl TuiSurfaceTaskControl {
                 tool,
                 description,
                 preview,
+                mcp_definition_changed,
                 ..
             } => {
                 let target = if crate::types::ApprovalDialog::is_schedule_preview(
@@ -1548,6 +1549,7 @@ impl TuiSurfaceTaskControl {
                             .as_ref()
                             .or(Some(description))
                             .map(|value| value.as_str().to_string()),
+                        mcp_definition_changed: *mcp_definition_changed,
                     },
                     None,
                 )
@@ -2812,6 +2814,7 @@ mod tests {
                         tool: "edit".into(),
                         target: None,
                         preview: None,
+                        mcp_definition_changed: false,
                     },
                 );
                 let _ = done.send(answer);

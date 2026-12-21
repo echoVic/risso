@@ -95,6 +95,7 @@ fn approval_needed_event_closes_the_slash_menu_and_mention_projection() {
         tool: "bash".to_string(),
         target: Some("cargo test".to_string()),
         preview: None,
+        mcp_definition_changed: false,
     });
 
     assert!(state.approval_dialog.is_some());
@@ -233,6 +234,7 @@ fn session_completion_clears_pending_interaction_projection() {
         tool: "bash".to_string(),
         target: Some("cargo test".to_string()),
         preview: None,
+        mcp_definition_changed: false,
     });
 
     approval_state.update(TuiEvent::SessionCompleted {

@@ -88,6 +88,10 @@ pub(crate) struct McpToolView {
     /// a permission rule names it by.
     pub(crate) rule_name: String,
     pub(crate) read_only: bool,
+    /// What changed in the tool's definition since the person last
+    /// confirmed it, such as `Changed since 2026-12-21: description.`,
+    /// while it is not confirmed.
+    pub(crate) definition_change: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -124,6 +128,10 @@ impl McpCatalogView {
                     name: tool.name.as_str().to_string(),
                     rule_name: tool.schema_name.as_str().to_string(),
                     read_only: tool.read_only,
+                    definition_change: tool
+                        .definition_change
+                        .as_ref()
+                        .map(|change| change.as_str().to_string()),
                 })
                 .collect(),
             prompts: catalog
@@ -2463,7 +2471,7 @@ fn pending_tool_call_for_task(
     snapshot: &orca_runtime::surface::SurfaceSnapshot,
     task: &orca_runtime::surface::SurfaceTask,
 ) -> Option<PendingToolCallSummary> {
-    if let Some(tool) = task
+    let parked = task
         .pending_interaction_id
         .as_ref()
         .and_then(|interaction_id| {
@@ -2474,13 +2482,17 @@ fn pending_tool_call_for_task(
                 .and_then(|interaction| match &interaction.request {
                     orca_runtime::surface::SurfaceInteractionRequest::BackgroundApproval {
                         tool,
+                        mcp_definition_changed,
                         ..
-                    } => Some(tool),
+                    } => Some((tool, *mcp_definition_changed)),
                     _ => None,
                 })
-        })
-    {
-        return Some(pending_tool_call(tool));
+        });
+    if let Some((tool, mcp_definition_changed)) = parked {
+        return Some(PendingToolCallSummary {
+            mcp_definition_changed,
+            ..pending_tool_call(tool)
+        });
     }
     if task.status != SurfaceTaskStatus::ApprovalRequired {
         return None;
@@ -2516,6 +2528,7 @@ fn pending_tool_call(tool: &orca_runtime::surface::SurfaceToolRequest) -> Pendin
             .as_ref()
             .map(|target| target.as_str().to_string()),
         arguments: tool.raw_arguments.as_str().to_string(),
+        mcp_definition_changed: false,
     }
 }
 
@@ -3832,6 +3845,7 @@ mod tests {
                 description: None,
             },
             read_only,
+            definition_change: None,
         };
         let listed = |name: &str, status| SurfaceMcpServer {
             name: text(name),
@@ -3856,7 +3870,10 @@ mod tests {
             },
         ];
         snapshot.mcp_catalog.tools = vec![
-            tool("docs", "search", true),
+            SurfaceMcpTool {
+                definition_change: Some(DisplayText::new("Changed since 2026-12-21: description.")),
+                ..tool("docs", "search", true)
+            },
             tool("docs", "write_page", false),
         ];
         snapshot.mcp_catalog.prompts = vec![SurfaceMcpPrompt {
@@ -3917,12 +3934,16 @@ mod tests {
                         name: "search".to_string(),
                         rule_name: "mcp__docs__search".to_string(),
                         read_only: true,
+                        definition_change: Some(
+                            "Changed since 2026-12-21: description.".to_string()
+                        ),
                     },
                     McpToolView {
                         server: "docs".to_string(),
                         name: "write_page".to_string(),
                         rule_name: "mcp__docs__write_page".to_string(),
                         read_only: false,
+                        definition_change: None,
                     },
                 ],
                 prompts: vec![McpPromptView {
