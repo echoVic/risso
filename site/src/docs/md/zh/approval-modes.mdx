@@ -94,6 +94,8 @@ CLI 选项优先于环境变量、受信任项目配置、用户配置和内置�
 
 MCP 工具的调用里，选项 `5`、`6` 取代 `2` 的位置：MCP 工具调用的目标就是工具自己的名字，再次允许这一次调用，允许的不会比 `3` 更多。规则保存失败时（比如现有配置解析不了），这次调用仍会执行，本会话也仍然不再询问；界面会说明规则未能保存的原因。规则的形状见[权限规则](#approval-modes/权限规则)。
 
+MCP 工具的定义如果在你上次确认之后变了，在你确认之前，所有模式下（包括 `full-auto`）都会询问，已保存的允许规则也不生效。审批会说明变化了什么，批准即确认新定义。参见[工具定义变化时](#mcp-integration/工具定义变化时)。
+
 `computer` 调用有应用目标时，选项是 `1` Allow once、`2` Allow this app this session、
 `3` Allow all apps this session、`7` Always allow this app (saved)、`5` Always allow
 all apps (saved) 和 `4` Deny。没有解析出应用目标的 computer 审批

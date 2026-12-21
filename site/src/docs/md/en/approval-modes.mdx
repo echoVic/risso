@@ -130,6 +130,12 @@ existing config that fails to parse, for example — the call still runs and the
 rest of this session still skips the prompt; a message explains that the rule
 was not saved. See [Permission rules](#approval-modes/permission-rules) for the rule shape.
 
+An MCP tool whose definition changed since you last confirmed it asks in
+every mode, `full-auto` included, and its saved allow rules do not apply
+until you confirm it. Its approval says what changed, and approving it
+confirms the new definition. See
+[When a tool changes](#mcp-integration/when-a-tool-changes).
+
 For `computer` calls with an app target, the choices are `1` Allow once,
 `2` Allow this app this session, `3` Allow all apps this session, `7` Always
 allow this app (saved), `5` Always allow all apps (saved), and `4` Deny. A computer approval with no resolved app target offers only `1` and `4`.
