@@ -87,6 +87,11 @@ benchmark runs:
   counters (`turns`, `output_tokens`, `input_tokens`, `cache_tokens`, `cost_usd_micros`)
   seen in the stream, which exist even for a trial killed at the task timeout, because
   the task status events carry the running totals.
+- `scripts/eval/summarize.py` copies those token and cost counters into each trial row.
+  Its totals add `tokens_per_solved_task` (input plus output tokens) and
+  `cost_per_solved_task` (USD) next to the pass rate. Both divide what every trial
+  spent, failed trials included, by the number of passed trials. Both are `null` when
+  no trial passed or no trial recorded usage.
 
 
 ## Why musl?

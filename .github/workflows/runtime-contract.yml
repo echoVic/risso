@@ -114,6 +114,7 @@ jobs:
           mkdir -p "$scratch/home" "$scratch/tmp"
           env -i PATH="$PATH" HOME="$scratch/home" TMPDIR="$scratch/tmp" \
             python3 -m unittest scripts/eval/test_repo_task.py terminal_bench/test_orca_agent.py \
+              scripts/eval/test_summarize.py \
               scripts/eval/code_mode/test_expected.py scripts/eval/code_mode/test_run.py
           env -i PATH="$PATH" HOME="$scratch/home" TMPDIR="$scratch/tmp" \
             python3 -B -m unittest discover -s scripts/eval/capability/tests -v
