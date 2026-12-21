@@ -479,7 +479,10 @@ fn a_new_turn_starts_without_the_external_content_the_last_one_read() {
         read_page(session, "first");
         let request = ThreadTurnRequest::new("start").with_existing_turn_prompt();
         ThreadTurnContext::prepare(config, session, &request).unwrap();
-        assert_eq!(session.conversation().external_reads(), [page.clone()]);
+        assert_eq!(
+            session.conversation().external_reads(),
+            std::slice::from_ref(&page)
+        );
 
         for placement in [
             ThreadTurnPromptPlacement::BacktrackableUser,
