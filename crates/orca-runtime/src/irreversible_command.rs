@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use orca_approval::ApprovalPolicy;
 use orca_core::config::RunConfig;
 use orca_core::tool_types::{ToolName, ToolRequest};
 
@@ -77,10 +78,11 @@ pub(crate) fn check_shell_call(
         // The files it can copy are kept whenever the call goes ahead, also
         // when another part of it asks.
         let (copy, refused) = crate::rewind::plan_deletion_copy(root, &assessment.deletions);
-        if let Some((command, why)) = refused {
+        if let Some((deletion, why)) = refused {
             check.irreversible.push(Irreversible {
                 kind: IrreversibleKind::DeleteUncopied(why),
-                command,
+                command: deletion.command.clone(),
+                written: deletion.written.clone(),
             });
         }
         check.deletion_copy = Some(copy);
@@ -89,9 +91,11 @@ pub(crate) fn check_shell_call(
 }
 
 /// Whether a bash call parked by a background turn must wait for a person
-/// although the approval mode would run it: it does something that cannot
-/// be undone. `arguments` is the call's JSON; `workspace` is where it runs.
+/// although `policy` would run it: it does something that cannot be undone,
+/// and no allow rule names each part that does. `arguments` is the call's
+/// JSON; `workspace` is where it runs.
 pub fn background_shell_call_needs_person(
+    policy: &ApprovalPolicy,
     config: &RunConfig,
     workspace: &Path,
     tool: &str,
@@ -106,7 +110,24 @@ pub fn background_shell_call_needs_person(
     };
     let rewind_root = crate::rewind::checkpoint_root(config, workspace);
     check_shell_call(config, workspace, &request, rewind_root.as_deref())
-        .is_some_and(|check| !check.irreversible.is_empty())
+        .is_some_and(|check| needs_confirmation(policy, tool, &check.irreversible))
+}
+
+/// Whether the irreversible parts of a `tool` call need a person: unless an
+/// allow rule names each of them, as written or as shown, they do. A rule
+/// that only matches the whole line does not count, since its `*` also
+/// covers what is chained after the command it names.
+pub(crate) fn needs_confirmation(
+    policy: &ApprovalPolicy,
+    tool: &str,
+    irreversible: &[Irreversible],
+) -> bool {
+    let texts = irreversible
+        .iter()
+        .map(|part| [part.written.as_str(), part.command.as_str()])
+        .collect::<Vec<_>>();
+    let parts = texts.iter().map(|texts| &texts[..]).collect::<Vec<_>>();
+    policy.requires_irreversible_confirmation(tool, &parts)
 }
 
 /// The lines a person reads in the confirmation, without repeats.
@@ -154,6 +175,10 @@ pub(crate) struct Irreversible {
     pub(crate) kind: IrreversibleKind,
     /// The command as the person and the model see it, e.g. `git push --force`.
     pub(crate) command: String,
+    /// The simple command it is part of, as written: the whole line when
+    /// the line is that one command, else its words joined with spaces. An
+    /// allow rule lets the part run when it names this text or `command`.
+    pub(crate) written: String,
 }
 
 /// A deletion inside the workspace.
@@ -161,6 +186,8 @@ pub(crate) struct Irreversible {
 pub(crate) struct Deletion {
     /// The command that deletes, as shown to the person.
     pub(crate) command: String,
+    /// The command as written; see [`Irreversible::written`].
+    pub(crate) written: String,
     pub(crate) target: DeletionTarget,
 }
 
@@ -451,6 +478,8 @@ pub(crate) fn assess(
         home: scope.home,
         assessment: CommandAssessment::default(),
         placeholders: Vec::new(),
+        whole_line: None,
+        written: String::new(),
     };
     reader.script(command, dialect, Some(cwd), 0);
     reader.assessment
@@ -468,6 +497,10 @@ struct Reader<'a> {
     /// Text that `find -exec` or `xargs` replaces with what it found, in the
     /// script they run: a target holding it cannot be resolved.
     placeholders: Vec<String>,
+    /// The line, when it is one simple command and nothing else.
+    whole_line: Option<String>,
+    /// The simple command being read, as written.
+    written: String,
 }
 
 /// What a deletion target resolves to.
@@ -488,6 +521,13 @@ impl Reader<'_> {
         depth: usize,
     ) {
         let script = crate::shell_words::parse(command, dialect);
+        if depth == 0
+            && script.commands.len() == 1
+            && script.substitutions.is_empty()
+            && script.heredocs.is_empty()
+        {
+            self.whole_line = Some(command.trim().to_string());
+        }
         for (index, words) in script.commands.iter().enumerate() {
             // What the command reads on its input, from a heredoc or a
             // here-string; the last one wins.
@@ -507,9 +547,11 @@ impl Reader<'_> {
     }
 
     fn found(&mut self, kind: IrreversibleKind, command: String) {
-        self.assessment
-            .irreversible
-            .push(Irreversible { kind, command });
+        self.assessment.irreversible.push(Irreversible {
+            kind,
+            command,
+            written: self.written.clone(),
+        });
     }
 
     /// Reads one simple command, which reads `input` from a heredoc or a
@@ -523,7 +565,23 @@ impl Reader<'_> {
         cwd: &mut Option<PathBuf>,
         depth: usize,
     ) {
-        let mut words = crate::shell_words::strip_word_redirections(words);
+        let words = crate::shell_words::strip_word_redirections(words);
+        let written = self.whole_line.take().unwrap_or_else(|| joined(&words));
+        // A nested script read below has its own; this one is restored for
+        // what is found after it.
+        let outer = std::mem::replace(&mut self.written, written);
+        self.simple_command(words, input, dialect, cwd, depth);
+        self.written = outer;
+    }
+
+    fn simple_command(
+        &mut self,
+        mut words: Vec<ShellWord>,
+        input: Option<&str>,
+        dialect: ShellDialect,
+        cwd: &mut Option<PathBuf>,
+        depth: usize,
+    ) {
         let (start, directories) = skip_prefixes(&words, dialect);
         if dialect == ShellDialect::Cmd {
             split_cmd_switches(&mut words, start);
@@ -747,6 +805,7 @@ impl Reader<'_> {
             .deletions
             .extend(inside.into_iter().map(|target| Deletion {
                 command: shown.clone(),
+                written: self.written.clone(),
                 target,
             }));
     }
@@ -2056,10 +2115,12 @@ mod tests {
             [
                 Deletion {
                     command: "rm -rf src build/*.o".into(),
+                    written: "rm -rf src build/*.o".into(),
                     target: DeletionTarget::Path(workspace.root.join("src")),
                 },
                 Deletion {
                     command: "rm -rf src build/*.o".into(),
+                    written: "rm -rf src build/*.o".into(),
                     target: DeletionTarget::Pattern {
                         base: workspace.root.join("build"),
                         pattern: "*.o".into(),
@@ -2220,6 +2281,49 @@ mod tests {
             ],
         );
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn each_irreversible_part_keeps_the_command_it_was_written_in() {
+        let workspace = workspace();
+        let roots = [workspace.root.clone()];
+        let written = |command: &str| {
+            let assessment = assess(
+                command,
+                ShellDialect::Posix,
+                &CommandScope {
+                    cwd: &workspace.root,
+                    roots: &roots,
+                    home: Some(&workspace.home),
+                },
+            );
+            assessment
+                .irreversible
+                .into_iter()
+                .map(|part| part.written)
+                .chain(assessment.deletions.into_iter().map(|part| part.written))
+                .collect::<Vec<_>>()
+        };
+        // Each simple command of a line, with its prefixes.
+        assert_eq!(
+            written("cargo build && git push --force origin main"),
+            ["git push --force origin main"]
+        );
+        assert_eq!(
+            written("echo start; sudo rm -rf /srv/x"),
+            ["sudo rm -rf /srv/x"]
+        );
+        assert_eq!(written("echo start; rm -rf src"), ["rm -rf src"]);
+        // A line that is one command is kept as written.
+        assert_eq!(
+            written("git push --force origin 'main' 2>&1"),
+            ["git push --force origin 'main' 2>&1"]
+        );
+        // A nested script's commands are their own.
+        assert_eq!(
+            written("bash -c 'git push --force'; rm -rf /srv/x"),
+            ["git push --force", "rm -rf /srv/x"]
+        );
     }
 
     #[test]

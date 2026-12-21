@@ -87,20 +87,21 @@ impl<'a> RuntimeToolApprovalPolicy<'a> {
         approval: ApprovalRequest,
         request: &ToolRequest,
     ) -> RuntimeApprovalDecision {
-        self.resolve_with_targets(approval, request, &[], None, false)
+        self.resolve_with_targets(approval, request, &[], None, &[])
             .decision
     }
 
-    /// Resolves a call's approval. `irreversible` marks a call Risso
-    /// recognized as irreversible: where only the mode would allow it, a
-    /// person must confirm it ([`ToolApprovalGate::irreversible_ask`]).
+    /// Resolves a call's approval. `irreversible` lists the parts of the
+    /// call Risso recognized as irreversible: where the approval would allow
+    /// it but no allow rule names each part, a person must confirm it
+    /// ([`ToolApprovalGate::irreversible_ask`]).
     pub(crate) fn resolve_with_targets(
         &mut self,
         approval: ApprovalRequest,
         request: &ToolRequest,
         targets: &[&str],
         prepared_patch: Option<&orca_tools::apply_patch::PreparedPatch>,
-        irreversible: bool,
+        irreversible: &[crate::irreversible_command::Irreversible],
     ) -> ToolApprovalGate {
         let gate = |decision| ToolApprovalGate {
             decision,
@@ -141,11 +142,9 @@ impl<'a> RuntimeToolApprovalPolicy<'a> {
             }
             return gate(RuntimeApprovalDecision::Ask(approval));
         }
-        if irreversible
+        if !irreversible.is_empty()
             && decision.decision == ApprovalDecision::Allow
-            && self
-                .policy
-                .requires_irreversible_confirmation(&tool, target.as_deref())
+            && crate::irreversible_command::needs_confirmation(self.policy, &tool, irreversible)
         {
             return ToolApprovalGate {
                 decision: RuntimeApprovalDecision::Ask(approval),
@@ -176,8 +175,9 @@ impl<'a> RuntimeToolApprovalPolicy<'a> {
 #[derive(Debug)]
 pub(crate) struct ToolApprovalGate {
     pub(crate) decision: RuntimeApprovalDecision,
-    /// The call is irreversible and only its mode would allow it, so it asks
-    /// a person: where nobody can answer, it is denied and the run goes on.
+    /// The call is irreversible and no allow rule names each irreversible
+    /// part, so it asks a person: where nobody can answer, it is denied and
+    /// the run goes on.
     pub(crate) irreversible_ask: bool,
 }
 
@@ -313,7 +313,7 @@ mod tests {
             overlay.preapproved_patch_fingerprint = Some(approved.approval_fingerprint().unwrap());
             let targets: Vec<_> = patch.approval_targets().collect();
             let decision = RuntimeToolApprovalPolicy::new(policy, &mut overlay)
-                .resolve_with_targets(approval.clone(), &request, &targets, Some(patch), false)
+                .resolve_with_targets(approval.clone(), &request, &targets, Some(patch), &[])
                 .decision;
             let actual = match decision {
                 RuntimeApprovalDecision::Allowed(_) => ApprovalDecision::Allow,

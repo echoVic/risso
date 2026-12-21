@@ -1142,6 +1142,7 @@ fn turn_capture_accepts_the_workspace_as_configured() {
 fn deletion_of(path: &Path) -> crate::irreversible_command::Deletion {
     crate::irreversible_command::Deletion {
         command: format!("rm -rf {}", path.display()),
+        written: format!("rm -rf {}", path.display()),
         target: crate::irreversible_command::DeletionTarget::Path(path.to_path_buf()),
     }
 }
@@ -1182,22 +1183,20 @@ fn a_deletion_copy_skips_links_and_folders_a_build_makes_again() {
     // `dist` may hold files nothing makes again.
     std::fs::create_dir_all(root.join("dist")).unwrap();
     std::fs::write(root.join("dist/app.js"), "js").unwrap();
-    let (copy, refused) = crate::rewind::plan_deletion_copy(
-        &root,
-        &[
-            deletion_of(&root.join("env")),
-            deletion_of(&root.join("current")),
-            deletion_of(&root.join(".venv")),
-            deletion_of(&root.join("src")),
-            deletion_of(&root.join("web")),
-            deletion_of(&root.join(".cache")),
-            deletion_of(&root.join(".gradle")),
-            deletion_of(&root.join("tagged")),
-            deletion_of(&root.join("tagged/sub/blob")),
-            deletion_of(&root.join("untagged")),
-            deletion_of(&root.join("dist")),
-        ],
-    );
+    let deletions = [
+        deletion_of(&root.join("env")),
+        deletion_of(&root.join("current")),
+        deletion_of(&root.join(".venv")),
+        deletion_of(&root.join("src")),
+        deletion_of(&root.join("web")),
+        deletion_of(&root.join(".cache")),
+        deletion_of(&root.join(".gradle")),
+        deletion_of(&root.join("tagged")),
+        deletion_of(&root.join("tagged/sub/blob")),
+        deletion_of(&root.join("untagged")),
+        deletion_of(&root.join("dist")),
+    ];
+    let (copy, refused) = crate::rewind::plan_deletion_copy(&root, &deletions);
     assert_eq!(refused, None);
     assert_eq!(
         copy.relative_paths(),
@@ -1205,8 +1204,11 @@ fn a_deletion_copy_skips_links_and_folders_a_build_makes_again() {
     );
     // A socket cannot be copied.
     let _socket = std::os::unix::net::UnixListener::bind(root.join("sock")).unwrap();
+    let deletions = [deletion_of(&root.join("sock"))];
     assert_eq!(
-        crate::rewind::plan_deletion_copy(&root, &[deletion_of(&root.join("sock"))]).1,
+        crate::rewind::plan_deletion_copy(&root, &deletions)
+            .1
+            .map(|(deletion, why)| (deletion.command.clone(), why)),
         Some((
             format!("rm -rf {}", root.join("sock").display()),
             "a special file".to_string()

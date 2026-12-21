@@ -135,12 +135,22 @@ impl ApprovalPolicy {
     }
 
     /// Whether a call the runtime recognized as irreversible must still be
-    /// confirmed by a person: the mode (auto-edit or full-auto) would allow
-    /// it and no permission rule decides it. A matching rule still wins,
-    /// suggest already asks, and plan already denies.
-    pub fn requires_irreversible_confirmation(&self, tool: &str, target: Option<&str>) -> bool {
-        matches!(self.mode, ApprovalMode::AutoEdit | ApprovalMode::FullAuto)
-            && self.rules.matching_decision(tool, target).is_none()
+    /// confirmed by a person although its approval resolved to allow.
+    /// `parts` holds, for each irreversible part of the call, the texts a
+    /// rule may name it by (for a shell command: the sub-command as written
+    /// and as the confirmation shows it). Only an allow rule that matches
+    /// each part lets the call run: a rule that matches the whole call is
+    /// not enough, since its `*` also covers what is chained after it. No
+    /// mode lets it run by itself.
+    pub fn requires_irreversible_confirmation(&self, tool: &str, parts: &[&[&str]]) -> bool {
+        parts.iter().any(|texts| {
+            // The strictest rule that names the part, by any of its texts.
+            texts
+                .iter()
+                .filter_map(|text| self.rules.matching_decision(tool, Some(text)))
+                .max()
+                != Some(Decision::Allow)
+        })
     }
 }
 
@@ -704,33 +714,71 @@ mod tests {
     }
 
     #[test]
-    fn an_irreversible_call_needs_a_person_where_only_the_mode_would_allow_it() {
-        let command = Some("git push --force origin main");
-        for (mode, needed) in [
-            (ApprovalMode::Plan, false),
-            (ApprovalMode::Suggest, false),
-            (ApprovalMode::AutoEdit, true),
-            (ApprovalMode::FullAuto, true),
+    fn an_irreversible_call_needs_a_person_unless_an_allow_rule_names_each_part() {
+        // Each irreversible part as written and as shown.
+        let push: &[&str] = &["git push --force origin main", "git push --force"];
+        let delete: &[&str] = &["sudo rm -rf /srv/x", "rm -rf /srv/x"];
+        let policy = |rules: &[(&str, Decision)]| {
+            ApprovalPolicy::new(ApprovalMode::FullAuto).with_rules(
+                rules
+                    .iter()
+                    .map(|(pattern, decision)| PermissionRule::new("bash", *pattern, *decision))
+                    .collect(),
+            )
+        };
+        // No mode lets it run by itself.
+        for mode in [
+            ApprovalMode::Plan,
+            ApprovalMode::Suggest,
+            ApprovalMode::AutoEdit,
+            ApprovalMode::FullAuto,
         ] {
-            assert_eq!(
-                ApprovalPolicy::new(mode).requires_irreversible_confirmation("bash", command),
-                needed,
+            assert!(
+                ApprovalPolicy::new(mode).requires_irreversible_confirmation("bash", &[push]),
                 "{mode:?}"
             );
         }
-        for decision in [Decision::Allow, Decision::Prompt, Decision::Deny] {
-            let policy = ApprovalPolicy::new(ApprovalMode::FullAuto)
-                .with_rules(vec![PermissionRule::new("bash", "git push *", decision)]);
+        // An allow rule naming the part, as written or as shown, lets it run.
+        for pattern in [
+            "git push *",
+            "git push --force origin main",
+            "git push --force",
+        ] {
             assert!(
-                !policy.requires_irreversible_confirmation("bash", command),
-                "{decision:?}"
-            );
-            assert!(
-                ApprovalPolicy::new(ApprovalMode::AutoEdit)
-                    .with_rules(vec![PermissionRule::new("bash", "cargo *", decision)])
-                    .requires_irreversible_confirmation("bash", command),
-                "{decision:?}"
+                !policy(&[(pattern, Decision::Allow)])
+                    .requires_irreversible_confirmation("bash", &[push]),
+                "{pattern}"
             );
         }
+        // Each part needs one.
+        assert!(
+            policy(&[("git push *", Decision::Allow)])
+                .requires_irreversible_confirmation("bash", &[push, delete])
+        );
+        assert!(
+            !policy(&[
+                ("git push *", Decision::Allow),
+                ("rm -rf /srv/*", Decision::Allow)
+            ])
+            .requires_irreversible_confirmation("bash", &[push, delete])
+        );
+        // A rule for another command, a prompt or a deny rule does not.
+        for rules in [
+            &[("cargo *", Decision::Allow)][..],
+            &[("git push *", Decision::Prompt)],
+            &[("git push *", Decision::Deny)],
+            &[("git push *", Decision::Allow), ("git *", Decision::Deny)],
+            &[
+                ("git push *", Decision::Allow),
+                ("git push --force", Decision::Prompt),
+            ],
+        ] {
+            assert!(
+                policy(rules).requires_irreversible_confirmation("bash", &[push]),
+                "{rules:?}"
+            );
+        }
+        // Nothing irreversible, nothing to confirm.
+        assert!(!policy(&[]).requires_irreversible_confirmation("bash", &[]));
     }
 }

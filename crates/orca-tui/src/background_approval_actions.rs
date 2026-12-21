@@ -47,11 +47,11 @@ pub(crate) fn continue_allowed_background_approvals(
                 .resolve_for_tool(&request, &call.name, target)
                 .decision
                 == ApprovalDecision::Allow;
-            // Only the mode would run an irreversible command: it waits for
-            // the user, as it would ask in the foreground.
+            // An irreversible command that no allow rule names waits for the
+            // user, as it would ask in the foreground.
             let needs_person = allowed
-                && policy.requires_irreversible_confirmation(&call.name, target)
                 && orca_runtime::background_shell_call_needs_person(
+                    &policy,
                     config,
                     Path::new(&state.workspace_path),
                     &call.name,
@@ -242,6 +242,40 @@ mod tests {
                 "git push *",
                 orca_core::approval_types::Decision::Allow,
             ));
+        assert_eq!(
+            resumed(ApprovalMode::FullAuto, call, AppStatus::Idle, &config),
+            [("deploy-call".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn a_rule_for_the_start_of_a_line_does_not_let_a_chained_irreversible_command_continue() {
+        let command = "cargo build && git push --force origin main";
+        let mut call = parked(ActionKind::Shell, "bash");
+        let pending = call.pending_tool_call.as_mut().unwrap();
+        pending.target = Some(command.to_string());
+        pending.arguments = serde_json::json!({ "command": command }).to_string();
+        let mut config = crate::test_support::test_run_config();
+        let allow = |pattern: &str| {
+            orca_core::approval_rules::PermissionRule::new(
+                "bash",
+                pattern,
+                orca_core::approval_types::Decision::Allow,
+            )
+        };
+        config.permission_rules.rules.push(allow("cargo *"));
+        for mode in [
+            ApprovalMode::Suggest,
+            ApprovalMode::AutoEdit,
+            ApprovalMode::FullAuto,
+        ] {
+            assert!(
+                resumed(mode, call.clone(), AppStatus::Idle, &config).is_empty(),
+                "{mode:?}"
+            );
+        }
+        // A rule naming the push itself lets it continue.
+        config.permission_rules.rules.push(allow("git push *"));
         assert_eq!(
             resumed(ApprovalMode::FullAuto, call, AppStatus::Idle, &config),
             [("deploy-call".to_string(), true)]

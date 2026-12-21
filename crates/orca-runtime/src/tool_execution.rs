@@ -1635,7 +1635,7 @@ impl ToolExecutionActor {
                     &invocation.effective,
                     &targets,
                     prepared_patch,
-                    !irreversible.is_empty(),
+                    irreversible,
                 );
             let (approval_decision, irreversible_ask) = (gate.decision, gate.irreversible_ask);
             if matches!(approval_decision, RuntimeApprovalDecision::Ask(_))
@@ -4206,6 +4206,65 @@ mod tests {
         assert_eq!(completion.result.status, ToolStatus::Completed);
         assert!(handler.0.lock().unwrap().is_empty());
         assert!(!workspace.path().join("build").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_allow_rule_lets_an_irreversible_command_run_only_when_it_names_each_part() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("keep.txt");
+        // git fails before it reaches a remote: the folder does not exist.
+        let push = format!(
+            "git -C {} push --force origin main",
+            outside.path().join("no-repo").display()
+        );
+        let remove = format!("rm -rf {}", kept.display());
+        let run = |rules: &[&str], mode: ApprovalMode, command: &str| {
+            let mut config = config_with_permission_rules(PermissionRules {
+                rules: rules
+                    .iter()
+                    .map(|pattern| PermissionRule::new("bash", *pattern, Decision::Allow))
+                    .collect(),
+            });
+            config.approval_mode = mode;
+            let handler = DenyAndRecord::default();
+            let completion =
+                execute_bash_test(workspace.path(), &config, command, Some(&handler), None);
+            let asked = handler.0.lock().unwrap().len();
+            (completion.result.status, asked)
+        };
+        // A rule for the first command matches the whole line, but not the
+        // irreversible command chained after it.
+        for mode in [
+            ApprovalMode::Suggest,
+            ApprovalMode::AutoEdit,
+            ApprovalMode::FullAuto,
+        ] {
+            std::fs::write(&kept, "kept").unwrap();
+            assert_eq!(
+                run(&["cargo *"], mode, &format!("cargo --version && {push}")),
+                (ToolStatus::Denied, 1),
+                "{mode:?}"
+            );
+            assert_eq!(
+                run(&["echo *"], mode, &format!("echo start; {remove}")),
+                (ToolStatus::Denied, 1),
+                "{mode:?}"
+            );
+            assert!(kept.exists(), "{mode:?}");
+        }
+        // A rule naming the irreversible command itself lets it run.
+        assert_eq!(
+            run(
+                &["echo *", &remove],
+                ApprovalMode::FullAuto,
+                &format!("echo start; {remove}")
+            ),
+            (ToolStatus::Completed, 0)
+        );
+        assert!(!kept.exists());
+        assert_eq!(run(&[&push], ApprovalMode::FullAuto, &push).1, 0);
     }
 
     /// Records each approval it is asked for and approves it.

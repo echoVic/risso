@@ -537,13 +537,15 @@ impl DeletionCopy {
 
 /// Lists every file `deletions` would remove below the checkpoint `root`,
 /// so a copy can be kept. Lists what it can, within the caps, and also
-/// returns the first deleting command whose files it could not all list,
-/// with why: the reason reads after "deletes files Risso cannot keep a copy
-/// of".
-pub(crate) fn plan_deletion_copy(
+/// returns the first deletion whose files it could not all list, with why:
+/// the reason reads after "deletes files Risso cannot keep a copy of".
+pub(crate) fn plan_deletion_copy<'a>(
     root: &Path,
-    deletions: &[crate::irreversible_command::Deletion],
-) -> (DeletionCopy, Option<(String, String)>) {
+    deletions: &'a [crate::irreversible_command::Deletion],
+) -> (
+    DeletionCopy,
+    Option<(&'a crate::irreversible_command::Deletion, String)>,
+) {
     let mut lister = DeletionLister {
         root: root.to_path_buf(),
         copy: DeletionCopy::default(),
@@ -553,7 +555,7 @@ pub(crate) fn plan_deletion_copy(
     let mut refused = None;
     for deletion in deletions {
         if let Err(why) = lister.target(&deletion.target) {
-            refused.get_or_insert((deletion.command.clone(), why));
+            refused.get_or_insert((deletion, why));
         }
     }
     (lister.copy, refused)
@@ -1715,6 +1717,7 @@ mod tests {
     fn pattern_deletion(base: &Path, pattern: &str) -> crate::irreversible_command::Deletion {
         crate::irreversible_command::Deletion {
             command: format!("rm -rf {pattern}"),
+            written: format!("rm -rf {pattern}"),
             target: crate::irreversible_command::DeletionTarget::Pattern {
                 base: base.to_path_buf(),
                 pattern: pattern.into(),
@@ -1748,8 +1751,11 @@ mod tests {
         assert_eq!(copied(&copy), ["src/.hidden"]);
         // A pattern starting with `.` matches dotfiles, and .git is not
         // restored by rewind.
+        let deletions = [pattern_deletion(&root, ".*")];
         assert_eq!(
-            plan_deletion_copy(&root, &[pattern_deletion(&root, ".*")]).1,
+            plan_deletion_copy(&root, &deletions)
+                .1
+                .map(|(deletion, why)| (deletion.command.clone(), why)),
             Some((
                 "rm -rf .*".to_string(),
                 "files in .git, which rewind does not restore".to_string()
@@ -1760,6 +1766,7 @@ mod tests {
     fn path_deletion(path: &Path) -> crate::irreversible_command::Deletion {
         crate::irreversible_command::Deletion {
             command: format!("rm -rf {}", path.display()),
+            written: format!("rm -rf {}", path.display()),
             target: crate::irreversible_command::DeletionTarget::Path(path.to_path_buf()),
         }
     }
@@ -1773,17 +1780,15 @@ mod tests {
         std::fs::create_dir_all(root.join("src")).unwrap();
         std::fs::write(root.join("src/a.rs"), "a").unwrap();
         std::fs::write(root.join("notes.txt"), "n").unwrap();
-        let (copy, refused) = plan_deletion_copy(
-            &root,
-            &[
-                path_deletion(&root.join("src")),
-                path_deletion(&root.join(".git")),
-                path_deletion(&root.join("notes.txt")),
-            ],
-        );
+        let deletions = [
+            path_deletion(&root.join("src")),
+            path_deletion(&root.join(".git")),
+            path_deletion(&root.join("notes.txt")),
+        ];
+        let (copy, refused) = plan_deletion_copy(&root, &deletions);
         assert_eq!(copied(&copy), ["notes.txt", "src/a.rs"]);
         assert_eq!(
-            refused,
+            refused.map(|(deletion, why)| (deletion.command.clone(), why)),
             Some((
                 format!("rm -rf {}", root.join(".git").display()),
                 "files in .git, which rewind does not restore".to_string()
