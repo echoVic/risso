@@ -3238,6 +3238,18 @@ impl ChildAgentCoordinator {
                     Ok(())
                 })?;
         self.install_projection(&committed)?;
+        // The checkpoint holds the conversation of the attempts before, with
+        // what they read outside the workspace: the new task has read it too.
+        if let Some(read) = [&record.latest_task_id, &record.source_task_id]
+            .into_iter()
+            .find_map(|earlier| self.task_registry.external_read_in_tree(earlier))
+        {
+            self.task_registry
+                .record_external_read(&committed.latest_task_id, &read)
+                .map_err(|error| AgentContinuationError::Persistence {
+                    message: format!("failed to carry what the resumed child read: {error}"),
+                })?;
+        }
         Ok(PreparedContinuation {
             fork_prefix,
             fork_prefix_ref,
@@ -5302,6 +5314,67 @@ mod tests {
         let resumed = coordinator.prepare_resume(resume_input(&healthy)).unwrap();
         assert_ne!(resumed.attempt_id, healthy.attempt_id);
         assert_eq!(resumed.fork_prefix, healthy.fork_prefix);
+    }
+
+    #[test]
+    fn a_resumed_child_has_read_what_its_checkpoint_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let registry = TaskRegistry::new_persistent("parent".into(), root.path().into()).unwrap();
+        let coordinator = ChildAgentCoordinator::new(registry.clone()).unwrap();
+        let resume = |child: &PreparedContinuation, sequence| {
+            let lease = coordinator.acquire(child).unwrap();
+            let saved = coordinator
+                .commit_checkpoint(
+                    &lease,
+                    lease.revision,
+                    checkpoint(lease.attempt_id.clone(), sequence, 0),
+                )
+                .unwrap();
+            coordinator
+                .commit_terminal(
+                    &lease,
+                    saved.revision,
+                    AgentTerminal::Completed { result: None },
+                )
+                .unwrap();
+            let task = test_continuation_input(&registry);
+            coordinator
+                .prepare_resume(ResumeContinuationInput {
+                    selector: child.continuation_id.to_string(),
+                    parent_task_id: task.parent_task_id,
+                    task_id: task.task_id,
+                    prompt_id: task.prompt_id,
+                    compatibility: child.compatibility.clone(),
+                })
+                .unwrap()
+        };
+        let searched = create_test_fork(&registry);
+        registry
+            .record_external_read(&searched.latest_task_id, "web_search")
+            .unwrap();
+        let resumed = resume(&searched, 0);
+        assert_ne!(resumed.latest_task_id, searched.latest_task_id);
+        assert_eq!(
+            registry
+                .external_read_in_tree(&resumed.latest_task_id)
+                .as_deref(),
+            Some("web_search")
+        );
+        // Resumed again, from the task that carried it.
+        let again = resume(&resumed, 1);
+        assert_eq!(
+            registry
+                .external_read_in_tree(&again.latest_task_id)
+                .as_deref(),
+            Some("web_search")
+        );
+
+        let local = create_test_fork(&registry);
+        let resumed = resume(&local, 0);
+        assert_eq!(
+            registry.external_read_in_tree(&resumed.latest_task_id),
+            None
+        );
     }
 
     #[test]
