@@ -368,39 +368,49 @@ fn recovery_instruction_edit(request: &mut ChatRequest, prompt: &str) -> Option<
     None
 }
 
-/// Whether the whole reply is a tool call written as text, in one of the
-/// forms DeepSeek uses. Prose before or after the markup makes it an answer,
-/// so replies that only talk about the markup are not caught.
+/// Whether the whole reply is tool calls written as text, in the forms
+/// DeepSeek uses: one or more complete call blocks with only whitespace
+/// around and between them. Any prose makes it an answer, so replies that
+/// only talk about the markup are not caught.
 fn is_text_tool_call(content: &str, offered_tools: &[&str]) -> bool {
-    let reply = content.trim();
-    is_dsml_tool_call(reply)
-        || is_tagged_tool_call(reply)
-        || named_tool_tags(offered_tools).any(|name| is_named_tool_call(reply, name))
+    let mut rest = content.trim();
+    if rest.is_empty() {
+        return false;
+    }
+    while !rest.is_empty() {
+        let after = dsml_tool_call_block(rest)
+            .or_else(|| tagged_tool_call_block(rest))
+            .or_else(|| {
+                named_tool_tags(offered_tools).find_map(|name| named_tool_call_block(rest, name))
+            });
+        let Some(after) = after else {
+            return false;
+        };
+        rest = after.trim_start();
+    }
+    true
 }
 
-/// `<｜｜DSML｜｜ calls>…</｜｜DSML｜｜ calls>` with at least one `invoke`.
-fn is_dsml_tool_call(reply: &str) -> bool {
-    let Some(opening) = reply.strip_prefix('<').and_then(strip_dsml_marker) else {
-        return false;
-    };
-    let Some((name, _)) = opening.split_once('>') else {
-        return false;
-    };
+/// `<｜｜DSML｜｜ calls>…</｜｜DSML｜｜ calls>` with at least one `invoke`
+/// at the start of `reply`; returns the text after it.
+fn dsml_tool_call_block(reply: &str) -> Option<&str> {
+    let opening = reply.strip_prefix('<').and_then(strip_dsml_marker)?;
+    let (name, body) = opening.split_once('>')?;
     let name = name.trim();
     if !name.ends_with("calls") {
-        return false;
+        return None;
     }
-    let closing = reply
-        .strip_suffix('>')
-        .and_then(|body| body.rfind("</").map(|start| &body[start + 2..]))
-        .and_then(strip_dsml_marker);
-    if closing.map(str::trim) != Some(name) {
-        return false;
-    }
-    reply.match_indices('<').any(|(start, _)| {
-        strip_dsml_marker(&reply[start + 1..])
-            .is_some_and(|tag| tag.trim_start().starts_with("invoke"))
-    })
+    let (body, after) = body.match_indices("</").find_map(|(start, _)| {
+        let closing = strip_dsml_marker(&body[start + 2..])?;
+        let (closing_name, after) = closing.split_once('>')?;
+        (closing_name.trim() == name).then_some((&body[..start], after))
+    })?;
+    body.match_indices('<')
+        .any(|(start, _)| {
+            strip_dsml_marker(&body[start + 1..])
+                .is_some_and(|tag| tag.trim_start().starts_with("invoke"))
+        })
+        .then_some(after)
 }
 
 /// Strips `｜｜DSML｜｜` (full-width or ASCII bars, any number) from the start
@@ -415,24 +425,25 @@ fn strip_dsml_marker(tag: &str) -> Option<&str> {
     (name.len() < rest.len()).then_some(name)
 }
 
-/// `<tool_call><function=…>…</tool_call>` or `<tool_call>{"name": …}</tool_call>`.
-fn is_tagged_tool_call(reply: &str) -> bool {
-    reply
-        .strip_prefix("<tool_call>")
-        .and_then(|rest| rest.strip_suffix("</tool_call>"))
-        .map(str::trim_start)
-        .is_some_and(|call| call.starts_with("<function=") || call.starts_with('{'))
+/// `<tool_call><function=…>…</tool_call>` or `<tool_call>{"name": …}</tool_call>`
+/// at the start of `reply`; returns the text after it.
+fn tagged_tool_call_block(reply: &str) -> Option<&str> {
+    let (call, after) = reply
+        .strip_prefix("<tool_call>")?
+        .split_once("</tool_call>")?;
+    let call = call.trim_start();
+    (call.starts_with("<function=") || call.starts_with('{')).then_some(after)
 }
 
-/// `<bash>…</bash>`, or the same with another offered tool's name.
-fn is_named_tool_call(reply: &str, name: &str) -> bool {
-    reply
-        .strip_prefix('<')
-        .and_then(|rest| rest.strip_prefix(name))
-        .and_then(|rest| rest.strip_prefix('>'))
-        .and_then(|rest| rest.strip_suffix('>'))
-        .and_then(|rest| rest.strip_suffix(name))
-        .is_some_and(|rest| rest.ends_with("</"))
+/// `<bash>…</bash>`, or the same with another offered tool's name, at the
+/// start of `reply`; returns the text after it.
+fn named_tool_call_block<'r>(reply: &'r str, name: &str) -> Option<&'r str> {
+    let body = reply
+        .strip_prefix('<')?
+        .strip_prefix(name)?
+        .strip_prefix('>')?;
+    let (_, after) = body.split_once(&format!("</{name}>"))?;
+    Some(after)
 }
 
 fn named_tool_tags<'a>(offered_tools: &'a [&'a str]) -> impl Iterator<Item = &'a str> {
@@ -1181,6 +1192,14 @@ async fn request_chat_streaming_with_budget(
                 continue;
             }
             Err(error) => {
+                // The request fails, so nothing is retried here: show what
+                // was held, as it would have streamed, unless it is a tool
+                // call written as text.
+                if let Some(text) = reply_start.release()
+                    && !is_text_tool_call(&text, &offered_tools)
+                {
+                    on_step(&ProviderStep::MessageDelta(text));
+                }
                 merge_usage(&mut accumulated_usage, error.usage);
                 return Err(DeepSeekRequestError::with_usage(
                     error.message,
@@ -4657,6 +4676,10 @@ done
             "<tool_call>\n<function=bash>\n<parameter=command>ls</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=read_file>\n<parameter=path>a</parameter>\n</function>\n</tool_call>",
             "<read_file>\n<path>src/main.rs</path>\n</read_file>",
             "<｜DSML｜function_calls>\n<｜DSML｜invoke name=\"bash\">\n<｜DSML｜parameter name=\"command\" string=\"true\">ls</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜function_calls>",
+            "<bash>ls</bash>\n<bash>pwd</bash>",
+            "<bash>ls</bash>\n\n<read_file>\n<path>a</path>\n</read_file>",
+            &format!("{DSML_TEXT_TOOL_CALL}\n{DSML_TEXT_TOOL_CALL}"),
+            &format!("{TAGGED_TEXT_TOOL_CALL}{BASH_TEXT_TOOL_CALL}"),
         ] {
             assert!(is_text_tool_call(reply, &offered), "{reply}");
         }
@@ -4673,6 +4696,9 @@ done
             "<｜｜DSML｜｜ calls>\nno invocation here\n</｜｜DSML｜｜ calls>",
             "<b>bold</b>",
             "",
+            "<bash>ls</bash>\nThe next example prints the directory.\n<bash>pwd</bash>",
+            "<tool_call>\n{\"name\": \"bash\"}\n</tool_call>\nThen this one:\n<tool_call>\n{\"name\": \"read_file\"}\n</tool_call>",
+            &format!("{DSML_TEXT_TOOL_CALL}\nAnd a second one:\n{DSML_TEXT_TOOL_CALL}"),
         ] {
             assert!(!is_text_tool_call(reply, &offered), "{reply}");
         }
@@ -4815,6 +4841,40 @@ done
             assert_eq!(streamed_text(&emitted), content, "{emitted:?}");
             assert_eq!(bodies.lock().expect("lock captured bodies").len(), 1);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn streaming_answer_held_back_is_streamed_before_a_broken_stream_fails() {
+        let content = "<tool_call> tags describe textual calls.";
+        let mut deltas = vec![serde_json::json!({"reasoning_content": "thinking"})];
+        deltas.extend(content_deltas(content, 4));
+        let mut body = String::new();
+        for delta in &deltas {
+            body.push_str(&format!(
+                "data: {}\n\n",
+                serde_json::json!({"choices": [{"delta": delta, "finish_reason": null}]})
+            ));
+        }
+        body.push_str("data: {not json\n\n");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (base_url, bodies) = spawn_raw_response_sequence_server(vec![response]);
+        let mut conversation = Conversation::new();
+        conversation.add_user("explain".to_string());
+        let config = text_tool_call_config(base_url);
+        let cancel = CancelToken::new();
+        let mut emitted = Vec::new();
+
+        request_chat_streaming(&conversation, &config, &cancel, &mut |step| {
+            emitted.push(step.clone())
+        })
+        .await
+        .expect_err("a broken stream after streamed reasoning fails");
+
+        assert_eq!(streamed_text(&emitted), content, "{emitted:?}");
+        assert_eq!(bodies.lock().expect("lock captured bodies").len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
