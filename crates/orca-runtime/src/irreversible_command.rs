@@ -176,8 +176,9 @@ pub(crate) enum IrreversibleKind {
     /// `del`, `erase`, `rd /s`, `rmdir /s` — on a target outside the workspace.
     DeleteOutside,
     /// The same deletions on a target Risso cannot resolve before the command
-    /// runs: a variable, a command substitution, `~user`, a brace list, or a
-    /// wildcard that reaches outside the workspace.
+    /// runs: a variable, a command substitution, `~user`, a brace list, a
+    /// wildcard that reaches outside the workspace, or what a pipeline sends
+    /// PowerShell's `Remove-Item`.
     DeleteUnresolved,
     /// The same deletions inside the workspace, when Risso cannot keep a copy
     /// of what they delete. Holds why.
@@ -187,7 +188,7 @@ pub(crate) enum IrreversibleKind {
     /// `shred`.
     Shred,
     /// `git reset --hard`, `git checkout -- <paths>`, `git checkout .`,
-    /// `git restore` without `--staged`.
+    /// `git checkout <path>`, `git restore` without `--staged`.
     DiscardChanges,
     /// `git clean -f`.
     CleanUntracked,
@@ -209,7 +210,7 @@ pub(crate) enum IrreversibleKind {
     DeleteRelease,
     /// `kubectl delete`.
     DeleteKubernetes,
-    /// `terraform destroy`, `terraform apply -destroy`.
+    /// `terraform destroy`, `terraform apply -destroy` (or `--destroy`).
     DestroyInfrastructure,
     /// `aws s3 rm`.
     DeleteS3Objects,
@@ -398,8 +399,11 @@ impl Reader<'_> {
         cwd: &mut Option<PathBuf>,
         depth: usize,
     ) {
-        let words = crate::shell_words::strip_word_redirections(words);
+        let mut words = crate::shell_words::strip_word_redirections(words);
         let (start, directories) = skip_prefixes(&words, dialect);
+        if dialect == ShellDialect::Cmd {
+            split_cmd_switches(&mut words, start);
+        }
         let Some(program_word) = words.get(start) else {
             return;
         };
@@ -439,20 +443,20 @@ impl Reader<'_> {
             "remove-item" | "rm" | "del" | "rd" | "rmdir" | "erase" | "ri"
                 if dialect == ShellDialect::PowerShell =>
             {
-                if let Some(targets) = powershell_delete_targets(arguments) {
-                    self.deletion(&targets, dialect, cwd.as_deref(), shown());
+                match powershell_delete_targets(arguments) {
+                    // Without a path it deletes what a pipeline sends it.
+                    Some(targets) if targets.is_empty() => {
+                        self.found(IrreversibleKind::DeleteUnresolved, shown())
+                    }
+                    Some(targets) => self.deletion(&targets, dialect, cwd.as_deref(), shown()),
+                    None => {}
                 }
             }
             "del" | "erase" if dialect == ShellDialect::Cmd => {
                 let targets = cmd_targets(arguments);
                 self.deletion(&targets, dialect, cwd.as_deref(), shown());
             }
-            "rd" | "rmdir"
-                if dialect == ShellDialect::Cmd
-                    && arguments
-                        .iter()
-                        .any(|argument| argument.text.eq_ignore_ascii_case("/s")) =>
-            {
+            "rd" | "rmdir" if dialect == ShellDialect::Cmd && has_cmd_switch(arguments, "s") => {
                 let targets = cmd_targets(arguments);
                 self.deletion(&targets, dialect, cwd.as_deref(), shown());
             }
@@ -484,7 +488,7 @@ impl Reader<'_> {
             "shred" => self.found(IrreversibleKind::Shred, shown()),
             // git commands that discard work or rewrite a remote.
             "git" => {
-                if let Some((kind, command)) = git(arguments) {
+                if let Some((kind, command)) = git(arguments, cwd.as_deref()) {
                     self.found(kind, command);
                 }
             }
@@ -524,7 +528,7 @@ impl Reader<'_> {
             }
             "terraform"
                 if has_word(arguments, "destroy")
-                    || (has_word(arguments, "apply") && has_word(arguments, "-destroy")) =>
+                    || (has_word(arguments, "apply") && has_go_flag(arguments, "destroy")) =>
             {
                 self.found(IrreversibleKind::DestroyInfrastructure, shown())
             }
@@ -1069,6 +1073,62 @@ fn powershell_delete_targets(arguments: &[ShellWord]) -> Option<Vec<ShellWord>> 
     Some(targets)
 }
 
+/// Whether a cmd command has the switch `/name`, alone or joined with
+/// others (`/s/q`).
+fn has_cmd_switch(arguments: &[ShellWord], name: &str) -> bool {
+    arguments.iter().any(|argument| {
+        argument.text.starts_with('/')
+            && argument
+                .text
+                .split('/')
+                .skip(1)
+                .any(|switch| switch.eq_ignore_ascii_case(name))
+    })
+}
+
+/// cmd reads `rd/s/q` as `rd /s/q`: splits the switches off a built-in
+/// command's name at `words[start]`.
+fn split_cmd_switches(words: &mut Vec<ShellWord>, start: usize) {
+    let Some(word) = words.get(start) else {
+        return;
+    };
+    let Some((name, switches)) = word.text.split_once('/') else {
+        return;
+    };
+    if !["rd", "rmdir", "del", "erase", "cd", "chdir"]
+        .iter()
+        .any(|builtin| name.eq_ignore_ascii_case(builtin))
+    {
+        return;
+    }
+    let switches = ShellWord {
+        text: format!("/{switches}"),
+        ..word.clone()
+    };
+    words[start].text = name.to_string();
+    words.insert(start + 1, switches);
+}
+
+/// Whether a Go-style boolean flag is set: `-name`, `--name`, or
+/// `-name=true`.
+fn has_go_flag(arguments: &[ShellWord], name: &str) -> bool {
+    arguments.iter().any(|argument| {
+        let Some(flag) = argument
+            .text
+            .strip_prefix("--")
+            .or_else(|| argument.text.strip_prefix('-'))
+        else {
+            return false;
+        };
+        match flag.split_once('=') {
+            None => flag == name,
+            Some((flag, value)) => {
+                flag == name && matches!(value, "1" | "t" | "T" | "true" | "TRUE" | "True")
+            }
+        }
+    })
+}
+
 /// cmd's operands: the words that are not `/switches`.
 fn cmd_targets(arguments: &[ShellWord]) -> Vec<ShellWord> {
     arguments
@@ -1314,8 +1374,9 @@ fn cmd_script(arguments: &[ShellWord]) -> Option<String> {
     Some(joined(&arguments[index + 1..]))
 }
 
-/// The irreversible part of a git command, with the command to show.
-fn git(arguments: &[ShellWord]) -> Option<(IrreversibleKind, String)> {
+/// The irreversible part of a git command run in `cwd`, with the command to
+/// show.
+fn git(arguments: &[ShellWord], cwd: Option<&Path>) -> Option<(IrreversibleKind, String)> {
     const WITH_VALUE: &[&str] = &[
         "-C",
         "-c",
@@ -1332,9 +1393,19 @@ fn git(arguments: &[ShellWord]) -> Option<(IrreversibleKind, String)> {
         .map(|argument| argument.text.as_str())
         .collect::<Vec<_>>();
     let mut index = 0;
+    // `-C dir` moves where git runs, one after another.
+    let mut git_cwd = cwd.map(Path::to_path_buf);
     while let Some(word) = words.get(index) {
         if !word.starts_with('-') {
             break;
+        }
+        if *word == "-C" {
+            git_cwd = match arguments.get(index + 1) {
+                Some(directory) if !directory.expands && !directory.glob && !directory.brace => {
+                    git_cwd.map(|cwd| cwd.join(&directory.text))
+                }
+                _ => None,
+            };
         }
         index += if WITH_VALUE.contains(word) { 2 } else { 1 };
     }
@@ -1361,8 +1432,43 @@ fn git(arguments: &[ShellWord]) -> Option<(IrreversibleKind, String)> {
                     shown(&rest[separator..].join(" ")),
                 ));
             }
-            rest.contains(&".")
-                .then(|| (IrreversibleKind::DiscardChanges, shown(".")))
+            if rest.contains(&".") {
+                return Some((IrreversibleKind::DiscardChanges, shown(".")));
+            }
+            if let Some(list) = rest
+                .iter()
+                .find(|word| word.starts_with("--pathspec-from-file"))
+            {
+                return Some((IrreversibleKind::DiscardChanges, shown(list)));
+            }
+            // A new or detached branch is not a path.
+            if rest.iter().any(|word| {
+                matches!(*word, "--orphan" | "--detach")
+                    || (word.starts_with('-')
+                        && !word.starts_with("--")
+                        && word.contains(['b', 'B']))
+            }) {
+                return None;
+            }
+            // Without `--`, git reads the words after a commit as paths, and
+            // a lone word naming a file or folder as a path too.
+            let positionals = rest
+                .iter()
+                .copied()
+                .filter(|word| !word.starts_with('-'))
+                .collect::<Vec<_>>();
+            let path = match positionals.as_slice() {
+                [] => None,
+                [_, paths @ ..] if !paths.is_empty() => Some(paths.join(" ")),
+                [only] => match &git_cwd {
+                    Some(cwd) => std::fs::symlink_metadata(cwd.join(only))
+                        .is_ok()
+                        .then(|| only.to_string()),
+                    None => None,
+                },
+                _ => None,
+            };
+            path.map(|path| (IrreversibleKind::DiscardChanges, shown(&path)))
         }
         "restore" => {
             let staged = option("--staged", 'S').is_some();
@@ -2082,6 +2188,74 @@ mod tests {
                     "find . -exec sh -c 'echo \"$1\"' _ {} \\;".into(),
                     vec![],
                 ),
+            ],
+        );
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
+    fn listed_forms_the_first_reading_missed_are_caught() {
+        use IrreversibleKind::*;
+        use ShellDialect::{Cmd, Posix, PowerShell};
+        let workspace = workspace();
+        let failures = mismatches(
+            &workspace,
+            &workspace.root,
+            vec![
+                (
+                    PowerShell,
+                    "Get-ChildItem *.log | Remove-Item".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (
+                    PowerShell,
+                    "ls | rm -Recurse -Force".into(),
+                    vec![DeleteUnresolved],
+                ),
+                (PowerShell, "Remove-Item -WhatIf".into(), vec![]),
+                (Cmd, "rd /s/q Z:\\x".into(), vec![DeleteOutside]),
+                (Cmd, "rmdir /S/Q ..\\sibling".into(), vec![DeleteOutside]),
+                (Cmd, "rd /q/s Z:\\x".into(), vec![DeleteOutside]),
+                (Cmd, "rd/s/q Z:\\x".into(), vec![DeleteOutside]),
+                (Cmd, "rd /s/q target".into(), vec![]),
+                (Cmd, "rd /q Z:\\empty".into(), vec![]),
+                (
+                    Posix,
+                    "terraform apply --destroy".into(),
+                    vec![DestroyInfrastructure],
+                ),
+                (
+                    Posix,
+                    "terraform apply -destroy=true -auto-approve".into(),
+                    vec![DestroyInfrastructure],
+                ),
+                (Posix, "terraform apply -destroy=false".into(), vec![]),
+                (Posix, "git checkout notes.txt".into(), vec![DiscardChanges]),
+                (Posix, "git checkout src".into(), vec![DiscardChanges]),
+                (
+                    Posix,
+                    "git checkout HEAD~1 notes.txt".into(),
+                    vec![DiscardChanges],
+                ),
+                (
+                    Posix,
+                    "git -C src checkout ../notes.txt".into(),
+                    vec![DiscardChanges],
+                ),
+                (Posix, "git checkout main".into(), vec![]),
+                (
+                    Posix,
+                    "git checkout --pathspec-from-file=list".into(),
+                    vec![DiscardChanges],
+                ),
+                (
+                    Posix,
+                    "cd \"$X\" && git checkout HEAD a b".into(),
+                    vec![DiscardChanges],
+                ),
+                (Posix, "cd \"$X\" && git checkout main".into(), vec![]),
+                (Posix, "git checkout -b notes.txt".into(), vec![]),
+                (Posix, "git checkout -B feature origin/main".into(), vec![]),
             ],
         );
         assert!(failures.is_empty(), "{failures:#?}");
