@@ -1177,7 +1177,8 @@ impl AppState {
                 self.interaction.pending_submission = None;
                 self.close_transcript_search();
                 self.set_status(AppStatus::WaitingApproval);
-                let options = if ApprovalDialog::is_schedule_preview(&tool, preview.as_deref()) {
+                let options = if ApprovalDialog::is_confirmation_preview(&tool, preview.as_deref())
+                {
                     vec![ApprovalOption::Once, ApprovalOption::Deny]
                 } else {
                     ApprovalDialog::options_for(&tool, target.as_deref())

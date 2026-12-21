@@ -408,12 +408,16 @@ pub struct ApprovalDialog {
 }
 
 impl ApprovalDialog {
-    pub(crate) fn is_schedule_preview(tool: &str, preview: Option<&str>) -> bool {
-        tool == "schedule" && preview.is_some()
+    /// A card the person confirms or refuses, with what it would do shown in
+    /// full: a recurring task, or a memory change in a turn that read
+    /// external content. It offers no "always", no session grant answers it,
+    /// and refusing it lets the turn go on.
+    pub(crate) fn is_confirmation_preview(tool: &str, preview: Option<&str>) -> bool {
+        matches!(tool, "schedule" | "memory_write") && preview.is_some()
     }
 
-    pub(crate) fn is_schedule_card(&self) -> bool {
-        Self::is_schedule_preview(&self.tool, self.diff.as_deref())
+    pub(crate) fn is_confirmation_card(&self) -> bool {
+        Self::is_confirmation_preview(&self.tool, self.diff.as_deref())
     }
 
     /// Tools whose target is inherently dynamic (e.g. search queries) —
