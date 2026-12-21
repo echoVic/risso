@@ -1316,11 +1316,14 @@ impl ThreadActor {
                 });
             let tool =
                 self.surface_tool_for_runtime_request(snapshot, &fence, &request, &active.config)?;
-            let schedule = active.config.alarms.interactive
-                && tool.name.as_str() == "schedule"
-                && approval.tool.as_deref() == Some("schedule")
+            // A recurring task, or a memory change in a turn that read
+            // external content, waits for a person: with nobody attached who
+            // can answer, it is refused at once.
+            let confirmation = active.config.alarms.interactive
+                && matches!(tool.name.as_str(), "schedule" | "memory_write")
+                && approval.tool.as_deref() == Some(tool.name.as_str())
                 && approval.preview.is_some();
-            if schedule && !self.can_answer_tool_approval(&fence) {
+            if confirmation && !self.can_answer_tool_approval(&fence) {
                 return Err(io::Error::new(
                     io::ErrorKind::NotConnected,
                     "no runtime surface can answer tool approval",
@@ -1366,7 +1369,7 @@ impl ThreadActor {
                                 .find(|tool| tool.name == name)
                                 == Some(turn_tool)
                         }));
-            let recovery_disposition = if can_restore_tool_definition && !schedule {
+            let recovery_disposition = if can_restore_tool_definition && !confirmation {
                 let execution_context_fingerprint =
                     cold_recovery_tool_approval_config_fingerprint(&self.config, &snapshot);
                 let capsule = surface::DurableInteractionContinuationCapsule::try_new_restartable(
@@ -4230,11 +4233,14 @@ impl ThreadActor {
         .is_some_and(|operation| {
             matches!(&operation.intent.origin, surface::OperationOrigin::Headless)
         });
+        // The answer resumes the turn the restart cut off: it keeps what
+        // that turn read.
         let request = if headless {
             HostedTurnRequest::headless_session(notification)
         } else {
             HostedTurnRequest::new(notification)
         }
+        .with_started_by_person(false)
         .with_turn_id(turn_id)
         .with_generation_handlers(move |_, cancel| {
             HostedGenerationHandlers::default()

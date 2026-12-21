@@ -26,7 +26,7 @@ pub(crate) fn handle_approval_dialog_key(
         && state
             .approval_dialog
             .as_ref()
-            .is_some_and(crate::types::ApprovalDialog::is_schedule_card)
+            .is_some_and(crate::types::ApprovalDialog::is_confirmation_card)
     {
         return;
     }

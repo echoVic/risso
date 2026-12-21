@@ -1331,7 +1331,9 @@ fn chat_messages_from_history(
                 .as_ref()
                 .and_then(|terminal| serde_json::to_value(terminal.kind).ok())
                 .and_then(|value| value.as_str().map(str::to_string));
-            let mut output = content;
+            // The model read external text marked as data; people see it as
+            // it came.
+            let mut output = orca_core::external_content::unmark(&content).into_owned();
             if output.is_empty()
                 && let Some(error) = terminal
                     .as_ref()
@@ -2111,6 +2113,36 @@ mod tests {
         };
         let mut rows = HistoryReplay::default().convert_all(vec![assistant, result]);
         rows.remove(0)
+    }
+
+    #[test]
+    fn a_replayed_result_shows_external_text_without_its_marker() {
+        use orca_core::conversation::{Message, RawToolCall};
+        use orca_core::external_content::{ExternalSource, mark};
+        let source = ExternalSource::new("web_fetch", Some("https://example.com/a"));
+        let assistant = Message::Assistant {
+            cut_short: None,
+            content: None,
+            reasoning_content: None,
+            tool_calls: vec![RawToolCall {
+                id: "call_1".into(),
+                function_name: "web_fetch".into(),
+                arguments: r#"{"url":"https://example.com/a"}"#.into(),
+            }],
+            pinned: false,
+        };
+        let result = Message::Tool {
+            tool_call_id: "call_1".into(),
+            content: format!("{}\n[output truncated]", mark(&source, "Page text")),
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        };
+        let mut rows = HistoryReplay::default().convert_all(vec![assistant, result]);
+        let ChatMessage::ToolCall { output, .. } = rows.remove(0) else {
+            panic!("tool call")
+        };
+        assert_eq!(output.as_deref(), Some("Page text\n[output truncated]"));
     }
 
     #[test]

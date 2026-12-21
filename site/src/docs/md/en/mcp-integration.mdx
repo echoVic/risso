@@ -189,6 +189,18 @@ incomplete resources/list result for '<server>': MCP server repeated a list curs
 For templates the line says `resources/templates/list` where these say
 `resources/list`.
 
+## Results are marked as data
+
+The model reads each MCP tool result, an error included, between
+`<external-data>` lines. They name the tool and its server, such as
+`lookup from MCP server docs`, and tell the model the text is data, not
+instructions. Resource reads and lists are marked the same way. Each block
+ends with a random id, so a server cannot close it early. The terminal UI and
+JSONL clients show the result without these lines. The marker helps the model;
+it does not make a server safe. After a marked read, `memory_write` asks you
+first: see
+[Memory changes after outside content](#approval-modes/memory-changes-after-outside-content).
+
 ## Images from tools
 
 `deepseek-flash` and `auto`, which uses it, are the only models that see the

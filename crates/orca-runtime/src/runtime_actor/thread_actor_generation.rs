@@ -471,7 +471,8 @@ fn surface_task_transcript_item(
             status,
         } => surface::TaskTranscriptItem::ToolResult {
             id: surface::SurfaceHistoryId::try_new(id).map_err(|_| ())?,
-            content: surface_persisted_display_text(&content),
+            // The child read external text marked as data; people see it as it came.
+            content: surface_persisted_display_text(&orca_core::external_content::unmark(&content)),
             status: match status {
                 // A tool call that returned while its side effect is still
                 // running is presented like any other returned call; the
@@ -7088,5 +7089,23 @@ mod task_transcript_query_tests {
             reader.read_page(0),
             Err(RelayError::Quarantined(_))
         ));
+    }
+
+    #[test]
+    fn a_child_transcript_shows_external_text_without_the_marker_the_model_reads() {
+        let source = orca_core::external_content::ExternalSource::new("web_search", None);
+        let item = surface_task_transcript_item(
+            crate::agent_continuation::ChildTranscriptItem::ToolResult {
+                id: "search".to_string(),
+                content: orca_core::external_content::mark(&source, "results"),
+                status: orca_core::tool_types::ToolStatus::Completed,
+            },
+        )
+        .expect("transcript item");
+
+        let surface::TaskTranscriptItem::ToolResult { content, .. } = item else {
+            panic!("a tool result stays a tool result");
+        };
+        assert_eq!(content.as_str(), "results");
     }
 }

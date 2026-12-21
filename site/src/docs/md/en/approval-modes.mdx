@@ -265,6 +265,29 @@ needs a force push.` The denial alone does not change the exit code of
 `risso exec`. An ACP client is asked like the TUI; a client that cancels the
 approval denies the call as before.
 
+## Memory changes after outside content
+
+In a turn that read text from outside the workspace, `memory_write` asks
+before it creates, updates or deletes a memory, in every mode, `full-auto`
+included. That text is a `web_search` or `web_fetch` result, an MCP result,
+what computer use read from the screen, or what a child agent, a workflow or
+a recurring-task run reports when it, or an agent below it, read any of
+these, or the notes an earlier run wrote after reading them. A report that arrives while no turn runs, or as a turn starts, counts
+for the turn it is delivered into: the next one to start. A resumed workflow that
+reuses an agent's earlier answer counts what that agent read when it ran, or,
+when Risso has no record of that, whether the agent could search the web or
+start a child agent. The card gives the reason, such as
+`This turn read external content (web_fetch https://example.com/notes). Confirm before it becomes a memory.`,
+and shows the memory. **Confirm** makes the change; **Refuse**, or Esc, drops
+it, and the turn goes on. There is no "always allow". A deny rule for
+`memory_write` refuses without asking. Automatic memory does not capture
+such a turn at all. The next turn you start begins unmarked, except
+for the reports delivered into it. A turn Risso starts on its own, for an
+alarm, finished agents or a goal's next step, keeps what the turn before it
+read, and an alarm set after reading such text brings that with its note.
+A turn that goes on after a restart still counts what it had read. Command
+output, such as `curl` in `bash`, and files in the workspace do not count.
+
 ## Approvals for background turns
 
 A turn moved to the background with `Ctrl+B` stops at the first tool call that

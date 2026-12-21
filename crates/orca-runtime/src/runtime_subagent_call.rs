@@ -853,16 +853,18 @@ impl RuntimeSubagentBatch {
         // creating its own, so capacity accounting and the model's view of the
         // task describe the same task.
         invocation.submitted_task_id = Some(task_id.clone());
+        let (registry, child_task_id) = (self.registry.clone(), task_id.clone());
         let join = match thread::Builder::new()
             .name(format!("orca-subagent-{}", tool_request.id))
             .spawn(move || {
                 // Disconnect the parent watcher when the worker exits.
                 let _parent_watcher_stop = parent_watcher_stop;
-                let output =
+                let mut output =
                     run_subagent_worker(invocation, lifecycle, started_task, worker_cancel);
                 if let Some(cancel) = threaded_cancel {
                     cancel.cancel();
                 }
+                mark_what_the_child_read(&registry, &child_task_id, &mut output.result);
                 output
             }) {
             Ok(join) => join,
@@ -1120,6 +1122,23 @@ impl Drop for RuntimeSubagentBatch {
                 "the submitting turn ended before this task could start".to_string(),
             );
         }
+    }
+}
+
+/// Marks a child's result as external when the child, or a task below it,
+/// read content from outside the workspace.
+pub(crate) fn mark_what_the_child_read(
+    registry: &TaskRegistry,
+    task_id: &str,
+    result: &mut ToolResult,
+) {
+    if result.external.is_none()
+        && let Some(read) = registry.external_read_in_tree(task_id)
+    {
+        result.external = Some(orca_core::external_content::ExternalSource::new(
+            result.name.as_str(),
+            Some(&format!("via {read}")),
+        ));
     }
 }
 

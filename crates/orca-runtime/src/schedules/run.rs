@@ -271,7 +271,14 @@ pub(crate) fn run_end(
     }
 }
 
-pub(crate) fn run_prompt<Tz: TimeZone>(run: &DueRun, notes: &str, tz: &Tz) -> String {
+/// The run's first message. `notes_read` is what the run that wrote the
+/// notes had read from outside the workspace; the notes are then marked.
+pub(crate) fn run_prompt<Tz: TimeZone>(
+    run: &DueRun,
+    notes: &str,
+    notes_read: Option<&str>,
+    tz: &Tz,
+) -> String {
     let local_time = |ms| {
         chrono::DateTime::<Utc>::from_timestamp_millis(ms).map_or_else(
             || ms.to_string(),
@@ -308,7 +315,17 @@ pub(crate) fn run_prompt<Tz: TimeZone>(run: &DueRun, notes: &str, tz: &Tz) -> St
                 format!("{}, outcome: {outcome}", local_time(ms))
             },
         );
-    let notes = if notes.is_empty() { "(empty)" } else { notes };
+    let notes = match notes_read {
+        _ if notes.is_empty() => "(empty)".to_owned(),
+        Some(read) => orca_core::external_content::mark_repeatably(
+            &orca_core::external_content::ExternalSource::new(
+                "task-notes",
+                Some(&format!("via {read}")),
+            ),
+            notes,
+        ),
+        None => notes.to_owned(),
+    };
     let mode = match task.mode {
         TaskMode::AutoEdit => {
             "Mode: auto-edit. You can edit files in this project. Shell commands have no network access and cannot write to the repository's git metadata: do not commit, branch or stash. A call that asks for approval ends this run as failed."
@@ -612,7 +629,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                run_prompt(&due_run(mode, None), "Keep this", &Utc),
+                run_prompt(&due_run(mode, None), "Keep this", None, &Utc),
                 format!(
                     "<scheduled-run task=\"s1\" name=\"Check &amp; report\">\n\
                      This is a run of a recurring task the person scheduled. Nobody is watching it and nobody can answer a question.\n\

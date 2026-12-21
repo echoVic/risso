@@ -1129,12 +1129,14 @@ impl InteractiveSession {
         if parts.recorded && parts.writer.is_none() {
             return Ok(());
         }
+        // Between turns: the next turn reads what is delivered now.
         feed.deliver_reports(
             store,
             parts.conversation,
             parts.writer,
             || surface_seq,
             |_| Ok(()),
+            crate::schedules::delivery::NoticeReader::NextTurn,
         )
     }
 

@@ -154,6 +154,10 @@ incomplete resources/list result for '<server>': MCP server repeated a list curs
 
 模板列表的这一行里，`resources/list` 换成 `resources/templates/list`。
 
+## 结果标记为数据
+
+模型读到的每个 MCP 工具结果（包括错误）都夹在两行 `<external-data>` 之间。这两行写明工具和它的服务器，比如 `lookup from MCP server docs`，并告诉模型其中的文字是数据，不是指令。资源的读取和列表也一样标记。每一块都以一个随机 id 结尾，服务器没法提前结束它。终端界面和 JSONL 客户端显示结果时不带这两行。这个标记只是帮助模型，并不能让服务器变得安全。读过带标记的内容后，`memory_write` 会先问你，见[读取外部内容之后的记忆修改](#approval-modes/读取外部内容之后的记忆修改)。
+
 ## 工具返回的图片
 
 只有 `deepseek-flash` 和使用它的 `auto` 能在 tool 消息中直接看到 MCP 工具返回的图片。`deepseek-v4-pro` 和自定义模型（即使声明了 `supports_images = true`）收到的是一句说明，告诉模型它看不到这些图片。仅接受 PNG、JPEG、GIF 和 WebP，解码后每张不超过 5 MiB；不符合的图片会被丢弃，并留下说明原因的文字。单个 MCP 响应连同图片最多 16 MiB，超过时这次调用会失败。

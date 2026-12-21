@@ -28459,3 +28459,41 @@ fn recorded_surface_resume_replays_metadata_changed_across_wall_clock_advance() 
     assert!(second_thread.created_at <= second_thread.updated_at);
     second_host.shutdown().expect("shutdown second resume host");
 }
+
+#[test]
+fn surface_history_shows_external_text_without_the_marker_the_model_reads() {
+    let source =
+        orca_core::external_content::ExternalSource::new("lookup", Some("from MCP server docs"));
+    let history = surface_history_messages(&[
+        Message::Tool {
+            tool_call_id: "lookup".to_string(),
+            content: format!(
+                "ERROR: {}",
+                orca_core::external_content::mark(&source, "server said no")
+            ),
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        },
+        Message::system(format!(
+            "<task-notification>Child agent a finished:\n{}</task-notification>",
+            orca_core::external_content::mark_repeatably(&source, "the report")
+        )),
+    ])
+    .expect("history");
+
+    let [
+        surface::SurfaceHistoryMessage::Tool { content, .. },
+        surface::SurfaceHistoryMessage::System {
+            content: notice, ..
+        },
+    ] = history.as_slice()
+    else {
+        panic!("a tool message and a notice: {history:?}");
+    };
+    assert_eq!(content.as_str(), "ERROR: server said no");
+    assert_eq!(
+        notice.as_str(),
+        "<task-notification>Child agent a finished:\nthe report</task-notification>"
+    );
+}

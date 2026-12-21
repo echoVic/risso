@@ -37,7 +37,7 @@ pub(crate) fn resolve_approval_option(
     if state
         .approval_dialog
         .as_ref()
-        .is_some_and(crate::types::ApprovalDialog::is_schedule_card)
+        .is_some_and(crate::types::ApprovalDialog::is_confirmation_card)
         && !matches!(option, ApprovalOption::Once | ApprovalOption::Deny)
     {
         return;
@@ -190,7 +190,7 @@ fn resolve_approval(
             || state
                 .approval_dialog
                 .as_ref()
-                .is_some_and(crate::types::ApprovalDialog::is_schedule_card)
+                .is_some_and(crate::types::ApprovalDialog::is_confirmation_card)
         {
             state.enter_running();
         } else {

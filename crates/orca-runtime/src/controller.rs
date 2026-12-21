@@ -358,6 +358,7 @@ pub struct ThreadTurnRequest {
     workflow_lifecycle_ingress: Option<Arc<dyn RuntimeWorkflowLifecycleIngress>>,
     defer_cancel_terminal: bool,
     coalesce_jsonl_deltas: bool,
+    started_by_person: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -520,8 +521,18 @@ impl<'a> ThreadTurnContext<'a> {
             request.prompt_placement() == ThreadTurnPromptPlacement::ExistingTurn,
         );
         crate::skill_context::refresh_catalog(parts.conversation, &cwd);
-        if request.prompt_placement() != ThreadTurnPromptPlacement::ExistingTurn {
+        if request.prompt_placement() == ThreadTurnPromptPlacement::ExistingTurn {
+            parts.conversation.continue_turn_external_reads();
+        } else {
             parts.conversation.replace_skill_context(None);
+            // A turn a person starts reads only the notices delivered since
+            // the last one. A turn Risso starts (an alarm, a wake for finished
+            // agents, a goal's next step) keeps what the last one read.
+            if request.started_by_person() {
+                parts.conversation.start_turn_external_reads();
+            } else {
+                parts.conversation.continue_turn_external_reads();
+            }
             if let Some(note) =
                 agent_common::plan_mode_switch_note(parts.conversation, config.approval_mode)
             {
@@ -1167,6 +1178,7 @@ impl ThreadTurnCompletion {
             self.status.clone(),
             transcript_committed,
             request.emit_session_completed(),
+            !session.conversation().external_reads().is_empty(),
         ) {
             if let Err(error) = session.enqueue_automatic_memory_turn(
                 config,
@@ -1279,7 +1291,24 @@ impl ThreadTurnRequest {
             workflow_lifecycle_ingress: None,
             defer_cancel_terminal: false,
             coalesce_jsonl_deltas: false,
+            started_by_person: true,
         }
+    }
+
+    /// Whether a person started the turn, rather than Risso (an alarm, a
+    /// wake for finished agents, a goal's next step).
+    pub fn with_started_by_person(mut self, started: bool) -> Self {
+        self.started_by_person = started;
+        self
+    }
+
+    pub fn started_by_person(&self) -> bool {
+        use orca_core::goal_runtime::GoalTurnOrigin;
+        self.started_by_person
+            && !matches!(
+                self.goal_turn_origin,
+                Some(GoalTurnOrigin::Continuation | GoalTurnOrigin::WorkflowNotification)
+            )
     }
 
     pub(crate) fn with_jsonl_delta_coalescing(mut self, enabled: bool) -> Self {
@@ -2402,11 +2431,13 @@ fn drain_turn_start_notices(
         .and_then(ExtensionData::get::<Arc<crate::schedules::delivery::DeliveryFeed>>);
     let surface = thread_extensions.and_then(ExtensionData::get::<crate::surface::SurfaceHub>);
     let parts = session.runtime_parts();
+    // The turn has not started: it reads these once it clears the last one's.
     crate::runtime_turn_loop::deliver_boundary_notices(
         parts.conversation,
         parts.writer,
         parts.task_registry,
         None,
+        crate::schedules::delivery::NoticeReader::NextTurn,
         crate::runtime_turn_loop::BoundaryNoticeSources {
             alarms: alarms.as_deref().map(Arc::as_ref),
             schedules: schedules.as_deref().map(Arc::as_ref),

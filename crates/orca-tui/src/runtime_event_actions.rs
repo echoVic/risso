@@ -107,7 +107,7 @@ pub(crate) fn terminal_notification_for_event(
             mcp_definition_changed,
             ..
         } if *mcp_definition_changed
-            || crate::types::ApprovalDialog::is_schedule_preview(tool, preview.as_deref())
+            || crate::types::ApprovalDialog::is_confirmation_preview(tool, preview.as_deref())
             || !state.approval_is_allowlisted(tool, target.as_deref()) =>
         {
             "Approval required"
@@ -279,7 +279,7 @@ pub(crate) fn handle_runtime_event(
         preview,
         mcp_definition_changed: false,
     } = &tui_event
-        && !crate::types::ApprovalDialog::is_schedule_preview(tool, preview.as_deref())
+        && !crate::types::ApprovalDialog::is_confirmation_preview(tool, preview.as_deref())
         && state.approval_is_allowlisted(tool, target.as_deref())
     {
         vim_state.flush_pending_insert_escape(textarea);

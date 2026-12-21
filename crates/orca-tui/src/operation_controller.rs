@@ -1526,7 +1526,7 @@ impl TuiSurfaceTaskControl {
                 mcp_definition_changed,
                 ..
             } => {
-                let target = if crate::types::ApprovalDialog::is_schedule_preview(
+                let target = if crate::types::ApprovalDialog::is_confirmation_preview(
                     tool.name.as_str(),
                     preview.as_ref().map(|value| value.as_str()),
                 ) {

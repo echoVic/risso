@@ -387,6 +387,9 @@ fn normalise_url(raw: &str) -> Option<String> {
     }
     match parsed.scheme() {
         "https" => {}
+        // Tests serve their pages over plain HTTP on this machine.
+        #[cfg(any(test, feature = "test-utils"))]
+        "http" if parsed.host().is_some_and(is_loopback) => {}
         "http" => {
             parsed.set_scheme("https").ok()?;
         }
@@ -397,6 +400,15 @@ fn normalise_url(raw: &str) -> Option<String> {
         return None;
     }
     Some(parsed.to_string())
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+fn is_loopback(host: url::Host<&str>) -> bool {
+    match host {
+        url::Host::Ipv4(ip) => ip.is_loopback(),
+        url::Host::Ipv6(ip) => ip.is_loopback(),
+        url::Host::Domain(_) => false,
+    }
 }
 
 /// The non-empty dot-separated labels of `host`, so `nas.` counts as one.
@@ -518,7 +530,7 @@ fn build_client() -> Result<reqwest::Client, FetchError> {
         .timeout(FETCH_TIMEOUT)
         .user_agent(USER_AGENT)
         .redirect(reqwest::redirect::Policy::none()); // we follow redirects manually
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-utils"))]
     let builder = builder.no_proxy();
     builder.build().map_err(|e| {
         FetchError::failed(

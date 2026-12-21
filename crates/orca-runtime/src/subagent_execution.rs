@@ -752,11 +752,16 @@ pub(crate) fn execute_subagent_tool_with_activity_ingress<W: io::Write>(
         let mut payload = crate::task_view::TaskView::of_task(task_registry, &record).to_json();
         payload["accepted"] = serde_json::json!(true);
         payload["replayed"] = serde_json::json!(true);
-        let result = if record.status.is_active() {
+        let mut result = if record.status.is_active() {
             tool_types::ToolResult::running(tool_request, payload.to_string(), false)
         } else {
             tool_types::ToolResult::completed(tool_request, payload.to_string(), false)
         };
+        crate::runtime_subagent_call::mark_what_the_child_read(
+            task_registry,
+            &record.id,
+            &mut result,
+        );
         return Ok((result, None));
     }
     if let Some(selector) = request.resume_from.as_deref() {

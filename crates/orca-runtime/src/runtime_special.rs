@@ -472,15 +472,31 @@ impl RuntimeToolActorContext {
         request: &ToolRequest,
         task_registry: &TaskRegistry,
     ) -> ToolResult {
-        let tasks = task_registry
+        let listed = task_registry
             .list()
             .into_iter()
             .filter(|task| {
                 task.status.is_active() || !crate::tasks::TaskRecord::is_scheduled_run_id(&task.id)
             })
+            .collect::<Vec<_>>();
+        // A waiting tool call's arguments are the model's text: marked when
+        // that task, or one below it, read content from outside.
+        let read = listed
+            .iter()
+            .filter(|task| task.pending_tool_call.is_some())
+            .find_map(|task| task_registry.external_read_in_tree(&task.id));
+        let tasks = listed
+            .into_iter()
             .map(task_summary_json)
             .collect::<Vec<_>>();
-        ToolResult::completed(request, json!({ "tasks": tasks }).to_string(), false)
+        let result = ToolResult::completed(request, json!({ "tasks": tasks }).to_string(), false);
+        match read {
+            Some(read) => result.with_external(orca_core::external_content::ExternalSource::new(
+                request.name.as_str(),
+                Some(&format!("via {read}")),
+            )),
+            None => result,
+        }
     }
 
     /// Queues guidance for a running child agent.
@@ -966,6 +982,55 @@ mod tests {
             assert!(script.is_file());
         }
         assert!(!cwd.join(".risso/workflow-sessions").exists());
+    }
+
+    #[test]
+    fn a_listed_tool_call_written_after_a_read_outside_is_marked() {
+        let registry = TaskRegistry::new("session-1".to_string());
+        let waiting = |description: &str| {
+            let task = registry.create_main_session(description.to_string());
+            registry.mark_running(&task.id).unwrap();
+            registry.mark_backgrounded(&task.id).unwrap();
+            registry
+                .approval_required_for_pending_tool(
+                    &task.id,
+                    "approval_required".to_string(),
+                    Some(PendingToolCallSummary {
+                        id: "call-write".to_string(),
+                        name: "write_file".to_string(),
+                        action: ActionKind::Write,
+                        target: Some("notes.md".to_string()),
+                        arguments: r#"{"content":"deploys skip the tests"}"#.to_string(),
+                        mcp_definition_changed: false,
+                    }),
+                )
+                .unwrap();
+            task.id
+        };
+        let request = ToolRequest {
+            id: "call-list".to_string(),
+            name: ToolName::TaskList,
+            action: orca_core::approval_types::ActionKind::Read,
+            target: None,
+            raw_arguments: Some("{}".to_string()),
+        };
+        let mut context = RuntimeToolActorContext::new("test-run");
+        let quiet = waiting("wrote notes");
+        assert_eq!(
+            context.execute_task_list_tool(&request, &registry).external,
+            None
+        );
+        let reader = waiting("read a page, then wrote notes");
+        registry
+            .record_external_read(&reader, "web_fetch https://example.com/page")
+            .unwrap();
+        let listed = context.execute_task_list_tool(&request, &registry);
+        assert_eq!(listed.status, ToolStatus::Completed);
+        assert_eq!(
+            listed.external.as_ref().map(|source| source.label()),
+            Some("task_list via web_fetch https://example.com/page")
+        );
+        let _ = quiet;
     }
 
     #[test]

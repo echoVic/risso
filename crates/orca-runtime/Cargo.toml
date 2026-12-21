@@ -51,6 +51,7 @@ orca-computer-use = { path = "../orca-computer-use", features = ["test-utils"] }
 toml_v08 = { package = "toml", version = "0.8" }
 orca-core = { path = "../orca-core", features = ["test-utils"] }
 orca-mcp = { path = "../orca-mcp", features = ["test-utils"] }
+orca-tools = { path = "../orca-tools", features = ["test-utils"] }
 
 [target.'cfg(windows)'.dependencies]
 orca-windows-sandbox = { path = "../orca-windows-sandbox" }

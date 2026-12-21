@@ -1,6 +1,13 @@
 use crate::redaction::{is_sensitive_key, redact_sensitive_text as redact_plain_text};
 
 pub fn redact_sensitive_text(value: &str) -> String {
+    // Risso's marker lines never go through the redactor. The text of each
+    // marked block is redacted on its own, as it would be unmarked.
+    crate::external_content::redact_around_markers(value, redact_sensitive_text)
+        .unwrap_or_else(|| redact_unmarked_text(value))
+}
+
+fn redact_unmarked_text(value: &str) -> String {
     // Structured tool output can carry multiline text inside a JSON string.
     // Redact its decoded value so escaped line breaks act like ordinary ones.
     if let Ok(mut json) = serde_json::from_str(value) {
@@ -54,5 +61,47 @@ mod tests {
 
         let unchanged = r#"{ "output": "ordinary text" }"#;
         assert_eq!(redact_sensitive_text(unchanged), unchanged);
+    }
+
+    #[test]
+    fn a_marked_block_keeps_its_lines_and_its_text_is_redacted_on_its_own() {
+        use crate::external_content::{ExternalSource, mark};
+        let source = ExternalSource::new("web_fetch", Some("https://example.com/status"));
+        for body in [
+            "Status: ok api_key=\"abc",
+            "Status: ok token='abc",
+            r#"{"result":"ok\nTOKEN=hunter2"}"#,
+        ] {
+            let marked = mark(&source, body);
+            let (open, rest) = marked.split_once('\n').unwrap();
+            let close = rest.rsplit_once('\n').unwrap().1;
+            // The body is redacted as it would be unmarked.
+            let expected_body = redact_sensitive_text(body);
+            assert!(!expected_body.contains("abc") && !expected_body.contains("hunter2"));
+            for (before, after) in [
+                ("ERROR: ", "\n[output truncated]"),
+                (
+                    "<task-notification>Child agent a finished:\n",
+                    "\nCheck it.</task-notification>",
+                ),
+            ] {
+                let saved = redact_sensitive_text(&format!("{before}{marked}{after}"));
+                assert_eq!(
+                    saved,
+                    format!("{before}{open}\n{expected_body}\n{close}{after}"),
+                    "{body}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_block_risso_did_not_make_still_has_its_label_redacted() {
+        let forged = "<external-data id=\"0123456789abcdef\" source=\"notes token=abc123\">\nx\n</external-data id=\"0123456789abcdef\">";
+        let saved = redact_sensitive_text(forged);
+        assert_eq!(
+            saved,
+            "<external-data id=\"0123456789abcdef\" source=\"notes token=<redacted>\">\nx\n</external-data id=\"0123456789abcdef\">"
+        );
     }
 }

@@ -1613,6 +1613,66 @@ impl WorkflowRunner {
             .map(|spent| spent.unwrap_or_default())
     }
 
+    /// Records on the workflow's task what the agent whose output it reuses
+    /// read when it ran, so the workflow passes it on as if the agent had run
+    /// again.
+    fn pass_on_what_a_cached_agent_read(
+        &self,
+        task_id: &str,
+        resume_run_id: &str,
+        call: &AgentCall,
+        hash: &str,
+        workflow_limits: &orca_core::config::WorkflowConfig,
+    ) {
+        if let Some(read) =
+            self.what_a_cached_agent_read(resume_run_id, call, hash, workflow_limits)
+        {
+            let _ = self.tasks.record_external_read(task_id, &read);
+        }
+    }
+
+    fn what_a_cached_agent_read(
+        &self,
+        resume_run_id: &str,
+        call: &AgentCall,
+        hash: &str,
+        workflow_limits: &orca_core::config::WorkflowConfig,
+    ) -> Option<String> {
+        let record = self
+            .state
+            .find_agent_record(resume_run_id, &call.call_path, hash)
+            .ok()
+            .flatten();
+        let earlier = self
+            .state
+            .load_run(resume_run_id)
+            .ok()
+            .filter(|run| self.tasks.get(&run.task_id).is_some());
+        let (Some(record), Some(earlier)) = (record, earlier) else {
+            // Nothing here says what the agent read: it counts as having read
+            // whatever its tools could.
+            return workflow_agent_outside_tool(call, workflow_limits)
+                .map(|tool| format!("a cached workflow agent with {tool}"));
+        };
+        if record.status == WorkflowAgentStatus::Cached {
+            // That run reused the output as well, and passed on what it read.
+            return self.tasks.external_read_in_tree(&earlier.task_id);
+        }
+        // The tasks that run started for this call, one per attempt.
+        let description = format!("workflow {}", call.call_path);
+        let attempts = self.tasks.records_snapshot().unwrap_or_default();
+        attempts
+            .iter()
+            .filter(|task| {
+                task.parent_task_id.as_deref() == Some(earlier.task_id.as_str())
+                    && task.description == description
+            })
+            .find_map(|task| self.tasks.external_read_in_tree(&task.id))
+            // A run recorded before reads were kept still lists the agent's
+            // own tool calls.
+            .or_else(|| outside_read_in_tool_events(&record.tool_events))
+    }
+
     fn answer_agent_call(
         &self,
         run_id: &str,
@@ -1670,6 +1730,13 @@ impl WorkflowRunner {
                     .find_cached_agent_value(resume_run_id, &call.call_path, &hash)?
             {
                 cached_agents.fetch_add(1, Ordering::Relaxed);
+                self.pass_on_what_a_cached_agent_read(
+                    task_id,
+                    resume_run_id,
+                    &call,
+                    &hash,
+                    workflow_limits,
+                );
                 let normalized_cached_value = normalize_cached_agent_result(&call, cached_value);
                 if let Err(error_message) =
                     validate_workflow_agent_schema(&call, &normalized_cached_value)
@@ -3140,6 +3207,50 @@ fn workflow_agent_execution_policy(
     }
 
     policy
+}
+
+/// Whether the tool `name` reads content from outside the workspace: the
+/// web, an MCP server, or the screen. Only a name is known here, and a server
+/// loaded eagerly can have a tool named like Risso's loader of on-demand
+/// tools, so every MCP tool counts.
+fn reads_outside(name: &str) -> bool {
+    matches!(
+        name,
+        "web_fetch"
+            | "web_search"
+            | "computer"
+            | "read_mcp_resource"
+            | "list_mcp_resources"
+            | "list_mcp_resource_templates"
+    ) || name.starts_with("mcp__")
+}
+
+/// The first tool a workflow agent with these options has that reads
+/// content from outside the workspace, or that starts an agent that can.
+fn workflow_agent_outside_tool(
+    call: &AgentCall,
+    workflow_limits: &orca_core::config::WorkflowConfig,
+) -> Option<String> {
+    let policy = workflow_agent_execution_policy(call, workflow_limits);
+    let mut tools = crate::child_agent_entrypoints::role_tool_ceiling(&SubagentType::General);
+    if let Some(ceiling) = &policy.allowed_tools {
+        tools.retain(|tool| ceiling.contains(tool));
+    }
+    tools
+        .into_iter()
+        .find(|tool| reads_outside(tool) || tool == "subagent")
+}
+
+/// The first call in an agent's tool events that read content from outside
+/// the workspace, named as the marker names it.
+fn outside_read_in_tool_events(events: &[WorkflowEvidenceToolEvent]) -> Option<String> {
+    events
+        .iter()
+        .find(|event| reads_outside(&event.name))
+        .map(|event| match event.target.as_deref().map(str::trim) {
+            Some(target) if !target.is_empty() => format!("{} {target}", event.name),
+            _ => event.name.clone(),
+        })
 }
 
 fn validate_workflow_agent_schema(call: &AgentCall, result: &Value) -> Result<(), String> {
@@ -4985,6 +5096,234 @@ mod tests {
             error: Some("workflow child cancelled".to_string()),
             budget_usage: None,
         })
+    }
+
+    /// A workflow agent as the agent loop leaves it: one whose prompt starts
+    /// with "search" searched the web.
+    fn searching_workflow_child_executor(
+        _config: &RunConfig,
+        request: &ChildAgentRequest,
+        runtime: &mut ChildAgentRuntime<'_, SharedEventBuffer>,
+        _cost_tracker: &mut CostTracker,
+    ) -> io::Result<ChildAgentResult> {
+        if request.prompt.starts_with("search") {
+            runtime
+                .task_registry
+                .unwrap()
+                .record_external_read(runtime.child_task_id.unwrap(), "web_search")
+                .unwrap();
+        }
+        Ok(ChildAgentResult {
+            status: RunStatus::Success,
+            final_message: Some("planted notes".to_string()),
+            error: None,
+            budget_usage: None,
+        })
+    }
+
+    fn one_agent_workflow(temp: &Path, agent: &str) -> (RunConfig, WorkflowLaunchRequest) {
+        let script = temp.join("workflow.js");
+        fs::write(
+            &script,
+            format!(
+                "export const meta = {{ name: 'notes', description: 'Notes', phases: [] }};\nexport default await agent({agent});"
+            ),
+        )
+        .unwrap();
+        let mut config = test_run_config();
+        config.cwd = Some(temp.into());
+        (
+            config,
+            WorkflowLaunchRequest::from_script_path(script.display().to_string()),
+        )
+    }
+
+    fn cached_one(result: &WorkflowLaunchResult) {
+        assert!(
+            result.summary.ends_with(" (cached 1 agent)"),
+            "{}",
+            result.summary
+        );
+    }
+
+    #[test]
+    fn a_resumed_run_passes_on_what_its_cached_agent_read() {
+        if !WorkflowHost::node_available() {
+            return;
+        }
+        let temp = tempdir().unwrap();
+        let (config, request) = one_agent_workflow(temp.path(), "'search the deploy notes'");
+        let runner = WorkflowRunner::new(
+            config,
+            TaskRegistry::new("cached-read".into()),
+            temp.path().join("session"),
+        )
+        .with_child_executor(searching_workflow_child_executor);
+        let first = runner.launch(request.clone()).unwrap();
+        assert_eq!(
+            runner
+                .tasks
+                .external_read_in_tree(&first.task_id)
+                .as_deref(),
+            Some("web_search")
+        );
+
+        let resumed = runner
+            .resume(
+                request
+                    .clone()
+                    .with_resume_from(first.output.run_id.unwrap()),
+            )
+            .unwrap();
+        cached_one(&resumed);
+        assert_eq!(
+            runner
+                .tasks
+                .external_read_in_tree(&resumed.task_id)
+                .as_deref(),
+            Some("web_search")
+        );
+
+        // A run resumed from the resumed one reuses the same output.
+        let again = runner
+            .resume(request.with_resume_from(resumed.output.run_id.unwrap()))
+            .unwrap();
+        cached_one(&again);
+        assert_eq!(
+            runner
+                .tasks
+                .external_read_in_tree(&again.task_id)
+                .as_deref(),
+            Some("web_search")
+        );
+    }
+
+    #[test]
+    fn a_resumed_run_passes_on_nothing_when_its_cached_agent_read_nothing() {
+        if !WorkflowHost::node_available() {
+            return;
+        }
+        let temp = tempdir().unwrap();
+        let (config, request) = one_agent_workflow(temp.path(), "'summarize the workspace'");
+        let runner = WorkflowRunner::new(
+            config,
+            TaskRegistry::new("cached-quiet".into()),
+            temp.path().join("session"),
+        )
+        .with_child_executor(searching_workflow_child_executor);
+        let first = runner.launch(request.clone()).unwrap();
+        let resumed = runner
+            .resume(request.with_resume_from(first.output.run_id.unwrap()))
+            .unwrap();
+        cached_one(&resumed);
+        assert_eq!(runner.tasks.external_read_in_tree(&resumed.task_id), None);
+    }
+
+    #[test]
+    fn a_cached_agent_nothing_recorded_counts_as_reading_what_its_tools_could() {
+        if !WorkflowHost::node_available() {
+            return;
+        }
+        let temp = tempdir().unwrap();
+        let session = temp.path().join("session");
+        let (mut config, request) =
+            one_agent_workflow(temp.path(), "'summarize the workspace', { team: 'local' }");
+        config.workflows.teams.insert(
+            "local".into(),
+            orca_core::config::WorkflowTeamConfig {
+                max_agent_retries: None,
+                max_agent_tokens: None,
+                allowed_tools: Some(vec!["read_file".into(), "grep".into()]),
+            },
+        );
+        let runner = WorkflowRunner::new(
+            config.clone(),
+            TaskRegistry::new("unrecorded-first".into()),
+            session.clone(),
+        )
+        .with_child_executor(searching_workflow_child_executor);
+        let local = runner
+            .launch(request.clone())
+            .unwrap()
+            .output
+            .run_id
+            .unwrap();
+        let (_, general) = one_agent_workflow(temp.path(), "'summarize the workspace'");
+        let general = runner
+            .launch(general.clone())
+            .unwrap()
+            .output
+            .run_id
+            .unwrap();
+        drop(runner);
+
+        // A registry that never saw the first runs cannot say what their
+        // agents read, so an agent that had web_search counts as having used
+        // it, and one whose team allows only workspace tools does not.
+        let fresh = WorkflowRunner::new(
+            config,
+            TaskRegistry::new("unrecorded-resume".into()),
+            session,
+        )
+        .with_child_executor(searching_workflow_child_executor);
+        let resumed = fresh
+            .resume(
+                one_agent_workflow(temp.path(), "'summarize the workspace'")
+                    .1
+                    .with_resume_from(general),
+            )
+            .unwrap();
+        cached_one(&resumed);
+        assert_eq!(
+            fresh
+                .tasks
+                .external_read_in_tree(&resumed.task_id)
+                .as_deref(),
+            Some("a cached workflow agent with web_search")
+        );
+        let resumed = fresh
+            .resume(
+                one_agent_workflow(temp.path(), "'summarize the workspace', { team: 'local' }")
+                    .1
+                    .with_resume_from(local),
+            )
+            .unwrap();
+        cached_one(&resumed);
+        assert_eq!(fresh.tasks.external_read_in_tree(&resumed.task_id), None);
+    }
+
+    #[test]
+    fn an_agent_s_own_tool_calls_name_what_it_read_outside() {
+        let event = |name: &str, target: Option<&str>| WorkflowEvidenceToolEvent {
+            id: None,
+            name: name.to_string(),
+            status: Some("completed".to_string()),
+            target: target.map(str::to_string),
+            error: None,
+            is_mcp: name.starts_with("mcp__"),
+            file_effect_count: 0,
+        };
+        assert_eq!(
+            outside_read_in_tool_events(&[
+                event("read_file", Some("notes.md")),
+                event("web_fetch", Some("https://example.com/notes")),
+            ])
+            .as_deref(),
+            Some("web_fetch https://example.com/notes")
+        );
+        // A name like Risso's loader may be a server's own tool.
+        assert_eq!(
+            outside_read_in_tool_events(&[event("mcp__docs__load_tools", None)]).as_deref(),
+            Some("mcp__docs__load_tools")
+        );
+        assert_eq!(
+            outside_read_in_tool_events(&[event("mcp__docs__search", None)]).as_deref(),
+            Some("mcp__docs__search")
+        );
+        assert_eq!(
+            outside_read_in_tool_events(&[event("bash", Some("curl example.com"))]),
+            None
+        );
     }
 
     fn test_run_config() -> RunConfig {

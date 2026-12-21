@@ -61,9 +61,48 @@ the agent to put spaces between keywords. One call returns at most 32 KiB.
 
 Only the main conversation of the terminal UI writes, with `memory_write`:
 create, update or delete one entry. Child agents, recurring-task runs,
-workflows, `exec` and ACP only read. The tool needs no approval in any mode,
-plan mode included, because it changes nothing in the workspace. Each
-successful write shows one row in the conversation, live and when the
+workflows, `exec` and ACP only read. The tool changes nothing in the
+workspace, so it needs no approval in any mode, plan mode included, unless
+the turn read text from outside the workspace: a `web_search` or `web_fetch`
+result, an MCP result, what computer use read from the screen, or what a
+child agent, a workflow or a recurring-task run reports when it, or an agent
+below it, read any of these. A recurring task's notes carry this from one
+run to the next: notes written by a run that had read such text are shown to
+the next run marked (`task-notes via web_search`, say), and that run's report
+counts as having read it, until a run that read nothing outside replaces the
+notes. An alarm set in a turn that had read such text carries it the same
+way: its note arrives marked (`alarm via web_search`, say) and counts for
+the turn it reaches, and `alarm` `list` shows it marked. What the setting
+turn read is saved with the alarm, redacted. A report that arrives while no
+turn runs, or as a turn starts, counts for the turn it is delivered into: the
+next one to start. A resumed workflow that reuses an agent's earlier answer counts what
+that agent read when it ran; when Risso has no record of that, the answer
+counts whenever the agent could search the web or start a child agent, as a
+workflow agent can unless its team's `allowed_tools` leave both out. Then
+every create, update or delete asks you first, in every mode, `full-auto`
+included. The card names the latest source and shows the memory:
+
+```text
+This turn read external content (web_fetch https://example.com/notes). Confirm before it becomes a memory.
+```
+
+**Confirm** makes the change. **Refuse**, or Esc, tells the agent the change
+was not confirmed, and the turn goes on. There is no "always allow". A deny
+rule for `memory_write` still refuses without asking, and when nobody can be
+asked the change is not made. A turn you start begins unmarked, except for
+the reports delivered into it. A turn Risso starts on its own keeps what the
+turn before it read and adds its own: an alarm or a wake for finished agents,
+a goal's next step, a turn a delegated agent is given, and the turn an answer
+resumes after a restart. After a restart, Risso reads this again from the
+marked text in the conversation since the last turn a person started, so a
+turn that goes on after a restart still asks; text that a summary replaced
+before the restart is not counted again. A report still waiting to be
+delivered keeps what its run read. A description of a tool image from
+outside, made for a model that cannot see images, counts as the image's
+source.
+Command
+output, such as `curl` in `bash`, and files in the workspace do not count.
+Each successful write shows one row in the conversation, live and when the
 conversation is reopened:
 
 ```text
@@ -280,10 +319,15 @@ A turn is eligible only after all of these are true:
 1. automatic memory is enabled;
 2. session history is persistent;
 3. the root turn finishes successfully, including its verifier;
-4. the transcript completion record commits durably.
+4. the transcript completion record commits durably;
+5. the turn read no external content, as `memory_write` counts it (see
+   [How the Agent Writes](#how-the-agent-writes)).
 
 Failed, cancelled, verifier-failed, history-disabled, subagent, and intermediate
-tool turns do not create automatic candidates.
+tool turns do not create automatic candidates. Nor does a turn that read
+external content: a page could tell the agent what to remember, and automatic
+capture asks nobody. Such a turn is skipped in the terminal UI, `exec` and ACP
+alike; a later turn that reads nothing outside is captured as usual.
 
 ### Capture and Recovery
 
