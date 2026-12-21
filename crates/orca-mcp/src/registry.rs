@@ -1936,7 +1936,7 @@ impl McpRegistry {
         if !loaded {
             return None;
         }
-        self.check_server_definitions(&server, &[tool.clone()]);
+        self.check_server_definitions(&server, std::slice::from_ref(&tool));
         let inner = self.read();
         let server = inner.servers.iter().find(|entry| entry.name == server)?;
         match &server.definitions.get(&tool)?.state {

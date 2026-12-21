@@ -149,7 +149,7 @@ fn write_canonical(value: &Value, text: &mut String) {
         }
         Value::Object(entries) => {
             let mut entries = entries.iter().collect::<Vec<_>>();
-            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+            entries.sort_by_key(|(key, _)| *key);
             text.push('{');
             for (index, (key, value)) in entries.into_iter().enumerate() {
                 if index > 0 {
@@ -417,8 +417,9 @@ mod tests {
 
     #[test]
     fn each_part_of_the_definition_changes_the_fingerprint() {
+        type Edit = Box<dyn Fn(&mut Value)>;
         let original = fingerprint(search());
-        let cases: Vec<(&str, Box<dyn Fn(&mut Value)>, Vec<&str>)> = vec![
+        let cases: Vec<(&str, Edit, Vec<&str>)> = vec![
             (
                 "name",
                 Box::new(|tool| tool["name"] = json!("find")),
