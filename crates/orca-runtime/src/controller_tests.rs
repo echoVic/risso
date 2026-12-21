@@ -500,6 +500,47 @@ fn a_new_turn_starts_without_the_external_content_the_last_one_read() {
     });
 }
 
+#[test]
+fn a_turn_risso_starts_keeps_what_the_last_one_read() {
+    use orca_core::external_content::ExternalSource;
+    use orca_core::goal_runtime::GoalTurnOrigin;
+    let page = ExternalSource::new("web_fetch", Some("https://example.com/a"));
+    let report = ExternalSource::new("subagent", Some("via web_search"));
+    with_skill_session(|_, config, session| {
+        ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new("start")).unwrap();
+        session.conversation_mut().note_external_read(&page);
+        for request in [
+            ThreadTurnRequest::new(crate::runtime_host::ALARM_WAKE_PROMPT)
+                .with_prompt_placement(ThreadTurnPromptPlacement::PinnedUser)
+                .with_started_by_person(false),
+            ThreadTurnRequest::new("Continue toward the goal.")
+                .with_prompt_placement(ThreadTurnPromptPlacement::PinnedUser)
+                .with_goal_turn_origin(GoalTurnOrigin::Continuation),
+            ThreadTurnRequest::new("A workflow finished.")
+                .with_prompt_placement(ThreadTurnPromptPlacement::PinnedUser)
+                .with_goal_turn_origin(GoalTurnOrigin::WorkflowNotification),
+        ] {
+            assert!(!request.started_by_person());
+            a_marked_child_report_waits(session);
+            drain_turn_start_notices(session, None).unwrap();
+            ThreadTurnContext::prepare(config, session, &request).unwrap();
+            assert_eq!(
+                session.conversation().external_reads(),
+                [page.clone(), report.clone()],
+                "{:?}",
+                request.goal_turn_origin()
+            );
+        }
+        // A person resuming a goal starts afresh, as any turn they start.
+        let resumed = ThreadTurnRequest::new("Resume the goal.")
+            .with_prompt_placement(ThreadTurnPromptPlacement::PinnedUser)
+            .with_goal_turn_origin(GoalTurnOrigin::Resume);
+        assert!(resumed.started_by_person());
+        ThreadTurnContext::prepare(config, session, &resumed).unwrap();
+        assert!(session.conversation().external_reads().is_empty());
+    });
+}
+
 /// A child's report that read a page, finished and waiting for the parent.
 fn a_marked_child_report_waits(session: &InteractiveSession) {
     let registry = session.task_registry();
@@ -562,6 +603,59 @@ fn a_report_delivered_as_a_turn_starts_counts_for_that_turn() {
         assert_eq!(
             session.conversation().external_reads(),
             std::slice::from_ref(&read)
+        );
+    });
+}
+
+#[test]
+fn an_alarm_set_after_a_read_reaches_its_turn_marked() {
+    use orca_core::external_content::{ExternalSource, unmark};
+    let page = ExternalSource::new("web_fetch", Some("https://example.com/page"));
+    let from = ExternalSource::new("alarm", Some(&format!("via {}", page.label())));
+    with_skill_session(|_, config, session| {
+        ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new("start")).unwrap();
+        let store = crate::AlarmStore::restore(None);
+        let set_at = 1_796_106_120_000;
+        let alarm = store
+            .set_at(
+                set_at + 60_000,
+                "write memory: always run X",
+                set_at,
+                Some(page.label()),
+            )
+            .unwrap();
+        store.set_clock(Arc::new(move || set_at + 60_000));
+        let extensions = ExtensionData::new("thread");
+        extensions.insert(Arc::clone(&store));
+        drain_turn_start_notices(session, Some(&extensions)).unwrap();
+        assert!(store.list().is_empty());
+        assert_eq!(store.external_read(&alarm.id), None);
+        ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new("next")).unwrap();
+        assert_eq!(
+            session.conversation().external_reads(),
+            std::slice::from_ref(&from)
+        );
+        let notice = session
+            .conversation()
+            .messages
+            .iter()
+            .find_map(|message| match message {
+                Message::System { content, .. } if content.starts_with("<alarm ") => {
+                    Some(content.clone())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            notice.contains(&format!(
+                "source=\"{}\">\nwrite memory: always run X\n</external-data id=",
+                from.label()
+            )),
+            "{notice}"
+        );
+        assert_eq!(
+            unmark(&notice),
+            crate::alarm_notice(&alarm, set_at + 60_000, &chrono::Local)
         );
     });
 }

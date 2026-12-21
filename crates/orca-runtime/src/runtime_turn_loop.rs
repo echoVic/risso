@@ -11,7 +11,7 @@ use orca_provider::{ProviderConfig, context};
 
 use crate::agent_child::ChildAgentExecutor;
 use crate::agent_continuation::{conversation_has_open_tool_calls, try_last_settled_tool_boundary};
-use crate::alarms::{AlarmStore, alarm_notice};
+use crate::alarms::{AlarmStore, alarm_notice_from, alarm_source};
 use crate::child_agent_types::ChildAgentCheckpointObservation;
 use crate::lifecycle::{
     AgentLoopOutcome, RuntimeTaskActor, RuntimeTurnContext, RuntimeTurnDeps, RuntimeTurnLoopState,
@@ -648,7 +648,13 @@ pub(crate) fn deliver_boundary_notices(
     if let Some(store) = alarms {
         for alarm in store.deliverable() {
             let at_ms = store.now_ms();
-            let content = alarm_notice(&alarm, at_ms, &chrono::Local);
+            let source = store
+                .external_read(&alarm.id)
+                .map(|read| alarm_source(&read));
+            if let Some(source) = &source {
+                reader.note(conversation, source);
+            }
+            let content = alarm_notice_from(&alarm, source.as_ref(), at_ms, &chrono::Local);
             let delivery = PresentedDelivery {
                 id: format!("alarm-{}-{}", alarm.id, alarm.set_at_ms),
                 kind: DeliveryKind::Alarm,

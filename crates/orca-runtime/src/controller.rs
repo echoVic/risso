@@ -358,6 +358,7 @@ pub struct ThreadTurnRequest {
     workflow_lifecycle_ingress: Option<Arc<dyn RuntimeWorkflowLifecycleIngress>>,
     defer_cancel_terminal: bool,
     coalesce_jsonl_deltas: bool,
+    started_by_person: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -524,9 +525,14 @@ impl<'a> ThreadTurnContext<'a> {
             parts.conversation.continue_turn_external_reads();
         } else {
             parts.conversation.replace_skill_context(None);
-            // Each new turn, alarms and wakes included, starts unmarked but
-            // for the notices delivered since the last one.
-            parts.conversation.start_turn_external_reads();
+            // A turn a person starts reads only the notices delivered since
+            // the last one. A turn Risso starts (an alarm, a wake for finished
+            // agents, a goal's next step) keeps what the last one read.
+            if request.started_by_person() {
+                parts.conversation.start_turn_external_reads();
+            } else {
+                parts.conversation.continue_turn_external_reads();
+            }
             if let Some(note) =
                 agent_common::plan_mode_switch_note(parts.conversation, config.approval_mode)
             {
@@ -1285,7 +1291,24 @@ impl ThreadTurnRequest {
             workflow_lifecycle_ingress: None,
             defer_cancel_terminal: false,
             coalesce_jsonl_deltas: false,
+            started_by_person: true,
         }
+    }
+
+    /// Whether a person started the turn, rather than Risso (an alarm, a
+    /// wake for finished agents, a goal's next step).
+    pub fn with_started_by_person(mut self, started: bool) -> Self {
+        self.started_by_person = started;
+        self
+    }
+
+    pub fn started_by_person(&self) -> bool {
+        use orca_core::goal_runtime::GoalTurnOrigin;
+        self.started_by_person
+            && !matches!(
+                self.goal_turn_origin,
+                Some(GoalTurnOrigin::Continuation | GoalTurnOrigin::WorkflowNotification)
+            )
     }
 
     pub(crate) fn with_jsonl_delta_coalescing(mut self, enabled: bool) -> Self {

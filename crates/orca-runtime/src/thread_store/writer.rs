@@ -3321,6 +3321,7 @@ mod tests {
                 set_at_ms: 1_796_134_920_000,
                 due_at_ms: 1_796_135_520_000,
             }],
+            external_reads: Default::default(),
         }
     }
 

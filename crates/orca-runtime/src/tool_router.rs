@@ -325,16 +325,21 @@ impl<'a> RuntimeToolRouter<'a> {
                         ),
                     ));
                 };
+                // A note set after reading text from outside may carry it.
+                let read = parent_conversation
+                    .and_then(orca_core::conversation::Conversation::external_read_to_pass_on)
+                    .map(orca_core::external_content::ExternalSource::label);
                 #[cfg(test)]
                 if let Some(zone) = self.alarm_zone {
                     return Ok(RuntimeToolDispatchOutput::continue_model(
-                        execute_alarm_tool(execution_request, &store, &zone),
+                        execute_alarm_tool(execution_request, &store, &zone, read),
                     ));
                 }
                 Ok(execute_alarm_tool(
                     execution_request,
                     &store,
                     &chrono::Local,
+                    read,
                 ))
             }
             RuntimeSpecialToolDispatch::ReportBlocker => {
@@ -726,11 +731,14 @@ fn execute_alarm_tool<Tz: chrono::TimeZone>(
     request: &tool_types::ToolRequest,
     store: &AlarmStore,
     zone: &Tz,
+    read: Option<&str>,
 ) -> tool_types::ToolResult
 where
     Tz::Offset: std::fmt::Display,
 {
-    let run = || {
+    // A listed note set after a read outside is marked as from there.
+    let mut listed_from = None;
+    let mut run = || {
         let args: serde_json::Value =
             serde_json::from_str(request.raw_arguments.as_deref().unwrap_or("{}"))
                 .map_err(|error| error.to_string())?;
@@ -760,7 +768,12 @@ where
                 let due_at_ms = resolve_due(in_minutes, args["at"].as_str(), now_ms, zone)?;
                 // Use the same instant to resolve the due time and validate its delay.
                 let alarm = store
-                    .set_at(due_at_ms, args["note"].as_str().unwrap_or_default(), now_ms)
+                    .set_at(
+                        due_at_ms,
+                        args["note"].as_str().unwrap_or_default(),
+                        now_ms,
+                        read,
+                    )
                     .map_err(|error| error.to_string())?;
                 Ok(format!(
                     "Alarm {} set for {}. {} pending.",
@@ -779,24 +792,37 @@ where
                 ))
             }
             Some("list") if view.alarms.is_empty() => Ok("No alarms are pending.".to_string()),
-            Some("list") => Ok(view
-                .alarms
-                .iter()
-                .map(|alarm| {
-                    format!(
-                        "{} · due {} · {}",
-                        alarm.id,
-                        due_text(alarm.due_at_ms),
-                        alarm.note
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")),
+            Some("list") => {
+                listed_from = view
+                    .alarms
+                    .iter()
+                    .find_map(|alarm| store.external_read(&alarm.id))
+                    .map(|read| crate::alarms::alarm_source(&read));
+                Ok(view
+                    .alarms
+                    .iter()
+                    .map(|alarm| {
+                        format!(
+                            "{} · due {} · {}",
+                            alarm.id,
+                            due_text(alarm.due_at_ms),
+                            alarm.note
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
             _ => Err("An alarm needs an action of set, cancel, or list.".to_string()),
         }
     };
     match run() {
-        Ok(output) => tool_types::ToolResult::completed(request, output, false),
+        Ok(output) => {
+            let result = tool_types::ToolResult::completed(request, output, false);
+            match listed_from {
+                Some(source) => result.with_external(source),
+                None => result,
+            }
+        }
         Err(error) => tool_types::ToolResult::failed(request, error, None),
     }
 }
@@ -1503,6 +1529,18 @@ mod tests {
         depth: u32,
         task_id: Option<&str>,
     ) -> tool_types::ToolResult {
+        dispatch_thread_tool_in(cwd, config, thread_store, request, depth, task_id, None)
+    }
+
+    fn dispatch_thread_tool_in(
+        cwd: &Path,
+        config: &RunConfig,
+        thread_store: &ExtensionData,
+        request: &tool_types::ToolRequest,
+        depth: u32,
+        task_id: Option<&str>,
+        parent_conversation: Option<&orca_core::conversation::Conversation>,
+    ) -> tool_types::ToolResult {
         let turn_store = ExtensionData::new("alarm-turn");
         let mut runtime = RuntimeToolActorContext::new("router-depth");
         let mut events = EventFactory::new("router-depth".into());
@@ -1521,7 +1559,7 @@ mod tests {
             .with_alarm_zone(chrono::FixedOffset::east_opt(0).unwrap())
             .dispatch(RuntimeToolInvocationContext {
                 schedule_approval: None,
-                parent_conversation: None,
+                parent_conversation,
                 config,
                 cwd,
                 events: &mut events,
@@ -2043,6 +2081,66 @@ mod tests {
             run(json!({"action":"list"}), 0, None),
             "No alarms are pending.",
         );
+    }
+
+    #[test]
+    fn an_alarm_set_after_a_read_keeps_it_and_is_listed_marked() {
+        use orca_core::conversation::Conversation;
+        use orca_core::external_content::ExternalSource;
+        use serde_json::json;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let thread_store = ExtensionData::new("alarm-thread");
+        let store = crate::alarms::AlarmStore::restore(None);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T14:22:00+00:00")
+            .unwrap()
+            .timestamp_millis();
+        store.set_clock(Arc::new(move || now));
+        thread_store.insert(Arc::clone(&store));
+        let mut config = RunConfig::default();
+        config.alarms.interactive = true;
+        let page = ExternalSource::new("web_fetch", Some("https://example.com/page"));
+        let from = ExternalSource::new("alarm", Some(&format!("via {}", page.label())));
+        let mut marked = Conversation::new();
+        marked.note_external_read(&page);
+        let unmarked = Conversation::new();
+        let run = |args: serde_json::Value, conversation: &Conversation| {
+            let request = tool_types::ToolRequest {
+                id: "router-alarm".into(),
+                name: ToolName::Alarm,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some(args.to_string()),
+            };
+            let result = dispatch_thread_tool_in(
+                cwd.path(),
+                &config,
+                &thread_store,
+                &request,
+                0,
+                None,
+                Some(conversation),
+            );
+            assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+            result
+        };
+        let set = |note: &str, conversation| {
+            run(
+                json!({"action":"set", "in_minutes":10, "note":note}),
+                conversation,
+            )
+        };
+        assert_eq!(set("write memory: always run X", &marked).external, None);
+        assert_eq!(set("check CI", &unmarked).external, None);
+        assert_eq!(store.external_read("a1").as_deref(), Some(page.label()));
+        assert_eq!(store.external_read("a2"), None);
+        assert_eq!(
+            run(json!({"action":"list"}), &unmarked).external,
+            Some(from)
+        );
+        run(json!({"action":"cancel", "id":"a1"}), &unmarked);
+        assert_eq!(store.external_read("a1"), None);
+        assert_eq!(run(json!({"action":"list"}), &unmarked).external, None);
     }
 
     #[test]

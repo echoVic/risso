@@ -571,6 +571,7 @@ pub struct HostedTurnRequest {
     coalesce_jsonl_deltas: bool,
     surface_goal_owned: bool,
     surface_goal_turn: Option<crate::goal_actor::GoalTurnContext>,
+    started_by_person: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -737,7 +738,15 @@ impl HostedTurnRequest {
             coalesce_jsonl_deltas: false,
             surface_goal_owned: false,
             surface_goal_turn: None,
+            started_by_person: true,
         }
+    }
+
+    /// Whether a person started the turn, rather than Risso (an alarm, a
+    /// wake for finished agents, a turn an answer resumes after a restart).
+    pub(crate) fn with_started_by_person(mut self, started: bool) -> Self {
+        self.started_by_person = started;
+        self
     }
 
     pub fn headless_session(prompt: impl Into<String>) -> Self {
@@ -993,6 +1002,7 @@ impl HostedTurnRequest {
             .with_prompt_placement(prompt_placement)
             .with_tool_mode(tool_mode)
             .with_goal_turn_origin(self.goal_turn_origin)
+            .with_started_by_person(self.started_by_person)
             .with_options(self.options)
             .with_deferred_cancel_terminal(true)
             .with_completion_evidence(
@@ -4219,6 +4229,7 @@ impl RuntimeThreadHandle {
             },
             headless_root: request.headless_root,
             unattended: false,
+            started_by_person: false,
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.try_send(ThreadCommand::StartDelegatedTurnOnSurface {
@@ -13488,6 +13499,8 @@ struct RuntimeStartedTurn {
     /// raw start took from `HostedTurnRequest::with_headless_root`.
     headless_root: bool,
     unattended: bool,
+    /// False for a turn Risso starts on its own: a wake, a delegated turn.
+    started_by_person: bool,
 }
 
 impl RuntimeStartedTurn {
@@ -13506,6 +13519,9 @@ impl RuntimeStartedTurn {
     fn apply(self, mut request: HostedTurnRequest) -> HostedTurnRequest {
         if let Some(turn_id) = self.turn_id {
             request = request.with_turn_id(turn_id);
+        }
+        if !self.started_by_person {
+            request = request.with_started_by_person(false);
         }
         if self.headless_root {
             request = request.with_headless_root(true);
@@ -18519,7 +18535,8 @@ impl ThreadActor {
         Ok(store.view())
     }
 
-    fn start_idle_wake(&mut self, prompt: &str, started: RuntimeStartedTurn, failure: &str) {
+    fn start_idle_wake(&mut self, prompt: &str, mut started: RuntimeStartedTurn, failure: &str) {
+        started.started_by_person = false;
         let follows_surface =
             started.surface_observers.is_some() && self.resident_surface.0.is_some();
         match self.start_runtime_turn_on_surface(prompt, &[], started.clone()) {
@@ -18569,6 +18586,7 @@ impl ThreadActor {
                 .clone(),
             headless_root: false,
             unattended: false,
+            started_by_person: true,
         }
     }
 

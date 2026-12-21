@@ -4198,11 +4198,14 @@ impl ThreadActor {
         .is_some_and(|operation| {
             matches!(&operation.intent.origin, surface::OperationOrigin::Headless)
         });
+        // The answer resumes the turn the restart cut off: it keeps what
+        // that turn read.
         let request = if headless {
             HostedTurnRequest::headless_session(notification)
         } else {
             HostedTurnRequest::new(notification)
         }
+        .with_started_by_person(false)
         .with_turn_id(turn_id)
         .with_generation_handlers(move |_, cancel| {
             HostedGenerationHandlers::default()

@@ -70,9 +70,12 @@ below it, read any of these. A recurring task's notes carry this from one
 run to the next: notes written by a run that had read such text are shown to
 the next run marked (`task-notes via web_search`, say), and that run's report
 counts as having read it, until a run that read nothing outside replaces the
-notes. A report that arrives while no turn runs, or as
-a turn starts, counts for the turn it is delivered into: the next one to
-start. A resumed workflow that reuses an agent's earlier answer counts what
+notes. An alarm set in a turn that had read such text carries it the same
+way: its note arrives marked (`alarm via web_search`, say) and counts for
+the turn it reaches, and `alarm` `list` shows it marked. What the setting
+turn read is saved with the alarm, redacted. A report that arrives while no
+turn runs, or as a turn starts, counts for the turn it is delivered into: the
+next one to start. A resumed workflow that reuses an agent's earlier answer counts what
 that agent read when it ran; when Risso has no record of that, the answer
 counts whenever the agent could search the web or start a child agent, as a
 workflow agent can unless its team's `allowed_tools` leave both out. Then
@@ -86,8 +89,11 @@ This turn read external content (web_fetch https://example.com/notes). Confirm b
 **Confirm** makes the change. **Refuse**, or Esc, tells the agent the change
 was not confirmed, and the turn goes on. There is no "always allow". A deny
 rule for `memory_write` still refuses without asking, and when nobody can be
-asked the change is not made. Each new turn starts unmarked, an alarm or wake
-turn included, except for the reports delivered into it. Risso does not keep
+asked the change is not made. A turn you start begins unmarked, except for
+the reports delivered into it. A turn Risso starts on its own keeps what the
+turn before it read and adds its own: an alarm or a wake for finished agents,
+a goal's next step, a turn a delegated agent is given, and the turn an answer
+resumes after a restart. Risso does not keep
 this across a restart: a turn continued after Risso restarts starts unmarked,
 and so does the first turn after a restart that follows a report delivered
 before it. A report still waiting to be delivered keeps what its run read.

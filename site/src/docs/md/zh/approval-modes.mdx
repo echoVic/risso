@@ -130,7 +130,7 @@ allow 规则预先批准。`full-auto` 中，密码输入使用普通的 `bundle
 
 ## 读取外部内容之后的记忆修改
 
-一轮对话读过工作区以外的文字后，`memory_write` 在新建、更新或删除记忆之前都会先问你，任何模式下都是如此，`full-auto` 也不例外。这类文字包括 `web_search` 或 `web_fetch` 的结果、MCP 的结果、computer use 从屏幕上读到的内容，以及子 agent、workflow 或定期任务的运行交回的结果（只要它或它下面的某个 agent 读过其中任何一种，或者读到的任务笔记是之前某次运行在读过这类文字之后写下的）。没有轮次在进行时、或一轮刚开始时送达的结果，算在它送进的那一轮，也就是接下来开始的那一轮。恢复运行的 workflow 如果沿用某个 agent 之前的回答，就按那个 agent 当时读过的内容算；Risso 没有这方面的记录时，只要那个 agent 能搜索网页或启动子 agent，就算读过。卡片会写明原因，比如 `This turn read external content (web_fetch https://example.com/notes). Confirm before it becomes a memory.`，并显示这条记忆。选 **Confirm** 就做出修改；选 **Refuse** 或按 Esc 就放弃，这一轮都会继续。没有“总是允许”。`memory_write` 的拒绝规则会直接拒绝，不再询问。自动记忆不会从这样的一轮里提取任何内容。下一轮重新开始，不带标记，送进这一轮的结果除外；Risso 重启之后，下一轮一律不带标记。命令的输出（比如 `bash` 里的 `curl`）和工作区里的文件不算。
+一轮对话读过工作区以外的文字后，`memory_write` 在新建、更新或删除记忆之前都会先问你，任何模式下都是如此，`full-auto` 也不例外。这类文字包括 `web_search` 或 `web_fetch` 的结果、MCP 的结果、computer use 从屏幕上读到的内容，以及子 agent、workflow 或定期任务的运行交回的结果（只要它或它下面的某个 agent 读过其中任何一种，或者读到的任务笔记是之前某次运行在读过这类文字之后写下的）。没有轮次在进行时、或一轮刚开始时送达的结果，算在它送进的那一轮，也就是接下来开始的那一轮。恢复运行的 workflow 如果沿用某个 agent 之前的回答，就按那个 agent 当时读过的内容算；Risso 没有这方面的记录时，只要那个 agent 能搜索网页或启动子 agent，就算读过。卡片会写明原因，比如 `This turn read external content (web_fetch https://example.com/notes). Confirm before it becomes a memory.`，并显示这条记忆。选 **Confirm** 就做出修改；选 **Refuse** 或按 Esc 就放弃，这一轮都会继续。没有“总是允许”。`memory_write` 的拒绝规则会直接拒绝，不再询问。自动记忆不会从这样的一轮里提取任何内容。你开始的下一轮重新开始，不带标记，送进这一轮的结果除外。Risso 自己开始的一轮（闹钟到点、子 agent 完成后唤醒、goal 的下一步）沿用上一轮读过的内容；读过这类文字之后设下的闹钟也带着它，闹钟的备注送达时带标记。Risso 重启之后，下一轮一律不带标记。命令的输出（比如 `bash` 里的 `curl`）和工作区里的文件不算。
 
 ## 后台轮次的审批
 
