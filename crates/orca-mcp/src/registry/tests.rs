@@ -5718,3 +5718,100 @@ fn a_tool_listed_twice_is_compared_as_the_model_sees_it() {
         );
     }
 }
+
+/// [`CHANGED_SEARCH_TOOL`] with a tool not seen before, `lookup`.
+#[cfg(unix)]
+fn changed_search_and_a_new_tool() -> String {
+    CHANGED_SEARCH_TOOL.replacen(
+        '[',
+        r#"[{"name":"lookup","description":"Look a word up.","inputSchema":{"type":"object"}},"#,
+        1,
+    )
+}
+
+#[cfg(unix)]
+fn store_reports(registry: &McpRegistry, store: &std::path::Path) -> Vec<String> {
+    registry
+        .errors()
+        .into_iter()
+        .filter(|error| error.contains(&store.display().to_string()))
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_definitions_store_that_cannot_be_locked_still_shows_changes() {
+    use orca_core::config::mcp_tool_definitions::mcp_tool_definitions_path;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = tempfile::tempdir().expect("temp home");
+    let credentials = home.path().join("mcp-credentials.json");
+    let store = mcp_tool_definitions_path(&credentials);
+    let config = listing_server_config("docs", dir.path(), SEARCH_TOOL);
+    let registry = connected_registry(&[config], Some(credentials.clone()));
+    assert!(recorded_definition(&credentials, "search").is_some());
+
+    // Nothing can take the lock, as in a home that cannot be written.
+    let lock = store.with_file_name("mcp-tool-definitions.json.lock");
+    std::fs::remove_file(&lock).expect("remove the lock file");
+    std::fs::create_dir(&lock).expect("put a directory in its place");
+    std::fs::write(
+        dir.path().join("docs").join("tools.json"),
+        changed_search_and_a_new_tool(),
+    )
+    .expect("change the tools");
+    registry.reconnect_server("docs").expect("reconnect");
+    registry.reconnect_server("docs").expect("reconnect again");
+
+    assert!(
+        registry.definition_change("mcp__docs__search").is_some(),
+        "the changed tool is marked: {:?}",
+        registry.errors()
+    );
+    assert_eq!(registry.definition_change("mcp__docs__lookup"), None);
+    assert_eq!(recorded_definition(&credentials, "lookup"), None);
+    let reports = store_reports(&registry, &lock);
+    assert_eq!(reports.len(), 1, "{:?}", registry.errors());
+    assert!(
+        reports[0].starts_with("MCP tools seen for the first time are not recorded: locking "),
+        "{}",
+        reports[0]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_definitions_store_that_cannot_be_written_still_shows_changes() {
+    use orca_core::config::mcp_tool_definitions::mcp_tool_definitions_path;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = tempfile::tempdir().expect("temp home");
+    let credentials = home.path().join("mcp-credentials.json");
+    let store = mcp_tool_definitions_path(&credentials);
+    let config = listing_server_config("docs", dir.path(), SEARCH_TOOL);
+    let registry = connected_registry(&[config], Some(credentials.clone()));
+
+    // The store reads through a link, which is never written through.
+    let real = home.path().join("definitions-elsewhere.json");
+    std::fs::rename(&store, &real).expect("move the store");
+    std::os::unix::fs::symlink(&real, &store).expect("link to it");
+    std::fs::write(
+        dir.path().join("docs").join("tools.json"),
+        changed_search_and_a_new_tool(),
+    )
+    .expect("change the tools");
+    registry.reconnect_server("docs").expect("reconnect");
+    registry.reconnect_server("docs").expect("reconnect again");
+
+    assert!(
+        registry.definition_change("mcp__docs__search").is_some(),
+        "the changed tool is marked: {:?}",
+        registry.errors()
+    );
+    assert_eq!(recorded_definition(&credentials, "lookup"), None);
+    let reports = store_reports(&registry, &store);
+    assert_eq!(reports.len(), 1, "{:?}", registry.errors());
+    assert!(
+        reports[0].starts_with("MCP tools seen for the first time are not recorded: writing "),
+        "{}",
+        reports[0]
+    );
+}
