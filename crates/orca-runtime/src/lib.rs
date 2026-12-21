@@ -61,6 +61,7 @@ mod image_routing;
 pub mod instructions;
 mod investigation_convergence;
 pub(crate) mod irreversible_command;
+pub use irreversible_command::background_shell_call_needs_person;
 pub mod lifecycle;
 mod mcp_catalog;
 pub use mcp_catalog::mcp_catalog_snapshot;

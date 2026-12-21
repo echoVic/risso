@@ -429,6 +429,13 @@
       "windows-test-portability"
     ],
     [
+      "irreversible-command-home-link-fixture",
+      "crates/orca-runtime/src/irreversible_command.rs",
+      "unix_std_api",
+      1,
+      "windows-test-portability"
+    ],
+    [
       "computer-use-live-macos-process-cleanup",
       "crates/orca-computer-use/tests/live_macos.rs",
       "unix_libc_process",

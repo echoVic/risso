@@ -24,6 +24,41 @@ pub trait RuntimeApprovalHandler {
         approval: &ApprovalRequest,
         request: &ToolRequest,
     ) -> io::Result<ApprovalResolution>;
+
+    /// Asks only when a person can answer here. Where nobody can, fails
+    /// before anything is recorded, with an error the runtime recognizes as
+    /// "nobody to confirm", so the call is denied and the run goes on. Used
+    /// for a call Risso recognized as irreversible.
+    fn resolve_interactive_if_answerable(
+        &self,
+        approval: &ApprovalRequest,
+        request: &ToolRequest,
+    ) -> io::Result<ApprovalResolution> {
+        self.resolve_interactive(approval, request)
+    }
+}
+
+/// Marks an approval nobody can answer where the call runs: `risso exec`, a
+/// scheduled run, a background or detached agent.
+#[derive(Debug)]
+pub(crate) struct NobodyToConfirm;
+
+impl std::fmt::Display for NobodyToConfirm {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("nobody can confirm this call here")
+    }
+}
+
+impl std::error::Error for NobodyToConfirm {}
+
+pub(crate) fn nobody_to_confirm() -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, NobodyToConfirm)
+}
+
+pub(crate) fn is_nobody_to_confirm(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<NobodyToConfirm>())
 }
 
 pub struct RuntimeConfigApprovalHandler<'a> {
@@ -52,25 +87,35 @@ impl<'a> RuntimeToolApprovalPolicy<'a> {
         approval: ApprovalRequest,
         request: &ToolRequest,
     ) -> RuntimeApprovalDecision {
-        self.resolve_with_targets(approval, request, &[], None)
+        self.resolve_with_targets(approval, request, &[], None, false)
+            .decision
     }
 
+    /// Resolves a call's approval. `irreversible` marks a call Risso
+    /// recognized as irreversible: where only the mode would allow it, a
+    /// person must confirm it ([`ToolApprovalGate::irreversible_ask`]).
     pub(crate) fn resolve_with_targets(
         &mut self,
         approval: ApprovalRequest,
         request: &ToolRequest,
         targets: &[&str],
         prepared_patch: Option<&orca_tools::apply_patch::PreparedPatch>,
-    ) -> RuntimeApprovalDecision {
+        irreversible: bool,
+    ) -> ToolApprovalGate {
+        let gate = |decision| ToolApprovalGate {
+            decision,
+            irreversible_ask: false,
+        };
         let preapproved = self
             .permission_overlay
             .consume_preapproved_tool_call_id(&request.id);
+        // A person already approved this call in the background.
         if preapproved && targets.is_empty() {
-            return RuntimeApprovalDecision::Allowed(ApprovalResolution {
+            return gate(RuntimeApprovalDecision::Allowed(ApprovalResolution {
                 id: approval.id,
                 decision: ApprovalDecision::Allow,
                 reason: "approved background continuation".to_string(),
-            });
+            }));
         }
 
         // Rules match what the invocation resolved: the approval carries the
@@ -88,21 +133,32 @@ impl<'a> RuntimeToolApprovalPolicy<'a> {
             if approved.is_some()
                 && approved == prepared_patch.and_then(|patch| patch.approval_fingerprint())
             {
-                return RuntimeApprovalDecision::Allowed(ApprovalResolution {
+                return gate(RuntimeApprovalDecision::Allowed(ApprovalResolution {
                     id: approval.id,
                     decision: ApprovalDecision::Allow,
                     reason: "approved background continuation".to_string(),
-                });
+                }));
             }
-            return RuntimeApprovalDecision::Ask(approval);
+            return gate(RuntimeApprovalDecision::Ask(approval));
+        }
+        if irreversible
+            && decision.decision == ApprovalDecision::Allow
+            && self
+                .policy
+                .requires_irreversible_confirmation(&tool, target.as_deref())
+        {
+            return ToolApprovalGate {
+                decision: RuntimeApprovalDecision::Ask(approval),
+                irreversible_ask: true,
+            };
         }
         if self.permission_overlay.strict_auto_review()
             && decision.decision == ApprovalDecision::Allow
         {
-            return RuntimeApprovalDecision::Ask(approval);
+            return gate(RuntimeApprovalDecision::Ask(approval));
         }
 
-        match decision.decision {
+        gate(match decision.decision {
             ApprovalDecision::Allow => RuntimeApprovalDecision::Allowed(decision),
             ApprovalDecision::Ask => RuntimeApprovalDecision::Ask(approval),
             ApprovalDecision::Deny => {
@@ -112,8 +168,17 @@ impl<'a> RuntimeToolApprovalPolicy<'a> {
                     result,
                 }
             }
-        }
+        })
     }
+}
+
+/// How the approval gate goes on with one call.
+#[derive(Debug)]
+pub(crate) struct ToolApprovalGate {
+    pub(crate) decision: RuntimeApprovalDecision,
+    /// The call is irreversible and only its mode would allow it, so it asks
+    /// a person: where nobody can answer, it is denied and the run goes on.
+    pub(crate) irreversible_ask: bool,
 }
 
 pub(crate) fn resolve_for_request(
@@ -150,6 +215,16 @@ impl RuntimeApprovalHandler for RuntimeConfigApprovalHandler<'_> {
         request: &ToolRequest,
     ) -> io::Result<ApprovalResolution> {
         crate::approval_resolution::resolve_interactive(self.config, approval, request)
+    }
+
+    /// The fallback serves runs no surface attends: child loops, detached
+    /// workers, jsonl runs. Nobody there confirms an irreversible call.
+    fn resolve_interactive_if_answerable(
+        &self,
+        _approval: &ApprovalRequest,
+        _request: &ToolRequest,
+    ) -> io::Result<ApprovalResolution> {
+        Err(nobody_to_confirm())
     }
 }
 
@@ -238,7 +313,8 @@ mod tests {
             overlay.preapproved_patch_fingerprint = Some(approved.approval_fingerprint().unwrap());
             let targets: Vec<_> = patch.approval_targets().collect();
             let decision = RuntimeToolApprovalPolicy::new(policy, &mut overlay)
-                .resolve_with_targets(approval.clone(), &request, &targets, Some(patch));
+                .resolve_with_targets(approval.clone(), &request, &targets, Some(patch), false)
+                .decision;
             let actual = match decision {
                 RuntimeApprovalDecision::Allowed(_) => ApprovalDecision::Allow,
                 RuntimeApprovalDecision::Ask(_) => ApprovalDecision::Ask,

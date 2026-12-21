@@ -5274,6 +5274,7 @@ fn tool_execution_actor_approval_allows_read_tool_to_continue() {
         cancel: &cancel,
         emit_deltas: true,
         provider_response_ingress: None,
+        irreversible: &[],
     });
 
     assert!(execution.outcome.is_none());

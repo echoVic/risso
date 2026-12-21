@@ -1776,12 +1776,32 @@ impl RuntimeApprovalHandler for RuntimeSurfaceApprovalHandler {
         approval: &orca_core::approval_types::ApprovalRequest,
         request: &orca_core::tool_types::ToolRequest,
     ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+        self.request_tool_approval(approval, request, false)
+    }
+
+    fn resolve_interactive_if_answerable(
+        &self,
+        approval: &orca_core::approval_types::ApprovalRequest,
+        request: &orca_core::tool_types::ToolRequest,
+    ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+        self.request_tool_approval(approval, request, true)
+    }
+}
+
+impl RuntimeSurfaceApprovalHandler {
+    fn request_tool_approval(
+        &self,
+        approval: &orca_core::approval_types::ApprovalRequest,
+        request: &orca_core::tool_types::ToolRequest,
+        only_if_answerable: bool,
+    ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.command_tx
             .try_send(ThreadCommand::SurfaceRequestToolApproval {
                 fence: self.fence.clone(),
                 approval: approval.clone(),
                 request: request.clone(),
+                only_if_answerable,
                 reply: reply_tx,
             })
             .map_err(|error| match error {
@@ -5880,6 +5900,9 @@ enum ThreadCommand {
         fence: surface::SurfaceOperationFence,
         approval: orca_core::approval_types::ApprovalRequest,
         request: orca_core::tool_types::ToolRequest,
+        /// Fail with "nobody to confirm", recording nothing, when no attached
+        /// surface can answer.
+        only_if_answerable: bool,
         reply: SyncSender<io::Result<orca_core::approval_types::ApprovalResolution>>,
     },
     SurfaceRequestPermission {
@@ -22464,9 +22487,17 @@ impl ThreadActor {
                 fence,
                 approval,
                 request,
+                only_if_answerable,
                 reply,
             } => {
-                self.request_surface_tool_approval(active, fence, approval, request, reply);
+                self.request_surface_tool_approval(
+                    active,
+                    fence,
+                    approval,
+                    request,
+                    only_if_answerable,
+                    reply,
+                );
             }
             ThreadCommand::SurfaceRequestPermission {
                 fence,

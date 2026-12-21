@@ -1245,15 +1245,38 @@ impl ThreadActor {
         Ok(Some((interaction_id, record, route, revision)))
     }
 
+    /// Whether an attached surface can answer a tool approval for the
+    /// operation `fence` names.
+    fn can_answer_tool_approval(&self, fence: &surface::SurfaceOperationFence) -> bool {
+        let preferred = self
+            .resident_surface
+            .interactions
+            .operation_origin_attachments
+            .get(&fence.operation_id);
+        self.resident_surface
+            .hub
+            .select_interaction_attachment_for(
+                surface::SurfaceInteractionKind::ToolApproval,
+                preferred,
+            )
+            .is_some()
+    }
+
     pub(super) fn request_surface_tool_approval(
         &mut self,
         active: &mut ActiveOperation,
         fence: surface::SurfaceOperationFence,
         approval: orca_core::approval_types::ApprovalRequest,
         request: orca_core::tool_types::ToolRequest,
+        only_if_answerable: bool,
         reply: SyncSender<io::Result<orca_core::approval_types::ApprovalResolution>>,
     ) {
         let result = (|| -> io::Result<()> {
+            // An irreversible call asks only a surface that can answer;
+            // without one it is denied and the operation goes on.
+            if only_if_answerable && !self.can_answer_tool_approval(&fence) {
+                return Err(crate::runtime_approval::nobody_to_confirm());
+            }
             let snapshot = self.resident_surface.coordinator.state().snapshot();
             let jsonl_compatibility_fallback = snapshot
                 .foreground_operation
@@ -1272,26 +1295,11 @@ impl ThreadActor {
                 && tool.name.as_str() == "schedule"
                 && approval.tool.as_deref() == Some("schedule")
                 && approval.preview.is_some();
-            if schedule {
-                let preferred = self
-                    .resident_surface
-                    .interactions
-                    .operation_origin_attachments
-                    .get(&fence.operation_id);
-                if self
-                    .resident_surface
-                    .hub
-                    .select_interaction_attachment_for(
-                        surface::SurfaceInteractionKind::ToolApproval,
-                        preferred,
-                    )
-                    .is_none()
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotConnected,
-                        "no runtime surface can answer tool approval",
-                    ));
-                }
+            if schedule && !self.can_answer_tool_approval(&fence) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "no runtime surface can answer tool approval",
+                ));
             }
             let authority = Self::surface_authority_for_tool(&snapshot, &fence, &tool)?;
             let intent = surface::ToolInvocationIntent::before_invocation(tool, authority.clone())

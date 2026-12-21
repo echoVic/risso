@@ -246,6 +246,7 @@ async fn tool_approval_validates_external_tools_with_turn_override() {
                 preview: None,
             },
             request.clone(),
+            false,
             reply,
         );
         match resolution.try_recv() {
@@ -474,6 +475,7 @@ async fn assert_cold_recovery_turn_tool_approval(cases: &[(&str, &str)]) {
                     preview: None,
                 },
                 request.clone(),
+                false,
                 reply,
             );
         }

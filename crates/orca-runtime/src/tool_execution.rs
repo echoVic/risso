@@ -247,6 +247,9 @@ pub(crate) struct ToolApprovalGateContext<'a, W: io::Write> {
     pub(crate) cancel: &'a CancelToken,
     pub(crate) emit_deltas: bool,
     pub(crate) provider_response_ingress: Option<&'a dyn RuntimeProviderResponseIngress>,
+    /// The parts of a bash call that cannot be undone
+    /// (`irreversible_command::check_shell_call`).
+    pub(crate) irreversible: &'a [crate::irreversible_command::Irreversible],
 }
 
 struct PreToolHookExecution {
@@ -1220,6 +1223,19 @@ impl ToolExecutionActor {
             ));
         }
 
+        // What a bash call does that cannot be undone, and the files it
+        // deletes inside the workspace, checked before it is approved.
+        let shell_check = crate::irreversible_command::check_shell_call(
+            config,
+            cwd,
+            &invocation.effective,
+            rewind_turn
+                .as_deref()
+                .map(crate::rewind::RewindTurn::root)
+                .as_deref(),
+        )
+        .unwrap_or_default();
+
         let approval_bound_request = if approval_already_resolved {
             Some(invocation.effective.clone())
         } else {
@@ -1244,6 +1260,7 @@ impl ToolExecutionActor {
                 cancel,
                 emit_deltas,
                 provider_response_ingress,
+                irreversible: &shell_check.irreversible,
             });
             match (approval_execution.outcome, approval_execution.event_error) {
                 (Some(outcome), event_error) => {
@@ -1417,6 +1434,30 @@ impl ToolExecutionActor {
             },
             _ => None,
         };
+        // An approved deletion inside the workspace: keep a copy of what it
+        // removes in this turn's checkpoint first.
+        if let (Some(turn), Some(copy)) = (rewind_turn.as_deref(), &shell_check.deletion_copy)
+            && let Err(error) = turn.keep_deletion_copy(copy)
+        {
+            let result = tool_types::ToolResult::failed_before_start(
+                execution_request,
+                format!("could not keep a copy of the deleted files for rewind: {error}"),
+                None,
+            );
+            let event_error = publish_tool_call_completed(
+                events,
+                sink,
+                execution_request,
+                &result,
+                emit_deltas,
+                provider_response_ingress,
+            )
+            .err();
+            return Ok(ToolExecutionCompletion::from_pair_with_event_error(
+                (RunStatus::Failed, result),
+                event_error,
+            ));
+        }
         if let (Some(registry), Some(extension_stores)) = (extension_registry, extension_stores) {
             registry.on_tool_start(ToolStartInput {
                 thread_store: extension_stores.thread_store(),
@@ -1566,6 +1607,7 @@ impl ToolExecutionActor {
             cancel,
             emit_deltas,
             provider_response_ingress,
+            irreversible,
         } = context;
 
         let event_request = tool_types::ToolRequest {
@@ -1587,13 +1629,15 @@ impl ToolExecutionActor {
                 .into_iter()
                 .flat_map(|patch| patch.approval_targets())
                 .collect();
-            let approval_decision = RuntimeToolApprovalPolicy::new(policy, permission_overlay)
+            let gate = RuntimeToolApprovalPolicy::new(policy, permission_overlay)
                 .resolve_with_targets(
                     approval.clone(),
                     &invocation.effective,
                     &targets,
                     prepared_patch,
+                    !irreversible.is_empty(),
                 );
+            let (approval_decision, irreversible_ask) = (gate.decision, gate.irreversible_ask);
             if matches!(approval_decision, RuntimeApprovalDecision::Ask(_))
                 && let Some(patch) = prepared_patch
             {
@@ -1659,6 +1703,15 @@ impl ToolExecutionActor {
                         approval.preview =
                             Some(crate::git_write_command::git_metadata_approval_note(write));
                     }
+                    // Why the call cannot be undone comes first, one line
+                    // per reason.
+                    if !irreversible.is_empty() {
+                        let notes = crate::irreversible_command::confirmation_lines(irreversible);
+                        approval.preview = Some(match approval.preview.take() {
+                            Some(preview) => format!("{notes}\n\n{preview}"),
+                            None => notes,
+                        });
+                    }
                     if event_error.is_some() {
                         return failed_approval_gate_before_start(
                             events,
@@ -1674,11 +1727,16 @@ impl ToolExecutionActor {
                     let handler: &dyn RuntimeApprovalHandler = approval_handler
                         .map(|handler| handler as &dyn RuntimeApprovalHandler)
                         .unwrap_or(&fallback_handler);
-                    let final_resolution = match self.runtime.resolve_interactive_tool_approval(
-                        handler,
-                        &approval,
-                        tool_request,
-                    ) {
+                    let answer = if irreversible_ask {
+                        handler.resolve_interactive_if_answerable(&approval, tool_request)
+                    } else {
+                        self.runtime.resolve_interactive_tool_approval(
+                            handler,
+                            &approval,
+                            tool_request,
+                        )
+                    };
+                    let final_resolution = match answer {
                         Ok(resolution) => resolution,
                         Err(error)
                             if error.kind() == io::ErrorKind::Interrupted
@@ -1697,6 +1755,29 @@ impl ToolExecutionActor {
                                 provider_response_ingress,
                                 event_error,
                                 RunStatus::Cancelled,
+                                result,
+                            );
+                        }
+                        // Nobody can confirm an irreversible call here: it
+                        // is denied, the model reads what and why, and the
+                        // turn goes on.
+                        Err(error)
+                            if irreversible_ask
+                                && (crate::runtime_approval::is_nobody_to_confirm(&error)
+                                    || crate::child_refusal::refused_without_asking(&error)) =>
+                        {
+                            let result = tool_types::ToolResult::denied(
+                                tool_request,
+                                crate::irreversible_command::denial_lines(irreversible),
+                            );
+                            return finish_approval_gate_terminal(
+                                events,
+                                sink,
+                                &event_request,
+                                emit_deltas,
+                                provider_response_ingress,
+                                event_error,
+                                RunStatus::Success,
                                 result,
                             );
                         }
@@ -2561,6 +2642,7 @@ mod tests {
                 cancel: &cancel,
                 emit_deltas: true,
                 provider_response_ingress: None,
+                irreversible: &[],
             });
             assert!(gate.outcome.is_none(), "{args}");
         }
@@ -2677,6 +2759,7 @@ mod tests {
             cancel: &cancel,
             emit_deltas: true,
             provider_response_ingress: None,
+            irreversible: &[],
         });
         assert!(approved.outcome.is_none());
         assert!(approved.event_error.is_none());
@@ -3473,6 +3556,7 @@ mod tests {
                 cancel: &cancel,
                 emit_deltas: false,
                 provider_response_ingress: None,
+                irreversible: &[],
             },
         );
 
@@ -3529,6 +3613,7 @@ mod tests {
                 cancel: &cancel,
                 emit_deltas: true,
                 provider_response_ingress: None,
+                irreversible: &[],
             },
         );
         (request, gate)
@@ -3620,6 +3705,7 @@ mod tests {
             cancel: &cancel,
             emit_deltas: true,
             provider_response_ingress: None,
+            irreversible: &[],
         });
 
         assert!(execution.outcome.is_none());
@@ -3974,6 +4060,280 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(file).unwrap(),
             "old\nunrelated edit\n"
+        );
+    }
+
+    fn execute_bash_test(
+        cwd: &std::path::Path,
+        config: &RunConfig,
+        command: &str,
+        handler: Option<&(dyn super::RuntimeApprovalHandler + Send + Sync)>,
+        rewind: Option<crate::rewind::RewindTurn>,
+    ) -> super::ToolExecutionCompletion {
+        let request = ToolRequest {
+            id: "shell".into(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some(command.to_string()),
+            raw_arguments: Some(serde_json::json!({ "command": command }).to_string()),
+        };
+        let policy = policy_for_tool_execution(config);
+        let mut events = EventFactory::new("bash-test".into());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let thread_store = ExtensionData::new("bash-thread");
+        let turn_store = ExtensionData::new("bash-turn");
+        if let Some(rewind) = rewind {
+            thread_store.insert(rewind);
+        }
+        ToolExecutionActor::new("bash-test")
+            .execute_with_event_error(
+                config,
+                &mut events,
+                &mut sink,
+                &request,
+                ToolExecutionContext::new(cwd, 0, false, &policy)
+                    .with_services(
+                        &ProjectInstructions::default(),
+                        &MemoryBlock::default(),
+                        &McpRegistry::default(),
+                        &HookRunner::default(),
+                    )
+                    .with_runtime(
+                        &mut CostTracker::new(None),
+                        &orca_core::cancel::CancelToken::new(),
+                        &TaskRegistry::new("bash-test".into()),
+                        &mut Vec::new(),
+                        None,
+                    )
+                    .with_extensions(
+                        &ExtensionRegistryBuilder::new().build(),
+                        RuntimeExtensionStores::new(&thread_store, &turn_store),
+                    )
+                    .with_approval_handler(handler)
+                    .with_permission_overlay(&mut TurnPermissionOverlay::default()),
+                unused_child_executor,
+                unused_child_executor,
+                false,
+                None,
+                false,
+            )
+            .unwrap()
+    }
+
+    /// Records each approval it is asked for and denies it.
+    #[derive(Default)]
+    struct DenyAndRecord(Mutex<Vec<Option<String>>>);
+
+    impl super::RuntimeApprovalHandler for DenyAndRecord {
+        fn resolve_interactive(
+            &self,
+            approval: &ApprovalRequest,
+            _: &ToolRequest,
+        ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+            self.0.lock().unwrap().push(approval.preview.clone());
+            Ok(orca_core::approval_types::ApprovalResolution {
+                id: approval.id.clone(),
+                decision: ApprovalDecision::Deny,
+                reason: "denied in test".into(),
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn irreversible_commands_ask_in_auto_edit_and_full_auto_unless_a_rule_decides() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("keep.txt");
+        let command = format!("rm -rf {}", kept.display());
+        for mode in [ApprovalMode::AutoEdit, ApprovalMode::FullAuto] {
+            std::fs::write(&kept, "kept").unwrap();
+            let mut config = config_with_permission_rules(PermissionRules::default());
+            config.approval_mode = mode;
+            let handler = DenyAndRecord::default();
+            let completion =
+                execute_bash_test(workspace.path(), &config, &command, Some(&handler), None);
+            assert_eq!(completion.result.status, ToolStatus::Denied, "{mode:?}");
+            let previews = handler.0.lock().unwrap().clone();
+            let [Some(preview)] = previews.as_slice() else {
+                panic!("{mode:?}: {previews:?}");
+            };
+            assert!(
+                preview.starts_with("Irreversible: rm -rf ")
+                    && preview.ends_with(" deletes files outside the workspace."),
+                "{preview}"
+            );
+            assert!(kept.exists(), "{mode:?}");
+        }
+
+        // An allow rule lets it run without asking.
+        let mut config = config_with_permission_rules(PermissionRules {
+            rules: vec![PermissionRule::new("bash", "rm *", Decision::Allow)],
+        });
+        config.approval_mode = ApprovalMode::FullAuto;
+        let handler = DenyAndRecord::default();
+        let completion =
+            execute_bash_test(workspace.path(), &config, &command, Some(&handler), None);
+        assert_eq!(completion.result.status, ToolStatus::Completed);
+        assert!(handler.0.lock().unwrap().is_empty());
+        assert!(!kept.exists(), "{:?}", completion.result.output);
+
+        // A deny rule denies it without asking.
+        std::fs::write(&kept, "kept").unwrap();
+        let mut config = config_with_permission_rules(PermissionRules {
+            rules: vec![PermissionRule::new("bash", "rm *", Decision::Deny)],
+        });
+        config.approval_mode = ApprovalMode::FullAuto;
+        let completion =
+            execute_bash_test(workspace.path(), &config, &command, Some(&handler), None);
+        assert_eq!(completion.status, RunStatus::ApprovalRequired);
+        assert_eq!(completion.result.status, ToolStatus::Denied);
+        assert!(handler.0.lock().unwrap().is_empty());
+        assert!(kept.exists());
+
+        // Deleting inside the workspace does not ask.
+        std::fs::create_dir_all(workspace.path().join("build/out")).unwrap();
+        std::fs::write(workspace.path().join("build/out/a.o"), "a").unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::FullAuto;
+        let completion = execute_bash_test(
+            workspace.path(),
+            &config,
+            "rm -rf build",
+            Some(&handler),
+            None,
+        );
+        assert_eq!(completion.result.status, ToolStatus::Completed);
+        assert!(handler.0.lock().unwrap().is_empty());
+        assert!(!workspace.path().join("build").exists());
+    }
+
+    #[test]
+    fn suggest_shows_why_a_command_is_irreversible() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::Suggest;
+        let handler = DenyAndRecord::default();
+        execute_bash_test(
+            workspace.path(),
+            &config,
+            "git push --force origin main",
+            Some(&handler),
+            None,
+        );
+        assert_eq!(
+            *handler.0.lock().unwrap(),
+            [Some(
+                "Irreversible: git push --force rewrites the remote branch.".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn an_irreversible_command_is_denied_where_nobody_can_confirm_it_and_the_run_goes_on() {
+        struct Nobody;
+        impl super::RuntimeApprovalHandler for Nobody {
+            fn resolve_interactive(
+                &self,
+                _: &ApprovalRequest,
+                _: &ToolRequest,
+            ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+                panic!("nobody may be asked");
+            }
+
+            fn resolve_interactive_if_answerable(
+                &self,
+                _: &ApprovalRequest,
+                _: &ToolRequest,
+            ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+                Err(crate::runtime_approval::nobody_to_confirm())
+            }
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::FullAuto;
+        let denial = "Denied: git push --force rewrites the remote branch, and nobody is here to confirm it. Do not retry it; push without --force, or tell the person what needs a force push.";
+        let handlers: [Option<&(dyn super::RuntimeApprovalHandler + Send + Sync)>; 3] = [
+            Some(&Nobody),
+            // A subagent never asks anyone.
+            Some(&crate::child_refusal::RefusingApprovalHandler),
+            // Without a handler, a jsonl run has nobody to ask.
+            None,
+        ];
+        for (index, handler) in handlers.into_iter().enumerate() {
+            let completion = execute_bash_test(
+                workspace.path(),
+                &config,
+                "git push --force origin main",
+                handler,
+                None,
+            );
+            assert_eq!(completion.status, RunStatus::Success, "{index}");
+            assert_eq!(completion.result.status, ToolStatus::Denied, "{index}");
+            assert_eq!(completion.result.error.as_deref(), Some(denial), "{index}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_in_workspace_rm_keeps_a_copy_that_rewind_restores() {
+        let mut fixture = crate::rewind_tests::Fixture::new();
+        fixture.append_turn("clean up", "removed");
+        let cwd = fixture.cwd().canonicalize().unwrap();
+        std::fs::create_dir_all(cwd.join("dir/sub")).unwrap();
+        std::fs::write(cwd.join("dir/a.txt"), "alpha\n").unwrap();
+        std::fs::write(cwd.join("dir/sub/b.txt"), "beta\n").unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::FullAuto;
+        config.history_mode = orca_core::config::HistoryMode::Record;
+        let mut conversation = orca_core::conversation::Conversation::new();
+        conversation.add_user("clean up".into());
+        let turn = crate::rewind::begin_turn(
+            &config,
+            &cwd,
+            "rm-turn",
+            &conversation,
+            Some(&mut fixture.writer),
+        )
+        .unwrap();
+        // Nobody is asked: the jsonl fallback would deny the call.
+        let completion = execute_bash_test(&cwd, &config, "rm -rf dir", None, Some(turn.clone()));
+        assert_eq!(
+            completion.result.status,
+            ToolStatus::Completed,
+            "{:?}",
+            completion.result.error
+        );
+        assert!(!cwd.join("dir").exists());
+        let snapshot = turn.finish_record().unwrap().unwrap();
+        assert_eq!(
+            snapshot
+                .files
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["dir/a.txt", "dir/sub/b.txt"]
+        );
+        let store = fixture.store();
+        let plan = orca_rewind::build_plan(
+            &cwd,
+            &store,
+            &[crate::rewind_tests::snapshot_view(&snapshot)],
+            orca_rewind::PlanOptions { target_ordinal: 0 },
+        )
+        .unwrap();
+        let report =
+            orca_rewind::Applier::new(cwd.clone(), store, fixture.store_dir().join("journals"))
+                .apply(&plan)
+                .unwrap();
+        assert!(!report.partial, "{:?}", report.skipped);
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("dir/a.txt")).unwrap(),
+            "alpha\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("dir/sub/b.txt")).unwrap(),
+            "beta\n"
         );
     }
 

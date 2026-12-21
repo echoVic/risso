@@ -3,12 +3,128 @@
 //! A command recognized here needs a person's confirmation even in
 //! auto-edit and full-auto, and is denied where nobody can confirm. Deleting
 //! files that all lie inside the workspace is not irreversible: Risso keeps a
-//! copy of them for rewind first (`deletion_capture`), and only asks when it
-//! cannot.
+//! copy of them for rewind first (`crate::rewind::plan_deletion_copy`), and only
+//! asks when it cannot.
 
 use std::path::{Path, PathBuf};
 
+use orca_core::config::RunConfig;
+use orca_core::tool_types::{ToolName, ToolRequest};
+
 use crate::shell_words::{ShellDialect, ShellWord};
+
+/// What Risso checks in a bash call before it asks for it or runs it.
+#[derive(Debug, Default)]
+pub(crate) struct ShellCallCheck {
+    /// The parts a person must confirm, one line each.
+    pub(crate) irreversible: Vec<Irreversible>,
+    /// The files to copy for rewind right before the command runs.
+    pub(crate) deletion_copy: Option<crate::rewind::DeletionCopy>,
+}
+
+/// Checks a bash call run from `workspace`: what in it cannot be undone, and
+/// what it deletes inside the workspace. A deletion is copied only while
+/// rewind records the turn, in the checkpoint folder `rewind_root`; without
+/// it nothing is copied and nothing more is asked, as before. `None` for
+/// other tools.
+pub(crate) fn check_shell_call(
+    config: &RunConfig,
+    workspace: &Path,
+    request: &ToolRequest,
+    rewind_root: Option<&Path>,
+) -> Option<ShellCallCheck> {
+    if request.name != ToolName::Bash {
+        return None;
+    }
+    let arguments: serde_json::Value =
+        serde_json::from_str(request.raw_arguments.as_deref()?).ok()?;
+    let command = arguments.get("command")?.as_str()?;
+    let workdir = arguments
+        .get("workdir")
+        .and_then(serde_json::Value::as_str)
+        .map(Path::new);
+    let cwd = crate::runtime_normal_tool::resolve_workdir(workspace, workdir).ok()?;
+    // The shell the bash tool runs the command with.
+    let dialect = orca_platform::shell::ShellResolver::for_current_host()
+        .resolve_from_environment()
+        .map(|shell| ShellDialect::from_kind(shell.kind()))
+        .unwrap_or(ShellDialect::Posix);
+    let mut roots = vec![workspace.to_path_buf()];
+    roots.extend(
+        config
+            .additional_working_directories
+            .iter()
+            .map(|directory| directory.path.clone()),
+    );
+    roots.extend(config.runtime_workspace_roots.iter().flatten().cloned());
+    let home = dirs::home_dir();
+    let assessment = assess(
+        command,
+        dialect,
+        &CommandScope {
+            cwd: &cwd,
+            roots: &roots,
+            home: home.as_deref(),
+        },
+    );
+    let mut check = ShellCallCheck {
+        irreversible: assessment.irreversible,
+        deletion_copy: None,
+    };
+    if let Some(root) = rewind_root
+        && !assessment.deletions.is_empty()
+    {
+        match crate::rewind::plan_deletion_copy(root, &assessment.deletions) {
+            Ok(copy) => check.deletion_copy = Some(copy),
+            Err((command, why)) => check.irreversible.push(Irreversible {
+                kind: IrreversibleKind::DeleteUncopied(why),
+                command,
+            }),
+        }
+    }
+    Some(check)
+}
+
+/// Whether a bash call parked by a background turn must wait for a person
+/// although the approval mode would run it: it does something that cannot
+/// be undone. `arguments` is the call's JSON; `workspace` is where it runs.
+pub fn background_shell_call_needs_person(
+    config: &RunConfig,
+    workspace: &Path,
+    tool: &str,
+    arguments: &str,
+) -> bool {
+    let request = ToolRequest {
+        id: String::new(),
+        name: ToolName::plain(tool),
+        action: orca_core::approval_types::ActionKind::Shell,
+        target: None,
+        raw_arguments: Some(arguments.to_string()),
+    };
+    let rewind_root = crate::rewind::checkpoint_root(config, workspace);
+    check_shell_call(config, workspace, &request, rewind_root.as_deref())
+        .is_some_and(|check| !check.irreversible.is_empty())
+}
+
+/// The lines a person reads in the confirmation, without repeats.
+pub(crate) fn confirmation_lines(irreversible: &[Irreversible]) -> String {
+    unique_lines(irreversible.iter().map(Irreversible::confirmation))
+}
+
+/// What the model reads when nobody can confirm, without repeats.
+pub(crate) fn denial_lines(irreversible: &[Irreversible]) -> String {
+    unique_lines(irreversible.iter().map(Irreversible::denial))
+}
+
+fn unique_lines(lines: impl Iterator<Item = String>) -> String {
+    let mut unique: Vec<String> = Vec::new();
+    for line in lines {
+        if !unique.contains(&line) {
+            unique.push(line);
+        }
+    }
+    unique.join("\n")
+}
 
 /// Where a command runs and which folders count as the workspace.
 pub(crate) struct CommandScope<'a> {
@@ -200,12 +316,17 @@ pub(crate) fn assess(
         .iter()
         .map(|root| root.canonicalize().unwrap_or_else(|_| root.clone()))
         .collect::<Vec<_>>();
+    // Physical paths are compared with the canonical roots.
+    let cwd = scope
+        .cwd
+        .canonicalize()
+        .unwrap_or_else(|_| scope.cwd.to_path_buf());
     let mut reader = Reader {
         roots: &roots,
         home: scope.home,
         assessment: CommandAssessment::default(),
     };
-    reader.script(command, dialect, Some(scope.cwd.to_path_buf()), 0);
+    reader.script(command, dialect, Some(cwd), 0);
     reader.assessment
 }
 
@@ -549,7 +670,7 @@ impl Reader<'_> {
             .filter(|component| !component.is_empty())
             .copied()
             .collect::<Vec<_>>();
-        if pattern.iter().any(|component| *component == "..") {
+        if pattern.contains(&"..") {
             return Resolved::Unresolved;
         }
         let base_text = components[..first_wildcard].join("/");
