@@ -172,13 +172,68 @@ the secure field's element id to request approval.
 
 `PgUp`/`PgDn` page through a preview that is longer than the panel.
 
+## Irreversible shell commands
+
+Some shell commands cannot be undone. Risso asks before it runs one, in
+`auto-edit` and `full-auto` too, with the same approval panel `suggest`
+shows. The preview says why, one line per reason, for example
+`Irreversible: git push --force rewrites the remote branch.`
+
+Risso looks at every part of a command: each command joined with `;`, `&&`,
+`||` or a pipe, commands after `sudo`, `env`, `command`, `nohup` or `time`,
+and the script of `sh -c '…'` or `bash -c '…'` one level deep. These count as
+irreversible:
+
+- `rm`, `rmdir` and `unlink` when a target is outside the workspace or Risso
+  cannot tell where it is: a variable, a command substitution, `~`, an
+  absolute path outside the workspace, `..` that leaves it, or a wildcard
+  that reaches outside it. PowerShell `Remove-Item` (and `rm`, `del`, `rd`,
+  `rmdir`, `erase`) and cmd `del`, `rd /s` and `rmdir /s` follow the same rule.
+- `find … -delete`, `find … -exec rm`, `xargs rm`, and `shred`.
+- `git reset --hard`, `git checkout -- <paths>`, `git checkout .`,
+  `git restore` without `--staged`, `git clean -f`, `git stash drop`, and
+  `git stash clear`.
+- `git push` with `--force`, `-f`, `--force-with-lease`, `--mirror`,
+  `--delete`, `-d`, or a refspec that starts with `+` or `:`.
+- `dd` with `of=`, `mkfs`, `diskutil erase…`, Windows `format`, and
+  PowerShell `Format-Volume`.
+- `gh repo delete`, `gh release delete`, `kubectl delete`,
+  `terraform destroy`, `aws s3 rm`, and `aws s3 rb`.
+
+`git rm`, `git reset --soft`, a plain `git push`, `git checkout <branch>` and
+`cargo clean` are not on the list. Deleting files inside the workspace is not
+either: before such a command runs, Risso keeps a copy of the files it deletes,
+so [rewind](#terminal-ui/rewind) can bring them back. When Risso cannot keep
+the copy, it asks: for example when the command deletes more than 1,000 files
+and folders, more than 64 MiB, a file over 16 MiB, a file it cannot read, a
+link, a mount point, or files in `.git`. Files in `target` and `node_modules`
+are deleted without a copy. Without rewind (`[rewind] enabled = false`, or a
+session that records no history) no copy is kept and such a deletion runs
+without asking, as before.
+
+Permission rules still decide first: an allow rule that matches the command
+lets it run, and a deny rule denies it. After **Allow `bash` this session**,
+the TUI stops asking for the rest of the session, irreversible commands
+included.
+
+Where nobody can confirm, Risso denies that one command and the turn goes on:
+`risso exec`, a scheduled run, a subagent, and a background or detached agent.
+The model reads what was denied, why, and what to do instead, for example
+`Denied: git push --force rewrites the remote branch, and nobody is here to
+confirm it. Do not retry it; push without --force, or tell the person what
+needs a force push.` The denial alone does not change the exit code of
+`risso exec`. An ACP client is asked like the TUI; a client that cancels the
+approval denies the call as before.
+
 ## Approvals for background turns
 
 A turn moved to the background with `Ctrl+B` stops at the first tool call that
 needs an answer, and the tasks dock shows `needs approval`. Press `Enter` in
 the dock (with an empty input), or click the row, to open the approval. When
 the current mode and permission rules would run that tool without asking, the
-turn continues by itself and the conversation notes it.
+turn continues by itself and the conversation notes it. An irreversible shell
+command waits for you unless a permission rule or a tool allowed for this
+session covers it.
 
 ## Plan mode
 

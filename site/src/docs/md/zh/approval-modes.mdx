@@ -128,9 +128,31 @@ allow 规则预先批准。`full-auto` 中，密码输入使用普通的 `bundle
 
 预览内容比面板长时，用 `PgUp`/`PgDn` 翻页查看。
 
+## 无法撤销的 shell 命令
+
+有些 shell 命令做了就无法撤销。Risso 在运行这类命令前会先问你，`auto-edit` 和 `full-auto` 下也一样，用的是 `suggest` 下同样的审批面板。预览里写明原因，每个原因一行，例如
+`Irreversible: git push --force rewrites the remote branch.`
+
+Risso 会检查命令的每一部分：用 `;`、`&&`、`||` 或管道连起来的每条命令，`sudo`、`env`、`command`、`nohup`、`time` 后面的命令，以及 `sh -c '…'`、`bash -c '…'` 里的脚本（只看一层）。以下算作无法撤销：
+
+- `rm`、`rmdir`、`unlink` 的目标在工作区外，或 Risso 无法判断它在哪里：变量、命令替换、`~`、工作区外的绝对路径、离开工作区的 `..`、匹配到工作区外的通配符。PowerShell 的 `Remove-Item`（以及 `rm`、`del`、`rd`、`rmdir`、`erase`）和 cmd 的 `del`、`rd /s`、`rmdir /s` 规则相同。
+- `find … -delete`、`find … -exec rm`、`xargs rm` 和 `shred`。
+- `git reset --hard`、`git checkout -- <paths>`、`git checkout .`、不带 `--staged` 的 `git restore`、`git clean -f`、`git stash drop` 和 `git stash clear`。
+- 带 `--force`、`-f`、`--force-with-lease`、`--mirror`、`--delete`、`-d`，或 refspec 以 `+`、`:` 开头的 `git push`。
+- 带 `of=` 的 `dd`、`mkfs`、`diskutil erase…`、Windows 的 `format` 和 PowerShell 的 `Format-Volume`。
+- `gh repo delete`、`gh release delete`、`kubectl delete`、`terraform destroy`、`aws s3 rm` 和 `aws s3 rb`。
+
+`git rm`、`git reset --soft`、普通的 `git push`、`git checkout <branch>` 和 `cargo clean` 不在其中。删除工作区内的文件也不算：这类命令运行前，Risso 会先保留它要删除的文件的副本，[回退](#terminal-ui/回退)时可以恢复。Risso 无法保留副本时会先问你，例如命令要删除超过 1,000 个文件和文件夹、超过 64 MiB、单个超过 16 MiB 的文件、无法读取的文件、链接、挂载点，或 `.git` 里的文件。`target` 和 `node_modules` 里的文件直接删除，不保留副本。没有开启回退时（`[rewind] enabled = false`，或会话不记录历史），不保留副本，这类删除和以前一样直接运行。
+
+权限规则仍然优先：匹配命令的 allow 规则让它运行，deny 规则拒绝它。在 TUI 里选了 **Allow `bash` this session** 后，本次会话余下的时间都不再询问，无法撤销的命令也一样。
+
+在没人能确认的地方，Risso 只拒绝这一条命令，轮次继续：`risso exec`、定时运行、子代理，以及后台或分离运行的代理。模型会读到被拒绝的是什么、原因和应该怎么做，例如
+`Denied: git push --force rewrites the remote branch, and nobody is here to confirm it. Do not retry it; push without --force, or tell the person what needs a force push.`
+仅这次拒绝不会改变 `risso exec` 的退出码。ACP 客户端和 TUI 一样会被询问；客户端取消审批时，和以前一样按拒绝处理。
+
 ## 后台轮次的审批
 
-用 `Ctrl+B` 放到后台的轮次，会停在第一个需要你答复的工具调用上，任务 dock 显示 `needs approval`。在 dock 里按 `Enter`（输入框需为空）或点击那一行，就能打开这个审批。如果按当前模式和权限规则这个工具本来不用问，轮次会自己继续，并在对话里注明。
+用 `Ctrl+B` 放到后台的轮次，会停在第一个需要你答复的工具调用上，任务 dock 显示 `needs approval`。在 dock 里按 `Enter`（输入框需为空）或点击那一行，就能打开这个审批。如果按当前模式和权限规则这个工具本来不用问，轮次会自己继续，并在对话里注明。无法撤销的 shell 命令会等你答复，除非有权限规则或本次会话允许的工具覆盖它。
 
 ## Plan 模式
 

@@ -477,7 +477,9 @@ context and leaves the conversation's visible history in place. See
 
 `/rewind` (alias `/checkpoint`) lists checkpoints with their prompts, file counts, and dry-run diffs. Press `Enter` to choose whether to restore files, rewind the conversation, do both, or summarize one side of the conversation. File restores show a centered confirmation with the planned changes and skipped files. `Tab` toggles its diff and `PgUp` / `PgDn` scroll the confirmation body. During a turn, `/rewind` shows “Rewind is available when the turn finishes.” Leave it open to load the checkpoints as soon as the turn ends.
 
-An empty list says “No checkpoints yet. They appear after Risso edits files.” When file history is disabled, it says “Rewind is off in this session's settings.” A message without a file checkpoint can still offer conversation actions. Checkpoints cover edits made through `edit`, `write_file`, and `apply_patch`. The command-line equivalent is `risso rewind`.
+An empty list says “No checkpoints yet. They appear after Risso edits files.” When file history is disabled, it says “Rewind is off in this session's settings.” A message without a file checkpoint can still offer conversation actions. Checkpoints cover edits made through `edit`, `write_file`, and `apply_patch`, and files a shell command deletes inside the workspace. The command-line equivalent is `risso rewind`.
+
+Before a shell command such as `rm -rf build` runs, Risso keeps a copy of every file it will delete, folders file by file, in the turn's checkpoint. Rewind restores those files with their content and creates their folders again; empty folders are not restored. A command that would delete more than 1,000 files and folders, more than 64 MiB in all, a file over 16 MiB, a file Risso cannot read, a link, a mount point, or files in `.git` gets no copy: Risso asks before it runs (see [Irreversible shell commands](#approval-modes/irreversible-shell-commands)). Files in `target` and `node_modules` are deleted without a copy.
 
 ## Work location
 
