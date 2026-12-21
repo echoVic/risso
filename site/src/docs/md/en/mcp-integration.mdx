@@ -384,15 +384,6 @@ unrecorded, and it says so once. A tool that a server stops offering keeps its
 entry. `risso mcp list` and `risso mcp get` do not connect to servers, so they
 check nothing.
 
-The file's first format (`"version": 1`, written by pre-release builds) keeps
-each tool under the server's own name for it, and does not tell a left-out hint
-from one set to its default. Reading it does not mark tools as changed. Each tool is compared once the way the
-earlier version compared it, then recorded in the new form. If two entries in
-that file are the same tool in Risso, such as `Search` and `search`, the tool
-is marked changed since the older entry's date until you confirm it. A server
-that dropped `destructiveHint` before that first comparison is not caught.
-Changes after it are.
-
 ## Operate safely
 
 1. Start with a read-only capability set.
