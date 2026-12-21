@@ -93,10 +93,13 @@ asked the change is not made. A turn you start begins unmarked, except for
 the reports delivered into it. A turn Risso starts on its own keeps what the
 turn before it read and adds its own: an alarm or a wake for finished agents,
 a goal's next step, a turn a delegated agent is given, and the turn an answer
-resumes after a restart. Risso does not keep
-this across a restart: a turn continued after Risso restarts starts unmarked,
-and so does the first turn after a restart that follows a report delivered
-before it. A report still waiting to be delivered keeps what its run read.
+resumes after a restart. After a restart, Risso reads this again from the
+marked text in the conversation since the last turn a person started, so a
+turn that goes on after a restart still asks; text that a summary replaced
+before the restart is not counted again. A report still waiting to be
+delivered keeps what its run read. A description of a tool image from
+outside, made for a model that cannot see images, counts as the image's
+source.
 Command
 output, such as `curl` in `bash`, and files in the workspace do not count.
 Each successful write shows one row in the conversation, live and when the
