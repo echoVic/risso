@@ -1503,10 +1503,6 @@ impl AppState {
         let structure_changed =
             self.transcript.message_revisions.len() != self.transcript.messages.len();
         if self.transcript.message_revisions.len() > self.transcript.messages.len() {
-            let len = self.transcript.messages.len();
-            self.transcript
-                .risso_turn_starts
-                .retain(|start| *start <= len);
             self.transcript
                 .message_revisions
                 .truncate(self.transcript.messages.len());
@@ -1598,15 +1594,12 @@ impl AppState {
         self.surface_operation.assert_matches_projection(projection);
     }
 
-    /// Marks that a turn Risso started on its own begins here, below every
-    /// row shown so far: its prompt is the next user message the runtime
-    /// counts, and its first model call starts here, so its reply cannot
-    /// take the place of an earlier reply when no row comes between them.
-    pub(crate) fn mark_risso_turn_start(&mut self) {
+    /// A turn Risso started on its own begins its first model call here,
+    /// below every row shown so far, so its reply cannot take the place of
+    /// an earlier reply when no row comes between them.
+    pub(crate) fn start_risso_turn_call(&mut self) {
         self.reconcile_message_tracking();
-        let start = self.transcript.messages.len();
-        self.transcript.risso_turn_starts.push(start);
-        self.transcript.call_start = start;
+        self.transcript.call_start = self.transcript.messages.len();
     }
 
     pub(crate) fn push_message(&mut self, message: ChatMessage) {
@@ -1670,13 +1663,9 @@ impl AppState {
         self.transcript
             .messages
             .truncate(self.transcript.welcome_notice_count);
-        let (shown, turn_starts) = crate::transcript_state::shown_history(messages);
-        let welcome = self.transcript.messages.len();
-        self.transcript.risso_turn_starts = turn_starts
-            .into_iter()
-            .map(|start| welcome + start)
-            .collect();
-        self.transcript.messages.extend(shown);
+        self.transcript
+            .messages
+            .extend(crate::transcript_state::shown_history(messages));
         self.turn_diagnostic_seen = self
             .transcript
             .messages
@@ -1700,7 +1689,6 @@ impl AppState {
         self.reset_queued_user_messages();
         self.transcript.search.reset();
         self.transcript.messages.clear();
-        self.transcript.risso_turn_starts.clear();
         self.transcript.welcome_notice_count = 0;
         self.transcript.awaiting_conversation = false;
         self.turn_diagnostic_seen = false;
@@ -1807,9 +1795,6 @@ impl AppState {
             self.clear_pending_edit_highlights();
         }
         self.transcript.messages.truncate(len);
-        self.transcript
-            .risso_turn_starts
-            .retain(|start| *start <= len);
         self.transcript.welcome_notice_count = self.transcript.welcome_notice_count.min(len);
         self.transcript.message_revisions.truncate(len);
         self.transcript.render_cache.truncate(len);
@@ -1938,14 +1923,6 @@ impl AppState {
             }
         }
         self.transcript.render_cache.retain(&retained_mask);
-        // A turn that began before a row that is gone now begins before the
-        // next row kept.
-        for start in &mut self.transcript.risso_turn_starts {
-            *start = retained_mask[..(*start).min(retained_mask.len())]
-                .iter()
-                .filter(|retain| **retain)
-                .count();
-        }
         self.rebuild_tool_call_indices();
         if active_tail.is_some() {
             if retained_tail.is_some() {

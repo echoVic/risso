@@ -5389,6 +5389,107 @@ fn tui_help_surface_finds_a_command() {
     );
 }
 
+/// A rewind of the conversation to the second of three messages is kept:
+/// the conversation resumed later shows the first message only.
+#[test]
+fn tui_a_rewound_conversation_resumes_without_the_messages_it_removed() {
+    let home = tempfile::tempdir().expect("temporary ORCA_HOME");
+    let cwd = tempfile::tempdir().expect("temporary workspace");
+    let mut process = PtyProcess::spawn_with_prompt(home.path(), cwd.path(), "pty alpha message")
+        .expect("spawn TUI in PTY");
+    let mut output = Vec::new();
+    accept_new_workspace(&mut process, &mut output);
+    receive_until(
+        &process,
+        &mut output,
+        ASSISTANT_SENTINEL,
+        Duration::from_secs(10),
+        "TUI did not complete the first turn",
+    );
+    for message in ["pty bravo message", "pty charlie message"] {
+        process.drain_output(&mut output);
+        let start = output.len();
+        process
+            .write(format!("{message}\r").as_bytes())
+            .expect("send a message");
+        receive_until_after(
+            &process,
+            &mut output,
+            ASSISTANT_SENTINEL,
+            start,
+            Duration::from_secs(10),
+            "TUI did not complete the turn",
+        );
+    }
+
+    process.write(b"/rewind\r").expect("open the rewind picker");
+    receive_until(
+        &process,
+        &mut output,
+        "Enter to choose a restore action",
+        Duration::from_secs(5),
+        "TUI did not open the /rewind picker",
+    );
+    process.write(b"bravo").expect("find the second message");
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "pty bravo message",
+        "the picker did not find the second message",
+    );
+    process.write(b"\r").expect("choose the second message");
+    assert_screen_has_text(
+        &process,
+        &mut output,
+        "Rewind conversation only",
+        "the picker did not offer the rewind actions",
+    );
+    process
+        .write(b"\x1b[B")
+        .expect("choose the conversation only");
+    process.drain_output(&mut output);
+    let start = output.len();
+    process.write(b"\r").expect("rewind");
+    receive_until_after(
+        &process,
+        &mut output,
+        "Rewound to message #2",
+        start,
+        Duration::from_secs(10),
+        "the rewind did not apply",
+    );
+    arm_idle_exit(&mut process, &mut output);
+    assert_eq!(
+        process.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    process.close_io_and_join();
+
+    let mut resumed =
+        PtyProcess::spawn_resumed_without_prompt(home.path(), cwd.path(), "latest").unwrap();
+    let mut output = Vec::new();
+    assert_screen_has_text(
+        &resumed,
+        &mut output,
+        "Resumed saved conversation.",
+        "the conversation was not resumed",
+    );
+    let frame = reconstruct_screen(&output);
+    let (history, _) = frame
+        .split_once("Resumed saved conversation.")
+        .expect("resume label");
+    assert!(history.contains("pty alpha message"), "{frame}");
+    for removed in ["pty bravo message", "pty charlie message"] {
+        assert!(!history.contains(removed), "{removed} shows: {frame}");
+    }
+    arm_idle_exit(&mut resumed, &mut output);
+    assert_eq!(
+        resumed.wait_for_exit(Duration::from_secs(5)).code(),
+        Some(130)
+    );
+    resumed.close_io_and_join();
+}
+
 #[test]
 fn tui_rewind_opens_the_checkpoint_picker_and_esc_closes_it() {
     let home = tempfile::tempdir().expect("temporary ORCA_HOME");

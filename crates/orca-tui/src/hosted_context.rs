@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use crossbeam_channel as mpsc;
-use orca_core::config::RunConfig;
+use orca_core::config::{HistoryMode, RunConfig};
 use orca_runtime::history;
 use orca_runtime::runtime_host::{RuntimeHostHandle, RuntimeThreadHandle};
 
@@ -133,7 +133,28 @@ pub(crate) fn handle_hosted_context_action(
                 .transpose();
             match result {
                 Ok(Some(Some(prompt))) => {
-                    let _ = event_tx.send(TuiEvent::Backtracked { prompt });
+                    let history_off = matches!(
+                        config.lock().expect("run config").history_mode,
+                        HistoryMode::Disabled
+                    );
+                    let cut_in_view = match read_rewound_conversation(thread.as_ref()) {
+                        Some(Ok(event)) => {
+                            let _ = event_tx.send(event);
+                            false
+                        }
+                        // With history off the surface may not be readable:
+                        // the live view is the conversation's only view.
+                        Some(Err(_)) if history_off => true,
+                        Some(Err(error)) => {
+                            let _ = event_tx.send(TuiEvent::Error(error));
+                            false
+                        }
+                        None => false,
+                    };
+                    let _ = event_tx.send(TuiEvent::Backtracked {
+                        prompt,
+                        cut_in_view,
+                    });
                 }
                 Ok(Some(None)) | Ok(None) => {
                     let _ = event_tx.send(TuiEvent::NothingToBacktrack);
@@ -215,6 +236,11 @@ pub(crate) fn handle_hosted_context_action(
                     let _ = event_tx.send(TuiEvent::RewindPreviewed(outcome));
                 }
                 Ok(Some(outcome)) => {
+                    if crate::rewound_view::cuts_conversation(&outcome)
+                        && let Some(event) = read_rewound_conversation(thread.as_ref())
+                    {
+                        let _ = event_tx.send(event.unwrap_or_else(TuiEvent::Error));
+                    }
                     let _ = event_tx.send(TuiEvent::RewindCompleted(outcome));
                 }
                 failure => {
@@ -235,6 +261,25 @@ pub(crate) fn handle_hosted_context_action(
             }
         }
     }
+}
+
+/// The conversation a rewind or Esc kept, read again from the surface the
+/// runtime cut, as a switch back reads it; or why it could not be read, in
+/// which case the view stays as it was.
+fn read_rewound_conversation(
+    thread: Option<&RuntimeThreadHandle>,
+) -> Option<Result<TuiEvent, String>> {
+    let thread = thread?;
+    Some(
+        crate::hosted_session::read_hosted_projection_batch(
+            thread,
+            crate::hosted_session::HistoryTarget::Conversation,
+        )
+        .map(|(_, conversation)| conversation.into_rewound_event())
+        .map_err(|error| {
+            format!("the conversation could not be read again after the rewind: {error}")
+        }),
+    )
 }
 
 /// The sentence `/remember` adds while agent memory is off. It says this conversation has the
