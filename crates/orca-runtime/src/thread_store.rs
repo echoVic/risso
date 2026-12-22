@@ -69,7 +69,7 @@ pub(crate) use writer::{
     read_manual_compaction_snapshot, read_prompt_queue_snapshot,
     read_recorded_surface_bootstrap_state, read_session_meta, read_snapshot_retention,
     read_snapshots, read_transcript_before_message, read_transcript_before_position,
-    read_transcript_split_at_message, read_transcript_until_effective,
+    read_transcript_split_at_message, read_transcript_until_effective, saved_as,
     stored_session_health_error_details, truncate_transcript_at_boundary, write_durable_record,
     write_prompt_queue_snapshot,
 };

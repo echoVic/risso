@@ -1993,3 +1993,235 @@ fn a_fork_keeps_the_turns_of_its_parent() {
     };
     assert_eq!(prompts(&fork_path), prompts(&fixture.transcript));
 }
+
+/// A turn this session runs: saved as the runtime saves it, and held in
+/// memory as it ran, with what saving leaves out.
+fn live_turn(session: &mut InteractiveSession, messages: Vec<Message>) {
+    let writer = session.writer_mut().expect("a saved session");
+    writer.enter_turn(TurnId::new());
+    for message in &messages {
+        writer.append_message(message).expect("saved");
+    }
+    session.conversation_mut().messages.extend(messages);
+}
+
+/// A reply that calls the tool `name` once, as `id`.
+fn calling(id: &str, name: &str, arguments: &str) -> Message {
+    Message::Assistant {
+        cut_short: None,
+        content: None,
+        reasoning_content: None,
+        tool_calls: vec![orca_core::conversation::RawToolCall {
+            id: id.into(),
+            function_name: name.into(),
+            arguments: arguments.into(),
+        }],
+        pinned: false,
+    }
+}
+
+/// The result of the tool call `id`.
+fn result_of(id: &str, content: &str) -> Message {
+    Message::Tool {
+        tool_call_id: id.into(),
+        content: content.into(),
+        images: Vec::new(),
+        terminal: None,
+        pinned: false,
+    }
+}
+
+/// A reply with `text` and no tool call.
+fn reply(text: &str) -> Message {
+    Message::Assistant {
+        cut_short: None,
+        content: Some(text.into()),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        pinned: false,
+    }
+}
+
+/// An `update_plan` call with one step in progress, its result, and the
+/// plan context it gives the model.
+fn plan_update(id: &str, step: &str) -> (Message, Message, String) {
+    let arguments = format!(r#"{{"plan":[{{"step":"{step}","status":"in_progress"}}]}}"#);
+    let update = orca_tools::update_plan::parse_args(&ToolRequest {
+        id: id.into(),
+        name: ToolName::UpdatePlan,
+        action: ActionKind::Read,
+        target: None,
+        raw_arguments: Some(arguments.clone()),
+    })
+    .expect("a plan");
+    (
+        calling(id, "update_plan", &arguments),
+        result_of(id, "Plan updated."),
+        orca_tools::update_plan::format_context_message(&update),
+    )
+}
+
+/// The plan context the model reads.
+fn plan_context(conversation: &Conversation) -> Option<String> {
+    conversation
+        .internal_context
+        .get(orca_core::conversation::PLAN_CONTEXT_FRAGMENT_ID)
+        .map(|fragment| fragment.content.clone())
+}
+
+/// `Esc` and `/rewind` cut the conversation in memory where the file cuts
+/// it, so what only memory holds stays with the kept turns: a prompt with
+/// something that looks like a secret, as typed, for the model and for the
+/// input; a tool's image; the plan a kept turn made; the goal's and MCP's
+/// context. What a removed turn brought goes with it: its plan, its image
+/// and what it read from outside. A load gives the same messages.
+#[test]
+fn a_cut_keeps_what_memory_holds_of_the_kept_turns() {
+    use orca_core::conversation::{ImageDetail, ImageInput, ImageSource};
+    use orca_core::external_content::{ExternalSource, mark};
+
+    let mut fixture = Fixture::new();
+    fixture.append_turn("prompt 1", "reply 1");
+    let (mut session, config) = resumed_session(&fixture);
+    let token = format!("ghp_{}", "Ab1".repeat(12));
+    let second = format!("prompt 2 deploys with {token}");
+    let third = format!("prompt 3 deploys again with {token}");
+    let (plan_2_call, plan_2_result, plan_2) = plan_update("plan-2", "Look around");
+    let (plan_3_call, plan_3_result, plan_3) = plan_update("plan-3", "Fix it");
+    let shot = Message::Tool {
+        tool_call_id: "shot".into(),
+        content: "screenshot taken".into(),
+        images: vec![ImageInput {
+            source: ImageSource::Base64 {
+                media_type: "image/png".into(),
+                data: "iVBORw0KGgo=".into(),
+            },
+            detail: ImageDetail::High,
+        }],
+        terminal: None,
+        pinned: false,
+    };
+    live_turn(
+        &mut session,
+        vec![
+            Message::user(second.clone()),
+            plan_2_call,
+            plan_2_result,
+            calling("shot", "screenshot", "{}"),
+            shot,
+            reply("reply 2"),
+        ],
+    );
+    session
+        .conversation_mut()
+        .replace_plan_state(plan_2.clone());
+    let page = ExternalSource::new("web_fetch", Some("https://example.com/page"));
+    live_turn(
+        &mut session,
+        vec![
+            Message::user(third.clone()),
+            plan_3_call,
+            plan_3_result,
+            calling("fetch", "web_fetch", "{}"),
+            result_of("fetch", &mark(&page, "Page.")),
+            reply("reply 3"),
+        ],
+    );
+    let conversation = session.conversation_mut();
+    conversation.replace_plan_state(plan_3);
+    conversation.note_external_read(&page);
+    conversation.replace_goal_state(Some("Ship the fix.".into()));
+    conversation.mcp_instructions = vec![("docs".into(), "Search the docs first.".into())];
+    let has_goal = |conversation: &Conversation| {
+        conversation
+            .internal_context
+            .get(orca_core::conversation::GOAL_CONTEXT_FRAGMENT_ID)
+            .is_some()
+    };
+    let images = |conversation: &Conversation| {
+        conversation
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Tool {
+                    images, content, ..
+                } if !images.is_empty() => Some(content.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let prompt = session.backtrack_last_user(&config).expect("Esc");
+    assert_eq!(prompt.as_deref(), Some(third.as_str()), "the input");
+    let conversation = session.conversation();
+    assert!(
+        conversation
+            .messages
+            .iter()
+            .any(|message| matches!(message, Message::User { content, .. } if *content == second)),
+        "the model reads the kept prompt as typed"
+    );
+    assert_eq!(images(conversation), ["screenshot taken"]);
+    assert_eq!(plan_context(conversation), Some(plan_2));
+    assert!(has_goal(conversation));
+    assert_eq!(conversation.mcp_instructions.len(), 1);
+    assert!(conversation.external_reads().is_empty());
+    assert_eq!(short_texts(conversation), loaded_texts(&fixture));
+
+    let target = fixture.users()[1].0.clone();
+    let outcome = session
+        .rewind_to_checkpoint(&config, &target, RewindMode::Conversation, false)
+        .expect("rewind");
+    assert_eq!(
+        outcome.prompt.as_deref(),
+        Some(second.as_str()),
+        "the input"
+    );
+    let conversation = session.conversation();
+    assert_eq!(
+        plan_context(conversation),
+        None,
+        "the plan went with its turn"
+    );
+    assert!(images(conversation).is_empty());
+    assert!(has_goal(conversation));
+    assert_eq!(conversation.mcp_instructions.len(), 1);
+    assert_eq!(
+        short_texts(conversation),
+        ["user: prompt 1", "assistant: reply 1"]
+    );
+    assert_eq!(loaded_texts(&fixture), short_texts(conversation));
+}
+
+/// When the conversation in memory does not hold what the file holds before
+/// the cut, a cut rebuilds the conversation from the file, as a load does.
+#[test]
+fn a_cut_rebuilds_from_the_file_when_memory_differs() {
+    let mut fixture = Fixture::new();
+    for turn in 1..=3 {
+        fixture.append_turn(&format!("prompt {turn}"), &format!("reply {turn}"));
+    }
+    let (mut session, config) = resumed_session(&fixture);
+    for message in &mut session.conversation_mut().messages {
+        if let Message::Assistant {
+            content: Some(content),
+            ..
+        } = message
+            && content == "reply 1"
+        {
+            *content = "a reply only memory holds".into();
+        }
+    }
+    let prompt = session.backtrack_last_user(&config).expect("Esc");
+    assert_eq!(prompt.as_deref(), Some("prompt 3"));
+    assert_eq!(
+        short_texts(session.conversation()),
+        [
+            "user: prompt 1",
+            "assistant: reply 1",
+            "user: prompt 2",
+            "assistant: reply 2"
+        ]
+    );
+    assert_eq!(loaded_texts(&fixture), short_texts(session.conversation()));
+}

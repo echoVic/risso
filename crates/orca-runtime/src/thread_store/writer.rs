@@ -921,6 +921,8 @@ pub struct RewindTranscriptCut {
     pub prompt: String,
     /// 0-based index of the boundary among rewindable user messages.
     pub ordinal: u32,
+    /// The boundary message as saved.
+    pub boundary: Option<Message>,
 }
 
 fn no_saved_message(boundary_message_id: &str) -> io::Error {
@@ -1009,11 +1011,8 @@ fn read_transcript_cut(
 ) -> io::Result<RewindTranscriptCut> {
     let mut fold = fold_saved_conversation(path)?;
     let place = place(&fold.conversation)?;
-    let prompt = fold
-        .conversation
-        .message_at(place)
-        .map(prompt_of)
-        .unwrap_or_default();
+    let boundary = fold.conversation.message_at(place).cloned();
+    let prompt = boundary.as_ref().map(prompt_of).unwrap_or_default();
     let ordinal = rewindable_before(&fold.conversation, place);
     let counts: RewindCounts = fold.conversation.cut(place);
     let transcript = fold.finish(path)?;
@@ -1024,7 +1023,69 @@ fn read_transcript_cut(
         kept_summaries: count_u32(counts.summaries),
         prompt,
         ordinal,
+        boundary,
     })
+}
+
+/// Whether `saved`, a message read back from the file, is `live`, the
+/// message the conversation in memory holds, as saving stored it: the same
+/// kind and, once both are redacted as saving redacts, the same text for a
+/// prompt, a reply or a note, and the same tool calls for a reply. A tool's
+/// result is told by its call, as saving may shorten its text and leave out
+/// its images.
+pub(crate) fn saved_as(live: &Message, saved: &Message) -> bool {
+    let redacted = |message: &Message| {
+        let mut stored = StoredMessage::from(message);
+        redact_stored_message(&mut stored);
+        stored
+    };
+    match (redacted(live), redacted(saved)) {
+        (
+            StoredMessage::User { content: live, .. },
+            StoredMessage::User { content: saved, .. },
+        ) => live == saved,
+        (
+            StoredMessage::Assistant {
+                content: live,
+                tool_calls: live_calls,
+                ..
+            },
+            StoredMessage::Assistant {
+                content: saved,
+                tool_calls: saved_calls,
+                ..
+            },
+        ) => {
+            live == saved
+                && live_calls.len() == saved_calls.len()
+                && live_calls.iter().zip(&saved_calls).all(|(live, saved)| {
+                    live.id == saved.id && live.function_name == saved.function_name
+                })
+        }
+        (
+            StoredMessage::Tool {
+                tool_call_id: live,
+                ..
+            },
+            StoredMessage::Tool {
+                tool_call_id: saved,
+                ..
+            },
+        ) => live == saved,
+        (
+            StoredMessage::System {
+                content: live,
+                pinned: live_pinned,
+                ..
+            },
+            StoredMessage::System {
+                content: saved,
+                pinned: saved_pinned,
+                ..
+            },
+        ) => live == saved && live_pinned == saved_pinned,
+        _ => false,
+    }
 }
 
 /// The saved conversation strictly before `boundary_message_id`, as a

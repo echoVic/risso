@@ -25,9 +25,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::Utc;
+use orca_core::approval_types::ActionKind;
 use orca_core::config::file::RewindFileConfig;
 use orca_core::config::{HistoryMode, RunConfig};
-use orca_core::conversation::{Conversation, Message, is_internal_image_analysis};
+use orca_core::conversation::{
+    Conversation, Message, PLAN_CONTEXT_FRAGMENT_ID, is_internal_image_analysis, prompt_to_restore,
+};
 use orca_core::cost_types::UsageTotals;
 use orca_core::rewind::{
     ConversationRewindReport, RewindCheckpointView, RewindFilePreview, RewindFilesReport,
@@ -46,7 +49,7 @@ use crate::thread_store::{
     BlobRef, ConversationRewindRecord, FileSnapshotRecord, RewindFilesSummary, SessionRewindRecord,
     SessionWriter, SnapshotChangeStats, SnapshotFileEntry, read_effective_user_messages,
     read_last_message_sent_by_person, read_session_meta, read_snapshots,
-    read_transcript_before_message,
+    read_transcript_before_message, saved_as,
 };
 use crate::workspace_observation;
 
@@ -1435,7 +1438,7 @@ fn apply_rewind_at(
     let mut conversation_record: Option<ConversationRewindRecord> = None;
     // The conversation the rewind leaves, put in place once its record is
     // saved, and whether it keeps no summary state.
-    let mut rewound: Option<(Conversation, bool)> = None;
+    let mut rewound: Option<(Rewound, bool)> = None;
     let mut prompt: Option<String> = None;
     let mut user_ordinal = target_ordinal;
     let mut kept_messages = 0_u32;
@@ -1496,7 +1499,7 @@ fn apply_rewind_at(
                         .push(Message::pinned_system(range.summary.clone()));
                     // The summary may hold what the turn read from outside.
                     conversation.keep_external_reads_from(session.conversation());
-                    rewound = Some((conversation, false));
+                    rewound = Some((Rewound::Replace(conversation), false));
                     dropped_messages = 0;
                 }
                 _ => {
@@ -1513,7 +1516,7 @@ fn apply_rewind_at(
                         .messages
                         .extend(split.after_messages.iter().cloned());
                     conversation.keep_external_reads_from(session.conversation());
-                    rewound = Some((conversation, false));
+                    rewound = Some((Rewound::Replace(conversation), false));
                 }
             }
             conversation_record = Some(ConversationRewindRecord {
@@ -1537,14 +1540,30 @@ fn apply_rewind_at(
         kept_compactions = cut.kept_compactions;
         kept_summaries = cut.kept_summaries;
         if !dry_run {
-            // Rebuild the conversation from the truncated transcript so the
-            // system prompt and compaction replay match a fresh resume.
+            // The conversation a load of the cut file gives. When the one in
+            // memory holds the same up to the cut, it is cut there instead,
+            // and keeps what saving left out: text as typed, tool images,
+            // the plan's, the goal's and MCP's context.
             let system_prompt = current_system_prompt(session);
-            let conversation = crate::history::resume_conversation_in_cwd(
+            let loaded = crate::history::resume_conversation_in_cwd(
                 &cut.transcript,
                 system_prompt,
                 &rewind_cwd(config),
             );
+            let live = &session.conversation().messages;
+            let in_memory = cut
+                .boundary
+                .as_ref()
+                .and_then(|boundary| live_cut_place(live, &loaded.messages, boundary));
+            let conversation = match in_memory {
+                Some(at) => {
+                    if let Message::User { content, typed, .. } = &live[at] {
+                        prompt = Some(prompt_to_restore(content, typed.as_ref()));
+                    }
+                    Rewound::Cut { at, loaded }
+                }
+                None => Rewound::Replace(loaded),
+            };
             rewound = Some((conversation, cut.kept_summaries == 0));
         }
         conversation_report = Some(ConversationRewindReport {
@@ -1596,7 +1615,10 @@ fn apply_rewind_at(
             io::Error::new(error.kind(), message)
         })?;
         if let Some((conversation, keeps_no_summary)) = rewound {
-            session.replace_conversation(conversation);
+            match conversation {
+                Rewound::Replace(conversation) => session.replace_conversation(conversation),
+                Rewound::Cut { at, loaded } => cut_in_memory(session, at, loaded),
+            }
             if keeps_no_summary {
                 session.conversation_mut().clear_summary_state();
             }
@@ -1613,6 +1635,94 @@ fn apply_rewind_at(
         prompt,
         user_ordinal,
     })
+}
+
+/// The conversation a rewind leaves.
+enum Rewound {
+    /// This conversation, rebuilt from the file or summarized.
+    Replace(Conversation),
+    /// The conversation in memory, cut before the message at `at`, which
+    /// holds what `loaded`, a load of the cut file, holds before it.
+    Cut { at: usize, loaded: Conversation },
+}
+
+/// Where the conversation in memory, `live`, holds `boundary`, the message
+/// the file is cut at, when it holds before it what `loaded`, a load of the
+/// cut file, holds: the same messages in the same order, as
+/// [`saved_as`] compares them. Notes Risso adds to the system messages, which
+/// a load may leave out, are not compared; summaries are. `None` when the
+/// two do not agree.
+fn live_cut_place(live: &[Message], loaded: &[Message], boundary: &Message) -> Option<usize> {
+    let compared = |message: &Message| !matches!(message, Message::System { pinned: false, .. });
+    let mut live = live
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| compared(message));
+    for saved in loaded.iter().filter(|message| compared(message)) {
+        let (_, kept) = live.next()?;
+        if !saved_as(kept, saved) {
+            return None;
+        }
+    }
+    let (at, message) = live.next()?;
+    (matches!(message, Message::User { .. }) && saved_as(message, boundary)).then_some(at)
+}
+
+/// Cuts the conversation in memory before the message at `at`. What the
+/// kept messages hold stays as it is in memory. What a load rebuilds from
+/// them is taken from `loaded`: what they read from outside the workspace,
+/// the summary state and the instructions they loaded. A plan made in a
+/// removed turn goes with it.
+fn cut_in_memory(session: &mut InteractiveSession, at: usize, loaded: Conversation) {
+    let mut conversation = std::mem::take(session.conversation_mut());
+    let removed = conversation.cut_before(at);
+    conversation.keep_external_reads_from(&loaded);
+    conversation.summary = loaded.summary;
+    conversation.rolling_summary = loaded.rolling_summary;
+    conversation.nested_instructions = loaded.nested_instructions;
+    conversation.repeat_tool_streak = loaded.repeat_tool_streak;
+    conversation.usage_anchor = None;
+    conversation.compaction_hold = None;
+    forget_plans_made_in(&mut conversation, &removed);
+    session.replace_conversation(conversation);
+}
+
+/// When `removed` made a plan, the model reads the plan the last kept
+/// `update_plan` call made, or none.
+fn forget_plans_made_in(conversation: &mut Conversation, removed: &[Message]) {
+    let plan_calls = |message: &Message| match message {
+        Message::Assistant { tool_calls, .. } => tool_calls
+            .iter()
+            .filter(|call| call.function_name == ToolName::UpdatePlan.as_str())
+            .cloned()
+            .collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    if removed.iter().all(|message| plan_calls(message).is_empty()) {
+        return;
+    }
+    let kept = conversation
+        .messages
+        .iter()
+        .rev()
+        .flat_map(|message| plan_calls(message).into_iter().rev())
+        .find_map(|call| {
+            orca_tools::update_plan::parse_args(&ToolRequest {
+                id: call.id,
+                name: ToolName::UpdatePlan,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some(call.arguments),
+            })
+            .ok()
+        });
+    match kept {
+        Some(update) => conversation
+            .replace_plan_state(orca_tools::update_plan::format_context_message(&update)),
+        None => conversation
+            .internal_context
+            .remove(PLAN_CONTEXT_FRAGMENT_ID),
+    }
 }
 
 /// Rewind blob store directory for a session.
