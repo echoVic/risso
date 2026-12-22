@@ -841,4 +841,228 @@ mod tests {
         );
         tui.quit();
     }
+
+    /// Moves the turn `tui` is running to the background, as Ctrl+B does.
+    #[cfg(unix)]
+    fn move_the_turn_to_the_background(tui: &mut crate::test_support::hosted_tui::Tui) {
+        let action_tx = tui.state.event_tx.clone();
+        crate::running_actions::handle_running_shortcut(
+            crate::shortcuts::RunningShortcut::BackgroundCurrentTurn,
+            &mut tui.state,
+            &action_tx,
+        );
+        tui.until("the turn to move to the background", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(|task| task.task_type == TaskType::MainSession && task.is_backgrounded)
+        });
+    }
+
+    /// Whether the conversation's turn in the background has ended `status`.
+    #[cfg(unix)]
+    fn the_background_turn_is(state: &crate::types::AppState, status: TaskStatus) -> bool {
+        state
+            .workflow_tasks()
+            .iter()
+            .any(|task| task.task_type == TaskType::MainSession && task.status == status)
+    }
+
+    /// `orca` in suggest with a model that answers slowly and says how many
+    /// tokens it read, as a provider does. The first message of the new
+    /// conversation moves to the background before the model answers.
+    /// Returns the home, the model, its request, held, and the TUI last.
+    #[cfg(unix)]
+    fn a_first_turn_moved_to_the_background() -> (
+        crate::test_support::OrcaHomeGuard,
+        crate::test_support::hosted_tui::HeldModel,
+        crate::test_support::hosted_tui::HeldRequest,
+        crate::test_support::hosted_tui::Tui,
+    ) {
+        use crate::test_support::hosted_tui::{HeldModel, Tui, config};
+
+        let home = crate::test_support::isolate_orca_home();
+        let mut config = config(home.path(), Vec::new());
+        config.approval_mode = ApprovalMode::Suggest;
+        let model = HeldModel::serve(&mut config);
+        let mut tui = Tui::start(config);
+        tui.send("Make the file.");
+        let request = model.next();
+        move_the_turn_to_the_background(&mut tui);
+        (home, model, request, tui)
+    }
+
+    /// The model's call that needs approval in a first turn moved to the
+    /// background parks, and works as in a later turn: its card opens, and
+    /// once allowed the call runs and the turn goes on to its end.
+    #[cfg(unix)]
+    #[test]
+    fn a_first_turn_in_the_background_parks_its_call() {
+        let (_home, model, request, mut tui) = a_first_turn_moved_to_the_background();
+
+        request.call(
+            "bash",
+            serde_json::json!({"command": "touch made-by-the-call"}),
+            120,
+        );
+
+        tui.until("the dock to count the call", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(crate::workflow_panel::is_pending_background_approval)
+        });
+        assert!(tui.state.open_pending_background_approval_dialog());
+        assert_eq!(
+            tui.state
+                .approval_dialog
+                .as_ref()
+                .map(|card| card.tool.as_str()),
+            Some("bash")
+        );
+        allow_once(&mut tui);
+        let request = model.next();
+        assert!(
+            request.body["messages"]
+                .as_array()
+                .is_some_and(|messages| messages.iter().any(|message| {
+                    message["role"] == "tool" && message["tool_call_id"] == "call-1"
+                })),
+            "the model hears what the call did: {}",
+            request.body
+        );
+        request.say("The file is made.", 150);
+        tui.until("the turn in the background to end", |state| {
+            the_background_turn_is(state, TaskStatus::Completed)
+        });
+        tui.quit();
+    }
+
+    /// A first turn moved to the background whose model answers in text
+    /// ends, done.
+    #[cfg(unix)]
+    #[test]
+    fn a_first_turn_in_the_background_that_answers_in_text_ends() {
+        let (_home, _model, request, mut tui) = a_first_turn_moved_to_the_background();
+
+        request.say("The file is made.", 120);
+
+        tui.until("the turn in the background to end", |state| {
+            the_background_turn_is(state, TaskStatus::Completed)
+        });
+        tui.quit();
+    }
+
+    /// A first turn moved to the background and stopped before its model
+    /// answers ends, cancelled.
+    #[cfg(unix)]
+    #[test]
+    fn a_first_turn_in_the_background_that_is_stopped_ends() {
+        let (_home, _model, request, mut tui) = a_first_turn_moved_to_the_background();
+        let task_id = tui
+            .state
+            .workflow_tasks()
+            .iter()
+            .find(|task| task.task_type == TaskType::MainSession)
+            .map(|task| task.id.clone())
+            .expect("the turn in the background");
+
+        tui.state
+            .event_tx
+            .send(UserAction::StopTask {
+                task_id,
+                origin: orca_runtime::surface::StopOrigin::AgentsPanel,
+                target: None,
+            })
+            .unwrap();
+        tui.until("the turn in the background to end", |state| {
+            the_background_turn_is(state, TaskStatus::Cancelled)
+        });
+        request.say("The file is made.", 120);
+        tui.quit();
+    }
+
+    /// After `/new`, the first turn of the new conversation moved to the
+    /// background parks its call too.
+    #[cfg(unix)]
+    #[test]
+    fn the_first_turn_after_new_in_the_background_parks_its_call() {
+        use crate::test_support::hosted_tui::{HeldModel, Tui, config};
+
+        let home = crate::test_support::isolate_orca_home();
+        let mut config = config(home.path(), Vec::new());
+        config.approval_mode = ApprovalMode::Suggest;
+        let model = HeldModel::serve(&mut config);
+        let mut tui = Tui::start(config);
+        tui.send("hello");
+        model.next().say("Hello.", 60);
+        tui.until_event("the first conversation's turn to end", |event| {
+            matches!(event, TuiEvent::SessionCompleted { .. })
+        });
+        tui.command("/new");
+        tui.until_event("the new conversation", |event| {
+            matches!(event, TuiEvent::NewSessionStarted)
+        });
+
+        tui.send("Make the file.");
+        let request = model.next();
+        move_the_turn_to_the_background(&mut tui);
+        request.call(
+            "bash",
+            serde_json::json!({"command": "touch made-by-the-call"}),
+            120,
+        );
+
+        tui.until("the dock to count the call", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(crate::workflow_panel::is_pending_background_approval)
+        });
+        tui.quit();
+    }
+
+    /// After a resume, the first turn moved to the background parks its
+    /// call too.
+    #[cfg(unix)]
+    #[test]
+    fn the_first_turn_after_a_resume_in_the_background_parks_its_call() {
+        use crate::test_support::hosted_tui::{HeldModel, Tui, config};
+
+        let home = crate::test_support::isolate_orca_home();
+        let mut config = config(home.path(), Vec::new());
+        config.approval_mode = ApprovalMode::Suggest;
+        let model = HeldModel::serve(&mut config);
+        let mut tui = Tui::start(config.clone());
+        tui.send("hello");
+        model.next().say("Hello.", 60);
+        tui.until_event("the first turn to end", |event| {
+            matches!(event, TuiEvent::SessionCompleted { .. })
+        });
+        let session = tui
+            .control()
+            .runtime_thread()
+            .and_then(|thread| thread.session_id().map(str::to_string))
+            .expect("the conversation is saved");
+        tui.quit();
+
+        config.history_mode = orca_core::config::HistoryMode::Resume(session);
+        let mut tui = Tui::start(config);
+        tui.send("Make the file.");
+        let request = model.next();
+        move_the_turn_to_the_background(&mut tui);
+        request.call(
+            "bash",
+            serde_json::json!({"command": "touch made-by-the-call"}),
+            120,
+        );
+
+        tui.until("the dock to count the call", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(crate::workflow_panel::is_pending_background_approval)
+        });
+        tui.quit();
+    }
 }

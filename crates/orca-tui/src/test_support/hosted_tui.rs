@@ -229,6 +229,132 @@ pub(crate) fn config(home: &Path, servers: Vec<McpServerConfig>) -> RunConfig {
     config
 }
 
+/// A model on this machine, as `orca` reaches a provider's: it holds each
+/// request until the test answers it, as a slow model does, and every
+/// answer says how many tokens the model read, as a provider's does.
+pub(crate) struct HeldModel {
+    requests: std::sync::mpsc::Receiver<HeldRequest>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl HeldModel {
+    /// Points `config` at a new model on this machine.
+    pub(crate) fn serve(config: &mut RunConfig) -> Self {
+        use std::sync::atomic::Ordering;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        config.provider = orca_core::config::ProviderKind::DeepSeek;
+        config.api_key = Some("test-only".into());
+        config.base_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let (sender, requests) = std::sync::mpsc::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stopped.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((socket, _)) => {
+                        socket.set_nonblocking(false).unwrap();
+                        socket.set_read_timeout(Some(WAIT)).unwrap();
+                        let body = read_http_body(&socket);
+                        if sender.send(HeldRequest { body, socket }).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept a model request: {error}"),
+                }
+            }
+        });
+        Self { requests, stop }
+    }
+
+    /// The next request `orca` sends the model, held until it is answered.
+    pub(crate) fn next(&self) -> HeldRequest {
+        self.requests.recv_timeout(WAIT).expect("a model request")
+    }
+}
+
+impl Drop for HeldModel {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// One request to a [`HeldModel`], held until the test answers it.
+pub(crate) struct HeldRequest {
+    pub(crate) body: serde_json::Value,
+    socket: std::net::TcpStream,
+}
+
+impl HeldRequest {
+    /// Answers with `text`, having read `prompt_tokens` tokens.
+    pub(crate) fn say(self, text: &str, prompt_tokens: u64) {
+        self.answer(serde_json::json!({"content": text}), "stop", prompt_tokens);
+    }
+
+    /// Answers with a call of tool `name` with `arguments`, having read
+    /// `prompt_tokens` tokens.
+    pub(crate) fn call(self, name: &str, arguments: serde_json::Value, prompt_tokens: u64) {
+        self.answer(
+            serde_json::json!({"tool_calls": [{
+                "index": 0, "id": "call-1", "type": "function",
+                "function": {"name": name, "arguments": arguments.to_string()}
+            }]}),
+            "tool_calls",
+            prompt_tokens,
+        );
+    }
+
+    fn answer(mut self, delta: serde_json::Value, finish: &str, prompt_tokens: u64) {
+        use std::io::Write;
+
+        let chunk = serde_json::json!({
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": 7,
+                "total_tokens": prompt_tokens + 7,
+            },
+        });
+        let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        // The test may answer after `orca` gave up on the request.
+        let _ = write!(
+            self.socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    }
+}
+
+fn read_http_body(socket: &std::net::TcpStream) -> serde_json::Value {
+    use std::io::{BufRead, Read};
+
+    let mut reader = std::io::BufReader::new(socket);
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        assert_ne!(
+            reader.read_line(&mut line).unwrap(),
+            0,
+            "request ended early"
+        );
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':')
+            && key.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
 /// `orca` with `config`, before its first message: the controller
 /// and its runtime as `orca` runs them, and the renderer's state,
 /// shown each event as `orca` shows it.
