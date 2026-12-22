@@ -1952,6 +1952,13 @@ pub enum SurfaceClientInteractionAnswer {
     },
     BackgroundApproval {
         decision: SurfaceAllowDeny,
+        /// On an Allow, the request's `mcp_definition_digest` when the card
+        /// the person answered showed its `mcp_definition_change`: the
+        /// changed definition they saw, and so confirm. Without it, or
+        /// naming another definition, the call resumes and asks again.
+        /// Omitted when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmed_mcp_definition_digest: Option<NonEmptyText>,
     },
 }
 

@@ -3,16 +3,17 @@ use super::*;
 
 const DETACHED_PERMISSION_DRAIN_LIMIT: usize = 32;
 
-/// The person answered `decision` on the parked card `request`. A card for
-/// a call to an MCP tool whose definition changed names the definition it
-/// showed and says what changed; approving it confirms that definition, so
-/// the call resumes without asking again. A card that did not say what
-/// changed, or a definition that changed after the card was raised, is not
-/// confirmed, and the resumed call asks again.
+/// The person gave `answer` on the parked card `request`. A card for a call
+/// to an MCP tool whose definition changed names the definition and says
+/// what changed; an Allow from a surface that showed that, and so names the
+/// definition back, confirms it, so the call resumes without asking again.
+/// A card that did not say what changed, an answer that does not name the
+/// definition, or a definition that changed after the card was raised
+/// confirms nothing, and the resumed call asks again.
 pub(super) fn confirm_parked_mcp_definition(
     registry: &orca_mcp::McpRegistry,
     request: &surface::SurfaceInteractionRequest,
-    decision: surface::SurfaceAllowDeny,
+    answer: &surface::SurfaceClientInteractionAnswer,
 ) {
     if let surface::SurfaceInteractionRequest::BackgroundApproval {
         tool,
@@ -21,7 +22,11 @@ pub(super) fn confirm_parked_mcp_definition(
         mcp_definition_change: Some(_),
         ..
     } = request
-        && decision == surface::SurfaceAllowDeny::Allow
+        && let surface::SurfaceClientInteractionAnswer::BackgroundApproval {
+            decision: surface::SurfaceAllowDeny::Allow,
+            confirmed_mcp_definition_digest: Some(confirmed),
+        } = answer
+        && confirmed == digest
     {
         let _ = registry.confirm_shown_definition(tool.name.as_str(), digest.as_str());
     }
@@ -3031,10 +3036,14 @@ impl ThreadActor {
         };
         if let (
             surface::SurfaceInteractionRequest::BackgroundApproval { task, tool, .. },
-            surface::SurfaceClientInteractionAnswer::BackgroundApproval { decision },
+            surface::SurfaceClientInteractionAnswer::BackgroundApproval { decision, .. },
         ) = (&record.request, winner_answer)
         {
-            confirm_parked_mcp_definition(&self.handle.mcp_registry, &record.request, *decision);
+            confirm_parked_mcp_definition(
+                &self.handle.mcp_registry,
+                &record.request,
+                winner_answer,
+            );
             let mut pending = PendingBackgroundApprovalResolution {
                 fence: record.fence.clone(),
                 task: task.clone(),

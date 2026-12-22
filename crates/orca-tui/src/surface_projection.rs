@@ -2478,6 +2478,7 @@ fn pending_tool_call_for_task(
             task: fence,
             tool,
             mcp_definition_changed,
+            mcp_definition_digest,
             mcp_definition_change,
             ..
         } = &interaction.request
@@ -2490,17 +2491,20 @@ fn pending_tool_call_for_task(
                 interaction.lifecycle,
                 orca_runtime::surface::SurfaceInteractionLifecycle::Requested
             );
-        (waiting || task.pending_interaction_id.as_ref() == Some(&interaction.interaction_id))
-            .then_some((tool, *mcp_definition_changed, mcp_definition_change))
-    });
-    if let Some((tool, mcp_definition_changed, mcp_definition_change)) = parked {
-        return Some(PendingToolCallSummary {
-            mcp_definition_changed,
+        let named = task.pending_interaction_id.as_ref() == Some(&interaction.interaction_id);
+        (waiting || named).then(|| PendingToolCallSummary {
+            mcp_definition_changed: *mcp_definition_changed,
             mcp_definition_change: mcp_definition_change
                 .as_ref()
                 .map(|note| note.as_str().to_string()),
+            mcp_definition_digest: mcp_definition_digest
+                .as_ref()
+                .map(|digest| digest.as_str().to_string()),
             ..pending_tool_call(tool)
-        });
+        })
+    });
+    if parked.is_some() {
+        return parked;
     }
     if task.status != SurfaceTaskStatus::ApprovalRequired {
         return None;
@@ -2538,6 +2542,7 @@ fn pending_tool_call(tool: &orca_runtime::surface::SurfaceToolRequest) -> Pendin
         arguments: tool.raw_arguments.as_str().to_string(),
         mcp_definition_changed: false,
         mcp_definition_change: None,
+        mcp_definition_digest: None,
     }
 }
 
