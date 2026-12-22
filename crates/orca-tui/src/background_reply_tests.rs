@@ -642,3 +642,36 @@ fn a_turn_whose_call_cannot_wait_ends_as_failed_and_the_conversation_opens() {
     });
     tui.quit();
 }
+
+/// A call parks, and the conversation goes on in the foreground, reading
+/// more of it: allowing the call later keeps the newest count of the
+/// context, not the older one its parked reply read.
+#[test]
+fn allowing_a_call_parked_before_a_later_turn_keeps_the_newest_context_count() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.call("bash", serde_json::json!({"command": "echo parked"}), 120);
+    tui.until("the call to park", parked);
+    tui.send("Meanwhile, hello.");
+    model.next().say("Hello.", 900);
+    tui.until("the later turn to count the context", |state| {
+        state.status == crate::types::AppStatus::Idle && state.context_used_tokens() == 900
+    });
+
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+    let next = model.next();
+    tui.show_for(std::time::Duration::from_millis(300), |_| {});
+    assert_eq!(
+        tui.state.context_used_tokens(),
+        900,
+        "the parked reply set the count back"
+    );
+    next.say("Done.", 950);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.until("the count of the last reply", |state| {
+        state.context_used_tokens() == 950
+    });
+    tui.quit();
+}

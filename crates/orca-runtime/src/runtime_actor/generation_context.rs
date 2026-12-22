@@ -294,11 +294,18 @@ impl GenerationContextController {
                 .all(|matched| matched)
             && tools_match
         {
-            return Ok(context_usage_events(
-                snapshot,
-                scope,
-                response.attempt_usage,
-            ));
+            // A reply the conversation holds with its calls goes on after
+            // it waited for approval: what it read may be older than a
+            // count taken while it waited. The context only grows until it
+            // is compacted, so a lower count than the one shown is such an
+            // older one, and the newest stays.
+            let waited = !normalized.tool_requests.is_empty();
+            let usage = response.attempt_usage.filter(|usage| {
+                !waited
+                    || usage.input_tokens.min(snapshot.context.limit_tokens)
+                        >= snapshot.context.used_tokens
+            });
+            return Ok(context_usage_events(snapshot, scope, usage));
         }
         Ok(completion_events(
             snapshot,
