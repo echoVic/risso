@@ -1249,6 +1249,7 @@ pub(crate) fn hosted_tui_controller_loop(
                 id,
                 approved,
                 confirmed_mcp_definition_digest,
+                kept_rule,
             }) => {
                 let owner = control.main_or_side_runtime();
                 let reply_to = view.focused_sender();
@@ -1257,6 +1258,7 @@ pub(crate) fn hosted_tui_controller_loop(
                         id,
                         approved,
                         confirmed_mcp_definition_digest,
+                        kept_rule,
                     },
                     owner.as_ref(),
                     &control,

@@ -175,6 +175,7 @@ fn resolve_approval(
             id,
             approved,
             confirmed_mcp_definition_digest: shown_mcp_definition_digest.filter(|_| approved),
+            kept_rule: kept_rule(option),
         });
         state.set_status(AppStatus::Idle);
     } else {
@@ -209,6 +210,21 @@ fn resolve_approval(
         }
     }
     state.approval_dialog = None;
+}
+
+/// Where the "always allow" rule of `option`, if it has one, was kept as it
+/// was chosen ([`resolve_approval_option`]).
+fn kept_rule(option: ApprovalOption) -> Option<crate::protocol::KeptApprovalRule> {
+    use crate::protocol::KeptApprovalRule;
+    match option {
+        ApprovalOption::AlwaysTool | ApprovalOption::AlwaysTarget => {
+            Some(KeptApprovalRule::ForTheSession)
+        }
+        ApprovalOption::AlwaysTargetSaved
+        | ApprovalOption::AlwaysToolSaved
+        | ApprovalOption::AlwaysServerSaved => Some(KeptApprovalRule::InTheConfig),
+        ApprovalOption::Once | ApprovalOption::Deny => None,
+    }
 }
 
 /// Map a chosen approval option to the typed permission decision. Every

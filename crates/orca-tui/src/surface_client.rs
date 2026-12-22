@@ -889,7 +889,7 @@ pub(crate) fn stop_task(
             BackgroundApprovalAnswer::Answered(_) => {
                 Ok((projection, TaskStopDisposition::Stopping))
             }
-            BackgroundApprovalAnswer::AnsweredBefore { .. } => Err(
+            BackgroundApprovalAnswer::NotUsed(_) => Err(
                 "its waiting call was answered meanwhile; stop it again if it still runs"
                     .to_string()
                     .into(),
@@ -1368,10 +1368,39 @@ pub(crate) fn foreground_task(
 pub(crate) enum BackgroundApprovalAnswer {
     /// The answer reached the call of the task with this id.
     Answered(String),
-    /// The call was answered before, here or in another terminal, and the
-    /// runtime kept that answer: this one was not used. `allowed` is the
-    /// answer kept, when known.
+    /// The answer was not used: the call no longer waited for one.
+    NotUsed(CallNoLongerWaits),
+}
+
+/// Why a parked call no longer waited for the answer a person gave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallNoLongerWaits {
+    /// It was answered before, here or in another terminal, and the runtime
+    /// kept that answer. `allowed` is that answer, when known.
     AnsweredBefore { allowed: Option<bool> },
+    /// Its request was cancelled, as its turn ended without an answer.
+    Cancelled,
+    /// Its request expired.
+    Expired,
+}
+
+/// Why the parked call whose request is now `lifecycle` no longer waits for
+/// an answer.
+fn why_the_call_no_longer_waits(
+    lifecycle: &orca_runtime::surface::SurfaceInteractionLifecycle,
+) -> CallNoLongerWaits {
+    use orca_runtime::surface::SurfaceInteractionLifecycle;
+    match lifecycle {
+        SurfaceInteractionLifecycle::Resolved { receipt } => CallNoLongerWaits::AnsweredBefore {
+            allowed: allowed_by(receipt),
+        },
+        SurfaceInteractionLifecycle::Cancelled { .. } => CallNoLongerWaits::Cancelled,
+        SurfaceInteractionLifecycle::Expired { .. } => CallNoLongerWaits::Expired,
+        SurfaceInteractionLifecycle::Requested
+        | SurfaceInteractionLifecycle::Transferred { .. } => {
+            CallNoLongerWaits::AnsweredBefore { allowed: None }
+        }
+    }
 }
 
 /// The answer `receipt` records to a parked call, if it is one: whether it
@@ -1491,18 +1520,10 @@ pub(crate) fn resolve_background_approval(
         // A card shown before the call was answered, here or in another
         // terminal: the answer is not sent, and the task stays where it is.
         if let Some(answered) = snapshot.interactions.iter().find(for_the_call) {
-            let allowed = match &answered.lifecycle {
-                orca_runtime::surface::SurfaceInteractionLifecycle::Resolved { receipt } => {
-                    allowed_by(receipt)
-                }
-                _ => None,
-            };
+            let why = why_the_call_no_longer_waits(&answered.lifecycle);
             let projection = SurfaceProjectionState::from_surface_snapshot(snapshot);
             detach(&surface, &attachment.client);
-            return Ok((
-                BackgroundApprovalAnswer::AnsweredBefore { allowed },
-                projection,
-            ));
+            return Ok((BackgroundApprovalAnswer::NotUsed(why), projection));
         }
         let last_observed = format!(
             "tasks={} interactions={} background={} history={}",
@@ -1677,7 +1698,9 @@ pub(crate) fn resolve_background_approval(
     let snapshot = read_snapshot(thread).map_err(|error| error.to_string())?;
     Ok((
         match answered_before {
-            Some(allowed) => BackgroundApprovalAnswer::AnsweredBefore { allowed },
+            Some(allowed) => {
+                BackgroundApprovalAnswer::NotUsed(CallNoLongerWaits::AnsweredBefore { allowed })
+            }
             None => BackgroundApprovalAnswer::Answered(task_id),
         },
         SurfaceProjectionState::from_surface_snapshot(&snapshot),
@@ -3849,6 +3872,23 @@ mod tests {
 
     const TEST_SURFACE_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(10);
     const TEST_SURFACE_TERMINAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// A parked call whose request was cancelled, as its turn ended without
+    /// an answer, no longer waits for that reason, not for an earlier answer.
+    #[test]
+    fn a_call_whose_request_was_cancelled_no_longer_waits_for_that() {
+        use orca_runtime::surface::{InteractionCancelReason, SurfaceInteractionLifecycle};
+        for reason in [
+            InteractionCancelReason::HostShutdown,
+            InteractionCancelReason::ThreadClose,
+            InteractionCancelReason::CapabilityUnavailable,
+        ] {
+            assert_eq!(
+                why_the_call_no_longer_waits(&SurfaceInteractionLifecycle::Cancelled { reason }),
+                CallNoLongerWaits::Cancelled
+            );
+        }
+    }
 
     #[test]
     fn fix5_reader_releases_only_an_unclosed_owned_delivery_at_its_last_cursor() {

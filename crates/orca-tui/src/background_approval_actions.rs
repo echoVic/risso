@@ -75,6 +75,7 @@ pub(crate) fn continue_allowed_background_approvals(
             id,
             approved: true,
             confirmed_mcp_definition_digest: None,
+            kept_rule: None,
         });
     }
     ask_for_a_call_parked_in_the_foreground(state);
@@ -236,6 +237,7 @@ mod tests {
                     id,
                     approved,
                     confirmed_mcp_definition_digest: None,
+                    ..
                 } => Some((id, approved)),
                 _ => None,
             })
@@ -1062,6 +1064,7 @@ mod tests {
                 id: call.id.clone(),
                 approved: true,
                 confirmed_mcp_definition_digest: None,
+                kept_rule: None,
             });
         // The call that asks again in the conversation leaves its task
         // waiting, as the parked one did: only the card tells them apart.
@@ -1591,6 +1594,82 @@ mod tests {
                 .iter()
                 .any(|stopped| stopped.id == task.id && stopped.status == TaskStatus::Cancelled)
         });
+        tui.quit();
+    }
+
+    /// "Always allow" on a card whose call another terminal already denied:
+    /// the answer is not used, but the rule chosen with it is kept as soon
+    /// as it is chosen, and the person is told so.
+    #[cfg(unix)]
+    #[test]
+    fn always_allowing_a_card_answered_elsewhere_says_the_rule_still_stands() {
+        let (_home, _model, request, mut tui) = a_first_turn_moved_to_the_background();
+        request.call(
+            "bash",
+            serde_json::json!({"command": "touch made-by-the-call"}),
+            120,
+        );
+        tui.until("the dock to count the call", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(crate::workflow_panel::is_pending_background_approval)
+        });
+        let task = parked_task(&tui);
+        let call_id = task
+            .pending_tool_call
+            .as_ref()
+            .expect("the call")
+            .id
+            .clone();
+        assert!(tui.state.open_pending_background_approval_dialog());
+        let thread = tui
+            .control()
+            .runtime_thread()
+            .expect("the conversation")
+            .typed_surface();
+        let (other_terminal, _) = crossbeam_channel::unbounded();
+        crate::surface_client::resolve_background_approval(
+            &thread,
+            &call_id,
+            false,
+            None,
+            &crate::operation_controller::TuiSurfaceTaskControl::new(),
+            &other_terminal,
+        )
+        .expect("the other terminal answers");
+        tui.until("the turn to stop", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(|stopped| stopped.id == task.id && stopped.status == TaskStatus::Cancelled)
+        });
+
+        let action_tx = tui.state.event_tx.clone();
+        crate::approval_actions::resolve_approval_option(
+            &mut tui.state,
+            &action_tx,
+            crate::types::ApprovalOption::AlwaysTool,
+        );
+        tui.until_event("what became of the answer", |event| {
+            matches!(event, TuiEvent::Notice(_) | TuiEvent::Error(_))
+        });
+
+        assert!(
+            matches!(
+                tui.state.transcript.messages.last(),
+                Some(ChatMessage::System { text, .. })
+                    if text == "This call was already denied; your answer was not used. \
+                        The \"always allow\" rule you chose still stands for this session."
+            ),
+            "{:?}",
+            tui.state.transcript.messages.last()
+        );
+        assert!(
+            tui.state
+                .approval_allowlist
+                .contains(&crate::types::AppState::approval_key_tool("bash"))
+        );
         tui.quit();
     }
 
