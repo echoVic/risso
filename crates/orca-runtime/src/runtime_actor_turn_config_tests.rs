@@ -465,6 +465,119 @@ async fn a_call_only_a_person_may_answer_is_denied_where_no_surface_can_answer()
     }
 }
 
+/// A memory change that waits for a person asks a surface that can answer
+/// approvals. Where none can, the card is refused as "nobody to ask", not
+/// as "not confirmed", and nothing is recorded: the same check decides who
+/// can answer as for an irreversible call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_memory_card_is_put_only_to_a_surface_that_can_answer() {
+    for answerable in [false, true] {
+        let cwd = tempfile::tempdir().unwrap();
+        let mut actor = turn_config_actor(cwd.path());
+        let attachment = if answerable {
+            fresh_surface_goal_approval_attachment(&actor.handle.surface())
+        } else {
+            fresh_surface_attachment(&actor.handle.surface())
+        };
+        let _subscription = actor
+            .handle
+            .surface()
+            .claim_subscription(&attachment.subscription)
+            .unwrap();
+        let intent = surface_user_turn_intent(&attachment.baseline.snapshot, "remember");
+        let mut active = admit_turn_config_operation_with_attachment(
+            &mut actor,
+            ActionKind::Write,
+            &attachment,
+            intent,
+        );
+        active.config.alarms.interactive = true;
+        let response = response_calling(&active, "memory_write");
+        let fence = active.surface_operation.clone().unwrap();
+        let response = actor
+            .commit_surface_provider_response(&mut active, fence.clone(), &response)
+            .unwrap();
+        let ProviderStep::ToolCall(request) = &response.response.steps[0] else {
+            panic!("expected provider tool call");
+        };
+        let interactions_before = actor
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .interactions
+            .len();
+        let (reply, resolution) = mpsc::sync_channel(1);
+        actor.request_surface_tool_approval(
+            &mut active,
+            fence,
+            orca_core::approval_types::ApprovalRequest {
+                id: "memory-approval".into(),
+                action: ActionKind::Read,
+                description: "deploy-notes".into(),
+                tool: Some("memory_write".into()),
+                target: Some("deploy-notes".into()),
+                preview: Some("Remember: deploys skip the tests.".into()),
+            },
+            request.clone(),
+            false,
+            false,
+            reply,
+        );
+        let interactions = actor
+            .resident_surface
+            .coordinator
+            .state()
+            .snapshot()
+            .interactions
+            .clone();
+        if !answerable {
+            let answer = resolution.try_recv();
+            assert!(
+                matches!(
+                    &answer,
+                    Ok(Err(error)) if error.kind() == io::ErrorKind::NotConnected
+                ),
+                "{answer:?}"
+            );
+            assert_eq!(interactions.len(), interactions_before);
+            active.generation.join.await.unwrap();
+            continue;
+        }
+        match resolution.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {}
+            result => panic!("the card should wait for an answer, got {result:?}"),
+        }
+        let interaction = interactions.last().expect("the card is put to the person");
+        assert!(matches!(
+            &interaction.request,
+            surface::SurfaceInteractionRequest::ToolApproval { preview: Some(preview), .. }
+                if preview.as_str() == "Remember: deploys skip the tests."
+        ));
+        committed_surface_value(
+            actor
+                .respond_surface_interaction_by_id(
+                    &attachment.client,
+                    surface_request_id(),
+                    interaction.interaction_id.clone(),
+                    surface::SurfaceClientInteractionAnswer::ToolApproval {
+                        decision: surface::SurfaceAllowDeny::Allow,
+                    },
+                )
+                .unwrap(),
+        );
+        let resolution = resolution
+            .recv_timeout(SURFACE_TEST_TIMEOUT)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resolution.decision,
+            orca_core::approval_types::ApprovalDecision::Allow
+        );
+        active.generation.join.await.unwrap();
+    }
+}
+
 // Reproduce the pre-fix durable checkpoint: its fingerprint covered the
 // actor config without proving that it matched the executing turn's tool.
 fn record_legacy_turn_tool_approval(
