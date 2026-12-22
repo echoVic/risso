@@ -4868,7 +4868,11 @@ impl RuntimeThreadHandle {
         receive_reply(reply_rx, "runtime thread")?
     }
 
-    pub fn backtrack_last_user(&self) -> Result<Option<String>, RuntimeHostError> {
+    /// Takes back the last message the person sent: what they typed of it,
+    /// or all of it, marked untyped, when they typed none of it.
+    pub fn backtrack_last_user(
+        &self,
+    ) -> Result<Option<orca_core::conversation::RestoredPrompt>, RuntimeHostError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.try_send(ThreadCommand::BacktrackLastUser { reply: reply_tx })?;
         receive_reply(reply_rx, "runtime thread")?
@@ -6294,7 +6298,8 @@ enum ThreadCommand {
         reply: SyncSender<Result<(), RuntimeHostError>>,
     },
     BacktrackLastUser {
-        reply: SyncSender<Result<Option<String>, RuntimeHostError>>,
+        reply:
+            SyncSender<Result<Option<orca_core::conversation::RestoredPrompt>, RuntimeHostError>>,
     },
     ListRewindCheckpoints {
         reply: SyncSender<Result<Vec<orca_core::rewind::RewindCheckpointView>, RuntimeHostError>>,
@@ -22049,7 +22054,7 @@ impl ThreadActor {
                         state
                             .thread
                             .session_mut()
-                            .backtrack_last_user(config)
+                            .take_back_last_message(config)
                             .map_err(|error| RuntimeHostError::RewindFailed {
                                 message: error.to_string(),
                             })

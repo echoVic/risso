@@ -133,7 +133,10 @@ pub(crate) fn handle_hosted_context_action(
                 .transpose();
             match result {
                 Ok(Some(Some(prompt))) => {
-                    let _ = event_tx.send(TuiEvent::Backtracked { prompt });
+                    let _ = event_tx.send(TuiEvent::Backtracked {
+                        prompt: prompt.text,
+                        untyped: prompt.untyped,
+                    });
                 }
                 Ok(Some(None)) | Ok(None) => {
                     let _ = event_tx.send(TuiEvent::NothingToBacktrack);

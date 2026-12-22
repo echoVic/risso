@@ -139,8 +139,10 @@ model does not read it, and `/rewind` no longer lists it. If the rewind cannot
 be saved, nothing is taken back and Risso says why. Files and resources its `@`
 mentions attached do not come back with it; choose them again from the `@` list
 to attach them. Text you typed that looks like an attachment comes back whole.
-A message an MCP prompt sent leaves the input empty, since you did not type its
-text. A message saved before Risso recorded what you typed comes back whole, as
+A message you typed none of, such as one an MCP prompt sent, comes back whole:
+sent again, a `$id` in it still invokes no skill, while text you add to it
+does. Of an MCP prompt's text you added to before sending, what you added comes
+back. A message saved before Risso recorded what you typed comes back whole, as
 it was saved, with what its `@` mentions attached. `/rewind` puts a message back
 the same way.
 

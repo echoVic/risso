@@ -1840,7 +1840,7 @@ impl AppState {
                     self.set_status(AppStatus::Idle);
                 }
             }
-            TuiEvent::Backtracked { prompt } => {
+            TuiEvent::Backtracked { prompt, .. } => {
                 self.invalidate_recap();
                 self.remove_after_last_user();
                 self.push_message(ChatMessage::System {

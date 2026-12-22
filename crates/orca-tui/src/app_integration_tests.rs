@@ -9649,6 +9649,7 @@ fn rewind_outcome(
             previews: Vec::new(),
         },
         prompt: conversation_rewound.then(|| format!("prompt {user_ordinal}")),
+        prompt_untyped: false,
         user_ordinal,
     }
 }

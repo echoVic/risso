@@ -1115,6 +1115,17 @@ impl InteractiveSession {
     /// it, and returns what they typed of it, for the composer. A recorded
     /// conversation saves it: see [`crate::rewind::take_back_last_message`].
     pub fn backtrack_last_user(&mut self, config: &RunConfig) -> io::Result<Option<String>> {
+        Ok(self
+            .take_back_last_message(config)?
+            .map(|prompt| prompt.text))
+    }
+
+    /// [`Self::backtrack_last_user`], saying when the person typed none of
+    /// the message: then it comes back whole, marked untyped.
+    pub fn take_back_last_message(
+        &mut self,
+        config: &RunConfig,
+    ) -> io::Result<Option<orca_core::conversation::RestoredPrompt>> {
         crate::rewind::take_back_last_message(self, config)
     }
 

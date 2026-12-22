@@ -27,7 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use chrono::Utc;
 use orca_core::config::file::RewindFileConfig;
 use orca_core::config::{HistoryMode, RunConfig};
-use orca_core::conversation::{Conversation, Message, is_internal_image_analysis};
+use orca_core::conversation::{Conversation, Message, RestoredPrompt, is_internal_image_analysis};
 use orca_core::cost_types::UsageTotals;
 use orca_core::rewind::{
     ConversationRewindReport, RewindCheckpointView, RewindFilePreview, RewindFilesReport,
@@ -1146,7 +1146,8 @@ fn pending_rewind_guidance(command: &str, op_id: &str, restoring_files: bool) ->
 }
 
 /// Takes back the last message the person sent, with everything after it,
-/// as Esc does, and returns what they typed of it, for the composer. A
+/// as Esc does, and returns what they typed of it, for the composer (the
+/// whole message, marked so, when they typed none of it). A
 /// recorded conversation saves this as a rewind of the conversation to that
 /// message, the record `/rewind` writes, so that a resume, `/rewind`'s list
 /// and history search agree with it; one that cannot be saved takes nothing
@@ -1154,18 +1155,22 @@ fn pending_rewind_guidance(command: &str, op_id: &str, restoring_files: bool) ->
 pub(crate) fn take_back_last_message(
     session: &mut InteractiveSession,
     config: &RunConfig,
-) -> io::Result<Option<String>> {
+) -> io::Result<Option<RestoredPrompt>> {
     let written_by_risso = crate::runtime_host::written_by_risso;
     let Some(path) = session.writer_path().map(Path::to_path_buf) else {
         return Ok(session
             .conversation_mut()
-            .backtrack_persons_last_message(written_by_risso));
+            .take_back_persons_last_message(written_by_risso));
     };
     let Some(target) = read_last_message_sent_by_person(&path, written_by_risso)? else {
         return Ok(None);
     };
-    apply_rewind(session, config, &target, RewindMode::Conversation, false)
-        .map(|outcome| outcome.prompt)
+    apply_rewind(session, config, &target, RewindMode::Conversation, false).map(|outcome| {
+        outcome.prompt.map(|text| RestoredPrompt {
+            text,
+            untyped: outcome.prompt_untyped,
+        })
+    })
 }
 
 /// Validates and (unless `dry_run`) applies a rewind to `target_message_id`.
@@ -1393,6 +1398,7 @@ pub(crate) fn apply_rewind(
     // saved, and whether it keeps no summary.
     let mut truncated: Option<(Conversation, bool)> = None;
     let mut prompt: Option<String> = None;
+    let mut prompt_untyped = false;
     let mut user_ordinal = target_ordinal;
     let mut kept_messages = 0_u32;
     let mut kept_compactions = 0_u32;
@@ -1406,6 +1412,7 @@ pub(crate) fn apply_rewind(
         )?;
         user_ordinal = split.ordinal;
         prompt = Some(split.prompt.clone());
+        prompt_untyped = split.prompt_untyped;
         let kept_from_before = u32::try_from(split.before.messages.len()).unwrap_or(u32::MAX);
         let kept_after = split.kept_after_messages;
         let kind = match mode {
@@ -1482,6 +1489,7 @@ pub(crate) fn apply_rewind(
         let cut = read_transcript_before_message(&transcript_path, target_message_id)?;
         user_ordinal = cut.ordinal;
         prompt = Some(cut.prompt.clone());
+        prompt_untyped = cut.prompt_untyped;
         kept_messages = cut.kept_messages;
         kept_compactions = cut.kept_compactions;
         kept_summaries = cut.kept_summaries;
@@ -1558,8 +1566,10 @@ pub(crate) fn apply_rewind(
     report.rewind_id = (!dry_run).then_some(rewind_id_value);
     Ok(RewindOutcome {
         report,
-        // The composer gets what the person typed of the prompt.
+        // The composer gets what the person typed of the prompt, or all of
+        // it, marked untyped, when they typed none of it.
         prompt,
+        prompt_untyped,
         user_ordinal,
     })
 }

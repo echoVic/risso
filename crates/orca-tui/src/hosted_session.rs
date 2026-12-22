@@ -3176,6 +3176,7 @@ mod delivery_history_tests {
                     ..Default::default()
                 },
                 prompt: Some(format!("prompt {ordinal}")),
+                prompt_untyped: false,
                 user_ordinal: ordinal,
             };
             state.update(TuiEvent::RewindCompleted(outcome));

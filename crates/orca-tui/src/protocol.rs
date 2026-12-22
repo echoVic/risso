@@ -863,6 +863,9 @@ pub enum TuiEvent {
     GoalStatus(Option<orca_core::goal_types::ThreadGoal>),
     Backtracked {
         prompt: String,
+        /// The person typed none of `prompt`: it goes back to the composer
+        /// marked so, and sent again, invokes nothing.
+        untyped: bool,
     },
     NothingToBacktrack,
     /// The rewindable checkpoints of the conversation in view, listed when
