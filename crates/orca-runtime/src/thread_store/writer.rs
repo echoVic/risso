@@ -3287,6 +3287,7 @@ mod tests {
             }],
             dispatch: None,
             closed: None,
+            returned: Vec::new(),
         };
 
         write_prompt_queue_snapshot(path.path(), &snapshot).expect("persist prompt queue snapshot");

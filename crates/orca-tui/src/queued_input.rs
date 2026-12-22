@@ -417,7 +417,21 @@ impl QueuedPreviewSnapshot {
     }
 }
 
-fn runtime_queue_preview_text(input: &orca_runtime::prompt_queue::PromptQueueInput) -> String {
+/// The notice for a queued message the runtime gave back: which one, and
+/// why it did not start.
+pub(crate) fn returned_queue_notice(
+    entry: &orca_runtime::prompt_queue::ReturnedSubmission,
+) -> String {
+    format!(
+        "The queued message \"{}\" came back to the composer: {}",
+        compact_preview(&runtime_queue_preview_text(&entry.submission.input)),
+        entry.reason
+    )
+}
+
+pub(crate) fn runtime_queue_preview_text(
+    input: &orca_runtime::prompt_queue::PromptQueueInput,
+) -> String {
     let mut text = orca_core::external_content::unmark(&input.text)
         .trim()
         .to_string();

@@ -11150,6 +11150,95 @@ fn rewind_keeps_direct_paste_mouse_and_wheel_from_the_composer_and_transcript() 
     }
 }
 
+/// A message queued in the terminal UI whose file is gone when its turn
+/// would start comes back from the runtime with why, and the message queued
+/// behind it runs. Before, the queue stopped with the message at its head.
+#[cfg(unix)]
+#[test]
+fn a_queued_message_whose_file_is_gone_comes_back_and_the_next_one_runs() {
+    use crate::test_support::hosted_tui::{Tui, config};
+    use orca_runtime::mentions::{MentionBinding, MentionBindings, MentionFileKind, MentionTarget};
+
+    let home = crate::test_support::isolate_orca_home();
+    let ws = tempfile::tempdir().unwrap();
+    let ws = ws.path().canonicalize().unwrap();
+    std::fs::write(ws.join("gone.txt"), "soon deleted").unwrap();
+    let mut run = config(home.path(), Vec::new());
+    run.cwd = Some(ws.clone());
+    let mut tui = Tui::start(run);
+    tui.send("mock_stream_delay_ms 1500");
+    tui.until_event("the first turn to start", |event| {
+        matches!(event, TuiEvent::TurnStarted { .. })
+    });
+    let failing = "read @gone.txt";
+    let next = "queued after it";
+    let bindings = MentionBindings::from_bindings(
+        failing,
+        vec![MentionBinding {
+            start: 5,
+            end: failing.len(),
+            visible: "@gone.txt".into(),
+            target: MentionTarget::File {
+                root: ws.clone(),
+                path: "gone.txt".into(),
+                kind: MentionFileKind::File,
+            },
+        }],
+    );
+    for (prompt, bindings) in [(failing, bindings), (next, MentionBindings::new(next))] {
+        tui.state
+            .event_tx
+            .send(UserAction::QueuePrompt {
+                target: Default::default(),
+                prompt: prompt.into(),
+                bindings,
+                images: Vec::new(),
+            })
+            .unwrap();
+    }
+    tui.until_event(
+        "both messages to be queued",
+        |event| matches!(event, TuiEvent::PromptQueueUpdated(queue) if queue.items.len() == 2),
+    );
+    std::fs::remove_file(ws.join("gone.txt")).unwrap();
+
+    tui.until_event(
+        "the message to come back",
+        |event| matches!(event, TuiEvent::PromptQueueUpdated(queue) if !queue.returned.is_empty()),
+    );
+    let queue = tui
+        .control()
+        .runtime_thread()
+        .expect("the conversation's thread")
+        .prompt_queue(orca_runtime::prompt_queue::PromptQueueAction::List)
+        .unwrap();
+    let [returned] = queue.returned.as_slice() else {
+        panic!("one message comes back: {queue:?}");
+    };
+    assert_eq!(returned.submission.input.text, failing);
+    assert!(
+        returned
+            .reason
+            .starts_with("failed to resolve bound @gone.txt: "),
+        "{}",
+        returned.reason
+    );
+    tui.until_event("the next message's turn to start", |event| {
+        matches!(event, TuiEvent::RuntimeTurnStarted { .. })
+    });
+    tui.until_event("its turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    let queue = tui
+        .control()
+        .runtime_thread()
+        .expect("the conversation's thread")
+        .prompt_queue(orca_runtime::prompt_queue::PromptQueueAction::List)
+        .unwrap();
+    assert!(!queue.paused && queue.items.is_empty(), "{queue:?}");
+    tui.quit();
+}
+
 /// Writes, under the folder `RISSO_EARLIER_VERSION_SESSIONS` names, one
 /// conversation for each thing this version saves that an earlier version
 /// must still open: `<case>/home` is its ORCA_HOME and `<case>/ws` its

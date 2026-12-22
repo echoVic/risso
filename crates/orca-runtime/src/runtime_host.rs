@@ -18424,6 +18424,17 @@ impl ThreadActor {
         let Some(path) = self.prompt_queue_path.as_deref() else {
             return Ok(());
         };
+        // Messages given back are for the clients of this actor only.
+        let unreturned;
+        let snapshot = if snapshot.returned.is_empty() {
+            snapshot
+        } else {
+            unreturned = crate::prompt_queue::PromptQueueSnapshot {
+                returned: Vec::new(),
+                ..snapshot.clone()
+            };
+            &unreturned
+        };
         crate::thread_store::write_prompt_queue_snapshot(path, snapshot).map_err(|error| {
             crate::prompt_queue::PromptQueueMutationError::PersistenceFailed {
                 message: error.to_string(),
@@ -18974,26 +18985,41 @@ impl ThreadActor {
             .clone()
             .filter(|roots| !roots.is_empty())
             .unwrap_or_else(|| vec![cwd.clone()]);
-        let prompt = match crate::mentions::expand_mentions(
+        // As a typed turn reads them: an image a mention names goes to the
+        // model as an image, ahead of the ones attached beside the text.
+        let expanded = match crate::mentions::expand_mentions_for_model(
             &item.input.text,
             &item.input.mention_bindings,
             &cwd,
             &workspace_roots,
             &self.handle.mcp_registry,
         ) {
-            Ok(prompt) => prompt,
-            Err(error) => {
+            Ok(expanded) => expanded,
+            Err(error) if self.task_prompt_queue.is_some() => {
                 let rolled_back = self.prompt_queue.rollback_dispatch();
                 let _ = self.persist_prompt_queue(&rolled_back);
-                if self.task_prompt_queue.is_some() {
-                    self.fail_task_prompt_queue(error.to_string());
-                } else {
-                    self.pause_prompt_queue_for_boundary();
-                    eprintln!("risso: queued prompt mention expansion failed: {error}");
-                }
+                self.fail_task_prompt_queue(error);
                 return;
             }
+            // The message goes back to the person with why, and the ones
+            // behind it go on.
+            Err(error) => {
+                let Some(returned) = self.prompt_queue.return_prepared(&item.id, error.clone())
+                else {
+                    return self.reject_prompt_queue_dispatch(error, "mention expansion");
+                };
+                let _ = self.persist_prompt_queue(&returned);
+                self.handle.prompt_queue_updates.send_replace(returned);
+                return self.try_drain_prompt_queue();
+            }
         };
+        let crate::mentions::ExpandedPrompt {
+            text: prompt,
+            images: mut mentioned_images,
+            typed,
+        } = expanded;
+        mentioned_images.extend(item.input.images);
+        let images = mentioned_images;
         let mut started = self.runtime_started_turn(Some(item.client_user_message_id.turn_id()));
         if let Some(gate) = &self.task_prompt_queue {
             started.unattended = true;
@@ -19011,15 +19037,10 @@ impl ThreadActor {
             return;
         }
         self.reset_alarm_wakes();
-        let typed = crate::mentions::expansion_typed_parts(
-            &item.input.text,
-            &item.input.mention_bindings,
-            &prompt,
-        );
         let start = match self.start_runtime_turn_on_surface(
             &prompt,
             typed.as_ref(),
-            &item.input.images,
+            &images,
             started.clone(),
         ) {
             Ok(operation_id) => Ok(Ok(operation_id)),
@@ -19038,7 +19059,7 @@ impl ThreadActor {
                 let request = started.apply(
                     HostedTurnRequest::new(prompt)
                         .with_typed_parts(typed)
-                        .with_images(item.input.images),
+                        .with_images(images),
                 );
                 self.handle_idle_command(ThreadCommand::StartTurn {
                     request: Box::new(request),

@@ -313,6 +313,41 @@ pub(crate) fn handle_runtime_event(
         } => Some((prompt.clone(), bindings.clone(), images.clone())),
         _ => None,
     };
+    // A message the runtime gave back from the queue comes back to the
+    // composer once, with a notice of which and why; the queue went on.
+    if let TuiEvent::PromptQueueUpdated(snapshot) = &tui_event {
+        let returned = snapshot
+            .returned
+            .iter()
+            .filter(|entry| {
+                state
+                    .returned_queue_entries
+                    .insert(entry.submission.id.clone())
+            })
+            .collect::<Vec<_>>();
+        if !returned.is_empty() {
+            vim_state.flush_pending_insert_escape(textarea);
+            let mut draft = textarea_text(textarea);
+            for entry in returned {
+                let input = entry.submission.input.clone();
+                let (text, images) = crate::composer_images::ComposerImageState::attach_inputs(
+                    &input.text,
+                    input.images,
+                );
+                state.append_returned(&mut draft, text, input.mention_bindings, images);
+                let text = crate::queued_input::returned_queue_notice(entry);
+                state.returned_queue_notices.push(text.clone());
+                state.push_message(crate::transcript_state::ChatMessage::System {
+                    text,
+                    expanded: false,
+                });
+            }
+            *textarea = make_textarea_with_returned_text(&draft, vim_state, theme);
+            if state.viewport.auto_scroll {
+                state.scroll_to_bottom();
+            }
+        }
+    }
     if let TuiEvent::QueuedMessagesReturned {
         label, mut entries, ..
     } = tui_event
@@ -1426,6 +1461,98 @@ mod tests {
         assert_eq!(state.awaited_turn, Some(newer_token));
         assert!(
             matches!(&state.transcript.messages[0], ChatMessage::User(text) if text == "a newer submitted turn")
+        );
+        assert!(sent.is_empty());
+    }
+
+    /// A queued message the runtime could not start comes back to the
+    /// composer after what is there, with its mention and its image, once,
+    /// and a notice names it and says why.
+    #[test]
+    fn a_queued_message_the_runtime_gave_back_comes_back_once_with_why() {
+        use crate::composer_images::ComposerImageState;
+        use orca_core::conversation::{ImageDetail, ImageInput, ImageSource};
+        use orca_runtime::prompt_queue::{
+            PromptQueueAction, PromptQueueInput, PromptQueueSnapshot, PromptQueueState,
+            ReturnedSubmission,
+        };
+
+        let (actions, sent) = mpsc::unbounded();
+        let mut state = AppState::new(actions.clone(), "test".into(), "mock".into(), "/tmp".into());
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim = VimState::new(false);
+        let mut textarea = make_textarea_with_text("a draft", &vim, &theme);
+        let text = "read @gone.txt";
+        let image = ImageInput {
+            source: ImageSource::Url {
+                url: "https://example.com/shot.png".into(),
+            },
+            detail: ImageDetail::High,
+        };
+        let input = PromptQueueInput {
+            text: text.into(),
+            mention_bindings: MentionBindings::from_bindings(
+                text,
+                vec![MentionBinding {
+                    start: 5,
+                    end: text.len(),
+                    visible: "@gone.txt".into(),
+                    target: MentionTarget::File {
+                        root: std::env::temp_dir(),
+                        path: "gone.txt".into(),
+                        kind: MentionFileKind::File,
+                    },
+                }],
+            ),
+            images: vec![image.clone()],
+        };
+        let mut queue = PromptQueueState::from_snapshot(PromptQueueSnapshot::default());
+        let mut snapshot = queue.apply(PromptQueueAction::Add { input }, 1).unwrap();
+        let submission = snapshot.items.remove(0);
+        let reason = "failed to resolve bound @gone.txt: No such file or directory (os error 2)";
+        snapshot.returned.push(ReturnedSubmission {
+            submission,
+            reason: reason.into(),
+        });
+
+        for _ in 0..2 {
+            handle_runtime_event(
+                TuiEvent::PromptQueueUpdated(snapshot.clone()),
+                &mut state,
+                &actions,
+                &bridge::PendingWorkflowNotifications::new(),
+                &mut textarea,
+                &mut vim,
+                &theme,
+                &mut test_presentation(),
+            );
+        }
+
+        let combined = textarea_text(&textarea);
+        assert_eq!(combined, "a draft\n\nread @gone.txt [Image #1] ");
+        assert_eq!(
+            ComposerImageState::image_inputs(
+                &state.composer_images.attachments_for_text(&combined)
+            ),
+            vec![image]
+        );
+        let bindings = state.mention_bindings.bindings();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(&combined[bindings[0].start..bindings[0].end], "@gone.txt");
+        let notices = state
+            .transcript
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                ChatMessage::System { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            notices,
+            vec![format!(
+                "The queued message \"read @gone.txt [Image #1]\" came back to the composer: {reason}"
+            )]
         );
         assert!(sent.is_empty());
     }

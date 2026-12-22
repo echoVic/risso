@@ -26581,6 +26581,193 @@ fn runtime_prompt_queue_drains_fifo_after_active_turn_bits_spec_ut() {
     host.shutdown().expect("shutdown prompt queue host");
 }
 
+/// A queued message whose `@` mention names `path` under `root`.
+fn queued_file_mention(
+    root: &std::path::Path,
+    text: &str,
+    path: &str,
+) -> crate::prompt_queue::PromptQueueInput {
+    use crate::mentions::{MentionBinding, MentionBindings, MentionFileKind, MentionTarget};
+
+    let visible = format!("@{path}");
+    let start = text.find(&visible).expect("the text holds the mention");
+    crate::prompt_queue::PromptQueueInput {
+        text: text.into(),
+        mention_bindings: MentionBindings::from_bindings(
+            text,
+            vec![MentionBinding {
+                start,
+                end: start + visible.len(),
+                visible,
+                target: MentionTarget::File {
+                    root: root.to_path_buf(),
+                    path: path.into(),
+                    kind: MentionFileKind::File,
+                },
+            }],
+        ),
+        images: Vec::new(),
+    }
+}
+
+/// The queue once it has nothing left to start, or has stopped.
+fn settled_prompt_queue(thread: &RuntimeThreadHandle) -> crate::prompt_queue::PromptQueueSnapshot {
+    let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
+    loop {
+        let queue = thread
+            .prompt_queue(crate::prompt_queue::PromptQueueAction::List)
+            .expect("read prompt queue");
+        if queue.paused
+            || (queue.items.is_empty()
+                && queue.dispatch.is_none()
+                && matches!(thread.state(), Ok(RuntimeThreadState::Idle)))
+        {
+            return queue;
+        }
+        assert!(Instant::now() < deadline, "prompt queue did not settle");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\nnot really pixels";
+
+#[test]
+fn a_queued_message_that_mentions_an_image_sends_the_image() {
+    use base64::Engine as _;
+
+    let cwd = tempfile::tempdir().unwrap();
+    let root = cwd.path().canonicalize().unwrap();
+    std::fs::write(root.join("shot.png"), PNG_BYTES).unwrap();
+    let host = RuntimeHost::start().expect("start prompt queue host");
+    let thread = host
+        .start_thread(
+            surface_test_config(root.clone(), HistoryMode::Record),
+            "queued image",
+        )
+        .expect("start prompt queue thread");
+    let running = thread
+        .start_turn(
+            HostedTurnRequest::new("mock_stream_delay_ms 250"),
+            io::sink(),
+        )
+        .expect("start active turn");
+    let mut pasted = queued_file_mention(&root, "look at @shot.png", "shot.png");
+    pasted.images.push(orca_core::conversation::ImageInput {
+        source: orca_core::conversation::ImageSource::Base64 {
+            media_type: "image/png".into(),
+            data: "cGFzdGVk".into(),
+        },
+        detail: orca_core::conversation::ImageDetail::High,
+    });
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add { input: pasted })
+        .expect("queue the message");
+    running.wait();
+
+    let queue = settled_prompt_queue(&thread);
+    assert!(
+        !queue.paused && queue.returned.is_empty(),
+        "the queued message did not start: {queue:?}"
+    );
+    let snapshot = thread.snapshot().expect("thread snapshot");
+    let Some(Message::User {
+        content, images, ..
+    }) = snapshot
+        .messages()
+        .iter()
+        .rfind(|message| matches!(message, Message::User { .. }))
+    else {
+        panic!("no queued message ran");
+    };
+    // A test build reads a surface prompt with its whitespace collapsed (see
+    // the operation actor); the labels stand for the two images.
+    assert_eq!(
+        content,
+        "look at @shot.png [Attached image: @shot.png] [Image #1] [Image #2]"
+    );
+    // The mentioned image first, then the one pasted beside the text, as a
+    // typed turn sends them.
+    let sources = images
+        .iter()
+        .map(|image| match &image.source {
+            orca_core::conversation::ImageSource::Base64 { media_type, data } => {
+                (media_type.as_str(), data.as_str())
+            }
+            other => panic!("unexpected image source {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    let mentioned = base64::engine::general_purpose::STANDARD.encode(PNG_BYTES);
+    assert_eq!(
+        sources,
+        vec![("image/png", mentioned.as_str()), ("image/png", "cGFzdGVk")]
+    );
+    host.shutdown().expect("shutdown prompt queue host");
+}
+
+#[test]
+fn a_queued_message_that_cannot_be_read_comes_back_and_the_queue_goes_on() {
+    let cwd = tempfile::tempdir().unwrap();
+    let root = cwd.path().canonicalize().unwrap();
+    std::fs::write(root.join("gone.txt"), "soon deleted").unwrap();
+    let host = RuntimeHost::start().expect("start prompt queue host");
+    let thread = host
+        .start_thread(
+            surface_test_config(root.clone(), HistoryMode::Record),
+            "queued failure",
+        )
+        .expect("start prompt queue thread");
+    let running = thread
+        .start_turn(
+            HostedTurnRequest::new("mock_stream_delay_ms 250"),
+            io::sink(),
+        )
+        .expect("start active turn");
+    let failing = queued_file_mention(&root, "read @gone.txt", "gone.txt");
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: failing.clone(),
+        })
+        .expect("queue the failing message");
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: "queued after it".into(),
+        })
+        .expect("queue the next message");
+    std::fs::remove_file(root.join("gone.txt")).unwrap();
+    running.wait();
+
+    let queue = settled_prompt_queue(&thread);
+    assert!(!queue.paused, "the queue stopped at the message: {queue:?}");
+    let [returned] = queue.returned.as_slice() else {
+        panic!("the message did not come back: {queue:?}");
+    };
+    assert_eq!(returned.submission.input, failing);
+    let not_found = root.join("gone.txt").canonicalize().unwrap_err();
+    assert_eq!(
+        returned.reason,
+        format!("failed to resolve bound @gone.txt: {not_found}")
+    );
+    let snapshot = thread.snapshot().expect("thread snapshot");
+    let users = snapshot
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(users, vec!["mock_stream_delay_ms 250", "queued after it"]);
+    // What came back is not saved with the queue: a later run starts
+    // without it.
+    let path = crate::thread_store::find_session_path(thread.session_id().unwrap(), false)
+        .unwrap()
+        .expect("a recorded session");
+    let saved =
+        crate::thread_store::read_prompt_queue_snapshot(&path).expect("read the saved queue");
+    assert!(saved.returned.is_empty(), "{saved:?}");
+    host.shutdown().expect("shutdown prompt queue host");
+}
+
 #[test]
 fn a_queued_prompt_turn_announces_itself_by_its_queue_turn_id() {
     let cwd = tempfile::tempdir().unwrap();
