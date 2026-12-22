@@ -571,13 +571,14 @@ mod tests {
     /// tool `echo` it trusts. The server changes the tool's description and
     /// `/mcp`'s Ctrl+R reconnects it; then a turn whose model answers slowly
     /// moves to the background with Ctrl+B, and its model calls the tool.
-    /// Returns the TUI once the dock counts the call as waiting for the
-    /// person, with the server's directory.
+    /// Returns the home, the server's directory and the TUI, once the dock
+    /// counts the call as waiting for the person. The TUI comes last, so a
+    /// test that fails drops it before the home and directory it uses.
     #[cfg(unix)]
     fn a_turn_in_the_background() -> (
-        crate::test_support::hosted_tui::Tui,
         crate::test_support::OrcaHomeGuard,
         tempfile::TempDir,
+        crate::test_support::hosted_tui::Tui,
     ) {
         use crate::test_support::hosted_tui::{Tui, connected};
 
@@ -632,7 +633,7 @@ mod tests {
                 .iter()
                 .any(crate::workflow_panel::is_pending_background_approval)
         });
-        (tui, home, fixture)
+        (home, fixture, tui)
     }
 
     /// The parked call's card, opened from the dock, says what changed in
@@ -641,7 +642,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_parked_call_opened_from_the_dock_shows_what_changed_in_the_tool() {
-        let (mut tui, _home, _fixture) = a_turn_in_the_background();
+        let (_home, _fixture, mut tui) = a_turn_in_the_background();
 
         assert!(tui.state.open_pending_background_approval_dialog());
 
@@ -669,7 +670,7 @@ mod tests {
     fn a_parked_call_shows_what_changed_in_the_tool_after_a_resume() {
         use crate::test_support::hosted_tui::{Tui, connected};
 
-        let (mut tui, home, fixture) = a_turn_in_the_background();
+        let (home, fixture, mut tui) = a_turn_in_the_background();
         let session = tui
             .control()
             .runtime_thread()
@@ -761,7 +762,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn allowing_the_card_that_showed_the_change_confirms_it() {
-        let (mut tui, _home, _fixture) = a_turn_in_the_background();
+        let (_home, _fixture, mut tui) = a_turn_in_the_background();
         let task = parked_task(&tui);
         assert!(tui.state.open_pending_background_approval_dialog());
 
@@ -791,7 +792,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_card_that_did_not_show_the_change_does_not_confirm_it() {
-        let (mut tui, _home, _fixture) = a_turn_in_the_background();
+        let (_home, _fixture, mut tui) = a_turn_in_the_background();
         let mut tasks = tui.state.workflow_tasks().to_vec();
         let task = tasks
             .iter_mut()
