@@ -796,6 +796,29 @@ fn task_stop_fence(task: &orca_runtime::surface::SurfaceTask) -> SurfaceTaskFenc
     }
 }
 
+/// The call a turn in the background waits on, when its card is open.
+fn parked_call(
+    snapshot: &orca_runtime::surface::SurfaceSnapshot,
+    task: &orca_runtime::surface::SurfaceTask,
+) -> Option<String> {
+    if task.status != orca_runtime::surface::SurfaceTaskStatus::ApprovalRequired {
+        return None;
+    }
+    snapshot.interactions.iter().find_map(|interaction| {
+        match (&interaction.lifecycle, &interaction.request) {
+            (
+                orca_runtime::surface::SurfaceInteractionLifecycle::Requested,
+                orca_runtime::surface::SurfaceInteractionRequest::BackgroundApproval {
+                    task: fence,
+                    tool,
+                    ..
+                },
+            ) if fence.task_id == task.task_id => Some(tool.tool_call_id.as_str().to_string()),
+            _ => None,
+        }
+    })
+}
+
 fn attach_for_task_stop(
     surface: &RuntimeSurfaceHandle,
 ) -> Result<orca_runtime::surface::FreshSurfaceAttachment, String> {
@@ -853,6 +876,25 @@ pub(crate) fn stop_task(
         return Err(TaskStopError::ConversationRefused(
             "the conversation is unavailable".to_owned(),
         ));
+    }
+    if task.task_type == orca_runtime::surface::SurfaceTaskType::MainSession
+        && let Some(call_id) = parked_call(&attachment.baseline.snapshot, task)
+    {
+        // A turn that waits on a card runs nothing the stop could end: it
+        // ends as when the person denies the call.
+        detach(&surface, &attachment.client);
+        let (answer, projection) =
+            resolve_background_approval(thread, &call_id, false, None, controller, event_tx)?;
+        return match answer {
+            BackgroundApprovalAnswer::Answered(_) => {
+                Ok((projection, TaskStopDisposition::Stopping))
+            }
+            BackgroundApprovalAnswer::NotUsed(_) => Err(
+                "its waiting call was answered meanwhile; stop it again if it still runs"
+                    .to_string()
+                    .into(),
+            ),
+        };
     }
     if task.task_type == orca_runtime::surface::SurfaceTaskType::MainSession {
         let mut activation =
@@ -1326,8 +1368,94 @@ pub(crate) fn foreground_task(
 pub(crate) enum BackgroundApprovalAnswer {
     /// The answer reached the call of the task with this id.
     Answered(String),
-    /// The call was answered before: nothing was sent and no task moved.
-    AlreadyAnswered,
+    /// The answer was not used: the call no longer waited for one.
+    NotUsed(CallNoLongerWaits),
+}
+
+/// Why a parked call no longer waited for the answer a person gave it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CallNoLongerWaits {
+    /// It was answered before, here or in another terminal, and the runtime
+    /// kept that answer. `allowed` is that answer, when known.
+    AnsweredBefore { allowed: Option<bool> },
+    /// Its request was cancelled, as its turn ended without an answer.
+    Cancelled,
+    /// Its request expired.
+    Expired,
+}
+
+/// Why the parked call whose request is now `lifecycle` no longer waits for
+/// an answer.
+fn why_the_call_no_longer_waits(
+    lifecycle: &orca_runtime::surface::SurfaceInteractionLifecycle,
+) -> CallNoLongerWaits {
+    use orca_runtime::surface::SurfaceInteractionLifecycle;
+    match lifecycle {
+        SurfaceInteractionLifecycle::Resolved { receipt } => CallNoLongerWaits::AnsweredBefore {
+            allowed: allowed_by(receipt),
+        },
+        SurfaceInteractionLifecycle::Cancelled { .. } => CallNoLongerWaits::Cancelled,
+        SurfaceInteractionLifecycle::Expired { .. } => CallNoLongerWaits::Expired,
+        SurfaceInteractionLifecycle::Requested
+        | SurfaceInteractionLifecycle::Transferred { .. } => {
+            CallNoLongerWaits::AnsweredBefore { allowed: None }
+        }
+    }
+}
+
+/// The answer `receipt` records to a parked call, if it is one: whether it
+/// allowed the call.
+fn allowed_by(
+    receipt: &orca_runtime::surface::SurfaceInteractionResolutionReceipt,
+) -> Option<bool> {
+    match receipt.safe_projection {
+        orca_runtime::surface::SurfaceInteractionSafeProjection::BackgroundApproval { allowed } => {
+            Some(allowed)
+        }
+        _ => None,
+    }
+}
+
+/// What tests run once the answer to a parked call is ready to go and
+/// before it is sent, by the call's id: what another terminal may do in
+/// that window.
+#[cfg(test)]
+type BeforeTheAnswerIsSent = Vec<(String, Box<dyn FnOnce() + Send>)>;
+#[cfg(test)]
+static BEFORE_THE_ANSWER_IS_SENT: std::sync::Mutex<BeforeTheAnswerIsSent> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Runs `then` once the answer to the parked call `call_id` is ready to go,
+/// before it is sent.
+#[cfg(test)]
+pub(crate) fn before_the_answer_is_sent_for_test(
+    call_id: &str,
+    then: impl FnOnce() + Send + 'static,
+) {
+    BEFORE_THE_ANSWER_IS_SENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((call_id.to_string(), Box::new(then)));
+}
+
+fn before_the_answer_is_sent(call_id: &str) {
+    #[cfg(test)]
+    {
+        let then = {
+            let mut hooks = BEFORE_THE_ANSWER_IS_SENT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hooks
+                .iter()
+                .position(|(id, _)| id == call_id)
+                .map(|index| hooks.remove(index).1)
+        };
+        if let Some(then) = then {
+            then();
+        }
+    }
+    #[cfg(not(test))]
+    let _ = call_id;
 }
 
 pub(crate) fn resolve_background_approval(
@@ -1391,14 +1519,11 @@ pub(crate) fn resolve_background_approval(
         }
         // A card shown before the call was answered, here or in another
         // terminal: the answer is not sent, and the task stays where it is.
-        if snapshot
-            .interactions
-            .iter()
-            .any(|interaction| for_the_call(&interaction))
-        {
+        if let Some(answered) = snapshot.interactions.iter().find(for_the_call) {
+            let why = why_the_call_no_longer_waits(&answered.lifecycle);
             let projection = SurfaceProjectionState::from_surface_snapshot(snapshot);
             detach(&surface, &attachment.client);
-            return Ok((BackgroundApprovalAnswer::AlreadyAnswered, projection));
+            return Ok((BackgroundApprovalAnswer::NotUsed(why), projection));
         }
         let last_observed = format!(
             "tasks={} interactions={} background={} history={}",
@@ -1502,6 +1627,9 @@ pub(crate) fn resolve_background_approval(
     } else {
         SurfaceAllowDeny::Deny
     };
+    before_the_answer_is_sent(approval_id);
+    // Whether an earlier try may have reached the runtime unanswered.
+    let mut tried_before = false;
     let result = loop {
         match attachment.client.respond_interaction_by_id(
             SurfaceRequestId::new(),
@@ -1516,14 +1644,27 @@ pub(crate) fn resolve_background_approval(
             Err(orca_runtime::surface::SurfaceClientCommandError::RuntimeUnavailable)
                 if Instant::now() < deadline =>
             {
+                tried_before = true;
                 std::thread::sleep(Duration::from_millis(10));
             }
             result => break result,
         }
     }
     .map_err(|error| format!("background approval response failed: {error:?}"));
-    match result? {
-        MutationReply::Committed { .. } => {}
+    // Another terminal may answer between the look above and this answer:
+    // the runtime then keeps the first, and says so. The same answer, kept
+    // from a try that reached the runtime but heard nothing back, is this
+    // one.
+    let answered_before = match result? {
+        MutationReply::Committed { value, .. } => match value.disposition {
+            orca_runtime::surface::RespondInteractionDisposition::Resolved { .. } => None,
+            orca_runtime::surface::RespondInteractionDisposition::AlreadyResolved {
+                winning_receipt,
+            } => {
+                let allowed = allowed_by(&winning_receipt);
+                (!tried_before || allowed != Some(approved)).then_some(allowed)
+            }
+        },
         MutationReply::Deferred { .. } => {
             return Err("background approval response was deferred".to_string());
         }
@@ -1532,7 +1673,7 @@ pub(crate) fn resolve_background_approval(
                 "background approval response was not committed: {mutation:?}"
             ));
         }
-    }
+    };
     if let Some((mut guard, mut projection)) = foreground_run.take() {
         projection.focus_operation(operation_id.clone());
         let outcome = drain_operation(
@@ -1556,7 +1697,12 @@ pub(crate) fn resolve_background_approval(
     }
     let snapshot = read_snapshot(thread).map_err(|error| error.to_string())?;
     Ok((
-        BackgroundApprovalAnswer::Answered(task_id),
+        match answered_before {
+            Some(allowed) => {
+                BackgroundApprovalAnswer::NotUsed(CallNoLongerWaits::AnsweredBefore { allowed })
+            }
+            None => BackgroundApprovalAnswer::Answered(task_id),
+        },
         SurfaceProjectionState::from_surface_snapshot(&snapshot),
     ))
 }
@@ -2815,7 +2961,8 @@ fn drain_operation_with_boundary(
     let mut projected_terminal_usage = None;
     let mut projected_compacted_event = None;
     let mut delivery = OperationDeliveryGuard::for_reader(event_tx, operation_id, controller);
-    while (!terminal_seen || terminal_receipt.is_none()) && !sealed {
+    let mut parked = false;
+    while (!terminal_seen || terminal_receipt.is_none()) && !sealed && !parked {
         if projection.active_generation_fence(operation_id).is_some()
             && controller.begin_surface_background_handoff(operation_id)
         {
@@ -2921,6 +3068,13 @@ fn drain_operation_with_boundary(
                                 if &record.operation_id == operation_id
                         )
                     });
+                    // A turn brought back from the background before its
+                    // model answered parks on the reply's first call.
+                    parked |= batch
+                        .events
+                        .as_slice()
+                        .iter()
+                        .any(|envelope| parks(&envelope.event, operation_id));
                     send_operation_requests(&batch, operation_id, controller, &mut delivery);
                     match projection.project_typed_batch(&batch) {
                         Ok(events) => {
@@ -2965,7 +3119,7 @@ fn drain_operation_with_boundary(
                 }
                 SurfaceSubscriptionItem::Sealed { .. } => sealed = true,
             }
-            if sealed || terminal_seen {
+            if sealed || terminal_seen || parked {
                 break;
             }
             next_item = subscription.try_recv();
@@ -3016,6 +3170,30 @@ fn drain_operation_with_boundary(
             }
         }
     }
+    if parked && terminal_receipt.is_none() && failure.is_none() {
+        // The runtime holds the turn, as after a hand-off, until the call
+        // is answered: its card opens here, and waits in the dock if the
+        // person closes it.
+        controller.release_parked_surface(operation_id);
+        controller.remember_surface_delivery_watermark(
+            operation_id.clone(),
+            projection.delivery_watermark(operation_id),
+        );
+        waiter_guard.cancel_and_join();
+        if let Err(error) = spawn_background_presentation(
+            surface,
+            operation_id.clone(),
+            controller,
+            event_tx.clone(),
+        ) {
+            let _ = event_tx.send(TuiEvent::Error(format!(
+                "typed TUI could not supervise background presentation: {error}"
+            )));
+        }
+        return Ok(TuiHostedOperationOutcome::Turn {
+            status: "backgrounded".to_string(),
+        });
+    }
     if let Some(terminal) = terminal_receipt {
         let status = terminal_status(terminal.terminal.clone()).to_string();
         controller.complete_surface(operation_id);
@@ -3061,6 +3239,21 @@ fn drain_operation_with_boundary(
     Ok(TuiHostedOperationOutcome::Turn {
         status: status.to_string(),
     })
+}
+
+/// Whether `event` parks the operation on a call its provider ran in the
+/// background.
+fn parks(event: &SurfaceEvent, operation_id: &SurfaceOperationId) -> bool {
+    matches!(
+        event,
+        SurfaceEvent::Interaction(orca_runtime::surface::InteractionPatch::Requested {
+            interaction,
+        }) if &interaction.fence.operation_id == operation_id
+            && matches!(
+                interaction.request,
+                orca_runtime::surface::SurfaceInteractionRequest::BackgroundApproval { .. }
+            )
+    )
 }
 
 fn send_operation_requests(
@@ -3679,6 +3872,23 @@ mod tests {
 
     const TEST_SURFACE_ACTIVATION_TIMEOUT: Duration = Duration::from_secs(10);
     const TEST_SURFACE_TERMINAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// A parked call whose request was cancelled, as its turn ended without
+    /// an answer, no longer waits for that reason, not for an earlier answer.
+    #[test]
+    fn a_call_whose_request_was_cancelled_no_longer_waits_for_that() {
+        use orca_runtime::surface::{InteractionCancelReason, SurfaceInteractionLifecycle};
+        for reason in [
+            InteractionCancelReason::HostShutdown,
+            InteractionCancelReason::ThreadClose,
+            InteractionCancelReason::CapabilityUnavailable,
+        ] {
+            assert_eq!(
+                why_the_call_no_longer_waits(&SurfaceInteractionLifecycle::Cancelled { reason }),
+                CallNoLongerWaits::Cancelled
+            );
+        }
+    }
 
     #[test]
     fn fix5_reader_releases_only_an_unclosed_owned_delivery_at_its_last_cursor() {

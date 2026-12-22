@@ -78,7 +78,8 @@ use crate::runtime_actor::commit::{
 };
 use crate::runtime_actor::generation_context::{
     GenerationContextController, build_background_provider_response_events, published_reply_prefix,
-    records_request_action_and_target, rename_tool_calls_held_by_earlier_responses,
+    records_mcp_request_but_for_its_action, records_request_action_and_target,
+    rename_tool_calls_held_by_earlier_responses,
 };
 use crate::runtime_actor::goal::{
     ActiveGoalControl, GoalBlockingCompletion, GoalOperationController, GoalSurfaceWorkerResult,
@@ -213,6 +214,10 @@ const SUBAGENT_ACTIVITY_DEDUPE_CAPACITY: usize = 4096;
 const SUBAGENT_RELAY_FAILURE_POLL_LIMIT: u8 = 120;
 const SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS: usize = 3;
+/// Why a turn in the background whose call the runtime refused to park, to
+/// wait for approval, ended as failed.
+const TURN_THAT_CANNOT_PARK: &str =
+    "The background turn ended: its tool call could not wait for approval.";
 
 fn surface_subagent_continuation(
     projection: crate::tasks::TaskContinuationProjection,
@@ -580,6 +585,10 @@ pub struct HostedTurnRequest {
     mcp_elicitation_handler: Option<Arc<dyn McpElicitationHandler + Send + Sync>>,
     event_observer: Option<Arc<dyn EventObserver>>,
     continuation: Option<RuntimeTurnContinuation>,
+    /// For a background continuation: the Allow given for its parked call
+    /// no longer stands, and the call goes through the approval gate again
+    /// ([`Self::with_preapproval_withheld`]).
+    preapproval_withheld: bool,
     resumes_existing_turn: bool,
     task_id: Option<String>,
     main_session_task_id: Option<String>,
@@ -748,6 +757,7 @@ impl HostedTurnRequest {
             mcp_elicitation_handler: None,
             event_observer: None,
             continuation: None,
+            preapproval_withheld: false,
             resumes_existing_turn: false,
             task_id: None,
             main_session_task_id: None,
@@ -859,6 +869,15 @@ impl HostedTurnRequest {
 
     pub fn allows_goal_tools(&self) -> bool {
         self.allow_goal_tools
+    }
+
+    /// A background continuation whose parked call goes through the
+    /// approval gate again, as any call of the turn does, instead of
+    /// running on the Allow it parked for: the call is no longer the call
+    /// that Allow was given for.
+    pub fn with_preapproval_withheld(mut self) -> Self {
+        self.preapproval_withheld = true;
+        self
     }
 
     pub fn with_goal_usage_tracking(mut self, track_goal_usage: bool) -> Self {
@@ -1004,7 +1023,11 @@ impl HostedTurnRequest {
             .get(task_id)
             .and_then(|task| task.usage)
             .unwrap_or_default();
-        self.continuation = Some(continuation.into_runtime_turn_continuation());
+        let mut continuation = continuation.into_runtime_turn_continuation();
+        if self.preapproval_withheld {
+            continuation.preapproved_tool_call_id = None;
+        }
+        self.continuation = Some(continuation);
         self.resumes_existing_turn = true;
         self.task_id = Some(task_id.clone());
         self.main_session_task_id = Some(task_id.clone());
@@ -9110,7 +9133,7 @@ fn reconcile_durable_provider_outcomes_on_start(
                 task: surface::SurfaceTaskFence {
                     task_id: task.task_id.clone(),
                     task_revision: next_task_revision,
-                    background_owner: Some(background_fence.clone()),
+                    background_owner: task.background_fence.clone(),
                 },
                 mcp_definition_changed: change.is_some(),
                 mcp_definition_digest: change
@@ -9191,33 +9214,58 @@ fn reconcile_durable_provider_outcomes_on_start(
                 ),
             ]);
             let suspension_batch = runtime_surface_event_batch(&snapshot, suspension_events, None);
-            coordinator
-                .commit_provider_background_suspend_batch(background_fence, &suspension_batch)
-                .map_err(|error| RuntimeHostError::ThreadStartFailed {
-                    message: format!(
-                        "failed to recover durable background approval suspension: {error:?}"
-                    ),
-                })?;
-            mirror_recovered_typed_provider_outcome(
-                &task_registry,
-                task.task_id.as_str(),
-                &outcome,
-                false,
-            );
-            task_registry
-                .clear_typed_provider_outcome(task.task_id.as_str())
-                .map_err(|error| RuntimeHostError::ThreadStartFailed {
-                    message: format!(
-                        "failed to clear recovered background approval outcome for {}: {error}",
-                        task.task_id.as_str()
-                    ),
-                })?;
-            continue;
+            let parked =
+                if crate::background_turn::parking_refused_for_test(task_registry.session_id()) {
+                    Err(surface::SurfaceCommitError::StalePublisherPermit)
+                } else {
+                    coordinator.commit_provider_background_suspend_batch(
+                        background_fence.clone(),
+                        &suspension_batch,
+                    )
+                };
+            match parked {
+                Ok(_) => {
+                    mirror_recovered_typed_provider_outcome(
+                        &task_registry,
+                        task.task_id.as_str(),
+                        &outcome,
+                        false,
+                    );
+                    task_registry
+                        .clear_typed_provider_outcome(task.task_id.as_str())
+                        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                            message: format!(
+                                "failed to clear recovered background approval outcome for {}: {error}",
+                                task.task_id.as_str()
+                            ),
+                        })?;
+                    continue;
+                }
+                // A rule refuses to park the call, and would on every
+                // resume: the turn ends as failed instead, and the
+                // conversation opens.
+                Err(surface::SurfaceCommitError::StalePublisherPermit) => {
+                    outcome.status = TaskStatus::Failed;
+                    outcome.error = Some(TURN_THAT_CANNOT_PARK.to_string());
+                }
+                Err(error) => {
+                    return Err(RuntimeHostError::ThreadStartFailed {
+                        message: format!(
+                            "failed to recover durable background approval suspension: {error:?}"
+                        ),
+                    });
+                }
+            }
         }
         let usage = surface_usage_totals(outcome.usage.unwrap_or_default());
-        let failure_message =
-            surface::SafeDiagnosticText::try_new("background provider failed before projection")
-                .expect("fixed diagnostic is bounded");
+        let failure_message = surface::SafeDiagnosticText::try_new(
+            if outcome.error.as_deref() == Some(TURN_THAT_CANNOT_PARK) {
+                TURN_THAT_CANNOT_PARK
+            } else {
+                "background provider failed before projection"
+            },
+        )
+        .expect("fixed diagnostic is bounded");
         let approval_message =
             surface::SafeDiagnosticText::try_new("background provider requires approval")
                 .expect("fixed diagnostic is bounded");

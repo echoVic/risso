@@ -3739,19 +3739,17 @@ impl ThreadActor {
                 )
             })?;
         let raw_arguments = request.raw_arguments.clone().unwrap_or_default();
+        let registry = orca_tools::registry::tool_registry_for_session(
+            Some(&self.handle.mcp_registry),
+            &config.external_tools,
+            config.tools.apply_patch,
+            config.alarms,
+        );
         if tool.source_response_id.is_none()
             || tool.turn_id != generation.logical_turn_id
             || tool.name.as_str() != request.name.as_str()
-            || !records_request_action_and_target(
-                &tool,
-                request,
-                &orca_tools::registry::tool_registry_for_session(
-                    Some(&self.handle.mcp_registry),
-                    &config.external_tools,
-                    config.tools.apply_patch,
-                    config.alarms,
-                ),
-            )
+            || !(records_request_action_and_target(&tool, request, &registry)
+                || records_mcp_request_but_for_its_action(&tool, request, &registry))
             || tool.raw_arguments.as_str() != raw_arguments
             || tool.arguments_digest != surface_sha256(raw_arguments.as_bytes())
         {

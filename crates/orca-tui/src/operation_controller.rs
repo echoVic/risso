@@ -1318,6 +1318,28 @@ impl TuiSurfaceTaskControl {
         committed
     }
 
+    /// The turn shown in the foreground parked on a call its provider ran
+    /// in the background: the runtime holds it, as after a hand-off, until
+    /// the call is answered.
+    pub(crate) fn release_parked_surface(
+        &self,
+        operation_id: &orca_runtime::surface::SurfaceOperationId,
+    ) -> bool {
+        let mut hosted = self.lock_hosted();
+        let released = hosted
+            .surface_active
+            .as_ref()
+            .is_some_and(|surface| &surface.operation_id == operation_id);
+        if released {
+            hosted.surface_active = None;
+            hosted.surface_activation_armed = false;
+            hosted.interrupt_requested = false;
+        }
+        drop(hosted);
+        self.hosted.changed.notify_all();
+        released
+    }
+
     pub(crate) fn rollback_surface_background_handoff(
         &self,
         operation_id: &orca_runtime::surface::SurfaceOperationId,

@@ -7100,7 +7100,9 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
         | "approval-resolved"
         | "approval-denied"
         | "approval-reused-id"
-        | "approval-mcp" => {
+        | "approval-mcp"
+        | "approval-two-calls"
+        | "approval-refused" => {
             let fixture = serde_json::json!({"marker": release.0, "toolPrompt": "task_list"});
             format!("mock_stream_tool_release_marker {fixture}")
         }
@@ -7130,7 +7132,13 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
     // These scenarios restart from a durable outcome before the actor sees it.
     let _hold_notification = matches!(
         mode,
-        "completed" | "cancelled-ready" | "approval" | "approval-reused-id" | "approval-mcp"
+        "completed"
+            | "cancelled-ready"
+            | "approval"
+            | "approval-reused-id"
+            | "approval-mcp"
+            | "approval-two-calls"
+            | "approval-refused"
     )
     .then(|| hold_provider_completion_notification(&reserved.operation_id));
     let admitted = committed_surface_value(
@@ -7234,6 +7242,33 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
         for call in &mut response.response.tool_calls {
             call.function_name = "mcp__slow__wait".into();
         }
+        registry
+            .record_typed_provider_outcome(task_id.as_str(), outcome)
+            .unwrap();
+    }
+    if mode == "approval-two-calls" {
+        // A reply with two calls, as one saved by a version that could not
+        // park it: the outcome is durable, and no suspension was committed.
+        let registry = thread.task_registry();
+        let mut outcome = registry.typed_provider_outcome(task_id.as_str()).unwrap();
+        let response = outcome.response.as_mut().unwrap();
+        let second_step = response
+            .response
+            .steps
+            .iter()
+            .find_map(|step| match step {
+                orca_core::provider_types::ProviderStep::ToolCall(request) => {
+                    let mut request = request.clone();
+                    request.id = "mock-tool-2".into();
+                    Some(orca_core::provider_types::ProviderStep::ToolCall(request))
+                }
+                _ => None,
+            })
+            .expect("the reply holds a call");
+        response.response.steps.push(second_step);
+        let mut second_call = response.response.tool_calls[0].clone();
+        second_call.id = "mock-tool-2".into();
+        response.response.tool_calls.push(second_call);
         registry
             .record_typed_provider_outcome(task_id.as_str(), outcome)
             .unwrap();
@@ -7391,6 +7426,9 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
     assert_eq!(fixture_mode, mode);
     let cwd = tempfile::tempdir().unwrap();
     let host = RuntimeHost::start().expect("start durable provider outcome recovery host");
+    if mode == "approval-refused" {
+        crate::background_turn::refuse_parking_for_test(&thread_id);
+    }
     let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id));
     let thread = if mode == "approval-mcp" {
         #[cfg(unix)]
@@ -7483,7 +7521,7 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
                 )
             }));
         }
-        "approval" | "approval-finalizing" | "approval-mcp" => {
+        "approval" | "approval-finalizing" | "approval-mcp" | "approval-two-calls" => {
             assert!(
                 snapshot
                     .background_operations
@@ -7518,6 +7556,19 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
             assert_eq!(pending_tool.request.action, action);
             assert_eq!(pending_tool.request.raw_arguments.as_str(), "{}");
             assert!(pending_tool.result.is_none());
+            if mode == "approval-two-calls" {
+                assert!(
+                    snapshot.tools.iter().any(|tool| {
+                        tool.request.tool_call_id.as_str() == "mock-tool-2"
+                            && tool.result.is_none()
+                            && operation
+                                .agent_loop_turns
+                                .iter()
+                                .any(|turn| turn.turn_id == tool.request.turn_id)
+                    }),
+                    "the recovered reply keeps its second call"
+                );
+            }
             let interaction = snapshot
                 .interactions
                 .iter()
@@ -7535,6 +7586,25 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
                 interaction.route,
                 surface::SurfaceInteractionRoute::Unassigned { .. }
             ));
+        }
+        "approval-refused" => {
+            // A saved reply whose call the runtime refuses to park, as a
+            // rule that never changes its mind would: the turn ends as
+            // failed and says why, and the conversation opens.
+            assert!(snapshot.background_operations.is_empty());
+            assert!(matches!(
+                operation.terminal.as_ref().map(|record| &record.terminal),
+                Some(surface::OperationTerminal::Failed { message, .. })
+                    if message.as_str() == TURN_THAT_CANNOT_PARK
+            ));
+            assert_eq!(task.status, surface::SurfaceTaskStatus::Failed);
+            assert!(snapshot.interactions.iter().all(|interaction| {
+                interaction.fence.operation_id != operation_id
+                    || !matches!(
+                        interaction.lifecycle,
+                        surface::SurfaceInteractionLifecycle::Requested
+                    )
+            }));
         }
         "approval-resolved" => {
             let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
@@ -7766,6 +7836,8 @@ fn cold_restart_preserves_durable_provider_completed_and_approval_outcomes() {
         "approval-reused-id",
         #[cfg(unix)]
         "approval-mcp",
+        "approval-two-calls",
+        "approval-refused",
     ] {
         for phase in ["seed", "recover"] {
             let phase = format!("{phase}-{mode}");

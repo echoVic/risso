@@ -1160,6 +1160,16 @@ pub struct ScheduleRunRequest {
     pub(crate) run_id: String,
 }
 
+/// Where the "always allow" rule chosen with an answer to an approval was
+/// kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeptApprovalRule {
+    /// In the session's allowlist.
+    ForTheSession,
+    /// In the session's allowlist, and saved to the user config.
+    InTheConfig,
+}
+
 #[derive(Debug, Clone)]
 pub enum UserAction {
     OpenToolImages {
@@ -1281,6 +1291,12 @@ pub enum UserAction {
         /// On an approval, the digest of the changed MCP tool definition
         /// whose change the card showed, which the approval confirms.
         confirmed_mcp_definition_digest: Option<String>,
+        /// The "always allow" rule the person chose with the answer, which
+        /// the TUI kept as they chose it, whatever becomes of the answer.
+        kept_rule: Option<KeptApprovalRule>,
+        /// The approval mode let the call go on, not a person, and a line
+        /// said so already.
+        by_the_mode: bool,
     },
     StopTask {
         task_id: String,

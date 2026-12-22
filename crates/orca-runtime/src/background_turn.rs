@@ -68,6 +68,41 @@ fn provider_response_first_tool_call_id(response: &ProviderResponse) -> Option<S
         })
 }
 
+/// Sessions whose turns in the background cannot park their calls, as if
+/// the runtime refused, every time, to record a call waiting for approval:
+/// for tests of what a turn does then. Keyed by session, so tests that run
+/// side by side do not meet each other's refusals.
+#[cfg(any(test, feature = "test-utils"))]
+static PARKING_REFUSED: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// From now on, the runtime refuses to park any call of the session
+/// `session_id`, as a rule that never changes its mind would.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn refuse_parking_for_test(session_id: &str) {
+    PARKING_REFUSED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(session_id.to_string());
+}
+
+/// Whether a test made the runtime refuse to park the calls of the session
+/// `session_id` ([`refuse_parking_for_test`]).
+pub(crate) fn parking_refused_for_test(session_id: &str) -> bool {
+    #[cfg(any(test, feature = "test-utils"))]
+    {
+        PARKING_REFUSED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(session_id)
+    }
+    #[cfg(not(any(test, feature = "test-utils")))]
+    {
+        let _ = session_id;
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use orca_core::approval_types::ActionKind;
