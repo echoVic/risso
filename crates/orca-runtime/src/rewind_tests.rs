@@ -1566,3 +1566,43 @@ fn esc_takes_nothing_back_when_it_cannot_be_saved() {
         saved
     );
 }
+
+/// When the rewind cannot be saved, a summary changes nothing either: the
+/// conversation and the saved file stay the same, and the error says so.
+#[cfg(unix)]
+#[test]
+fn a_summary_that_cannot_be_saved_changes_nothing() {
+    for mode in [RewindMode::SummarizeFrom, RewindMode::SummarizeUpTo] {
+        let (fixture, target) = two_turn_fixture();
+        let (mut session, config) = resumed_session(&fixture);
+        let before = format!("{:?}", session.conversation().messages);
+        let saved = std::fs::read_to_string(&fixture.transcript).expect("transcript");
+        let writable = std::fs::metadata(&fixture.transcript)
+            .expect("transcript")
+            .permissions();
+        let mut read_only = writable.clone();
+        read_only.set_readonly(true);
+        std::fs::set_permissions(&fixture.transcript, read_only).expect("read-only transcript");
+
+        let error = session
+            .rewind_to_checkpoint(&config, &target, mode, false)
+            .expect_err("the rewind cannot be saved");
+
+        std::fs::set_permissions(&fixture.transcript, writable).expect("writable transcript");
+        assert_eq!(
+            error.to_string(),
+            "the rewind could not be saved, so the conversation was not changed: Permission denied (os error 13)",
+            "{mode:?}"
+        );
+        assert_eq!(
+            format!("{:?}", session.conversation().messages),
+            before,
+            "{mode:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&fixture.transcript).expect("transcript"),
+            saved,
+            "{mode:?}"
+        );
+    }
+}

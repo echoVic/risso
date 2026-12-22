@@ -1172,11 +1172,11 @@ pub(crate) fn take_back_last_message(
 ///
 /// Order matters and mirrors the crash story in the design doc: plan, apply
 /// files, build the rewound conversation, then durably append the
-/// `session.rewind` record. A truncated conversation is put in place only
-/// once its record is saved, so a failed append leaves the conversation as
-/// the file has it; the summarize modes rewrite the conversation first. A
-/// failure to append is reported but never rolls the already-applied files
-/// back (that would need a second write).
+/// `session.rewind` record. The rewound conversation, cut or summarized, is
+/// put in place only once its record is saved, so a failed append leaves
+/// the conversation as the file has it. A failure to append is reported but
+/// never rolls the already-applied files back (that would need a second
+/// write).
 pub(crate) fn apply_rewind(
     session: &mut InteractiveSession,
     config: &RunConfig,
@@ -1389,9 +1389,9 @@ pub(crate) fn apply_rewind(
 
     let mut conversation_report: Option<ConversationRewindReport> = None;
     let mut conversation_record: Option<ConversationRewindRecord> = None;
-    // The conversation a truncate leaves, put in place once its record is
-    // saved, and whether it keeps no summary.
-    let mut truncated: Option<(Conversation, bool)> = None;
+    // The conversation the rewind leaves, put in place once its record is
+    // saved, and whether it keeps no summary state.
+    let mut rewound: Option<(Conversation, bool)> = None;
     let mut prompt: Option<String> = None;
     let mut user_ordinal = target_ordinal;
     let mut kept_messages = 0_u32;
@@ -1452,7 +1452,7 @@ pub(crate) fn apply_rewind(
                         .push(Message::pinned_system(range.summary.clone()));
                     // The summary may hold what the turn read from outside.
                     conversation.keep_external_reads_from(session.conversation());
-                    session.replace_conversation(conversation);
+                    rewound = Some((conversation, false));
                     dropped_messages = 0;
                 }
                 _ => {
@@ -1469,7 +1469,7 @@ pub(crate) fn apply_rewind(
                         .messages
                         .extend(split.after_messages.iter().cloned());
                     conversation.keep_external_reads_from(session.conversation());
-                    session.replace_conversation(conversation);
+                    rewound = Some((conversation, false));
                 }
             }
             conversation_record = Some(ConversationRewindRecord {
@@ -1494,7 +1494,7 @@ pub(crate) fn apply_rewind(
                 system_prompt,
                 &rewind_cwd(config),
             );
-            truncated = Some((conversation, cut.kept_summaries == 0));
+            rewound = Some((conversation, cut.kept_summaries == 0));
         }
         conversation_report = Some(ConversationRewindReport {
             kind: "truncate".to_string(),
@@ -1529,7 +1529,7 @@ pub(crate) fn apply_rewind(
             )
         })?;
         writer.append_session_rewind(record).map_err(|error| {
-            let message = match (&truncated, &applied_files) {
+            let message = match (&rewound, &applied_files) {
                 (Some(_), None) => format!(
                     "the rewind could not be saved, so the conversation was not changed: {error}"
                 ),
@@ -1544,7 +1544,7 @@ pub(crate) fn apply_rewind(
             };
             io::Error::new(error.kind(), message)
         })?;
-        if let Some((conversation, keeps_no_summary)) = truncated {
+        if let Some((conversation, keeps_no_summary)) = rewound {
             session.replace_conversation(conversation);
             if keeps_no_summary {
                 session.conversation_mut().clear_summary_state();
