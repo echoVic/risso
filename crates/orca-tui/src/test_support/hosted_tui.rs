@@ -300,11 +300,25 @@ impl HeldRequest {
     /// Answers with a call of tool `name` with `arguments`, having read
     /// `prompt_tokens` tokens.
     pub(crate) fn call(self, name: &str, arguments: serde_json::Value, prompt_tokens: u64) {
+        self.calls(&[(name, arguments)], prompt_tokens);
+    }
+
+    /// Answers with the calls `calls`, as (tool, arguments), in one reply,
+    /// with the ids `call-1`, `call-2` and so on, having read
+    /// `prompt_tokens` tokens.
+    pub(crate) fn calls(self, calls: &[(&str, serde_json::Value)], prompt_tokens: u64) {
+        let calls = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (name, arguments))| {
+                serde_json::json!({
+                    "index": index, "id": format!("call-{}", index + 1), "type": "function",
+                    "function": {"name": name, "arguments": arguments.to_string()}
+                })
+            })
+            .collect::<Vec<_>>();
         self.answer(
-            serde_json::json!({"tool_calls": [{
-                "index": 0, "id": "call-1", "type": "function",
-                "function": {"name": name, "arguments": arguments.to_string()}
-            }]}),
+            serde_json::json!({"tool_calls": calls}),
             "tool_calls",
             prompt_tokens,
         );
@@ -429,6 +443,11 @@ impl Tui {
             events,
             runtime: Some(runtime),
         }
+    }
+
+    /// The config `orca` started with.
+    pub(crate) fn run_config(&self) -> &RunConfig {
+        &self.config
     }
 
     pub(crate) fn control(&self) -> TuiSurfaceTaskControl {

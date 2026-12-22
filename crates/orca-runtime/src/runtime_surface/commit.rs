@@ -9195,8 +9195,9 @@ fn provider_background_suspend_authorized(
             super::InteractionUnavailableDisposition::AwaitCapableAttachment { .. }
         )
         && interaction_scope == background_fence
-        && tool_requests.len() == 1
-        && tool_requests[0] == tool
+        // A reply may hold several calls: the request names the first, and
+        // the others meet the usual gate when the turn goes on.
+        && tool_requests.first() == Some(&tool)
         && stop_scope == background_fence
         && stop_fence == &background_fence.operation_fence
         && suspended_scope == background_fence

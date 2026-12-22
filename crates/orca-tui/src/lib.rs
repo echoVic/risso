@@ -11,6 +11,8 @@ mod approval_dialog_actions;
 mod approval_mode_actions;
 mod attachment_routing;
 mod background_approval_actions;
+#[cfg(all(test, unix))]
+mod background_reply_tests;
 mod background_tasks;
 #[allow(
     dead_code,

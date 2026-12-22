@@ -796,6 +796,29 @@ fn task_stop_fence(task: &orca_runtime::surface::SurfaceTask) -> SurfaceTaskFenc
     }
 }
 
+/// The call a turn in the background waits on, when its card is open.
+fn parked_call(
+    snapshot: &orca_runtime::surface::SurfaceSnapshot,
+    task: &orca_runtime::surface::SurfaceTask,
+) -> Option<String> {
+    if task.status != orca_runtime::surface::SurfaceTaskStatus::ApprovalRequired {
+        return None;
+    }
+    snapshot.interactions.iter().find_map(|interaction| {
+        match (&interaction.lifecycle, &interaction.request) {
+            (
+                orca_runtime::surface::SurfaceInteractionLifecycle::Requested,
+                orca_runtime::surface::SurfaceInteractionRequest::BackgroundApproval {
+                    task: fence,
+                    tool,
+                    ..
+                },
+            ) if fence.task_id == task.task_id => Some(tool.tool_call_id.as_str().to_string()),
+            _ => None,
+        }
+    })
+}
+
 fn attach_for_task_stop(
     surface: &RuntimeSurfaceHandle,
 ) -> Result<orca_runtime::surface::FreshSurfaceAttachment, String> {
@@ -853,6 +876,25 @@ pub(crate) fn stop_task(
         return Err(TaskStopError::ConversationRefused(
             "the conversation is unavailable".to_owned(),
         ));
+    }
+    if task.task_type == orca_runtime::surface::SurfaceTaskType::MainSession
+        && let Some(call_id) = parked_call(&attachment.baseline.snapshot, task)
+    {
+        // A turn that waits on a card runs nothing the stop could end: it
+        // ends as when the person denies the call.
+        detach(&surface, &attachment.client);
+        let (answer, projection) =
+            resolve_background_approval(thread, &call_id, false, None, controller, event_tx)?;
+        return match answer {
+            BackgroundApprovalAnswer::Answered(_) => {
+                Ok((projection, TaskStopDisposition::Stopping))
+            }
+            BackgroundApprovalAnswer::AlreadyAnswered => Err(
+                "its waiting call was answered meanwhile; stop it again if it still runs"
+                    .to_string()
+                    .into(),
+            ),
+        };
     }
     if task.task_type == orca_runtime::surface::SurfaceTaskType::MainSession {
         let mut activation =
