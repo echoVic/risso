@@ -1216,10 +1216,8 @@ impl ThreadActor {
             .map_err(|error| RuntimeHostError::ThreadStartFailed {
                 message: format!("failed to persist the failed typed provider outcome: {error}"),
             })?;
-        *pending = self.prepare_typed_provider_completion(
-            pending.typed.clone(),
-            pending.shutdown_reason.clone(),
-        )?;
+        *pending =
+            self.prepare_typed_provider_completion(pending.typed.clone(), pending.shutdown_reason)?;
         self.settle_typed_provider_completion(pending)
     }
 

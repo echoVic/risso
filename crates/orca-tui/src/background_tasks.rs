@@ -164,6 +164,7 @@ fn foreground_task_for_tui(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn submit_background_approval_response_for_tui(
     actions: Option<&TuiSurfaceActions>,
     approval_id: &str,
