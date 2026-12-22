@@ -405,6 +405,19 @@ until the session ends, and Risso says once that it was not saved. A tool that a
 entry. `risso mcp list` and `risso mcp get` do not connect to servers, so they
 check nothing.
 
+### Known gaps
+
+- A new tool on a server Risso already knows is trusted the first time Risso
+  sees it, as the server's first tools were. Risso does not ask about it.
+- Definitions are kept by server name, not by URL or command. If you point a
+  server name at another URL or command, its tools are compared with the ones
+  the old server offered. If you rename a server, its tools are new to Risso
+  and are trusted without asking.
+- Risso takes the lock on `mcp-tool-definitions.json` while it holds its own
+  lock on its MCP servers. This cannot deadlock. But if another Risso process
+  stalls while it holds the file's lock, MCP tool lists and calls in this one
+  wait until it lets go.
+
 ## Operate safely
 
 1. Start with a read-only capability set.
