@@ -28479,6 +28479,10 @@ fn surface_history_shows_external_text_without_the_marker_the_model_reads() {
             "<task-notification>Child agent a finished:\n{}</task-notification>",
             orca_core::external_content::mark_repeatably(&source, "the report")
         )),
+        Message::user(format!(
+            "use @memo\n\n<mcp_resource server=\"docs\" uri=\"memo://one\">\n{}\n</mcp_resource>",
+            orca_core::external_content::mark(&source, "the memo")
+        )),
     ])
     .expect("history");
 
@@ -28487,13 +28491,20 @@ fn surface_history_shows_external_text_without_the_marker_the_model_reads() {
         surface::SurfaceHistoryMessage::System {
             content: notice, ..
         },
+        surface::SurfaceHistoryMessage::User {
+            content: prompt, ..
+        },
     ] = history.as_slice()
     else {
-        panic!("a tool message and a notice: {history:?}");
+        panic!("a tool message, a notice and a prompt: {history:?}");
     };
     assert_eq!(content.as_str(), "ERROR: server said no");
     assert_eq!(
         notice.as_str(),
         "<task-notification>Child agent a finished:\nthe report</task-notification>"
+    );
+    assert_eq!(
+        prompt.as_str(),
+        "use @memo\n\n<mcp_resource server=\"docs\" uri=\"memo://one\">\nthe memo\n</mcp_resource>"
     );
 }

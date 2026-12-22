@@ -534,6 +534,11 @@ impl<'a> ThreadTurnContext<'a> {
             } else {
                 parts.conversation.continue_turn_external_reads();
             }
+            // What the prompt brings in from outside, such as an MCP
+            // resource a person mentioned, is read by this turn.
+            for source in orca_core::external_content::marked_sources(&prompt) {
+                parts.conversation.note_external_read(&source);
+            }
             if let Some(note) =
                 agent_common::plan_mode_switch_note(parts.conversation, config.approval_mode)
             {

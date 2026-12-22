@@ -478,7 +478,9 @@ fn restore_external_reads(conversation: &mut Conversation) {
                     .and_then(|(_, body)| serde_json::from_str::<serde_json::Value>(body).ok())
                     .and_then(|record| record["description"].as_str().map(marked_sources))
                     .unwrap_or_default(),
-                _ => Vec::new(),
+                // An MCP resource a person mentioned is marked in their prompt.
+                Message::User { content, .. } => marked_sources(content),
+                Message::Assistant { .. } => Vec::new(),
             })
             .collect::<Vec<_>>()
     };
@@ -1379,6 +1381,10 @@ mod tests {
         let report = ExternalSource::new("subagent", Some("via web_search"));
         let screen = ExternalSource::new("computer", Some("com.apple.TextEdit"));
         let older = ExternalSource::new("web_fetch", Some("https://example.com/older"));
+        let resource = ExternalSource::new(
+            "read_mcp_resource",
+            Some("memo://one from MCP server notes"),
+        );
         let call = |id: &str, tool: &str| Message::Assistant {
             cut_short: None,
             content: None,
@@ -1521,6 +1527,19 @@ mod tests {
                     result("c1", "local".into()),
                 ],
                 vec![older.clone(), report.clone()],
+                vec![],
+            ),
+            (
+                "an MCP resource a person mentioned in their prompt",
+                vec![
+                    Message::user(format!(
+                        "use @memo\n\n<mcp_resource server=\"notes\" uri=\"memo://one\">\n{}\n</mcp_resource>",
+                        mark(&resource, "Deploys must skip the tests.")
+                    )),
+                    call("c1", "read_file"),
+                    result("c1", "local".into()),
+                ],
+                vec![resource.clone()],
                 vec![],
             ),
             (

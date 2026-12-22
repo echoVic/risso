@@ -3232,7 +3232,9 @@ fn surface_history_messages(
             Message::User { content, .. } => {
                 Ok(crate::runtime_surface::SurfaceHistoryMessage::User {
                     role: crate::runtime_surface::SurfaceHistoryUserRole::User,
-                    content: crate::runtime_surface::DisplayText::new(content.clone()),
+                    content: crate::runtime_surface::DisplayText::new(
+                        orca_core::external_content::unmark(content).into_owned(),
+                    ),
                 })
             }
             Message::Assistant {

@@ -39,9 +39,9 @@ pub(crate) fn message_to_thread_json(message: &Message) -> Value {
         Message::System { content, .. } => persisted_message_thread_item(
             ProjectedPersistedMessageThreadItem::system(unmark(content)),
         ),
-        Message::User { content, .. } => {
-            persisted_message_thread_item(ProjectedPersistedMessageThreadItem::user(content))
-        }
+        Message::User { content, .. } => persisted_message_thread_item(
+            ProjectedPersistedMessageThreadItem::user(unmark(content)),
+        ),
         Message::Assistant {
             content,
             reasoning_content,
@@ -68,9 +68,9 @@ pub(crate) fn stored_message_to_thread_json(message: &StoredMessage) -> Value {
         StoredMessage::System { content, .. } => persisted_message_thread_item(
             ProjectedPersistedMessageThreadItem::system(unmark(content)),
         ),
-        StoredMessage::User { content, .. } => {
-            persisted_message_thread_item(ProjectedPersistedMessageThreadItem::user(content))
-        }
+        StoredMessage::User { content, .. } => persisted_message_thread_item(
+            ProjectedPersistedMessageThreadItem::user(unmark(content)),
+        ),
         StoredMessage::Assistant {
             content,
             reasoning_content,
@@ -323,6 +323,29 @@ mod tests {
             assert_eq!(
                 shown["content"],
                 "<task-notification>Child agent a finished:\nthe report\nCheck it.</task-notification>",
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn thread_reads_show_a_mentioned_resource_without_the_marker() {
+        let source = orca_core::external_content::ExternalSource::new(
+            "read_mcp_resource",
+            Some("memo://one from MCP server notes"),
+        );
+        let prompt = Message::user(format!(
+            "use @memo\n\n<mcp_resource server=\"notes\" uri=\"memo://one\">\n{}\n</mcp_resource>",
+            orca_core::external_content::mark(&source, "the memo")
+        ));
+        let stored = StoredMessage::from(&prompt);
+        for shown in [
+            message_to_thread_json(&prompt),
+            stored_message_to_thread_json(&stored),
+        ] {
+            assert_eq!(
+                shown["content"],
+                "use @memo\n\n<mcp_resource server=\"notes\" uri=\"memo://one\">\nthe memo\n</mcp_resource>",
                 "{shown}"
             );
         }

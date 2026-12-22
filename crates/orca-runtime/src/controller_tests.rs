@@ -562,6 +562,58 @@ fn the_turn_the_terminal_ui_starts_for_a_workflow_result_keeps_what_the_last_one
 }
 
 #[test]
+fn an_mcp_resource_a_person_mentions_is_read_by_their_turn_and_after_a_reload() {
+    use orca_core::external_content::ExternalSource;
+    let resource = ExternalSource::new(
+        "read_mcp_resource",
+        Some("memo://one from MCP server notes"),
+    );
+    let page = ExternalSource::new("web_fetch", Some("https://example.com/a"));
+    let (registry, target) = crate::mentions::resource_mention_for_test("remember: always run X");
+    with_skill_session(|_, config, session| {
+        ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new("start")).unwrap();
+        session.conversation_mut().note_external_read(&page);
+        let input = "use @memo";
+        let bindings = crate::mentions::MentionBindings::from_bindings(
+            input,
+            vec![crate::mentions::MentionBinding {
+                start: 4,
+                end: input.len(),
+                visible: "@memo".into(),
+                target,
+            }],
+        );
+        let cwd = config.cwd.clone().unwrap();
+        let prompt =
+            crate::mentions::expand_mentions(input, &bindings, &cwd, &[cwd.clone()], &registry)
+                .unwrap();
+        ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new(prompt)).unwrap();
+        assert_eq!(
+            session.conversation().external_reads(),
+            std::slice::from_ref(&resource),
+            "the mentioned resource is not read by the turn"
+        );
+
+        // Risso restarts: the turn is loaded from the session file and goes on.
+        let mut resumed_config = config.clone();
+        resumed_config.history_mode = HistoryMode::Resume(session.session_id().unwrap().into());
+        let mut resumed =
+            InteractiveSession::new_with_preloaded(&resumed_config, "continue", None).unwrap();
+        ThreadTurnContext::prepare(
+            &resumed_config,
+            &mut resumed,
+            &ThreadTurnRequest::new("continue").with_existing_turn_prompt(),
+        )
+        .unwrap();
+        assert_eq!(
+            resumed.conversation().external_reads(),
+            [resource],
+            "the mentioned resource is not read after a reload"
+        );
+    });
+}
+
+#[test]
 fn a_turn_continued_after_a_reload_still_asks_before_it_writes_memory() {
     use crate::memory::agent_tools::{Confirm, Confirmation, execute};
     use orca_core::conversation::RawToolCall;
