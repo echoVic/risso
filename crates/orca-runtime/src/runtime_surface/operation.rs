@@ -872,12 +872,18 @@ impl OperationRecord {
     /// The record as v0.6.5 reads it, for the digest of its batch.
     pub(super) fn for_v1_event(&self) -> std::borrow::Cow<'_, Self> {
         if !self.intent.initial_replayability.has_typed_record()
-            && !self.generations.iter().any(GenerationRecord::has_typed_record)
+            && !self
+                .generations
+                .iter()
+                .any(GenerationRecord::has_typed_record)
         {
             return std::borrow::Cow::Borrowed(self);
         }
         let mut operation = self.clone();
-        operation.intent.initial_replayability.leave_out_typed_record();
+        operation
+            .intent
+            .initial_replayability
+            .leave_out_typed_record();
         for generation in &mut operation.generations {
             generation.leave_out_typed_record();
         }

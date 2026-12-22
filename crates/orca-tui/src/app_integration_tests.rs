@@ -11257,14 +11257,29 @@ fn write_conversations_for_an_earlier_version() {
         ("attachment".into(), Box::new(earlier::attachment)),
         ("mcp-prompt".into(), Box::new(earlier::mcp_prompt)),
         ("queued-mention".into(), Box::new(earlier::queued_mention)),
-        ("queued-mcp-prompt".into(), Box::new(earlier::queued_mcp_prompt)),
+        (
+            "queued-mcp-prompt".into(),
+            Box::new(earlier::queued_mcp_prompt),
+        ),
         ("marked-results".into(), Box::new(earlier::marked_results)),
         ("workflow-notice".into(), Box::new(earlier::workflow_notice)),
         ("recurring-run".into(), Box::new(earlier::recurring_run)),
-        ("parked-changed-tool".into(), Box::new(earlier::parked_changed_tool)),
-        ("parked-unchanged-tool".into(), Box::new(earlier::parked_unchanged_tool)),
-        ("asked-changed-tool".into(), Box::new(earlier::asked_changed_tool)),
-        ("allowed-changed-tool".into(), Box::new(earlier::allowed_changed_tool)),
+        (
+            "parked-changed-tool".into(),
+            Box::new(earlier::parked_changed_tool),
+        ),
+        (
+            "parked-unchanged-tool".into(),
+            Box::new(earlier::parked_unchanged_tool),
+        ),
+        (
+            "asked-changed-tool".into(),
+            Box::new(earlier::asked_changed_tool),
+        ),
+        (
+            "allowed-changed-tool".into(),
+            Box::new(earlier::allowed_changed_tool),
+        ),
         ("esc".into(), Box::new(earlier::esc)),
     ];
     for mode in orca_core::rewind::RewindMode::ALL {
@@ -11321,7 +11336,11 @@ mod earlier {
     use crate::test_support::hosted_tui::{Tui, config, connected, mcp_server, tools_mcp_server};
     use std::path::Path;
 
-    fn start(home: &Path, ws: &Path, servers: Vec<orca_core::mcp_types::McpServerConfig>) -> RunConfig {
+    fn start(
+        home: &Path,
+        ws: &Path,
+        servers: Vec<orca_core::mcp_types::McpServerConfig>,
+    ) -> RunConfig {
         let mut config = config(home, servers);
         config.cwd = Some(ws.to_path_buf());
         config
@@ -11450,7 +11469,11 @@ mod earlier {
         let mut config = start(
             home,
             ws,
-            vec![tools_mcp_server("docs", &fixture, &echo_tool("Echo the text."))],
+            vec![tools_mcp_server(
+                "docs",
+                &fixture,
+                &echo_tool("Echo the text."),
+            )],
         );
         config.approval_mode = ApprovalMode::FullAuto;
         let model = crate::test_support::hosted_tui::HeldModel::serve(&mut config);
@@ -11497,7 +11520,9 @@ mod earlier {
         tui.until("the workflow to report", |state| {
             !state.pending_workflow_notifications.is_empty()
         });
-        tui.until("the turn to be idle", |state| state.status == AppStatus::Idle);
+        tui.until("the turn to be idle", |state| {
+            state.status == AppStatus::Idle
+        });
         let action_tx = tui.state.event_tx.clone();
         crate::workflow_notifications::submit_pending_workflow_notification(
             &mut tui.state,
@@ -11684,7 +11709,10 @@ mod earlier {
             serde_json::json!({"path": "second.txt", "content": "The second file.\n"})
         ));
         ended(&mut tui);
-        assert!(ws.join("second.txt").exists(), "the second turn wrote no file");
+        assert!(
+            ws.join("second.txt").exists(),
+            "the second turn wrote no file"
+        );
         tui
     }
 

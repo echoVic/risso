@@ -1914,11 +1914,7 @@ fn supplied_goal_input(
     images: &[ImageInput],
 ) -> io::Result<GoalRunInput> {
     Ok(GoalRunInput::Supplied {
-        request: SurfaceInputRequest::prompt(
-            prompt,
-            typed,
-            images.iter().map(surface_image_block),
-        ),
+        request: SurfaceInputRequest::prompt(prompt, typed, images.iter().map(surface_image_block)),
     })
 }
 

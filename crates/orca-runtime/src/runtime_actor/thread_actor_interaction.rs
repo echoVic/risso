@@ -4252,50 +4252,58 @@ impl ThreadActor {
         // that turn read.
         let request = cold_recovery_continuation_request(notification, headless)
             .with_started_by_person(false)
-        .with_turn_id(turn_id)
-        .with_generation_handlers(move |_, cancel| {
-            HostedGenerationHandlers::default()
-                .with_provider_response_ingress(Arc::new(RuntimeSurfaceProviderResponseIngress {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                }))
-                .with_workflow_lifecycle_ingress(Arc::new(RuntimeSurfaceWorkflowLifecycleIngress {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                }))
-                .with_acp_read_text_file_handler(Arc::new(RuntimeSurfaceReadTextFileHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                }))
-                .with_acp_write_text_file_handler(Arc::new(RuntimeSurfaceWriteTextFileHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                }))
-                .with_acp_terminal_create_handler(Arc::new(RuntimeSurfaceTerminalCreateHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                }))
-                .with_approval_handler(Arc::new(RuntimeSurfaceApprovalHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                    cancel: cancel.clone(),
-                }))
-                .with_permission_handler(Arc::new(RuntimeSurfacePermissionHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                    cancel: cancel.clone(),
-                }))
-                .with_user_input_handler(Arc::new(RuntimeSurfaceUserInputHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                    cancel: cancel.clone(),
-                }))
-                .with_mcp_elicitation_handler(Arc::new(RuntimeSurfaceMcpElicitationHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                    cancel,
-                }))
-        });
+            .with_turn_id(turn_id)
+            .with_generation_handlers(move |_, cancel| {
+                HostedGenerationHandlers::default()
+                    .with_provider_response_ingress(Arc::new(
+                        RuntimeSurfaceProviderResponseIngress {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_workflow_lifecycle_ingress(Arc::new(
+                        RuntimeSurfaceWorkflowLifecycleIngress {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_acp_read_text_file_handler(Arc::new(RuntimeSurfaceReadTextFileHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                    }))
+                    .with_acp_write_text_file_handler(Arc::new(
+                        RuntimeSurfaceWriteTextFileHandler {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_acp_terminal_create_handler(Arc::new(
+                        RuntimeSurfaceTerminalCreateHandler {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_approval_handler(Arc::new(RuntimeSurfaceApprovalHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel: cancel.clone(),
+                    }))
+                    .with_permission_handler(Arc::new(RuntimeSurfacePermissionHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel: cancel.clone(),
+                    }))
+                    .with_user_input_handler(Arc::new(RuntimeSurfaceUserInputHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel: cancel.clone(),
+                    }))
+                    .with_mcp_elicitation_handler(Arc::new(RuntimeSurfaceMcpElicitationHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel,
+                    }))
+            });
         let (start_tx, start_rx) = mpsc::sync_channel(1);
         self.handle_idle_command(ThreadCommand::StartTurn {
             request: Box::new(request),

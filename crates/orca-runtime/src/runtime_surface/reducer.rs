@@ -9602,8 +9602,8 @@ pub(crate) mod tests {
     use crate::runtime_surface::operation::{
         BusyDisposition, InterruptSettlement, LegacyVisibility, ManualCompactionReason,
         OperationIntent, OperationOrigin, OperationSettingsPreparationReceipt, ReservationLease,
-        SurfaceApprovalMode, SurfaceNetworkPermissions, SurfacePermissionRuleSet,
-        SurfaceInput, SurfaceInputBlock, SurfaceInputRequest, SurfaceReasoningEffort,
+        SurfaceApprovalMode, SurfaceInput, SurfaceInputBlock, SurfaceInputRequest,
+        SurfaceNetworkPermissions, SurfacePermissionRuleSet, SurfaceReasoningEffort,
         SurfaceRuntimeSettings,
     };
     use crate::runtime_surface::projection::{
@@ -10671,9 +10671,14 @@ pub(crate) mod tests {
                 generation: generation.clone(),
             },
         ];
-        for (name, patch) in ["Requested", "Admitted", "InputBindingsResolved", "GenerationReserved"]
-            .into_iter()
-            .zip(events)
+        for (name, patch) in [
+            "Requested",
+            "Admitted",
+            "InputBindingsResolved",
+            "GenerationReserved",
+        ]
+        .into_iter()
+        .zip(events)
         {
             let read = match &patch {
                 OperationPatch::Requested { operation } => OperationPatch::Requested {
@@ -10760,7 +10765,10 @@ pub(crate) mod tests {
             };
             event
         };
-        let change = Some(("digest-of-the-change", "Changed since 2026-12-21: description."));
+        let change = Some((
+            "digest-of-the-change",
+            "Changed since 2026-12-21: description.",
+        ));
         assert_eq!(
             canonical_batch_digest(&batch(card(change, false))),
             canonical_batch_digest(&batch(as_v065_reads.clone())),
@@ -10774,7 +10782,10 @@ pub(crate) mod tests {
         let catalog = |change: Option<(&str, &str)>| {
             let mut snapshot = reducer_snapshot().mcp_catalog;
             snapshot.tools = vec![crate::runtime_surface::SurfaceMcpTool {
-                id: crate::runtime_surface::SurfaceCatalogEntryId::try_new("mcp-tool:mcp__docs__echo").unwrap(),
+                id: crate::runtime_surface::SurfaceCatalogEntryId::try_new(
+                    "mcp-tool:mcp__docs__echo",
+                )
+                .unwrap(),
                 server: NonEmptyText::try_new("docs").unwrap(),
                 name: NonEmptyText::try_new("echo").unwrap(),
                 schema_name: NonEmptyText::try_new("mcp__docs__echo").unwrap(),
@@ -10785,8 +10796,7 @@ pub(crate) mod tests {
                 },
                 read_only: true,
                 definition_change: change.map(|(_, note)| DisplayText::new(note)),
-                definition_digest: change
-                    .map(|(digest, _)| NonEmptyText::try_new(digest).unwrap()),
+                definition_digest: change.map(|(digest, _)| NonEmptyText::try_new(digest).unwrap()),
             }];
             envelope(SurfaceEvent::McpCatalog(McpCatalogPatch::Reconciled {
                 previous_revision: snapshot.revision,
