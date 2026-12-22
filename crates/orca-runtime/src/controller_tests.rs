@@ -584,9 +584,14 @@ fn an_mcp_resource_a_person_mentions_is_read_by_their_turn_and_after_a_reload() 
             }],
         );
         let cwd = config.cwd.clone().unwrap();
-        let prompt =
-            crate::mentions::expand_mentions(input, &bindings, &cwd, &[cwd.clone()], &registry)
-                .unwrap();
+        let prompt = crate::mentions::expand_mentions(
+            input,
+            &bindings,
+            &cwd,
+            std::slice::from_ref(&cwd),
+            &registry,
+        )
+        .unwrap();
         ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new(prompt)).unwrap();
         assert_eq!(
             session.conversation().external_reads(),
