@@ -900,7 +900,7 @@ fn a_resource_in_a_steer_is_read_by_the_turn_live_and_after_a_reload() {
     with_skill_session(|_, config, session| {
         ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new("summarize")).unwrap();
         let handle = ThreadSteerHandle::default();
-        assert!(handle.push(&format!(
+        assert!(handle.push(format!(
             "and see @memo\n\n<mcp_resource server=\"notes\" uri=\"memo://one\">\n{}\n</mcp_resource>",
             mark(&resource, "Memo.")
         )));
