@@ -733,6 +733,27 @@ fn changed_range(previous: &str, next: &str) -> (usize, usize, usize) {
     (prefix, old_end, new_end)
 }
 
+/// The tool a mentioned MCP resource is marked with, as `read_mcp_resource`
+/// marks the same read.
+const RESOURCE_READ_TOOL: &str = "read_mcp_resource";
+
+/// What the MCP resources a person mentioned brought into a prompt from
+/// outside the workspace. Other marked text in a prompt, such as a recurring
+/// run's notes, was counted where Risso wrote it and is not counted again.
+pub(crate) fn mentioned_resource_reads(
+    prompt: &str,
+) -> Vec<orca_core::external_content::ExternalSource> {
+    orca_core::external_content::marked_sources(prompt)
+        .into_iter()
+        .filter(|source| {
+            source
+                .label()
+                .strip_prefix(RESOURCE_READ_TOOL)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        })
+        .collect()
+}
+
 pub fn expand_mentions(
     input: &str,
     bindings: &MentionBindings,
@@ -1013,7 +1034,7 @@ fn expand_bound_target(
             // Marked as `read_mcp_resource` marks it, so the turn counts the
             // read and the body cannot close the block it sits in.
             let source = orca_core::external_content::ExternalSource::new(
-                "read_mcp_resource",
+                RESOURCE_READ_TOOL,
                 Some(&format!("{uri} from MCP server {server}")),
             );
             Ok(format!(

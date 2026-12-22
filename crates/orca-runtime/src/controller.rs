@@ -537,9 +537,8 @@ impl<'a> ThreadTurnContext<'a> {
                     parts.conversation.continue_turn_external_reads();
                     UserOrigin::Risso
                 };
-            // What the prompt brings in from outside, such as an MCP
-            // resource a person mentioned, is read by this turn.
-            for source in orca_core::external_content::marked_sources(&prompt) {
+            // An MCP resource a person mentioned is read by this turn.
+            for source in crate::mentions::mentioned_resource_reads(&prompt) {
                 parts.conversation.note_external_read(&source);
             }
             if let Some(note) =

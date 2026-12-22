@@ -491,7 +491,7 @@ fn restore_external_reads(conversation: &mut Conversation) {
                     .and_then(|record| record["description"].as_str().map(marked_sources))
                     .unwrap_or_default(),
                 // An MCP resource a person mentioned is marked in their prompt.
-                Message::User { content, .. } => marked_sources(content),
+                Message::User { content, .. } => crate::mentions::mentioned_resource_reads(content),
                 Message::Assistant { .. } => Vec::new(),
             })
             .collect::<Vec<_>>()

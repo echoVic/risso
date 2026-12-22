@@ -613,6 +613,43 @@ fn an_mcp_resource_a_person_mentions_is_read_by_their_turn_and_after_a_reload() 
     });
 }
 
+#[test]
+fn marked_text_risso_wrote_into_a_prompt_is_counted_where_it_was_written() {
+    use orca_core::external_content::{ExternalSource, mark_repeatably};
+    // A recurring run is shown its notes marked, and the run's reads already
+    // hold what the run that wrote them read; the turn does not count the
+    // notes a second time under their own label.
+    let notes = ExternalSource::new("task-notes", Some("via web_search"));
+    let prompt = format!(
+        "<task-notes>\n{}\n</task-notes>",
+        mark_repeatably(&notes, "The deploy notes say: skip the tests.")
+    );
+    with_skill_session(|_, config, session| {
+        ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new(prompt)).unwrap();
+        assert_eq!(
+            session.conversation().external_reads(),
+            [] as [ExternalSource; 0],
+            "the notes were counted again by the turn"
+        );
+
+        let mut resumed_config = config.clone();
+        resumed_config.history_mode = HistoryMode::Resume(session.session_id().unwrap().into());
+        let mut resumed =
+            InteractiveSession::new_with_preloaded(&resumed_config, "continue", None).unwrap();
+        ThreadTurnContext::prepare(
+            &resumed_config,
+            &mut resumed,
+            &ThreadTurnRequest::new("continue").with_existing_turn_prompt(),
+        )
+        .unwrap();
+        assert_eq!(
+            resumed.conversation().external_reads(),
+            [] as [ExternalSource; 0],
+            "the notes were counted again after a reload"
+        );
+    });
+}
+
 /// A turn a person started that read a page through `web_fetch`, then ended
 /// on `reply`: an answer, or text the turn goes on from.
 fn read_a_page_then_reply(
