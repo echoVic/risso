@@ -539,9 +539,9 @@ impl<'a> ThreadTurnContext<'a> {
                     UserOrigin::Risso
                 };
             // An MCP resource a person mentioned is read by this turn.
-            for source in crate::mentions::mentioned_resource_reads(&prompt) {
-                parts.conversation.note_external_read(&source);
-            }
+            parts
+                .conversation
+                .note_external_reads(&crate::mentions::mentioned_resource_reads(&prompt));
             if let Some(note) =
                 agent_common::plan_mode_switch_note(parts.conversation, config.approval_mode)
             {

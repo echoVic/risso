@@ -451,11 +451,13 @@ impl ThreadActor {
             if let Some(read) = notes_read.as_deref() {
                 registry.record_external_read(&agent.id, read)?;
             }
+            let (prompt, typed) = run_prompt(&run, &notes, notes_read.as_deref(), &Local);
             let launch = AgentLaunchRequest {
                 agent_id: agent.id.clone(),
                 task_registry: registry.clone(),
                 description,
-                prompt: run_prompt(&run, &notes, notes_read.as_deref(), &Local),
+                prompt,
+                typed: Some(typed),
                 model: None,
                 reasoning_effort: None,
                 subagent_type: SubagentType::General,

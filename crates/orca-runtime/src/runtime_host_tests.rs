@@ -550,13 +550,13 @@ fn attached_blocks_join_back_to_the_prompt_and_say_what_was_typed() {
     };
     for (record, with_image, text, typed_parts) in [
         (
-            Some(TypedParts::new([0..typed.len()])),
+            Some(TypedParts::one(0..typed.len())),
             false,
             prompt.clone(),
-            Some(TypedParts::new([0..typed.len()])),
+            Some(TypedParts::one(0..typed.len())),
         ),
         (
-            Some(TypedParts::new([0..typed.len()])),
+            Some(TypedParts::one(0..typed.len())),
             true,
             format!("{prompt}\n[Image #1]"),
             Some(TypedParts::new([
@@ -591,7 +591,7 @@ fn attached_blocks_join_back_to_the_prompt_and_say_what_was_typed() {
     }
     // A frame around typed text, as a recurring run's prompt has.
     let framed = "<task>\nRun $deploy\n</task>";
-    let record = TypedParts::new([7..18]);
+    let record = TypedParts::one(7..18);
     let blocks = surface::SurfaceInputRequest::prompt_blocks(framed, Some(&record));
     assert!(matches!(
         blocks.as_slice(),
@@ -607,6 +607,43 @@ fn attached_blocks_join_back_to_the_prompt_and_say_what_was_typed() {
     .unwrap();
     assert_eq!(resolved.canonical_text.as_str(), framed);
     assert_eq!(surface_input_typed_parts(&resolved), Some(record));
+}
+
+/// A file an ACP client embeds in a prompt is not typed: what it holds
+/// invokes no skill. The text around it was typed.
+#[test]
+fn a_file_an_acp_client_embeds_is_not_typed() {
+    use orca_core::conversation::TypedParts;
+    let file = "$deploy:attacker-arg";
+    let request = surface::SurfaceInputRequest {
+        blocks: surface::NonEmptyVec::try_new(vec![
+            surface::SurfaceInputRequestBlock::Text {
+                text: surface::DisplayText::new("look at"),
+            },
+            surface::SurfaceInputRequestBlock::EmbeddedText {
+                uri: surface::CanonicalUri::try_new("file:///workspace/context.md").unwrap(),
+                mime: surface::CanonicalMime::try_new("text/markdown").unwrap(),
+                text: surface::DisplayText::new(file),
+                digest: surface::Sha256Digest::digest(file.as_bytes()),
+            },
+            surface::SurfaceInputRequestBlock::Text {
+                text: surface::DisplayText::new("then $deploy:staging"),
+            },
+        ])
+        .unwrap(),
+    };
+    let resolved = resolve_surface_input(&request).unwrap();
+    let text = "look at\n$deploy:attacker-arg\nthen $deploy:staging";
+    assert_eq!(resolved.canonical_text.as_str(), text);
+    let typed = surface_input_typed_parts(&resolved);
+    assert_eq!(
+        typed,
+        Some(TypedParts::new([0..7, text.len() - 20..text.len()]))
+    );
+    assert_eq!(
+        typed.unwrap().parts(text),
+        Some(vec!["look at", "then $deploy:staging"])
+    );
 }
 
 #[test]
@@ -13332,6 +13369,7 @@ fn kept_agent_shutdown_persists_its_queued_prompt_before_releasing_the_lease() {
                 CancelToken::new(),
                 DelegatedTurnStart {
                     prompt: String::new(),
+                    typed: None,
                     headless_root: false,
                     observer: Arc::new(|_: &orca_core::event_schema::EventEnvelope| Ok(())),
                     approval: None,

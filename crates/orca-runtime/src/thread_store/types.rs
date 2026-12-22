@@ -1371,7 +1371,7 @@ mod tests {
             Message::User { typed, .. } => typed,
             other => panic!("a user message: {other:?}"),
         };
-        let typed = TypedParts::new([0..5]);
+        let typed = TypedParts::one(0..5);
         let message = Message::user("hello\n\n<file>".into()).with_typed_parts(Some(typed.clone()));
         let saved = serde_json::to_value(StoredMessage::from(&message)).unwrap();
         assert_eq!(saved["typed"], serde_json::json!([[0, 5]]));

@@ -154,8 +154,11 @@ order: `/mcp__github__review_pr 123 main`. The last argument takes the rest
 of the text, and a missing required argument shows the usage instead of
 running anything. Risso asks the server for the prompt (`prompts/get`) and
 sends what it returns as your message: its text parts joined by blank lines,
-the text of any embedded resource, and its images as attachments. When the
-server reports an error, the conversation says so and nothing is sent.
+the text of any embedded resource, and its images as attachments. The text
+is not marked as data, since you chose to run it, but a `$id` in it invokes
+no skill, nor does one in the arguments you gave, which come back inside the
+server's text. When the server reports an error, the conversation says so
+and nothing is sent.
 `Esc` cancels a prompt the server has not answered yet: what it returns is
 dropped, though its request runs to its end on the server. A prompt can run
 before your first message: what it returns is that message, and starts the

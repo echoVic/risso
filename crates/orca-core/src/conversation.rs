@@ -306,6 +306,11 @@ impl TypedParts {
         Self(parts)
     }
 
+    /// One part, at `range`.
+    pub fn one(range: std::ops::Range<usize>) -> Self {
+        Self::new(std::iter::once(range))
+    }
+
     /// Nothing in the message was typed.
     pub fn none() -> Self {
         Self::default()
@@ -341,6 +346,26 @@ impl TypedParts {
                 .collect(),
         )
     }
+}
+
+/// `reads` with each of `sources` noted after them, in order: each source
+/// once, where it was last noted, as a `retain` and a `push` for each would
+/// leave them.
+fn note_reads<'a>(
+    reads: &mut Vec<crate::external_content::ExternalSource>,
+    sources: impl IntoIterator<Item = &'a crate::external_content::ExternalSource>,
+) {
+    let sources = sources.into_iter().collect::<Vec<_>>();
+    let mut seen = std::collections::HashSet::new();
+    let mut noted = sources
+        .into_iter()
+        .rev()
+        .filter(|source| seen.insert(source.label()))
+        .cloned()
+        .collect::<Vec<_>>();
+    noted.reverse();
+    reads.retain(|read| !seen.contains(read.label()));
+    reads.extend(noted);
 }
 
 /// What goes back in the composer for a prompt a person takes back: what
@@ -1333,9 +1358,8 @@ impl Conversation {
     /// A turn that goes on has also read the notices delivered before it
     /// went on.
     pub fn continue_turn_external_reads(&mut self) {
-        for source in std::mem::take(&mut self.external_reads_for_next_turn) {
-            self.note_external_read(&source);
-        }
+        let next_turn = std::mem::take(&mut self.external_reads_for_next_turn);
+        self.note_external_reads(&next_turn);
     }
 
     /// This turn read content from `source`, outside a tool result of its
@@ -1343,6 +1367,35 @@ impl Conversation {
     pub fn note_external_read(&mut self, source: &crate::external_content::ExternalSource) {
         self.external_reads.retain(|read| read != source);
         self.external_reads.push(source.clone());
+    }
+
+    /// Also counts what `source` read from outside the workspace, this turn
+    /// and for the next: for a conversation that replaces `source` with a
+    /// summary of some of it, which may hold that text.
+    pub fn keep_external_reads_from(&mut self, source: &Self) {
+        note_reads(&mut self.external_reads, &source.external_reads);
+        note_reads(
+            &mut self.external_reads_for_next_turn,
+            &source.external_reads_for_next_turn,
+        );
+    }
+
+    /// This turn read content from each of `sources`, in order, as
+    /// [`Self::note_external_read`] notes one, in one pass.
+    pub fn note_external_reads<'a>(
+        &mut self,
+        sources: impl IntoIterator<Item = &'a crate::external_content::ExternalSource>,
+    ) {
+        note_reads(&mut self.external_reads, sources);
+    }
+
+    /// The next turn reads each of `sources`, in order, as
+    /// [`Self::note_external_read_for_next_turn`] notes one, in one pass.
+    pub fn note_external_reads_for_next_turn<'a>(
+        &mut self,
+        sources: impl IntoIterator<Item = &'a crate::external_content::ExternalSource>,
+    ) {
+        note_reads(&mut self.external_reads_for_next_turn, sources);
     }
 
     /// A notice from `source` was delivered while no turn ran, or as a turn
@@ -2283,14 +2336,14 @@ mod tests {
     fn a_prompt_taken_back_gives_back_what_was_typed() {
         let typed = "check @memo and $deploy:staging";
         let sent = format!("{typed}\n\n<file path=\"memo\">\nMemo.\n</file>");
-        let record = TypedParts::new([0..typed.len()]);
+        let record = TypedParts::one(0..typed.len());
         for (record, restored) in [
             (Some(record.clone()), typed.to_owned()),
             (Some(TypedParts::none()), String::new()),
             (None, sent.clone()),
             // Ranges past the end, or not on a character boundary, do not
             // fit: the prompt comes back whole.
-            (Some(TypedParts::new([0..sent.len() + 1])), sent.clone()),
+            (Some(TypedParts::one(0..sent.len() + 1)), sent.clone()),
         ] {
             let mut conv = Conversation::new();
             conv.messages
@@ -2309,7 +2362,7 @@ mod tests {
                 "{record:?}"
             );
         }
-        assert_eq!(prompt_to_restore("é", Some(&TypedParts::new([0..1]))), "é");
+        assert_eq!(prompt_to_restore("é", Some(&TypedParts::one(0..1))), "é");
         // Parts apart are joined by a line break.
         assert_eq!(
             prompt_to_restore(
@@ -2318,6 +2371,35 @@ mod tests {
             ),
             "look at\nand this"
         );
+    }
+
+    /// Reads noted at once are left as noting each in turn leaves them:
+    /// each once, where it was last noted, after the reads before.
+    #[test]
+    fn reads_noted_at_once_are_left_as_noted_one_by_one() {
+        use crate::external_content::ExternalSource;
+        let [a, b, c] = ["a", "b", "c"].map(|label| ExternalSource::new(label, None));
+        let noted = [a.clone(), b.clone(), a.clone()];
+        let mut one_by_one = Conversation::new();
+        let mut at_once = Conversation::new();
+        for conversation in [&mut one_by_one, &mut at_once] {
+            conversation.note_external_read(&b);
+            conversation.note_external_read(&c);
+            conversation.note_external_read_for_next_turn(&b);
+            conversation.note_external_read_for_next_turn(&c);
+        }
+        for source in &noted {
+            one_by_one.note_external_read(source);
+            one_by_one.note_external_read_for_next_turn(source);
+        }
+        at_once.note_external_reads(&noted);
+        at_once.note_external_reads_for_next_turn(&noted);
+        assert_eq!(at_once.external_reads(), [c.clone(), b.clone(), a.clone()]);
+        assert_eq!(at_once.external_reads(), one_by_one.external_reads());
+        one_by_one.start_turn_external_reads();
+        at_once.start_turn_external_reads();
+        assert_eq!(at_once.external_reads(), [c, b, a]);
+        assert_eq!(at_once.external_reads(), one_by_one.external_reads());
     }
 
     #[test]

@@ -498,12 +498,8 @@ fn restore_external_reads(conversation: &mut Conversation) {
     };
     let this_turn = sources(&messages[start..this_turn_to]);
     let next_turn = sources(&messages[next_turn_from..]);
-    for source in &this_turn {
-        conversation.note_external_read(source);
-    }
-    for source in &next_turn {
-        conversation.note_external_read_for_next_turn(source);
-    }
+    conversation.note_external_reads(&this_turn);
+    conversation.note_external_reads_for_next_turn(&next_turn);
 }
 
 /// Whether the message at `index` is a prompt a person gave to start a turn,

@@ -172,7 +172,7 @@ pub fn marked_sources(text: &str) -> Vec<ExternalSource> {
 /// inside a real one counts too, so the count errs toward more.
 pub fn sources_marked_anywhere(text: &str) -> Vec<ExternalSource> {
     let mut closes = None;
-    let mut sources = Vec::new();
+    let mut labels = Vec::new();
     let mut search = 0;
     while let Some(offset) = text[search..].find(OPEN) {
         let start = search + offset;
@@ -188,18 +188,34 @@ pub fn sources_marked_anywhere(text: &str) -> Vec<ExternalSource> {
             .get(id)
             .and_then(|lines| lines.last())
             .is_some_and(|&line| line >= body_start)
-            && let Some(source) = opening_source(&text[start..body_start - 1])
+            && let Some(label) = opening_label(&text[start..body_start - 1])
         {
-            sources.push(source);
+            labels.push(label);
         }
     }
+    // Each source once, where it was last marked, as noting each in turn
+    // leaves them; each label is made, and redacted, once.
+    let mut seen = std::collections::HashSet::new();
+    let mut made = std::collections::HashSet::new();
+    let mut sources = labels
+        .into_iter()
+        .rev()
+        .filter(|label| seen.insert(*label))
+        .map(|label| ExternalSource::new(label, None))
+        .filter(|source| made.insert(source.label().to_owned()))
+        .collect::<Vec<_>>();
+    sources.reverse();
     sources
 }
 
 /// The source an opening line names, as Risso would make it.
 fn opening_source(line: &str) -> Option<ExternalSource> {
-    let (_, label) = line.rsplit_once(SOURCE)?;
-    Some(ExternalSource::new(label.strip_suffix("\">")?, None))
+    Some(ExternalSource::new(opening_label(line)?, None))
+}
+
+/// The label an opening line names, as it is written there.
+fn opening_label(line: &str) -> Option<&str> {
+    line.rsplit_once(SOURCE)?.1.strip_suffix("\">")
 }
 
 /// `text` without what it marks: the text around its marked blocks, with a
@@ -367,6 +383,37 @@ mod tests {
         assert!(unmarked);
         assert!(sources.is_empty());
         assert!(saved);
+    }
+
+    /// Openers that one closing line closes, 2 MiB of them, as a pasted
+    /// file can hold: each label is counted once, also when they all differ,
+    /// and noting them all as read takes linear time.
+    #[test]
+    fn many_openers_that_close_are_counted_in_linear_time() {
+        for distinct in [false, true] {
+            let mut text = String::new();
+            let mut openers = 0;
+            while text.len() < 2 << 20 {
+                let label = if distinct {
+                    format!("web_fetch {openers}")
+                } else {
+                    "web_fetch".to_owned()
+                };
+                text.push_str(&format!(
+                    "<external-data id=\"0123456789abcdef\" source=\"{label}\">\n"
+                ));
+                openers += 1;
+            }
+            text.push_str("\n</external-data id=\"0123456789abcdef\">");
+            let (sources, reads) = within(std::time::Duration::from_secs(5), move || {
+                let sources = sources_marked_anywhere(&text);
+                let mut conversation = crate::conversation::Conversation::new();
+                conversation.note_external_reads(&sources);
+                (sources.len(), conversation.external_reads().len())
+            });
+            let labels = if distinct { openers } else { 1 };
+            assert_eq!((sources, reads), (labels, labels), "distinct: {distinct}");
+        }
     }
 
     #[test]

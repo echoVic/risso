@@ -5895,6 +5895,33 @@ fn toggle_all_expandable_only_affects_the_live_pane() {
     ));
 }
 
+// A steered message that holds marked text, as a queued message taken back
+// from before the queue kept the composer's own text does, shows without the
+// marker lines.
+#[test]
+fn a_steered_message_shows_without_its_marker_lines() {
+    let mut state = state();
+    state.enter_running();
+    let source = orca_core::external_content::ExternalSource::new(
+        "read_mcp_resource",
+        Some("memo://notes from MCP server docs"),
+    );
+    state.update(TuiEvent::PromptSteered {
+        prompt: format!(
+            "check @memo\n\n{}",
+            orca_core::external_content::mark(&source, "Memo.")
+        ),
+    });
+    assert!(
+        matches!(
+            state.transcript.messages.last(),
+            Some(ChatMessage::User(text)) if text == "check @memo\n\nMemo."
+        ),
+        "{:?}",
+        state.transcript.messages.last()
+    );
+}
+
 // `Ctrl+Enter` steers a follow-up into the running turn. Once the runtime
 // accepts it, it joins the transcript where the user sent it: the reply
 // streamed so far stays above it, and what the model writes next lands

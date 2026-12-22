@@ -3855,6 +3855,8 @@ fn headless_interaction_capabilities() -> BTreeSet<surface::SurfaceInteractionKi
 /// from `HostedTurnRequest`.
 pub(crate) struct DelegatedTurnStart {
     pub(crate) prompt: String,
+    /// What of `prompt` a person typed, when not all of it.
+    pub(crate) typed: Option<orca_core::conversation::TypedParts>,
     pub(crate) headless_root: bool,
     pub(crate) observer: Arc<dyn EventObserver>,
     pub(crate) approval: Option<Arc<dyn RuntimeApprovalHandler + Send + Sync>>,
@@ -4291,6 +4293,7 @@ impl RuntimeThreadHandle {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.try_send(ThreadCommand::StartDelegatedTurnOnSurface {
             prompt: request.prompt,
+            typed: request.typed,
             started,
             writer: Box::new(writer),
             reply: reply_tx,
@@ -6203,6 +6206,7 @@ enum ThreadCommand {
     /// `Err` means nothing started and the caller may start it raw.
     StartDelegatedTurnOnSurface {
         prompt: String,
+        typed: Option<orca_core::conversation::TypedParts>,
         started: RuntimeStartedTurn,
         writer: Box<dyn HostedOperationWriter>,
         reply: SyncSender<Result<OperationHandle, RuntimeHostError>>,
@@ -13126,7 +13130,8 @@ enum PromptPiece {
     Typed,
     /// The label of an image they attached.
     Image,
-    /// A file an ACP client embedded.
+    /// A file an ACP client embedded: not typed, but joined with a line
+    /// break, as before.
     Embedded,
     /// Text the client attached: it joins typed or attached text beside it
     /// with no line break.
@@ -13164,10 +13169,8 @@ fn join_prompt_pieces<'a>(
         let start = text.len();
         text.push_str(&piece);
         match kind {
-            PromptPiece::Typed | PromptPiece::Image | PromptPiece::Embedded => {
-                typed.push(start..text.len())
-            }
-            PromptPiece::Attached => untyped = true,
+            PromptPiece::Typed | PromptPiece::Image => typed.push(start..text.len()),
+            PromptPiece::Embedded | PromptPiece::Attached => untyped = true,
         }
         previous = Some(kind);
     }
@@ -19015,7 +19018,11 @@ impl ThreadActor {
             return;
         }
         self.reset_alarm_wakes();
-        let typed = crate::mentions::expansion_typed_parts(&item.input.text, &prompt);
+        let typed = crate::mentions::expansion_typed_parts(
+            &item.input.text,
+            &item.input.mention_bindings,
+            &prompt,
+        );
         let start = match self.start_runtime_turn_on_surface(
             &prompt,
             typed.as_ref(),
@@ -21831,11 +21838,13 @@ impl ThreadActor {
             }
             ThreadCommand::StartDelegatedTurnOnSurface {
                 prompt,
+                typed,
                 started,
                 writer,
                 reply,
             } => {
-                let result = self.start_delegated_turn_on_surface(&prompt, None, started, writer);
+                let result =
+                    self.start_delegated_turn_on_surface(&prompt, typed.as_ref(), started, writer);
                 let _ = reply.send(result);
             }
             ThreadCommand::LaunchWorkflow { request, reply } => {

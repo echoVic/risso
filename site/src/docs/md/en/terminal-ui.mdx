@@ -138,7 +138,11 @@ keeps one made with `/rewind`: after a resume the message stays taken back, the
 model does not read it, and `/rewind` no longer lists it. If the rewind cannot
 be saved, nothing is taken back and Risso says why. Files and resources its `@`
 mentions attached do not come back with it; choose them again from the `@` list
-to attach them. `/rewind` puts a message back the same way.
+to attach them. Text you typed that looks like an attachment comes back whole.
+A message an MCP prompt sent leaves the input empty, since you did not type its
+text. A message saved before Risso recorded what you typed comes back whole, as
+it was saved, with what its `@` mentions attached. `/rewind` puts a message back
+the same way.
 
 ## While Risso works
 
@@ -167,7 +171,8 @@ A running turn shows an activity line above the input. The queue preview below i
   current step. If the turn cannot take it, it jumps to the front of the queue.
   This needs a terminal with the kitty keyboard protocol, such as Ghostty,
   kitty, or WezTerm.
-- `Alt+↑` edits the latest queued message.
+- `Alt+↑` edits the latest queued message, as you typed it, with its
+  attachments.
 - `Ctrl+B` with an empty input moves the turn to the background, where it keeps
   running while you start something else. A turn with subagents running inside
   the TUI stays in the foreground.
@@ -442,8 +447,11 @@ message, and the draft stays. During a turn, `Esc` first closes an open
 slash menu or `@` mention popup. When neither is open, `Esc` interrupts the
 turn and the prompt runs on. The text
 goes out as the server wrote it: an `@path` in it is not a mention, and Risso
-reads no file for it. When the server reports an error, or its answer is
-empty or more than one message can carry (over 1,048,576 characters of
+reads no file for it. A `$id` in it invokes no skill, nor does one in the
+arguments you gave, which come back inside the server's text; a queued prompt
+you take back with `Alt+↑` and edit invokes none until you empty the input.
+When the server reports an error, or its answer is empty or more than one
+message can carry (over 1,048,576 characters of
 text, more than 600 images, or images over 5 MiB in all), the conversation
 says why and nothing is sent.
 
