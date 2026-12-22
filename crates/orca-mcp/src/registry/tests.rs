@@ -5894,7 +5894,9 @@ fn each_kind_of_problem_with_the_definitions_store_is_reported_once() {
         changed_search_and_a_new_tool().replace("Look a word up.", "Look a word up again."),
     )
     .expect("change the tools again");
-    registry.reconnect_server("docs").expect("reconnect after the store broke");
+    registry
+        .reconnect_server("docs")
+        .expect("reconnect after the store broke");
     registry.reconnect_server("docs").expect("and once more");
 
     let reports = store_reports(&registry, &store);
