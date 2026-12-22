@@ -55,7 +55,9 @@ pub(crate) fn continue_allowed_background_approvals(
         .collect::<Vec<_>>();
     for (id, tool, target) in allowed {
         state.continued_background_approvals.insert(id.clone());
+        // An MCP call's target is the tool itself.
         let target = target
+            .filter(|target| *target != tool)
             .map(|target| format!(" {target}"))
             .unwrap_or_default();
         state.push_message(ChatMessage::System {
@@ -591,6 +593,23 @@ mod tests {
         continue_allowed_background_approvals(&mut state, &config, &tx);
         state.update(approval_needed());
         assert_eq!(system_lines(&state), [waiting]);
+    }
+
+    /// The target of an MCP call is the tool itself.
+    #[test]
+    fn a_continued_mcp_call_names_its_tool_once() {
+        let (mut state, tx) = parked_state(ApprovalMode::FullAuto);
+        let mut call = parked(ActionKind::Read, "mcp__docs__search");
+        call.pending_tool_call.as_mut().unwrap().target = Some("mcp__docs__search".to_string());
+        state.replace_workflow_tasks_for_test(vec![call]);
+        let config = crate::test_support::test_run_config();
+        continue_allowed_background_approvals(&mut state, &config, &tx);
+        assert_eq!(
+            system_lines(&state),
+            [
+                "Background session continues with mcp__docs__search: full-auto runs it without asking."
+            ]
+        );
     }
 
     #[test]
