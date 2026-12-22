@@ -2419,14 +2419,15 @@ fn workflow_terminal_notification(workflow: &SurfaceWorkflow) -> Option<TuiEvent
         task_id: workflow.task_id.as_str().to_owned(),
         tool_use_id: tool_use_id.to_owned(),
         run_id: workflow.workflow_run_id.as_str().to_owned(),
+        name: workflow.name.as_str().to_owned(),
         status: status.to_owned(),
         summary: summary.to_owned(),
     };
     Some(TuiEvent::WorkflowNotification {
         id,
-        notice,
         status: status.to_string(),
-        summary: format!("{}: {summary}", workflow.name.as_str()),
+        summary: crate::state_reducer::workflow_result_summary(&notice),
+        notice,
     })
 }
 
@@ -4832,6 +4833,113 @@ mod tests {
         assert_eq!(alarm_rows(&mut live), ["    ℹ Alarm due"]);
         assert_eq!(alarm_rows(&mut rebuilt), alarm_rows(&mut live));
         assert_eq!(rebuilt.transcript.messages.len(), 1);
+    }
+
+    /// The prompt of a turn the terminal UI started for a finished background
+    /// workflow is one Risso wrote: read back from the surface alone, it is
+    /// shown as a workflow's note, not as a message the person typed.
+    #[test]
+    fn a_rebuilt_workflow_turn_is_not_shown_as_the_persons_message() {
+        use crate::transcript_state::ChatMessage;
+        use orca_runtime::workflow_notice::WORKFLOW_RESULT_PROMPT;
+
+        let user = |text: &str, bytes: u8| SurfaceItem::UserMessage {
+            id: SurfaceItemId::new(),
+            turn_id: SurfaceTurnId::new(),
+            input: SurfaceUserInputState::Pending {
+                presentation: SurfaceInputPresentation::Visible {
+                    text: DisplayText::new(text),
+                },
+                correlation_id: SurfaceInputCorrelationId::try_from_bytes(uuid_v7_bytes(bytes))
+                    .unwrap(),
+            },
+            pinned: false,
+            origin: orca_runtime::surface::SurfaceItemOrigin::UserInput,
+        };
+        let mut snapshot = goal_projection_snapshot();
+        snapshot.items = vec![
+            user("Start the review.", 8),
+            user(WORKFLOW_RESULT_PROMPT, 9),
+        ];
+        let rebuilt = history_messages_from_surface_snapshot(&snapshot);
+        assert!(
+            matches!(
+                rebuilt.as_slice(),
+                [ChatMessage::User(typed), note @ ChatMessage::System { text, expanded: false }]
+                    if typed == "Start the review."
+                        && text == crate::state_reducer::WORKFLOW_RESULT_NOTE
+                        && note.counts_as_a_user_message()
+            ),
+            "{rebuilt:?}"
+        );
+    }
+
+    /// The live run shows a note when a background workflow ends; its result
+    /// then reaches the conversation as a notice, and a turn with a prompt
+    /// Risso wrote reads it. The saved conversation read back shows that
+    /// note in place of the prompt.
+    #[test]
+    fn a_resumed_workflow_turn_shows_the_note_the_live_run_showed() {
+        use crate::transcript_state::ChatMessage;
+        use orca_core::conversation::Message;
+        use orca_runtime::surface::{
+            SurfaceToolCallId, SurfaceWorkflow, SurfaceWorkflowResult, SurfaceWorkflowResultId,
+            SurfaceWorkflowResultStatus, SurfaceWorkflowRunId, WorkflowRevision,
+        };
+        use orca_runtime::workflow_notice::WORKFLOW_RESULT_PROMPT;
+
+        let workflow = SurfaceWorkflow {
+            workflow_run_id: SurfaceWorkflowRunId::try_new("run-review").unwrap(),
+            task_id: SurfaceTaskId::try_new("task-review").unwrap(),
+            revision: WorkflowRevision::try_new(3).unwrap(),
+            name: NonEmptyText::try_new("Review").unwrap(),
+            status: SurfaceWorkflowStatus::Completed,
+            phases: Vec::new(),
+            agents: Vec::new(),
+            result: Some(SurfaceWorkflowResult {
+                result_id: SurfaceWorkflowResultId::try_new("result-review").unwrap(),
+                tool_use_id: Some(SurfaceToolCallId::try_new("call-review").unwrap()),
+                status: SurfaceWorkflowResultStatus::Success,
+                content: DisplayText::new("Two findings & <no> blockers."),
+                acknowledged_by_operation: None,
+            }),
+            error: None,
+            parent: None,
+        };
+        let event = workflow_terminal_notification(&workflow).expect("a finished workflow");
+        let TuiEvent::WorkflowNotification { notice, .. } = &event else {
+            panic!("{event:?}");
+        };
+        let saved = vec![
+            Message::user("Start the review.".into()),
+            Message::system(notice.model_notice(None)),
+            Message::user(WORKFLOW_RESULT_PROMPT.into()),
+        ];
+
+        let mut live = kept_reply_test_state();
+        live.update(event.clone());
+        let Some(ChatMessage::System {
+            text: live_note, ..
+        }) = live.transcript.messages.last()
+        else {
+            panic!("{:?}", live.transcript.messages);
+        };
+        assert_eq!(
+            live_note,
+            "Workflow completed. Review: Two findings & <no> blockers."
+        );
+
+        let resumed = crate::hosted_session::HistoryReplay::default().convert_all(saved);
+        assert!(
+            matches!(
+                resumed.as_slice(),
+                [ChatMessage::User(typed), note @ ChatMessage::System { text, expanded: false }]
+                    if typed == "Start the review."
+                        && text == live_note
+                        && note.counts_as_a_user_message()
+            ),
+            "{resumed:?}"
+        );
     }
 
     /// A turn that went on after a reply holds two responses with nothing

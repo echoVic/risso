@@ -23,6 +23,8 @@ pub struct WorkflowResultNotice {
     pub task_id: String,
     pub tool_use_id: String,
     pub run_id: String,
+    /// The workflow's name. Empty in a notice saved before notices held it.
+    pub name: String,
     pub status: String,
     pub summary: String,
 }
@@ -30,19 +32,71 @@ pub struct WorkflowResultNotice {
 impl WorkflowResultNotice {
     /// The notice the model reads. The summary is marked as `source` when
     /// the workflow's agents read outside content.
-    pub(crate) fn model_notice(&self, source: Option<&ExternalSource>) -> String {
+    pub fn model_notice(&self, source: Option<&ExternalSource>) -> String {
         let summary = xml_escape(&self.summary);
         let summary = match source {
             Some(source) => format!("\n{}\n", mark_repeatably(source, &summary)),
             None => summary,
         };
         format!(
-            "<task-notification>\n<task-id>{}</task-id>\n<tool-use-id>{}</tool-use-id>\n<run-id>{}</run-id>\n<status>{}</status>\n<summary>{summary}</summary>\n</task-notification>",
+            "<task-notification>\n<task-id>{}</task-id>\n<tool-use-id>{}</tool-use-id>\n<run-id>{}</run-id>\n<name>{}</name>\n<status>{}</status>\n<summary>{summary}</summary>\n</task-notification>",
             xml_escape(&self.task_id),
             xml_escape(&self.tool_use_id),
             xml_escape(&self.run_id),
+            xml_escape(&self.name),
             xml_escape(&self.status),
         )
+    }
+
+    /// The result a notice [`Self::model_notice`] wrote holds, read back
+    /// from a saved conversation, with its summary as the person saw it.
+    /// `None` for any other message.
+    pub fn from_model_notice(text: &str) -> Option<Self> {
+        let body = text
+            .strip_prefix("<task-notification>\n")?
+            .strip_suffix("\n</task-notification>")?;
+        let (fields, summary) = body.split_once("\n<summary>")?;
+        let summary = summary.strip_suffix("</summary>")?;
+        let mut fields = fields.split('\n').peekable();
+        let mut field = |tag: &str, optional: bool| -> Option<String> {
+            let value = fields
+                .peek()
+                .and_then(|line| line.strip_prefix(&format!("<{tag}>")))
+                .and_then(|line| line.strip_suffix(&format!("</{tag}>")))
+                .map(xml_unescape);
+            match value {
+                Some(value) => {
+                    fields.next();
+                    Some(value)
+                }
+                None if optional => Some(String::new()),
+                None => None,
+            }
+        };
+        let notice = Self {
+            task_id: field("task-id", false)?,
+            tool_use_id: field("tool-use-id", false)?,
+            run_id: field("run-id", false)?,
+            name: field("name", true)?,
+            status: field("status", false)?,
+            summary: String::new(),
+        };
+        if fields.next().is_some() {
+            return None;
+        }
+        // A marked summary sits on lines of its own between the tags.
+        let marked = summary
+            .strip_prefix('\n')
+            .and_then(|inner| inner.strip_suffix('\n'))
+            .filter(|inner| !orca_core::external_content::marked_sources(inner).is_empty());
+        let summary = match marked {
+            Some(inner) => orca_core::external_content::unmark(inner).into_owned(),
+            None => summary.to_owned(),
+        };
+        Some(Self {
+            summary: xml_unescape(&summary),
+            ..notice
+        })
     }
 
     /// What the workflow's agents read from outside the workspace, if
@@ -99,6 +153,13 @@ fn xml_escape(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
+fn xml_unescape(value: &str) -> String {
+    value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,6 +169,7 @@ mod tests {
             task_id: "task-1".into(),
             tool_use_id: "call-1".into(),
             run_id: "run-1".into(),
+            name: "Review".into(),
             status: "completed".into(),
             summary: summary.into(),
         }
@@ -125,6 +187,45 @@ mod tests {
         notices.push(later.clone());
         notices.restore(taken);
         assert_eq!(notices.take(), vec![notice("one"), later]);
+    }
+
+    #[test]
+    fn a_delivered_notice_reads_back_as_the_result_it_holds() {
+        let mut held = notice("Found 3 issues & fixed <none>.\nSee the list.");
+        held.name = "Review <docs>".into();
+        assert_eq!(
+            WorkflowResultNotice::from_model_notice(&held.model_notice(None)),
+            Some(held.clone())
+        );
+        let source = ExternalSource::new("Workflow", Some("via web_search"));
+        let marked = held.model_notice(Some(&source));
+        assert_eq!(
+            orca_core::external_content::marked_sources(&marked),
+            vec![source]
+        );
+        assert_eq!(
+            WorkflowResultNotice::from_model_notice(&marked),
+            Some(held.clone()),
+            "the summary reads back without the marks around it"
+        );
+        // A notice saved before notices named their workflow.
+        let older = held
+            .model_notice(None)
+            .replace("<name>Review &lt;docs&gt;</name>\n", "");
+        assert_ne!(older, held.model_notice(None));
+        assert_eq!(
+            WorkflowResultNotice::from_model_notice(&older),
+            Some(WorkflowResultNotice {
+                name: String::new(),
+                ..held
+            })
+        );
+        for other in [
+            "<task-notification>Child agent a finished:\nthe report\nCheck it.</task-notification>",
+            "plain text",
+        ] {
+            assert_eq!(WorkflowResultNotice::from_model_notice(other), None);
+        }
     }
 
     #[test]

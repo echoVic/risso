@@ -63,13 +63,67 @@ fn format_goal_notice(goal: &orca_core::goal_types::ThreadGoal) -> String {
 pub(crate) const CHILD_RESULTS_WAKE_NOTE: &str =
     "Background agents finished; continuing with their results.";
 pub(crate) const ALARM_WAKE_NOTE: &str = "Alarm due";
+/// What the conversation shows in place of the prompt of a finished
+/// workflow's turn when nothing more of its result is known.
+pub(crate) const WORKFLOW_RESULT_NOTE: &str = "Workflow finished.";
 pub(crate) const ALARM_LIMIT_NOTIFICATION: &str = "Alarms are held after 20 wakes without you.";
+
+/// The ways a workflow the terminal UI started can end, as its note names
+/// them.
+const WORKFLOW_RESULT_STATUSES: [&str; 4] = ["completed", "failed", "stopped", "cancelled"];
+
+/// The note for a finished background workflow: shown when it ends, and in
+/// place of the prompt of the turn it started when the conversation is read
+/// back. `summary` is [`workflow_result_summary`].
+pub(crate) fn workflow_result_note(status: &str, summary: &str) -> ChatMessage {
+    ChatMessage::System {
+        text: format!("Workflow {status}. {summary}"),
+        expanded: false,
+    }
+}
+
+/// What a finished workflow's note says of it: its name, then its result.
+pub(crate) fn workflow_result_summary(
+    notice: &orca_runtime::workflow_notice::WorkflowResultNotice,
+) -> String {
+    if notice.name.is_empty() {
+        notice.summary.clone()
+    } else {
+        format!("{}: {}", notice.name, notice.summary)
+    }
+}
+
+/// The note shown in place of the prompt of a finished workflow's turn read
+/// back from a saved conversation: the one the live run showed, from the
+/// notice the turn's opening delivered, or the plain one when there is no
+/// such notice.
+pub(crate) fn saved_workflow_result_note(
+    notice: Option<&orca_runtime::workflow_notice::WorkflowResultNotice>,
+) -> ChatMessage {
+    match notice {
+        Some(notice) if WORKFLOW_RESULT_STATUSES.contains(&notice.status.as_str()) => {
+            workflow_result_note(&notice.status, &workflow_result_summary(notice))
+        }
+        _ => runtime_wake_message(RuntimeWake::WorkflowResult),
+    }
+}
+
+/// Whether `text` is a finished workflow's note.
+pub(crate) fn is_workflow_result_note(text: &str) -> bool {
+    text == WORKFLOW_RESULT_NOTE
+        || WORKFLOW_RESULT_STATUSES.iter().any(|status| {
+            text.strip_prefix("Workflow ")
+                .and_then(|rest| rest.strip_prefix(status))
+                .is_some_and(|rest| rest.starts_with(". "))
+        })
+}
 
 pub(crate) fn runtime_wake_message(wake: RuntimeWake) -> ChatMessage {
     ChatMessage::System {
         text: match wake {
             RuntimeWake::ChildResults => CHILD_RESULTS_WAKE_NOTE,
             RuntimeWake::Alarm => ALARM_WAKE_NOTE,
+            RuntimeWake::WorkflowResult => WORKFLOW_RESULT_NOTE,
         }
         .to_owned(),
         expanded: false,
@@ -1158,10 +1212,7 @@ impl AppState {
                     .push_pending_workflow_notification(PendingWorkflowNotification { id, notice })
                 {
                     self.finish_assistant_stream();
-                    self.push_message(ChatMessage::System {
-                        text: format!("Workflow {status}. {summary}"),
-                        expanded: false,
-                    });
+                    self.push_message(workflow_result_note(&status, &summary));
                 }
             }
             TuiEvent::ApprovalNeeded {
@@ -1878,7 +1929,7 @@ impl AppState {
                 .messages
                 .iter()
                 .enumerate()
-                .filter(|(_, message)| matches!(message, ChatMessage::User(_)))
+                .filter(|(_, message)| message.counts_as_a_user_message())
                 .map(|(index, _)| index)
                 .nth(ordinal);
             match target {

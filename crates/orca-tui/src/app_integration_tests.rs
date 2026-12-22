@@ -10247,6 +10247,50 @@ fn rewind_completed_truncates_the_view_and_restores_the_prompt() {
     );
 }
 
+/// The runtime counts the prompt of a finished workflow's turn among the
+/// conversation's user messages, and the view shows a note for it. A
+/// rewind names its message by the runtime's count, so the note counts
+/// too: the cut falls before the message the rewind targeted.
+#[test]
+fn a_rewind_counts_the_note_shown_for_a_workflow_turn_as_its_message() {
+    for note in [
+        "Workflow completed. Review: Two findings.",
+        crate::state_reducer::WORKFLOW_RESULT_NOTE,
+    ] {
+        let (mut state, _rx) = test_state();
+        state.push_message(ChatMessage::User("first".to_string()));
+        state.push_message(ChatMessage::System {
+            text: note.to_string(),
+            expanded: false,
+        });
+        state.push_message(ChatMessage::Assistant("fixed both".to_string()));
+        state.push_message(ChatMessage::User("second".to_string()));
+        state.push_message(ChatMessage::Assistant("answer two".to_string()));
+        state.update(TuiEvent::RewindCompleted(rewind_outcome(
+            orca_core::rewind::RewindMode::Both,
+            2,
+            false,
+        )));
+        assert!(
+            matches!(
+                state.transcript.messages.as_slice(),
+                [
+                    ChatMessage::User(first),
+                    ChatMessage::System { text: kept, .. },
+                    ChatMessage::Assistant(reply),
+                    ChatMessage::System { text: rule, .. },
+                    ..
+                ] if first == "first"
+                    && kept == note
+                    && reply == "fixed both"
+                    && rule == "── Rewound to message #3 ──"
+            ),
+            "{:?}",
+            state.transcript.messages
+        );
+    }
+}
+
 #[test]
 fn rewind_completed_out_of_range_clears_the_view_and_reports() {
     let (mut state, _rx) = test_state();

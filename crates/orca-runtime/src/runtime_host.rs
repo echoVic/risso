@@ -167,6 +167,9 @@ pub const ALARM_WAKE_PROMPT: &str = "[At least one alarm you set is due; each no
 pub enum RuntimeWake {
     ChildResults,
     Alarm,
+    /// A background workflow the terminal UI started finished, and the UI
+    /// started a turn for its result.
+    WorkflowResult,
 }
 
 /// Whether `prompt` is one Risso writes to start a turn of its own: a wake,
@@ -175,15 +178,18 @@ pub enum RuntimeWake {
 /// reload alike. A person who types one only gets more confirmations.
 pub(crate) fn written_by_risso(prompt: &str) -> bool {
     runtime_wake_for_prompt(prompt).is_some()
-        || prompt == crate::workflow_notice::WORKFLOW_RESULT_PROMPT
         || prompt.starts_with("[Goal continuation #")
         || prompt.starts_with("[Interaction continuation]\n")
 }
 
+/// Why Risso started the turn whose prompt is `text`, when nobody typed it
+/// and it stands for something that happened: agents or a workflow that
+/// finished, an alarm that fell due.
 pub fn runtime_wake_for_prompt(text: &str) -> Option<RuntimeWake> {
     match text {
         CHILD_RESULTS_WAKE_PROMPT => Some(RuntimeWake::ChildResults),
         ALARM_WAKE_PROMPT => Some(RuntimeWake::Alarm),
+        crate::workflow_notice::WORKFLOW_RESULT_PROMPT => Some(RuntimeWake::WorkflowResult),
         _ => None,
     }
 }
