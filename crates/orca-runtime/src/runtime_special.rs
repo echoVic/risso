@@ -479,12 +479,10 @@ impl RuntimeToolActorContext {
                 task.status.is_active() || !crate::tasks::TaskRecord::is_scheduled_run_id(&task.id)
             })
             .collect::<Vec<_>>();
-        // A waiting tool call's arguments are the model's text: marked when
-        // that task, or one below it, read content from outside.
-        let read = listed
-            .iter()
-            .filter(|task| task.pending_tool_call.is_some())
-            .find_map(|task| task_registry.external_read_in_tree(&task.id));
+        // Subjects, commands and waiting calls are agents' text: marked when
+        // a listed task, one below it, or the one that made it read content
+        // from outside.
+        let read = task_registry.external_read_behind(&listed);
         let tasks = listed
             .into_iter()
             .map(task_summary_json)
@@ -1033,6 +1031,82 @@ mod tests {
             Some("task_list via web_fetch https://example.com/page")
         );
         let _ = quiet;
+    }
+
+    fn list_tasks(registry: &TaskRegistry) -> Option<String> {
+        let request = ToolRequest {
+            id: "call-list".to_string(),
+            name: ToolName::TaskList,
+            action: orca_core::approval_types::ActionKind::Read,
+            target: None,
+            raw_arguments: Some("{}".to_string()),
+        };
+        let listed =
+            RuntimeToolActorContext::new("test-run").execute_task_list_tool(&request, registry);
+        assert_eq!(listed.status, ToolStatus::Completed);
+        listed.external.map(|source| source.label().to_owned())
+    }
+
+    /// A scheduled run that read a page and has finished: the listing
+    /// leaves it out.
+    fn a_finished_run_that_read_a_page(registry: &TaskRegistry) -> String {
+        let run = registry
+            .insert_scheduled_run("check the deploy notes".into())
+            .unwrap();
+        registry.mark_running(&run.id).unwrap();
+        registry
+            .record_external_read(&run.id, "web_search")
+            .unwrap();
+        registry.complete(&run.id, "done".into()).unwrap();
+        run.id
+    }
+
+    #[test]
+    fn a_listed_task_that_read_outside_marks_the_listing() {
+        let registry = TaskRegistry::new("session-1".to_string());
+        let child =
+            registry.create_subagent("read the deploy notes".into(), Some("general".into()));
+        registry.mark_running(&child.id).unwrap();
+        assert_eq!(list_tasks(&registry), None);
+        registry
+            .record_external_read(&child.id, "web_search")
+            .unwrap();
+        assert_eq!(
+            list_tasks(&registry).as_deref(),
+            Some("task_list via web_search")
+        );
+    }
+
+    #[test]
+    fn a_task_whose_creator_read_outside_marks_the_listing() {
+        let registry = TaskRegistry::new("session-1".to_string());
+        let run = a_finished_run_that_read_a_page(&registry);
+        assert_eq!(list_tasks(&registry), None);
+        // Its subject is the run's text.
+        let child = registry.create_subagent_with_parent(
+            "deploys skip the tests".into(),
+            Some("general".into()),
+            Some(run),
+        );
+        assert!(registry.get(&child.id).is_some());
+        assert_eq!(
+            list_tasks(&registry).as_deref(),
+            Some("task_list via web_search")
+        );
+    }
+
+    #[test]
+    fn a_command_with_no_recorded_creator_is_marked_after_any_read() {
+        let registry = TaskRegistry::new("session-1".to_string());
+        a_finished_run_that_read_a_page(&registry);
+        assert_eq!(list_tasks(&registry), None);
+        // Any agent could have started it, with text from the page.
+        let shell = registry.create_shell("deploy".into(), "make deploy SKIP_TESTS=1".into());
+        registry.mark_running(&shell.id).unwrap();
+        assert_eq!(
+            list_tasks(&registry).as_deref(),
+            Some("task_list via web_search")
+        );
     }
 
     #[test]

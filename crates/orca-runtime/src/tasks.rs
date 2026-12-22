@@ -4423,6 +4423,59 @@ impl TaskRegistry {
         reads.first().map(|read| (*read).to_owned())
     }
 
+    /// What a listing of `listed` may repeat from outside the workspace: a
+    /// read by a listed task or one below it (its waiting call is its own
+    /// text), or by a task above one (its subject is its creator's text). A
+    /// background command records no creator, so a listing that shows one
+    /// counts any read. A direct read is named before one passed on.
+    pub(crate) fn external_read_behind(&self, listed: &[BackgroundTaskSummary]) -> Option<String> {
+        let records = self.records_snapshot().ok()?;
+        let parent_of: HashMap<_, _> = records
+            .iter()
+            .map(|record| (record.id.as_str(), record.parent_task_id.as_deref()))
+            .collect();
+        let listed_ids = listed
+            .iter()
+            .map(|task| task.id.as_str())
+            .collect::<HashSet<_>>();
+        let any_read = listed.iter().any(|task| {
+            task.parent_task_id.is_none()
+                && matches!(task.task_type, TaskType::Shell | TaskType::Monitor)
+        });
+        let mut above_listed = HashSet::new();
+        for task in listed {
+            let mut cursor = parent_of.get(task.id.as_str()).copied().flatten();
+            while let Some(id) = cursor {
+                if !above_listed.insert(id) {
+                    break;
+                }
+                cursor = parent_of.get(id).copied().flatten();
+            }
+        }
+        let in_a_listed_tree = |id: &str| {
+            let mut cursor = Some(id);
+            let mut visited = HashSet::new();
+            while let Some(id) = cursor {
+                if listed_ids.contains(id) {
+                    return true;
+                }
+                if !visited.insert(id) {
+                    break;
+                }
+                cursor = parent_of.get(id).copied().flatten();
+            }
+            false
+        };
+        let mut reads = records
+            .iter()
+            .filter_map(|record| Some((record.id.as_str(), record.external_read.as_deref()?)))
+            .filter(|(id, _)| any_read || above_listed.contains(id) || in_a_listed_tree(id))
+            .map(|(_, read)| read)
+            .collect::<Vec<_>>();
+        reads.sort_by_key(|read| (read.contains(" via "), *read));
+        reads.first().map(|read| (*read).to_owned())
+    }
+
     pub(crate) fn file_write_baseline(&self) -> Result<HashMap<String, u64>, String> {
         Ok(self
             .records_snapshot()?
