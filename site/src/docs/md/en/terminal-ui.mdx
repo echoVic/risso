@@ -144,6 +144,10 @@ text. A message saved before Risso recorded what you typed comes back whole, as
 it was saved, with what its `@` mentions attached. `/rewind` puts a message back
 the same way.
 
+After `/compact`, `Esc` takes back your last message from the compacted
+conversation, the one the model reads. When none of your messages is left
+there, it takes nothing back: it never brings back what `/compact` removed.
+
 ## While Risso works
 
 A running turn shows an activity line above the input. The queue preview below it also appears in the console.
@@ -492,6 +496,8 @@ context and leaves the conversation's visible history in place. See
 ## Rewind
 
 `/rewind` (alias `/checkpoint`) lists checkpoints with their prompts, file counts, and dry-run diffs. Press `Enter` to choose whether to restore files, rewind the conversation, do both, or summarize one side of the conversation. File restores show a centered confirmation with the planned changes and skipped files. `Tab` toggles its diff and `PgUp` / `PgDn` scroll the confirmation body. During a turn, `/rewind` shows “Rewind is available when the turn finishes.” Leave it open to load the checkpoints as soon as the turn ends.
+
+The list also shows messages from before a `/compact`. Rewinding the conversation to one of them brings back the conversation as it was before the compaction, cut at that message, and a resume gives the same. A summary up to a message replaces everything before it, so the messages before it, from before a compaction too, are no longer listed.
 
 An empty list says “No checkpoints yet. They appear after Risso edits files.” When file history is disabled, it says “Rewind is off in this session's settings.” A message without a file checkpoint can still offer conversation actions. Checkpoints cover edits made through `edit`, `write_file`, and `apply_patch`, and files a shell command deletes inside the workspace. The command-line equivalent is `risso rewind`.
 

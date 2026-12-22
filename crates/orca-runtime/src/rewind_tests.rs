@@ -1606,3 +1606,122 @@ fn a_summary_that_cannot_be_saved_changes_nothing() {
         );
     }
 }
+
+/// Compacts `session` as `/compact` does.
+fn compact(session: &mut InteractiveSession, config: &orca_core::config::RunConfig) {
+    let id = session.session_id().expect("a saved session").to_string();
+    let identity = crate::session::ManualCompactionPersistenceIdentity {
+        operation_id: crate::runtime_surface::SurfaceOperationId::try_from_bytes(
+            *uuid::Uuid::now_v7().as_bytes(),
+        )
+        .expect("a v7 id"),
+        snapshot_id: uuid::Uuid::now_v7().to_string(),
+    };
+    session
+        .compact(
+            config,
+            config.cwd.as_deref().expect("a cwd"),
+            &crate::extension::ExtensionData::new(&id),
+            &orca_core::cancel::CancelToken::new(),
+            |_| Ok(identity),
+        )
+        .expect("compacted");
+}
+
+/// Eight long turns, resumed with limits under which `/compact` keeps only
+/// the last turn.
+fn compactable_session() -> (Fixture, InteractiveSession, orca_core::config::RunConfig) {
+    let mut fixture = Fixture::new();
+    let long = "long words ".repeat(2000);
+    for turn in 1..=8 {
+        fixture.append_turn(
+            &format!("prompt {turn} {long}"),
+            &format!("reply {turn} {long}"),
+        );
+    }
+    let (session, mut config) = resumed_session(&fixture);
+    config.model_runtime.auto_compact_token_limit = Some(20_000);
+    config.model_runtime.soft_compact_token_limit = Some(10_000);
+    (fixture, session, config)
+}
+
+/// [`conversation_texts`], each cut to its first three words.
+fn short_texts(conversation: &Conversation) -> Vec<String> {
+    conversation_texts(conversation)
+        .into_iter()
+        .map(|text| text.split(' ').take(3).collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// The [`short_texts`] of a resume of the conversation `fixture` saved.
+fn loaded_texts(fixture: &Fixture) -> Vec<String> {
+    let (session, _) = resumed_session(fixture);
+    short_texts(session.conversation())
+}
+
+/// After `/compact`, Esc takes back the person's last message from the
+/// compacted conversation, the one the model reads, and a load gives the
+/// same. With no message of theirs left in it, Esc takes nothing back: it
+/// never brings back what `/compact` removed.
+#[test]
+fn esc_after_compact_takes_back_the_message_in_the_compacted_conversation() {
+    let (fixture, mut session, config) = compactable_session();
+    compact(&mut session, &config);
+    assert_eq!(
+        short_texts(session.conversation()),
+        ["user: prompt 8", "assistant: reply 8"]
+    );
+
+    let prompt = session.backtrack_last_user(&config).expect("Esc");
+    assert!(
+        prompt
+            .as_deref()
+            .is_some_and(|prompt| prompt.starts_with("prompt 8 ")),
+        "{prompt:?}"
+    );
+    assert_eq!(short_texts(session.conversation()), Vec::<String>::new());
+    assert_eq!(loaded_texts(&fixture), Vec::<String>::new());
+
+    assert_eq!(session.backtrack_last_user(&config).expect("Esc"), None);
+    assert_eq!(short_texts(session.conversation()), Vec::<String>::new());
+    assert_eq!(loaded_texts(&fixture), Vec::<String>::new());
+}
+
+/// `/rewind` to a message from before `/compact` brings back the
+/// conversation as it stood before the compaction, cut at that message, and
+/// a load gives the same; so do the next Esc and `/rewind`'s list.
+#[test]
+fn rewind_to_a_message_from_before_compact_brings_that_conversation_back() {
+    let (fixture, mut session, config) = compactable_session();
+    compact(&mut session, &config);
+    let third = fixture.users()[2].0.clone();
+
+    session
+        .rewind_to_checkpoint(&config, &third, RewindMode::Conversation, false)
+        .expect("rewind");
+    let two_turns = [
+        "user: prompt 1",
+        "assistant: reply 1",
+        "user: prompt 2",
+        "assistant: reply 2",
+    ];
+    assert_eq!(short_texts(session.conversation()), two_turns);
+    assert_eq!(loaded_texts(&fixture), two_turns);
+    assert_eq!(
+        rewind_list(&fixture)
+            .iter()
+            .map(|prompt| prompt.split(' ').take(2).collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>(),
+        ["prompt 1", "prompt 2"]
+    );
+
+    session.backtrack_last_user(&config).expect("Esc");
+    assert_eq!(
+        short_texts(session.conversation()),
+        ["user: prompt 1", "assistant: reply 1"]
+    );
+    assert_eq!(
+        loaded_texts(&fixture),
+        ["user: prompt 1", "assistant: reply 1"]
+    );
+}

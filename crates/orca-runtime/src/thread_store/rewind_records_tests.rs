@@ -4,7 +4,9 @@
 //! - `session.rewind` markers fold into the loaded transcript (kept counts cut
 //!   messages/compactions/summaries) and later appends still replay correctly.
 //! - Code-only rewind records (`conversation: None`) never cut the transcript.
-//! - Unknown conversation rewind kinds fail closed.
+//! - A rewind record that cannot be applied is skipped.
+//! - A rewind to a message from before a compaction cuts the conversation as
+//!   it stood then.
 //! - `session.snapshot` records are audit-only: they never change messages.
 //! - `read_transcript_until_effective` / `read_transcript_before_message`
 //!   operate on the rewind-folded effective history, not the raw log.
@@ -349,12 +351,16 @@ fn read_transcript_until_effective_uses_the_rewound_history() {
     });
 }
 
+/// A rewind record that cannot be applied, of a kind this version does not
+/// know or with counts past the end of the conversation, does not make the
+/// conversation impossible to open: it is skipped, and the conversation
+/// loads as it was before it, with what came after it.
 #[test]
-fn unknown_conversation_rewind_kind_fails_closed() {
+fn a_rewind_that_cannot_be_applied_is_skipped() {
     crate::history::with_redirected_orca_home("rewind-unknown-kind", |_home| {
         let mut fixture = Fixture::new();
         let (user_one, _) = fixture.append_turn("hello", "hi");
-        let mut record = rewind_record(&fixture.session_id, &user_one, 1);
+        let mut record = rewind_record(&fixture.session_id, &user_one, 0);
         record.conversation = Some(ConversationRewindRecord {
             kind: "future_mode".to_string(),
             summary: Some("summarized".to_string()),
@@ -364,15 +370,99 @@ fn unknown_conversation_rewind_kind_fails_closed() {
             .writer
             .append_session_rewind(record)
             .expect("append reserved-kind rewind record");
+        fixture.append_rewind("", 9);
+        fixture.append_turn("again", "hi again");
 
-        let error =
-            read_transcript(&fixture.path).expect_err("unknown rewind kind must fail closed");
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-        assert!(
-            error.to_string().contains("future_mode"),
-            "error must name the unsupported kind: {error}"
+        assert_eq!(
+            texts(&fixture.transcript()),
+            ["hello", "hi", "again", "hi again"]
         );
+        let warnings = super::skipped_rewind_warnings(&fixture.path).expect("warnings");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("its kind 'future_mode' is not known"));
+        assert!(warnings[1].contains("kept_messages=9 > 2"));
+        assert!(warnings.iter().all(|warning| warning.ends_with(
+            "so it was skipped: the conversation is loaded as it was before that rewind, with \
+             what came after it"
+        )));
     });
+}
+
+/// Compacts the conversation `fixture` saved to `kept`, as `/compact` saves
+/// it.
+fn append_compaction(fixture: &mut Fixture, before_messages: usize, kept: &[Message]) {
+    let mut compacted = orca_core::conversation::Conversation::new();
+    compacted.messages.extend(kept.iter().cloned());
+    let identity = crate::session::ManualCompactionPersistenceIdentity {
+        operation_id: crate::runtime_surface::SurfaceOperationId::try_from_bytes(
+            *uuid::Uuid::now_v7().as_bytes(),
+        )
+        .expect("a v7 id"),
+        snapshot_id: uuid::Uuid::now_v7().to_string(),
+    };
+    fixture
+        .writer
+        .append_manual_compaction_snapshot(
+            &identity,
+            before_messages,
+            "local_truncation",
+            &compacted,
+        )
+        .expect("append compaction snapshot");
+}
+
+/// Earlier versions saved a `/rewind` to a message from before `/compact`
+/// with the counts of the conversation before the compaction. Such a file
+/// opens, cut at that message of the conversation as it stood then, both
+/// when the counts are past the end of the compacted conversation and when
+/// they happen to fit it.
+#[test]
+fn a_rewind_saved_by_earlier_versions_after_compact_is_cut_at_its_message() {
+    for (target, kept) in [(1, 2_u32), (2, 4)] {
+        crate::history::with_redirected_orca_home("rewind-after-compact", |_home| {
+            let mut fixture = Fixture::new();
+            let mut users = Vec::new();
+            for turn in 1..=4 {
+                users.push(
+                    fixture
+                        .append_turn(&format!("prompt {turn}"), &format!("reply {turn}"))
+                        .0,
+                );
+            }
+            let assistant = |text: &str| Message::Assistant {
+                cut_short: None,
+                content: Some(text.to_string()),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                pinned: false,
+            };
+            append_compaction(
+                &mut fixture,
+                8,
+                &[Message::user("prompt 4".to_string()), assistant("reply 4")],
+            );
+            assert_eq!(texts(&fixture.transcript()), ["prompt 4", "reply 4"]);
+
+            fixture.append_rewind(&users[target], kept);
+
+            let expected = (1..=target)
+                .flat_map(|turn| [format!("prompt {turn}"), format!("reply {turn}")])
+                .collect::<Vec<_>>();
+            assert_eq!(texts(&fixture.transcript()), expected, "kept {kept}");
+            assert_eq!(
+                super::read_effective_user_messages(&fixture.path)
+                    .expect("effective user messages")
+                    .iter()
+                    .map(|message| message.prompt.clone())
+                    .collect::<Vec<_>>(),
+                expected
+                    .iter()
+                    .filter(|text| text.starts_with("prompt"))
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+        });
+    }
 }
 
 #[test]

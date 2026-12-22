@@ -1161,11 +1161,29 @@ pub(crate) fn take_back_last_message(
             .conversation_mut()
             .backtrack_persons_last_message(written_by_risso));
     };
+    // The conversation the model reads now: after a compaction, the
+    // compacted one. A message the compaction removed is not taken back.
     let Some(target) = read_last_message_sent_by_person(&path, written_by_risso)? else {
         return Ok(None);
     };
-    apply_rewind(session, config, &target, RewindMode::Conversation, false)
+    let at = match &target.message_id {
+        Some(message_id) => RewindAt::Message(message_id),
+        None => RewindAt::Position(target.position),
+    };
+    apply_rewind_at(session, config, at, RewindMode::Conversation, false)
         .map(|outcome| outcome.prompt)
+}
+
+/// Where a rewind goes.
+#[derive(Clone, Copy, Debug)]
+enum RewindAt<'a> {
+    /// The message saved as this id.
+    Message(&'a str),
+    /// The message at this position of the saved conversation as it stands,
+    /// which has no saved id: a compaction keeps its messages without them.
+    /// Its record names no message and cuts by its counts. Only the
+    /// conversation is rewound this way.
+    Position(usize),
 }
 
 /// Validates and (unless `dry_run`) applies a rewind to `target_message_id`.
@@ -1184,6 +1202,32 @@ pub(crate) fn apply_rewind(
     mode: RewindMode,
     dry_run: bool,
 ) -> io::Result<RewindOutcome> {
+    apply_rewind_at(
+        session,
+        config,
+        RewindAt::Message(target_message_id),
+        mode,
+        dry_run,
+    )
+}
+
+fn apply_rewind_at(
+    session: &mut InteractiveSession,
+    config: &RunConfig,
+    at: RewindAt<'_>,
+    mode: RewindMode,
+    dry_run: bool,
+) -> io::Result<RewindOutcome> {
+    let target_message_id = match at {
+        RewindAt::Message(message_id) => message_id,
+        RewindAt::Position(_) => "",
+    };
+    if matches!(at, RewindAt::Position(_)) && mode != RewindMode::Conversation {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a message saved without an id can only be taken back from the conversation",
+        ));
+    }
     let (transcript_path, writer_session_id) = {
         let writer = session.writer_mut().ok_or_else(|| {
             io::Error::new(
@@ -1201,7 +1245,7 @@ pub(crate) fn apply_rewind(
     let target_snapshot = snapshots
         .iter()
         .find(|snapshot| snapshot.at_message_id == target_message_id);
-    if mode.includes_conversation() && target_user.is_none() {
+    if mode.includes_conversation() && target_user.is_none() && matches!(at, RewindAt::Message(_)) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("no saved message matches '{target_message_id}'"),
@@ -1479,7 +1523,14 @@ pub(crate) fn apply_rewind(
             });
         }
     } else if mode.includes_conversation() {
-        let cut = read_transcript_before_message(&transcript_path, target_message_id)?;
+        let cut = match at {
+            RewindAt::Message(message_id) => {
+                read_transcript_before_message(&transcript_path, message_id)?
+            }
+            RewindAt::Position(position) => {
+                crate::thread_store::read_transcript_before_position(&transcript_path, position)?
+            }
+        };
         user_ordinal = cut.ordinal;
         prompt = Some(cut.prompt.clone());
         kept_messages = cut.kept_messages;

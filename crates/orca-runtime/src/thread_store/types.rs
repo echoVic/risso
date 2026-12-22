@@ -496,8 +496,9 @@ pub struct RewindFilesSummary {
 }
 
 /// One `session.rewind` record: the durable conversation cut applied when a
-/// transcript is folded. The kept counts are authoritative; `at_message_id`
-/// is used by the UI and for consistency checks.
+/// transcript is folded. The user message `at_message_id` names places the
+/// cut; a record that names none cuts by its counts, which count the folded
+/// conversation. See `thread_store::rewind_fold`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionRewindRecord {
     #[serde(default = "default_rewind_schema_version")]

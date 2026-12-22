@@ -320,7 +320,7 @@ $ORCA_HOME/rewind/
 ### 8.1 目标与状态定义
 
 - **target** = 某条用户消息的 `ConversationItemId`（`item_...`）。语义：**该消息提交时的文件状态**（即该 turn 开始前）。
-- 有效上下文内的消息才可选：被 `session.rewind` 回退掉、或被 compaction 覆盖掉的旧消息，选择器不展示（或展示但禁用，见 §10），避免「选到却无法回退」。
+- 可选的消息：当前对话里有 id 的用户消息，以及仍然有效的每次 compaction 之前那份对话里的用户消息（回退到后者会恢复 compaction 之前的对话，见 §9.5）。被 `session.rewind` 回退掉的消息不展示，避免「选到却无法回退」。
 - 文件状态对某路径 P 的求法（撤销日志反推）：
   1. 取 `ordinal >= target_ordinal` 的所有快照记录中**最早**触碰 P 的那条，其 `pre` 即 P 在目标时刻的状态。
   2. 全无触碰 → P 不动。
@@ -392,7 +392,11 @@ plan(target):
 ```
 
 - **为什么把摘要文本内联进记录**：Orca 的 transcript 是线性的，fold 无法可靠地「回填更早位置」；把 summary 直接放进 rewind 记录让载入折叠自洽、与 `ManualCompactionSnapshot`（`writer.rs:754-768`）同构，也不需要重写历史。
-- **为什么存 kept counts**：Orca 没有 parentUuid；按「截止记录位置的计数」截断是 O(1) 且与 compaction 重置兼容。`at_message_id` 仅用于 UI/校验（若计数与 id 对不上，fail closed 并报 `rewind_record_inconsistent`）。
+- **一条规则定位截断**（`thread_store/rewind_fold.rs`）：截断只在载入折叠出的消息列表里做，不在原始记录里做；记录里的计数是这份列表的计数。所以载入一条记录之后得到的，就是写记录时内存里的对话。
+  - `at_message_id` 指向列表里的一条用户消息：在这条消息处截断，计数不需要。
+  - 指向某次 compaction 之前那份列表里的用户消息：恢复那份列表，再在这条消息处截断（同 live 的 `/rewind`）。v0.6.5 及更早版本把这种回退写成了 compaction 之前那份列表的计数，载入时或者报 `kept_messages` 超出，或者静默得到错误的消息；按这条规则这些文件都能打开，并得到正确的对话。
+  - 不指向任何用户消息（例如 Esc 撤回 compaction 保留下来的消息：snapshot 里的消息没有 id，`at_message_id` 为空）：只按计数截断。
+  - 不能应用的记录（未知 kind，或没有消息可定位且计数超出列表）：跳过，并给出警告（stderr 与日志，每个文件只说一次）。对话按这条记录之前的状态载入，之后的记录照常折叠。
 - 载入折叠（`transcript_from_records` 增加一个 `Rewind` 分支）：
   - `truncate`：`messages.truncate(kept_messages)`；`compactions.truncate(kept_compactions)`；`summaries.truncate(kept_summaries)`。
   - `summarize_from`：同上截断到目标之前（kept 计数已按 `[0..target)` 计算），再把 `summary` 构造为一条 summary 系统消息追加到末尾；`summary_state` 同步重建。
@@ -465,8 +469,10 @@ plan(target):
 ### 9.5 与 compaction / summary
 
 - 自动 compaction 仍按原策略运行；`session.snapshot` 与 compaction 无关。
-- 手动/自动 compaction 在 transcript 里会重置消息列表（`ManualCompactionSnapshot`，`writer.rs:754-768`）；`session.rewind` 的 kept counts 在 fold 顺序中应用，二者兼容。
-- 若 target 消息已被 compaction 覆盖（不在 `messages` 视图里），拒绝并提示（同 CC）。
+- 手动/自动 compaction 在 transcript 里会重置消息列表（`ManualCompactionSnapshot`）；折叠保留 compaction 之前的那份列表，供回退到其中的消息时使用（§8.4）。
+- 若 target 消息来自 compaction 之前（不在当前 `messages` 视图里）：恢复 compaction 之前的对话，并在该消息处截断。这与 live `/rewind` 的行为一致，载入也得到同样的结果。
+- Esc 只在模型当前读到的对话里撤回：compaction 之后就是压缩后的对话。其中还有本人最后发的消息就在那里截断；一条都没有就什么也不撤回。Esc 不会把 compaction 移除的内容带回来。
+- `summarize_up_to` 把目标之前的一切换成摘要，也包括 compaction 之前的那些列表：之后不能再回退到其中的消息。
 - 部分总结复用摘要器，但要保证不与自动 compaction 并发：`/rewind` 要求 idle，天然互斥。
 
 ### 9.6 与 hooks
@@ -693,7 +699,7 @@ orca rewind --session <id|latest> [--at <message-id>] [--mode both|code|conversa
 ### 已落地（phase 1 + phase 2）
 
 - `crates/orca-rewind`：CAS blob 存储（sha256、zstd/raw、mode 保留、去重、GC）、撤销日志 planner（tombstone、untracked 检测、行级 stats、路径安全/排除目录）、两阶段 journal applier（原子写、备份、partial 报告、rollback）、`plan_diff_previews`（TUI 确认页的 unified diff），62 个单测。
-- transcript：`session.snapshot` / `session.rewind` / `session.snapshot_retention` 记录；durable append；载入 fold 支持 `truncate`、`summarize_from`（截断 + 末尾 pinned summary）、`summarize_up_to`（drain + 清空 compaction/summary + system prompt 后插入 summary），未知 kind fail closed；`read_snapshots` / `read_effective_user_messages` / `read_transcript_before_message` / `read_transcript_split_at_message` / `read_snapshot_retention`。
+- transcript：`session.snapshot` / `session.rewind` / `session.snapshot_retention` 记录；durable append；载入 fold 支持 `truncate`、`summarize_from`（截断 + 末尾 pinned summary）、`summarize_up_to`（drain + 清空 compaction/summary + system prompt 后插入 summary），不能应用的记录跳过并警告（§8.4）；`read_snapshots` / `read_effective_user_messages` / `read_transcript_before_message` / `read_transcript_split_at_message` / `read_snapshot_retention`。
 - runtime 捕获：turn 开始建 `RewindTurn`（thread extension，覆盖交互 `BacktrackableUser` 与 headless `PinnedUser`）；写工具 dispatch 前记前像；turn 末 post 摘要 + 有界观察 untracked + `line_diff_stats` change_stats + append snapshot；按 ordinal 保留最近 100 个检查点并追加 retention 水位。
 - runtime 协调器：`InteractiveSession::{rewind_checkpoints, rewind_to_checkpoint}`；文件恢复（plan → CAS 校验 → journal apply）与对话回退（truncate / summarize_from / summarize_up_to）；summarize 用 `orca_provider::summarize_range`（新增强制范围摘要 API，不受上下文压力门槛限制），dry-run 不调用模型；失败不写记录、不动内存；pending journal 检测与拒绝。
 - host/CLI：`RuntimeThreadHandle` / `RuntimeSurfaceThreadHandle::{list_rewind_checkpoints, rewind_checkpoint}`、`ThreadCommand` 两条空闲命令；`orca rewind` 支持 `--at/--mode(both|code|conversation|summarize-from|summarize-up-to)/--dry-run/--json/--force/--rollback OP_ID/--prune`（CLI summarize 也调用真实摘要器）。

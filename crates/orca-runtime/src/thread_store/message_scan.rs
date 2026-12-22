@@ -1,7 +1,7 @@
 //! Streaming reads of saved conversations for `history_search`.
 //!
 //! Only records that can hold a user prompt, an assistant reply, the session
-//! metadata or a conversation cut are parsed. Every other line, tool results
+//! metadata, a compaction or a conversation cut are parsed. Every other line, tool results
 //! above all, is recognized by its first bytes and skipped without parsing its
 //! body, so a large tool output costs one pass over its bytes.
 
@@ -14,12 +14,13 @@ use orca_core::conversation::is_rewindable_user_prompt;
 
 use super::assets::{self, HydrateImages};
 use super::local::{collect_session_files, sessions_dir};
-use super::types::{SessionMeta, SessionRecord, SessionRewindRecord, StoredMessage};
+use super::rewind_fold::{ConversationFold, FoldedConversation, FoldedMessage};
+use super::types::{SessionMeta, SessionRecord, StoredMessage};
 use super::writer::{
     conversation_record_from_semantic_event, open_history_reader, parse_session_record,
     validate_session_record,
 };
-use crate::history::SESSION_SCHEMA_VERSION;
+use crate::history::{ContextSummaryRecord, SESSION_SCHEMA_VERSION};
 
 /// The first bytes of a line that decide whether it is parsed. Serialized
 /// records put their `type` first, and a conversation message its `role`
@@ -146,44 +147,86 @@ impl<'b> SavedConversationReader<'b> {
     /// Offers each user prompt and assistant reply to `visit`, in order, and
     /// returns what it kept, except for messages a later `/rewind` removed
     /// from the conversation. Messages a summary or compaction replaced stay:
-    /// they were said, only shortened in the model's context.
+    /// they were said, only shortened in the model's context. A rewind is
+    /// placed as the loader places it: see [`super::rewind_fold`].
     pub(crate) fn messages<T>(
         mut self,
         mut visit: impl FnMut(SavedMessage<'_>) -> Option<T>,
     ) -> io::Result<Vec<T>> {
         let mut kept: Vec<Option<T>> = Vec::new();
-        // One slot per message of the folded conversation, in order: whether
-        // it is a system message, and the kept result it produced.
-        let mut slots: Vec<(bool, Option<usize>)> = Vec::new();
+        let mut fold = ConversationFold::<Slot>::default();
+        fold.keep_removed = true;
         loop {
             match self.next_line()? {
                 Line::End => break,
                 Line::Skipped { message } => {
                     if message {
-                        slots.push((false, None));
+                        fold.current.push_message(Slot::default(), None);
                     }
                 }
                 Line::Parse => match self.parse() {
-                    Some(SessionRecord::Message { message, .. }) => {
-                        let system = matches!(message, StoredMessage::System { .. });
+                    Some(SessionRecord::Message { id, message, .. }) => {
                         let result = offer(&message, &mut visit);
-                        slots.push((system, keep(&mut kept, result)));
+                        let slot = Slot {
+                            user: matches!(message, StoredMessage::User { .. }),
+                            system: matches!(message, StoredMessage::System { .. }),
+                            result: keep(&mut kept, result),
+                        };
+                        fold.current
+                            .push_message(slot, id.map(|id| id.as_str().to_owned()));
                     }
                     Some(SessionRecord::SemanticEvent { event }) => {
                         if let Ok(Some(record)) = conversation_record_from_semantic_event(&event) {
                             let result = offer(&record.message, &mut visit);
-                            slots.push((false, keep(&mut kept, result)));
+                            let slot = Slot {
+                                result: keep(&mut kept, result),
+                                ..Slot::default()
+                            };
+                            fold.current.push_message(
+                                slot,
+                                record.item_id.map(|id| id.as_str().to_owned()),
+                            );
                         }
                     }
+                    Some(SessionRecord::ContextCollapsed(record)) => {
+                        fold.current.push_compaction(record);
+                    }
+                    Some(SessionRecord::ContextSummary(record)) => {
+                        fold.current.push_summary(record);
+                    }
                     Some(SessionRecord::ManualCompactionSnapshot(snapshot)) => {
-                        slots = snapshot
-                            .messages
-                            .iter()
-                            .map(|message| (matches!(message, StoredMessage::System { .. }), None))
-                            .collect();
+                        let mut next = FoldedConversation::default();
+                        let after_messages = snapshot.messages.len();
+                        for message in &snapshot.messages {
+                            let slot = Slot {
+                                user: matches!(message, StoredMessage::User { .. }),
+                                system: matches!(message, StoredMessage::System { .. }),
+                                result: None,
+                            };
+                            next.push_message(slot, None);
+                        }
+                        if snapshot.rolling_summary.is_some() || !snapshot.summary_state.is_empty()
+                        {
+                            next.push_summary_before_messages(ContextSummaryRecord {
+                                summarized_at: snapshot.compacted_at,
+                                before_messages: snapshot.before_messages,
+                                after_messages,
+                                summary: snapshot.rolling_summary.unwrap_or_default(),
+                                summary_state: Some(snapshot.summary_state),
+                            });
+                        }
+                        fold.compact(next);
                     }
                     Some(SessionRecord::SessionRewind(rewind)) => {
-                        apply_rewind(&mut slots, &mut kept, &rewind);
+                        // Only a truncate removes what was said; the
+                        // summarizing kinds replace messages with a summary,
+                        // so what was said stays searchable.
+                        fold.apply_rewind(&rewind);
+                        for slot in fold.removed.drain(..) {
+                            if let Some(index) = slot.result {
+                                kept[index] = None;
+                            }
+                        }
                     }
                     _ => {}
                 },
@@ -308,49 +351,29 @@ fn keep<T>(kept: &mut Vec<Option<T>>, result: Option<T>) -> Option<usize> {
     Some(kept.len() - 1)
 }
 
-/// Mirrors how the transcript fold applies a conversation cut. Only a
-/// truncate drops what was said after the cut; the summarizing kinds replace
-/// messages with a summary, so what was said stays searchable.
-fn apply_rewind<T>(
-    slots: &mut Vec<(bool, Option<usize>)>,
-    kept: &mut [Option<T>],
-    rewind: &SessionRewindRecord,
-) {
-    let Some(conversation) = &rewind.conversation else {
-        return;
-    };
-    let summary = conversation.summary.is_some();
-    let kept_messages = usize::try_from(rewind.kept_messages)
-        .unwrap_or(usize::MAX)
-        .min(slots.len());
-    match conversation.kind.as_str() {
-        "truncate" => {
-            for (_, result) in slots.drain(kept_messages..) {
-                if let Some(index) = result {
-                    kept[index] = None;
-                }
-            }
-            if summary {
-                slots.push((true, None));
-            }
+/// One message of the folded conversation: whether it is a user or a
+/// system message, and the kept result it produced.
+#[derive(Default)]
+struct Slot {
+    user: bool,
+    system: bool,
+    result: Option<usize>,
+}
+
+impl FoldedMessage for Slot {
+    fn is_user(&self) -> bool {
+        self.user
+    }
+
+    fn is_system(&self) -> bool {
+        self.system
+    }
+
+    fn rewind_summary(_summary: &str, _pinned: bool) -> Self {
+        Self {
+            system: true,
+            ..Self::default()
         }
-        "summarize_from" => {
-            slots.truncate(kept_messages);
-            if summary {
-                slots.push((true, None));
-            }
-        }
-        "summarize_up_to" => {
-            let dropped = usize::try_from(rewind.dropped_messages)
-                .unwrap_or(usize::MAX)
-                .min(slots.len());
-            slots.drain(..dropped);
-            if summary {
-                let at = slots.iter().take_while(|(system, _)| *system).count();
-                slots.insert(at, (true, None));
-            }
-        }
-        _ => {}
     }
 }
 
@@ -413,7 +436,9 @@ fn classify(head: &[u8]) -> Head {
             b"session.meta"
             | b"conversation.message"
             | b"session.rewind"
-            | b"context.manual_compaction_snapshot",
+            | b"context.manual_compaction_snapshot"
+            | b"context.collapsed"
+            | b"context.summary",
             _,
         )) => Head::Parse,
         Some((b"event.semantic", end)) => match event_type(head, end) {
