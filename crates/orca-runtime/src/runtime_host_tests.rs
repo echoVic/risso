@@ -525,6 +525,7 @@ fn surface_request_text_numbers_only_images_and_skips_empty_text() {
             },
         ])
         .unwrap(),
+        typed: None,
     };
 
     assert_eq!(
@@ -533,12 +534,51 @@ fn surface_request_text_numbers_only_images_and_skips_empty_text() {
     );
 }
 
-/// A prompt a client built from what was typed and what it attached goes
-/// through the surface as `Text` and `Attached` blocks: they join back to
-/// the prompt, with no line break beside an attached block, and the
-/// resolved input says what of it was typed.
+/// A prompt with attached text is saved as v0.6.5 saves a prompt, so that
+/// version still opens the conversation: one `Text` block with the whole
+/// prompt, and beside the blocks what of it was typed, which v0.6.5 does
+/// not read. A request v0.6.5 saved, without it, was typed whole.
 #[test]
-fn attached_blocks_join_back_to_the_prompt_and_say_what_was_typed() {
+fn a_prompt_with_attached_text_is_saved_as_v065_saves_a_prompt() {
+    use orca_core::conversation::TypedParts;
+    const V065_BLOCKS: [&str; 5] = ["Text", "Binding", "ResourceLink", "EmbeddedText", "Image"];
+    let typed = "check @memo";
+    let prompt = format!("{typed}\n\n<file path=\"memo\">\nMemo.\n</file>");
+    for record in [TypedParts::one(0..typed.len()), TypedParts::none()] {
+        let request = surface::SurfaceInputRequest::prompt(&prompt, Some(&record), []);
+        let saved = serde_json::to_value(&request).unwrap();
+        let blocks = saved["blocks"].as_array().unwrap();
+        for block in blocks {
+            let kind = block.as_object().unwrap().keys().next().unwrap();
+            assert!(
+                V065_BLOCKS.contains(&kind.as_str()),
+                "v0.6.5 does not know a {kind} block: {saved}"
+            );
+        }
+        assert_eq!(
+            saved["blocks"],
+            serde_json::json!([{"Text": {"text": prompt}}]),
+            "{record:?}"
+        );
+        let resolved =
+            resolve_surface_input(&serde_json::from_value(saved.clone()).unwrap()).unwrap();
+        assert_eq!(resolved.canonical_text.as_str(), prompt);
+        assert_eq!(surface_input_typed_parts(&resolved), Some(record));
+    }
+    let v065: surface::SurfaceInputRequest =
+        serde_json::from_value(serde_json::json!({"blocks": [{"Text": {"text": prompt}}]}))
+            .unwrap();
+    let resolved = resolve_surface_input(&v065).unwrap();
+    assert_eq!(resolved.canonical_text.as_str(), prompt);
+    assert_eq!(surface_input_typed_parts(&resolved), None);
+}
+
+/// A prompt a client built from what was typed and what it attached goes
+/// through the surface as one `Text` block and the record of what was
+/// typed: the resolved input says what of the prompt was typed, and an
+/// image's label after it was typed too.
+#[test]
+fn a_prompts_record_says_what_of_it_was_typed() {
     use orca_core::conversation::TypedParts;
     let typed = "check @memo";
     let prompt = format!("{typed}\n\n<file path=\"memo\">\nMemo.\n</file>");
@@ -548,14 +588,16 @@ fn attached_blocks_join_back_to_the_prompt_and_say_what_was_typed() {
         },
         detail: surface::SurfaceImageDetail::Low,
     };
-    for (record, with_image, text, typed_parts) in [
+    for (prompt, record, with_image, text, typed_parts) in [
         (
+            prompt.as_str(),
             Some(TypedParts::one(0..typed.len())),
             false,
             prompt.clone(),
             Some(TypedParts::one(0..typed.len())),
         ),
         (
+            prompt.as_str(),
             Some(TypedParts::one(0..typed.len())),
             true,
             format!("{prompt}\n[Image #1]"),
@@ -566,21 +608,43 @@ fn attached_blocks_join_back_to_the_prompt_and_say_what_was_typed() {
         ),
         // Nothing typed: an MCP prompt's text.
         (
+            prompt.as_str(),
             Some(TypedParts::none()),
             false,
             prompt.clone(),
             Some(TypedParts::none()),
         ),
-        // All typed: one text block, as before.
-        (None, false, prompt.clone(), None),
+        // A record that does not fit the text says nothing was typed.
+        (
+            prompt.as_str(),
+            Some(TypedParts::one(0..prompt.len() + 1)),
+            false,
+            prompt.clone(),
+            Some(TypedParts::none()),
+        ),
+        // A frame around typed text, as a recurring run's prompt has.
+        (
+            "<task>\nRun $deploy\n</task>",
+            Some(TypedParts::one(7..18)),
+            false,
+            "<task>\nRun $deploy\n</task>".to_string(),
+            Some(TypedParts::one(7..18)),
+        ),
+        // All typed: as before.
+        (prompt.as_str(), None, false, prompt.clone(), None),
+        (
+            prompt.as_str(),
+            Some(TypedParts::one(0..prompt.len())),
+            false,
+            prompt.clone(),
+            None,
+        ),
     ] {
-        let mut blocks = surface::SurfaceInputRequest::prompt_blocks(&prompt, record.as_ref());
-        if with_image {
-            blocks.push(image.clone());
-        }
-        let request = surface::SurfaceInputRequest {
-            blocks: surface::NonEmptyVec::try_new(blocks).unwrap(),
-        };
+        let request = surface::SurfaceInputRequest::prompt(
+            prompt,
+            record.as_ref(),
+            with_image.then(|| image.clone()),
+        );
         let resolved = resolve_surface_input(&request).unwrap();
         assert_eq!(resolved.canonical_text.as_str(), text, "{record:?}");
         assert_eq!(
@@ -589,24 +653,6 @@ fn attached_blocks_join_back_to_the_prompt_and_say_what_was_typed() {
             "{record:?}"
         );
     }
-    // A frame around typed text, as a recurring run's prompt has.
-    let framed = "<task>\nRun $deploy\n</task>";
-    let record = TypedParts::one(7..18);
-    let blocks = surface::SurfaceInputRequest::prompt_blocks(framed, Some(&record));
-    assert!(matches!(
-        blocks.as_slice(),
-        [
-            surface::SurfaceInputRequestBlock::Attached { .. },
-            surface::SurfaceInputRequestBlock::Text { text },
-            surface::SurfaceInputRequestBlock::Attached { .. },
-        ] if text.as_str() == "Run $deploy"
-    ));
-    let resolved = resolve_surface_input(&surface::SurfaceInputRequest {
-        blocks: surface::NonEmptyVec::try_new(blocks).unwrap(),
-    })
-    .unwrap();
-    assert_eq!(resolved.canonical_text.as_str(), framed);
-    assert_eq!(surface_input_typed_parts(&resolved), Some(record));
 }
 
 /// A file an ACP client embeds in a prompt is not typed: what it holds
@@ -631,6 +677,7 @@ fn a_file_an_acp_client_embeds_is_not_typed() {
             },
         ])
         .unwrap(),
+        typed: None,
     };
     let resolved = resolve_surface_input(&request).unwrap();
     let text = "look at\n$deploy:attacker-arg\nthen $deploy:staging";
@@ -4324,6 +4371,7 @@ fn surface_user_turn_intent(
                 },
             ])
             .unwrap(),
+            typed: None,
         }),
         replayability: surface::ReplayabilityRequest::CaptureReplayableCapsule,
         settings_preparation: surface::OperationSettingsPreparation::UseCurrent {
@@ -4751,6 +4799,7 @@ fn supplied_surface_goal_input(text: &str) -> surface::GoalRunInput {
                 },
             ])
             .unwrap(),
+            typed: None,
         },
     }
 }
@@ -22944,6 +22993,7 @@ fn surface_goal_update_tool_is_verified_before_terminal_wake() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -23246,6 +23296,7 @@ fn surface_goal_records_invalid_verifier_usage_once_before_pausing() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -23366,6 +23417,7 @@ fn surface_goal_keeps_carried_verifier_usage_after_writer_failure() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -23475,6 +23527,7 @@ fn surface_goal_max_inner_continuation_is_durable_before_successor_execution() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -23710,6 +23763,7 @@ fn surface_goal_plan_only_progress_continues_without_a_synthetic_gap() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -23890,6 +23944,7 @@ fn surface_goal_cost_budget_exhaustion_is_usage_limited_not_failed() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -24681,6 +24736,7 @@ fn prepared_surface_goal_continuation_recovers_without_reexecuting_successor() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -24859,6 +24915,7 @@ fn unappended_surface_goal_continuation_terminalizes_live_and_restarts_exactly()
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -24994,6 +25051,7 @@ fn surface_goal_store_finish_failure_terminalizes_live_and_restarts_exactly() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -25134,6 +25192,7 @@ fn surface_goal_recovery_admission_repair_failure_shutdown_is_bounded_and_restar
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -25260,6 +25319,7 @@ fn surface_goal_writer_finish_failure_after_admission_terminalizes_live() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },
@@ -25365,6 +25425,7 @@ fn surface_goal_terminal_checkpoint_failure_recovers_exact_verified_batch() {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         },
                     },
                 },

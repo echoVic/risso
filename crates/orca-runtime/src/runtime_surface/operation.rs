@@ -145,51 +145,27 @@ pub enum SurfaceInputRequestBlock {
         #[serde(default)]
         detail: SurfaceImageDetail,
     },
-    /// Text the client put in the prompt that the person did not type: what
-    /// an `@` mention attached, the text of an MCP prompt they ran, the
-    /// frame of a recurring run. It joins `Text` or `Attached` text beside it
-    /// with no line break, and it never invokes a skill.
-    Attached {
-        text: DisplayText,
-    },
 }
 
 impl SurfaceInputRequest {
-    /// The text blocks of `text`, the prompt a client built: `Text` for
-    /// each part `typed` names and `Attached` for the rest, which join back
-    /// to `text`. Without a record all of it was typed.
-    pub fn prompt_blocks(
+    /// The request for `text`, the prompt a client built, followed by
+    /// `more` blocks, such as its images: `text` goes as one `Text` block,
+    /// as v0.6.5 sends a prompt, and `typed`, what of it the person typed,
+    /// goes beside the blocks. Without a record all of it was typed.
+    pub fn prompt(
         text: &str,
         typed: Option<&orca_core::conversation::TypedParts>,
-    ) -> Vec<SurfaceInputRequestBlock> {
-        let Some(parts) = typed.filter(|typed| typed.parts(text).is_some()) else {
-            return vec![SurfaceInputRequestBlock::Text {
-                text: DisplayText::new(text),
-            }];
-        };
-        let mut blocks = Vec::new();
-        let mut end = 0;
-        let attach = |blocks: &mut Vec<_>, piece: &str| {
-            if !piece.is_empty() {
-                blocks.push(SurfaceInputRequestBlock::Attached {
-                    text: DisplayText::new(piece),
-                });
-            }
-        };
-        for range in parts.ranges() {
-            attach(&mut blocks, &text[end..range.start]);
-            blocks.push(SurfaceInputRequestBlock::Text {
-                text: DisplayText::new(&text[range.clone()]),
-            });
-            end = range.end;
+        more: impl IntoIterator<Item = SurfaceInputRequestBlock>,
+    ) -> Self {
+        let blocks = std::iter::once(SurfaceInputRequestBlock::Text {
+            text: DisplayText::new(text),
+        })
+        .chain(more)
+        .collect();
+        Self {
+            blocks: NonEmptyVec::try_new(blocks).expect("a prompt has its text block"),
+            typed: typed.cloned(),
         }
-        attach(&mut blocks, &text[end..]);
-        if blocks.is_empty() {
-            blocks.push(SurfaceInputRequestBlock::Text {
-                text: DisplayText::new(""),
-            });
-        }
-        blocks
     }
 }
 
@@ -217,21 +193,31 @@ pub enum SurfaceInputBlock {
         source: SurfaceImageSource,
         detail: SurfaceImageDetail,
     },
-    Attached {
-        text: DisplayText,
-    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SurfaceInput {
     pub blocks: NonEmptyVec<SurfaceInputBlock>,
     pub canonical_text: DisplayText,
+    /// What of `canonical_text` the person typed, when not all of it: the
+    /// request's record, and never an embedded file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<orca_core::conversation::TypedParts>,
     pub bindings_digest: Sha256Digest,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SurfaceInputRequest {
     pub blocks: NonEmptyVec<SurfaceInputRequestBlock>,
+    /// What of the request's text the person typed, as byte ranges of the
+    /// text the runtime joins from the blocks; the rest a client attached,
+    /// such as what an `@` mention read, an MCP prompt's text or a recurring
+    /// run's frame, and it invokes no skill. Without it, the `Text` blocks
+    /// and image labels were typed. v0.6.5 and earlier do not read it, and
+    /// the digest of a saved batch leaves it out, so they open a conversation
+    /// that has it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub typed: Option<orca_core::conversation::TypedParts>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -801,6 +787,102 @@ pub struct OperationRecord {
     pub pending_control: Option<PendingControlIntent>,
     pub finalization: Option<OperationFinalizationRecord>,
     pub terminal: Option<OperationTerminalRecord>,
+}
+
+// The records of what was typed are new since v0.6.5. A saved batch keeps
+// them, but its digest is taken without them: v0.6.5 leaves them out as it
+// reads the batch, recomputes the digest and must find the same one to open
+// the conversation.
+
+impl Replayability {
+    fn has_typed_record(&self) -> bool {
+        matches!(
+            self,
+            Self::Replayable {
+                request: Some(SurfaceInputRequest { typed: Some(_), .. }),
+                ..
+            }
+        )
+    }
+
+    fn leave_out_typed_record(&mut self) {
+        if let Self::Replayable {
+            request: Some(request),
+            ..
+        } = self
+        {
+            request.typed = None;
+        }
+    }
+}
+
+impl SurfaceResolvedInputFact {
+    fn has_typed_record(&self) -> bool {
+        matches!(
+            self,
+            Self::Replayable {
+                input: SurfaceInput { typed: Some(_), .. },
+                ..
+            }
+        )
+    }
+
+    fn leave_out_typed_record(&mut self) {
+        if let Self::Replayable { input, .. } = self {
+            input.typed = None;
+        }
+    }
+
+    /// The fact as v0.6.5 reads it, for the digest of its batch.
+    pub(super) fn for_v1_event(&self) -> std::borrow::Cow<'_, Self> {
+        if !self.has_typed_record() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut fact = self.clone();
+        fact.leave_out_typed_record();
+        std::borrow::Cow::Owned(fact)
+    }
+}
+
+impl GenerationRecord {
+    fn has_typed_record(&self) -> bool {
+        self.replayability.has_typed_record()
+            || matches!(&self.input, GenerationInputState::Resolved { fact, .. } if fact.has_typed_record())
+    }
+
+    fn leave_out_typed_record(&mut self) {
+        self.replayability.leave_out_typed_record();
+        if let GenerationInputState::Resolved { fact, .. } = &mut self.input {
+            fact.leave_out_typed_record();
+        }
+    }
+
+    /// The record as v0.6.5 reads it, for the digest of its batch.
+    pub(super) fn for_v1_event(&self) -> std::borrow::Cow<'_, Self> {
+        if !self.has_typed_record() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut generation = self.clone();
+        generation.leave_out_typed_record();
+        std::borrow::Cow::Owned(generation)
+    }
+}
+
+impl OperationRecord {
+    /// The record as v0.6.5 reads it, for the digest of its batch.
+    pub(super) fn for_v1_event(&self) -> std::borrow::Cow<'_, Self> {
+        if !self.intent.initial_replayability.has_typed_record()
+            && !self.generations.iter().any(GenerationRecord::has_typed_record)
+        {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut operation = self.clone();
+        operation.intent.initial_replayability.leave_out_typed_record();
+        for generation in &mut operation.generations {
+            generation.leave_out_typed_record();
+        }
+        std::borrow::Cow::Owned(operation)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

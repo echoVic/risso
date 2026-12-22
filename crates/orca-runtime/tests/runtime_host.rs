@@ -6991,6 +6991,7 @@ mod scheduled_runs {
                                 text: DisplayText::new("take two requests"),
                             }])
                             .unwrap(),
+                            typed: None,
                         }),
                         replayability: ReplayabilityRequest::CaptureReplayableCapsule,
                         settings_preparation: OperationSettingsPreparation::UseCurrent {

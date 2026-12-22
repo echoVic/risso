@@ -1748,6 +1748,7 @@ fn item_assistant_tool_and_interaction_families_reduce_closed_state() {
             }])
             .unwrap(),
             canonical_text: DisplayText::new("hello"),
+            typed: None,
             bindings_digest: digest(47),
         },
         request_digest: digest(48),

@@ -3697,6 +3697,7 @@ impl HeadlessSurfaceSession {
                     },
                 ])
                 .expect("headless prompt has one input block"),
+                typed: None,
             }),
             replayability: surface::ReplayabilityRequest::CaptureReplayableCapsule,
             settings_preparation: surface::OperationSettingsPreparation::UseCurrent {
@@ -13122,89 +13123,101 @@ fn recovered_surface_terminals(
     Ok(terminals)
 }
 
-/// How a piece of a prompt's text, from one input block, joins the pieces
-/// beside it and whether a person typed it.
+/// What a piece of a prompt's text, from one input block, is.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum PromptPiece {
-    /// Text the person typed.
-    Typed,
-    /// The label of an image they attached.
+    /// The text of a `Text` block: typed, where the request's record says
+    /// so, or all of it without one.
+    Text,
+    /// The label of an image the person attached.
     Image,
-    /// A file an ACP client embedded: not typed, but joined with a line
-    /// break, as before.
+    /// A file an ACP client embedded: never typed.
     Embedded,
-    /// Text the client attached: it joins typed or attached text beside it
-    /// with no line break.
-    Attached,
-}
-
-impl PromptPiece {
-    fn joins_without_a_break(self, next: Self) -> bool {
-        use PromptPiece::{Attached, Typed};
-        matches!(
-            (self, next),
-            (Attached, Typed | Attached) | (Typed, Attached)
-        )
-    }
 }
 
 /// A prompt's text from its pieces, in order, and what of it a person typed:
-/// `None` when they typed all of it. Pieces join with a line break, but none
-/// is put between attached text and typed or attached text beside it, and
-/// empty pieces are left out.
+/// `None` when they typed all of it. Pieces join with a line break, and
+/// empty pieces are left out. `record` is the request's: the byte ranges of
+/// the joined text that were typed, which only the text pieces can be; one
+/// that does not fit the text says nothing was.
 fn join_prompt_pieces<'a>(
     pieces: impl IntoIterator<Item = (std::borrow::Cow<'a, str>, PromptPiece)>,
+    record: Option<&orca_core::conversation::TypedParts>,
 ) -> (String, Option<orca_core::conversation::TypedParts>) {
     let mut text = String::new();
-    let mut typed = Vec::new();
-    let mut untyped = false;
-    let mut previous = None;
+    let mut spans = Vec::new();
     for (piece, kind) in pieces {
         if piece.is_empty() {
             continue;
         }
-        if previous.is_some_and(|previous: PromptPiece| !previous.joins_without_a_break(kind)) {
+        if !text.is_empty() {
             text.push('\n');
         }
         let start = text.len();
         text.push_str(&piece);
-        match kind {
-            PromptPiece::Typed | PromptPiece::Image => typed.push(start..text.len()),
-            PromptPiece::Embedded | PromptPiece::Attached => untyped = true,
+        spans.push((start..text.len(), kind));
+    }
+    let record = record.map(|record| {
+        record
+            .parts(&text)
+            .map(|_| record.ranges().collect::<Vec<_>>())
+            .unwrap_or_default()
+    });
+    let mut typed = Vec::new();
+    let mut whole = true;
+    for (span, kind) in spans {
+        match (kind, &record) {
+            (PromptPiece::Image, _) | (PromptPiece::Text, None) => typed.push(span),
+            (PromptPiece::Text, Some(record)) => {
+                let before = typed.len();
+                typed.extend(
+                    record
+                        .iter()
+                        .map(|range| range.start.max(span.start)..range.end.min(span.end))
+                        .filter(|range| range.start < range.end),
+                );
+                whole &= typed[before..] == [span];
+            }
+            (PromptPiece::Embedded, _) => whole = false,
         }
-        previous = Some(kind);
     }
     (
         text,
-        untyped.then(|| orca_core::conversation::TypedParts::new(typed)),
+        (!whole).then(|| orca_core::conversation::TypedParts::new(typed)),
+    )
+}
+
+/// A request's text and what of it a person typed, when not all of it.
+fn surface_request_prompt(
+    request: &surface::SurfaceInputRequest,
+) -> (String, Option<orca_core::conversation::TypedParts>) {
+    let mut image_number = 0usize;
+    join_prompt_pieces(
+        request.blocks.as_slice().iter().filter_map(|block| {
+            Some(match block {
+                surface::SurfaceInputRequestBlock::Text { text } => {
+                    (text.as_str().into(), PromptPiece::Text)
+                }
+                surface::SurfaceInputRequestBlock::EmbeddedText { text, .. } => {
+                    (text.as_str().into(), PromptPiece::Embedded)
+                }
+                surface::SurfaceInputRequestBlock::Image { .. } => {
+                    image_number += 1;
+                    (
+                        format!("[Image #{image_number}]").into(),
+                        PromptPiece::Image,
+                    )
+                }
+                surface::SurfaceInputRequestBlock::Binding { .. }
+                | surface::SurfaceInputRequestBlock::ResourceLink { .. } => return None,
+            })
+        }),
+        request.typed.as_ref(),
     )
 }
 
 fn surface_request_text(request: &surface::SurfaceInputRequest) -> String {
-    let mut image_number = 0usize;
-    join_prompt_pieces(request.blocks.as_slice().iter().filter_map(|block| {
-        Some(match block {
-            surface::SurfaceInputRequestBlock::Text { text } => {
-                (text.as_str().into(), PromptPiece::Typed)
-            }
-            surface::SurfaceInputRequestBlock::EmbeddedText { text, .. } => {
-                (text.as_str().into(), PromptPiece::Embedded)
-            }
-            surface::SurfaceInputRequestBlock::Attached { text } => {
-                (text.as_str().into(), PromptPiece::Attached)
-            }
-            surface::SurfaceInputRequestBlock::Image { .. } => {
-                image_number += 1;
-                (
-                    format!("[Image #{image_number}]").into(),
-                    PromptPiece::Image,
-                )
-            }
-            surface::SurfaceInputRequestBlock::Binding { .. }
-            | surface::SurfaceInputRequestBlock::ResourceLink { .. } => return None,
-        })
-    }))
-    .0
+    surface_request_prompt(request).0
 }
 
 /// What of a resolved input's canonical text a person typed, when not all
@@ -13212,28 +13225,7 @@ fn surface_request_text(request: &surface::SurfaceInputRequest) -> String {
 pub(crate) fn surface_input_typed_parts(
     input: &surface::SurfaceInput,
 ) -> Option<orca_core::conversation::TypedParts> {
-    let mut image_number = 0usize;
-    let (text, typed) = join_prompt_pieces(input.blocks.as_slice().iter().filter_map(|block| {
-        Some(match block {
-            surface::SurfaceInputBlock::Text { text } => (text.as_str().into(), PromptPiece::Typed),
-            surface::SurfaceInputBlock::EmbeddedText { text, .. } => {
-                (text.as_str().into(), PromptPiece::Embedded)
-            }
-            surface::SurfaceInputBlock::Attached { text } => {
-                (text.as_str().into(), PromptPiece::Attached)
-            }
-            surface::SurfaceInputBlock::Image { .. } => {
-                image_number += 1;
-                (
-                    format!("[Image #{image_number}]").into(),
-                    PromptPiece::Image,
-                )
-            }
-            surface::SurfaceInputBlock::Binding { .. }
-            | surface::SurfaceInputBlock::ResourceLink { .. } => return None,
-        })
-    }));
-    typed.filter(|_| text == input.canonical_text.as_str())
+    input.typed.clone()
 }
 
 fn surface_request_images(request: &surface::SurfaceInputRequest) -> Option<Vec<ImageInput>> {
@@ -13416,15 +13408,14 @@ fn resolve_surface_input(request: &surface::SurfaceInputRequest) -> Option<surfa
                     detail: *detail,
                 })
             }
-            surface::SurfaceInputRequestBlock::Attached { text } => {
-                Some(surface::SurfaceInputBlock::Attached { text: text.clone() })
-            }
         })
         .collect::<Option<Vec<_>>>()?;
     surface_request_images(request)?;
+    let (canonical_text, typed) = surface_request_prompt(request);
     Some(surface::SurfaceInput {
         blocks: surface::NonEmptyVec::try_new(blocks).ok()?,
-        canonical_text: surface::DisplayText::new(surface_request_text(request)),
+        canonical_text: surface::DisplayText::new(canonical_text),
+        typed,
         bindings_digest: surface_sha256(
             &serde_json::to_vec(request).expect("surface input request is serializable"),
         ),
@@ -13441,6 +13432,7 @@ fn surface_input_for_persisted_presentation(
         }])
         .expect("persisted presentation input remains non-empty"),
         canonical_text,
+        typed: None,
         bindings_digest: input.bindings_digest.clone(),
     }
 }
@@ -17451,6 +17443,7 @@ fn prepare_goal_surface_continuation_worker(
             text: surface::DisplayText::new(continuation_prompt.as_str()),
         }])
         .expect("Goal continuation produces one input block"),
+        typed: None,
     };
     let continuation_input = resolve_surface_input(&continuation_request).ok_or_else(|| {
         RuntimeHostError::ThreadStartFailed {

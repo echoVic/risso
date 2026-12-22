@@ -3729,6 +3729,7 @@ impl ThreadActor {
                 )),
             }])
             .expect("continuation reference input is non-empty"),
+            typed: None,
         };
         let request_digest = surface_sha256(
             &serde_json::to_vec(&reference).expect("continuation reference is serializable"),

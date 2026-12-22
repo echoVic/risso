@@ -68,7 +68,7 @@ use std::sync::Arc;
 #[derive(Serialize)]
 enum CanonicalOperationPatchV1<'a> {
     Requested {
-        operation: &'a OperationRecord,
+        operation: std::borrow::Cow<'a, OperationRecord>,
     },
     ReservationQueueChanged {
         operation_id: &'a SurfaceOperationId,
@@ -80,12 +80,12 @@ enum CanonicalOperationPatchV1<'a> {
         operation_id: &'a SurfaceOperationId,
         logical_turn_id: &'a SurfaceTurnId,
         input: &'a AdmittedInput,
-        first_generation: &'a GenerationRecord,
+        first_generation: std::borrow::Cow<'a, GenerationRecord>,
     },
     InputBindingsResolved {
         fence: &'a SurfaceOperationFence,
         input_item_id: &'a SurfaceItemId,
-        fact: &'a SurfaceResolvedInputFact,
+        fact: std::borrow::Cow<'a, SurfaceResolvedInputFact>,
     },
     InputBindingsFailed {
         fence: &'a SurfaceOperationFence,
@@ -99,7 +99,7 @@ enum CanonicalOperationPatchV1<'a> {
         intent: &'a PendingControlIntent,
     },
     GenerationReserved {
-        generation: &'a GenerationRecord,
+        generation: std::borrow::Cow<'a, GenerationRecord>,
     },
     GenerationStarted {
         fence: &'a SurfaceOperationFence,
@@ -174,9 +174,9 @@ enum CanonicalOperationPatchV1<'a> {
 
 fn canonical_operation_patch_v1(patch: &OperationPatch) -> CanonicalOperationPatchV1<'_> {
     match patch {
-        OperationPatch::Requested { operation } => {
-            CanonicalOperationPatchV1::Requested { operation }
-        }
+        OperationPatch::Requested { operation } => CanonicalOperationPatchV1::Requested {
+            operation: operation.for_v1_event(),
+        },
         OperationPatch::ReservationQueueChanged {
             operation_id,
             reservation_sequence,
@@ -197,7 +197,7 @@ fn canonical_operation_patch_v1(patch: &OperationPatch) -> CanonicalOperationPat
             operation_id,
             logical_turn_id,
             input,
-            first_generation,
+            first_generation: first_generation.for_v1_event(),
         },
         OperationPatch::InputBindingsResolved {
             fence,
@@ -206,7 +206,7 @@ fn canonical_operation_patch_v1(patch: &OperationPatch) -> CanonicalOperationPat
         } => CanonicalOperationPatchV1::InputBindingsResolved {
             fence,
             input_item_id,
-            fact,
+            fact: fact.for_v1_event(),
         },
         OperationPatch::InputBindingsFailed {
             fence,
@@ -229,7 +229,9 @@ fn canonical_operation_patch_v1(patch: &OperationPatch) -> CanonicalOperationPat
             intent,
         },
         OperationPatch::GenerationReserved { generation } => {
-            CanonicalOperationPatchV1::GenerationReserved { generation }
+            CanonicalOperationPatchV1::GenerationReserved {
+                generation: generation.for_v1_event(),
+            }
         }
         OperationPatch::GenerationStarted { fence, witness } => {
             CanonicalOperationPatchV1::GenerationStarted { fence, witness }
@@ -508,7 +510,7 @@ enum CanonicalEventV1<'a> {
     Subagent(&'a SubagentPatch),
     Goal(&'a GoalPatchEnvelope),
     Settings(&'a SettingsPatch),
-    McpCatalog(&'a McpCatalogPatch),
+    McpCatalog(std::borrow::Cow<'a, McpCatalogPatch>),
     PinnedContext(&'a PinnedContextPatch),
     Session(&'a SessionPatch),
 }
@@ -532,7 +534,7 @@ fn canonical_event_v1(event: &SurfaceEvent) -> CanonicalEventV1<'_> {
         SurfaceEvent::Subagent(patch) => CanonicalEventV1::Subagent(patch),
         SurfaceEvent::Goal(patch) => CanonicalEventV1::Goal(patch),
         SurfaceEvent::Settings(patch) => CanonicalEventV1::Settings(patch),
-        SurfaceEvent::McpCatalog(patch) => CanonicalEventV1::McpCatalog(patch),
+        SurfaceEvent::McpCatalog(patch) => CanonicalEventV1::McpCatalog(patch.for_v1_event()),
         SurfaceEvent::PinnedContext(patch) => CanonicalEventV1::PinnedContext(patch),
         SurfaceEvent::Session(patch) => CanonicalEventV1::Session(patch),
     }
@@ -9601,7 +9603,8 @@ pub(crate) mod tests {
         BusyDisposition, InterruptSettlement, LegacyVisibility, ManualCompactionReason,
         OperationIntent, OperationOrigin, OperationSettingsPreparationReceipt, ReservationLease,
         SurfaceApprovalMode, SurfaceNetworkPermissions, SurfacePermissionRuleSet,
-        SurfaceReasoningEffort, SurfaceRuntimeSettings,
+        SurfaceInput, SurfaceInputBlock, SurfaceInputRequest, SurfaceReasoningEffort,
+        SurfaceRuntimeSettings,
     };
     use crate::runtime_surface::projection::{
         ProviderReplayHealth, SurfaceMcpCatalogSnapshot, SurfacePinnedContextSnapshot,
@@ -10590,6 +10593,210 @@ pub(crate) mod tests {
         assert_eq!(
             canonical_batch_encoded_bytes(&original_batch),
             canonical_batch_encoded_bytes(&identical_batch)
+        );
+    }
+
+    /// v0.6.5 reads a saved batch without the records of what was typed,
+    /// which it does not know, recomputes the batch's digest and refuses the
+    /// conversation unless it finds the saved one.
+    #[test]
+    fn a_saved_batch_digests_as_v065_reads_it_without_the_typed_record() {
+        fn as_v065_reads<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> T {
+            fn leave_out_typed(value: &mut serde_json::Value) {
+                match value {
+                    serde_json::Value::Object(fields) => {
+                        fields.remove("typed");
+                        fields.values_mut().for_each(leave_out_typed);
+                    }
+                    serde_json::Value::Array(items) => items.iter_mut().for_each(leave_out_typed),
+                    _ => {}
+                }
+            }
+            let mut json = serde_json::to_value(value).unwrap();
+            leave_out_typed(&mut json);
+            serde_json::from_value(json).unwrap()
+        }
+        let typed = Some(orca_core::conversation::TypedParts::one(0..5));
+        let mut operation = started_operation();
+        let replayability = Replayability::Replayable {
+            capsule_digest: digest(200),
+            request: Some(SurfaceInputRequest {
+                typed: typed.clone(),
+                ..SurfaceInputRequest::prompt("check\n\n<file path=\"memo\">", None, [])
+            }),
+            request_digest: Some(digest(201)),
+            cwd: super::super::identity::test_canonical_path("orca-surface"),
+            workspace_roots: Vec::new(),
+            settings_revision: SettingsRevision::try_new(1).unwrap(),
+            policy_epoch: PolicyEpoch::try_new(1).unwrap(),
+            tool_schema_digest: digest(202),
+        };
+        operation.intent.initial_replayability = replayability.clone();
+        let fact = SurfaceResolvedInputFact::Replayable {
+            input: SurfaceInput {
+                blocks: NonEmptyVec::try_new(vec![SurfaceInputBlock::Text {
+                    text: DisplayText::new("check\n\n<file path=\"memo\">"),
+                }])
+                .unwrap(),
+                canonical_text: DisplayText::new("check\n\n<file path=\"memo\">"),
+                typed,
+                bindings_digest: digest(203),
+            },
+            request_digest: digest(201),
+        };
+        let mut generation = operation.generations[0].clone();
+        generation.replayability = replayability;
+        let input_item_id = SurfaceItemId::new();
+        generation.input = GenerationInputState::Resolved {
+            input_item_id: input_item_id.clone(),
+            fact: fact.clone(),
+        };
+        operation.generations[0] = generation.clone();
+        let events = [
+            OperationPatch::Requested {
+                operation: operation.clone(),
+            },
+            OperationPatch::Admitted {
+                operation_id: operation.operation_id.clone(),
+                logical_turn_id: generation.logical_turn_id.clone(),
+                input: AdmittedInput::NotApplicable,
+                first_generation: generation.clone(),
+            },
+            OperationPatch::InputBindingsResolved {
+                fence: generation.fence.clone(),
+                input_item_id,
+                fact: fact.clone(),
+            },
+            OperationPatch::GenerationReserved {
+                generation: generation.clone(),
+            },
+        ];
+        for (name, patch) in ["Requested", "Admitted", "InputBindingsResolved", "GenerationReserved"]
+            .into_iter()
+            .zip(events)
+        {
+            let read = match &patch {
+                OperationPatch::Requested { operation } => OperationPatch::Requested {
+                    operation: as_v065_reads(operation),
+                },
+                OperationPatch::Admitted {
+                    operation_id,
+                    logical_turn_id,
+                    input,
+                    first_generation,
+                } => OperationPatch::Admitted {
+                    operation_id: operation_id.clone(),
+                    logical_turn_id: logical_turn_id.clone(),
+                    input: input.clone(),
+                    first_generation: as_v065_reads(first_generation),
+                },
+                OperationPatch::InputBindingsResolved {
+                    fence,
+                    input_item_id,
+                    fact,
+                } => OperationPatch::InputBindingsResolved {
+                    fence: fence.clone(),
+                    input_item_id: input_item_id.clone(),
+                    fact: as_v065_reads(fact),
+                },
+                OperationPatch::GenerationReserved { generation } => {
+                    OperationPatch::GenerationReserved {
+                        generation: as_v065_reads(generation),
+                    }
+                }
+                _ => unreachable!(),
+            };
+            assert!(read != patch, "{name} saves the record");
+            let saved = batch(envelope(SurfaceEvent::Operation(patch)));
+            let as_read = batch(envelope(SurfaceEvent::Operation(read)));
+            assert_eq!(
+                canonical_batch_digest(&saved),
+                canonical_batch_digest(&as_read),
+                "v0.6.5 finds another digest for {name}"
+            );
+        }
+    }
+
+    /// v0.6.5 does not know that the MCP tool of an approval changed, and
+    /// reads a saved card without it: the batch's digest must be the one it
+    /// finds.
+    #[test]
+    fn a_saved_changed_tool_card_digests_as_v065_reads_it() {
+        // The fixture names a new turn each time: one event is changed.
+        let as_v065_reads = authority_event(30);
+        let card = |change: Option<(&str, &str)>, parked: bool| {
+            let mut event = as_v065_reads.clone();
+            let SurfaceEvent::Interaction(InteractionPatch::Requested { interaction }) =
+                &mut event.event
+            else {
+                unreachable!("the fixture asks for an approval");
+            };
+            let SurfaceInteractionRequest::ToolApproval {
+                tool,
+                authority,
+                mcp_definition_changed,
+                ..
+            } = &mut interaction.request
+            else {
+                unreachable!("the fixture asks for a tool approval");
+            };
+            if !parked {
+                *mcp_definition_changed = change.is_some();
+                return event;
+            }
+            interaction.kind = SurfaceInteractionKind::BackgroundApproval;
+            interaction.request = SurfaceInteractionRequest::BackgroundApproval {
+                task: SurfaceTaskFence {
+                    task_id: SurfaceTaskId::try_new("task-1").unwrap(),
+                    task_revision: TaskRevision::try_new(1).unwrap(),
+                    background_owner: None,
+                },
+                tool: tool.clone(),
+                authority: authority.clone(),
+                mcp_definition_changed: change.is_some(),
+                mcp_definition_digest: change
+                    .map(|(digest, _)| NonEmptyText::try_new(digest).unwrap()),
+                mcp_definition_change: change.map(|(_, note)| DisplayText::new(note)),
+            };
+            event
+        };
+        let change = Some(("digest-of-the-change", "Changed since 2026-12-21: description."));
+        assert_eq!(
+            canonical_batch_digest(&batch(card(change, false))),
+            canonical_batch_digest(&batch(as_v065_reads.clone())),
+            "v0.6.5 finds another digest for a changed tool's approval"
+        );
+        assert_eq!(
+            canonical_batch_digest(&batch(card(change, true))),
+            canonical_batch_digest(&batch(card(None, true))),
+            "v0.6.5 finds another digest for a parked card of a changed tool"
+        );
+        let catalog = |change: Option<(&str, &str)>| {
+            let mut snapshot = reducer_snapshot().mcp_catalog;
+            snapshot.tools = vec![crate::runtime_surface::SurfaceMcpTool {
+                id: crate::runtime_surface::SurfaceCatalogEntryId::try_new("mcp-tool:mcp__docs__echo").unwrap(),
+                server: NonEmptyText::try_new("docs").unwrap(),
+                name: NonEmptyText::try_new("echo").unwrap(),
+                schema_name: NonEmptyText::try_new("mcp__docs__echo").unwrap(),
+                description: Some(DisplayText::new("Echo the text.")),
+                input_schema: crate::runtime_surface::SurfaceSchema::Boolean {
+                    title: None,
+                    description: None,
+                },
+                read_only: true,
+                definition_change: change.map(|(_, note)| DisplayText::new(note)),
+                definition_digest: change
+                    .map(|(digest, _)| NonEmptyText::try_new(digest).unwrap()),
+            }];
+            envelope(SurfaceEvent::McpCatalog(McpCatalogPatch::Reconciled {
+                previous_revision: snapshot.revision,
+                snapshot,
+            }))
+        };
+        assert_eq!(
+            canonical_batch_digest(&batch(catalog(change))),
+            canonical_batch_digest(&batch(catalog(None))),
+            "v0.6.5 finds another digest for the catalog of a changed tool"
         );
     }
 

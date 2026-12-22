@@ -4129,10 +4129,10 @@ impl ThreadActor {
         if self.resident_surface.0.is_none() || self.active.is_some() {
             return Err(UNAVAILABLE);
         }
-        let mut blocks = surface::SurfaceInputRequest::prompt_blocks(prompt, typed);
-        for image in images {
-            blocks.push(surface_image_request_block(image).ok_or(UNAVAILABLE)?);
-        }
+        let images = images
+            .iter()
+            .map(|image| surface_image_request_block(image).ok_or(UNAVAILABLE))
+            .collect::<Result<Vec<_>, _>>()?;
         let settings = &self
             .resident_surface
             .coordinator
@@ -4142,9 +4142,7 @@ impl ThreadActor {
         let intent = surface::OperationRequestIntent {
             correlation: surface::OperationIngressCorrelation::TuiUser,
             kind: surface::OperationKind::UserTurn,
-            input: Some(surface::SurfaceInputRequest {
-                blocks: surface::NonEmptyVec::try_new(blocks).map_err(|_| UNAVAILABLE)?,
-            }),
+            input: Some(surface::SurfaceInputRequest::prompt(prompt, typed, images)),
             replayability: surface::ReplayabilityRequest::CaptureReplayableCapsule,
             settings_preparation: surface::OperationSettingsPreparation::UseCurrent {
                 expected_settings_revision: settings.thread_revision,
@@ -10190,6 +10188,7 @@ mod jsonl_resume_generation_regression_tests {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         }),
                         replayability: surface::ReplayabilityRequest::CaptureReplayableCapsule,
                         settings_preparation: surface::OperationSettingsPreparation::UseCurrent {
@@ -10436,6 +10435,7 @@ mod jsonl_resume_generation_regression_tests {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         }),
                         replayability: surface::ReplayabilityRequest::CaptureReplayableCapsule,
                         settings_preparation: surface::OperationSettingsPreparation::UseCurrent {

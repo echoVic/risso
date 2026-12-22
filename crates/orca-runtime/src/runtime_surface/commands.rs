@@ -4590,6 +4590,7 @@ mod closed_command_domain_tests {
                 text: DisplayText::new("typed input"),
             }])
             .unwrap(),
+            typed: None,
         }
     }
 
