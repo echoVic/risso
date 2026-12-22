@@ -1725,3 +1725,109 @@ fn rewind_to_a_message_from_before_compact_brings_that_conversation_back() {
         ["user: prompt 1", "assistant: reply 1"]
     );
 }
+
+/// The prompts, replies and summaries of `conversation`, each prompt and
+/// reply cut to its first three words.
+fn texts_and_summaries(conversation: &Conversation) -> Vec<String> {
+    conversation
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::System { pinned: true, .. } => Some("summary".to_string()),
+            Message::User { content, .. } => Some(format!("user: {content}")),
+            Message::Assistant { content, .. } => Some(format!(
+                "assistant: {}",
+                content.as_deref().unwrap_or_default()
+            )),
+            _ => None,
+        })
+        .map(|text| text.split(' ').take(3).collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// After `/rewind` summarizes part of the conversation, `Esc` and
+/// `/rewind` cut it where the live conversation has the message, and a load
+/// gives the same, summary included: for both summaries, step after step,
+/// and after `/compact`.
+#[test]
+fn a_cut_after_a_summary_keeps_what_the_live_conversation_keeps() {
+    for compacted in [false, true] {
+        for mode in [RewindMode::SummarizeUpTo, RewindMode::SummarizeFrom] {
+            let case = format!("{mode:?}, after /compact: {compacted}");
+            let (fixture, mut session, config) = if compacted {
+                let (fixture, mut session, config) = compactable_session();
+                compact(&mut session, &config);
+                (fixture, session, config)
+            } else {
+                let mut fixture = Fixture::new();
+                for turn in 1..=4 {
+                    fixture.append_turn(&format!("prompt {turn}"), &format!("reply {turn}"));
+                }
+                let (session, config) = resumed_session(&fixture);
+                (fixture, session, config)
+            };
+            let agree = |session: &InteractiveSession, step: &str| {
+                let live = texts_and_summaries(session.conversation());
+                let (loaded, _) = resumed_session(&fixture);
+                assert_eq!(
+                    live,
+                    texts_and_summaries(loaded.conversation()),
+                    "{case}, after {step}: live, then loaded"
+                );
+                live
+            };
+            let third = fixture.users()[2].0.clone();
+            session
+                .rewind_to_checkpoint(&config, &third, mode, false)
+                .expect("summary");
+            let summarized = agree(&session, "the summary");
+            let last = if compacted { 8 } else { 4 };
+            let tail = (3..=last)
+                .flat_map(|turn| {
+                    [
+                        format!("user: prompt {turn}"),
+                        format!("assistant: reply {turn}"),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            let head = [
+                "user: prompt 1",
+                "assistant: reply 1",
+                "user: prompt 2",
+                "assistant: reply 2",
+            ];
+            match mode {
+                RewindMode::SummarizeUpTo => {
+                    assert_eq!(summarized[0], "summary", "{case}");
+                    assert_eq!(summarized[1..], tail, "{case}");
+                }
+                _ => {
+                    assert_eq!(summarized[..4], head, "{case}");
+                    assert_eq!(summarized[4..], ["summary"], "{case}");
+                }
+            }
+
+            session.backtrack_last_user(&config).expect("Esc");
+            let after_esc = agree(&session, "Esc");
+            match mode {
+                RewindMode::SummarizeUpTo => {
+                    assert_eq!(after_esc[0], "summary", "{case}");
+                    assert_eq!(after_esc[1..], tail[..tail.len() - 2], "{case}");
+                }
+                _ => assert_eq!(after_esc, head[..2], "{case}"),
+            }
+            session.backtrack_last_user(&config).expect("Esc");
+            agree(&session, "a second Esc");
+
+            let mut step = 0;
+            while let Some(message_id) = fixture.users().last().map(|user| user.0.clone()) {
+                step += 1;
+                session
+                    .rewind_to_checkpoint(&config, &message_id, RewindMode::Conversation, false)
+                    .expect("rewind");
+                agree(&session, &format!("/rewind {step}"));
+                assert!(step < 10, "{case}: /rewind keeps listing messages");
+            }
+        }
+    }
+}
