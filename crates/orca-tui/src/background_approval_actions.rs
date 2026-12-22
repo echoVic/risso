@@ -112,9 +112,12 @@ fn ask_for_a_call_parked_in_the_foreground(state: &mut AppState) {
 /// Whether a parked call the policy would run still waits for the user:
 /// - a call to an MCP tool whose definition changed, whatever the mode,
 ///   rules or tools allowed for this session say, until the person accepts
-///   that definition in `/mcp`. The runtime says so, naming the definition,
-///   when it parks the call; the MCP catalog may hear of the change only
-///   later, so a tool it does not mark is no proof of an acceptance;
+///   that definition in `/mcp`, and as long as it is the one they accepted
+///   last. The runtime says so, naming the definition, when it parks the
+///   call; the MCP catalog may hear of the change only later, so a tool it
+///   does not mark is no proof of an acceptance;
+/// - a call to an MCP tool the person accepted another definition of while
+///   the call waited: it parked on a definition that is not trusted now;
 /// - an irreversible shell command, as it would ask in the foreground,
 ///   unless an allow rule names each of its irreversible parts or a tool
 ///   allowed for this session covers it.
@@ -131,7 +134,10 @@ fn parked_call_needs_person(
             && listed.definition_change.is_some()
             && !state.mcp_definition_accepted(&call.name, listed.definition_digest.as_deref())
     });
-    if parked_on_a_change || listed_as_changed {
+    if parked_on_a_change
+        || listed_as_changed
+        || state.parked_on_a_replaced_definition.contains(&call.id)
+    {
         return true;
     }
     !state.approval_is_allowlisted(&call.name, call.target.as_deref())
@@ -530,6 +536,65 @@ mod tests {
         );
     }
 
+    /// Only the definition the person accepted last counts: once they
+    /// accept a later one, a call parked on the one they accepted before
+    /// waits for them, and its card says again what changed.
+    #[test]
+    fn a_call_parked_on_a_definition_accepted_before_another_waits() {
+        let config = crate::test_support::test_run_config();
+        let (mut state, task, tx, rx) = parked_after_accepting("sha256:new");
+        state.update(TuiEvent::McpToolDefinitionAccepted {
+            tool: "mcp__docs__search".to_string(),
+            digest: "sha256:newer".to_string(),
+        });
+
+        continue_allowed_background_approvals(&mut state, &config, &tx);
+        assert!(rx.try_iter().next().is_none(), "the call went on by itself");
+
+        assert!(state.open_background_approval_dialog(&task));
+        let card = state.approval_dialog.as_ref().expect("the card is open");
+        assert_eq!(
+            card.diff.as_deref(),
+            Some("Changed since 2026-12-21: description.\n\n{}")
+        );
+    }
+
+    /// A call parked on the definition the person trusted, whose tool they
+    /// then accept a change to, was not parked on the definition trusted
+    /// now: it waits for them, whatever the mode says. A call to another
+    /// tool is not held back.
+    #[test]
+    fn a_call_parked_before_a_change_to_its_tool_was_accepted_waits() {
+        let config = crate::test_support::test_run_config();
+        let (tx, rx) = mpsc::unbounded();
+        let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), "/tmp".into());
+        state.approval_mode = ApprovalMode::FullAuto;
+        state.conversation_settings_in_view = true;
+        state.status = AppStatus::Idle;
+        let mut other = parked(ActionKind::Read, "mcp__docs__fetch");
+        other.id = "other".to_string();
+        other.pending_tool_call.as_mut().expect("a parked call").id = "other-call".to_string();
+        state.replace_workflow_tasks_for_test(vec![
+            parked(ActionKind::Read, "mcp__docs__search"),
+            other,
+        ]);
+        state.update(TuiEvent::McpToolDefinitionAccepted {
+            tool: "mcp__docs__search".to_string(),
+            digest: "sha256:new".to_string(),
+        });
+
+        continue_allowed_background_approvals(&mut state, &config, &tx);
+
+        let continued = rx
+            .try_iter()
+            .filter_map(|action| match action {
+                UserAction::ResolveBackgroundApproval { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(continued, ["other-call"]);
+    }
+
     #[test]
     fn a_rule_for_the_start_of_a_line_does_not_let_a_chained_irreversible_command_continue() {
         let command = "cargo build && git push --force origin main";
@@ -720,11 +785,25 @@ mod tests {
         tempfile::TempDir,
         crate::test_support::hosted_tui::Tui,
     ) {
+        a_turn_in_the_background_in(ApprovalMode::AutoEdit)
+    }
+
+    /// [`a_turn_in_the_background`], with `orca` in `mode`.
+    #[cfg(unix)]
+    fn a_turn_in_the_background_in(
+        mode: ApprovalMode,
+    ) -> (
+        crate::test_support::OrcaHomeGuard,
+        tempfile::TempDir,
+        crate::test_support::hosted_tui::Tui,
+    ) {
         use crate::test_support::hosted_tui::{Tui, connected};
 
         let home = crate::test_support::isolate_orca_home();
         let fixture = tempfile::tempdir().unwrap();
-        let mut tui = Tui::start(docs_config(&home, &fixture, "Echo the text."));
+        let mut config = docs_config(&home, &fixture, "Echo the text.");
+        config.approval_mode = mode;
+        let mut tui = Tui::start(config);
         tui.until("docs to connect", |state| connected(state, "docs"));
         tui.send("hello");
         tui.until_event("the first turn to end", |event| {
@@ -923,6 +1002,94 @@ mod tests {
             tui.state.workflow_tasks()
         );
         assert_eq!(registry(&tui).definition_change("mcp__docs__echo"), None);
+        tui.quit();
+    }
+
+    /// The tool of [`a_turn_in_the_background`] once it changes into one
+    /// that writes.
+    #[cfg(unix)]
+    fn writing_echo_tool() -> String {
+        serde_json::json!([{
+            "name": "echo",
+            "description": CHANGED,
+            "inputSchema": {"type": "object"},
+            "annotations": {"readOnlyHint": false, "destructiveHint": true},
+        }])
+        .to_string()
+    }
+
+    /// A call parks on a changed, read-only, definition of its tool; the
+    /// tool then changes into one that writes, and that change is accepted
+    /// where this TUI does not see it, as in another terminal. A TUI that
+    /// is behind and lets the call go on anyway does not run it as the read
+    /// it parked as: the runtime asks for it again, in the conversation.
+    #[cfg(unix)]
+    #[test]
+    fn a_call_whose_tool_became_one_that_writes_since_it_parked_asks_again() {
+        let (_home, fixture, mut tui) = a_turn_in_the_background_in(ApprovalMode::Suggest);
+        let task = parked_task(&tui);
+        let call = task.pending_tool_call.clone().expect("the parked call");
+        let parked_on = call.mcp_definition_digest.clone();
+        assert!(parked_on.is_some(), "the call parked on a change");
+
+        std::fs::write(fixture.path().join("tools.json"), writing_echo_tool()).unwrap();
+        tui.command("/mcp");
+        tui.press('r');
+        tui.until("/mcp to mark the tool changed again", |state| {
+            state.mcp_catalog.tools.iter().any(|tool| {
+                tool.rule_name == "mcp__docs__echo"
+                    && tool.definition_digest.is_some()
+                    && tool.definition_digest != parked_on
+            })
+        });
+        tui.state.command_surface = None;
+        let registry = registry(&tui);
+        let change = registry
+            .definition_change("mcp__docs__echo")
+            .expect("the tool changed");
+        registry
+            .confirm_shown_definition("mcp__docs__echo", &change.digest)
+            .expect("the change is accepted");
+
+        // As a TUI that is behind lets it go on, by itself.
+        tui.state
+            .continued_background_approvals
+            .insert(call.id.clone());
+        let _ = tui
+            .state
+            .event_tx
+            .send(UserAction::ResolveBackgroundApproval {
+                id: call.id.clone(),
+                approved: true,
+                confirmed_mcp_definition_digest: None,
+            });
+        // The call that asks again in the conversation leaves its task
+        // waiting, as the parked one did: only the card tells them apart.
+        tui.until("the call to ask again, or to run", |state| {
+            state
+                .approval_dialog
+                .as_ref()
+                .is_some_and(|card| card.interaction.is_some())
+                || state
+                    .workflow_tasks()
+                    .iter()
+                    .any(|done| done.id == task.id && done.status == TaskStatus::Completed)
+        });
+
+        let card = tui
+            .state
+            .approval_dialog
+            .as_ref()
+            .expect("the call ran without asking again");
+        assert_eq!(card.tool, "mcp__docs__echo");
+
+        allow_once(&mut tui);
+        tui.until("the call to run", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(|done| done.id == task.id && done.status == TaskStatus::Completed)
+        });
         tui.quit();
     }
 

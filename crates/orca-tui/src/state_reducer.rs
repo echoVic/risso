@@ -1546,7 +1546,21 @@ impl AppState {
                 self.mcp_actions_in_flight.remove(&server);
             }
             TuiEvent::McpToolDefinitionAccepted { tool, digest } => {
-                self.accepted_mcp_definitions.insert((tool, digest));
+                // A call to the tool that waits on another definition, as
+                // on the one trusted before this change, no longer waits on
+                // the definition trusted now.
+                let replaced = self
+                    .workflow_tasks()
+                    .iter()
+                    .filter(|task| crate::workflow_panel::is_pending_background_approval(task))
+                    .filter_map(|task| task.pending_tool_call.as_ref())
+                    .filter(|call| {
+                        call.name == tool && call.mcp_definition_digest.as_ref() != Some(&digest)
+                    })
+                    .map(|call| call.id.clone())
+                    .collect::<Vec<_>>();
+                self.parked_on_a_replaced_definition.extend(replaced);
+                self.accepted_mcp_definitions.insert(tool, digest);
             }
             TuiEvent::McpPromptExpanded {
                 server,

@@ -78,7 +78,8 @@ use crate::runtime_actor::commit::{
 };
 use crate::runtime_actor::generation_context::{
     GenerationContextController, build_background_provider_response_events, published_reply_prefix,
-    records_request_action_and_target, rename_tool_calls_held_by_earlier_responses,
+    records_mcp_request_but_for_its_action, records_request_action_and_target,
+    rename_tool_calls_held_by_earlier_responses,
 };
 use crate::runtime_actor::goal::{
     ActiveGoalControl, GoalBlockingCompletion, GoalOperationController, GoalSurfaceWorkerResult,
@@ -580,6 +581,10 @@ pub struct HostedTurnRequest {
     mcp_elicitation_handler: Option<Arc<dyn McpElicitationHandler + Send + Sync>>,
     event_observer: Option<Arc<dyn EventObserver>>,
     continuation: Option<RuntimeTurnContinuation>,
+    /// For a background continuation: the Allow given for its parked call
+    /// no longer stands, and the call goes through the approval gate again
+    /// ([`Self::with_preapproval_withheld`]).
+    preapproval_withheld: bool,
     resumes_existing_turn: bool,
     task_id: Option<String>,
     main_session_task_id: Option<String>,
@@ -748,6 +753,7 @@ impl HostedTurnRequest {
             mcp_elicitation_handler: None,
             event_observer: None,
             continuation: None,
+            preapproval_withheld: false,
             resumes_existing_turn: false,
             task_id: None,
             main_session_task_id: None,
@@ -859,6 +865,15 @@ impl HostedTurnRequest {
 
     pub fn allows_goal_tools(&self) -> bool {
         self.allow_goal_tools
+    }
+
+    /// A background continuation whose parked call goes through the
+    /// approval gate again, as any call of the turn does, instead of
+    /// running on the Allow it parked for: the call is no longer the call
+    /// that Allow was given for.
+    pub fn with_preapproval_withheld(mut self) -> Self {
+        self.preapproval_withheld = true;
+        self
     }
 
     pub fn with_goal_usage_tracking(mut self, track_goal_usage: bool) -> Self {
@@ -1004,7 +1019,11 @@ impl HostedTurnRequest {
             .get(task_id)
             .and_then(|task| task.usage)
             .unwrap_or_default();
-        self.continuation = Some(continuation.into_runtime_turn_continuation());
+        let mut continuation = continuation.into_runtime_turn_continuation();
+        if self.preapproval_withheld {
+            continuation.preapproved_tool_call_id = None;
+        }
+        self.continuation = Some(continuation);
         self.resumes_existing_turn = true;
         self.task_id = Some(task_id.clone());
         self.main_session_task_id = Some(task_id.clone());
