@@ -13130,7 +13130,8 @@ enum PromptPiece {
     Typed,
     /// The label of an image they attached.
     Image,
-    /// A file an ACP client embedded.
+    /// A file an ACP client embedded: not typed, but joined with a line
+    /// break, as before.
     Embedded,
     /// Text the client attached: it joins typed or attached text beside it
     /// with no line break.
@@ -13168,10 +13169,8 @@ fn join_prompt_pieces<'a>(
         let start = text.len();
         text.push_str(&piece);
         match kind {
-            PromptPiece::Typed | PromptPiece::Image | PromptPiece::Embedded => {
-                typed.push(start..text.len())
-            }
-            PromptPiece::Attached => untyped = true,
+            PromptPiece::Typed | PromptPiece::Image => typed.push(start..text.len()),
+            PromptPiece::Embedded | PromptPiece::Attached => untyped = true,
         }
         previous = Some(kind);
     }
@@ -19019,7 +19018,11 @@ impl ThreadActor {
             return;
         }
         self.reset_alarm_wakes();
-        let typed = crate::mentions::expansion_typed_parts(&item.input.text, &prompt);
+        let typed = crate::mentions::expansion_typed_parts(
+            &item.input.text,
+            &item.input.mention_bindings,
+            &prompt,
+        );
         let start = match self.start_runtime_turn_on_surface(
             &prompt,
             typed.as_ref(),

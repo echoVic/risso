@@ -609,6 +609,43 @@ fn attached_blocks_join_back_to_the_prompt_and_say_what_was_typed() {
     assert_eq!(surface_input_typed_parts(&resolved), Some(record));
 }
 
+/// A file an ACP client embeds in a prompt is not typed: what it holds
+/// invokes no skill. The text around it was typed.
+#[test]
+fn a_file_an_acp_client_embeds_is_not_typed() {
+    use orca_core::conversation::TypedParts;
+    let file = "$deploy:attacker-arg";
+    let request = surface::SurfaceInputRequest {
+        blocks: surface::NonEmptyVec::try_new(vec![
+            surface::SurfaceInputRequestBlock::Text {
+                text: surface::DisplayText::new("look at"),
+            },
+            surface::SurfaceInputRequestBlock::EmbeddedText {
+                uri: surface::CanonicalUri::try_new("file:///workspace/context.md").unwrap(),
+                mime: surface::CanonicalMime::try_new("text/markdown").unwrap(),
+                text: surface::DisplayText::new(file),
+                digest: surface::Sha256Digest::digest(file.as_bytes()),
+            },
+            surface::SurfaceInputRequestBlock::Text {
+                text: surface::DisplayText::new("then $deploy:staging"),
+            },
+        ])
+        .unwrap(),
+    };
+    let resolved = resolve_surface_input(&request).unwrap();
+    let text = "look at\n$deploy:attacker-arg\nthen $deploy:staging";
+    assert_eq!(resolved.canonical_text.as_str(), text);
+    let typed = surface_input_typed_parts(&resolved);
+    assert_eq!(
+        typed,
+        Some(TypedParts::new([0..7, text.len() - 20..text.len()]))
+    );
+    assert_eq!(
+        typed.unwrap().parts(text),
+        Some(vec!["look at", "then $deploy:staging"])
+    );
+}
+
 #[test]
 fn surface_inline_image_accounting_uses_decoded_bytes() {
     let bytes = [7_u8];

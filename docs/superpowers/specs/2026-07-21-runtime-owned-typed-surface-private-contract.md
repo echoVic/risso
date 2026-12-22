@@ -539,7 +539,8 @@ one newline, except that no separator is put between an `Attached` block and
 a `Text` or `Attached` block beside it.
 `Attached` carries text the client put in a prompt that the person did not
 type: what an `@` mention attached, the text of an MCP prompt the person ran,
-the frame and notes of a recurring run. `Text` blocks and image markers are
+the frame and notes of a recurring run. `EmbeddedText` is not typed either.
+`Text` blocks and image markers are
 what the person typed; the runtime records which byte ranges of the user
 message they are, saves that record with the message, and only those ranges
 may invoke a skill or come back into the composer when the prompt is taken

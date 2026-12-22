@@ -2570,7 +2570,7 @@ fn run_thread_submit_async<W: Write + Send + 'static>(
             &submission.mcp_registry,
         ) {
             Ok(expanded) => {
-                typed = crate::mentions::expansion_typed_parts(&prompt, &expanded);
+                typed = crate::mentions::expansion_typed_parts(&prompt, &bindings, &expanded);
                 prompt = expanded;
             }
             Err(error) => {
@@ -2768,7 +2768,7 @@ fn run_stateless_submit_async<W: Write + Send + 'static>(
                     return write_locked_event(&writer, &id, ServerEvent::error(error));
                 }
             };
-        typed = crate::mentions::expansion_typed_parts(&prompt, &expanded);
+        typed = crate::mentions::expansion_typed_parts(&prompt, &bindings, &expanded);
         prompt = expanded;
     }
     run_config.output_format = OutputFormat::Jsonl;

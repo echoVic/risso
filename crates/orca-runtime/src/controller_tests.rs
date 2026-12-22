@@ -711,7 +711,7 @@ fn only_what_a_person_typed_invokes_a_skill_not_what_a_mention_pulled_in() {
                 &registry,
             )
             .unwrap();
-            let typed = crate::mentions::expansion_typed_parts(input, &prompt);
+            let typed = crate::mentions::expansion_typed_parts(input, &bindings, &prompt);
             ThreadTurnRequest::new(prompt).with_typed_parts(typed)
         };
 
