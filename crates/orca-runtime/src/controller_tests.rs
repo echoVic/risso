@@ -5240,6 +5240,139 @@ fn task_read_output_serves_a_child_agent_result() {
     assert_eq!(payload["kind"], "agent");
 }
 
+/// A call Risso refused never reached the server, so its result is Risso's
+/// text: a changed MCP tool nobody can confirm, an irreversible command
+/// nobody can confirm, and an MCP tool a deny rule refuses are not marked,
+/// and the turn has read nothing from outside.
+#[test]
+fn a_call_risso_denied_is_not_marked_and_leaves_the_turn_unmarked() {
+    use orca_core::approval_rules::PermissionRule;
+    use orca_core::approval_types::Decision;
+    let dir = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(dir.path());
+    let mut config = config(SubagentConfig::default());
+    config.cwd = Some(dir.path().into());
+    config.approval_mode = ApprovalMode::FullAuto;
+    config
+        .permission_rules
+        .rules
+        .push(PermissionRule::whole_tool(
+            "mcp__docs__lookup",
+            Decision::Deny,
+        ));
+    // Rules are checked for a tool that is not read-only.
+    let tool = |name: &str, read_only: bool| orca_core::mcp_types::McpTool {
+        server: "docs".to_string(),
+        name: name.to_string(),
+        schema_name: format!("mcp__docs__{name}"),
+        description: Some("Search the docs.".to_string()),
+        input_schema: serde_json::json!({"type": "object"}),
+        read_only,
+    };
+    let registry = McpRegistry::from_changed_tools_for_test(
+        vec![tool("search", true), tool("lookup", false)],
+        &["mcp__docs__search"],
+        dir.path().join("mcp-credentials.json"),
+    );
+    let mut session =
+        InteractiveSession::new_with_preloaded_and_mcp_registry(&config, "MCP", None, registry)
+            .unwrap();
+    let call = |index: usize, id: &str, name: &str, arguments: serde_json::Value| {
+        serde_json::json!({"index": index, "id": id, "type": "function",
+            "function": {"name": name, "arguments": arguments.to_string()}})
+    };
+    let calls = |calls: Vec<serde_json::Value>| {
+        serde_json::json!({"choices": [{
+            "delta": {"reasoning_content": "Call the tools.", "tool_calls": calls},
+            "finish_reason": "tool_calls"
+        }]})
+    };
+    let provider = serve_scripted_provider(
+        &mut config,
+        [
+            calls(vec![
+                call(0, "changed", "mcp__docs__search", serde_json::json!({})),
+                call(
+                    1,
+                    "push",
+                    "bash",
+                    serde_json::json!({"command": "git push --force origin main"}),
+                ),
+            ]),
+            scripted_reply(),
+            calls(vec![call(
+                0,
+                "ruled-out",
+                "mcp__docs__lookup",
+                serde_json::json!({}),
+            )]),
+        ],
+    );
+    let run = |session: &mut InteractiveSession| {
+        run_thread_turn_to_writer(
+            &config,
+            session,
+            &mut RuntimeSessionLifecycle::new("denied-calls"),
+            "Find a record",
+            io::sink(),
+            ControllerRunOptions::default(),
+        )
+        .unwrap()
+    };
+    assert_eq!(run(&mut session), RunStatus::Success);
+    assert!(session.conversation().external_reads().is_empty());
+    // A deny rule ends a run nobody attends, as it did before.
+    assert_eq!(run(&mut session), RunStatus::ApprovalRequired);
+    let requests = provider.join().unwrap();
+
+    let read = requests[1]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| {
+            (
+                message["tool_call_id"].as_str().unwrap().to_string(),
+                message["content"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let ruled_out = session
+        .conversation()
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            Message::Tool {
+                tool_call_id,
+                content,
+                ..
+            } if tool_call_id == "ruled-out" => Some(content.clone()),
+            _ => None,
+        })
+        .expect("the denied call's result");
+    assert_eq!(
+        read.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(),
+        ["changed", "push"]
+    );
+    for (id, content) in read.iter().chain([&("ruled-out".to_string(), ruled_out)]) {
+        assert!(!content.contains("external-data"), "{id}: {content}");
+    }
+    assert!(
+        read[0].1.contains(
+            "Denied: the definition of mcp__docs__search changed since it was approved. \
+             Ask the person to review it in /mcp."
+        ),
+        "{}",
+        read[0].1
+    );
+    assert!(
+        read[1].1.contains("nobody is here to confirm it"),
+        "{}",
+        read[1].1
+    );
+    assert!(session.conversation().external_reads().is_empty());
+}
+
 #[test]
 fn a_child_result_read_through_a_task_tool_is_external_when_the_child_read_a_page() {
     let registry = TaskRegistry::new("session-child-external".to_string());
