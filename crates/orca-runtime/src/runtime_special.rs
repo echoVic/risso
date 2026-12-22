@@ -480,8 +480,9 @@ impl RuntimeToolActorContext {
             })
             .collect::<Vec<_>>();
         // Subjects, commands and waiting calls are agents' text: marked when
-        // a listed task, one below it, or the one that made it read content
-        // from outside.
+        // a listed task or one below it read content from outside, or the
+        // child agent, workflow agent or scheduled run that made it did. The
+        // main conversation records no read, so it never marks this way.
         let read = task_registry.external_read_behind(&listed);
         let tasks = listed
             .into_iter()
