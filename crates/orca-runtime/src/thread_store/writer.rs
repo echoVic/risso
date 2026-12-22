@@ -3367,6 +3367,54 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_image_description_keeps_its_closing_marker_whatever_its_tail() {
+        use orca_core::conversation::{IMAGE_ANALYSIS_MESSAGE_PREFIX, is_internal_image_analysis};
+        use orca_core::external_content::{ExternalSource, mark, marked_sources, unmark};
+        use orca_core::history_redaction::redact_sensitive_text;
+        let screen = ExternalSource::new("computer", Some("com.apple.TextEdit"));
+        let mut unclosed = Vec::new();
+        for tail in [
+            "token: abc123",
+            "api_key=\"abc",
+            "sk-proj-0123456789abcdefghij",
+        ] {
+            let (_directory, path, mut writer) = new_transcript();
+            let text = format!("A text editor. {tail}");
+            let record = format!(
+                "{IMAGE_ANALYSIS_MESSAGE_PREFIX}{}]\n{}",
+                "a".repeat(64),
+                serde_json::json!({
+                    "trust": "untrusted_observation_data",
+                    "description": mark(&screen, &text),
+                    "image_count": 1,
+                    "query": "what is this?",
+                    "provenance": null,
+                })
+            );
+            assert!(is_internal_image_analysis(&record));
+            writer.enter_turn(TurnId::new());
+            writer.append_message(&Message::user(record)).unwrap();
+            let saved = read_transcript(&path).unwrap().messages;
+            let Some(Message::User { content, .. }) = saved.last() else {
+                panic!("{saved:?}");
+            };
+            assert!(is_internal_image_analysis(content), "{tail}: {content}");
+            let (_, body) = content.split_once('\n').unwrap();
+            let saved_record: serde_json::Value = serde_json::from_str(body).unwrap();
+            let description = saved_record["description"].as_str().unwrap();
+            // A reload finds the block, so the turn's read is rebuilt.
+            if marked_sources(description) != [screen.clone()] {
+                unclosed.push(format!("{tail}: {description}"));
+                continue;
+            }
+            // The description is redacted as it would be unmarked.
+            assert_eq!(unmark(description), redact_sensitive_text(&text), "{tail}");
+            assert_ne!(redact_sensitive_text(&text), text, "{tail}");
+        }
+        assert!(unclosed.is_empty(), "{unclosed:#?}");
+    }
+
+    #[test]
     fn a_resumed_session_shows_people_no_marker_lines() {
         use orca_core::conversation::RawToolCall;
         use orca_core::external_content::{ExternalSource, mark};

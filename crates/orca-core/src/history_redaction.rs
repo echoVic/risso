@@ -1,11 +1,39 @@
 use crate::redaction::{is_sensitive_key, redact_sensitive_text as redact_plain_text};
 
 pub fn redact_sensitive_text(value: &str) -> String {
-    // Risso's marker lines never go through the redactor. The text of each
-    // marked block is redacted on its own, as it would be unmarked: a block
-    // inside it is not looked for again, so nesting cannot recurse.
+    redact_image_analysis_record(value).unwrap_or_else(|| redact_marked_text(value))
+}
+
+/// Risso's marker lines never go through the redactor. The text of each
+/// marked block is redacted on its own, as it would be unmarked: a block
+/// inside it is not looked for again, so nesting cannot recurse.
+fn redact_marked_text(value: &str) -> String {
     crate::external_content::redact_around_markers(value, redact_unmarked_text)
         .unwrap_or_else(|| redact_unmarked_text(value))
+}
+
+/// A description of an image Risso saved: `[Image analysis:<key>]`, then a
+/// JSON record. Its description may be marked, and in the JSON text the
+/// line break before the closing marker is escaped, so a secret at the end
+/// of the description would take the closing line with it. The record is
+/// decoded instead, and its description redacted around its markers.
+fn redact_image_analysis_record(value: &str) -> Option<String> {
+    if !crate::conversation::is_internal_image_analysis(value) {
+        return None;
+    }
+    let (prefix, body) = value.split_once('\n')?;
+    let mut record = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let description = record.get("description")?.as_str()?.to_owned();
+    let redacted = redact_marked_text(&description);
+    let mut changed = redacted != description;
+    record["description"] = serde_json::Value::Null;
+    changed |= redact_json_strings(&mut record);
+    record["description"] = serde_json::Value::String(redacted);
+    Some(if changed {
+        format!("{prefix}\n{record}")
+    } else {
+        value.to_owned()
+    })
 }
 
 /// Redacts text that holds no marker of Risso's, such as a tool's raw
