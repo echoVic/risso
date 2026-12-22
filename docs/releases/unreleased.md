@@ -58,7 +58,7 @@ Shell commands that cannot be undone now ask in every approval mode and are deni
 - Summaries from `scripts/eval/summarize.py` gain per-trial `input_tokens`, `output_tokens`, `cache_tokens` and `cost_usd_micros`, and the two totals above. Existing keys are unchanged, so `schema_version` stays 1.
 - `agent_memory = false` now also removes `history_search`. A custom agent or a workflow step with a list of allowed tools gets it only if the list names it.
 - The six built-in agent roles now list `history_search` among their tools, which adds 90 characters to the tool list the model sees; the `subagent` tool's new `reasoning_effort` field adds 160 more. The tool list changes once, so the first request of each conversation after the upgrade misses the provider's prompt cache.
-- In a conversation that is not saved, such as one started with `--no-history` or a side conversation, the tool is still offered and answers that history is off.
+- In a conversation that is not saved, such as one started with `--no-history` or a side conversation, `history_search` is still offered and answers that history is off.
 - Under a budget, consecutive network reads in one reply can now run at the same time, and their requests reach servers in any order. A limit on turns or wall time alone no longer makes them run one at a time. Results are still recorded in the model's request order, and a batch never starts a call that the same calls run one by one would not start.
 
 ## Verification
