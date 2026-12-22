@@ -378,10 +378,12 @@ A tool that was still trusted when you were asked is checked again after you
 approve. If it changed while you were asked, the call does not run yet: Risso
 shows the change and asks once more, in the same way.
 A background session's waiting call shows what changed at the top of its card,
-above the call's arguments. Approving it confirms the definition it showed, and
-the call goes on without asking a second time. A card that does not say what
-changed, such as one from before you restarted Risso and its servers connected,
-confirms nothing, so the call asks again when it goes on.
+above the call's arguments, also after you restart Risso. Approving it while
+the tool's server is connected confirms the definition it showed, and the call
+goes on without asking a second time. Approving it while the server is still
+connecting, as right after Risso starts, confirms nothing: the call asks again,
+showing what changed, once the server is ready. A card that does not say what
+changed confirms nothing either, so the call asks again when it goes on.
 
 In `/mcp`, the `tools` tab marks a changed tool and shows what changed. Press
 `Ctrl+A` and confirm to accept the new definition without calling the tool. If

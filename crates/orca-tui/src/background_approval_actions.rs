@@ -925,6 +925,82 @@ mod tests {
         tui.quit();
     }
 
+    /// A card saved with the conversation says what changed when it is
+    /// opened after a resume, even before the tool's server is connected.
+    /// Allowing it then confirms nothing, since the tool is not known yet:
+    /// the call asks again, saying what changed, once the server is ready.
+    #[cfg(unix)]
+    #[test]
+    fn allowing_a_saved_card_while_its_server_connects_asks_again() {
+        use crate::test_support::hosted_tui::{Tui, connected};
+
+        let (home, fixture, mut tui) = a_turn_in_the_background();
+        let session = tui
+            .control()
+            .runtime_thread()
+            .and_then(|thread| thread.session_id().map(str::to_string))
+            .expect("the conversation is saved");
+        tui.quit();
+
+        let hold = fixture.path().join("hold");
+        std::fs::write(&hold, "").unwrap();
+        let mut config = docs_config(&home, &fixture, CHANGED);
+        config.history_mode = orca_core::config::HistoryMode::Resume(session);
+        let mut tui = Tui::start(config);
+        tui.until("the dock to count the call", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(crate::workflow_panel::is_pending_background_approval)
+        });
+        let task = parked_task(&tui);
+        assert!(!connected(&tui.state, "docs"), "docs is still connecting");
+        assert!(tui.state.open_pending_background_approval_dialog());
+        let shown = tui
+            .state
+            .approval_dialog
+            .as_ref()
+            .and_then(|card| card.diff.clone())
+            .unwrap_or_default();
+        assert!(
+            shown.starts_with("Changed since "),
+            "the card shows {shown:?}"
+        );
+
+        allow_once(&mut tui);
+        tui.until("the answer to reach the call", |state| {
+            !state.workflow_tasks().iter().any(|parked| {
+                parked.id == task.id
+                    && crate::workflow_panel::is_pending_background_approval(parked)
+            })
+        });
+        std::fs::remove_file(&hold).unwrap();
+        until_it_runs_or_asks_again(&mut tui, &task.id);
+
+        assert!(
+            registry(&tui)
+                .definition_change("mcp__docs__echo")
+                .is_some(),
+            "the change was confirmed"
+        );
+        let card = tui
+            .state
+            .approval_dialog
+            .as_ref()
+            .expect("the call ran without asking again");
+        assert!(
+            card.tool == "mcp__docs__echo"
+                && card
+                    .diff
+                    .as_deref()
+                    .is_some_and(|shown| shown.starts_with("Changed since ")),
+            "the call asks again, saying what changed: {:?} {:?}",
+            card.tool,
+            card.diff
+        );
+        tui.quit();
+    }
+
     /// Moves the turn `tui` is running to the background, as Ctrl+B does.
     #[cfg(unix)]
     fn move_the_turn_to_the_background(tui: &mut crate::test_support::hosted_tui::Tui) {

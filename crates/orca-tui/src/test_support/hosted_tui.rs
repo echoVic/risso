@@ -87,7 +87,8 @@ done
 /// A stdio MCP server named `name`, run by `/bin/sh` from a script in
 /// `dir`, that offers the tools `<dir>/tools.json` lists when it is asked,
 /// which starts as `tools`, and answers every call with "done". It adds its
-/// process id to `<dir>/pids` as it starts.
+/// process id to `<dir>/pids` as it starts, and while `<dir>/hold` exists it
+/// answers nothing yet, as a server still starting.
 #[cfg(unix)]
 pub(crate) fn tools_mcp_server(name: &str, dir: &Path, tools: &str) -> McpServerConfig {
     std::fs::write(dir.join("tools.json"), tools).expect("write the MCP tools");
@@ -96,6 +97,7 @@ pub(crate) fn tools_mcp_server(name: &str, dir: &Path, tools: &str) -> McpServer
         &script,
         r#"state_dir="$1"
 printf '%s\n' "$$" >> "$state_dir/pids"
+while [ -f "$state_dir/hold" ]; do sleep 0.05; done
 while IFS= read -r line; do
   id=${line#*'"id":'}
   id=${id%%,*}
