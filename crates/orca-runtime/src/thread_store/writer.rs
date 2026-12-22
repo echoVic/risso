@@ -4436,14 +4436,14 @@ mod tests {
         let typed = "check api_key=one";
         let content = format!("{typed}\n\n<file path=\"a\">\ntoken: two\n</file>");
         assert_eq!(
-            redacted(&content, TypedParts::new([0..typed.len()])),
+            redacted(&content, TypedParts::one(0..typed.len())),
             (
                 "check api_key=<redacted>\n\n<file path=\"a\">\ntoken: <redacted>\n</file>".into(),
                 Some("check api_key=<redacted>".into())
             )
         );
         // The typed part ends inside the secret.
-        let (content, typed) = redacted("api_key=one two", TypedParts::new([0..9]));
+        let (content, typed) = redacted("api_key=one two", TypedParts::one(0..9));
         assert_eq!(
             (content, typed),
             (redact_sensitive_text("api_key=one two"), None)

@@ -794,7 +794,7 @@ pub fn expansion_typed_parts(
     } else if expanded == input {
         None
     } else if expanded.starts_with(input) {
-        Some(TypedParts::new([0..input.len()]))
+        Some(TypedParts::one(0..input.len()))
     } else {
         Some(TypedParts::none())
     }

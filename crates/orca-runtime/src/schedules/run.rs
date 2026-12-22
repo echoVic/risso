@@ -353,7 +353,7 @@ pub(crate) fn run_prompt<Tz: TimeZone>(
         task.prompt,
     );
     let end = prompt.len() - TASK_END.len();
-    let typed = orca_core::conversation::TypedParts::new([end - task.prompt.len()..end]);
+    let typed = orca_core::conversation::TypedParts::one(end - task.prompt.len()..end);
     (prompt, typed)
 }
 

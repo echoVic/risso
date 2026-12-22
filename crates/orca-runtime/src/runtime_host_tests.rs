@@ -550,13 +550,13 @@ fn attached_blocks_join_back_to_the_prompt_and_say_what_was_typed() {
     };
     for (record, with_image, text, typed_parts) in [
         (
-            Some(TypedParts::new([0..typed.len()])),
+            Some(TypedParts::one(0..typed.len())),
             false,
             prompt.clone(),
-            Some(TypedParts::new([0..typed.len()])),
+            Some(TypedParts::one(0..typed.len())),
         ),
         (
-            Some(TypedParts::new([0..typed.len()])),
+            Some(TypedParts::one(0..typed.len())),
             true,
             format!("{prompt}\n[Image #1]"),
             Some(TypedParts::new([
@@ -591,7 +591,7 @@ fn attached_blocks_join_back_to_the_prompt_and_say_what_was_typed() {
     }
     // A frame around typed text, as a recurring run's prompt has.
     let framed = "<task>\nRun $deploy\n</task>";
-    let record = TypedParts::new([7..18]);
+    let record = TypedParts::one(7..18);
     let blocks = surface::SurfaceInputRequest::prompt_blocks(framed, Some(&record));
     assert!(matches!(
         blocks.as_slice(),

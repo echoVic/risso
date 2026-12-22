@@ -823,7 +823,7 @@ fn rewind_and_backtrack_give_the_composer_the_prompt_as_typed() {
         mark(&source, "Memo text.")
     );
     for (typed, restored) in [
-        (Some(TypedParts::new([0.."read @memo".len()])), "read @memo"),
+        (Some(TypedParts::one(0.."read @memo".len())), "read @memo"),
         (None, sent.as_str()),
     ] {
         let mut fixture = Fixture::new();
@@ -1037,7 +1037,10 @@ fn a_summary_keeps_what_the_turn_read_from_outside() {
         }
         let target = fixture.users()[1].0.clone();
         let (mut session, config) = resumed_session(&fixture);
-        assert_eq!(session.conversation().external_reads(), [page.clone()]);
+        assert_eq!(
+            session.conversation().external_reads(),
+            std::slice::from_ref(&page)
+        );
 
         session
             .rewind_to_checkpoint(&config, &target, mode, false)

@@ -306,6 +306,11 @@ impl TypedParts {
         Self(parts)
     }
 
+    /// One part, at `range`.
+    pub fn one(range: std::ops::Range<usize>) -> Self {
+        Self::new(std::iter::once(range))
+    }
+
     /// Nothing in the message was typed.
     pub fn none() -> Self {
         Self::default()
@@ -2289,14 +2294,14 @@ mod tests {
     fn a_prompt_taken_back_gives_back_what_was_typed() {
         let typed = "check @memo and $deploy:staging";
         let sent = format!("{typed}\n\n<file path=\"memo\">\nMemo.\n</file>");
-        let record = TypedParts::new([0..typed.len()]);
+        let record = TypedParts::one(0..typed.len());
         for (record, restored) in [
             (Some(record.clone()), typed.to_owned()),
             (Some(TypedParts::none()), String::new()),
             (None, sent.clone()),
             // Ranges past the end, or not on a character boundary, do not
             // fit: the prompt comes back whole.
-            (Some(TypedParts::new([0..sent.len() + 1])), sent.clone()),
+            (Some(TypedParts::one(0..sent.len() + 1)), sent.clone()),
         ] {
             let mut conv = Conversation::new();
             conv.messages
@@ -2315,7 +2320,7 @@ mod tests {
                 "{record:?}"
             );
         }
-        assert_eq!(prompt_to_restore("é", Some(&TypedParts::new([0..1]))), "é");
+        assert_eq!(prompt_to_restore("é", Some(&TypedParts::one(0..1))), "é");
         // Parts apart are joined by a line break.
         assert_eq!(
             prompt_to_restore(
