@@ -3719,6 +3719,165 @@ mod tests {
         );
     }
 
+    /// A turn of the conversation in the background, `task_id`, whose call
+    /// waits for a person.
+    fn parked_turn(task_id: &str) -> SurfaceTask {
+        SurfaceTask {
+            task_id: SurfaceTaskId::try_new(task_id).unwrap(),
+            revision: TaskRevision::try_new(2).unwrap(),
+            task_type: SurfaceTaskType::MainSession,
+            status: orca_runtime::surface::SurfaceTaskStatus::ApprovalRequired,
+            backgrounded: true,
+            description: DisplayText::new(task_id),
+            created_at: UnixMillis::new(1_000),
+            started_at: Some(UnixMillis::new(1_000)),
+            completed_at: None,
+            parent_operation: None,
+            parent_task_id: None,
+            background_fence: None,
+            workflow_run_id: None,
+            subagent_id: None,
+            pending_interaction_id: None,
+            usage: None,
+            result: None,
+            error: None,
+            retry_count: 0,
+            output_truncated: false,
+        }
+    }
+
+    /// The request runtime raises when the call `call_id` of task `task_id`
+    /// parks, in `lifecycle`.
+    fn parked_call_request(
+        task_id: &str,
+        call_id: &str,
+        seed: u8,
+        lifecycle: orca_runtime::surface::SurfaceInteractionLifecycle,
+    ) -> orca_runtime::surface::SurfaceInteractionView {
+        use orca_runtime::surface::{
+            AuthorityFingerprint, InteractionRevision, InteractionUnavailableDisposition,
+            PolicyEpoch, ResponseRouteEpoch, SurfaceInteractionId, SurfaceInteractionKind,
+            SurfaceInteractionRequest, SurfaceInteractionRoute, SurfaceTaskFence,
+            SurfaceToolAction, SurfaceToolCallId, SurfaceToolRequest,
+        };
+
+        let fence = operation_fence(seed);
+        let digest = Sha256Digest::new([seed; 32]);
+        let authority: AuthorityFingerprint = serde_json::from_value(serde_json::json!({
+            "operation_id": fence.operation_id,
+            "request_digest": digest,
+            "tool_digest": digest,
+            "cwd": CanonicalPath::try_new(std::env::temp_dir()).unwrap(),
+            "workspace_roots_digest": digest,
+            "policy_epoch": PolicyEpoch::try_new(1).unwrap(),
+            "executable_generation": digest,
+            "artifact_generation": digest,
+            "capability_digest": digest,
+        }))
+        .unwrap();
+        orca_runtime::surface::SurfaceInteractionView {
+            interaction_id: SurfaceInteractionId::try_from_bytes(uuid_v7_bytes(seed)).unwrap(),
+            revision: InteractionRevision::try_new(1).unwrap(),
+            fence,
+            kind: SurfaceInteractionKind::BackgroundApproval,
+            request: SurfaceInteractionRequest::BackgroundApproval {
+                task: SurfaceTaskFence {
+                    task_id: SurfaceTaskId::try_new(task_id).unwrap(),
+                    task_revision: TaskRevision::try_new(2).unwrap(),
+                    background_owner: None,
+                },
+                tool: SurfaceToolRequest {
+                    tool_call_id: SurfaceToolCallId::try_new(call_id).unwrap(),
+                    source_response_id: None,
+                    turn_id: SurfaceTurnId::new(),
+                    name: NonEmptyText::try_new("bash").unwrap(),
+                    action: SurfaceToolAction::Shell,
+                    target: None,
+                    raw_arguments: DisplayText::new(r#"{"command":"make"}"#),
+                    arguments_digest: Sha256Digest::digest(r#"{"command":"make"}"#),
+                },
+                authority,
+                mcp_definition_changed: false,
+                mcp_definition_digest: None,
+                mcp_definition_change: None,
+            },
+            route: SurfaceInteractionRoute::Unassigned {
+                epoch: ResponseRouteEpoch::try_new(1).unwrap(),
+            },
+            lifecycle,
+            recovery_disposition: InteractionUnavailableDisposition::FailOperation,
+        }
+    }
+
+    /// The call each task in `snapshot` shows on its card, by task.
+    fn parked_calls(snapshot: &SurfaceSnapshot) -> Vec<(String, Option<String>)> {
+        workflow_task_summaries(snapshot)
+            .into_iter()
+            .map(|task| (task.id, task.pending_tool_call.map(|call| call.id)))
+            .collect()
+    }
+
+    #[test]
+    fn each_parked_turn_shows_the_call_its_own_request_names() {
+        use orca_runtime::surface::SurfaceInteractionLifecycle::Requested;
+
+        let mut snapshot = goal_projection_snapshot();
+        snapshot.tasks = vec![parked_turn("task-a"), parked_turn("task-b")];
+        snapshot.interactions = vec![
+            parked_call_request("task-a", "call-a", 71, Requested),
+            parked_call_request("task-b", "call-b", 72, Requested),
+        ];
+
+        assert_eq!(
+            parked_calls(&snapshot),
+            [
+                ("task-a".to_string(), Some("call-a".to_string())),
+                ("task-b".to_string(), Some("call-b".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_turn_parked_again_shows_its_open_request_not_the_answered_one() {
+        use orca_runtime::surface::{
+            SurfaceInteractionKind, SurfaceInteractionLifecycle,
+            SurfaceInteractionResolutionReceipt, SurfaceInteractionSafeProjection,
+            SurfaceResponseId, SurfaceResponseReceiptId,
+        };
+
+        let answered = SurfaceInteractionLifecycle::Resolved {
+            receipt: SurfaceInteractionResolutionReceipt {
+                response_id: SurfaceResponseId::try_from_bytes(uuid_v7_bytes(81)).unwrap(),
+                receipt_id: SurfaceResponseReceiptId::try_from_bytes(uuid_v7_bytes(82)).unwrap(),
+                kind: SurfaceInteractionKind::BackgroundApproval,
+                safe_projection: SurfaceInteractionSafeProjection::BackgroundApproval {
+                    allowed: true,
+                },
+            },
+        };
+        let mut snapshot = goal_projection_snapshot();
+        snapshot.tasks = vec![parked_turn("task-a")];
+        snapshot.interactions = vec![
+            parked_call_request("task-a", "call-1", 73, answered.clone()),
+            parked_call_request(
+                "task-a",
+                "call-2",
+                74,
+                SurfaceInteractionLifecycle::Requested,
+            ),
+        ];
+
+        assert_eq!(
+            parked_calls(&snapshot),
+            [("task-a".to_string(), Some("call-2".to_string()))]
+        );
+
+        // Once the second is answered too, the turn runs and shows no call.
+        snapshot.interactions[1].lifecycle = answered;
+        snapshot.tasks[0].status = orca_runtime::surface::SurfaceTaskStatus::Running;
+        assert_eq!(parked_calls(&snapshot), [("task-a".to_string(), None)]);
+    }
+
     #[test]
     fn workflow_task_projection_preserves_parent_identity_and_revision() {
         let mut snapshot = goal_projection_snapshot();
