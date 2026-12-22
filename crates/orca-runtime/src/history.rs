@@ -440,8 +440,8 @@ pub(crate) fn resume_conversation_in_cwd(
 /// The turn under way began at the last prompt a person gave, with the
 /// notices delivered just before it; a turn Risso started after it (an
 /// alarm, a wake, a goal's next step) kept what it read. Notices delivered
-/// after the last answer are for the next turn. Where the history cannot
-/// tell, more is counted, never less.
+/// after the last answer, or after a turn that was cut off, are for the
+/// next turn. Where the history cannot tell, more is counted, never less.
 fn restore_external_reads(conversation: &mut Conversation) {
     use orca_core::external_content::marked_sources;
     let messages = &conversation.messages;
@@ -455,8 +455,13 @@ fn restore_external_reads(conversation: &mut Conversation) {
             }
             start
         });
-    let next_turn_from = match messages.iter().rposition(|message| !is_system(message)) {
-        Some(last) if is_final_answer(&messages[last]) => (last + 1).max(start),
+    // Notices after the last answer are the next turn's. After a turn that
+    // was cut off, they may have reached it or have been delivered while
+    // idle, so they count for both.
+    let last = messages.iter().rposition(|message| !is_system(message));
+    let next_turn_from = last.map_or(0, |last| last + 1).max(start);
+    let this_turn_to = match last {
+        Some(last) if is_final_answer(&messages[last]) => next_turn_from,
         _ => messages.len(),
     };
     let sources = |messages: &[Message]| {
@@ -477,7 +482,7 @@ fn restore_external_reads(conversation: &mut Conversation) {
             })
             .collect::<Vec<_>>()
     };
-    let this_turn = sources(&messages[start..next_turn_from]);
+    let this_turn = sources(&messages[start..this_turn_to]);
     let next_turn = sources(&messages[next_turn_from..]);
     for source in &this_turn {
         conversation.note_external_read(source);
@@ -1452,6 +1457,17 @@ mod tests {
                     notice(&report),
                 ],
                 vec![page.clone()],
+                vec![report.clone()],
+            ),
+            (
+                "a turn cut off after it read a page, then a report delivered while idle",
+                vec![
+                    Message::user("summarize the page".into()),
+                    call("c1", "web_fetch"),
+                    result("c1", mark(&page, "Page.")),
+                    notice(&report),
+                ],
+                vec![page.clone(), report.clone()],
                 vec![report.clone()],
             ),
             (
