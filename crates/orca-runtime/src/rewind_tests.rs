@@ -1475,21 +1475,22 @@ fn esc_with_history_off_takes_back_the_persons_last_message() {
 #[cfg(unix)]
 #[test]
 fn esc_takes_nothing_back_when_it_cannot_be_saved() {
-    use std::os::unix::fs::PermissionsExt;
-
     let (fixture, _) = two_turn_fixture();
     let (mut session, config) = resumed_session(&fixture);
     let before = conversation_texts(session.conversation());
     let saved = std::fs::read_to_string(&fixture.transcript).expect("transcript");
-    std::fs::set_permissions(&fixture.transcript, std::fs::Permissions::from_mode(0o444))
-        .expect("read-only transcript");
+    let writable = std::fs::metadata(&fixture.transcript)
+        .expect("transcript")
+        .permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&fixture.transcript, read_only).expect("read-only transcript");
 
     let error = session
         .backtrack_last_user(&config)
         .expect_err("the rewind cannot be saved");
 
-    std::fs::set_permissions(&fixture.transcript, std::fs::Permissions::from_mode(0o644))
-        .expect("writable transcript");
+    std::fs::set_permissions(&fixture.transcript, writable).expect("writable transcript");
     assert_eq!(
         error.to_string(),
         "the rewind could not be saved, so the conversation was not changed: Permission denied (os error 13)"
