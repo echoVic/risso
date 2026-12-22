@@ -489,3 +489,72 @@ fn a_reply_to_a_turn_brought_back_that_the_mode_runs_runs_without_a_card() {
     });
     tui.quit();
 }
+
+/// A conversation in `mode` whose turn in the background parked on a
+/// bash call, quit and resumed with `config_mode` in the config and
+/// `command_line_mode` given on the command line. Returns the home, the
+/// model and the resumed TUI.
+fn a_parked_bash_call_resumed_with(
+    mode: ApprovalMode,
+    config_mode: ApprovalMode,
+    command_line_mode: Option<ApprovalMode>,
+) -> (OrcaHomeGuard, HeldModel, Tui) {
+    let (home, model, request, mut tui) = a_first_turn_in_the_background(mode);
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the dock to count the call", parked);
+    let session = tui
+        .control()
+        .runtime_thread()
+        .and_then(|thread| thread.session_id().map(str::to_string))
+        .expect("the conversation is saved");
+    let mut config = tui.run_config().clone();
+    tui.quit();
+
+    config.history_mode = orca_core::config::HistoryMode::Resume(session);
+    config.approval_mode = command_line_mode.unwrap_or(config_mode);
+    config.startup_approval_mode = command_line_mode;
+    let mut tui = Tui::start(config);
+    tui.until("the dock to count the call", parked);
+    (home, model, tui)
+}
+
+/// A call parked in a conversation in `suggest` still waits for the person
+/// after a resume whose config says `full-auto`: the conversation's own
+/// mode decides, not the config's.
+#[test]
+fn a_call_parked_in_suggest_waits_after_a_resume_with_full_auto_in_the_config() {
+    let (_home, _model, mut tui) =
+        a_parked_bash_call_resumed_with(ApprovalMode::Suggest, ApprovalMode::FullAuto, None);
+    tui.until("the conversation's settings", |state| {
+        state.approval_mode == ApprovalMode::Suggest
+    });
+    tui.show_for(std::time::Duration::from_secs(2), |_| {});
+    assert!(
+        tui.state.continued_background_approvals.is_empty(),
+        "the call went on under the config's mode"
+    );
+    assert!(parked(&tui.state));
+    tui.quit();
+}
+
+/// A mode given on the command line at a resume wins over the
+/// conversation's, as for its turns in the foreground: a call parked in
+/// `suggest` goes on under `full-auto`.
+#[test]
+fn a_call_parked_in_suggest_goes_on_after_a_resume_with_full_auto_on_the_command_line() {
+    let (_home, model, mut tui) = a_parked_bash_call_resumed_with(
+        ApprovalMode::Suggest,
+        ApprovalMode::Suggest,
+        Some(ApprovalMode::FullAuto),
+    );
+    tui.until("the call to go on", |state| {
+        !state.continued_background_approvals.is_empty()
+    });
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1"]);
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.quit();
+}

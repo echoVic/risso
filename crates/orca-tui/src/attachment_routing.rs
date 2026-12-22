@@ -332,6 +332,7 @@ pub(crate) fn accept_attached_tui_event(
     event: TuiEvent,
 ) -> Result<Option<TuiEvent>, ()> {
     let TuiEvent::Attached(attached) = event else {
+        note_conversation_settings(state, &event);
         return Ok(state.accept_surface_delivery(event));
     };
     let AttachedTuiEvent {
@@ -342,6 +343,8 @@ pub(crate) fn accept_attached_tui_event(
         if state.active_session_attachment != attachment {
             state.surface_metrics.discard_turn();
             state.active_session_attachment = attachment;
+            // Another conversation: its settings are not in view yet.
+            state.conversation_settings_in_view = false;
         }
         return Ok(None);
     }
@@ -352,7 +355,16 @@ pub(crate) fn accept_attached_tui_event(
             _ => return Err(()),
         }
     }
+    note_conversation_settings(state, &event);
     Ok(state.accept_surface_delivery(event))
+}
+
+/// The settings of the conversation in view reach the view with `event`
+/// when it says what they are.
+fn note_conversation_settings(state: &mut AppState, event: &TuiEvent) {
+    if matches!(event, TuiEvent::SettingsUpdated { .. }) {
+        state.conversation_settings_in_view = true;
+    }
 }
 
 #[cfg(test)]

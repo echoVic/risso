@@ -23,7 +23,10 @@ pub(crate) fn continue_allowed_background_approvals(
     config: &RunConfig,
     action_tx: &mpsc::Sender<UserAction>,
 ) {
-    if state.status != AppStatus::Idle {
+    // Only under the mode of the call's own conversation: until its
+    // settings are in view, the mode here is the config's, or another
+    // conversation's.
+    if state.status != AppStatus::Idle || !state.conversation_settings_in_view {
         return;
     }
     let policy = ApprovalPolicy::new(state.approval_mode)
@@ -215,6 +218,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded();
         let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), "/tmp".into());
         state.approval_mode = mode;
+        state.conversation_settings_in_view = true;
         state.status = status;
         state.replace_workflow_tasks_for_test(vec![task]);
         continue_allowed_background_approvals(&mut state, config, &tx);
@@ -392,6 +396,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded();
         let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), "/tmp".into());
         state.approval_mode = ApprovalMode::FullAuto;
+        state.conversation_settings_in_view = true;
         state.status = AppStatus::Idle;
         state.replace_workflow_tasks_for_test(vec![parked(ActionKind::Read, "mcp__docs__search")]);
         state
@@ -421,6 +426,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded();
         let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), "/tmp".into());
         state.approval_mode = ApprovalMode::FullAuto;
+        state.conversation_settings_in_view = true;
         state.status = AppStatus::Idle;
         let mut task = parked(ActionKind::Read, "mcp__docs__search");
         task.pending_tool_call
@@ -463,6 +469,7 @@ mod tests {
         let (tx, rx) = mpsc::unbounded();
         let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), "/tmp".into());
         state.approval_mode = ApprovalMode::FullAuto;
+        state.conversation_settings_in_view = true;
         state.status = AppStatus::Idle;
         let mut task = parked(ActionKind::Read, "mcp__docs__search");
         let call = task.pending_tool_call.as_mut().expect("a parked call");
@@ -587,6 +594,7 @@ mod tests {
         let (tx, _rx) = mpsc::unbounded();
         let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), "/tmp".into());
         state.approval_mode = mode;
+        state.conversation_settings_in_view = true;
         state.status = AppStatus::Idle;
         state.replace_workflow_tasks_for_test(vec![parked(ActionKind::Write, "edit")]);
         (state, tx)
@@ -1387,5 +1395,99 @@ mod tests {
                 .any(|done| done.id == task.id && done.status == TaskStatus::Completed)
         );
         tui.quit();
+    }
+
+    /// What the view does with `events`, in order, as the renderer does:
+    /// the parked calls it lets go on by themselves, after each event.
+    fn continued_after(events: Vec<(u64, TuiEvent)>) -> Vec<Vec<String>> {
+        let (tx, rx) = mpsc::unbounded();
+        let config = crate::test_support::test_run_config();
+        let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), "/tmp".into());
+        state.status = AppStatus::Idle;
+        let mut after = Vec::new();
+        for (attachment, event) in events {
+            let attachment = crate::protocol::SessionAttachmentId::new(attachment);
+            if let TuiEvent::BackgroundTasksUpdated(tasks) = &event {
+                state.replace_workflow_tasks_for_test(tasks.clone());
+            }
+            crate::attachment_routing::reduce_attached_tui_event(
+                &mut state,
+                crate::protocol::AttachedTuiEvent {
+                    attachment: Some(attachment),
+                    event,
+                },
+            );
+            continue_allowed_background_approvals(&mut state, &config, &tx);
+            after.push(
+                rx.try_iter()
+                    .filter_map(|action| match action {
+                        UserAction::ResolveBackgroundApproval { id, .. } => Some(id),
+                        _ => None,
+                    })
+                    .collect(),
+            );
+        }
+        after
+    }
+
+    fn settings(mode: ApprovalMode) -> TuiEvent {
+        TuiEvent::SettingsUpdated {
+            model: "mock".into(),
+            reasoning_effort: orca_core::config::ReasoningEffort::High,
+            approval_mode: mode,
+        }
+    }
+
+    fn a_parked_bash_call() -> TuiEvent {
+        TuiEvent::BackgroundTasksUpdated(vec![parked(ActionKind::Shell, "bash")])
+    }
+
+    /// A conversation in `full-auto` is in view; another, whose call parked,
+    /// comes into view with `events`.
+    fn after_a_switch(events: Vec<TuiEvent>) -> Vec<Vec<String>> {
+        let mut all = vec![
+            (1, TuiEvent::SessionAttachmentActivated),
+            (1, settings(ApprovalMode::FullAuto)),
+            (2, TuiEvent::SessionAttachmentActivated),
+        ];
+        all.extend(events.into_iter().map(|event| (2, event)));
+        continued_after(all).split_off(3)
+    }
+
+    #[test]
+    fn a_call_parked_in_another_conversation_waits_for_its_settings_either_way() {
+        let none: Vec<Vec<String>> = vec![Vec::new(), Vec::new()];
+        assert_eq!(
+            after_a_switch(vec![a_parked_bash_call(), settings(ApprovalMode::Suggest)]),
+            none
+        );
+        assert_eq!(
+            after_a_switch(vec![settings(ApprovalMode::Suggest), a_parked_bash_call()]),
+            none
+        );
+    }
+
+    #[test]
+    fn a_call_parked_in_another_conversation_goes_on_once_its_settings_allow_it() {
+        let call = || vec!["deploy-call".to_string()];
+        assert_eq!(
+            after_a_switch(vec![a_parked_bash_call(), settings(ApprovalMode::FullAuto)]),
+            vec![Vec::new(), call()]
+        );
+        assert_eq!(
+            after_a_switch(vec![settings(ApprovalMode::FullAuto), a_parked_bash_call()]),
+            vec![Vec::new(), call()]
+        );
+    }
+
+    #[test]
+    fn a_call_parked_before_any_settings_are_in_view_waits_for_them() {
+        let mut events = vec![(1, TuiEvent::SessionAttachmentActivated)];
+        events.push((1, a_parked_bash_call()));
+        events.push((1, settings(ApprovalMode::FullAuto)));
+        assert_eq!(
+            continued_after(events),
+            vec![Vec::new(), Vec::new(), vec!["deploy-call".to_string()]]
+        );
     }
 }

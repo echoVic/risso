@@ -659,6 +659,11 @@ pub struct AppState {
     pub approval_allowlist: std::collections::HashSet<String>,
     /// Parked background tool calls already resumed on the session's policy.
     pub(crate) continued_background_approvals: std::collections::HashSet<String>,
+    /// Whether the settings of the conversation in view have reached the
+    /// view since it came into view: until they have, the approval mode
+    /// here is the config's or another conversation's, and no parked call
+    /// goes on by itself.
+    pub(crate) conversation_settings_in_view: bool,
     /// Parked calls whose card was opened by itself or answered: a call of
     /// a turn in the foreground that parks opens its card once, and waits
     /// in the dock if the person closes it.
@@ -1268,6 +1273,7 @@ impl AppState {
             interaction: InteractionState::default(),
             approval_allowlist: std::collections::HashSet::new(),
             continued_background_approvals: std::collections::HashSet::new(),
+            conversation_settings_in_view: false,
             asked_parked_calls: std::collections::HashSet::new(),
             accepted_mcp_definitions: std::collections::HashSet::new(),
             denied_approval_stops_turn: false,
