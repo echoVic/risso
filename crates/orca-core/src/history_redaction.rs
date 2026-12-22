@@ -2,12 +2,15 @@ use crate::redaction::{is_sensitive_key, redact_sensitive_text as redact_plain_t
 
 pub fn redact_sensitive_text(value: &str) -> String {
     // Risso's marker lines never go through the redactor. The text of each
-    // marked block is redacted on its own, as it would be unmarked.
-    crate::external_content::redact_around_markers(value, redact_sensitive_text)
+    // marked block is redacted on its own, as it would be unmarked: a block
+    // inside it is not looked for again, so nesting cannot recurse.
+    crate::external_content::redact_around_markers(value, redact_unmarked_text)
         .unwrap_or_else(|| redact_unmarked_text(value))
 }
 
-fn redact_unmarked_text(value: &str) -> String {
+/// Redacts text that holds no marker of Risso's, such as a tool's raw
+/// output before Risso marks it, without looking for marked blocks.
+pub fn redact_unmarked_text(value: &str) -> String {
     // Structured tool output can carry multiline text inside a JSON string.
     // Redact its decoded value so escaped line breaks act like ordinary ones.
     if let Ok(mut json) = serde_json::from_str(value) {
@@ -93,6 +96,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Blocks nested `depth` deep around `body`, as a crafted page could
+    /// forge them.
+    fn nested_blocks(depth: usize, body: &str) -> String {
+        let mut text = String::new();
+        for level in 0..depth {
+            text.push_str(&format!(
+                "<external-data id=\"{level:016x}\" source=\"web_fetch\">\n"
+            ));
+        }
+        text.push_str(body);
+        for level in (0..depth).rev() {
+            text.push_str(&format!("\n</external-data id=\"{level:016x}\">"));
+        }
+        text
+    }
+
+    #[test]
+    fn deeply_nested_blocks_are_redacted_on_a_small_stack() {
+        let text = nested_blocks(20_000, "token=abc123secret");
+        let saved = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || redact_sensitive_text(&text))
+            .unwrap()
+            .join()
+            .expect("redaction finished");
+        assert!(saved.contains("token=<redacted>"));
+        assert!(!saved.contains("abc123secret"));
+        assert!(
+            saved.starts_with("<external-data id=\"0000000000000000\" source=\"web_fetch\">\n")
+        );
+        assert!(saved.ends_with("\n</external-data id=\"0000000000000000\">"));
     }
 
     #[test]

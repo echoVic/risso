@@ -178,9 +178,16 @@ struct Block {
 }
 
 /// Each marked block that starts the text, starts a line, or follows an
-/// `ERROR: ` prefix at the start, in order.
+/// `ERROR: ` prefix at the start, in order. A block ends at the first
+/// closing line with its id after its opening line; a block inside it is
+/// part of its text.
+///
+/// One pass finds the closing lines and one the opening lines, so crafted
+/// text, such as many openers that never close, costs time in proportion
+/// to its length.
 fn blocks(text: &str) -> Vec<Block> {
     const ERROR: &str = "ERROR: ";
+    let mut closes = None;
     let mut found = Vec::new();
     let mut search = 0;
     while let Some(offset) = text[search..].find(OPEN) {
@@ -189,40 +196,116 @@ fn blocks(text: &str) -> Vec<Block> {
         let starts_line = start == 0
             || text[..start].ends_with('\n')
             || (start == ERROR.len() && text.starts_with(ERROR));
-        let Some((body, length)) = starts_line.then(|| marked_block(&text[start..])).flatten()
+        let Some((id, body_start)) = starts_line.then(|| opening_line(text, start)).flatten()
         else {
             continue;
         };
-        let body_start = body.as_ptr() as usize - text.as_ptr() as usize;
+        let closes = closes.get_or_insert_with(|| closing_lines(text));
+        let Some(body_end) = closes.get(id).and_then(|lines| {
+            let next = lines.partition_point(|&line| line < body_start);
+            lines.get(next).copied()
+        }) else {
+            continue;
+        };
+        let end = body_end + 1 + CLOSE.len() + id.len() + "\">".len();
         found.push(Block {
             start,
-            body: body_start..body_start + body.len(),
-            end: start + length,
+            body: body_start..body_end,
+            end,
         });
-        search = start + length;
+        search = end;
     }
     found
 }
 
-/// The text a marked block at the start of `text` wraps, and the block's
-/// length in bytes.
-fn marked_block(text: &str) -> Option<(&str, usize)> {
-    let (id, _) = text.strip_prefix(OPEN)?.split_once('"')?;
-    if id.is_empty() || id.contains(char::is_whitespace) {
+/// The id of an opening line at `start`, and where the text after the line
+/// begins.
+fn opening_line(text: &str, start: usize) -> Option<(&str, usize)> {
+    let rest = &text[start + OPEN.len()..];
+    // The id ends at its quote; it holds no whitespace, so this stays on
+    // the line.
+    let id_end = rest.find(|character: char| character == '"' || character.is_whitespace())?;
+    if id_end == 0 || !rest[id_end..].starts_with('"') {
         return None;
     }
-    let (open, body) = text.split_once('\n')?;
-    if !open.ends_with("\">") {
+    let line_end = rest.find('\n')?;
+    if !rest[..line_end].ends_with("\">") {
         return None;
     }
-    let close = format!("\n{CLOSE}{id}\">");
-    let end = body.find(close.as_str())?;
-    Some((&body[..end], open.len() + 1 + end + close.len()))
+    Some((&rest[..id_end], start + OPEN.len() + line_end + 1))
+}
+
+/// Where each closing line in `text` starts (at the line break before it),
+/// by the id it names, in order.
+fn closing_lines(text: &str) -> std::collections::HashMap<&str, Vec<usize>> {
+    let mut lines = std::collections::HashMap::<&str, Vec<usize>>::new();
+    let mut search = 0;
+    while let Some(offset) = text[search..].find(CLOSE) {
+        let at = search + offset;
+        search = at + CLOSE.len();
+        if at == 0 || text.as_bytes()[at - 1] != b'\n' {
+            continue;
+        }
+        // The id ends at the next quote, which is at the latest the one that
+        // ends the next `CLOSE`, so the ids found cover the text once.
+        let rest = &text[search..];
+        if let Some((id, after)) = rest.split_once('"')
+            && !id.is_empty()
+            && after.starts_with('>')
+        {
+            lines.entry(id).or_default().push(at - 1);
+        }
+    }
+    lines
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs `scan` on another thread and fails when it takes longer than
+    /// `limit`, rather than waiting for a scan that does not end.
+    fn within<T: Send + 'static>(
+        limit: std::time::Duration,
+        scan: impl FnOnce() -> T + Send + 'static,
+    ) -> T {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || done.send(scan()).ok());
+        finished
+            .recv_timeout(limit)
+            .unwrap_or_else(|_| panic!("the scan took longer than {limit:?}"))
+    }
+
+    #[test]
+    fn many_unclosed_openers_are_scanned_in_linear_time() {
+        let opener = "<external-data id=\"0123456789abcdef\" source=\"web_fetch\">\n";
+        let text = opener.repeat((2 << 20) / opener.len());
+        let (unmarked, sources, saved) = within(std::time::Duration::from_secs(5), {
+            let text = text.clone();
+            move || {
+                (
+                    unmark(&text) == text,
+                    marked_sources(&text),
+                    crate::history_redaction::redact_sensitive_text(&text) == text,
+                )
+            }
+        });
+        assert!(unmarked);
+        assert!(sources.is_empty());
+        assert!(saved);
+    }
+
+    #[test]
+    fn a_close_line_is_matched_to_the_opener_with_its_id() {
+        let text = "<external-data id=\"a\" source=\"x\">\n</external-data id=\"b\">\n<external-data id=\"b\" source=\"y\">\nB\n</external-data id=\"a\">\n</external-data id=\"b\">";
+        // The first opener closes at the line with its own id; the second
+        // opener lies inside that block, and its close is left as text.
+        assert_eq!(
+            unmark(text),
+            "</external-data id=\"b\">\n<external-data id=\"b\" source=\"y\">\nB\n</external-data id=\"b\">"
+        );
+        assert_eq!(marked_sources(text), vec![ExternalSource::new("x", None)]);
+    }
 
     fn page() -> ExternalSource {
         ExternalSource::new("web_fetch", Some("https://example.com/page"))
