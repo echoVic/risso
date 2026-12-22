@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
-use orca_core::conversation::{Message, SummaryState, is_rewindable_user_prompt};
+use orca_core::conversation::{
+    Message, SummaryState, TypedParts, is_rewindable_user_prompt, prompt_to_restore,
+};
 use orca_core::cost_types::UsageTotals;
 use orca_core::event_schema::{EventEnvelope, EventPublicationStore, EventType};
 use orca_core::plan_types::{PlanItem, PlanStatus};
@@ -955,6 +957,14 @@ fn record_is_rewindable_user_message(record: &SessionRecord) -> bool {
     )
 }
 
+/// What goes back in the composer for a saved prompt a `/rewind` targets.
+fn stored_prompt_to_restore(message: &StoredMessage) -> String {
+    match message {
+        StoredMessage::User { content, typed, .. } => prompt_to_restore(content, typed.as_ref()),
+        _ => stored_message_text(message),
+    }
+}
+
 fn stored_message_text(message: &StoredMessage) -> String {
     match message {
         StoredMessage::System { content, .. }
@@ -1397,7 +1407,7 @@ pub(crate) fn read_transcript_before_message(
         })
         .ok_or_else(|| no_saved_message(boundary_message_id))?;
     let prompt = match &effective.records[boundary] {
-        SessionRecord::Message { message, .. } => stored_message_text(message),
+        SessionRecord::Message { message, .. } => stored_prompt_to_restore(message),
         _ => String::new(),
     };
     let ordinal = effective.records[..boundary]
@@ -1461,7 +1471,7 @@ pub(crate) fn read_transcript_split_at_message(
         .position(|slot| matches!(slot, MessageSlot::Record { index, .. } if *index == boundary))
         .ok_or_else(|| no_saved_message(boundary_message_id))?;
     let prompt = match &effective.records[boundary] {
-        SessionRecord::Message { message, .. } => stored_message_text(message),
+        SessionRecord::Message { message, .. } => stored_prompt_to_restore(message),
         _ => String::new(),
     };
     let ordinal = effective.message_slots[..position]
@@ -1995,8 +2005,14 @@ fn redact_stored_message(message: &mut StoredMessage) {
                 redact_prompt_record(record, changed);
             }
         }
-        StoredMessage::User { content, .. } => {
-            redact_string_in_place(content);
+        StoredMessage::User { content, typed, .. } => {
+            let redacted = redact_sensitive_text(content);
+            if redacted != *content {
+                *typed = typed
+                    .take()
+                    .and_then(|typed| redact_typed_parts(content, &typed, &redacted));
+                *content = redacted;
+            }
         }
         StoredMessage::Tool {
             content, terminal, ..
@@ -2099,6 +2115,32 @@ pub(crate) fn redact_json_value(value: &mut serde_json::Value) {
         }
         serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
     }
+}
+
+/// Where the typed parts of `content` lie in `redacted`, its redacted
+/// text: each typed part and each part between is redacted on its own, and
+/// the record is kept when that gives the same text. A secret that runs
+/// across a part's edge drops the record, and the saved prompt comes back
+/// whole.
+fn redact_typed_parts(content: &str, typed: &TypedParts, redacted: &str) -> Option<TypedParts> {
+    typed.parts(content)?;
+    let mut edges = vec![0, content.len()];
+    edges.extend(typed.ranges().flat_map(|range| [range.start, range.end]));
+    edges.sort_unstable();
+    edges.dedup();
+    let mut moved = std::collections::HashMap::from([(0, 0)]);
+    let mut text = String::with_capacity(redacted.len());
+    for pair in edges.windows(2) {
+        text.push_str(&redact_sensitive_text(&content[pair[0]..pair[1]]));
+        moved.insert(pair[1], text.len());
+    }
+    (text == redacted).then(|| {
+        TypedParts::new(
+            typed
+                .ranges()
+                .map(|range| moved[&range.start]..moved[&range.end]),
+        )
+    })
 }
 
 fn redact_string_in_place(value: &mut String) -> bool {
@@ -4372,6 +4414,42 @@ mod tests {
         );
     }
 
+    /// A saved prompt is redacted whole; what of it was typed still names
+    /// the same text, or, when a secret runs across a typed part's edge, is
+    /// not kept and the prompt comes back whole.
+    #[test]
+    fn redacting_a_prompt_keeps_what_was_typed_of_it() {
+        use orca_core::conversation::TypedParts;
+        let redacted = |content: &str, typed: TypedParts| {
+            let mut message = StoredMessage::from(
+                &Message::user(content.to_string()).with_typed_parts(Some(typed)),
+            );
+            redact_stored_message(&mut message);
+            match message {
+                StoredMessage::User { content, typed, .. } => (
+                    content.clone(),
+                    typed.map(|typed| typed.parts(&content).unwrap().join("|")),
+                ),
+                other => panic!("a user message: {other:?}"),
+            }
+        };
+        let typed = "check api_key=one";
+        let content = format!("{typed}\n\n<file path=\"a\">\ntoken: two\n</file>");
+        assert_eq!(
+            redacted(&content, TypedParts::new([0..typed.len()])),
+            (
+                "check api_key=<redacted>\n\n<file path=\"a\">\ntoken: <redacted>\n</file>".into(),
+                Some("check api_key=<redacted>".into())
+            )
+        );
+        // The typed part ends inside the secret.
+        let (content, typed) = redacted("api_key=one two", TypedParts::new([0..9]));
+        assert_eq!(
+            (content, typed),
+            (redact_sensitive_text("api_key=one two"), None)
+        );
+    }
+
     #[test]
     fn non_url_keyed_values_redact_the_entire_value_with_query_punctuation() {
         assert_eq!(
@@ -4554,6 +4632,7 @@ mod tests {
                 images: Vec::new(),
                 pinned: false,
                 origin: Default::default(),
+                typed: None,
             },
         })
         .expect("serialize valid record");
@@ -4612,6 +4691,7 @@ mod tests {
                 images: Vec::new(),
                 pinned: false,
                 origin: Default::default(),
+                typed: None,
             },
         })
         .expect("serialize valid record");
@@ -4643,6 +4723,7 @@ mod tests {
                 images: Vec::new(),
                 pinned: false,
                 origin: Default::default(),
+                typed: None,
             },
         })
         .expect("serialize valid record");
@@ -4664,6 +4745,7 @@ mod tests {
                 images: Vec::new(),
                 pinned: false,
                 origin: Default::default(),
+                typed: None,
             },
         })
         .expect("serialize valid record");
@@ -4695,6 +4777,7 @@ mod tests {
                 images: Vec::new(),
                 pinned: false,
                 origin: Default::default(),
+                typed: None,
             },
         })
         .expect("serialize valid record");
@@ -4733,6 +4816,7 @@ mod tests {
                 images: Vec::new(),
                 pinned: false,
                 origin: Default::default(),
+                typed: None,
             },
         })
         .expect("serialize valid record");

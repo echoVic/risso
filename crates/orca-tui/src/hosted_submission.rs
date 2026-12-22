@@ -51,20 +51,17 @@ fn title_new_conversation(
     }
 }
 
+/// Queues `submitted` behind the turn under way, as the composer held it.
 pub(crate) fn queue_busy_submission(
     runtime_thread: &RuntimeThreadHandle,
-    prompt: String,
-    images: Vec<orca_core::conversation::ImageInput>,
+    submitted: &SubmittedTurn,
     event_tx: &mpsc::Sender<TuiEvent>,
 ) -> Result<(), String> {
+    let input = submitted
+        .queue_input()
+        .ok_or_else(|| "a workflow's result is not queued".to_string())?;
     runtime_thread
-        .prompt_queue(orca_runtime::prompt_queue::PromptQueueAction::Add {
-            input: orca_runtime::prompt_queue::PromptQueueInput {
-                text: prompt,
-                mention_bindings: orca_runtime::mentions::MentionBindings::default(),
-                images,
-            },
-        })
+        .prompt_queue(orca_runtime::prompt_queue::PromptQueueAction::Add { input })
         .map(|snapshot| {
             let _ = event_tx.send(TuiEvent::PromptQueueUpdated(snapshot));
         })
@@ -128,8 +125,10 @@ pub(crate) fn handle_hosted_queued_prompt(
         .filter(|roots| !roots.is_empty())
         .unwrap_or_else(|| vec![cwd.clone()]);
     let actions = TuiSurfaceActions::new(runtime_thread.typed_surface());
-    let input = match submitted.prompt_for_model(&actions, &cwd, &roots) {
-        Ok(input) => input,
+    // Read now so a mention that no longer resolves is refused at once;
+    // the runtime reads it again when the message's turn starts.
+    match submitted.prompt_for_model(&actions, &cwd, &roots) {
+        Ok(_) => {}
         Err(error) => {
             let _ = event_tx.send(TuiEvent::SubmissionRejected {
                 routing_refusal: false,
@@ -144,13 +143,11 @@ pub(crate) fn handle_hosted_queued_prompt(
             return;
         }
     };
-    match runtime_thread.prompt_queue(orca_runtime::prompt_queue::PromptQueueAction::Add {
-        input: orca_runtime::prompt_queue::PromptQueueInput {
-            text: input.text,
-            mention_bindings: orca_runtime::mentions::MentionBindings::default(),
-            images: input.images,
-        },
-    }) {
+    let input = submitted
+        .queue_input()
+        .expect("a queued prompt is the person's message");
+    match runtime_thread.prompt_queue(orca_runtime::prompt_queue::PromptQueueAction::Add { input })
+    {
         Ok(snapshot) => {
             let _ = event_tx.send(TuiEvent::PromptQueueUpdated(snapshot));
         }
@@ -256,12 +253,7 @@ pub(crate) fn handle_hosted_submitted_turn(
         // dispatcher may have armed one while routing this ordinary submit;
         // release it before returning so the next real turn can activate.
         control.cancel_surface_activation_if_idle();
-        if let Err(error) = queue_busy_submission(
-            runtime_thread,
-            submitted_turn.prompt().to_string(),
-            submitted_turn.images().to_vec(),
-            event_tx,
-        ) {
+        if let Err(error) = queue_busy_submission(runtime_thread, &submitted_turn, event_tx) {
             send_submission_error_with_images(
                 event_tx,
                 control.submit_token(),
@@ -284,12 +276,9 @@ pub(crate) fn handle_hosted_submitted_turn(
                     && runtime_thread.is_busy() =>
             {
                 control.cancel_surface_activation_if_idle();
-                if let Err(queue_error) = queue_busy_submission(
-                    runtime_thread,
-                    submitted_turn.prompt().to_string(),
-                    submitted_turn.images().to_vec(),
-                    event_tx,
-                ) {
+                if let Err(queue_error) =
+                    queue_busy_submission(runtime_thread, &submitted_turn, event_tx)
+                {
                     send_submission_error_with_images(
                         event_tx,
                         control.submit_token(),
@@ -649,6 +638,86 @@ mod tests {
             .expect("started runtime thread")
             .shutdown()
             .expect("runtime thread shutdown");
+        host.shutdown().expect("runtime host shutdown");
+    }
+
+    /// A message queued while a turn the runtime started runs is queued as
+    /// the composer held it, with its bindings: taken back, it is the
+    /// person's own text, and the attachment is read when its turn starts.
+    #[test]
+    fn a_queued_prompt_keeps_the_composers_text_and_bindings() {
+        let _home = crate::test_support::isolate_orca_home();
+        let root = tempfile::tempdir().expect("workspace root");
+        let root_path = root
+            .path()
+            .canonicalize()
+            .expect("canonical workspace root");
+        std::fs::write(root_path.join("memo.txt"), "Memo text.").expect("memo");
+        let mut run_config = crate::test_support::test_run_config();
+        run_config.cwd = Some(root_path.clone());
+        run_config.runtime_workspace_roots = Some(vec![root_path.clone()]);
+        let config = Arc::new(Mutex::new(run_config));
+        let preloaded = Arc::new(Mutex::new(None));
+        let prompt = "check @memo.txt";
+        let start = prompt.find('@').unwrap();
+        let bindings = orca_runtime::mentions::MentionBindings::from_bindings(
+            prompt,
+            vec![orca_runtime::mentions::MentionBinding {
+                start,
+                end: prompt.len(),
+                visible: "@memo.txt".to_string(),
+                target: orca_runtime::mentions::MentionTarget::File {
+                    root: root_path,
+                    path: "memo.txt".to_string(),
+                    kind: orca_runtime::mentions::MentionFileKind::File,
+                },
+            }],
+        );
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let host = orca_runtime::runtime_host::RuntimeHost::start().expect("runtime host");
+        let mut thread = None;
+        let control = TuiSurfaceTaskControl::isolated_for_test();
+
+        // The first message starts a turn the runtime runs; the second
+        // waits behind it.
+        for (prompt, bindings) in [
+            (
+                "mock_stream_delay_ms 30000",
+                orca_runtime::mentions::MentionBindings::default(),
+            ),
+            (prompt, bindings.clone()),
+        ] {
+            super::handle_hosted_queued_prompt(
+                prompt.to_string(),
+                bindings,
+                Vec::new(),
+                &config,
+                &preloaded,
+                &mut thread,
+                &event_tx,
+                &control,
+                &host.handle(),
+            );
+        }
+
+        let events = event_rx.try_iter().collect::<Vec<_>>();
+        let queued = events
+            .iter()
+            .filter_map(|event| match event {
+                TuiEvent::PromptQueueUpdated(snapshot) => Some(snapshot.items.clone()),
+                _ => None,
+            })
+            .next_back()
+            .expect("queue update");
+        let item = queued
+            .iter()
+            .find(|item| item.input.text.starts_with(prompt))
+            .unwrap_or_else(|| panic!("the message is queued: {queued:?}"));
+        assert_eq!(item.input.text, prompt);
+        assert_eq!(item.input.mention_bindings, bindings);
+        let thread = thread.take().expect("started runtime thread");
+        let _ = thread.interrupt_active();
+        thread.shutdown().expect("runtime thread shutdown");
         host.shutdown().expect("runtime host shutdown");
     }
 }

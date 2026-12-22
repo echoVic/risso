@@ -967,6 +967,7 @@ mod tests {
                 images: Vec::new(),
                 pinned: false,
                 origin: Default::default(),
+                typed: None,
             });
         let baseline = TurnProgressBaseline::capture(&conversation);
         let read = ToolRequest {

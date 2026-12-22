@@ -499,6 +499,7 @@ SurfaceInputRequestBlock =
       source: SurfaceImageSource,
       detail: SurfaceImageDetail,
     }
+  | Attached { text: DisplayText }
 
 SurfaceInputBlock =
   Text { text: DisplayText }
@@ -519,6 +520,7 @@ SurfaceInputBlock =
       source: SurfaceImageSource,
       detail: SurfaceImageDetail,
     }
+  | Attached { text: DisplayText }
 
 SurfaceInput {
   blocks: NonEmptyVec<SurfaceInputBlock>,
@@ -532,7 +534,16 @@ SurfaceInputRequest {
 ```
 
 `canonical_text` is runtime-produced after decoding and is not a client-owned
-resource expansion. A binding is resolved only after its generation Started
+resource expansion. Runtime canonicalization joins non-empty text pieces with
+one newline, except that no separator is put between an `Attached` block and
+a `Text` or `Attached` block beside it.
+`Attached` carries text the client put in a prompt that the person did not
+type: what an `@` mention attached, the text of an MCP prompt the person ran,
+the frame and notes of a recurring run. `Text` blocks and image markers are
+what the person typed; the runtime records which byte ranges of the user
+message they are, saves that record with the message, and only those ranges
+may invoke a skill or come back into the composer when the prompt is taken
+back. A message without the record was typed whole. A binding is resolved only after its generation Started
 barrier. Image blocks preserve their source and detail level; inline bytes are
 digest-checked before admission, while unsupported image formats, audio, blobs,
 malformed typed resources, or unknown content fail before Requested unless a

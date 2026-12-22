@@ -283,6 +283,76 @@ impl UserOrigin {
     }
 }
 
+/// The parts of a user message a person typed, as byte ranges of its text in
+/// order. Risso records them for a message with text in it nobody typed:
+/// what an `@` mention attached, the text of an MCP prompt, the frame and
+/// notes of a recurring run. A message without a record was typed whole, or
+/// was saved before Risso recorded one.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct TypedParts(Vec<(usize, usize)>);
+
+impl TypedParts {
+    /// The parts at `ranges`, in order: empty ones are left out, and ones
+    /// that touch become one.
+    pub fn new(ranges: impl IntoIterator<Item = std::ops::Range<usize>>) -> Self {
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        for range in ranges.into_iter().filter(|range| range.start < range.end) {
+            match parts.last_mut() {
+                Some((_, end)) if *end == range.start => *end = range.end,
+                _ => parts.push((range.start, range.end)),
+            }
+        }
+        Self(parts)
+    }
+
+    /// Nothing in the message was typed.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    pub fn ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.0.iter().map(|&(start, end)| start..end)
+    }
+
+    /// The typed parts of `text`, or `None` when the ranges are not in
+    /// order inside it, on character boundaries.
+    pub fn parts<'a>(&self, text: &'a str) -> Option<Vec<&'a str>> {
+        let mut previous_end = 0;
+        self.ranges()
+            .map(|range| {
+                (previous_end <= range.start && range.start < range.end)
+                    .then(|| {
+                        previous_end = range.end;
+                        text.get(range)
+                    })
+                    .flatten()
+            })
+            .collect()
+    }
+
+    /// These parts with every byte offset moved by `by`, for a text that
+    /// has `by` more bytes in front.
+    pub fn shifted(&self, by: usize) -> Self {
+        Self(
+            self.0
+                .iter()
+                .map(|&(start, end)| (start + by, end + by))
+                .collect(),
+        )
+    }
+}
+
+/// What goes back in the composer for a prompt a person takes back: what
+/// they typed, the parts joined by line breaks. A prompt without a record
+/// that fits its text comes back whole, as saved: nothing typed is lost, and
+/// text read from outside keeps the lines that mark it.
+pub fn prompt_to_restore(content: &str, typed: Option<&TypedParts>) -> String {
+    typed
+        .and_then(|typed| typed.parts(content))
+        .map_or_else(|| content.to_owned(), |parts| parts.join("\n"))
+}
+
 #[derive(Clone, Debug)]
 pub enum Message {
     System {
@@ -296,6 +366,8 @@ pub enum Message {
         images: Vec<ImageInput>,
         pinned: bool,
         origin: UserOrigin,
+        /// What of `content` a person typed, when not all of it.
+        typed: Option<TypedParts>,
     },
     Assistant {
         content: Option<String>,
@@ -378,6 +450,7 @@ impl Message {
             images: Vec::new(),
             pinned: false,
             origin: UserOrigin::Unrecorded,
+            typed: None,
         }
     }
 
@@ -387,6 +460,7 @@ impl Message {
             images,
             pinned: false,
             origin: UserOrigin::Unrecorded,
+            typed: None,
         }
     }
 
@@ -396,6 +470,7 @@ impl Message {
             images: Vec::new(),
             pinned: true,
             origin: UserOrigin::Unrecorded,
+            typed: None,
         }
     }
 
@@ -405,6 +480,7 @@ impl Message {
             images,
             pinned: true,
             origin: UserOrigin::Unrecorded,
+            typed: None,
         }
     }
 
@@ -415,6 +491,18 @@ impl Message {
         } = &mut self
         {
             *recorded = origin;
+        }
+        self
+    }
+
+    /// This message with what of it a person typed recorded, when it is a
+    /// user message. `None` records that all of it was typed.
+    pub fn with_typed_parts(mut self, typed: Option<TypedParts>) -> Self {
+        if let Self::User {
+            typed: recorded, ..
+        } = &mut self
+        {
+            *recorded = typed;
         }
         self
     }
@@ -1269,6 +1357,8 @@ impl Conversation {
         })
     }
 
+    /// Takes back the last prompt a person gave and returns what goes back
+    /// in the composer for it: see [`prompt_to_restore`].
     pub fn backtrack_last_user(&mut self) -> Option<String> {
         let index = self.messages.iter().rposition(|message| {
             matches!(message,
@@ -1276,7 +1366,7 @@ impl Conversation {
                     if !images.is_empty() || !is_internal_image_analysis(content))
         })?;
         let prompt = match &self.messages[index] {
-            Message::User { content, .. } => content.clone(),
+            Message::User { content, typed, .. } => prompt_to_restore(content, typed.as_ref()),
             _ => unreachable!("rposition only matches user messages"),
         };
         self.messages.truncate(index);
@@ -1308,7 +1398,7 @@ impl Conversation {
         }
         let index = index?;
         let prompt = match &self.messages[index] {
-            Message::User { content, .. } => content.clone(),
+            Message::User { content, typed, .. } => prompt_to_restore(content, typed.as_ref()),
             _ => unreachable!("only rewindable user messages are considered"),
         };
         self.messages.truncate(index);
@@ -2143,6 +2233,66 @@ mod tests {
             conv.last_user_message(),
             Some("[Image analysis:ordinary human question")
         );
+    }
+
+    /// Taking a prompt back gives the composer what the person typed of it;
+    /// a prompt without a record that fits comes back whole, as saved.
+    #[test]
+    fn a_prompt_taken_back_gives_back_what_was_typed() {
+        let typed = "check @memo and $deploy:staging";
+        let sent = format!("{typed}\n\n<file path=\"memo\">\nMemo.\n</file>");
+        let record = TypedParts::new([0..typed.len()]);
+        for (record, restored) in [
+            (Some(record.clone()), typed.to_owned()),
+            (Some(TypedParts::none()), String::new()),
+            (None, sent.clone()),
+            // Ranges past the end, or not on a character boundary, do not
+            // fit: the prompt comes back whole.
+            (Some(TypedParts::new([0..sent.len() + 1])), sent.clone()),
+        ] {
+            let mut conv = Conversation::new();
+            conv.messages
+                .push(Message::user(sent.clone()).with_typed_parts(record.clone()));
+            assert_eq!(
+                conv.backtrack_last_user(),
+                Some(restored.clone()),
+                "{record:?}"
+            );
+            let mut conv = Conversation::new();
+            conv.messages
+                .push(Message::pinned_user(sent.clone()).with_typed_parts(record.clone()));
+            assert_eq!(
+                conv.truncate_before_user_ordinal(0),
+                Some(restored),
+                "{record:?}"
+            );
+        }
+        assert_eq!(prompt_to_restore("é", Some(&TypedParts::new([0..1]))), "é");
+        // Parts apart are joined by a line break.
+        assert_eq!(
+            prompt_to_restore(
+                "look at\n<doc>\nand this",
+                Some(&TypedParts::new([0..7, 14..22]))
+            ),
+            "look at\nand this"
+        );
+    }
+
+    #[test]
+    fn typed_parts_join_what_touches_and_drop_what_is_empty() {
+        let parts = TypedParts::new([0..0, 0..3, 3..5, 7..7, 8..9]);
+        assert_eq!(parts.ranges().collect::<Vec<_>>(), [0..5, 8..9]);
+        assert_eq!(serde_json::to_string(&parts).unwrap(), "[[0,5],[8,9]]");
+        assert_eq!(
+            serde_json::from_str::<TypedParts>("[[0,5],[8,9]]").unwrap(),
+            parts
+        );
+        assert_eq!(
+            parts.shifted(2).ranges().collect::<Vec<_>>(),
+            [2..7, 10..11]
+        );
+        assert_eq!(parts.parts("abcdefghij"), Some(vec!["abcde", "i"]));
+        assert_eq!(TypedParts(vec![(4, 5), (0, 2)]).parts("abcdef"), None);
     }
 
     #[test]

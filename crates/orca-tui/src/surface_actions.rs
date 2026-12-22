@@ -320,9 +320,11 @@ impl TuiSurfaceActions {
         crate::surface_client::resume_goal_and_run(&self.thread, prompt, control, event_tx)
     }
 
+    /// `typed` is what of `prompt` the person typed, when not all of it.
     pub(crate) fn resume_goal_and_run_multimodal(
         &self,
         prompt: String,
+        typed: Option<orca_core::conversation::TypedParts>,
         images: Vec<orca_core::conversation::ImageInput>,
         control: &TuiSurfaceTaskControl,
         event_tx: &mpsc::Sender<TuiEvent>,
@@ -330,6 +332,7 @@ impl TuiSurfaceActions {
         crate::surface_client::resume_goal_and_run_multimodal(
             &self.thread,
             prompt,
+            typed,
             images,
             control,
             event_tx,

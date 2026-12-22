@@ -559,6 +559,7 @@ impl ThreadOperationOutcome {
 pub struct HostedTurnRequest {
     turn_id: TurnId,
     prompt: String,
+    typed_parts: Option<orca_core::conversation::TypedParts>,
     images: Vec<ImageInput>,
     options: ControllerRunOptions,
     operation_kind: HostedOperationKind,
@@ -728,6 +729,7 @@ impl HostedTurnRequest {
         Self {
             turn_id: TurnId::new(),
             prompt: prompt.into(),
+            typed_parts: None,
             images: Vec::new(),
             options: ControllerRunOptions::default(),
             operation_kind: HostedOperationKind::Turn,
@@ -786,6 +788,18 @@ impl HostedTurnRequest {
 
     pub fn prompt(&self) -> &str {
         &self.prompt
+    }
+
+    /// What of the prompt a person typed, when not all of it: only that may
+    /// invoke a skill, and only that goes back in the composer when the
+    /// prompt is taken back.
+    pub fn with_typed_parts(mut self, typed: Option<orca_core::conversation::TypedParts>) -> Self {
+        self.typed_parts = typed;
+        self
+    }
+
+    pub fn typed_parts(&self) -> Option<&orca_core::conversation::TypedParts> {
+        self.typed_parts.as_ref()
     }
 
     pub fn with_images(mut self, images: Vec<ImageInput>) -> Self {
@@ -1013,6 +1027,7 @@ impl HostedTurnRequest {
             ThreadTurnToolMode::Standard
         };
         let mut request = ThreadTurnRequest::new(self.prompt.clone())
+            .with_typed_parts(self.typed_parts.clone())
             .with_jsonl_delta_coalescing(self.coalesce_jsonl_deltas)
             .with_images(self.images.clone())
             .with_turn_id(self.turn_id.clone())
@@ -13103,26 +13118,119 @@ fn recovered_surface_terminals(
     Ok(terminals)
 }
 
+/// How a piece of a prompt's text, from one input block, joins the pieces
+/// beside it and whether a person typed it.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PromptPiece {
+    /// Text the person typed.
+    Typed,
+    /// The label of an image they attached.
+    Image,
+    /// A file an ACP client embedded.
+    Embedded,
+    /// Text the client attached: it joins typed or attached text beside it
+    /// with no line break.
+    Attached,
+}
+
+impl PromptPiece {
+    fn joins_without_a_break(self, next: Self) -> bool {
+        use PromptPiece::{Attached, Typed};
+        matches!(
+            (self, next),
+            (Attached, Typed | Attached) | (Typed, Attached)
+        )
+    }
+}
+
+/// A prompt's text from its pieces, in order, and what of it a person typed:
+/// `None` when they typed all of it. Pieces join with a line break, but none
+/// is put between attached text and typed or attached text beside it, and
+/// empty pieces are left out.
+fn join_prompt_pieces<'a>(
+    pieces: impl IntoIterator<Item = (std::borrow::Cow<'a, str>, PromptPiece)>,
+) -> (String, Option<orca_core::conversation::TypedParts>) {
+    let mut text = String::new();
+    let mut typed = Vec::new();
+    let mut untyped = false;
+    let mut previous = None;
+    for (piece, kind) in pieces {
+        if piece.is_empty() {
+            continue;
+        }
+        if previous.is_some_and(|previous: PromptPiece| !previous.joins_without_a_break(kind)) {
+            text.push('\n');
+        }
+        let start = text.len();
+        text.push_str(&piece);
+        match kind {
+            PromptPiece::Typed | PromptPiece::Image | PromptPiece::Embedded => {
+                typed.push(start..text.len())
+            }
+            PromptPiece::Attached => untyped = true,
+        }
+        previous = Some(kind);
+    }
+    (
+        text,
+        untyped.then(|| orca_core::conversation::TypedParts::new(typed)),
+    )
+}
+
 fn surface_request_text(request: &surface::SurfaceInputRequest) -> String {
-    let mut text = Vec::new();
     let mut image_number = 0usize;
-    for block in request.blocks.as_slice() {
-        match block {
-            surface::SurfaceInputRequestBlock::Text { text: block }
-            | surface::SurfaceInputRequestBlock::EmbeddedText { text: block, .. } => {
-                if !block.as_str().is_empty() {
-                    text.push(block.as_str().to_string());
-                }
+    join_prompt_pieces(request.blocks.as_slice().iter().filter_map(|block| {
+        Some(match block {
+            surface::SurfaceInputRequestBlock::Text { text } => {
+                (text.as_str().into(), PromptPiece::Typed)
+            }
+            surface::SurfaceInputRequestBlock::EmbeddedText { text, .. } => {
+                (text.as_str().into(), PromptPiece::Embedded)
+            }
+            surface::SurfaceInputRequestBlock::Attached { text } => {
+                (text.as_str().into(), PromptPiece::Attached)
             }
             surface::SurfaceInputRequestBlock::Image { .. } => {
                 image_number += 1;
-                text.push(format!("[Image #{image_number}]"));
+                (
+                    format!("[Image #{image_number}]").into(),
+                    PromptPiece::Image,
+                )
             }
             surface::SurfaceInputRequestBlock::Binding { .. }
-            | surface::SurfaceInputRequestBlock::ResourceLink { .. } => {}
-        }
-    }
-    text.join("\n")
+            | surface::SurfaceInputRequestBlock::ResourceLink { .. } => return None,
+        })
+    }))
+    .0
+}
+
+/// What of a resolved input's canonical text a person typed, when not all
+/// of it.
+pub(crate) fn surface_input_typed_parts(
+    input: &surface::SurfaceInput,
+) -> Option<orca_core::conversation::TypedParts> {
+    let mut image_number = 0usize;
+    let (text, typed) = join_prompt_pieces(input.blocks.as_slice().iter().filter_map(|block| {
+        Some(match block {
+            surface::SurfaceInputBlock::Text { text } => (text.as_str().into(), PromptPiece::Typed),
+            surface::SurfaceInputBlock::EmbeddedText { text, .. } => {
+                (text.as_str().into(), PromptPiece::Embedded)
+            }
+            surface::SurfaceInputBlock::Attached { text } => {
+                (text.as_str().into(), PromptPiece::Attached)
+            }
+            surface::SurfaceInputBlock::Image { .. } => {
+                image_number += 1;
+                (
+                    format!("[Image #{image_number}]").into(),
+                    PromptPiece::Image,
+                )
+            }
+            surface::SurfaceInputBlock::Binding { .. }
+            | surface::SurfaceInputBlock::ResourceLink { .. } => return None,
+        })
+    }));
+    typed.filter(|_| text == input.canonical_text.as_str())
 }
 
 fn surface_request_images(request: &surface::SurfaceInputRequest) -> Option<Vec<ImageInput>> {
@@ -13304,6 +13412,9 @@ fn resolve_surface_input(request: &surface::SurfaceInputRequest) -> Option<surfa
                     source: source.clone(),
                     detail: *detail,
                 })
+            }
+            surface::SurfaceInputRequestBlock::Attached { text } => {
+                Some(surface::SurfaceInputBlock::Attached { text: text.clone() })
             }
         })
         .collect::<Option<Vec<_>>>()?;
@@ -18628,7 +18739,7 @@ impl ThreadActor {
         started.started_by_person = false;
         let follows_surface =
             started.surface_observers.is_some() && self.resident_surface.0.is_some();
-        match self.start_runtime_turn_on_surface(prompt, &[], started.clone()) {
+        match self.start_runtime_turn_on_surface(prompt, None, &[], started.clone()) {
             Ok(_) => return,
             Err(error) if follows_surface => {
                 eprintln!("risso: {failure}: {error:?}");
@@ -18904,8 +19015,10 @@ impl ThreadActor {
             return;
         }
         self.reset_alarm_wakes();
+        let typed = crate::mentions::expansion_typed_parts(&item.input.text, &prompt);
         let start = match self.start_runtime_turn_on_surface(
             &prompt,
+            typed.as_ref(),
             &item.input.images,
             started.clone(),
         ) {
@@ -18922,8 +19035,11 @@ impl ThreadActor {
             // The surface could not take the turn: it runs unrecorded there,
             // as on a thread that has none.
             Err(_) => {
-                let request =
-                    started.apply(HostedTurnRequest::new(prompt).with_images(item.input.images));
+                let request = started.apply(
+                    HostedTurnRequest::new(prompt)
+                        .with_typed_parts(typed)
+                        .with_images(item.input.images),
+                );
                 self.handle_idle_command(ThreadCommand::StartTurn {
                     request: Box::new(request),
                     writer: Box::new(PassthroughHostedOperationWriter::new(io::sink())),
@@ -21719,7 +21835,7 @@ impl ThreadActor {
                 writer,
                 reply,
             } => {
-                let result = self.start_delegated_turn_on_surface(&prompt, started, writer);
+                let result = self.start_delegated_turn_on_surface(&prompt, None, started, writer);
                 let _ = reply.send(result);
             }
             ThreadCommand::LaunchWorkflow { request, reply } => {
