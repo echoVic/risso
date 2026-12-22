@@ -1104,6 +1104,8 @@ done
 /// answered, and its start's number written to `called` first. Starts from
 /// `SLOW_FROM` on answer `initialize` a second late. With `PAGES` `2`, the
 /// tools come on two pages, and the second fails while `fail-page` exists.
+/// With `EXPIRE_CURSOR` `1` too, each first page gives a new cursor, and a
+/// cursor whose page failed is refused from then on.
 #[cfg(unix)]
 struct ChangingServer {
     _dir: tempfile::TempDir,
@@ -1143,16 +1145,23 @@ while IFS= read -r line; do
       ;;
     *'"method":"notifications/initialized"'*)
       ;;
-    *'"method":"tools/list"'*'"cursor":"two"'*)
+    *'"method":"tools/list"'*'"cursor":"two'*)
+      cursor=$(printf '%s' "$line" | sed -n 's/.*"cursor":"\([^"]*\)".*/\1/p')
       if [ -f "$FAIL_PAGE_FILE" ]; then
+        expired="$cursor"
         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"page two is not ready"}}\n' "$id"
+      elif [ "$EXPIRE_CURSOR" = 1 ] && [ "$cursor" = "$expired" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"cursor %s has expired"}}\n' "$id" "$cursor"
       else
         printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"other","description":"another","inputSchema":{"type":"object","properties":{},"required":[]}}]}}\n' "$id"
       fi
       ;;
     *'"method":"tools/list"'*)
       next=""
-      if [ "$PAGES" = 2 ]; then
+      if [ "$PAGES" = 2 ] && [ "$EXPIRE_CURSOR" = 1 ]; then
+        issued=$((issued + 1))
+        next=",\"nextCursor\":\"two-$issued\""
+      elif [ "$PAGES" = 2 ]; then
         next=',"nextCursor":"two"'
       fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"wait","description":"%s","inputSchema":{"type":"object","properties":{},"required":[]}}]%s}}\n' "$id" "$description" "$next"
@@ -1416,6 +1425,39 @@ fn a_call_waits_for_the_whole_tool_list_of_a_restarted_server() {
             assert!(registry.definition_change("mcp__changing__wait").is_some());
         }
     }
+}
+
+/// A server started again lists its tools on two pages, the second fails
+/// to load once, and the server lets that page's cursor expire: the next
+/// call lists the tools again from the first page, and goes through.
+#[cfg(unix)]
+#[test]
+fn a_failed_page_is_read_again_from_the_first_page() {
+    let server = ChangingServer::new(&[
+        ("FIRST_CALL", "exit"),
+        ("PAGES", "2"),
+        ("EXPIRE_CURSOR", "1"),
+        ("SAME", "1"),
+    ]);
+    let (registry, tool) = server.registry();
+    std::fs::write(&server.fail_page, "").unwrap();
+    assert!(registry.call_tool(&tool, serde_json::json!({})).is_err());
+    let refused = registry.call_tool(&tool, serde_json::json!({}));
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.contains("page two is not ready")),
+        "{:?}",
+        refused.map(|output| output.output)
+    );
+    std::fs::remove_file(&server.fail_page).unwrap();
+
+    let next = registry.call_tool(&tool, serde_json::json!({}));
+    assert_eq!(
+        next.map(|output| output.output),
+        Ok("answered by 2".to_string())
+    );
+    assert_eq!(server.calls(), "2\n");
 }
 
 /// The registry's definition of a tool changes between the gate and the

@@ -218,10 +218,11 @@ impl McpClient {
     /// Whether the server connected now lists the tool `name` with the
     /// definition whose digest is `gated`. The registry's own tools are the
     /// ones the gate read. A server connected again since lists its tools
-    /// then; the rest of a list that took more than one page is read now,
-    /// and the first page is kept until the whole list is read. The tools
-    /// are left for the registry to take in place of its own, so that a
-    /// changed one is asked about before it is called.
+    /// then; the rest of a list that took more than one page is read now.
+    /// When a page fails to load, the next call lists the tools again from
+    /// the first page, as a server may refuse the cursor it gave before.
+    /// The tools are left for the registry to take in place of its own, so
+    /// that a changed one is asked about before it is called.
     fn connection_lists_definition(
         &self,
         transport: &dyn McpTransport,
@@ -250,6 +251,9 @@ impl McpClient {
                 ),
             }
             .map_err(|error| {
+                // A cursor can expire, so the next call lists the tools
+                // again from the first page.
+                *connection = ConnectionTools::Unread(None);
                 if error == MCP_TOOL_CALL_CANCELLED {
                     error
                 } else {
