@@ -862,6 +862,7 @@ mod tests {
                 arguments: "{}".to_string(),
                 mcp_definition_changed: false,
                 mcp_definition_change: None,
+                mcp_definition_digest: None,
             }),
             name: None,
             workflow_run_id: None,
@@ -1003,6 +1004,7 @@ mod tests {
                         arguments: r#"{"content":"deploys skip the tests"}"#.to_string(),
                         mcp_definition_changed: false,
                         mcp_definition_change: None,
+                        mcp_definition_digest: None,
                     }),
                 )
                 .unwrap();

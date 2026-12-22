@@ -1381,6 +1381,7 @@ fn persistent_terminal_reconciliation_receipt_filters_and_sorts_records() {
         arguments: "{}".to_string(),
         mcp_definition_changed: false,
         mcp_definition_change: None,
+        mcp_definition_digest: None,
     });
     pending_tool.publication_revision = 13;
     registry
@@ -1591,6 +1592,7 @@ fn persistent_active_main_session_adoption_receipt_filters_and_sorts_records() {
         arguments: "{}".to_string(),
         mcp_definition_changed: false,
         mcp_definition_change: None,
+        mcp_definition_digest: None,
     });
     pending_tool.publication_revision = 13;
     registry
@@ -2505,6 +2507,7 @@ fn registry_lists_approval_required_tool_name() {
                 arguments: "{}".to_string(),
                 mcp_definition_changed: false,
                 mcp_definition_change: None,
+                mcp_definition_digest: None,
             }),
         )
         .unwrap();
@@ -2542,6 +2545,7 @@ fn registry_records_pending_tool_approval_response_once() {
                 arguments: "{}".to_string(),
                 mcp_definition_changed: false,
                 mcp_definition_change: None,
+                mcp_definition_digest: None,
             }),
         )
         .unwrap();
@@ -2593,6 +2597,7 @@ fn registry_records_pending_tool_approval_response_by_request_id() {
                 arguments: "{}".to_string(),
                 mcp_definition_changed: false,
                 mcp_definition_change: None,
+                mcp_definition_digest: None,
             }),
         )
         .unwrap();
@@ -2638,6 +2643,7 @@ fn registry_finishes_denied_pending_tool_approval() {
                 arguments: "{}".to_string(),
                 mcp_definition_changed: false,
                 mcp_definition_change: None,
+                mcp_definition_digest: None,
             }),
         )
         .unwrap();

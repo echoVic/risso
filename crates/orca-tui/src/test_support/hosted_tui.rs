@@ -84,6 +84,49 @@ done
     }
 }
 
+/// A stdio MCP server named `name`, run by `/bin/sh` from a script in
+/// `dir`, that offers the tools `<dir>/tools.json` lists when it is asked,
+/// which starts as `tools`, and answers every call with "done". It adds its
+/// process id to `<dir>/pids` as it starts.
+#[cfg(unix)]
+pub(crate) fn tools_mcp_server(name: &str, dir: &Path, tools: &str) -> McpServerConfig {
+    std::fs::write(dir.join("tools.json"), tools).expect("write the MCP tools");
+    let script = dir.join("tools-server.sh");
+    std::fs::write(
+        &script,
+        r#"state_dir="$1"
+printf '%s\n' "$$" >> "$state_dir/pids"
+while IFS= read -r line; do
+  id=${line#*'"id":'}
+  id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"tools","version":"1"}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":%s}}\n' "$id" "$(cat "$state_dir/tools.json")"
+      ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"done"}]}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+    )
+    .expect("write the MCP fixture");
+    McpServerConfig {
+        name: name.to_string(),
+        command: Some("/bin/sh".to_string()),
+        args: vec![
+            script.to_string_lossy().into_owned(),
+            dir.to_string_lossy().into_owned(),
+        ],
+        startup_timeout_ms: Some(15_000),
+        tool_timeout_ms: Some(15_000),
+        ..McpServerConfig::default()
+    }
+}
+
 /// A stdio MCP server named `name` that reads `initialize` and exits
 /// without answering it.
 #[cfg(unix)]

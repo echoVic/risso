@@ -136,6 +136,11 @@ pub struct PendingToolCallSummary {
     /// `Changed since 2026-12-21: description.`. Left out when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_definition_change: Option<String>,
+    /// The digest of the changed definition that note is about: a card
+    /// that shows the note gives it back when the person allows the call,
+    /// which confirms that definition. Left out when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_definition_digest: Option<String>,
 }
 
 /// A compact, user-visible activity sample retained for delegated agents.

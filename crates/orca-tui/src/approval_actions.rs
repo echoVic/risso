@@ -158,14 +158,22 @@ fn resolve_approval(
         .and_then(|dialog| dialog.background_task_id.as_ref())
         .is_some()
     {
-        let Some(id) = state
-            .approval_dialog
-            .as_ref()
-            .map(|dialog| dialog.id.clone())
+        let Some((id, shown_mcp_definition_digest)) =
+            state.approval_dialog.as_ref().map(|dialog| {
+                (
+                    dialog.id.clone(),
+                    dialog.shown_mcp_definition_digest.clone(),
+                )
+            })
         else {
             return;
         };
-        let _ = action_tx.send(UserAction::ResolveBackgroundApproval { id, approved });
+        // Only the change the card showed is confirmed, and only by allowing.
+        let _ = action_tx.send(UserAction::ResolveBackgroundApproval {
+            id,
+            approved,
+            confirmed_mcp_definition_digest: shown_mcp_definition_digest.filter(|_| approved),
+        });
         state.set_status(AppStatus::Idle);
     } else {
         let Some(interaction) = state
@@ -272,6 +280,7 @@ mod tests {
             target: Some("billing/pages.py".to_string()),
             permission_kind: None,
             background_task_id: None,
+            shown_mcp_definition_digest: None,
             selected: 0,
             options: crate::types::ApprovalDialog::options_for("edit", Some("billing/pages.py")),
             diff: None,
@@ -303,6 +312,7 @@ mod tests {
             target: None,
             permission_kind: None,
             background_task_id: None,
+            shown_mcp_definition_digest: None,
             selected: 0,
             options: crate::types::ApprovalDialog::options_for(tool, None),
             diff: None,

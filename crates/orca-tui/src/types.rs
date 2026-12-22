@@ -399,6 +399,11 @@ pub struct ApprovalDialog {
     pub target: Option<String>,
     pub permission_kind: Option<RuntimePermissionRequestKind>,
     pub background_task_id: Option<String>,
+    /// On a parked call's card that shows what changed in its MCP tool, the
+    /// digest of that changed definition: allowing the card gives it back,
+    /// which confirms the definition. A card that does not show the change
+    /// has none, and its call asks again when it goes on.
+    pub shown_mcp_definition_digest: Option<String>,
     pub selected: usize,
     pub options: Vec<ApprovalOption>,
     pub diff: Option<String>,

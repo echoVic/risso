@@ -2498,6 +2498,7 @@ fn every_workflow_panel_action_is_reachable_from_the_surface() {
         arguments: "{}".into(),
         mcp_definition_changed: false,
         mcp_definition_change: None,
+        mcp_definition_digest: None,
     });
     state.replace_workflow_tasks_for_test(vec![parent, child]);
     open(&mut state, &mut config);
@@ -2680,6 +2681,7 @@ fn background_approval_resolution_sends_request_scoped_action() {
         target: None,
         permission_kind: None,
         background_task_id: Some("task-approval".to_string()),
+        shown_mcp_definition_digest: None,
         selected: 0,
         options: vec![ApprovalOption::Once, ApprovalOption::Deny],
         diff: None,
@@ -2691,7 +2693,7 @@ fn background_approval_resolution_sends_request_scoped_action() {
 
     assert!(matches!(
         rx.try_recv(),
-        Ok(UserAction::ResolveBackgroundApproval { id, approved })
+        Ok(UserAction::ResolveBackgroundApproval { id, approved, confirmed_mcp_definition_digest: None })
             if id == "approval-background" && approved
     ));
     assert_eq!(state.status, AppStatus::Idle);
@@ -2742,6 +2744,7 @@ fn registry_only_background_approval_is_not_presented_as_typed_recoverable() {
                 arguments: "{}".to_string(),
                 mcp_definition_changed: false,
                 mcp_definition_change: None,
+                mcp_definition_digest: None,
             }),
         )
         .unwrap();
@@ -2780,6 +2783,7 @@ fn resumed_registry_only_approval_is_not_advertised_as_actionable() {
                     arguments: "{}".to_string(),
                     mcp_definition_changed: false,
                     mcp_definition_change: None,
+                    mcp_definition_digest: None,
                 }),
             )
             .unwrap();
@@ -2981,6 +2985,7 @@ fn background_approval_action_denial_stops_task_and_refreshes_tasks() {
             .send(UserAction::ResolveBackgroundApproval {
                 id: approval_id,
                 approved: false,
+                confirmed_mcp_definition_digest: None,
             })
             .unwrap();
         let mut stopped = false;
@@ -3382,6 +3387,7 @@ fn visiting_background_approval_denies_mains_request() {
         harness.send(UserAction::ResolveBackgroundApproval {
             id: row.pending_tool_call.unwrap().id,
             approved: false,
+            confirmed_mcp_definition_digest: None,
         });
         let answer = harness.recv_until(|event| {
             matches!(event, TuiEvent::Notice(text) if text.starts_with("Denied;"))
@@ -8174,6 +8180,7 @@ fn approved_background_tool_call_executes_and_completes_session() {
             .send(UserAction::ResolveBackgroundApproval {
                 id: approval_id,
                 approved: true,
+                confirmed_mcp_definition_digest: None,
             })
             .unwrap();
 
@@ -8284,6 +8291,7 @@ fn approved_background_tool_call_does_not_prompt_again_for_same_tool() {
             .send(UserAction::ResolveBackgroundApproval {
                 id: approval_id,
                 approved: true,
+                confirmed_mcp_definition_digest: None,
             })
             .unwrap();
 

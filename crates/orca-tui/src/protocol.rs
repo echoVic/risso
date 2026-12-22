@@ -1272,6 +1272,9 @@ pub enum UserAction {
     ResolveBackgroundApproval {
         id: String,
         approved: bool,
+        /// On an approval, the digest of the changed MCP tool definition
+        /// whose change the card showed, which the approval confirms.
+        confirmed_mcp_definition_digest: Option<String>,
     },
     StopTask {
         task_id: String,

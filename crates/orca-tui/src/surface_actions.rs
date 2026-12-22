@@ -418,6 +418,7 @@ impl TuiSurfaceActions {
         &self,
         approval_id: &str,
         approved: bool,
+        confirmed_mcp_definition_digest: Option<&str>,
         control: &TuiSurfaceTaskControl,
         event_tx: &mpsc::Sender<TuiEvent>,
     ) -> Result<(String, SurfaceProjectionState), String> {
@@ -425,6 +426,7 @@ impl TuiSurfaceActions {
             &self.thread,
             approval_id,
             approved,
+            confirmed_mcp_definition_digest,
             control,
             event_tx,
         )?;

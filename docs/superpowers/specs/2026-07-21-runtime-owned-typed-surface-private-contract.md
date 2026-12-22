@@ -3155,6 +3155,10 @@ SurfaceClientInteractionAnswer =
     }
   | BackgroundApproval {
       decision: Allow | Deny,
+      confirmed_mcp_definition_digest: Option<NonEmptyText>, // on an Allow,
+                                  // the request's mcp_definition_digest when
+                                  // the card showed its mcp_definition_change;
+                                  // omitted when absent
     }
 
 BrokerInteractionAnswerPolicy =
@@ -3242,15 +3246,21 @@ the bytes and digest it had before the flag existed.
 as it stood when the call parked, the one the card stands for, and
 `mcp_definition_change` says what changed, such as `Changed since 2026-12-21:
 description.`. A surface shows that note at the top of the card, as it shows the
-note that leads a changed tool's `ToolApproval` preview. When the person allows
-the card, runtime confirms that definition in its MCP registry, if the card
-carried both fields and the tool still has that definition, before the call
-resumes: the resumed call then runs without a second card. A card without the
-note (one recorded before the note existed, or raised before the tool's server
-connected) approves the call without confirming anything, and so does a
-definition that changed again after the call parked: the resumed call asks
-again. Both fields are omitted on the wire, in the canonical digest encoding and
-in the ledger when absent.
+note that leads a changed tool's `ToolApproval` preview. The request is the one
+whose `task` fence names the parked task: runtime does not set the task's
+`pending_interaction_id` for it. When the person allows a card that showed the
+note, the surface gives the digest back in the answer's
+`confirmed_mcp_definition_digest`, and runtime confirms that definition in its
+MCP registry, if the request carried both fields, the answer names the same
+digest and the tool still has that definition, before the call resumes: the
+resumed call then runs without a second card. Any other Allow approves the call
+without confirming anything: one from a card that did not show the note (a
+surface that has no note for the call, or a request recorded before the note
+existed, or raised before the tool's server connected), one given with no card
+shown (a surface's automatic continuation), or one for a definition that changed
+again after the call parked. The resumed call then asks again. Both request
+fields are omitted on the wire, in the canonical digest encoding and in the
+ledger when absent, and so is the answer's field.
 
 ```text
 SurfaceInteractionSafeProjection =

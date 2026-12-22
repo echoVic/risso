@@ -7191,6 +7191,7 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
                     interaction_id,
                     surface::SurfaceClientInteractionAnswer::BackgroundApproval {
                         decision: surface::SurfaceAllowDeny::Allow,
+                        confirmed_mcp_definition_digest: None,
                     },
                 )
                 .expect("resolve approval before crash"),
@@ -7242,6 +7243,7 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
                     interaction_id,
                     surface::SurfaceClientInteractionAnswer::BackgroundApproval {
                         decision: surface::SurfaceAllowDeny::Deny,
+                        confirmed_mcp_definition_digest: None,
                     },
                 )
                 .expect("deny approval before crash"),
@@ -7528,6 +7530,7 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
                         interaction_id,
                         surface::SurfaceClientInteractionAnswer::BackgroundApproval {
                             decision: surface::SurfaceAllowDeny::Allow,
+                            confirmed_mcp_definition_digest: None,
                         },
                     )
                     .expect("replay resolved approval after restart"),
@@ -7573,6 +7576,7 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
                         interaction.interaction_id.clone(),
                         surface::SurfaceClientInteractionAnswer::BackgroundApproval {
                             decision: surface::SurfaceAllowDeny::Allow,
+                            confirmed_mcp_definition_digest: None,
                         },
                     )
                     .expect("approve the recovered tool call"),
@@ -7827,6 +7831,7 @@ fn background_approval_resolution_failure_retries_with_background_authority() {
                 interaction_id.clone(),
                 surface::SurfaceClientInteractionAnswer::BackgroundApproval {
                     decision: surface::SurfaceAllowDeny::Allow,
+                    confirmed_mcp_definition_digest: None,
                 },
             )
             .err(),
@@ -7876,6 +7881,7 @@ fn background_approval_resolution_failure_retries_with_background_authority() {
                 interaction_id,
                 surface::SurfaceClientInteractionAnswer::BackgroundApproval {
                     decision: surface::SurfaceAllowDeny::Allow,
+                    confirmed_mcp_definition_digest: None,
                 },
             )
             .expect("replay committed background interaction"),
@@ -8963,6 +8969,7 @@ fn a_backgrounded_turn_that_reuses_an_earlier_tool_call_id_suspends_and_resumes(
                 interaction.interaction_id.clone(),
                 surface::SurfaceClientInteractionAnswer::BackgroundApproval {
                     decision: surface::SurfaceAllowDeny::Allow,
+                    confirmed_mcp_definition_digest: None,
                 },
             )
             .expect("approve the parked tool call"),
@@ -9078,6 +9085,7 @@ fn denied_background_approval_retries_exact_terminal_batch() {
                 interaction_id,
                 surface::SurfaceClientInteractionAnswer::BackgroundApproval {
                     decision: surface::SurfaceAllowDeny::Deny,
+                    confirmed_mcp_definition_digest: None,
                 },
             )
             .expect("commit denied background interaction"),
@@ -9261,6 +9269,7 @@ fn older_incomplete_background_completion_cannot_orphan_a_new_transfer() {
                 first_interaction,
                 surface::SurfaceClientInteractionAnswer::BackgroundApproval {
                     decision: surface::SurfaceAllowDeny::Deny,
+                    confirmed_mcp_definition_digest: None,
                 },
             )
             .expect("deny older approval after newer transfer"),

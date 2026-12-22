@@ -1325,6 +1325,7 @@ pub(crate) fn resolve_background_approval(
     thread: &RuntimeSurfaceThreadHandle,
     approval_id: &str,
     approved: bool,
+    confirmed_mcp_definition_digest: Option<&str>,
     controller: &TuiSurfaceTaskControl,
     event_tx: &mpsc::Sender<TuiEvent>,
 ) -> Result<(String, SurfaceProjectionState), String> {
@@ -1479,7 +1480,12 @@ pub(crate) fn resolve_background_approval(
         match attachment.client.respond_interaction_by_id(
             SurfaceRequestId::new(),
             interaction.interaction_id.clone(),
-            SurfaceClientInteractionAnswer::BackgroundApproval { decision },
+            SurfaceClientInteractionAnswer::BackgroundApproval {
+                decision,
+                confirmed_mcp_definition_digest: confirmed_mcp_definition_digest
+                    .filter(|_| approved)
+                    .and_then(|digest| NonEmptyText::try_new(digest.to_string()).ok()),
+            },
         ) {
             Err(orca_runtime::surface::SurfaceClientCommandError::RuntimeUnavailable)
                 if Instant::now() < deadline =>

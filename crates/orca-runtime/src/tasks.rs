@@ -8030,6 +8030,7 @@ pub(crate) fn pending_tool_call_from_provider_response(
                 // says whether its MCP definition changed.
                 mcp_definition_changed: false,
                 mcp_definition_change: None,
+                mcp_definition_digest: None,
             }),
             _ => None,
         })
@@ -8045,6 +8046,7 @@ pub(crate) fn pending_tool_call_from_provider_response(
                     arguments: tool_call.arguments.clone(),
                     mcp_definition_changed: false,
                     mcp_definition_change: None,
+                    mcp_definition_digest: None,
                 })
         })
 }

@@ -1376,6 +1376,7 @@ mod tests {
             target: None,
             permission_kind: None,
             background_task_id: None,
+            shown_mcp_definition_digest: None,
             selected: 0,
             options: ApprovalDialog::options_for("bash", Some("cargo test")),
             diff: None,

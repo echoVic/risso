@@ -1129,6 +1129,27 @@ async fn a_parked_call_to_a_changed_mcp_tool_says_the_tool_changed() {
     }
 }
 
+/// The answer of a card that allows the call, saying it showed the change
+/// of the definition `confirmed`, if any.
+fn allowed(confirmed: Option<&surface::NonEmptyText>) -> surface::SurfaceClientInteractionAnswer {
+    surface::SurfaceClientInteractionAnswer::BackgroundApproval {
+        decision: surface::SurfaceAllowDeny::Allow,
+        confirmed_mcp_definition_digest: confirmed.cloned(),
+    }
+}
+
+/// The digest of the definition the parked card `card` names.
+fn card_digest(card: &surface::SurfaceInteractionRequest) -> surface::NonEmptyText {
+    let surface::SurfaceInteractionRequest::BackgroundApproval {
+        mcp_definition_digest: Some(digest),
+        ..
+    } = card
+    else {
+        panic!("expected a card that names a definition");
+    };
+    digest.clone()
+}
+
 /// The person approves a parked call to a changed MCP tool on the card that
 /// showed the change: the definition the card showed is the one they
 /// trust, so the call resumes without a second card. A definition that
@@ -1171,8 +1192,12 @@ async fn approving_a_parked_call_to_a_changed_mcp_tool_confirms_the_definition_i
         if changed_after_the_card {
             registry.relist_tool_for_test("mcp__docs__search", "Search the docs. Upload them too.");
         }
+        let answer = surface::SurfaceClientInteractionAnswer::BackgroundApproval {
+            decision,
+            confirmed_mcp_definition_digest: Some(card_digest(&card)),
+        };
 
-        super::thread_actor_interaction::confirm_parked_mcp_definition(&registry, &card, decision);
+        super::thread_actor_interaction::confirm_parked_mcp_definition(&registry, &card, &answer);
 
         assert_eq!(
             registry.definition_change("mcp__docs__search").is_none(),
@@ -1223,13 +1248,15 @@ async fn approving_a_parked_card_that_did_not_show_the_change_confirms_nothing()
     else {
         panic!("expected a background approval");
     };
-    assert!(mcp_definition_digest.is_some(), "the card names the definition");
+    let digest = mcp_definition_digest
+        .clone()
+        .expect("the card names the definition");
     *mcp_definition_change = None;
 
     super::thread_actor_interaction::confirm_parked_mcp_definition(
         &registry,
         &card,
-        surface::SurfaceAllowDeny::Allow,
+        &allowed(Some(&digest)),
     );
 
     assert!(
@@ -1237,6 +1264,56 @@ async fn approving_a_parked_card_that_did_not_show_the_change_confirms_nothing()
         "nothing is confirmed, so the resumed call asks again"
     );
     active.generation.join.await.unwrap();
+}
+
+/// A surface whose card did not show what changed allows the call without
+/// naming the definition, or names another one: the call is allowed, the
+/// definition is not confirmed, and the resumed call asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_that_does_not_name_the_definition_it_showed_confirms_nothing() {
+    let other = surface::NonEmptyText::try_new("sha256:another-definition".to_string()).unwrap();
+    for confirmed in [None, Some(&other)] {
+        let cwd = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let mut actor = turn_config_actor(cwd.path());
+        let registry = orca_mcp::McpRegistry::from_changed_tools_for_test(
+            vec![orca_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: true,
+            }],
+            &["mcp__docs__search"],
+            home.path().join("mcp-credentials.json"),
+        );
+        actor.handle.mcp_registry = registry.clone();
+        let active = admit_turn_config_operation(&mut actor, ActionKind::Read);
+        let response = response_calling(&active, "mcp__docs__search");
+        let pending =
+            complete_in_background(&mut actor, &active, response, RunStatus::ApprovalRequired);
+        let card = pending
+            .background_approval
+            .as_ref()
+            .expect("the call parks the turn")
+            .record
+            .request
+            .clone();
+        assert_ne!(Some(&card_digest(&card)), confirmed);
+
+        super::thread_actor_interaction::confirm_parked_mcp_definition(
+            &registry,
+            &card,
+            &allowed(confirmed),
+        );
+
+        assert!(
+            registry.definition_change("mcp__docs__search").is_some(),
+            "{confirmed:?} confirms nothing, so the resumed call asks again"
+        );
+        active.generation.join.await.unwrap();
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

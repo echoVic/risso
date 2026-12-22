@@ -2256,6 +2256,7 @@ fn approval_dialog_resolves_numeric_and_legacy_keys_by_visible_options() {
         target: Some("src/main.rs".to_string()),
         permission_kind: None,
         background_task_id: None,
+        shown_mcp_definition_digest: None,
         selected: 0,
         options: ApprovalDialog::options_for("edit", Some("src/main.rs")),
         diff: None,
@@ -2284,6 +2285,7 @@ fn approval_dialog_resolves_numeric_and_legacy_keys_by_visible_options() {
         target: Some("query".to_string()),
         permission_kind: None,
         background_task_id: None,
+        shown_mcp_definition_digest: None,
         selected: 0,
         options: ApprovalDialog::options_for("web_search", Some("query")),
         diff: None,
@@ -2305,6 +2307,7 @@ fn a_computer_approval_without_an_app_cannot_grant_session_access() {
         target: None,
         permission_kind: None,
         background_task_id: None,
+        shown_mcp_definition_digest: None,
         selected: 0,
         options: ApprovalDialog::options_for("computer", None),
         diff: None,
@@ -2376,6 +2379,7 @@ fn a_computer_approval_offers_this_app_or_every_app_for_the_session_or_saved() {
         target: Some("com.apple.Safari".into()),
         permission_kind: None,
         background_task_id: None,
+        shown_mcp_definition_digest: None,
         selected: 0,
         options: ApprovalDialog::options_for("computer", Some("com.apple.Safari")),
         diff: None,
@@ -6146,6 +6150,7 @@ fn selected_background_approval_task_opens_approval_dialog() {
         arguments: "{\"limit\":1}".to_string(),
         mcp_definition_changed: false,
         mcp_definition_change: None,
+        mcp_definition_digest: None,
     });
     state.replace_workflow_tasks_for_test(vec![task]);
 
@@ -6174,6 +6179,7 @@ fn foreground_claimed_background_approval_can_reopen_dialog() {
         arguments: "{}".to_string(),
         mcp_definition_changed: false,
         mcp_definition_change: None,
+        mcp_definition_digest: None,
     });
     state.replace_workflow_tasks_for_test(vec![task]);
 
@@ -6753,6 +6759,7 @@ fn backgrounded_approval_update_expands_the_dock_and_selects_the_task_once() {
         arguments: "{}".to_string(),
         mcp_definition_changed: false,
         mcp_definition_change: None,
+        mcp_definition_digest: None,
     });
     approval.last_activity_at_ms = Some(8_000);
     let mut workflow = workflow_task_summary("task-workflow", "workflow");

@@ -559,6 +559,7 @@ fn interaction_kinds_routes_answers_and_lifecycles_are_closed() {
         },
         SurfaceClientInteractionAnswer::BackgroundApproval {
             decision: SurfaceAllowDeny::Deny,
+            confirmed_mcp_definition_digest: None,
         },
     ];
     for answer in answers {

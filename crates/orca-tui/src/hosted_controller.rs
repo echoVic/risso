@@ -1245,11 +1245,19 @@ pub(crate) fn hosted_tui_controller_loop(
                 });
                 let _ = event_tx.send(TuiEvent::TaskTranscriptResult { request, result });
             }
-            Ok(UserAction::ResolveBackgroundApproval { id, approved }) => {
+            Ok(UserAction::ResolveBackgroundApproval {
+                id,
+                approved,
+                confirmed_mcp_definition_digest,
+            }) => {
                 let owner = control.main_or_side_runtime();
                 let reply_to = view.focused_sender();
                 handle_hosted_task_action(
-                    HostedTaskAction::ResolveBackgroundApproval { id, approved },
+                    HostedTaskAction::ResolveBackgroundApproval {
+                        id,
+                        approved,
+                        confirmed_mcp_definition_digest,
+                    },
                     owner.as_ref(),
                     &control,
                     reply_to.as_ref().unwrap_or(&event_tx),

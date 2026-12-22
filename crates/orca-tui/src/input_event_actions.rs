@@ -1963,6 +1963,7 @@ mod tests {
             target: Some("ls".to_string()),
             permission_kind: None,
             background_task_id: None,
+            shown_mcp_definition_digest: None,
             selected: 0,
             options: vec![
                 ApprovalOption::Once,

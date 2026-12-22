@@ -2471,32 +2471,41 @@ fn pending_tool_call_for_task(
     snapshot: &orca_runtime::surface::SurfaceSnapshot,
     task: &orca_runtime::surface::SurfaceTask,
 ) -> Option<PendingToolCallSummary> {
-    let parked = task
-        .pending_interaction_id
-        .as_ref()
-        .and_then(|interaction_id| {
-            snapshot
-                .interactions
-                .iter()
-                .find(|interaction| &interaction.interaction_id == interaction_id)
-                .and_then(|interaction| match &interaction.request {
-                    orca_runtime::surface::SurfaceInteractionRequest::BackgroundApproval {
-                        tool,
-                        mcp_definition_changed,
-                        mcp_definition_change,
-                        ..
-                    } => Some((tool, *mcp_definition_changed, mcp_definition_change)),
-                    _ => None,
-                })
-        });
-    if let Some((tool, mcp_definition_changed, mcp_definition_change)) = parked {
-        return Some(PendingToolCallSummary {
+    // Runtime parks a backgrounded turn's call with a `BackgroundApproval`
+    // that names the task, and sets no `pending_interaction_id` on it: so
+    // the card is the one asked for the task, while the task waits.
+    let parked = snapshot.interactions.iter().find_map(|interaction| {
+        let orca_runtime::surface::SurfaceInteractionRequest::BackgroundApproval {
+            task: fence,
+            tool,
             mcp_definition_changed,
+            mcp_definition_digest,
+            mcp_definition_change,
+            ..
+        } = &interaction.request
+        else {
+            return None;
+        };
+        let waiting = fence.task_id == task.task_id
+            && task.status == SurfaceTaskStatus::ApprovalRequired
+            && matches!(
+                interaction.lifecycle,
+                orca_runtime::surface::SurfaceInteractionLifecycle::Requested
+            );
+        let named = task.pending_interaction_id.as_ref() == Some(&interaction.interaction_id);
+        (waiting || named).then(|| PendingToolCallSummary {
+            mcp_definition_changed: *mcp_definition_changed,
             mcp_definition_change: mcp_definition_change
                 .as_ref()
                 .map(|note| note.as_str().to_string()),
+            mcp_definition_digest: mcp_definition_digest
+                .as_ref()
+                .map(|digest| digest.as_str().to_string()),
             ..pending_tool_call(tool)
-        });
+        })
+    });
+    if parked.is_some() {
+        return parked;
     }
     if task.status != SurfaceTaskStatus::ApprovalRequired {
         return None;
@@ -2534,6 +2543,7 @@ fn pending_tool_call(tool: &orca_runtime::surface::SurfaceToolRequest) -> Pendin
         arguments: tool.raw_arguments.as_str().to_string(),
         mcp_definition_changed: false,
         mcp_definition_change: None,
+        mcp_definition_digest: None,
     }
 }
 

@@ -804,11 +804,11 @@ const TUI_ACTION_SOURCE_ANCHORS = new Map([
     new Map([
       [
         "crates/orca-tui/src/hosted_controller.rs",
-        /\bHostedTaskAction::ResolveBackgroundApproval\s*\{\s*id\s*,\s*approved\s*,?\s*\}/,
+        /\bHostedTaskAction::ResolveBackgroundApproval\s*\{\s*id\s*,\s*approved\s*,\s*confirmed_mcp_definition_digest\s*,?\s*\}/,
       ],
       [
         "crates/orca-tui/src/background_tasks.rs",
-        /\bHostedTaskAction::ResolveBackgroundApproval\s*\{\s*id\s*,\s*approved\s*,?\s*\}\s*=>/,
+        /\bHostedTaskAction::ResolveBackgroundApproval\s*\{\s*id\s*,\s*approved\s*,\s*confirmed_mcp_definition_digest\s*,?\s*\}\s*=>/,
       ],
     ]),
   ],

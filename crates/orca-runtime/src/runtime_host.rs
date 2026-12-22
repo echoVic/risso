@@ -15555,6 +15555,7 @@ fn interaction_answer_authority(
             surface::SurfaceInteractionRequest::BackgroundApproval { authority, .. },
             surface::SurfaceClientInteractionAnswer::BackgroundApproval {
                 decision: surface::SurfaceAllowDeny::Allow,
+                ..
             },
         ) => surface::ApplicableAuthorityFingerprint::persisted(authority.clone()),
         _ => surface::ApplicableAuthorityFingerprint::not_applicable(),
@@ -15621,7 +15622,7 @@ fn interaction_safe_projection(
                 ),
             }
         }
-        surface::SurfaceClientInteractionAnswer::BackgroundApproval { decision } => {
+        surface::SurfaceClientInteractionAnswer::BackgroundApproval { decision, .. } => {
             surface::SurfaceInteractionSafeProjection::BackgroundApproval {
                 allowed: *decision == surface::SurfaceAllowDeny::Allow,
             }

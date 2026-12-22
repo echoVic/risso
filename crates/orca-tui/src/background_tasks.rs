@@ -8,12 +8,27 @@ use crate::protocol::TuiEvent;
 use crate::surface_actions::TuiSurfaceActions;
 
 pub(crate) enum HostedTaskAction {
-    Stop { task_id: String },
-    Foreground { task_id: String },
-    Resume { task_id: String },
-    Retry { task_id: String },
-    FollowUp { task_id: String, prompt: String },
-    ResolveBackgroundApproval { id: String, approved: bool },
+    Stop {
+        task_id: String,
+    },
+    Foreground {
+        task_id: String,
+    },
+    Resume {
+        task_id: String,
+    },
+    Retry {
+        task_id: String,
+    },
+    FollowUp {
+        task_id: String,
+        prompt: String,
+    },
+    ResolveBackgroundApproval {
+        id: String,
+        approved: bool,
+        confirmed_mcp_definition_digest: Option<String>,
+    },
 }
 
 pub(crate) fn handle_hosted_task_action(
@@ -45,11 +60,16 @@ pub(crate) fn handle_hosted_task_action(
                 event_tx,
             );
         }
-        HostedTaskAction::ResolveBackgroundApproval { id, approved } => {
+        HostedTaskAction::ResolveBackgroundApproval {
+            id,
+            approved,
+            confirmed_mcp_definition_digest,
+        } => {
             let resolved = submit_background_approval_response_for_tui(
                 actions.as_ref(),
                 &id,
                 approved,
+                confirmed_mcp_definition_digest.as_deref(),
                 control,
                 event_tx,
             );
@@ -142,6 +162,7 @@ fn submit_background_approval_response_for_tui(
     actions: Option<&TuiSurfaceActions>,
     approval_id: &str,
     approved: bool,
+    confirmed_mcp_definition_digest: Option<&str>,
     control: &TuiSurfaceTaskControl,
     event_tx: &mpsc::Sender<TuiEvent>,
 ) -> bool {
@@ -157,7 +178,13 @@ fn submit_background_approval_response_for_tui(
         .filter(|view| view.has_focus())
         .map(|view| view.main_sender());
     let projection_tx = main_sender.as_ref().unwrap_or(event_tx);
-    match actions.resolve_background_approval(approval_id, approved, control, projection_tx) {
+    match actions.resolve_background_approval(
+        approval_id,
+        approved,
+        confirmed_mcp_definition_digest,
+        control,
+        projection_tx,
+    ) {
         Ok((task_id, projection)) => {
             let label = task_notice_label(&projection.workflow_tasks, &task_id);
             let _ = projection_tx.send(TuiEvent::SurfaceProjectionSynced(Box::new(projection)));
@@ -288,6 +315,7 @@ mod tests {
             HostedTaskAction::ResolveBackgroundApproval {
                 id: "approval-missing".to_string(),
                 approved: false,
+                confirmed_mcp_definition_digest: None,
             },
             None,
             &control,
