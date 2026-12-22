@@ -1145,12 +1145,6 @@ fn pending_rewind_guidance(command: &str, op_id: &str, restoring_files: bool) ->
     }
 }
 
-/// Validates and (unless `dry_run`) applies a rewind to `target_message_id`.
-///
-/// Order matters and mirrors the crash story in the design doc: plan, apply
-/// files, rewrite the in-memory conversation, then durably append the
-/// `session.rewind` record. A failure to append is reported but never rolls
-/// the already-applied files back (that would need a second write).
 /// Takes back the last message the person sent, with everything after it,
 /// as Esc does, and returns what they typed of it, for the composer. A
 /// recorded conversation saves this as a rewind of the conversation to that
@@ -1174,6 +1168,15 @@ pub(crate) fn take_back_last_message(
         .map(|outcome| outcome.prompt)
 }
 
+/// Validates and (unless `dry_run`) applies a rewind to `target_message_id`.
+///
+/// Order matters and mirrors the crash story in the design doc: plan, apply
+/// files, build the rewound conversation, then durably append the
+/// `session.rewind` record. A truncated conversation is put in place only
+/// once its record is saved, so a failed append leaves the conversation as
+/// the file has it; the summarize modes rewrite the conversation first. A
+/// failure to append is reported but never rolls the already-applied files
+/// back (that would need a second write).
 pub(crate) fn apply_rewind(
     session: &mut InteractiveSession,
     config: &RunConfig,
