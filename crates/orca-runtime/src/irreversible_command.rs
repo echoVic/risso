@@ -2459,7 +2459,7 @@ mod tests {
                     "env --chdir=.. rm -rf sibling".into(),
                     vec![DeleteOutside],
                 ),
-                (Posix, "env -C/srv rm -rf data".into(), vec![DeleteOutside]),
+                (Posix, "env -C/usr rm -rf data".into(), vec![DeleteOutside]),
                 (Posix, "env -C src rm -rf gen".into(), vec![]),
                 (Posix, "setsid rm -rf /srv/x".into(), vec![DeleteOutside]),
                 (Posix, "setsid -f git push --force".into(), vec![ForcePush]),
