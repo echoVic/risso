@@ -396,7 +396,16 @@ tool stays marked with the newer change. If it changed back to the definition
 you already trust, Risso says that, and the tool is no longer marked. A
 background session's call waiting on the definition you accepted is then like
 any other waiting call: it goes on by itself when the mode and rules would run
-the tool without asking, and its card no longer says what changed.
+the tool without asking, and its card no longer says what changed. Only the
+definition you accepted last counts: a call that waits on an earlier one still
+waits for you. If the tool now makes another kind of call than when the call
+started waiting, for example it was read-only and now writes, Risso asks again
+before the call runs.
+
+Accepting in `/mcp` releases the calls waiting in that Risso session only. A
+definition accepted in another terminal, or before you restarted Risso, leaves
+a waiting call waiting: its card still says what changed, and you answer it as
+usual.
 
 Where nobody can confirm, the call is denied and the run goes on. That covers
 `risso exec`, a scheduled task, a subagent, and any other run with nobody
