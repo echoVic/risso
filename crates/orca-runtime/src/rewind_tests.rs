@@ -1831,3 +1831,165 @@ fn a_cut_after_a_summary_keeps_what_the_live_conversation_keeps() {
         }
     }
 }
+
+/// A fork of the conversation `fixture` saved, and the run config it was
+/// made with.
+fn forked_session(fixture: &Fixture) -> (InteractiveSession, orca_core::config::RunConfig) {
+    let transcript = load_session(&fixture.session_id).expect("transcript");
+    let mut config = orca_core::config::RunConfig::default();
+    config.cwd = Some(fixture.cwd().to_path_buf());
+    config.history_mode = orca_core::config::HistoryMode::Fork(fixture.session_id.clone());
+    let session = InteractiveSession::new_with_preloaded(&config, "rewind fork", Some(transcript))
+        .expect("forked session");
+    (session, config)
+}
+
+/// The [`short_texts`] of a resume of the saved conversation `session_id`.
+fn loaded_texts_of(session_id: &str, cwd: &Path) -> Vec<String> {
+    let transcript = load_session(session_id).expect("transcript");
+    let mut config = orca_core::config::RunConfig::default();
+    config.cwd = Some(cwd.to_path_buf());
+    config.history_mode = orca_core::config::HistoryMode::Resume(session_id.to_string());
+    let session = InteractiveSession::new_with_preloaded(&config, "rewind fork", Some(transcript))
+        .expect("resumed session");
+    short_texts(session.conversation())
+}
+
+/// A fork's messages can be taken back at once, before a new message is
+/// sent: `/rewind` lists them, and `Esc` and `/rewind` cut the fork, live
+/// and when it is loaded. The conversation it was forked from stays whole.
+#[test]
+fn esc_and_rewind_work_in_a_fork_at_once() {
+    let mut fixture = Fixture::new();
+    for turn in 1..=3 {
+        fixture.append_turn(&format!("prompt {turn}"), &format!("reply {turn}"));
+    }
+    let (mut fork, config) = forked_session(&fixture);
+    let fork_id = fork.session_id().expect("a saved fork").to_string();
+    let fork_path = fork.writer_path().expect("a saved fork").to_path_buf();
+    let listed = || {
+        read_effective_user_messages(&fork_path)
+            .expect("listed messages")
+            .into_iter()
+            .map(|message| (message.message_id, message.prompt))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        listed()
+            .into_iter()
+            .map(|(_, prompt)| prompt)
+            .collect::<Vec<_>>(),
+        ["prompt 1", "prompt 2", "prompt 3"]
+    );
+
+    let prompt = fork.backtrack_last_user(&config).expect("Esc");
+    assert_eq!(prompt.as_deref(), Some("prompt 3"));
+    let two_turns = [
+        "user: prompt 1",
+        "assistant: reply 1",
+        "user: prompt 2",
+        "assistant: reply 2",
+    ];
+    assert_eq!(short_texts(fork.conversation()), two_turns);
+    assert_eq!(loaded_texts_of(&fork_id, fixture.cwd()), two_turns);
+
+    let second = listed()[1].0.clone();
+    fork.rewind_to_checkpoint(&config, &second, RewindMode::Conversation, false)
+        .expect("rewind");
+    assert_eq!(
+        short_texts(fork.conversation()),
+        ["user: prompt 1", "assistant: reply 1"]
+    );
+    assert_eq!(
+        loaded_texts_of(&fork_id, fixture.cwd()),
+        ["user: prompt 1", "assistant: reply 1"]
+    );
+    assert_eq!(loaded_texts(&fixture).len(), 6);
+}
+
+/// The turns a reopened conversation shows for the saved conversation
+/// `session_id`: each turn's item types, in order.
+fn shown_turns(session_id: &str) -> Vec<Vec<String>> {
+    use crate::thread_store::{JsonlThreadStore, SortDirection, ThreadStore, TurnItemsView};
+
+    JsonlThreadStore::new()
+        .list_thread_turns(
+            session_id,
+            None,
+            usize::MAX,
+            SortDirection::Asc,
+            TurnItemsView::Full,
+        )
+        .expect("turns")
+        .data
+        .into_iter()
+        .map(|turn| {
+            turn.items
+                .iter()
+                .map(|item| {
+                    let kind = item.get("role").unwrap_or(&item["type"]);
+                    kind.as_str().unwrap_or_default().to_string()
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// A fork's copied messages keep their turns: a message sent while a tool
+/// ran stays in the turn of its tool call, and the result with its call, so
+/// the fork shows the turns its parent shows and lists the same messages.
+#[test]
+fn a_fork_keeps_the_turns_of_its_parent() {
+    use orca_core::conversation::{RawToolCall, UserOrigin};
+
+    let mut fixture = Fixture::new();
+    fixture.append_turn("prompt 1", "reply 1");
+    fixture.writer.enter_turn(TurnId::new());
+    for message in [
+        Message::user("prompt 2".to_string()),
+        Message::Assistant {
+            cut_short: None,
+            content: None,
+            reasoning_content: None,
+            tool_calls: vec![RawToolCall {
+                id: "read".into(),
+                function_name: "read_file".into(),
+                arguments: "{}".into(),
+            }],
+            pinned: false,
+        },
+        Message::user("also this".to_string()).with_user_origin(UserOrigin::Steer),
+        Message::Tool {
+            tool_call_id: "read".into(),
+            content: "contents".into(),
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        },
+        Message::Assistant {
+            cut_short: None,
+            content: Some("reply 2".into()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            pinned: false,
+        },
+    ] {
+        fixture.writer.append_message(&message).expect("message");
+    }
+    fixture.append_turn("prompt 3", "reply 3");
+
+    let (fork, _config) = forked_session(&fixture);
+    let fork_id = fork.session_id().expect("a saved fork").to_string();
+    let fork_path = fork.writer_path().expect("a saved fork").to_path_buf();
+    let parent_turns = shown_turns(&fixture.session_id);
+    assert_eq!(parent_turns.len(), 3);
+    assert_eq!(shown_turns(&fork_id), parent_turns);
+    let prompts = |path: &Path| {
+        read_effective_user_messages(path)
+            .expect("listed messages")
+            .into_iter()
+            .map(|message| message.prompt)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(prompts(&fork_path), prompts(&fixture.transcript));
+}

@@ -1,8 +1,6 @@
 use super::types::TranscriptDelivery;
 use crate::schedules::delivery::{DeliveryKind, PresentedDelivery, report_body};
-use std::collections::BTreeSet;
-#[cfg(test)]
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -12,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use orca_core::conversation::{
-    Message, SummaryState, TypedParts, is_rewindable_user_prompt, prompt_to_restore,
+    Message, SummaryState, TypedParts, UserOrigin, is_rewindable_user_prompt, prompt_to_restore,
 };
 use orca_core::cost_types::UsageTotals;
 use orca_core::event_schema::{EventEnvelope, EventPublicationStore, EventType};
@@ -2252,10 +2250,58 @@ impl SessionWriter {
         self.append_conversation_record(record)
     }
 
+    #[cfg(test)]
     pub(crate) fn append_legacy_message(&mut self, message: &Message) -> io::Result<()> {
         self.append_conversation_record(StoredConversationRecord::legacy(StoredMessage::from(
             message,
         )))
+    }
+
+    /// Appends the messages of a conversation copied into this new saved
+    /// conversation, as a fork does, each with a new id, so that `Esc` and
+    /// `/rewind` can name them at once. A turn starts at each user message
+    /// that was not given while a turn ran and does not stand between a tool
+    /// call and its result; messages before the first user message, the
+    /// system prompt among them, keep no id, as they belong to no turn.
+    pub(crate) fn append_copied_messages(&mut self, messages: &[Message]) -> io::Result<()> {
+        let mut waiting = HashSet::new();
+        let mut turn: Option<TurnId> = None;
+        for (index, message) in messages.iter().enumerate() {
+            match message {
+                Message::User { origin, .. }
+                    if waiting.is_empty() && (turn.is_none() || *origin != UserOrigin::Steer) =>
+                {
+                    turn = Some(TurnId::new());
+                }
+                Message::Assistant { tool_calls, .. } => {
+                    // The results this reply's calls got before the next reply.
+                    waiting = messages[index + 1..]
+                        .iter()
+                        .take_while(|later| !matches!(later, Message::Assistant { .. }))
+                        .filter_map(|later| match later {
+                            Message::Tool { tool_call_id, .. } => Some(tool_call_id.as_str()),
+                            _ => None,
+                        })
+                        .filter(|id| tool_calls.iter().any(|call| call.id == *id))
+                        .collect();
+                }
+                Message::Tool { tool_call_id, .. } => {
+                    waiting.remove(tool_call_id.as_str());
+                }
+                _ => {}
+            }
+            let stored = StoredMessage::from(message);
+            let record = match &turn {
+                Some(turn_id) => StoredConversationRecord::identified(
+                    ConversationItemId::new(),
+                    turn_id.clone(),
+                    stored,
+                ),
+                None => StoredConversationRecord::legacy(stored),
+            };
+            self.append_conversation_record(record)?;
+        }
+        Ok(())
     }
 
     /// Atomically append a stable system delivery once. The identity is carried

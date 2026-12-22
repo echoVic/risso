@@ -1294,11 +1294,9 @@ fn start_writer_with_messages(
 ) -> Option<SessionWriter> {
     match store.start_writer_from_meta(meta) {
         Ok(mut writer) => {
-            for message in &conversation.messages {
-                if let Err(error) = writer.append_legacy_message(message) {
-                    eprintln!("risso: warning: history write failed: {error}");
-                    return None;
-                }
+            if let Err(error) = writer.append_copied_messages(&conversation.messages) {
+                eprintln!("risso: warning: history write failed: {error}");
+                return None;
             }
             for version in conversation.nested_instructions.versions.values() {
                 if let Err(error) = writer.append_nested_instruction(version) {
