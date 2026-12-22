@@ -640,6 +640,37 @@ fn invoked_skills(conversation: &Conversation) -> Vec<String> {
         .collect()
 }
 
+/// The instructions of a skill invoked with an argument are saved as text
+/// Risso wrote, so a reload cannot take them for a person's prompt.
+#[test]
+fn a_skill_invoked_with_an_argument_is_saved_as_risso_wrote_it() {
+    use orca_core::conversation::{SKILL_INVOCATION_PREFIX, UserOrigin};
+    with_skill_session(|home, config, session| {
+        write_test_skill(home, "orca-test-deploy", "Deploy", "Deploy to {{arg}}.");
+        ThreadTurnContext::prepare(
+            config,
+            session,
+            &ThreadTurnRequest::new("$orca-test-deploy:staging now"),
+        )
+        .unwrap();
+        let origins = session
+            .conversation()
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::User {
+                    content,
+                    pinned: true,
+                    origin,
+                    ..
+                } if content.starts_with(SKILL_INVOCATION_PREFIX) => Some(*origin),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(origins, [UserOrigin::Risso]);
+    });
+}
+
 #[test]
 fn only_what_a_person_typed_invokes_a_skill_not_what_a_mention_pulled_in() {
     use crate::mentions::{MentionBinding, MentionBindings, MentionFileKind, MentionTarget};

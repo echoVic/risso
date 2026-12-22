@@ -25102,7 +25102,10 @@ impl ThreadActor {
 
     fn persist_pending_steer_inputs(&self, state: &mut ThreadActorState, active: &ActiveOperation) {
         for input in active.steer_handle.drain() {
-            let message = Message::user(input);
+            // Saved as a steer, as a message the turn reads is: a reload must
+            // not take it for a person's new prompt.
+            let message =
+                Message::user(input).with_user_origin(orca_core::conversation::UserOrigin::Steer);
             state
                 .thread
                 .session_mut()

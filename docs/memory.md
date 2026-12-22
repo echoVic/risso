@@ -99,7 +99,8 @@ marked text in the conversation since the last turn a person started, so a
 turn that goes on after a restart still asks; text that a summary replaced
 before the restart is not counted again. Each user message is saved with
 who gave it: a person starting a turn, a person while a turn ran, or Risso
-(context it pins, the prompt of a turn it starts). So context pinned after
+(context it pins or adds, such as a skill's instructions, the prompt of a turn
+it starts). So context pinned after
 an answer, or a message given while a turn ran, does not count as a new
 turn. A message saved before Risso recorded this is told by its text and
 place. A report still waiting to be

@@ -8440,6 +8440,56 @@ fn cancelled_generation_persists_unconsumed_steer_input() {
     host.shutdown().expect("shutdown runtime host");
 }
 
+/// A message given while a turn ran, kept when the turn is interrupted and
+/// resumed before it read the message, is saved as a steer: a reload must
+/// not take it for a person's new prompt and drop what the turn had read.
+#[test]
+fn an_unread_steer_kept_across_an_interrupt_is_saved_as_a_steer() {
+    let first_gate = ManualGate::new();
+    let second_gate = ManualGate::new();
+    let executor = Arc::new(ScriptedExecutor::new([
+        TestBehavior::WaitForReleaseWithoutDrainingSteer {
+            gate: first_gate.clone(),
+            status: RunStatus::Cancelled,
+        },
+        TestBehavior::WaitForRelease {
+            gate: second_gate.clone(),
+            status: RunStatus::Success,
+        },
+    ]));
+    let (_cwd, host, thread) = start_scripted_thread(Arc::clone(&executor));
+
+    let operation = thread
+        .start_turn(HostedTurnRequest::new("first"), io::sink())
+        .expect("start first turn");
+    first_gate.wait_until_entered();
+    assert!(matches!(
+        operation.steer("and check the tests").expect("queue steer"),
+        SteerOperationResult::Accepted { .. }
+    ));
+    operation.interrupt().expect("interrupt first turn");
+    operation.resume().expect("queue resume");
+    first_gate.release();
+    second_gate.wait_until_entered();
+    second_gate.release();
+    operation
+        .wait_timeout(TEST_TIMEOUT)
+        .expect("finish operation");
+    let snapshot = thread.snapshot().expect("read completed snapshot");
+    let origins = snapshot
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::User {
+                content, origin, ..
+            } if content == "and check the tests" => Some(*origin),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(origins, [orca_core::conversation::UserOrigin::Steer]);
+    host.shutdown().expect("shutdown runtime host");
+}
+
 #[test]
 fn shutdown_joins_current_generation_without_starting_queued_resume() {
     let gate = CancelJoinGate::new();
