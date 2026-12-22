@@ -18504,6 +18504,8 @@ impl ThreadActor {
             gate.unapplied_steers.extend(active.steer_handle.drain());
             return;
         }
+        // A steer is text a person typed, with no mention bound: the TUI
+        // queues anything else with its record instead of steering it.
         for text in active.steer_handle.drain().into_iter().rev() {
             let Ok(added) =
                 self.apply_prompt_queue_action(crate::prompt_queue::PromptQueueAction::Add {

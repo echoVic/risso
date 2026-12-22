@@ -548,8 +548,9 @@ impl HostedView {
                 slot => slot.insert(QueueWatches::new().map_err(|error| error.to_string())?),
             };
         }
+        // A steer carries text alone: see `TuiSurfaceTaskControl::submit_now`.
         let steered = urgent
-            && input.mention_bindings.is_empty()
+            && input.mention_bindings.is_plain_text()
             && input.images.is_empty()
             && target.operation.as_ref().is_some_and(|operation| {
                 steer_displayed_operation(&thread, operation, &input.text)

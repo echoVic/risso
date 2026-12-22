@@ -729,6 +729,12 @@ impl MentionBindings {
         self.bindings.is_empty()
     }
 
+    /// Whether the text may go as text alone, as a steer goes: it binds no
+    /// mention and the person typed all of it.
+    pub fn is_plain_text(&self) -> bool {
+        self.bindings.is_empty() && self.untyped_ranges.is_empty()
+    }
+
     pub fn clear(&mut self) {
         self.text.clear();
         self.bindings.clear();
