@@ -44,4 +44,7 @@ $rust-review:permissions 审查权限改动。
 后续轮次仍可使用，直到上下文压缩。正文超过 4,096 个 token 时，Risso 会提示用
 `read_skill` 读取剩余部分。TUI 的提及搜索也会展示已发现的 skill。
 
+只有你自己输入的文字会调用 skill。你用 `@` 附上的文件、MCP 资源、skill 或插件里的
+`$id`，以及 Risso 标记为来自工作区之外的文字里的 `$id`，都不会调用。
+
 公开 CLI 没有加载或卸载 skill 的命令。新增、编辑或删除 SKILL.md 后，启动引用它的任务即可。

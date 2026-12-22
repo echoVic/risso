@@ -112,7 +112,13 @@ pub(crate) fn append_mentions(
     cwd: &Path,
     prompt: &str,
 ) -> io::Result<()> {
-    let mentions = skills::mentioned_skill_mentions(prompt);
+    // Only what was typed may invoke a skill: not what an @-mention pulled
+    // in, and not text marked as read from outside, where a page or an MCP
+    // server could name a skill and its argument.
+    let typed = crate::mentions::typed_text(prompt);
+    let mentions = skills::mentioned_skill_mentions(
+        &orca_core::external_content::outside_marked_blocks(typed),
+    );
     if mentions.is_empty() {
         return Ok(());
     }
