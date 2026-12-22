@@ -1109,16 +1109,6 @@ impl McpToolListing {
             .map(|(tool, fingerprint)| (tool.name.clone(), fingerprint.digest.clone()))
             .collect()
     }
-
-    pub(crate) fn unavailable(server: &str, error: String) -> Self {
-        Self {
-            session_generation: None,
-            tools: Vec::new(),
-            warnings: vec![format!(
-                "MCP server '{server}' could not refresh its tools: {error}"
-            )],
-        }
-    }
 }
 
 pub(crate) fn list_transport_tools(

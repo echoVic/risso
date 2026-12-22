@@ -198,11 +198,13 @@ impl McpClient {
     ) -> Result<Value, String> {
         let cancel = should_cancel.unwrap_or(&|| false);
         self.request_or_cancel(cancel, |transport| {
-            let generation = transport.session_generation();
-            if generation != 0 && tool.session_generation != Some(generation) {
+            // Tools not yet listed on this connection are listed first,
+            // whichever tool the call is for.
+            if !self.connection_lists_definition(transport, &tool.tool, gated, cancel)? {
                 return Err(self.changed_tools_error());
             }
-            if !self.connection_lists_definition(transport, &tool.tool, gated, cancel)? {
+            let generation = transport.session_generation();
+            if generation != 0 && tool.session_generation != Some(generation) {
                 return Err(self.changed_tools_error());
             }
             transport.call_tool_with_elicitation_handler_or_cancel(
@@ -370,8 +372,10 @@ impl McpClient {
                     .connection_tools
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                // Tools that could not be listed are listed before the
-                // next call.
+                // Tools that could not be listed are not taken from the
+                // registry: it keeps the ones it has, and the next call
+                // lists them first, and is not sent while they cannot be
+                // listed.
                 *connection = match &listed {
                     Ok(tools) => ConnectionTools::Listed(tools.definitions()),
                     Err(_) => ConnectionTools::Unread(None),
@@ -379,10 +383,7 @@ impl McpClient {
                 *self
                     .reconnected_tools
                     .lock()
-                    .unwrap_or_else(PoisonError::into_inner) =
-                    Some(listed.unwrap_or_else(|error| {
-                        McpToolListing::unavailable(&self.server_name, error)
-                    }));
+                    .unwrap_or_else(PoisonError::into_inner) = listed.ok();
             }
             // The transport the request failed on, and whether it closed
             // itself.

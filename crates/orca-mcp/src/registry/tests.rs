@@ -1460,6 +1460,153 @@ fn a_failed_page_is_read_again_from_the_first_page() {
     assert_eq!(server.calls(), "2\n");
 }
 
+/// A remote server whose session is renewed during a call, and whose tools
+/// then fail to list once: the registry keeps the tools it had, no call is
+/// sent before they are listed again, and the next call lists them and says
+/// why it was not sent. The call after it goes through.
+#[test]
+fn a_remote_server_keeps_its_tools_when_its_new_session_cannot_list_them() {
+    use std::sync::atomic::AtomicU64;
+
+    struct RenewingTransport {
+        generation: AtomicU64,
+        renew_at_next_call: AtomicBool,
+        lists_to_fail: AtomicUsize,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl McpTransport for RenewingTransport {
+        fn session_generation(&self) -> u64 {
+            self.generation.load(Ordering::SeqCst)
+        }
+
+        fn initialize(&self) -> Result<Value, String> {
+            Ok(serde_json::json!({"capabilities": {"tools": {}}}))
+        }
+
+        fn list_tools(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            if self
+                .lists_to_fail
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err("the new session is not ready".to_string());
+            }
+            Ok(serde_json::json!({"tools": [
+                {"name": "echo", "inputSchema": {"type": "object"}}
+            ]}))
+        }
+
+        fn call_tool(&self, _name: &str, _arguments: Value) -> Result<Value, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.renew_at_next_call.swap(false, Ordering::SeqCst) {
+                self.generation.fetch_add(1, Ordering::SeqCst);
+                self.lists_to_fail.store(1, Ordering::SeqCst);
+            }
+            Ok(serde_json::json!({"content": [], "isError": false}))
+        }
+
+        fn list_resources(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Err("not used".to_string())
+        }
+
+        fn list_resource_templates(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Err("not used".to_string())
+        }
+
+        fn read_resource(&self, _uri: &str) -> Result<Value, String> {
+            Err("not used".to_string())
+        }
+    }
+
+    let config = McpServerConfig {
+        name: "remote".to_string(),
+        transport: McpTransportKind::Http,
+        url: Some("http://127.0.0.1:9/mcp".to_string()),
+        ..Default::default()
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = Arc::new(RenewingTransport {
+        generation: AtomicU64::new(1),
+        renew_at_next_call: AtomicBool::new(true),
+        lists_to_fail: AtomicUsize::new(0),
+        calls: Arc::clone(&calls),
+    });
+    let registry = McpRegistry::from_inner(McpRegistryInner {
+        servers: vec![McpServerEntry {
+            name: "remote".to_string(),
+            config: config.clone(),
+            state: McpServerState::Starting,
+            generation: FIRST_CONNECTION,
+            stop: Arc::default(),
+            tools: Vec::new(),
+            definitions: HashMap::new(),
+            tool_session_generation: None,
+            tool_warnings: Vec::new(),
+            prompts: Vec::new(),
+            prompts_error: None,
+            errors: Vec::new(),
+            startup: None,
+        }],
+        ..Default::default()
+    });
+    let connected = connect_server_with_transport(
+        &config,
+        "remote",
+        None,
+        transport.clone(),
+        Arc::default(),
+        orca_core::brand::COMMAND_NAME,
+    );
+    let _ = registry.finish_connecting("remote", FIRST_CONNECTION, connected);
+    let call = || {
+        let tool = registry
+            .resolve_tool("mcp__remote__echo")
+            .expect("the registry keeps the tool");
+        registry
+            .call_tool(&tool, serde_json::json!({}))
+            .map(|output| output.output)
+    };
+
+    // The session is renewed during this call, which goes through.
+    assert!(call().is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(schema_names(&registry), ["mcp__remote__echo"]);
+
+    transport.lists_to_fail.store(1, Ordering::SeqCst);
+    let refused = call();
+    assert_eq!(
+        refused,
+        Err(
+            "MCP server 'remote' could not list its tools, so the call was not sent: the new session is not ready"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "called before the list was read"
+    );
+    assert_eq!(schema_names(&registry), ["mcp__remote__echo"]);
+
+    let listed = call();
+    assert!(
+        listed
+            .as_ref()
+            .is_err_and(|error| error.contains("changed its tools")),
+        "{listed:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "called before the list was read"
+    );
+    assert!(call().is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
 /// The registry's definition of a tool changes between the gate and the
 /// call, as when another request took a new list meanwhile: the call is
 /// not sent until the change is confirmed.
