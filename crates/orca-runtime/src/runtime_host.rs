@@ -169,6 +169,17 @@ pub enum RuntimeWake {
     Alarm,
 }
 
+/// Whether `prompt` is one Risso writes to start a turn of its own: a wake,
+/// a goal's next step, an interaction's continuation, a finished workflow's
+/// result. Such a turn keeps what the last one read, live and after a
+/// reload alike. A person who types one only gets more confirmations.
+pub(crate) fn written_by_risso(prompt: &str) -> bool {
+    runtime_wake_for_prompt(prompt).is_some()
+        || prompt == crate::workflow_notice::WORKFLOW_RESULT_PROMPT
+        || prompt.starts_with("[Goal continuation #")
+        || prompt.starts_with("[Interaction continuation]\n")
+}
+
 pub fn runtime_wake_for_prompt(text: &str) -> Option<RuntimeWake> {
     match text {
         CHILD_RESULTS_WAKE_PROMPT => Some(RuntimeWake::ChildResults),
@@ -4413,6 +4424,28 @@ impl RuntimeThreadHandle {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.try_send(ThreadCommand::ReadSnapshot { reply: reply_tx })?;
         receive_reply(reply_rx, "runtime thread")?
+    }
+
+    /// Hands the thread a background workflow's result. The next turn's
+    /// opening, or the running turn's next boundary, delivers it as a
+    /// notice, marked when the workflow's agents read outside content.
+    /// False when the thread takes no such results: it is a child thread,
+    /// or it has ended.
+    pub fn deliver_workflow_result(
+        &self,
+        notice: crate::workflow_notice::WorkflowResultNotice,
+    ) -> bool {
+        use crate::workflow_notice::WorkflowResultNotices;
+        let Some(notices) = self
+            .thread_extensions
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .and_then(|extensions| extensions.get::<WorkflowResultNotices>())
+        else {
+            return false;
+        };
+        notices.push(notice);
+        true
     }
 
     /// The thread's terminal service, if a command has started one and the
@@ -18148,6 +18181,11 @@ impl ThreadActor {
     ) -> Self {
         let prompt_queue_path = thread.session().surface_commit_path();
         handle.thread_extensions = Some(Arc::downgrade(&thread.thread_extensions_handle()));
+        if handle.parent_thread_id.is_none() {
+            thread
+                .thread_extensions()
+                .insert(crate::workflow_notice::WorkflowResultNotices::default());
+        }
         if config.alarms.interactive && handle.parent_thread_id.is_none() {
             let store = AlarmStore::restore(prompt_queue_path.as_deref());
             thread.thread_extensions().insert(Arc::clone(&store));

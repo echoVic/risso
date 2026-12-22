@@ -407,6 +407,7 @@ pub mod tool_turn;
 pub mod update_check;
 pub mod workflow;
 pub mod workflow_execution;
+pub mod workflow_notice;
 mod workspace_git;
 pub mod worktree;
 

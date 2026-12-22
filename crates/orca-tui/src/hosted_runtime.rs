@@ -128,7 +128,7 @@ mod tests {
         let submitted =
             SubmittedTurn::workflow_notification(crate::protocol::PendingWorkflowNotification {
                 id: "notification-42".to_string(),
-                prompt: "<task-notification>done</task-notification>".to_string(),
+                notice: crate::test_support::workflow_result("done"),
             });
         let request = hosted_turn_request(&submitted, true);
 

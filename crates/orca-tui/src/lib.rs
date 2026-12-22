@@ -147,6 +147,8 @@ mod welcome_art;
 mod workflow_notifications;
 mod workflow_panel;
 mod workflow_panel_actions;
+#[cfg(test)]
+mod workflow_result_notice_tests;
 mod workspace_config;
 mod workspace_status;
 mod worktrees;
@@ -168,6 +170,19 @@ pub(crate) mod test_support {
         ThemeName, ToolConfig, WorkflowConfig,
     };
     use orca_core::model::ModelSelection;
+
+    /// A finished background workflow's result, as the terminal UI hands it on.
+    pub(crate) fn workflow_result(
+        summary: &str,
+    ) -> orca_runtime::workflow_notice::WorkflowResultNotice {
+        orca_runtime::workflow_notice::WorkflowResultNotice {
+            task_id: "workflow-task".to_string(),
+            tool_use_id: "workflow-call".to_string(),
+            run_id: "workflow-run".to_string(),
+            status: "completed".to_string(),
+            summary: summary.to_string(),
+        }
+    }
 
     pub(crate) fn delivery(
         id: &str,

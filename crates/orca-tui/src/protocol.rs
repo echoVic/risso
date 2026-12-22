@@ -16,6 +16,7 @@ use orca_runtime::surface::{
     RuntimeSurfaceThreadHandle, SurfaceOperationId, SurfaceReadError, SurfaceReadErrorCode,
     SurfaceReadResult, SurfaceReadRevision, TaskTranscriptSnapshot,
 };
+use orca_runtime::workflow_notice::WorkflowResultNotice;
 
 use crate::clipboard_image::ImagePasteRequest;
 use crate::composer_images::ComposerImageAttachment;
@@ -66,7 +67,9 @@ impl From<String> for GoalDraft {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingWorkflowNotification {
     pub id: String,
-    pub prompt: String,
+    /// The result, which the runtime delivers to the conversation as a
+    /// notice, not as a prompt.
+    pub notice: WorkflowResultNotice,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -622,7 +625,7 @@ pub enum TuiEvent {
     },
     WorkflowNotification {
         id: String,
-        prompt: String,
+        notice: WorkflowResultNotice,
         status: String,
         summary: String,
     },

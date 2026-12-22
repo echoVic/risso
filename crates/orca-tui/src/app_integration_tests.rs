@@ -7674,7 +7674,7 @@ fn workflow_notification_submit_bypasses_user_file_mention_expansion() {
         let temp = tempfile::tempdir().unwrap();
         let workspace = temp.path().join("workspace");
         std::fs::create_dir(&workspace).unwrap();
-        std::fs::write(temp.path().join("outside.txt"), "outside").unwrap();
+        std::fs::write(temp.path().join("outside.txt"), "outside-only-text").unwrap();
 
         let mut cfg = test_config(HistoryMode::Record);
         cfg.cwd = Some(workspace);
@@ -7704,19 +7704,14 @@ fn workflow_notification_submit_bypasses_user_file_mention_expansion() {
             .send(UserAction::SubmitWorkflowNotification(
                 crate::protocol::PendingWorkflowNotification {
                     id: "notification-1".to_string(),
-                    prompt: "mock_history_echo\nread @../outside.txt".to_string(),
+                    notice: crate::test_support::workflow_result("read @../outside.txt"),
                 },
             ))
             .unwrap();
 
-        let mut saw_history_echo = false;
         let mut unexpected_error = None;
         loop {
             match event_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
-                TuiEvent::MessageDelta(text) if text.contains("Mock history users:") => {
-                    saw_history_echo = true;
-                    break;
-                }
                 TuiEvent::Error(message) => {
                     unexpected_error = Some(message);
                     break;
@@ -7730,9 +7725,27 @@ fn workflow_notification_submit_bypasses_user_file_mention_expansion() {
         handle.join().unwrap();
 
         assert_eq!(unexpected_error, None);
+        let transcript = history::load_session("latest").expect("latest session");
+        let texts = transcript
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                orca_core::conversation::Message::User { content, .. }
+                | orca_core::conversation::Message::System { content, .. } => {
+                    Some(content.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
         assert!(
-            saw_history_echo,
-            "workflow notifications should not be preprocessed as user-authored @file mentions"
+            texts
+                .iter()
+                .any(|text| text.contains("<summary>read @../outside.txt</summary>")),
+            "the result reaches the conversation as a notice: {texts:?}"
+        );
+        assert!(
+            texts.iter().all(|text| !text.contains("outside-only-text")),
+            "workflow results are not expanded as a person's @file mentions: {texts:?}"
         );
     });
 }
@@ -7766,7 +7779,7 @@ fn workflow_notification_submit_uses_one_typed_turn_with_notification_label() {
             .send(UserAction::SubmitWorkflowNotification(
                 crate::protocol::PendingWorkflowNotification {
                     id: "notification-1".to_string(),
-                    prompt: "<task-notification>mock_history_echo</task-notification>".to_string(),
+                    notice: crate::test_support::workflow_result("mock_history_echo"),
                 },
             ))
             .unwrap();
@@ -7830,7 +7843,7 @@ fn workflow_notification_first_turn_uses_notification_label_for_session_title() 
             .send(UserAction::SubmitWorkflowNotification(
                 crate::protocol::PendingWorkflowNotification {
                     id: "notification-1".to_string(),
-                    prompt: "<task-notification>mock_history_echo</task-notification>".to_string(),
+                    notice: crate::test_support::workflow_result("mock_history_echo"),
                 },
             ))
             .unwrap();
@@ -7875,7 +7888,7 @@ fn hosted_goal_notification_request_preserves_pinned_task_semantics() {
     let submitted =
         SubmittedTurn::workflow_notification(crate::protocol::PendingWorkflowNotification {
             id: "notification-42".to_string(),
-            prompt: "<task-notification>done</task-notification>".to_string(),
+            notice: crate::test_support::workflow_result("done"),
         });
 
     let request = hosted_turn_request(&submitted, true);
@@ -8331,7 +8344,7 @@ fn idle_app_submits_pending_workflow_notification() {
         .pending_workflow_notifications
         .push_back(crate::protocol::PendingWorkflowNotification {
             id: "notification-1".to_string(),
-            prompt: "<task-notification>done</task-notification>".to_string(),
+            notice: crate::test_support::workflow_result("done"),
         });
 
     submit_pending_workflow_notification(&mut state, &action_tx, true);
@@ -8341,7 +8354,7 @@ fn idle_app_submits_pending_workflow_notification() {
         action_rx.try_recv(),
         Ok(UserAction::SubmitWorkflowNotification(notification))
             if notification.id == "notification-1"
-                && notification.prompt == "<task-notification>done</task-notification>"
+                && notification.notice.summary == "done"
     ));
 }
 
@@ -8368,7 +8381,7 @@ fn session_completion_submits_pending_workflow_notification() {
         .pending_workflow_notifications
         .push_back(crate::protocol::PendingWorkflowNotification {
             id: "notification-1".to_string(),
-            prompt: "<task-notification>failed</task-notification>".to_string(),
+            notice: crate::test_support::workflow_result("failed"),
         });
 
     assert!(is_workflow_notification_turn_boundary(
@@ -8383,7 +8396,7 @@ fn session_completion_submits_pending_workflow_notification() {
         action_rx.try_recv(),
         Ok(UserAction::SubmitWorkflowNotification(notification))
             if notification.id == "notification-1"
-                && notification.prompt == "<task-notification>failed</task-notification>"
+                && notification.notice.summary == "failed"
     ));
 }
 
@@ -8395,7 +8408,7 @@ fn session_completion_drains_batch_boundary_queue_before_submitting_notification
     assert!(
         queue.push_unique(crate::protocol::PendingWorkflowNotification {
             id: "notification-1".to_string(),
-            prompt: "<task-notification>failed</task-notification>".to_string(),
+            notice: crate::test_support::workflow_result("failed"),
         })
     );
     state.status = AppStatus::Running;
@@ -8410,7 +8423,7 @@ fn session_completion_drains_batch_boundary_queue_before_submitting_notification
         action_rx.try_recv(),
         Ok(UserAction::SubmitWorkflowNotification(notification))
             if notification.id == "notification-1"
-                && notification.prompt == "<task-notification>failed</task-notification>"
+                && notification.notice.summary == "failed"
     ));
 }
 
@@ -8420,7 +8433,7 @@ fn terminal_workflow_notifications_enter_batch_boundary_queue() {
     let queued = queue_workflow_terminal_notification(
         &TuiEvent::WorkflowNotification {
             id: "notification-1".to_string(),
-            prompt: "<task-notification>done</task-notification>".to_string(),
+            notice: crate::test_support::workflow_result("done"),
             status: "completed".to_string(),
             summary: "done".to_string(),
         },
@@ -8430,15 +8443,12 @@ fn terminal_workflow_notifications_enter_batch_boundary_queue() {
     assert_eq!(queued.as_deref(), Some("notification-1"));
     let notification = queue.pop_front().expect("notification");
     assert_eq!(notification.id, "notification-1");
-    assert_eq!(
-        notification.prompt,
-        "<task-notification>done</task-notification>"
-    );
+    assert_eq!(notification.notice.summary, "done");
 
     let queued = queue_workflow_terminal_notification(
         &TuiEvent::WorkflowNotification {
             id: "notification-2".to_string(),
-            prompt: "<task-notification>failed</task-notification>".to_string(),
+            notice: crate::test_support::workflow_result("failed"),
             status: "failed".to_string(),
             summary: "failed".to_string(),
         },
@@ -8448,15 +8458,12 @@ fn terminal_workflow_notifications_enter_batch_boundary_queue() {
     assert_eq!(queued.as_deref(), Some("notification-2"));
     let notification = queue.pop_front().expect("notification");
     assert_eq!(notification.id, "notification-2");
-    assert_eq!(
-        notification.prompt,
-        "<task-notification>failed</task-notification>"
-    );
+    assert_eq!(notification.notice.summary, "failed");
 
     let queued = queue_workflow_terminal_notification(
         &TuiEvent::WorkflowNotification {
             id: "notification-3".to_string(),
-            prompt: "<task-notification>failed</task-notification>".to_string(),
+            notice: crate::test_support::workflow_result("failed"),
             status: "failed".to_string(),
             summary: "failed".to_string(),
         },
@@ -8472,7 +8479,7 @@ fn terminal_workflow_notifications_skip_duplicate_batch_queue_id() {
     let queue = test_pending_workflow_notifications();
     let event = TuiEvent::WorkflowNotification {
         id: "notification-1".to_string(),
-        prompt: "<task-notification>done</task-notification>".to_string(),
+        notice: crate::test_support::workflow_result("done"),
         status: "completed".to_string(),
         summary: "done".to_string(),
     };
@@ -8492,13 +8499,13 @@ fn batch_queued_workflow_notification_is_removed_from_ui_pending_queue_by_id() {
         .pending_workflow_notifications
         .push_back(crate::protocol::PendingWorkflowNotification {
             id: "notification-1".to_string(),
-            prompt: "<task-notification>completed</task-notification>".to_string(),
+            notice: crate::test_support::workflow_result("completed"),
         });
     state
         .pending_workflow_notifications
         .push_back(crate::protocol::PendingWorkflowNotification {
             id: "notification-2".to_string(),
-            prompt: "<task-notification>failed</task-notification>".to_string(),
+            notice: crate::test_support::workflow_result("failed"),
         });
 
     remove_pending_workflow_notification_by_id(&mut state, "notification-2");
@@ -8507,9 +8514,9 @@ fn batch_queued_workflow_notification_is_removed_from_ui_pending_queue_by_id() {
         state
             .pending_workflow_notifications
             .iter()
-            .map(|notification| notification.prompt.as_str())
+            .map(|notification| notification.notice.summary.as_str())
             .collect::<Vec<_>>(),
-        vec!["<task-notification>completed</task-notification>"]
+        vec!["completed"]
     );
 }
 
@@ -8520,13 +8527,13 @@ fn batch_queued_workflow_notification_removal_uses_notification_id() {
         .pending_workflow_notifications
         .push_back(crate::protocol::PendingWorkflowNotification {
             id: "workflow-run-1:tool-use-1".to_string(),
-            prompt: "<task-notification>same</task-notification>".to_string(),
+            notice: crate::test_support::workflow_result("same"),
         });
     state
         .pending_workflow_notifications
         .push_back(crate::protocol::PendingWorkflowNotification {
             id: "workflow-run-2:tool-use-2".to_string(),
-            prompt: "<task-notification>same</task-notification>".to_string(),
+            notice: crate::test_support::workflow_result("same"),
         });
 
     remove_pending_workflow_notification_by_id(&mut state, "workflow-run-2:tool-use-2");

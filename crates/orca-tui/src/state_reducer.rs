@@ -1150,12 +1150,12 @@ impl AppState {
             }
             TuiEvent::WorkflowNotification {
                 id,
-                prompt,
+                notice,
                 status,
                 summary,
             } => {
                 if self
-                    .push_pending_workflow_notification(PendingWorkflowNotification { id, prompt })
+                    .push_pending_workflow_notification(PendingWorkflowNotification { id, notice })
                 {
                     self.finish_assistant_stream();
                     self.push_message(ChatMessage::System {

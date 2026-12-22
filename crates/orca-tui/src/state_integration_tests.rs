@@ -2142,7 +2142,7 @@ mod agent_visit {
 fn workflow_notification_action_carries_notification_boundary() {
     let expected = PendingWorkflowNotification {
         id: "notice-1".to_string(),
-        prompt: "continue the workflow".to_string(),
+        notice: crate::test_support::workflow_result("continue the workflow"),
     };
     let action = UserAction::SubmitWorkflowNotification(expected.clone());
 
@@ -6507,7 +6507,7 @@ fn workflow_events_update_panel_and_queue_model_notification() {
     }]);
     state.update(TuiEvent::WorkflowNotification {
         id: "notification-1".to_string(),
-        prompt: "<task-notification>done</task-notification>".to_string(),
+        notice: crate::test_support::workflow_result("done"),
         status: "completed".to_string(),
         summary: "audit: done".to_string(),
     });
@@ -6519,10 +6519,7 @@ fn workflow_events_update_panel_and_queue_model_notification() {
         .pop_front()
         .expect("pending workflow notification");
     assert_eq!(notification.id, "notification-1");
-    assert_eq!(
-        notification.prompt,
-        "<task-notification>done</task-notification>"
-    );
+    assert_eq!(notification.notice.summary, "done");
     assert!(matches!(
         state.transcript.messages.last(),
         Some(ChatMessage::System { text: message, .. }) if message.contains("Workflow completed. audit: done")
@@ -6535,21 +6532,21 @@ fn duplicate_workflow_notification_id_is_not_queued_twice() {
 
     state.update(TuiEvent::WorkflowNotification {
         id: "workflow-run-1:task-1:tool-1".to_string(),
-        prompt: "<task-notification>done</task-notification>".to_string(),
+        notice: crate::test_support::workflow_result("done"),
         status: "completed".to_string(),
         summary: "audit: done".to_string(),
     });
     state.update(TuiEvent::WorkflowNotification {
         id: "workflow-run-1:task-1:tool-1".to_string(),
-        prompt: "<task-notification>done again</task-notification>".to_string(),
+        notice: crate::test_support::workflow_result("done again"),
         status: "completed".to_string(),
         summary: "audit: done again".to_string(),
     });
 
     assert_eq!(state.pending_workflow_notifications.len(), 1);
     assert_eq!(
-        state.pending_workflow_notifications[0].prompt,
-        "<task-notification>done</task-notification>"
+        state.pending_workflow_notifications[0].notice.summary,
+        "done"
     );
     let workflow_messages = state
         .transcript
@@ -6570,11 +6567,11 @@ fn pending_workflow_notification_queue_owns_unique_drain_and_notification_pop() 
     let queue = PendingWorkflowNotificationQueue::new();
     assert!(queue.push_unique(PendingWorkflowNotification {
         id: "notification-1".to_string(),
-        prompt: "<task-notification>one</task-notification>".to_string(),
+        notice: crate::test_support::workflow_result("one"),
     }));
     assert!(!queue.push_unique(PendingWorkflowNotification {
         id: "notification-1".to_string(),
-        prompt: "<task-notification>duplicate</task-notification>".to_string(),
+        notice: crate::test_support::workflow_result("duplicate"),
     }));
 
     let mut pending = VecDeque::new();
@@ -6585,24 +6582,21 @@ fn pending_workflow_notification_queue_owns_unique_drain_and_notification_pop() 
 
     assert!(queue.push_unique(PendingWorkflowNotification {
         id: "stale-notification".to_string(),
-        prompt: "<task-notification>stale</task-notification>".to_string(),
+        notice: crate::test_support::workflow_result("stale"),
     }));
     queue.clear();
     assert!(queue.is_empty());
 
     assert!(queue.push_unique(PendingWorkflowNotification {
         id: "notification-2".to_string(),
-        prompt: "<task-notification>two</task-notification>".to_string(),
+        notice: crate::test_support::workflow_result("two"),
     }));
     assert_eq!(
-        queue
-            .pop_notification()
-            .as_ref()
-            .map(|notification| (notification.id.as_str(), notification.prompt.as_str())),
-        Some((
-            "notification-2",
-            "<task-notification>two</task-notification>"
-        ))
+        queue.pop_notification().as_ref().map(|notification| (
+            notification.id.as_str(),
+            notification.notice.summary.as_str()
+        )),
+        Some(("notification-2", "two"))
     );
     assert!(queue.pop_notification().is_none());
 }

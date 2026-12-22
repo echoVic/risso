@@ -211,6 +211,16 @@ pub(crate) fn handle_hosted_submitted_turn(
         announce_runtime_ready(runtime_thread, event_tx, control);
     }
     let runtime_thread = thread.as_ref().expect("hosted thread initialized");
+    // A finished workflow's result goes to the conversation as a notice the
+    // turn's opening delivers, not as the prompt.
+    if let Some(notice) = submitted_turn.workflow_result()
+        && !runtime_thread.deliver_workflow_result(notice.clone())
+    {
+        let _ = event_tx.send(TuiEvent::Error(
+            "The workflow's result could not be given to this conversation.".to_string(),
+        ));
+        return;
+    }
     if !thread_was_missing && rejection_prompt.is_some() {
         title_new_conversation(runtime_thread, &title_seed, event_tx);
     }

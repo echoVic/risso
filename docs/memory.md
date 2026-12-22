@@ -92,8 +92,9 @@ rule for `memory_write` still refuses without asking, and when nobody can be
 asked the change is not made. A turn you start begins unmarked, except for
 the reports delivered into it. A turn Risso starts on its own keeps what the
 turn before it read and adds its own: an alarm or a wake for finished agents,
-a goal's next step, a turn a delegated agent is given, and the turn an answer
-resumes after a restart. After a restart, Risso reads this again from the
+a goal's next step, a turn a delegated agent is given, the turn the terminal
+UI starts for a finished background workflow, and the turn an answer resumes
+after a restart. After a restart, Risso reads this again from the
 marked text in the conversation since the last turn a person started, so a
 turn that goes on after a restart still asks; text that a summary replaced
 before the restart is not counted again. A report still waiting to be

@@ -1,4 +1,5 @@
 use orca_runtime::mentions;
+use orca_runtime::workflow_notice::{WORKFLOW_RESULT_PROMPT, WorkflowResultNotice};
 
 use crate::composer_images::{ComposerImageAttachment, ComposerImageState};
 use crate::protocol::PendingWorkflowNotification;
@@ -106,7 +107,16 @@ impl SubmittedTurn {
     pub(crate) fn prompt(&self) -> &str {
         match &self.kind {
             SubmittedTurnKind::User { prompt, .. } => prompt,
-            SubmittedTurnKind::WorkflowNotification(notification) => &notification.prompt,
+            SubmittedTurnKind::WorkflowNotification(_) => WORKFLOW_RESULT_PROMPT,
+        }
+    }
+
+    /// The finished workflow's result, which the runtime delivers to the
+    /// conversation as a notice before the turn reads its prompt.
+    pub(crate) fn workflow_result(&self) -> Option<&WorkflowResultNotice> {
+        match &self.kind {
+            SubmittedTurnKind::User { .. } => None,
+            SubmittedTurnKind::WorkflowNotification(notification) => Some(&notification.notice),
         }
     }
 
@@ -174,8 +184,8 @@ impl SubmittedTurn {
                     .extend(ComposerImageState::image_inputs(attachments));
                 Ok(input)
             }
-            SubmittedTurnKind::WorkflowNotification(notification) => Ok(mentions::ExpandedPrompt {
-                text: notification.prompt.clone(),
+            SubmittedTurnKind::WorkflowNotification(_) => Ok(mentions::ExpandedPrompt {
+                text: WORKFLOW_RESULT_PROMPT.to_owned(),
                 images: Vec::new(),
             }),
         }
@@ -200,10 +210,7 @@ impl SubmittedTurn {
                 attachments,
                 resolved_images: input.images,
             },
-            SubmittedTurnKind::WorkflowNotification(mut notification) => {
-                notification.prompt = input.text;
-                SubmittedTurnKind::WorkflowNotification(notification)
-            }
+            kind @ SubmittedTurnKind::WorkflowNotification(_) => kind,
         };
         self
     }

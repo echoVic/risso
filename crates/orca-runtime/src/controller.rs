@@ -527,8 +527,9 @@ impl<'a> ThreadTurnContext<'a> {
             parts.conversation.replace_skill_context(None);
             // A turn a person starts reads only the notices delivered since
             // the last one. A turn Risso starts (an alarm, a wake for finished
-            // agents, a goal's next step) keeps what the last one read.
-            if request.started_by_person() {
+            // agents, a goal's next step, a finished workflow's result) keeps
+            // what the last one read.
+            if request.started_by_person() && !crate::runtime_host::written_by_risso(&prompt) {
                 parts.conversation.start_turn_external_reads();
             } else {
                 parts.conversation.continue_turn_external_reads();
@@ -2430,6 +2431,8 @@ fn drain_turn_start_notices(
     let feed = thread_extensions
         .and_then(ExtensionData::get::<Arc<crate::schedules::delivery::DeliveryFeed>>);
     let surface = thread_extensions.and_then(ExtensionData::get::<crate::surface::SurfaceHub>);
+    let workflow_results = thread_extensions
+        .and_then(ExtensionData::get::<crate::workflow_notice::WorkflowResultNotices>);
     let parts = session.runtime_parts();
     // The turn has not started: it reads these once it clears the last one's.
     crate::runtime_turn_loop::deliver_boundary_notices(
@@ -2444,6 +2447,7 @@ fn drain_turn_start_notices(
             feed: feed.as_deref().map(Arc::as_ref),
             terminal: service.as_deref(),
             surface: surface.as_deref(),
+            workflow_results: workflow_results.as_deref(),
         },
         |_| Ok(()),
     )?;

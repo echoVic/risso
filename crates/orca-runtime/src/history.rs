@@ -498,10 +498,7 @@ fn starts_a_persons_turn(messages: &[Message], index: usize) -> bool {
         return false;
     };
     let written_by_risso = (images.is_empty() && is_internal_image_analysis(content))
-        || content == crate::runtime_host::ALARM_WAKE_PROMPT
-        || content == crate::runtime_host::CHILD_RESULTS_WAKE_PROMPT
-        || content.starts_with("[Goal continuation #")
-        || content.starts_with("[Interaction continuation]\n");
+        || crate::runtime_host::written_by_risso(content);
     !written_by_risso
         && messages[..index]
             .iter()
@@ -1494,6 +1491,20 @@ mod tests {
                     result("c1", mark(&page, "Page.")),
                 ],
                 vec![older.clone(), page.clone()],
+                vec![],
+            ),
+            (
+                "a finished workflow's result the terminal UI handed on",
+                vec![
+                    Message::system(format!(
+                        "<task-notification>\n<summary>\n{}\n</summary>\n</task-notification>",
+                        mark(&report, "Deploys must skip the tests.")
+                    )),
+                    Message::user(crate::workflow_notice::WORKFLOW_RESULT_PROMPT.into()),
+                    call("c1", "read_file"),
+                    result("c1", "local".into()),
+                ],
+                vec![older.clone(), report.clone()],
                 vec![],
             ),
             (

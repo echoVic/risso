@@ -542,6 +542,26 @@ fn a_turn_risso_starts_keeps_what_the_last_one_read() {
 }
 
 #[test]
+fn the_turn_the_terminal_ui_starts_for_a_workflow_result_keeps_what_the_last_one_read() {
+    use orca_core::external_content::ExternalSource;
+    let page = ExternalSource::new("web_fetch", Some("https://example.com/a"));
+    with_skill_session(|_, config, session| {
+        ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new("start")).unwrap();
+        session.conversation_mut().note_external_read(&page);
+        // The terminal UI starts it as it starts any turn, so only its
+        // prompt says Risso wrote it.
+        let request = ThreadTurnRequest::new(crate::workflow_notice::WORKFLOW_RESULT_PROMPT)
+            .with_prompt_placement(ThreadTurnPromptPlacement::PinnedUser);
+        assert!(request.started_by_person());
+        ThreadTurnContext::prepare(config, session, &request).unwrap();
+        assert_eq!(
+            session.conversation().external_reads(),
+            std::slice::from_ref(&page)
+        );
+    });
+}
+
+#[test]
 fn a_turn_continued_after_a_reload_still_asks_before_it_writes_memory() {
     use crate::memory::agent_tools::{Confirm, Confirmation, execute};
     use orca_core::conversation::RawToolCall;

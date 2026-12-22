@@ -891,7 +891,7 @@ mod tests {
             .pending_workflow_notifications
             .push_back(PendingWorkflowNotification {
                 id: "workflow-1".to_string(),
-                prompt: "internal workflow".to_string(),
+                notice: crate::test_support::workflow_result("internal workflow"),
             });
         state.enter_running();
         let pending = bridge::PendingWorkflowNotifications::new();
@@ -940,7 +940,7 @@ mod tests {
         handle_runtime_event(
             TuiEvent::WorkflowNotification {
                 id: "workflow-1".to_string(),
-                prompt: "internal workflow".to_string(),
+                notice: crate::test_support::workflow_result("internal workflow"),
                 status: "completed".to_string(),
                 summary: "done".to_string(),
             },
@@ -973,7 +973,7 @@ mod tests {
             .pending_workflow_notifications
             .push_back(PendingWorkflowNotification {
                 id: "workflow-1".to_string(),
-                prompt: "internal workflow".to_string(),
+                notice: crate::test_support::workflow_result("internal workflow"),
             });
         state.enter_running();
         let pending = bridge::PendingWorkflowNotifications::new();
@@ -1686,7 +1686,7 @@ mod tests {
             (
                 TuiEvent::WorkflowNotification {
                     id: "secret-id".to_string(),
-                    prompt: "secret-prompt".to_string(),
+                    notice: crate::test_support::workflow_result("secret-prompt"),
                     status: "completed".to_string(),
                     summary: "secret-summary".to_string(),
                 },
@@ -1695,7 +1695,7 @@ mod tests {
             (
                 TuiEvent::WorkflowNotification {
                     id: "secret-id".to_string(),
-                    prompt: "secret-prompt".to_string(),
+                    notice: crate::test_support::workflow_result("secret-prompt"),
                     status: "failed".to_string(),
                     summary: "secret-summary".to_string(),
                 },
@@ -2070,7 +2070,7 @@ mod tests {
             .pending_workflow_notifications
             .push_back(PendingWorkflowNotification {
                 id: "workflow-1".to_string(),
-                prompt: "internal workflow".to_string(),
+                notice: crate::test_support::workflow_result("internal workflow"),
             });
         let mut textarea = TextArea::from(["draft"]);
         let mut vim = VimState::new(true);

@@ -2415,27 +2415,19 @@ fn workflow_terminal_notification(workflow: &SurfaceWorkflow) -> Option<TuiEvent
         workflow.task_id.as_str(),
         tool_use_id
     );
-    let prompt = format!(
-        "<task-notification>\n<task-id>{}</task-id>\n<tool-use-id>{}</tool-use-id>\n<run-id>{}</run-id>\n<status>{}</status>\n<summary>{}</summary>\n</task-notification>\n\nA background workflow finished. Use this result to continue the current task.",
-        xml_escape(workflow.task_id.as_str()),
-        xml_escape(tool_use_id),
-        xml_escape(workflow.workflow_run_id.as_str()),
-        status,
-        xml_escape(summary),
-    );
+    let notice = orca_runtime::workflow_notice::WorkflowResultNotice {
+        task_id: workflow.task_id.as_str().to_owned(),
+        tool_use_id: tool_use_id.to_owned(),
+        run_id: workflow.workflow_run_id.as_str().to_owned(),
+        status: status.to_owned(),
+        summary: summary.to_owned(),
+    };
     Some(TuiEvent::WorkflowNotification {
         id,
-        prompt,
+        notice,
         status: status.to_string(),
         summary: format!("{}: {summary}", workflow.name.as_str()),
     })
-}
-
-fn xml_escape(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
 }
 
 fn task_type(task_type: orca_runtime::surface::SurfaceTaskType) -> TaskType {

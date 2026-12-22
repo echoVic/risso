@@ -27,10 +27,10 @@ pub(crate) fn queue_workflow_terminal_notification(
     if !batch_injection_enabled {
         return None;
     }
-    if let TuiEvent::WorkflowNotification { id, prompt, .. } = event {
+    if let TuiEvent::WorkflowNotification { id, notice, .. } = event {
         let queued = pending_notifications.push_unique(PendingWorkflowNotification {
             id: id.clone(),
-            prompt: prompt.clone(),
+            notice: notice.clone(),
         });
         if queued {
             return Some(id.clone());

@@ -558,6 +558,9 @@ fn deliver_loop_notices<W: io::Write>(
     let surface = root_boundary
         .then(|| store.get::<crate::surface::SurfaceHub>())
         .flatten();
+    let workflow_results = root_boundary
+        .then(|| store.get::<crate::workflow_notice::WorkflowResultNotices>())
+        .flatten();
     let service = include_shell.then(|| terminal_service(input)).flatten();
     let usage = input.operation.controller.usage();
     let (conversation, writer, observer) = input
@@ -575,6 +578,7 @@ fn deliver_loop_notices<W: io::Write>(
             feed: feed.as_deref().map(Arc::as_ref),
             terminal: service.as_deref(),
             surface: surface.as_deref(),
+            workflow_results: workflow_results.as_deref(),
         },
         |conversation| checkpoint_child(conversation, observer, usage),
     )
@@ -587,6 +591,7 @@ pub(crate) struct BoundaryNoticeSources<'a> {
     pub feed: Option<&'a DeliveryFeed>,
     pub terminal: Option<&'a TerminalService>,
     pub surface: Option<&'a crate::surface::SurfaceHub>,
+    pub workflow_results: Option<&'a crate::workflow_notice::WorkflowResultNotices>,
 }
 
 /// Records on the turn's task what it has read from outside so far, as each
@@ -637,6 +642,7 @@ pub(crate) fn deliver_boundary_notices(
         feed,
         terminal,
         surface,
+        workflow_results,
     }: BoundaryNoticeSources<'_>,
     mut checkpoint: impl FnMut(&Conversation) -> io::Result<()>,
 ) -> io::Result<bool> {
@@ -681,6 +687,27 @@ pub(crate) fn deliver_boundary_notices(
             return Err(error);
         }
         registry.ack_subagent_result(&ack);
+    }
+    // A background workflow's result, like a child's: marked when its agents
+    // read outside content, and read by the turn it reaches.
+    if let Some(store) = workflow_results {
+        let mut notices = store.take().into_iter();
+        while let Some(notice) = notices.next() {
+            let source = notice.source(registry);
+            if let Some(source) = &source {
+                reader.note(conversation, source);
+            }
+            if let Err(error) = append(
+                notice.model_notice(source.as_ref()),
+                conversation,
+                writer.as_deref_mut(),
+            )
+            .and_then(|()| checkpoint(conversation))
+            {
+                store.restore(std::iter::once(notice).chain(notices).collect());
+                return Err(error);
+            }
+        }
     }
     if let Some(store) = alarms {
         for alarm in store.deliverable() {
