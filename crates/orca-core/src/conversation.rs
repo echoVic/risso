@@ -1336,6 +1336,17 @@ impl Conversation {
         self.external_reads.push(source.clone());
     }
 
+    /// Also counts what `source` read from outside the workspace, this turn
+    /// and for the next: for a conversation that replaces `source` with a
+    /// summary of some of it, which may hold that text.
+    pub fn keep_external_reads_from(&mut self, source: &Self) {
+        note_reads(&mut self.external_reads, &source.external_reads);
+        note_reads(
+            &mut self.external_reads_for_next_turn,
+            &source.external_reads_for_next_turn,
+        );
+    }
+
     /// This turn read content from each of `sources`, in order, as
     /// [`Self::note_external_read`] notes one, in one pass.
     pub fn note_external_reads<'a>(

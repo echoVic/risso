@@ -988,6 +988,68 @@ fn summarize_up_to_apply_keeps_the_target_turn() {
     assert!(matches!(&messages[2], Message::User { content, .. } if content == "second prompt"));
 }
 
+/// A summary keeps what the turn under way read from outside the workspace:
+/// the summary may hold it, so a turn Risso starts next still counts it, as
+/// a reload of a conversation summarized up to that turn does. A cut does
+/// not keep what it cut away.
+#[test]
+fn a_summary_keeps_what_the_turn_read_from_outside() {
+    use orca_core::conversation::RawToolCall;
+    use orca_core::external_content::{ExternalSource, mark};
+    let page = ExternalSource::new("web_fetch", Some("https://example.com/page"));
+    for (mode, kept) in [
+        (RewindMode::SummarizeUpTo, vec![page.clone()]),
+        (RewindMode::SummarizeFrom, vec![page.clone()]),
+        (RewindMode::Conversation, Vec::new()),
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.append_turn("first prompt", "first reply");
+        fixture.writer.enter_turn(TurnId::new());
+        for message in [
+            Message::user("read the page".to_string()),
+            Message::Assistant {
+                cut_short: None,
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![RawToolCall {
+                    id: "fetch".into(),
+                    function_name: "web_fetch".into(),
+                    arguments: "{}".into(),
+                }],
+                pinned: false,
+            },
+            Message::Tool {
+                tool_call_id: "fetch".into(),
+                content: mark(&page, "Page."),
+                images: Vec::new(),
+                terminal: None,
+                pinned: false,
+            },
+            Message::Assistant {
+                cut_short: None,
+                content: Some("The page says hello.".into()),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                pinned: false,
+            },
+        ] {
+            fixture.writer.append_message(&message).expect("message");
+        }
+        let target = fixture.users()[1].0.clone();
+        let (mut session, config) = resumed_session(&fixture);
+        assert_eq!(session.conversation().external_reads(), [page.clone()]);
+
+        session
+            .rewind_to_checkpoint(&config, &target, mode, false)
+            .expect("rewind");
+        assert_eq!(session.conversation().external_reads(), kept, "{mode:?}");
+        if mode == RewindMode::SummarizeUpTo {
+            let (reloaded, _) = resumed_session(&fixture);
+            assert_eq!(reloaded.conversation().external_reads(), kept, "a reload");
+        }
+    }
+}
+
 /// A failed summarize writes no record and leaves the running conversation
 /// untouched. Summarizing everything before the first turn has no range.
 #[test]

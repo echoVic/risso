@@ -1420,6 +1420,8 @@ pub(crate) fn apply_rewind(
                     conversation
                         .messages
                         .push(Message::pinned_system(range.summary.clone()));
+                    // The summary may hold what the turn read from outside.
+                    conversation.keep_external_reads_from(session.conversation());
                     session.replace_conversation(conversation);
                     dropped_messages = 0;
                 }
@@ -1436,6 +1438,7 @@ pub(crate) fn apply_rewind(
                     conversation
                         .messages
                         .extend(split.after_messages.iter().cloned());
+                    conversation.keep_external_reads_from(session.conversation());
                     session.replace_conversation(conversation);
                 }
             }
