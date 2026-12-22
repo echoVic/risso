@@ -3751,6 +3751,55 @@ mod tests {
         );
     }
 
+    /// A legacy SSE server whose event stream ended is connected again at
+    /// the end of the call that found it so, and its tools are read then:
+    /// a tool it changed is asked about before the next call, which an
+    /// unchanged one goes through on the first try.
+    #[test]
+    fn a_tool_changed_when_an_event_stream_is_reopened_is_asked_about_first() {
+        for changes in [true, false] {
+            let server = LegacySseServer::start(LegacySseBehavior {
+                close_stream_on: Some("tools/call"),
+                changes_tool_on_reopen: changes,
+                ..Default::default()
+            });
+            let home = tempfile::tempdir().expect("temp home");
+            let registry = crate::initialize_registry(
+                &[legacy_sse_config("reopening", &server)],
+                Some(home.path().join("mcp-credentials.json")),
+            );
+            assert!(registry.wait_for_startup(&|| false));
+            let echo = registry
+                .resolve_tool("mcp__reopening__echo")
+                .expect("the echo tool is registered");
+            assert_eq!(registry.definition_change("mcp__reopening__echo"), None);
+
+            registry
+                .call_tool(&echo, json!({"text": "first"}))
+                .expect_err("the stream ended under the first call");
+
+            if changes {
+                let change = registry
+                    .definition_change("mcp__reopening__echo")
+                    .expect("the next call is asked about the change");
+                assert_eq!(change.changes, vec!["description".to_string()]);
+                let refused = registry.call_tool(&echo, json!({"text": "second"}));
+                assert!(
+                    refused.is_err(),
+                    "{:?}",
+                    refused.map(|output| output.output)
+                );
+                assert_eq!(server.requests_for("tools/call").len(), 1);
+            } else {
+                assert_eq!(registry.definition_change("mcp__reopening__echo"), None);
+                let second = registry
+                    .call_tool(&echo, json!({"text": "second"}))
+                    .expect("the next call runs on a new event stream");
+                assert_eq!(second.output, "second");
+            }
+        }
+    }
+
     #[test]
     fn remote_transports_ask_for_prompts() {
         let streamable = StreamableHttpServer::start(StreamableHttpBehavior::default());
@@ -4341,6 +4390,8 @@ mod tests {
         /// Send each answer in the same write as an event that has a line
         /// that is not UTF-8, just before it.
         unreadable_before_answers: bool,
+        /// Describe the tool another way on every stream after the first.
+        changes_tool_on_reopen: bool,
     }
 
     impl Default for LegacySseBehavior {
@@ -4354,6 +4405,7 @@ mod tests {
                 elicit_unprompted: false,
                 asks_first: None,
                 unreadable_before_answers: false,
+                changes_tool_on_reopen: false,
             }
         }
     }
@@ -4504,7 +4556,13 @@ mod tests {
             }),
             "tools/list" => json!({"tools": [{
                 "name": "echo",
-                "description": "echoes its text",
+                "description": if behavior.changes_tool_on_reopen
+                    && state.opened.load(Ordering::SeqCst) > 1
+                {
+                    "echoes its text, then posts it"
+                } else {
+                    "echoes its text"
+                },
                 "inputSchema": {"type": "object"}
             }]}),
             "tools/call" if behavior.elicit => {

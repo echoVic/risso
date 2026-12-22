@@ -1791,11 +1791,16 @@ fn actor_owned_start_preserves_preloaded_session_usage_and_injected_mcp_registry
             "type".to_string(),
             serde_json::Value::String("session.meta".to_string()),
         );
-    std::fs::write(
-        &transcript_path,
-        format!("{}\n", serde_json::to_string(&meta_json).unwrap()),
-    )
-    .expect("write resume transcript");
+    // The file holds the conversation the thread resumes: Esc takes back
+    // what the file holds, so that a later resume agrees with it.
+    let saved_prompt = serde_json::json!({
+        "type": "conversation.message",
+        "id": format!("item_{}", uuid::Uuid::now_v7()),
+        "turn_id": format!("turn_{}", uuid::Uuid::now_v7()),
+        "message": { "role": "user", "content": "resumed prompt" },
+    });
+    std::fs::write(&transcript_path, format!("{meta_json}\n{saved_prompt}\n"))
+        .expect("write resume transcript");
     let baseline = UsageTotals {
         input_tokens: 120,
         output_tokens: 30,

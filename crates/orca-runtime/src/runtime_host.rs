@@ -22015,11 +22015,20 @@ impl ThreadActor {
                 let _ = reply.send(result);
             }
             ThreadCommand::BacktrackLastUser { reply } => {
+                let config = &self.config;
                 let result = self
                     .state
                     .as_mut()
                     .ok_or(RuntimeHostError::ThreadUnavailable)
-                    .map(|state| state.thread.session_mut().backtrack_last_user());
+                    .and_then(|state| {
+                        state
+                            .thread
+                            .session_mut()
+                            .backtrack_last_user(config)
+                            .map_err(|error| RuntimeHostError::RewindFailed {
+                                message: error.to_string(),
+                            })
+                    });
                 let _ = reply.send(result);
             }
             ThreadCommand::ListRewindCheckpoints { reply } => {

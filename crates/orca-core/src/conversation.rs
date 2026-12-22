@@ -484,6 +484,34 @@ impl Message {
         }
     }
 
+    /// Whether this is a message a person sent that Esc can take back: one
+    /// recorded as their prompt, or as given while a turn ran, and not
+    /// pinned. One saved before Risso recorded who gave it is told by its
+    /// text: it is not an image's description, and not one
+    /// `written_by_risso` says Risso wrote, such as the prompt of a turn
+    /// Risso started.
+    pub fn sent_by_person(&self, written_by_risso: impl Fn(&str) -> bool) -> bool {
+        let Self::User {
+            content,
+            images,
+            pinned,
+            origin,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        match origin {
+            _ if *pinned => false,
+            UserOrigin::Prompt | UserOrigin::Steer => true,
+            UserOrigin::Risso => false,
+            UserOrigin::Unrecorded => {
+                (!images.is_empty() || !is_internal_image_analysis(content))
+                    && !written_by_risso(content)
+            }
+        }
+    }
+
     /// This message with `origin` recorded, when it is a user message.
     pub fn with_user_origin(mut self, origin: UserOrigin) -> Self {
         if let Self::User {
@@ -1357,14 +1385,28 @@ impl Conversation {
         })
     }
 
-    /// Takes back the last prompt a person gave and returns what goes back
-    /// in the composer for it: see [`prompt_to_restore`].
+    /// Takes back the last message a person sent, with everything after
+    /// it, and returns what goes back in the composer for it: see
+    /// [`prompt_to_restore`]. A message saved before Risso recorded who gave
+    /// it is a person's when it is not pinned and not an image's
+    /// description: see [`Self::backtrack_persons_last_message`] to tell
+    /// one Risso wrote by its text too.
     pub fn backtrack_last_user(&mut self) -> Option<String> {
-        let index = self.messages.iter().rposition(|message| {
-            matches!(message,
-                Message::User { content, images, pinned: false, .. }
-                    if !images.is_empty() || !is_internal_image_analysis(content))
-        })?;
+        self.backtrack_persons_last_message(|_| false)
+    }
+
+    /// [`Self::backtrack_last_user`], where a message saved before Risso
+    /// recorded who gave it is not a person's either when
+    /// `written_by_risso` says Risso wrote its text: see
+    /// [`Message::sent_by_person`].
+    pub fn backtrack_persons_last_message(
+        &mut self,
+        written_by_risso: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        let index = self
+            .messages
+            .iter()
+            .rposition(|message| message.sent_by_person(&written_by_risso))?;
         let prompt = match &self.messages[index] {
             Message::User { content, typed, .. } => prompt_to_restore(content, typed.as_ref()),
             _ => unreachable!("rposition only matches user messages"),

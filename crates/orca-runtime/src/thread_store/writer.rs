@@ -1504,6 +1504,30 @@ pub(crate) fn read_transcript_split_at_message(
     })
 }
 
+/// The id of the last message a person sent, in effective (rewind-folded)
+/// history: see [`Message::sent_by_person`].
+pub(crate) fn read_last_message_sent_by_person(
+    path: &Path,
+    written_by_risso: impl Fn(&str) -> bool,
+) -> io::Result<Option<String>> {
+    let records = read_all_records(path)?;
+    let effective = effective_records_after_rewinds(&records)?;
+    Ok(effective
+        .records
+        .into_iter()
+        .rev()
+        .find_map(|record| match record {
+            SessionRecord::Message {
+                id: Some(id),
+                message: message @ StoredMessage::User { .. },
+                ..
+            } => Message::from(message)
+                .sent_by_person(&written_by_risso)
+                .then(|| id.as_str().to_string()),
+            _ => None,
+        }))
+}
+
 /// Rewindable user messages in effective (rewind-folded) history order.
 pub(crate) fn read_effective_user_messages(path: &Path) -> io::Result<Vec<RewindUserMessage>> {
     let records = read_all_records(path)?;

@@ -132,9 +132,13 @@ shortcut drops out first, followed by tokens and cost, context, then model.
 
 With an empty input, `Esc` takes back your last message: the conversation
 rewinds to before it and the message returns to the input as you typed it, so
-you can edit it. Files and resources its `@` mentions attached do not come back
-with it; choose them again from the `@` list to attach them. `/rewind` puts a
-message back the same way.
+you can edit it. Turns Risso started after it, for an alarm, finished agents or
+a goal's next step, go with it. A saved conversation keeps this rewind, as it
+keeps one made with `/rewind`: after a resume the message stays taken back, the
+model does not read it, and `/rewind` no longer lists it. If the rewind cannot
+be saved, nothing is taken back and Risso says why. Files and resources its `@`
+mentions attached do not come back with it; choose them again from the `@` list
+to attach them. `/rewind` puts a message back the same way.
 
 ## While Risso works
 

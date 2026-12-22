@@ -45,7 +45,8 @@ use crate::session::InteractiveSession;
 use crate::thread_store::{
     BlobRef, ConversationRewindRecord, FileSnapshotRecord, RewindFilesSummary, SessionRewindRecord,
     SessionWriter, SnapshotChangeStats, SnapshotFileEntry, read_effective_user_messages,
-    read_session_meta, read_snapshots, read_transcript_before_message,
+    read_last_message_sent_by_person, read_session_meta, read_snapshots,
+    read_transcript_before_message,
 };
 use crate::workspace_observation;
 
@@ -1144,12 +1145,38 @@ fn pending_rewind_guidance(command: &str, op_id: &str, restoring_files: bool) ->
     }
 }
 
+/// Takes back the last message the person sent, with everything after it,
+/// as Esc does, and returns what they typed of it, for the composer. A
+/// recorded conversation saves this as a rewind of the conversation to that
+/// message, the record `/rewind` writes, so that a resume, `/rewind`'s list
+/// and history search agree with it; one that cannot be saved takes nothing
+/// back. Without a saved conversation, it is taken back in memory.
+pub(crate) fn take_back_last_message(
+    session: &mut InteractiveSession,
+    config: &RunConfig,
+) -> io::Result<Option<String>> {
+    let written_by_risso = crate::runtime_host::written_by_risso;
+    let Some(path) = session.writer_path().map(Path::to_path_buf) else {
+        return Ok(session
+            .conversation_mut()
+            .backtrack_persons_last_message(written_by_risso));
+    };
+    let Some(target) = read_last_message_sent_by_person(&path, written_by_risso)? else {
+        return Ok(None);
+    };
+    apply_rewind(session, config, &target, RewindMode::Conversation, false)
+        .map(|outcome| outcome.prompt)
+}
+
 /// Validates and (unless `dry_run`) applies a rewind to `target_message_id`.
 ///
 /// Order matters and mirrors the crash story in the design doc: plan, apply
-/// files, rewrite the in-memory conversation, then durably append the
-/// `session.rewind` record. A failure to append is reported but never rolls
-/// the already-applied files back (that would need a second write).
+/// files, build the rewound conversation, then durably append the
+/// `session.rewind` record. A truncated conversation is put in place only
+/// once its record is saved, so a failed append leaves the conversation as
+/// the file has it; the summarize modes rewrite the conversation first. A
+/// failure to append is reported but never rolls the already-applied files
+/// back (that would need a second write).
 pub(crate) fn apply_rewind(
     session: &mut InteractiveSession,
     config: &RunConfig,
@@ -1362,6 +1389,9 @@ pub(crate) fn apply_rewind(
 
     let mut conversation_report: Option<ConversationRewindReport> = None;
     let mut conversation_record: Option<ConversationRewindRecord> = None;
+    // The conversation a truncate leaves, put in place once its record is
+    // saved, and whether it keeps no summary.
+    let mut truncated: Option<(Conversation, bool)> = None;
     let mut prompt: Option<String> = None;
     let mut user_ordinal = target_ordinal;
     let mut kept_messages = 0_u32;
@@ -1461,10 +1491,7 @@ pub(crate) fn apply_rewind(
                 system_prompt,
                 &rewind_cwd(config),
             );
-            session.replace_conversation(conversation);
-            if cut.kept_summaries == 0 {
-                session.conversation_mut().clear_summary_state();
-            }
+            truncated = Some((conversation, cut.kept_summaries == 0));
         }
         conversation_report = Some(ConversationRewindReport {
             kind: "truncate".to_string(),
@@ -1499,14 +1526,27 @@ pub(crate) fn apply_rewind(
             )
         })?;
         writer.append_session_rewind(record).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
+            let message = match (&truncated, &applied_files) {
+                (Some(_), None) => format!(
+                    "the rewind could not be saved, so the conversation was not changed: {error}"
+                ),
+                (Some(_), Some(_)) => format!(
+                    "the files were restored, but the rewind could not be saved, so the \
+                     conversation was not changed: {error}"
+                ),
+                (None, _) => format!(
                     "the workspace was rewound but the session.rewind record could not be \
                      written: {error}"
                 ),
-            )
+            };
+            io::Error::new(error.kind(), message)
         })?;
+        if let Some((conversation, keeps_no_summary)) = truncated {
+            session.replace_conversation(conversation);
+            if keeps_no_summary {
+                session.conversation_mut().clear_summary_state();
+            }
+        }
     }
 
     report.warnings = warnings;

@@ -1048,7 +1048,7 @@ fn connect_server_with_transport(
         capabilities,
         instructions: Mutex::new(instructions_from_initialize_result(&initialize_result)),
         reconnected_tools: Mutex::default(),
-        restart_tools_page: Mutex::default(),
+        connection_tools: Mutex::default(),
         reconnect_failure: Mutex::default(),
         stop,
         transport: Mutex::new(transport),
@@ -1102,14 +1102,12 @@ pub(crate) struct McpToolListing {
 }
 
 impl McpToolListing {
-    /// Whether the listing holds the tool `name` with the definition whose
-    /// digest is `digest`.
-    pub(crate) fn lists_definition(&self, name: &str, digest: Option<&str>) -> bool {
-        digest.is_some_and(|digest| {
-            self.tools
-                .iter()
-                .any(|(tool, fingerprint)| tool.name == name && fingerprint.digest == digest)
-        })
+    /// The name of each tool, with the digest of its definition.
+    pub(crate) fn definitions(&self) -> Vec<(String, String)> {
+        self.tools
+            .iter()
+            .map(|(tool, fingerprint)| (tool.name.clone(), fingerprint.digest.clone()))
+            .collect()
     }
 
     pub(crate) fn unavailable(server: &str, error: String) -> Self {
@@ -1163,6 +1161,17 @@ pub(crate) fn list_restarted_tools(
         (None, Some(page)) => Ok(page),
         (cursor, _) => transport.list_tools_or_cancel(cursor, should_cancel),
     })
+}
+
+/// The tools `page`, the first page of a `tools/list` answer, lists, when
+/// it is the whole list: when it names no next page, and can be read.
+pub(crate) fn list_single_page_tools(
+    config: &McpServerConfig,
+    server: &str,
+    page: &Value,
+) -> Option<McpToolListing> {
+    let mut page = Some(page.clone());
+    list_server_tools(config, server, |_| page.take().ok_or_else(String::new)).ok()
 }
 
 fn list_server_tools(
@@ -1814,7 +1823,7 @@ impl McpRegistry {
                     capabilities: McpServerCapabilities::resource_capable_for_test(),
                     instructions: Mutex::default(),
                     reconnected_tools: Mutex::default(),
-                    restart_tools_page: Mutex::default(),
+                    connection_tools: Mutex::default(),
                     reconnect_failure: Mutex::default(),
                     stop: Arc::default(),
                     transport: Mutex::new(Arc::new(StaticResourceTransport {
@@ -1852,7 +1861,7 @@ impl McpRegistry {
                         capabilities: McpServerCapabilities::resource_capable_for_test(),
                         instructions: Mutex::default(),
                         reconnected_tools: Mutex::default(),
-                        restart_tools_page: Mutex::default(),
+                        connection_tools: Mutex::default(),
                         reconnect_failure: Mutex::default(),
                         stop: Arc::default(),
                         transport: Mutex::new(Arc::from(transport)),
@@ -2730,7 +2739,7 @@ impl McpRegistry {
                     capabilities: McpServerCapabilities::resource_capable_for_test(),
                     instructions: Mutex::default(),
                     reconnected_tools: Mutex::default(),
-                    restart_tools_page: Mutex::default(),
+                    connection_tools: Mutex::default(),
                     reconnect_failure: Mutex::default(),
                     stop: Arc::default(),
                     transport: Mutex::new(Arc::new(StaticResourceListingTransport {
@@ -2760,7 +2769,7 @@ impl McpRegistry {
                     capabilities: McpServerCapabilities::resource_capable_for_test(),
                     instructions: Mutex::default(),
                     reconnected_tools: Mutex::default(),
-                    restart_tools_page: Mutex::default(),
+                    connection_tools: Mutex::default(),
                     reconnect_failure: Mutex::default(),
                     stop: Arc::default(),
                     transport: Mutex::new(Arc::new(StaticResourceListingTransport {
@@ -2858,7 +2867,7 @@ impl McpRegistry {
                     capabilities: McpServerCapabilities::resource_capable_for_test(),
                     instructions: Mutex::default(),
                     reconnected_tools: Mutex::default(),
-                    restart_tools_page: Mutex::default(),
+                    connection_tools: Mutex::default(),
                     reconnect_failure: Mutex::default(),
                     stop: Arc::default(),
                     transport: Mutex::new(Arc::new(StaticResourceTemplateListingTransport {
@@ -2888,7 +2897,7 @@ impl McpRegistry {
                     capabilities: McpServerCapabilities::resource_capable_for_test(),
                     instructions: Mutex::default(),
                     reconnected_tools: Mutex::default(),
-                    restart_tools_page: Mutex::default(),
+                    connection_tools: Mutex::default(),
                     reconnect_failure: Mutex::default(),
                     stop: Arc::default(),
                     transport: Mutex::new(Arc::new(StaticResourceTemplateListingTransport {
@@ -2921,10 +2930,19 @@ impl McpRegistry {
             .client(&tool_ref.server)
             .ok_or_else(|| format!("MCP server '{}' is not connected", tool_ref.server))?;
         // The definition the call was allowed for: the one the registry
-        // holds, as the gate read it.
+        // holds, as the gate read it. One the registry took in place of it
+        // since, as from a server connected again, is asked about first.
         let gated = self
             .read()
             .definition_digest(&tool_ref.server, &tool_ref.tool);
+        if self.definition_change(&tool_ref.schema_name).is_some()
+            || self
+                .read()
+                .definition_digest(&tool_ref.server, &tool_ref.tool)
+                != gated
+        {
+            return Err(client.changed_tools_error());
+        }
         let result = client.call_tool(
             tool_ref,
             gated.as_deref(),
