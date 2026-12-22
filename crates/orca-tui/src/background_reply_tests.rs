@@ -558,3 +558,87 @@ fn a_call_parked_in_suggest_goes_on_after_a_resume_with_full_auto_on_the_command
     });
     tui.quit();
 }
+
+/// The session of the conversation `tui` shows.
+fn session_of(tui: &Tui) -> String {
+    tui.control()
+        .runtime_thread()
+        .and_then(|thread| thread.session_id().map(str::to_string))
+        .expect("the conversation is saved")
+}
+
+/// The lines the conversation `state` shows from `orca` itself.
+fn notices(state: &AppState) -> Vec<String> {
+    state
+        .transcript
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            crate::transcript_state::ChatMessage::System { text, .. } => Some(text.clone()),
+            crate::transcript_state::ChatMessage::Diagnostic(diagnostic) => {
+                Some(format!("{}: {}", diagnostic.title(), diagnostic.detail()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A turn whose call cannot wait for approval, because the runtime refuses
+/// to record it as waiting, as a rule that never changes its mind would:
+/// the turn ends as failed and its task says so in one line, instead of running for
+/// good. `orca` quits at once, and the conversation opens again, valid for
+/// the model.
+#[test]
+fn a_turn_whose_call_cannot_wait_ends_as_failed_and_the_conversation_opens() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let session = session_of(&tui);
+    orca_runtime::background_turn::refuse_parking_for_test(&session);
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the turn to end as failed", |state| {
+        the_turn_is(state, TaskStatus::Failed)
+    });
+    tui.show_for(std::time::Duration::from_millis(500), |_| {});
+    let errors: Vec<_> = tui
+        .state
+        .workflow_tasks()
+        .iter()
+        .filter(|task| task.task_type == TaskType::MainSession)
+        .map(|task| task.error.clone())
+        .collect();
+    assert_eq!(
+        errors,
+        [Some(
+            "The background turn ended: its tool call could not wait for approval.".to_string()
+        )]
+    );
+    let said = notices(&tui.state);
+    assert!(
+        !said
+            .iter()
+            .any(|line| line.contains("SurfaceOperationId") || line.contains("deferred")),
+        "{said:?}"
+    );
+
+    let mut config = tui.run_config().clone();
+    let quitting = std::time::Instant::now();
+    tui.quit();
+    assert!(
+        quitting.elapsed() < std::time::Duration::from_secs(5),
+        "quitting took {:?}",
+        quitting.elapsed()
+    );
+
+    config.history_mode = orca_core::config::HistoryMode::Resume(session);
+    let mut tui = Tui::start(config);
+    tui.until("the conversation to open", |state| {
+        state.status == crate::types::AppStatus::Idle && state.conversation_settings_in_view
+    });
+    tui.send("Go on.");
+    let next = model.next();
+    no_call_lacks_its_result(&next.body);
+    next.say("Done.", 10);
+    tui.until("the turn to end", |state| {
+        state.status == crate::types::AppStatus::Idle
+    });
+    tui.quit();
+}

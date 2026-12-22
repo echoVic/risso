@@ -7064,7 +7064,8 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
         | "approval-denied"
         | "approval-reused-id"
         | "approval-mcp"
-        | "approval-two-calls" => {
+        | "approval-two-calls"
+        | "approval-refused" => {
             let fixture = serde_json::json!({"marker": release.0, "toolPrompt": "task_list"});
             format!("mock_stream_tool_release_marker {fixture}")
         }
@@ -7100,6 +7101,7 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
             | "approval-reused-id"
             | "approval-mcp"
             | "approval-two-calls"
+            | "approval-refused"
     )
     .then(|| hold_provider_completion_notification(&reserved.operation_id));
     let admitted = committed_surface_value(
@@ -7387,6 +7389,9 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
     assert_eq!(fixture_mode, mode);
     let cwd = tempfile::tempdir().unwrap();
     let host = RuntimeHost::start().expect("start durable provider outcome recovery host");
+    if mode == "approval-refused" {
+        crate::background_turn::refuse_parking_for_test(&thread_id);
+    }
     let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id));
     let thread = if mode == "approval-mcp" {
         #[cfg(unix)]
@@ -7544,6 +7549,25 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
                 interaction.route,
                 surface::SurfaceInteractionRoute::Unassigned { .. }
             ));
+        }
+        "approval-refused" => {
+            // A saved reply whose call the runtime refuses to park, as a
+            // rule that never changes its mind would: the turn ends as
+            // failed and says why, and the conversation opens.
+            assert!(snapshot.background_operations.is_empty());
+            assert!(matches!(
+                operation.terminal.as_ref().map(|record| &record.terminal),
+                Some(surface::OperationTerminal::Failed { message, .. })
+                    if message.as_str() == TURN_THAT_CANNOT_PARK
+            ));
+            assert_eq!(task.status, surface::SurfaceTaskStatus::Failed);
+            assert!(snapshot.interactions.iter().all(|interaction| {
+                interaction.fence.operation_id != operation_id
+                    || !matches!(
+                        interaction.lifecycle,
+                        surface::SurfaceInteractionLifecycle::Requested
+                    )
+            }));
         }
         "approval-resolved" => {
             let deadline = Instant::now() + SURFACE_TEST_TIMEOUT;
@@ -7776,6 +7800,7 @@ fn cold_restart_preserves_durable_provider_completed_and_approval_outcomes() {
         #[cfg(unix)]
         "approval-mcp",
         "approval-two-calls",
+        "approval-refused",
     ] {
         for phase in ["seed", "recover"] {
             let phase = format!("{phase}-{mode}");

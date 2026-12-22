@@ -214,6 +214,10 @@ const SUBAGENT_ACTIVITY_DEDUPE_CAPACITY: usize = 4096;
 const SUBAGENT_RELAY_FAILURE_POLL_LIMIT: u8 = 120;
 const SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS: usize = 3;
+/// Why a turn in the background whose call the runtime refused to park, to
+/// wait for approval, ended as failed.
+const TURN_THAT_CANNOT_PARK: &str =
+    "The background turn ended: its tool call could not wait for approval.";
 
 fn surface_subagent_continuation(
     projection: crate::tasks::TaskContinuationProjection,
@@ -9206,33 +9210,58 @@ fn reconcile_durable_provider_outcomes_on_start(
                 ),
             ]);
             let suspension_batch = runtime_surface_event_batch(&snapshot, suspension_events, None);
-            coordinator
-                .commit_provider_background_suspend_batch(background_fence, &suspension_batch)
-                .map_err(|error| RuntimeHostError::ThreadStartFailed {
-                    message: format!(
-                        "failed to recover durable background approval suspension: {error:?}"
-                    ),
-                })?;
-            mirror_recovered_typed_provider_outcome(
-                &task_registry,
-                task.task_id.as_str(),
-                &outcome,
-                false,
-            );
-            task_registry
-                .clear_typed_provider_outcome(task.task_id.as_str())
-                .map_err(|error| RuntimeHostError::ThreadStartFailed {
-                    message: format!(
-                        "failed to clear recovered background approval outcome for {}: {error}",
-                        task.task_id.as_str()
-                    ),
-                })?;
-            continue;
+            let parked =
+                if crate::background_turn::parking_refused_for_test(task_registry.session_id()) {
+                    Err(surface::SurfaceCommitError::StalePublisherPermit)
+                } else {
+                    coordinator.commit_provider_background_suspend_batch(
+                        background_fence.clone(),
+                        &suspension_batch,
+                    )
+                };
+            match parked {
+                Ok(_) => {
+                    mirror_recovered_typed_provider_outcome(
+                        &task_registry,
+                        task.task_id.as_str(),
+                        &outcome,
+                        false,
+                    );
+                    task_registry
+                        .clear_typed_provider_outcome(task.task_id.as_str())
+                        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                            message: format!(
+                                "failed to clear recovered background approval outcome for {}: {error}",
+                                task.task_id.as_str()
+                            ),
+                        })?;
+                    continue;
+                }
+                // A rule refuses to park the call, and would on every
+                // resume: the turn ends as failed instead, and the
+                // conversation opens.
+                Err(surface::SurfaceCommitError::StalePublisherPermit) => {
+                    outcome.status = TaskStatus::Failed;
+                    outcome.error = Some(TURN_THAT_CANNOT_PARK.to_string());
+                }
+                Err(error) => {
+                    return Err(RuntimeHostError::ThreadStartFailed {
+                        message: format!(
+                            "failed to recover durable background approval suspension: {error:?}"
+                        ),
+                    });
+                }
+            }
         }
         let usage = surface_usage_totals(outcome.usage.unwrap_or_default());
-        let failure_message =
-            surface::SafeDiagnosticText::try_new("background provider failed before projection")
-                .expect("fixed diagnostic is bounded");
+        let failure_message = surface::SafeDiagnosticText::try_new(
+            if outcome.error.as_deref() == Some(TURN_THAT_CANNOT_PARK) {
+                TURN_THAT_CANNOT_PARK
+            } else {
+                "background provider failed before projection"
+            },
+        )
+        .expect("fixed diagnostic is bounded");
         let approval_message =
             surface::SafeDiagnosticText::try_new("background provider requires approval")
                 .expect("fixed diagnostic is bounded");
