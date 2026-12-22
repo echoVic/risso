@@ -62,12 +62,13 @@ pub use writer::SessionWriter;
 #[allow(unused_imports)]
 pub(crate) use writer::{
     RecordedSurfaceBootstrapState, RewindTranscriptCut, RewindTranscriptSplit, RewindUserMessage,
-    read_effective_user_messages, read_last_message_sent_by_person,
+    RewoundTurns, TurnCut, read_effective_user_messages, read_last_message_sent_by_person,
     read_manual_compaction_snapshot, read_prompt_queue_snapshot,
-    read_recorded_surface_bootstrap_state, read_session_meta, read_snapshot_retention,
-    read_snapshots, read_transcript_before_message, read_transcript_split_at_message,
-    read_transcript_until_effective, stored_session_health_error_details,
-    truncate_transcript_at_boundary, write_durable_record, write_prompt_queue_snapshot,
+    read_recorded_surface_bootstrap_state, read_rewound_turns, read_session_meta,
+    read_snapshot_retention, read_snapshots, read_transcript_before_message,
+    read_transcript_split_at_message, read_transcript_until_effective,
+    stored_session_health_error_details, truncate_transcript_at_boundary, write_durable_record,
+    write_prompt_queue_snapshot,
 };
 pub(crate) use writer::{redact_fragment_metadata, redact_json_value, redact_prompt_record};
 

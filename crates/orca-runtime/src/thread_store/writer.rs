@@ -1136,6 +1136,17 @@ impl MessageSlot {
 struct EffectiveRecordStream {
     records: Vec<SessionRecord>,
     message_slots: Vec<MessageSlot>,
+    /// The message positions each rewind took out, in file order.
+    trace: RewindFoldTrace,
+}
+
+/// What the rewinds in a transcript took out of the folded message log: the
+/// positions a truncate removed, and the ones each summary replaced. A
+/// summary message stands for the messages it replaced.
+#[derive(Default)]
+struct RewindFoldTrace {
+    truncated: Vec<MessageSlot>,
+    summarized: BTreeMap<usize, Vec<MessageSlot>>,
 }
 
 fn mark_record_superseded(index: usize, records: &[SessionRecord], dropped: &mut [bool]) {
@@ -1161,13 +1172,14 @@ fn remove_message_slot(
     }
 }
 
+/// Drops the message positions after `kept` and returns them.
 fn truncate_message_slots(
     slots: &mut Vec<MessageSlot>,
     kept: usize,
     records: &[SessionRecord],
     dropped: &mut [bool],
     summaries_removed: &mut BTreeSet<usize>,
-) -> io::Result<()> {
+) -> io::Result<Vec<MessageSlot>> {
     if kept > slots.len() {
         return Err(rewind_exceeds_transcript(
             "kept_messages",
@@ -1175,10 +1187,11 @@ fn truncate_message_slots(
             slots.len(),
         ));
     }
-    for slot in slots.drain(kept..) {
-        remove_message_slot(slot, records, dropped, summaries_removed);
+    let removed = slots.drain(kept..).collect::<Vec<_>>();
+    for slot in &removed {
+        remove_message_slot(*slot, records, dropped, summaries_removed);
     }
-    Ok(())
+    Ok(removed)
 }
 
 fn truncate_record_slots(
@@ -1213,6 +1226,7 @@ fn effective_records_after_rewinds(records: &[SessionRecord]) -> io::Result<Effe
     let mut summaries_removed: BTreeSet<usize> = BTreeSet::new();
     // Rewind records that must be neutralized for the re-fold to be a no-op.
     let mut rewritten: BTreeMap<usize, SessionRewindRecord> = BTreeMap::new();
+    let mut trace = RewindFoldTrace::default();
 
     for (index, record) in records.iter().enumerate() {
         match record {
@@ -1251,13 +1265,18 @@ fn effective_records_after_rewinds(records: &[SessionRecord]) -> io::Result<Effe
                 };
                 match action.kind {
                     RewindConversationKind::Truncate | RewindConversationKind::SummarizeFrom => {
-                        truncate_message_slots(
+                        let removed = truncate_message_slots(
                             &mut message_slots,
                             action.kept_messages,
                             records,
                             &mut dropped,
                             &mut summaries_removed,
                         )?;
+                        if matches!(action.kind, RewindConversationKind::Truncate) {
+                            trace.truncated.extend(removed);
+                        } else {
+                            trace.summarized.insert(index, removed);
+                        }
                         truncate_record_slots(
                             &mut compaction_slots,
                             action.kept_compactions,
@@ -1284,14 +1303,18 @@ fn effective_records_after_rewinds(records: &[SessionRecord]) -> io::Result<Effe
                                 message_slots.len(),
                             ));
                         }
-                        for slot in message_slots.drain(0..action.dropped_messages) {
+                        let removed = message_slots
+                            .drain(0..action.dropped_messages)
+                            .collect::<Vec<_>>();
+                        for slot in &removed {
                             remove_message_slot(
-                                slot,
+                                *slot,
                                 records,
                                 &mut dropped,
                                 &mut summaries_removed,
                             );
                         }
+                        trace.summarized.insert(index, removed);
                         for removed in compaction_slots.drain(..) {
                             mark_record_superseded(removed, records, &mut dropped);
                         }
@@ -1354,6 +1377,7 @@ fn effective_records_after_rewinds(records: &[SessionRecord]) -> io::Result<Effe
             })
             .collect(),
         message_slots,
+        trace,
     })
 }
 
@@ -1526,6 +1550,141 @@ pub(crate) fn read_last_message_sent_by_person(
                 .then(|| id.as_str().to_string()),
             _ => None,
         }))
+}
+
+/// What the truncating rewinds of a transcript took away, by turn. The
+/// surface side of the rule is `crate::rewind_view`.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct RewoundTurns {
+    /// Turns no kept message stands for any more.
+    pub(crate) removed: BTreeSet<TurnId>,
+    /// Turns a rewind cut inside, at a message given while the turn ran.
+    pub(crate) cut_inside: BTreeMap<TurnId, TurnCut>,
+}
+
+/// Where a rewind cut inside a turn.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct TurnCut {
+    /// The turn's messages a rewind can go back to that the transcript keeps.
+    pub(crate) kept_prompts: usize,
+    /// The surface's next sequence number when the first message the rewind
+    /// removed from the turn was saved; `None` when no surface batch was
+    /// committed before it.
+    pub(crate) surface_seq: Option<u64>,
+}
+
+impl RewoundTurns {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.removed.is_empty() && self.cut_inside.is_empty()
+    }
+}
+
+/// Reads [`RewoundTurns`] from a saved transcript.
+pub(crate) fn read_rewound_turns(path: &Path) -> io::Result<RewoundTurns> {
+    let records = iter_records(path, HydrateImages::None)?.collect::<io::Result<Vec<_>>>()?;
+    rewound_turns(&records)
+}
+
+fn rewound_turns(records: &[SessionRecord]) -> io::Result<RewoundTurns> {
+    /// The records a message position stands for: its own, or for a summary
+    /// the ones it replaced.
+    fn sources(
+        slot: MessageSlot,
+        summarized: &BTreeMap<usize, Vec<MessageSlot>>,
+        out: &mut Vec<usize>,
+    ) {
+        match slot {
+            MessageSlot::Record { index, .. } => out.push(index),
+            MessageSlot::Synthetic { source } => {
+                for slot in summarized.get(&source).into_iter().flatten() {
+                    sources(*slot, summarized, out);
+                }
+            }
+        }
+    }
+
+    let effective = effective_records_after_rewinds(records)?;
+    let trace = effective.trace;
+    if trace.truncated.is_empty() {
+        return Ok(RewoundTurns::default());
+    }
+    let turn_of = |index: usize| -> io::Result<Option<TurnId>> {
+        Ok(match &records[index] {
+            SessionRecord::Message { turn_id, .. } => turn_id.clone(),
+            SessionRecord::SemanticEvent { event } => {
+                conversation_record_from_semantic_event(event)?.and_then(|record| record.turn_id)
+            }
+            _ => None,
+        })
+    };
+    // The surface's next sequence number as each record was written.
+    let mut surface_seq = Vec::with_capacity(records.len());
+    let mut next_seq = None;
+    for record in records {
+        surface_seq.push(next_seq);
+        if let SessionRecord::SurfaceCommitCommitted { cursor_after, .. } = record {
+            next_seq = Some(*cursor_after);
+        }
+    }
+
+    // The first record a truncate removed from each turn.
+    let mut truncated = BTreeMap::<TurnId, usize>::new();
+    let mut removed_sources = Vec::new();
+    for slot in &trace.truncated {
+        sources(*slot, &trace.summarized, &mut removed_sources);
+    }
+    for index in removed_sources {
+        if let Some(turn) = turn_of(index)? {
+            truncated
+                .entry(turn)
+                .and_modify(|first| *first = (*first).min(index))
+                .or_insert(index);
+        }
+    }
+
+    // What the folded log keeps of each turn: its own messages, or a summary
+    // that stands for it.
+    let mut kept_prompts = BTreeMap::<TurnId, usize>::new();
+    let mut summarized_turns = BTreeSet::new();
+    for slot in &effective.message_slots {
+        match slot {
+            MessageSlot::Record { index, .. } => {
+                if let Some(turn) = turn_of(*index)? {
+                    *kept_prompts.entry(turn).or_default() +=
+                        usize::from(record_is_rewindable_user_message(&records[*index]));
+                }
+            }
+            MessageSlot::Synthetic { .. } => {
+                let mut kept = Vec::new();
+                sources(*slot, &trace.summarized, &mut kept);
+                for index in kept {
+                    summarized_turns.extend(turn_of(index)?);
+                }
+            }
+        }
+    }
+
+    let mut rewound = RewoundTurns::default();
+    for (turn, first_removed) in truncated {
+        if summarized_turns.contains(&turn) {
+            continue;
+        }
+        match kept_prompts.get(&turn) {
+            None => {
+                rewound.removed.insert(turn);
+            }
+            Some(kept) => {
+                rewound.cut_inside.insert(
+                    turn,
+                    TurnCut {
+                        kept_prompts: *kept,
+                        surface_seq: surface_seq[first_removed],
+                    },
+                );
+            }
+        }
+    }
+    Ok(rewound)
 }
 
 /// Rewindable user messages in effective (rewind-folded) history order.
@@ -1831,6 +1990,9 @@ pub(crate) fn transcript_from_records(
 pub(crate) struct RecordedSurfaceBootstrapState {
     pub(crate) latest_context_tokens: Option<u64>,
     pub(crate) created_at_ms: Option<i64>,
+    /// Whether the file holds a rewind record, so opening it may have
+    /// rewound items to take out of view (`crate::rewind_view`).
+    pub(crate) holds_rewind: bool,
 }
 
 pub(crate) fn read_recorded_surface_bootstrap_state(
@@ -1839,11 +2001,13 @@ pub(crate) fn read_recorded_surface_bootstrap_state(
     let mut previous_input_tokens = 0;
     let mut latest_context_tokens = None;
     let mut created_at_ms = None;
+    let mut holds_rewind = false;
     for record in iter_records(path, HydrateImages::NotToolMessages)? {
         match record? {
             SessionRecord::Meta(meta) => {
                 created_at_ms.get_or_insert_with(|| meta.created_at.timestamp_millis());
             }
+            SessionRecord::SessionRewind(_) => holds_rewind = true,
             SessionRecord::Usage(usage) => {
                 latest_context_tokens = Some(
                     usage
@@ -1860,6 +2024,7 @@ pub(crate) fn read_recorded_surface_bootstrap_state(
     Ok(RecordedSurfaceBootstrapState {
         latest_context_tokens,
         created_at_ms,
+        holds_rewind,
     })
 }
 
