@@ -5,9 +5,10 @@ const DETACHED_PERMISSION_DRAIN_LIMIT: usize = 32;
 
 /// The person answered `decision` on the parked card `request`. A card for
 /// a call to an MCP tool whose definition changed names the definition it
-/// showed; approving it confirms that definition, so the call resumes
-/// without asking again. A definition that changed after the card was
-/// raised is not confirmed, and the resumed call asks again.
+/// showed and says what changed; approving it confirms that definition, so
+/// the call resumes without asking again. A card that did not say what
+/// changed, or a definition that changed after the card was raised, is not
+/// confirmed, and the resumed call asks again.
 pub(super) fn confirm_parked_mcp_definition(
     registry: &orca_mcp::McpRegistry,
     request: &surface::SurfaceInteractionRequest,
@@ -17,6 +18,7 @@ pub(super) fn confirm_parked_mcp_definition(
         tool,
         mcp_definition_changed: true,
         mcp_definition_digest: Some(digest),
+        mcp_definition_change: Some(_),
         ..
     } = request
         && decision == surface::SurfaceAllowDeny::Allow

@@ -3078,6 +3078,9 @@ SurfaceInteractionRequest =
       mcp_definition_digest: Option<NonEmptyText>, // with the flag, the changed
                                   // definition when the call parked; omitted
                                   // when absent
+      mcp_definition_change: Option<DisplayText>, // with the digest, what
+                                  // changed, as the card shows it; omitted
+                                  // when absent
     }
 
 SurfaceMcpElicitationRequest =
@@ -3236,12 +3239,18 @@ continuation capsule and in the ledger when false, so a request without it keeps
 the bytes and digest it had before the flag existed.
 
 `mcp_definition_digest` on a `BackgroundApproval` names the changed definition
-as it stood when the call parked, the one the card stands for. When the person
-allows the card, runtime confirms that definition in its MCP registry, if the
-tool still has it, before the call resumes: the resumed call then runs without
-a second card. A definition that changed again after the call parked is not
-confirmed, and the resumed call asks again. The digest is omitted on the wire
-and in the ledger when absent.
+as it stood when the call parked, the one the card stands for, and
+`mcp_definition_change` says what changed, such as `Changed since 2026-12-21:
+description.`. A surface shows that note at the top of the card, as it shows the
+note that leads a changed tool's `ToolApproval` preview. When the person allows
+the card, runtime confirms that definition in its MCP registry, if the card
+carried both fields and the tool still has that definition, before the call
+resumes: the resumed call then runs without a second card. A card without the
+note (one recorded before the note existed, or raised before the tool's server
+connected) approves the call without confirming anything, and so does a
+definition that changed again after the call parked: the resumed call asks
+again. Both fields are omitted on the wire, in the canonical digest encoding and
+in the ledger when absent.
 
 ```text
 SurfaceInteractionSafeProjection =

@@ -709,6 +709,7 @@ fn closed_thread_facade_owns_task_control_and_background_approval() {
                 target: None,
                 arguments: "{}".to_string(),
                 mcp_definition_changed: false,
+                mcp_definition_change: None,
             }),
         )
         .expect("approval task");

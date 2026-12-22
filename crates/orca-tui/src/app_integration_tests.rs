@@ -2497,6 +2497,7 @@ fn every_workflow_panel_action_is_reachable_from_the_surface() {
         target: None,
         arguments: "{}".into(),
         mcp_definition_changed: false,
+        mcp_definition_change: None,
     });
     state.replace_workflow_tasks_for_test(vec![parent, child]);
     open(&mut state, &mut config);
@@ -2740,6 +2741,7 @@ fn registry_only_background_approval_is_not_presented_as_typed_recoverable() {
                 target: None,
                 arguments: "{}".to_string(),
                 mcp_definition_changed: false,
+                mcp_definition_change: None,
             }),
         )
         .unwrap();
@@ -2777,6 +2779,7 @@ fn resumed_registry_only_approval_is_not_advertised_as_actionable() {
                     target: None,
                     arguments: "{}".to_string(),
                     mcp_definition_changed: false,
+                    mcp_definition_change: None,
                 }),
             )
             .unwrap();

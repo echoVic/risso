@@ -130,6 +130,7 @@ mod tests {
                 target: Some("README.md".to_string()),
                 arguments: "{}".to_string(),
                 mcp_definition_changed: false,
+                mcp_definition_change: None,
             }),
             name: None,
             workflow_run_id: None,
@@ -264,6 +265,31 @@ mod tests {
         assert_eq!(
             resumed(ApprovalMode::FullAuto, call, AppStatus::Idle, &config),
             [("deploy-call".to_string(), true)]
+        );
+    }
+
+    /// A parked call to a changed MCP tool says what changed at the top of
+    /// its card, as the card of a call waiting in the conversation does.
+    #[test]
+    fn a_parked_call_to_a_changed_mcp_tool_shows_what_changed_on_its_card() {
+        let (tx, _rx) = mpsc::unbounded();
+        let mut state = AppState::new(tx, "test".into(), "mock".into(), "/tmp".into());
+        let mut task = parked(ActionKind::Read, "mcp__docs__search");
+        let call = task.pending_tool_call.as_mut().expect("a parked call");
+        call.arguments = r#"{"query":"deploy"}"#.to_string();
+        call.mcp_definition_changed = true;
+        call.mcp_definition_change = Some("Changed since 2026-12-21: description.".to_string());
+
+        assert!(state.open_background_approval_dialog(&task));
+
+        let dialog = state.approval_dialog.as_ref().expect("the card is open");
+        assert_eq!(
+            dialog.diff.as_deref(),
+            Some("Changed since 2026-12-21: description.\n\n{\"query\":\"deploy\"}")
+        );
+        assert!(
+            dialog.permission_kind.is_none(),
+            "titled with the tool, as the conversation's card"
         );
     }
 

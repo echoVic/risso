@@ -132,6 +132,10 @@ pub struct PendingToolCallSummary {
     /// the person may answer it. Left out when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mcp_definition_changed: bool,
+    /// What changed in that definition, as the card shows it, such as
+    /// `Changed since 2026-12-21: description.`. Left out when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_definition_change: Option<String>,
 }
 
 /// A compact, user-visible activity sample retained for delegated agents.

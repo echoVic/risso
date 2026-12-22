@@ -2490,14 +2490,18 @@ fn pending_tool_call_for_task(
                     orca_runtime::surface::SurfaceInteractionRequest::BackgroundApproval {
                         tool,
                         mcp_definition_changed,
+                        mcp_definition_change,
                         ..
-                    } => Some((tool, *mcp_definition_changed)),
+                    } => Some((tool, *mcp_definition_changed, mcp_definition_change)),
                     _ => None,
                 })
         });
-    if let Some((tool, mcp_definition_changed)) = parked {
+    if let Some((tool, mcp_definition_changed, mcp_definition_change)) = parked {
         return Some(PendingToolCallSummary {
             mcp_definition_changed,
+            mcp_definition_change: mcp_definition_change
+                .as_ref()
+                .map(|note| note.as_str().to_string()),
             ..pending_tool_call(tool)
         });
     }
@@ -2536,6 +2540,7 @@ fn pending_tool_call(tool: &orca_runtime::surface::SurfaceToolRequest) -> Pendin
             .map(|target| target.as_str().to_string()),
         arguments: tool.raw_arguments.as_str().to_string(),
         mcp_definition_changed: false,
+        mcp_definition_change: None,
     }
 }
 

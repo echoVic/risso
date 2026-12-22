@@ -6145,6 +6145,7 @@ fn selected_background_approval_task_opens_approval_dialog() {
         target: Some("background task".to_string()),
         arguments: "{\"limit\":1}".to_string(),
         mcp_definition_changed: false,
+        mcp_definition_change: None,
     });
     state.replace_workflow_tasks_for_test(vec![task]);
 
@@ -6172,6 +6173,7 @@ fn foreground_claimed_background_approval_can_reopen_dialog() {
         target: Some("foreground claimed task".to_string()),
         arguments: "{}".to_string(),
         mcp_definition_changed: false,
+        mcp_definition_change: None,
     });
     state.replace_workflow_tasks_for_test(vec![task]);
 
@@ -6756,6 +6758,7 @@ fn backgrounded_approval_update_expands_the_dock_and_selects_the_task_once() {
         target: None,
         arguments: "{}".to_string(),
         mcp_definition_changed: false,
+        mcp_definition_change: None,
     });
     approval.last_activity_at_ms = Some(8_000);
     let mut workflow = workflow_task_summary("task-workflow", "workflow");

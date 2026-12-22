@@ -6824,6 +6824,7 @@ fn the_tasks_dock_hint_lists_only_keys_that_do_something() {
         target: None,
         arguments: "{}".to_string(),
         mcp_definition_changed: false,
+        mcp_definition_change: None,
     });
     let hint = |tasks: &[BackgroundTaskSummary], selected: Option<&str>| {
         lines_text(&background_task_activity_lines(
@@ -6913,6 +6914,7 @@ fn background_approval_reveal_renders_visibly_without_replacing_the_transcript()
         target: None,
         arguments: "{}".to_string(),
         mcp_definition_changed: false,
+        mcp_definition_change: None,
     });
 
     state.apply_workflow_tasks_for_test(vec![approval]);
@@ -8176,6 +8178,7 @@ fn workflows_panel_renders_approval_action_hint_for_selected_background_approval
             target: Some("cargo test".to_string()),
             arguments: "{}".to_string(),
             mcp_definition_changed: false,
+            mcp_definition_change: None,
         }),
         name: None,
         workflow_run_id: None,

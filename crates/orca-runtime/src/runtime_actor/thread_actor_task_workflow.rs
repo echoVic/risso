@@ -729,7 +729,11 @@ impl ThreadActor {
                 },
                 mcp_definition_changed: change.is_some(),
                 mcp_definition_digest: change
-                    .and_then(|change| surface::NonEmptyText::try_new(change.digest).ok()),
+                    .as_ref()
+                    .and_then(|change| surface::NonEmptyText::try_new(change.digest.clone()).ok()),
+                mcp_definition_change: change
+                    .as_ref()
+                    .map(|change| surface::DisplayText::new(change.summary())),
                 tool,
                 authority,
             };

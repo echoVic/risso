@@ -691,6 +691,10 @@ pub enum SurfaceInteractionRequest {
         /// that definition, so the call resumes without asking again,
         /// unless it changed since.
         mcp_definition_digest: Option<NonEmptyText>,
+        /// With the digest, what changed, as the card shows it, such as
+        /// `Changed since 2026-12-21: description.`. Approving confirms the
+        /// definition only when the card carried both.
+        mcp_definition_change: Option<DisplayText>,
     },
 }
 
@@ -2647,6 +2651,8 @@ enum CanonicalInteractionRequestV1<'a> {
         mcp_definition_changed: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         mcp_definition_digest: &'a Option<NonEmptyText>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        mcp_definition_change: &'a Option<DisplayText>,
     },
 }
 
@@ -2707,12 +2713,14 @@ fn canonical_interaction_request_v1(
             authority,
             mcp_definition_changed,
             mcp_definition_digest,
+            mcp_definition_change,
         } => CanonicalInteractionRequestV1::BackgroundApproval {
             task: canonical_task_fence_v1(task),
             tool,
             authority: canonical_authority_fingerprint_v1(authority),
             mcp_definition_changed: *mcp_definition_changed,
             mcp_definition_digest,
+            mcp_definition_change,
         },
     }
 }
@@ -3350,6 +3358,49 @@ mod tests {
             arguments_digest: Sha256Digest::new([0; 32]),
         };
         assert!(!context.validates_tool(&tool));
+    }
+
+    /// A parked card's definition digest and change note are left off the
+    /// digest encoding when absent, so a card raised before they existed
+    /// keeps its bytes and digest.
+    #[test]
+    fn a_parked_card_without_a_changed_definition_keeps_its_digest_encoding() {
+        let SurfaceInteractionRequest::ToolApproval {
+            tool, authority, ..
+        } = crate::runtime_host::test_support::computer_approval_view("fixture").request
+        else {
+            unreachable!("the fixture is a tool approval");
+        };
+        let parked = |change: Option<(&str, &str)>| SurfaceInteractionRequest::BackgroundApproval {
+            task: SurfaceTaskFence {
+                task_id: crate::runtime_surface::SurfaceTaskId::try_new("task-1").unwrap(),
+                task_revision: crate::runtime_surface::TaskRevision::try_new(1).unwrap(),
+                background_owner: None,
+            },
+            tool: tool.clone(),
+            authority: authority.clone(),
+            mcp_definition_changed: change.is_some(),
+            mcp_definition_digest: change.map(|(digest, _)| NonEmptyText::try_new(digest).unwrap()),
+            mcp_definition_change: change.map(|(_, note)| DisplayText::new(note)),
+        };
+        let encode = |request: &SurfaceInteractionRequest| {
+            serde_json::to_value(canonical_interaction_request_v1(request)).unwrap()
+        };
+
+        let plain = encode(&parked(None));
+        let card = plain["BackgroundApproval"].as_object().unwrap();
+        assert_eq!(
+            card.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["task", "tool", "authority"]
+        );
+        let changed = encode(&parked(Some((
+            "digest-of-the-change",
+            "Changed since 2026-12-21: description.",
+        ))));
+        assert_eq!(
+            changed["BackgroundApproval"]["mcp_definition_change"],
+            serde_json::json!("Changed since 2026-12-21: description.")
+        );
     }
 
     /// The changed-tool flag is left off the digest and capsule encodings

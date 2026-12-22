@@ -925,6 +925,7 @@ mod tests {
                     target: Some("README.md".to_string()),
                     arguments: "{\"path\":\"README.md\"}".to_string(),
                     mcp_definition_changed: false,
+                    mcp_definition_change: None,
                 }),
             name: None,
             workflow_run_id: None,

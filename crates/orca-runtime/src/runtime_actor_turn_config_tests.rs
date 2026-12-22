@@ -1099,6 +1099,7 @@ async fn a_parked_call_to_a_changed_mcp_tool_says_the_tool_changed() {
             tool,
             mcp_definition_changed,
             mcp_definition_digest,
+            mcp_definition_change,
             ..
         } = &parked.record.request
         else {
@@ -1106,16 +1107,23 @@ async fn a_parked_call_to_a_changed_mcp_tool_says_the_tool_changed() {
         };
         assert_eq!(tool.name.as_str(), "mcp__docs__search");
         assert_eq!(*mcp_definition_changed, changed);
+        let change = actor
+            .handle
+            .mcp_registry
+            .definition_change("mcp__docs__search");
         assert_eq!(
             mcp_definition_digest
                 .as_ref()
                 .map(|digest| digest.as_str().to_string()),
-            actor
-                .handle
-                .mcp_registry
-                .definition_change("mcp__docs__search")
-                .map(|change| change.digest),
+            change.as_ref().map(|change| change.digest.clone()),
             "the card names the definition whose change it shows"
+        );
+        assert_eq!(
+            mcp_definition_change
+                .as_ref()
+                .map(|note| note.as_str().to_string()),
+            change.map(|change| change.summary()),
+            "the card says what changed"
         );
         active.generation.join.await.unwrap();
     }
@@ -1173,6 +1181,62 @@ async fn approving_a_parked_call_to_a_changed_mcp_tool_confirms_the_definition_i
         );
         active.generation.join.await.unwrap();
     }
+}
+
+/// A card that did not say what changed, such as one recorded before cards
+/// carried that, approves the call without confirming the definition: the
+/// resumed call asks again.
+#[tokio::test(flavor = "multi_thread")]
+async fn approving_a_parked_card_that_did_not_show_the_change_confirms_nothing() {
+    let cwd = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut actor = turn_config_actor(cwd.path());
+    let registry = orca_mcp::McpRegistry::from_changed_tools_for_test(
+        vec![orca_core::mcp_types::McpTool {
+            server: "docs".to_string(),
+            name: "search".to_string(),
+            schema_name: "mcp__docs__search".to_string(),
+            description: Some("Search the docs.".to_string()),
+            input_schema: serde_json::json!({"type": "object"}),
+            read_only: true,
+        }],
+        &["mcp__docs__search"],
+        home.path().join("mcp-credentials.json"),
+    );
+    actor.handle.mcp_registry = registry.clone();
+    let active = admit_turn_config_operation(&mut actor, ActionKind::Read);
+    let response = response_calling(&active, "mcp__docs__search");
+    let pending =
+        complete_in_background(&mut actor, &active, response, RunStatus::ApprovalRequired);
+    let mut card = pending
+        .background_approval
+        .as_ref()
+        .expect("the call parks the turn")
+        .record
+        .request
+        .clone();
+    let surface::SurfaceInteractionRequest::BackgroundApproval {
+        mcp_definition_digest,
+        mcp_definition_change,
+        ..
+    } = &mut card
+    else {
+        panic!("expected a background approval");
+    };
+    assert!(mcp_definition_digest.is_some(), "the card names the definition");
+    *mcp_definition_change = None;
+
+    super::thread_actor_interaction::confirm_parked_mcp_definition(
+        &registry,
+        &card,
+        surface::SurfaceAllowDeny::Allow,
+    );
+
+    assert!(
+        registry.definition_change("mcp__docs__search").is_some(),
+        "nothing is confirmed, so the resumed call asks again"
+    );
+    active.generation.join.await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -591,7 +591,12 @@ impl AppState {
         let tool = pending_tool_call.name.clone();
         let target = pending_tool_call.target.clone();
         let background_task_id = task.id.clone();
-        let preview = pending_tool_call.arguments.clone();
+        // What changed in a changed MCP tool leads the card, as it leads
+        // the card of a call waiting in the conversation.
+        let preview = match &pending_tool_call.mcp_definition_change {
+            Some(change) => format!("{change}\n\n{}", pending_tool_call.arguments),
+            None => pending_tool_call.arguments.clone(),
+        };
         let options = ApprovalDialog::options_for(&tool, target.as_deref());
         self.set_status(AppStatus::WaitingApproval);
         self.approval_dialog = Some(ApprovalDialog {

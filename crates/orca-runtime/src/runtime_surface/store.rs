@@ -1299,6 +1299,8 @@ enum StoredInteractionRequestV1 {
         mcp_definition_changed: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mcp_definition_digest: Option<NonEmptyText>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_definition_change: Option<DisplayText>,
     },
 }
 
@@ -1360,12 +1362,14 @@ impl StoredInteractionRequestV1 {
                 authority,
                 mcp_definition_changed,
                 mcp_definition_digest,
+                mcp_definition_change,
             } => Self::BackgroundApproval {
                 task: StoredTaskFenceV1::from_live(task)?,
                 tool: tool.clone(),
                 authority: StoredAuthorityFingerprintV1::from_live(authority),
                 mcp_definition_changed: *mcp_definition_changed,
                 mcp_definition_digest: mcp_definition_digest.clone(),
+                mcp_definition_change: mcp_definition_change.clone(),
             },
         })
     }
@@ -1425,12 +1429,14 @@ impl StoredInteractionRequestV1 {
                 authority,
                 mcp_definition_changed,
                 mcp_definition_digest,
+                mcp_definition_change,
             } => SurfaceInteractionRequest::BackgroundApproval {
                 task: task.into_live(),
                 tool,
                 authority: authority.into_live(),
                 mcp_definition_changed,
                 mcp_definition_digest,
+                mcp_definition_change,
             },
         }
     }
@@ -5278,9 +5284,9 @@ mod interaction_request_tests {
         }
     }
 
-    /// A parked card names the changed definition it showed, so that its
-    /// approval confirms that one after a restart too; a card without one
-    /// is recorded as before.
+    /// A parked card names the changed definition it showed and what
+    /// changed, so that its approval confirms that one after a restart too;
+    /// a card without them is recorded as before.
     #[test]
     fn a_recorded_background_approval_keeps_the_definition_it_showed() {
         let SurfaceInteractionRequest::ToolApproval {
@@ -5299,6 +5305,8 @@ mod interaction_request_tests {
             authority: authority.clone(),
             mcp_definition_changed: digest.is_some(),
             mcp_definition_digest: digest.map(|digest| NonEmptyText::try_new(digest).unwrap()),
+            mcp_definition_change: digest
+                .map(|_| DisplayText::new("Changed since 2026-12-21: description.")),
         };
         for request in [parked(None), parked(Some("digest-of-the-change"))] {
             let stored =
@@ -5306,6 +5314,7 @@ mod interaction_request_tests {
                     .unwrap();
             let SurfaceInteractionRequest::BackgroundApproval {
                 mcp_definition_digest,
+                mcp_definition_change,
                 ..
             } = &request
             else {
@@ -5317,6 +5326,14 @@ mod interaction_request_tests {
                     .as_ref()
                     .map(|digest| serde_json::json!(digest.as_str()))
                     .as_ref()
+            );
+            assert_eq!(
+                stored["BackgroundApproval"].get("mcp_definition_change"),
+                mcp_definition_change
+                    .as_ref()
+                    .map(|note| serde_json::json!(note.as_str()))
+                    .as_ref(),
+                "what the card showed is recorded, and left out when absent"
             );
             let read: StoredInteractionRequestV1 = serde_json::from_value(stored).unwrap();
             assert!(read.into_live() == request);

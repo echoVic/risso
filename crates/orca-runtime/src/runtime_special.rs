@@ -862,6 +862,7 @@ mod tests {
                 target: None,
                 arguments: "{}".to_string(),
                 mcp_definition_changed: false,
+                mcp_definition_change: None,
             }),
             name: None,
             workflow_run_id: None,
@@ -1002,6 +1003,7 @@ mod tests {
                         target: Some("notes.md".to_string()),
                         arguments: r#"{"content":"deploys skip the tests"}"#.to_string(),
                         mcp_definition_changed: false,
+                        mcp_definition_change: None,
                     }),
                 )
                 .unwrap();
