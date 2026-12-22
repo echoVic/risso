@@ -1230,8 +1230,9 @@ done
 
 /// What the next call finds after the server was started again by a
 /// request other than that call: a changed tool is asked about before it,
-/// so nothing reaches the server; an unchanged one is called on the first
-/// try, by the start numbered `generation`.
+/// and a call that was not asked about is refused, so nothing reaches the
+/// server; an unchanged one is called on the first try, by the start
+/// numbered `generation`.
 #[cfg(unix)]
 fn assert_next_call_after_restart(
     server: &ChangingServer,
@@ -1258,6 +1259,15 @@ fn assert_next_call_after_restart(
             .definition_change("mcp__changing__wait")
             .unwrap_or_else(|| panic!("{case}: the next call is not asked about the change"));
         assert_eq!(change.changes, vec!["description".to_string()], "{case}");
+        let answer = registry.call_tool(tool, serde_json::json!({}));
+        assert_eq!(
+            answer.map(|output| output.output),
+            Err(
+                "MCP server 'changing' changed its tools. Review its current tools and submit the tool call again."
+                    .to_string()
+            ),
+            "{case}"
+        );
         assert_eq!(server.calls(), "", "{case}: the changed tool was called");
     }
 }
