@@ -719,6 +719,9 @@ pub struct AppState {
     pub(crate) alarm_time_zone: Option<chrono::FixedOffset>,
     pub history_cursor: Option<usize>,
     pub draft_before_history: Option<String>,
+    /// The bindings of `draft_before_history`, with what of it the person
+    /// did not type.
+    pub(crate) bindings_before_history: Option<MentionBindings>,
     pub last_ctrl_c: Option<Instant>,
     pub last_completed_at: Option<Instant>,
     pub(crate) surface_metrics: SurfaceMetricsState,
@@ -1292,6 +1295,7 @@ impl AppState {
             alarm_time_zone: None,
             history_cursor: None,
             draft_before_history: None,
+            bindings_before_history: None,
             last_ctrl_c: None,
             last_completed_at: None,
             surface_metrics: SurfaceMetricsState::default(),

@@ -146,9 +146,19 @@ pub(crate) fn recall_previous_history(
         state.reset_history_navigation();
     } else {
         let draft = textarea_text(textarea);
+        let leaves_the_draft = state.history_cursor.is_none();
+        let mut draft_bindings = state.mention_bindings.clone();
+        draft_bindings.reconcile(&draft);
         if let Some(history) = state.history_previous(draft) {
             state.atomic_skill_tokens.clear();
             state.composer_images.clear_attachments();
+            // A recall replaces the whole text: the entry is the person's,
+            // whatever the draft was. The draft keeps its own record for
+            // when it comes back.
+            if leaves_the_draft {
+                state.bindings_before_history = Some(draft_bindings);
+            }
+            state.mention_bindings = mentions::MentionBindings::new(&history);
             *textarea = make_textarea_with_text(&history, vim_state, theme);
         }
     }
@@ -167,6 +177,13 @@ pub(crate) fn recall_next_history(
     } else if let Some(history) = state.history_next() {
         state.atomic_skill_tokens.clear();
         state.composer_images.clear_attachments();
+        state.mention_bindings = match state.history_cursor {
+            None => state
+                .bindings_before_history
+                .take()
+                .unwrap_or_else(|| mentions::MentionBindings::new(&history)),
+            Some(_) => mentions::MentionBindings::new(&history),
+        };
         *textarea = make_textarea_with_text(&history, vim_state, theme);
     }
 }
@@ -945,5 +962,56 @@ mod tests {
         assert_eq!(textarea_text(&textarea), textarea_text(&expected));
         assert_eq!(textarea.cursor(), expected.cursor());
         assert!(!vim.has_pending_command_for_test());
+    }
+
+    /// A recall replaces the whole text: the person's own entry is typed,
+    /// whatever the text it replaced was; the draft comes back with its own
+    /// record.
+    #[test]
+    fn text_recalled_from_the_history_is_typed_and_the_draft_keeps_its_record() {
+        let server = "Review pull request 7, then $deploy:staging";
+        let (mut state, _config, theme, vim, mut textarea) =
+            editor_fixture(server, server.len(), false);
+        state.mention_bindings = MentionBindings::untyped(server);
+        state.input_history = vec!["$deploy:staging".to_string()];
+        let typed_of = |state: &AppState, text: &str| {
+            let mut bindings = state.mention_bindings.clone();
+            bindings.reconcile(text);
+            orca_runtime::mentions::expansion_typed_parts(text, &bindings, text)
+        };
+
+        let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+        recall_previous_history(
+            &Event::Key(up),
+            &up,
+            &mut state,
+            &mut textarea,
+            &vim,
+            &theme,
+        );
+        let recalled = textarea_text(&textarea);
+        assert_eq!(recalled, "$deploy:staging");
+        assert_eq!(
+            typed_of(&state, &recalled),
+            None,
+            "the recalled entry is typed"
+        );
+
+        let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+        recall_next_history(
+            &Event::Key(down),
+            &down,
+            &mut state,
+            &mut textarea,
+            &vim,
+            &theme,
+        );
+        let draft = textarea_text(&textarea);
+        assert_eq!(draft, server);
+        assert_eq!(
+            typed_of(&state, &draft),
+            Some(orca_core::conversation::TypedParts::none()),
+            "the draft is still the server's"
+        );
     }
 }
