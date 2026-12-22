@@ -175,14 +175,41 @@ fn written_fields(text: &str) -> Option<Vec<(&'static str, &str)>> {
 /// and the tags around it kept. Redacting the notice as one text would carry
 /// a secret's value, or an unclosed quote after its key, past its closing
 /// tag, and would not see a key at the start of a value, which touches its
-/// opening tag. `None` for any other text, which is redacted as usual.
+/// opening tag. Each value is redacted as the workflow wrote it and escaped
+/// again: in its escaped form an `&` or a `<` beside a secret hides it.
+/// `None` for any other text, which is redacted as usual.
 pub(crate) fn redact_saved_notice(text: &str, redact: impl Fn(&str) -> String) -> Option<String> {
     let mut saved = String::from("<task-notification>\n");
     for (tag, value) in written_fields(text)? {
-        saved.push_str(&format!("<{tag}>{}</{tag}>\n", redact(value)));
+        let value = if tag == "summary" {
+            redact_written_summary(value, &redact)
+        } else {
+            one_line(&redact(&xml_unescape(value)))
+        };
+        saved.push_str(&format!("<{tag}>{value}</{tag}>\n"));
     }
     saved.push_str("</task-notification>");
     Some(saved)
+}
+
+/// A summary as [`WorkflowResultNotice::model_notice`] wrote it, redacted as
+/// the workflow wrote it. A marked summary keeps its marker lines as they
+/// are: their label was redacted when the source was made.
+fn redact_written_summary(summary: &str, redact: &impl Fn(&str) -> String) -> String {
+    let redacted = |escaped: &str| xml_escape(&redact(&xml_unescape(escaped)));
+    let marked = summary
+        .strip_prefix('\n')
+        .and_then(|inner| inner.strip_suffix('\n'))
+        .filter(|inner| orca_core::external_content::marked_sources(inner).len() == 1)
+        .and_then(|inner| {
+            let (open, rest) = inner.split_once('\n')?;
+            let (body, close) = rest.rsplit_once('\n')?;
+            Some((open, body, close))
+        });
+    match marked {
+        Some((open, body, close)) => format!("\n{open}\n{}\n{close}\n", redacted(body)),
+        None => redacted(summary),
+    }
 }
 
 fn xml_escape(value: &str) -> String {
@@ -338,6 +365,92 @@ mod tests {
                 .map(|(content, _)| content)
                 .collect();
             assert!(unread.is_empty(), "{unread:#?}");
+        });
+    }
+
+    /// A secret is redacted as the workflow wrote it, not as the notice
+    /// escapes it: an `&`, a `<` or a line break beside it does not hide
+    /// it from redaction. Text that only looks like an escape reads back as
+    /// it was.
+    #[test]
+    fn a_secret_beside_an_escaped_character_is_not_saved() {
+        use crate::history::{SessionWriter, load_session};
+        use orca_core::redaction::redact_sensitive_text;
+
+        let home = crate::history::isolated_test_orca_home_subdir("workflow-notice-escaped");
+        crate::history::with_test_orca_home(&home, |_| {
+            let source = ExternalSource::new("Workflow", Some("via web_search"));
+            // (name, summary, marked, text that must not be saved)
+            let cases = [
+                ("Review", "token: s3cr&t-tail was set", None, Some("t-tail")),
+                ("token: n4me&t-tail", "Done.", None, Some("t-tail")),
+                (
+                    "Review",
+                    "It printed <sk-abcdefghijklmnopqrstuvwx>.",
+                    None,
+                    Some("abcdefghijklmnopqrstuvwx"),
+                ),
+                (
+                    "Review\ntoken: hunter2linebreak",
+                    "Done.",
+                    None,
+                    Some("hunter2linebreak"),
+                ),
+                (
+                    "Review",
+                    "Fixed.\ntoken: m4rk&ed-tail",
+                    Some(&source),
+                    Some("ed-tail"),
+                ),
+                (
+                    "Review &#10; &lt;b&gt;",
+                    "Literal &#13; &amp; &lt;x&gt;",
+                    None,
+                    None,
+                ),
+            ];
+            let cwd = std::env::current_dir().unwrap();
+            let mut writer = SessionWriter::start(&cwd, "mock", None, "workflow").unwrap();
+            for (name, summary, source, _) in &cases {
+                let mut held = notice(summary);
+                held.name = (*name).into();
+                assert!(
+                    writer
+                        .append_system_delivery_once(&held.model_notice(*source))
+                        .unwrap()
+                );
+            }
+            let file = std::fs::read_to_string(writer.path()).unwrap();
+            let leaked: Vec<_> = cases
+                .iter()
+                .filter_map(|(_, _, _, secret)| *secret)
+                .filter(|secret| file.contains(secret))
+                .collect();
+            assert!(leaked.is_empty(), "saved in clear: {leaked:?}");
+            let saved = load_session(&writer.session_id().unwrap()).unwrap();
+            let read: Vec<_> = saved
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    orca_core::conversation::Message::System { content, .. } => Some(content),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(read.len(), cases.len());
+            for ((name, summary, source, _), content) in cases.iter().zip(read) {
+                let mut want = notice(&redact_sensitive_text(summary));
+                want.name = redact_sensitive_text(name);
+                assert_eq!(
+                    WorkflowResultNotice::from_model_notice(content),
+                    Some(want),
+                    "{content}"
+                );
+                assert_eq!(
+                    orca_core::external_content::marked_sources(content).len(),
+                    usize::from(source.is_some()),
+                    "{content}"
+                );
+            }
         });
     }
 
