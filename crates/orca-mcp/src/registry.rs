@@ -607,10 +607,11 @@ impl McpRegistryInner {
             }
             Err(error) => {
                 note_definitions_store_read();
-                let stored = load_mcp_tool_definition(&path, &key.0, &key.1)
-                    .ok()
-                    .flatten()
-                    .map(|record| record.fingerprint.digest);
+                let stored = match load_mcp_tool_definition(&path, &key.0, &key.1) {
+                    Ok(Some(record)) => StoredRecord::Digest(record.fingerprint.digest),
+                    Ok(None) => StoredRecord::Missing,
+                    Err(_) => StoredRecord::Unread,
+                };
                 self.unsaved_confirmations
                     .insert(key, UnsavedConfirmation { digest, stored });
                 self.report_definitions_store(
@@ -628,7 +629,8 @@ impl McpRegistryInner {
     /// the store no longer stands behind: the store holds another record of
     /// the tool than when the person confirmed it, so a later confirmation,
     /// in this session or another, reached it. A store that cannot be read
-    /// forgets them all.
+    /// forgets them all. For a confirmation made while the store could not
+    /// be read, the record read now is taken as the one it held then.
     fn forget_superseded_confirmations(&mut self, server: &str) {
         let path = self
             .credentials_path
@@ -645,11 +647,18 @@ impl McpRegistryInner {
             let Some(records) = &records else {
                 return false;
             };
-            let stored = records
+            let stored = match records
                 .get(server)
                 .and_then(|records| records.get(&canonical_mcp_name(tool)))
-                .map(|record| &record.fingerprint.digest);
-            stored == unsaved.stored.as_ref()
+            {
+                Some(record) => StoredRecord::Digest(record.fingerprint.digest.clone()),
+                None => StoredRecord::Missing,
+            };
+            if unsaved.stored == StoredRecord::Unread {
+                unsaved.stored = stored;
+                return true;
+            }
+            stored == unsaved.stored
         });
     }
 
@@ -778,10 +787,21 @@ thread_local! {
 struct UnsavedConfirmation {
     /// The digest of the definition confirmed.
     digest: String,
-    /// The digest of the record the store held for the tool then, if it
-    /// held one it could read. The confirmation stands while the store
-    /// still holds that record.
-    stored: Option<String>,
+    /// The record the store held for the tool then. The confirmation
+    /// stands while the store still holds that record.
+    stored: StoredRecord,
+}
+
+/// What the store held for a tool when a confirmation of it could not be
+/// saved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StoredRecord {
+    /// No record of the tool.
+    Missing,
+    /// The record of a definition with this digest.
+    Digest(String),
+    /// The store could not be read, so what it held is not known.
+    Unread,
 }
 
 /// Counts a read of the definitions store, in tests.

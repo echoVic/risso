@@ -405,10 +405,13 @@ JSON is reported with the line and column where it breaks. If the file can be
 read but not written, for example because the Risso home is read-only, Risso
 still marks changed tools. Only the tools it sees for the first time go
 unrecorded, and it says so once. A definition you confirm there is trusted
-until the session ends, and Risso says once that it was not saved. Once a
-later confirmation of the same tool is saved, in this session or another, the
-unsaved one no longer counts. A tool that a server stops offering keeps its
-entry. `risso mcp list` and `risso mcp get` do not connect to servers, so they
+until the session ends, and Risso says once that it was not saved. It counts
+while the file holds the same definition of that tool as when you confirmed.
+Once a confirmation of another definition is saved, in this session or
+another, it no longer counts; a later confirmation that puts back the
+definition the file held then does not end it. If the file could not be read
+when you confirmed, the definition Risso next reads there is taken as the one
+it held. A tool that a server stops offering keeps its entry. `risso mcp list` and `risso mcp get` do not connect to servers, so they
 check nothing.
 
 ### Known gaps
