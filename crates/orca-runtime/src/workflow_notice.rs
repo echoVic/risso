@@ -40,11 +40,11 @@ impl WorkflowResultNotice {
         };
         format!(
             "<task-notification>\n<task-id>{}</task-id>\n<tool-use-id>{}</tool-use-id>\n<run-id>{}</run-id>\n<name>{}</name>\n<status>{}</status>\n<summary>{summary}</summary>\n</task-notification>",
-            xml_escape(&self.task_id),
-            xml_escape(&self.tool_use_id),
-            xml_escape(&self.run_id),
-            xml_escape(&self.name),
-            xml_escape(&self.status),
+            one_line(&self.task_id),
+            one_line(&self.tool_use_id),
+            one_line(&self.run_id),
+            one_line(&self.name),
+            one_line(&self.status),
         )
     }
 
@@ -192,8 +192,18 @@ fn xml_escape(value: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// A value written on the line of its tag. A line break in it, which a
+/// workflow's name can hold, is written as a character reference.
+fn one_line(value: &str) -> String {
+    xml_escape(value)
+        .replace('\r', "&#13;")
+        .replace('\n', "&#10;")
+}
+
 fn xml_unescape(value: &str) -> String {
     value
+        .replace("&#13;", "\r")
+        .replace("&#10;", "\n")
         .replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&amp;", "&")
@@ -329,6 +339,35 @@ mod tests {
                 .collect();
             assert!(unread.is_empty(), "{unread:#?}");
         });
+    }
+
+    /// A workflow's name can hold a line break: a backslash before one
+    /// continues a JavaScript string, and the metadata parser keeps both. The
+    /// notice writes the name on its line, and it reads back as it was.
+    #[test]
+    fn a_name_with_a_line_break_is_written_on_one_line() {
+        for script in [
+            "export const meta = {\n  name: \"Review \\\n docs\",\n  description: \"d\",\n  phases: ['main'],\n}\n",
+            "export const meta = {\r\n  name: 'Review \\\r\n docs',\r\n  description: 'd',\r\n  phases: ['main'],\r\n}\r\n",
+        ] {
+            let meta = crate::workflow::script::parse_workflow_meta(script).unwrap();
+            assert!(meta.name.contains('\n'), "{:?}", meta.name);
+            let mut held = notice("Two findings.\nSee the list.");
+            held.name = meta.name;
+            let text = held.model_notice(None);
+            assert_eq!(
+                text.lines()
+                    .filter(|line| line.starts_with("<name>") && line.ends_with("</name>"))
+                    .count(),
+                1,
+                "{text}"
+            );
+            assert_eq!(
+                WorkflowResultNotice::from_model_notice(&text),
+                Some(held),
+                "{text}"
+            );
+        }
     }
 
     #[test]
