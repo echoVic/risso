@@ -288,7 +288,9 @@ from the best matching message. To read more of one conversation, the agent
 passes its `session_id`: the result then quotes up to ten matching messages of
 that conversation, with more lines around each, in the order they were said.
 Text that looks like a secret is shown as `<redacted>`, by the same rules that
-keep secrets out of memory, and keywords never match the hidden text.
+keep secrets out of memory, and keywords never match the hidden text. A reply
+that quoted a page is searched and shown without the lines that mark text from
+outside the workspace.
 
 One result is at most 32 KiB. One search reads at most 128 MiB of saved
 conversations, newest first, and stops early once the ten newest matches hold
