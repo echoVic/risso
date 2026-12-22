@@ -1687,6 +1687,55 @@ fn esc_after_compact_takes_back_the_message_in_the_compacted_conversation() {
     assert_eq!(loaded_texts(&fixture), Vec::<String>::new());
 }
 
+/// After `/compact` and Esc, `/rewind` still lists the message Esc took
+/// back, and history search still finds it, as it was before the
+/// compaction, since the compaction kept it without its id. Rewinding to it
+/// brings back the conversation from before the compaction, cut there.
+#[test]
+fn rewind_still_lists_a_message_esc_took_back_after_compact() {
+    use crate::thread_store::message_scan::{ReadBudget, SavedConversationReader, SavedRole};
+
+    let (fixture, mut session, config) = compactable_session();
+    compact(&mut session, &config);
+    session.backtrack_last_user(&config).expect("Esc");
+    let listed = rewind_list(&fixture)
+        .iter()
+        .map(|prompt| prompt.split(' ').take(2).collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>();
+    assert_eq!(listed.len(), 8, "{listed:?}");
+    assert_eq!(listed.last().map(String::as_str), Some("prompt 8"));
+    let mut budget = ReadBudget::new(u64::MAX);
+    let searched = SavedConversationReader::open(&fixture.transcript, &mut budget)
+        .expect("the file")
+        .messages(|message| {
+            (message.role == SavedRole::User).then(|| {
+                message
+                    .text
+                    .split(' ')
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+        })
+        .expect("the messages");
+    assert_eq!(searched, listed);
+
+    let eighth = fixture.users()[7].0.clone();
+    session
+        .rewind_to_checkpoint(&config, &eighth, RewindMode::Conversation, false)
+        .expect("rewind");
+    let seven_turns = (1..=7)
+        .flat_map(|turn| {
+            [
+                format!("user: prompt {turn}"),
+                format!("assistant: reply {turn}"),
+            ]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(short_texts(session.conversation()), seven_turns);
+    assert_eq!(loaded_texts(&fixture), seven_turns);
+}
+
 /// `/rewind` to a message from before `/compact` brings back the
 /// conversation as it stood before the compaction, cut at that message, and
 /// a load gives the same; so do the next Esc and `/rewind`'s list.

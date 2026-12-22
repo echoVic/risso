@@ -147,11 +147,16 @@ the same way.
 After `/compact`, `Esc` takes back your last message from the compacted
 conversation, the one the model reads. When none of your messages is left
 there, it takes nothing back: it never brings back what `/compact` removed.
+`/rewind` still lists the message as it was before the compaction: rewinding to
+it brings back the conversation from before the compaction, cut at that
+message.
 
 `Esc` and `/rewind` cut the conversation the model reads where they cut the
 saved one, so the messages they keep stay as the model read them: text that
 looks like a secret, which a saved conversation stores as `<redacted>`, and the
 images tools returned stay. A plan made in a turn they take back goes with it.
+After `/rewind` to a message from before `/compact`, the conversation is
+rebuilt from the saved one, where such text reads `<redacted>`.
 
 ## While Risso works
 
