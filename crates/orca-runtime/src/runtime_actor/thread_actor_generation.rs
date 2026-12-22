@@ -451,7 +451,9 @@ fn surface_task_transcript_item(
     let item = match item {
         crate::agent_continuation::ChildTranscriptItem::User { content } => {
             surface::TaskTranscriptItem::User {
-                content: surface_persisted_display_text(&content),
+                content: surface_persisted_display_text(&orca_core::external_content::unmark(
+                    &content,
+                )),
             }
         }
         crate::agent_continuation::ChildTranscriptItem::Assistant { content } => {
@@ -7107,5 +7109,29 @@ mod task_transcript_query_tests {
             panic!("a tool result stays a tool result");
         };
         assert_eq!(content.as_str(), "results");
+    }
+
+    /// A message in a child's transcript that holds an MCP resource it was
+    /// given marked shows the resource's text without the marker lines.
+    #[test]
+    fn a_child_transcript_shows_a_message_without_its_marker_lines() {
+        let source = orca_core::external_content::ExternalSource::new(
+            "read_mcp_resource",
+            Some("memo://notes from MCP server docs"),
+        );
+        let marked = format!(
+            "check @memo\n\n{}",
+            orca_core::external_content::mark(&source, "Memo.")
+        );
+        let item =
+            surface_task_transcript_item(crate::agent_continuation::ChildTranscriptItem::User {
+                content: marked,
+            })
+            .expect("transcript item");
+
+        let surface::TaskTranscriptItem::User { content } = item else {
+            panic!("a message stays a message");
+        };
+        assert_eq!(content.as_str(), "check @memo\n\nMemo.");
     }
 }

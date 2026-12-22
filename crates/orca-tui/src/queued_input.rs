@@ -160,9 +160,11 @@ impl QueuedSubmissionState {
             .items
             .iter()
             .find(|item| item.client_user_message_id.turn_id().as_str() == turn_id)?;
+        // People see marked text without the marker lines.
+        let unmark = |text: &str| orca_core::external_content::unmark(text).into_owned();
         Some(match self.composers_by_id.get(&item.id) {
-            Some(composer) => (composer.visible_text.clone(), composer.images.clone()),
-            None => (item.input.text.clone(), Vec::new()),
+            Some(composer) => (unmark(&composer.visible_text), composer.images.clone()),
+            None => (unmark(&item.input.text), Vec::new()),
         })
     }
 
@@ -416,7 +418,9 @@ impl QueuedPreviewSnapshot {
 }
 
 fn runtime_queue_preview_text(input: &orca_runtime::prompt_queue::PromptQueueInput) -> String {
-    let mut text = input.text.trim().to_string();
+    let mut text = orca_core::external_content::unmark(&input.text)
+        .trim()
+        .to_string();
     for number in 1..=input.images.len() {
         if !text.is_empty() {
             text.push(' ');
@@ -1162,6 +1166,39 @@ mod tests {
         assert_eq!(snapshot.first, "first");
         assert_eq!(snapshot.second.as_deref(), Some("second"));
         assert_eq!(snapshot.latest, None);
+    }
+
+    /// A queued message that holds marked text, as one queued before the
+    /// queue kept the composer's own text does, shows without the marker
+    /// lines in the strip and as the row of its turn.
+    #[test]
+    fn a_queued_message_shows_without_its_marker_lines() {
+        let source = orca_core::external_content::ExternalSource::new(
+            "read_mcp_resource",
+            Some("memo://notes from MCP server docs"),
+        );
+        let marked = format!(
+            "check @memo\n\n{}",
+            orca_core::external_content::mark(&source, "Memo.")
+        );
+        let snapshot = crate::test_support::runtime_queue_running_the_first(&[&marked, &marked]);
+        let sent = snapshot.items[0]
+            .client_user_message_id
+            .turn_id()
+            .as_str()
+            .to_string();
+        let preview = QueuedPreviewSnapshot::from_projection(&snapshot).expect("preview");
+        assert_eq!(preview.first, "check @memo Memo.");
+
+        let mut queue = QueuedSubmissionState::default();
+        queue.replace_runtime_projection(snapshot, None);
+        assert_eq!(
+            queue
+                .message_for_turn(&sent)
+                .map(|(text, _)| text)
+                .as_deref(),
+            Some("check @memo\n\nMemo.")
+        );
     }
 
     /// A queued message that has been sent is the turn under way, which the

@@ -847,7 +847,9 @@ impl AppState {
                 // The reply streamed so far stays above the follow-up; what the
                 // model writes after reading it lands below.
                 self.finish_assistant_stream();
-                self.push_message(ChatMessage::User(prompt));
+                self.push_message(ChatMessage::User(
+                    orca_core::external_content::unmark(&prompt).into_owned(),
+                ));
                 self.scroll_to_bottom();
             }
             TuiEvent::PromptQueueControlUpdated {
