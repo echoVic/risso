@@ -2353,7 +2353,9 @@ wins and every later resolution patch is illegal except exact rematerialization.
 `Removed` requires an existing id and records a
 closed mutation reason. Backtrack and compaction emit one ordered `Removed`
 patch per removed identity in the same coordinator batch; they do not assign a
-replacement item vector directly.
+replacement item vector directly. A Backtrack that removes more identities
+than `SURFACE_COMMIT_BATCH_EVENT_LIMIT` emits them in consecutive batches of
+its one generation, in item order.
 
 Pending presentation is derived by runtime and is part of every generation
 input-creation batch: initial Admitted or later Goal GenerationReserved.
@@ -5832,6 +5834,18 @@ state, emit generation-scoped Item/Context facts, and commit one Terminal. This
 preserves the approved Item scope rule without using a stale historical
 generation. Restored composer input is read from the typed post-terminal
 snapshot; there is no client-created second terminal.
+
+A conversation rewind or Esc that the thread store saves (a `session.rewind`
+truncate record) is followed by a removal-only `Backtrack` operation with
+target `MostRecent`. The rewind record is the conversation change, so this
+operation starts after it: it runs no tools, changes no context, emits only
+`Removed { reason: Backtracked }` for the items of the turns the saved
+rewinds removed, and commits one Terminal. Items are joined to turns by the
+turn id saved with each user message; a turn no saved message names keeps
+its items. Opening a recorded conversation runs the same removal for rewinds
+saved without it (an older version, or a stop between the record and the
+operation); a conversation with nothing to remove commits nothing. A
+summarize record removes no item.
 
 ## Thread Command Contract Matrix
 

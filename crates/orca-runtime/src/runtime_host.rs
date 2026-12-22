@@ -12175,6 +12175,18 @@ fn bootstrap_recorded_surface(
     reconcile_legacy_terminal_main_session_tasks_on_start(thread, &mut coordinator)?;
     recover_background_approval_routes_on_start(&mut coordinator)?;
     reconcile_goal_surface_outbox_on_start(thread, &mut coordinator)?;
+    // A crash between a rewind's record and its surface batch, or a file an
+    // older version rewound, still shows what the rewind removed. Opening the
+    // conversation does not depend on it: the rows stay if this fails.
+    if bootstrap_state.holds_rewind
+        && let Err(error) = crate::rewind_view::cut_rewound_items(
+            &mut coordinator,
+            &materialized_path,
+            &host_incarnation,
+        )
+    {
+        tracing::warn!(%error, "a reopened conversation keeps rewound messages in view");
+    }
     reconcile_main_session_task_mirrors_on_start(thread, coordinator.state().snapshot());
     hydrate_session_pinned_context_from_surface(
         thread,
@@ -20935,6 +20947,31 @@ impl ThreadActor {
         }
     }
 
+    /// Takes what a rewind or Esc removed out of the surface's view, before
+    /// the reply lets a client read the surface again: the items of the turns
+    /// the saved rewinds removed (see `crate::rewind_view`). A conversation
+    /// saved nowhere has no surface to cut.
+    fn cut_rewound_surface_items(&mut self) {
+        let Some(path) = self
+            .state
+            .as_ref()
+            .and_then(|state| state.thread.session().surface_commit_path())
+        else {
+            return;
+        };
+        let Some(resident) = self.resident_surface.0.as_mut() else {
+            return;
+        };
+        let host_incarnation = resident.hub.authority().host_incarnation().clone();
+        if let Err(error) = crate::rewind_view::cut_rewound_items(
+            &mut resident.coordinator,
+            &path,
+            &host_incarnation,
+        ) {
+            tracing::warn!(%error, "a rewind left removed messages in view");
+        }
+    }
+
     /// Publish a stream-only runtime event produced by an idle command.
     ///
     /// Turn events reach clients through the request's `EventObserver`/sink,
@@ -22086,6 +22123,9 @@ impl ThreadActor {
                                 message: error.to_string(),
                             })
                     });
+                if let Ok(Some(_)) = &result {
+                    self.cut_rewound_surface_items();
+                }
                 let _ = reply.send(result);
             }
             ThreadCommand::ListRewindCheckpoints { reply } => {
@@ -22149,6 +22189,7 @@ impl ThreadActor {
                     None
                 };
                 if let Some(event) = event {
+                    self.cut_rewound_surface_items();
                     self.publish_idle_stream_event(event);
                 }
                 let _ = reply.send(result);

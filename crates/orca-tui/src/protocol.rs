@@ -672,6 +672,13 @@ pub enum TuiEvent {
         messages: Vec<ChatMessage>,
         plan: Option<(Option<String>, Vec<PlanItem>)>,
     },
+    /// The conversation a rewind or Esc kept, read again from the surface
+    /// after the runtime removed the turns it cut.
+    ConversationRewound {
+        agent_lines: crate::subagent_lines::AnnouncedAgentLines,
+        messages: Vec<ChatMessage>,
+        plan: Option<(Option<String>, Vec<PlanItem>)>,
+    },
     /// Authoritative ACP replica replacement; preserves live interaction state.
     AcpTranscriptSynced {
         messages: Vec<ChatMessage>,
@@ -863,6 +870,9 @@ pub enum TuiEvent {
     GoalStatus(Option<orca_core::goal_types::ThreadGoal>),
     Backtracked {
         prompt: String,
+        /// The conversation has no surface to read again, as with history
+        /// off: its only view is cut where the person's last message began.
+        cut_in_view: bool,
     },
     NothingToBacktrack,
     /// The rewindable checkpoints of the conversation in view, listed when

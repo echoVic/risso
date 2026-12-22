@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 
 use orca_core::task_types::{BackgroundTaskSummary, TaskStatus, TaskType};
 use orca_runtime::surface::{
-    SequenceNumber, SurfaceItem, SurfaceSnapshot, SurfaceSubagent, SurfaceSubagentOwner,
-    SurfaceTask, SurfaceTaskType,
+    OperationKind, SequenceNumber, SurfaceItem, SurfaceSnapshot, SurfaceSubagent,
+    SurfaceSubagentOwner, SurfaceTask, SurfaceTaskType,
 };
 
 pub(crate) fn delegating_line(batch_size: usize) -> String {
@@ -196,6 +196,12 @@ pub(crate) fn positioned_lines(
                 .or_insert(start);
         }
     }
+    // A rewind or Esc removes the items of the turns it cut in a backtrack
+    // operation that follows them; an agent its turns started goes with them.
+    let last_backtrack = snapshot
+        .operation_history
+        .iter()
+        .rposition(|operation| matches!(operation.intent.kind, OperationKind::Backtrack { .. }));
     let mut rows = Vec::new();
     let mut batches = HashMap::new();
     for (task, summary) in tasks {
@@ -211,6 +217,13 @@ pub(crate) fn positioned_lines(
                 )
                 .chain(op.agent_loop_turns.iter().map(|turn| &turn.turn_id))
         });
+        let rewound = operation
+            .is_some_and(|(index, _)| last_backtrack.is_some_and(|backtrack| *index < backtrack))
+            && turns.clone().next().is_some()
+            && turns.clone().all(|turn| !last_item.contains_key(turn));
+        if rewound {
+            continue;
+        }
         let owning_end = turns
             .clone()
             .filter_map(|turn| last_item.get(turn))
