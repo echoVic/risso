@@ -53,7 +53,10 @@ also shows discovered skills in mention search.
 
 Only text you type invokes a skill. A `$id` inside a file, MCP resource, skill
 or plugin you attach with `@`, or inside text Risso marks as read from outside
-the workspace, does not.
+the workspace, does not. Nor does one in the text an MCP prompt sends, the
+arguments you gave the prompt included, or in a file an ACP client embeds in a
+prompt. A recurring task's notes invoke no skill and do not keep its prompt
+from invoking one.
 
 There is no public command for loading or unloading a skill. Add, edit, or
 remove its SKILL.md file, then start the task that mentions it.

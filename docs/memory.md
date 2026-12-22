@@ -94,7 +94,8 @@ the reports delivered into it. A turn Risso starts on its own keeps what the
 turn before it read and adds its own: an alarm or a wake for finished agents,
 a goal's next step, a turn a delegated agent is given, the turn the terminal
 UI starts for a finished background workflow, and the turn an answer resumes
-after a restart. After a restart, Risso reads this again from the
+after a restart. A summary `/rewind` makes of part of the conversation keeps
+what the turn before it read. After a restart, Risso reads this again from the
 marked text in the conversation since the last turn a person started, so a
 turn that goes on after a restart still asks; text that a summary replaced
 before the restart is not counted again. Each user message is saved with
