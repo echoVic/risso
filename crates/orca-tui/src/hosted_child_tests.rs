@@ -6101,3 +6101,55 @@ fn running_agent_can_use_the_slash_menu_and_stop_from_it() {
     drop(visit);
     held.parent.shutdown();
 }
+
+/// A prompt that attached an MCP resource shows the resource's text after a
+/// resume, from the surface or from the saved history, without the lines
+/// that mark it as read from outside; the saved session keeps them for the
+/// model.
+#[test]
+fn a_resumed_prompt_shows_an_attached_resource_without_its_marker_lines() {
+    use crate::transcript_state::ChatMessage;
+    use orca_core::conversation::Message;
+    use orca_core::external_content::{ExternalSource, mark};
+
+    let main = ChildThread::start();
+    let source = ExternalSource::new(
+        "read_mcp_resource",
+        Some("memo://one from MCP server notes"),
+    );
+    let resource = |text: &str| {
+        format!(
+            "summarize @memo\n\n<mcp_resource server=\"notes\" uri=\"memo://one\">\n{text}\n</mcp_resource>"
+        )
+    };
+    let sent = resource(&mark(&source, "Memo text."));
+    let shown = resource("Memo text.");
+    let (sender, _events) = crossbeam_channel::unbounded();
+    run_child_turn(&main.thread, main.config.clone(), &sent, &sender);
+    let resumed = resume_parent(main);
+
+    let snapshot = super::read_parent_snapshot(&resumed.thread).unwrap();
+    let from_surface = crate::surface_projection::history_messages_from_surface_snapshot(&snapshot);
+    let saved =
+        orca_runtime::thread_store::load_session(resumed.thread.session_id().unwrap()).unwrap();
+    let from_saved =
+        crate::hosted_session::HistoryReplay::default().convert_all(saved.messages.clone());
+    for messages in [&from_surface, &from_saved] {
+        let users = messages
+            .iter()
+            .filter_map(|message| match message {
+                ChatMessage::User(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(users, [shown.as_str()], "{messages:?}");
+    }
+    assert!(
+        saved.messages.iter().any(|message| matches!(
+            message,
+            Message::User { content, .. } if *content == sent
+        )),
+        "the saved session keeps the marked prompt"
+    );
+    resumed.shutdown();
+}

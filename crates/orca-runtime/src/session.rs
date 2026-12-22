@@ -1111,8 +1111,12 @@ impl InteractiveSession {
         self.complete_with_error_durable(status, error)
     }
 
+    /// Takes back the last prompt and returns it as it was typed, for the
+    /// composer: what an `@` mention attached, marked or not, stays out.
     pub fn backtrack_last_user(&mut self) -> Option<String> {
-        self.conversation.backtrack_last_user()
+        self.conversation
+            .backtrack_last_user()
+            .map(|prompt| crate::mentions::typed_text(&prompt).to_owned())
     }
 
     pub fn set_model(&mut self, model: Option<&str>) {

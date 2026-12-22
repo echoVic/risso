@@ -1515,7 +1515,9 @@ pub(crate) fn apply_rewind(
     report.rewind_id = (!dry_run).then_some(rewind_id_value);
     Ok(RewindOutcome {
         report,
-        prompt,
+        // The composer gets the prompt as it was typed: what an `@` mention
+        // attached, marked or not, stays out.
+        prompt: prompt.map(|prompt| crate::mentions::typed_text(&prompt).to_owned()),
         user_ordinal,
     })
 }

@@ -13325,8 +13325,12 @@ fn surface_input_for_persisted_presentation(
     }
 }
 
+/// What people see of a prompt: the text the model read, without the lines
+/// that mark text as read from outside.
 fn surface_input_presentation_text(input: &surface::SurfaceInput) -> surface::DisplayText {
-    surface_persisted_display_text(input.canonical_text.as_str())
+    surface_persisted_display_text(&orca_core::external_content::unmark(
+        input.canonical_text.as_str(),
+    ))
 }
 
 pub(crate) fn surface_persisted_display_text(text: &str) -> surface::DisplayText {
