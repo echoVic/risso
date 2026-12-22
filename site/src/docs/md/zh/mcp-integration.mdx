@@ -267,7 +267,7 @@ Risso 第一次见到某个 MCP 工具时，会记下它的定义：名称、描
 Denied: the definition of mcp__docs__search changed since it was approved. Ask the person to review it in /mcp.
 ~~~
 
-这个文件读不了时，Risso 会在 MCP 警告里提示一次，不检查任何工具的变化，也不改动这个文件。文件不是有效的 JSON 时，提示里会给出出错的行和列。如果文件能读但写不了，比如 Risso 主目录是只读的，Risso 仍会标出已变化的工具，只是第一次见到的工具不会记录，并提示一次。服务器不再提供的工具，记录会保留。`risso mcp list` 和 `risso mcp get` 不连接服务器，所以什么也不检查。
+这个文件读不了时，Risso 会在 MCP 警告里提示一次，不检查任何工具的变化，也不改动这个文件。文件不是有效的 JSON 时，提示里会给出出错的行和列。如果文件能读但写不了，比如 Risso 主目录是只读的，Risso 仍会标出已变化的工具，只是第一次见到的工具不会记录，并提示一次。这时你确认的定义在本次会话结束前都受信任，Risso 会提示一次它没有保存。服务器不再提供的工具，记录会保留。`risso mcp list` 和 `risso mcp get` 不连接服务器，所以什么也不检查。
 
 ## 安全操作
 

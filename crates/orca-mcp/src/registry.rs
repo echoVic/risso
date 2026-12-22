@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
 };
@@ -186,6 +186,10 @@ struct McpRegistryInner {
     /// The kinds of problem with the definitions store already reported in
     /// `errors`: each kind is reported once.
     definitions_store_reported: BTreeSet<DefinitionsStoreProblem>,
+    /// Definitions the person confirmed that the store could not take, by
+    /// server and tool name, with their digest: they are trusted for as long
+    /// as the registry lives, a reconnect included.
+    unsaved_confirmations: HashMap<(String, String), String>,
     /// Whether the registry was closed ([`McpRegistry::close`]): its servers
     /// are stopped for good, and no connection is put in place any more.
     closed: bool,
@@ -200,6 +204,9 @@ enum DefinitionsStoreProblem {
     Unrecorded,
     /// It could not be read: no tool is checked, and every one is trusted.
     Unchecked,
+    /// It could not take a confirmation: the definition is trusted only
+    /// while the registry lives.
+    Unsaved,
 }
 
 pub type McpLoadedTools = BTreeMap<String, BTreeSet<String>>;
@@ -550,18 +557,45 @@ impl McpRegistryInner {
             }
         };
         let mut marked = false;
+        let server = &mut self.servers[index];
         for name in names {
-            if let Some(definition) = self.servers[index].definitions.get_mut(&name) {
+            if let Some(definition) = server.definitions.get_mut(&name) {
+                let confirmed_here = self
+                    .unsaved_confirmations
+                    .get(&(server.name.clone(), name.clone()))
+                    .is_some_and(|digest| *digest == definition.fingerprint.digest);
                 definition.state = match changes.remove(&name) {
-                    Some(change) => {
+                    Some(change) if !confirmed_here => {
                         marked = true;
                         McpToolDefinitionState::Changed(change)
                     }
-                    None => McpToolDefinitionState::Trusted,
+                    _ => McpToolDefinitionState::Trusted,
                 };
             }
         }
         marked
+    }
+
+    /// Records the current definition of the tool named `schema_name` as
+    /// the one the person trusts, and marks it so. When the store cannot
+    /// take it, it is trusted while the registry lives, and that is
+    /// reported once.
+    fn trust_definition(&mut self, schema_name: &str) -> Result<(), String> {
+        let (path, server, tool, definition) = self.definition_mut(schema_name)?;
+        let saved =
+            confirm_mcp_tool_definition(&path, &server, &tool, &definition.fingerprint, &today());
+        definition.state = McpToolDefinitionState::Trusted;
+        let digest = definition.fingerprint.digest.clone();
+        if let Err(error) = saved {
+            self.unsaved_confirmations.insert((server, tool), digest);
+            self.report_definitions_store(
+                DefinitionsStoreProblem::Unsaved,
+                format!(
+                    "Confirmed MCP tool definitions are not saved and hold only for this session: {error}"
+                ),
+            );
+        }
+        Ok(())
     }
 
     /// Reports a problem with the definitions store among the registry's
@@ -688,20 +722,6 @@ thread_local! {
 fn note_definitions_store_read() {
     #[cfg(test)]
     DEFINITIONS_STORE_READS.with(|reads| reads.set(reads.get() + 1));
-}
-
-/// Records `definition`, of `server`'s tool `tool`, in the store at `path`
-/// as the one the person trusts, and marks it so.
-fn trust_definition(
-    path: &Path,
-    server: &str,
-    tool: &str,
-    definition: &mut McpToolDefinition,
-) -> Result<(), String> {
-    confirm_mcp_tool_definition(path, server, tool, &definition.fingerprint, &today())
-        .map_err(|error| error.to_string())?;
-    definition.state = McpToolDefinitionState::Trusted;
-    Ok(())
 }
 
 /// A prompt as its server expanded it (`prompts/get`): the text and the
@@ -2099,11 +2119,11 @@ impl McpRegistry {
     /// [`Self::confirm_shown_definition`].
     pub fn confirm_definition(&self, schema_name: &str) -> Result<(), String> {
         let mut inner = self.write();
-        let (path, server, tool, definition) = inner.definition_mut(schema_name)?;
+        let (_, _, _, definition) = inner.definition_mut(schema_name)?;
         if !matches!(definition.state, McpToolDefinitionState::Changed(_)) {
             return Err(format!("MCP tool '{schema_name}' has no change to confirm"));
         }
-        trust_definition(&path, &server, &tool, definition)?;
+        inner.trust_definition(schema_name)?;
         drop(inner);
         self.notify_subscribers();
         Ok(())
@@ -2121,14 +2141,14 @@ impl McpRegistry {
         shown_digest: &str,
     ) -> Result<McpDefinitionConfirmation, String> {
         let mut inner = self.write();
-        let (path, server, tool, definition) = inner.definition_mut(schema_name)?;
+        let (_, _, _, definition) = inner.definition_mut(schema_name)?;
         if definition.fingerprint.digest != shown_digest {
             return Ok(McpDefinitionConfirmation::ChangedAgain);
         }
         if matches!(definition.state, McpToolDefinitionState::Trusted) {
             return Ok(McpDefinitionConfirmation::Confirmed);
         }
-        trust_definition(&path, &server, &tool, definition)?;
+        inner.trust_definition(schema_name)?;
         drop(inner);
         self.notify_subscribers();
         Ok(McpDefinitionConfirmation::Confirmed)

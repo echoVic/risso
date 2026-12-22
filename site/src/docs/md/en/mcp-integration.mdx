@@ -394,7 +394,8 @@ no tool for changes, and leaves the file as it is. A file that is not valid
 JSON is reported with the line and column where it breaks. If the file can be
 read but not written, for example because the Risso home is read-only, Risso
 still marks changed tools. Only the tools it sees for the first time go
-unrecorded, and it says so once. A tool that a server stops offering keeps its
+unrecorded, and it says so once. A definition you confirm there is trusted
+until the session ends, and Risso says once that it was not saved. A tool that a server stops offering keeps its
 entry. `risso mcp list` and `risso mcp get` do not connect to servers, so they
 check nothing.
 

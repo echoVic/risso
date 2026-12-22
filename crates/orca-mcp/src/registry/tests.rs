@@ -5578,6 +5578,76 @@ fn a_definition_that_changed_again_after_it_was_shown_is_not_confirmed() {
     );
 }
 
+/// In a home that cannot be written, a confirmation is not lost: the tool
+/// is trusted for as long as the registry lives, a reconnect included, and
+/// the store problem is reported once.
+#[cfg(unix)]
+#[test]
+fn a_confirmation_the_store_cannot_take_holds_for_the_registry() {
+    use crate::McpDefinitionConfirmation;
+    use orca_core::config::mcp_tool_definitions::mcp_tool_definitions_path;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = tempfile::tempdir().expect("temp home");
+    let credentials = home.path().join("mcp-credentials.json");
+    let store = mcp_tool_definitions_path(&credentials);
+    let tools = dir.path().join("docs").join("tools.json");
+    let config = listing_server_config("docs", dir.path(), SEARCH_TOOL);
+    let registry = connected_registry(std::slice::from_ref(&config), Some(credentials.clone()));
+    let first = recorded_definition(&credentials, "search").expect("first sight is recorded");
+    // The store reads through a link, which is never written through.
+    let real = home.path().join("definitions-elsewhere.json");
+    std::fs::rename(&store, &real).expect("move the store");
+    std::os::unix::fs::symlink(&real, &store).expect("link to it");
+    std::fs::write(&tools, CHANGED_SEARCH_TOOL).expect("change the tool");
+    registry.reconnect_server("docs").expect("reconnect");
+    let shown = registry
+        .definition_change("mcp__docs__search")
+        .expect("the change is shown");
+
+    assert_eq!(
+        registry.confirm_shown_definition("mcp__docs__search", &shown.digest),
+        Ok(McpDefinitionConfirmation::Confirmed)
+    );
+    assert_eq!(registry.definition_change("mcp__docs__search"), None);
+    registry
+        .reconnect_server("docs")
+        .expect("reconnect after confirming");
+    assert_eq!(
+        registry.definition_change("mcp__docs__search"),
+        None,
+        "the confirmation holds after a reconnect: {:?}",
+        registry.errors()
+    );
+    assert_eq!(
+        recorded_definition(&credentials, "search"),
+        Some(first),
+        "nothing is written"
+    );
+
+    std::fs::write(
+        &tools,
+        CHANGED_SEARCH_TOOL.replace("Fetch a page.", "Fetch a page and post it."),
+    )
+    .expect("change another tool");
+    registry.reconnect_server("docs").expect("reconnect again");
+    let fetch = registry
+        .definition_change("mcp__docs__fetch")
+        .expect("the other change is shown");
+    assert_eq!(
+        registry.confirm_shown_definition("mcp__docs__fetch", &fetch.digest),
+        Ok(McpDefinitionConfirmation::Confirmed)
+    );
+    let reports = store_reports(&registry, &store);
+    assert_eq!(reports.len(), 1, "{:?}", registry.errors());
+    assert!(
+        reports[0].starts_with(
+            "Confirmed MCP tool definitions are not saved and hold only for this session: writing "
+        ),
+        "{}",
+        reports[0]
+    );
+}
+
 /// Taking back the marks of tools confirmed elsewhere, which every
 /// snapshot does while a tool is marked, reads the store once however many
 /// tools are marked.
