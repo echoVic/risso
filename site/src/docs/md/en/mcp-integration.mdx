@@ -377,6 +377,10 @@ question too, the call is denied with the text below and the run goes on.
 A tool that was still trusted when you were asked is checked again after you
 approve. If it changed while you were asked, the call does not run yet: Risso
 shows the change and asks once more, in the same way.
+A local server that stopped is started again when the next call is sent. If it
+then offers the tool changed, the call is not sent: it fails with `MCP server
+'docs' changed its tools. Review its current tools and submit the tool call
+again.`, and the next call asks.
 A background session's waiting call shows what changed at the top of its card,
 above the call's arguments. Approving it confirms the definition it showed, and
 the call goes on without asking a second time. A card that does not say what

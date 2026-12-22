@@ -733,6 +733,16 @@ impl McpRegistryInner {
         Ok((path, server_name, tool.name, definition))
     }
 
+    /// The digest of the definition the registry holds for `server`'s tool
+    /// `tool`.
+    fn definition_digest(&self, server: &str, tool: &str) -> Option<String> {
+        self.servers
+            .iter()
+            .find(|entry| entry.name == server)
+            .and_then(|entry| entry.definitions.get(tool))
+            .map(|definition| definition.fingerprint.digest.clone())
+    }
+
     fn has_changed_definitions(&self) -> bool {
         self.servers.iter().any(|server| {
             server
@@ -1038,6 +1048,7 @@ fn connect_server_with_transport(
         capabilities,
         instructions: Mutex::new(instructions_from_initialize_result(&initialize_result)),
         reconnected_tools: Mutex::default(),
+        restart_tools_page: Mutex::default(),
         reconnect_failure: Mutex::default(),
         stop,
         transport: Mutex::new(transport),
@@ -1091,6 +1102,16 @@ pub(crate) struct McpToolListing {
 }
 
 impl McpToolListing {
+    /// Whether the listing holds the tool `name` with the definition whose
+    /// digest is `digest`.
+    pub(crate) fn lists_definition(&self, name: &str, digest: Option<&str>) -> bool {
+        digest.is_some_and(|digest| {
+            self.tools
+                .iter()
+                .any(|(tool, fingerprint)| tool.name == name && fingerprint.digest == digest)
+        })
+    }
+
     pub(crate) fn unavailable(server: &str, error: String) -> Self {
         Self {
             session_generation: None,
@@ -1125,6 +1146,23 @@ pub(crate) fn list_transport_tools(
     }
     listing.session_generation = page_generation.filter(|generation| *generation != 0);
     Ok(listing)
+}
+
+/// The tools a stdio server started again lists: `first_page`, the first
+/// page of its `tools/list` answer, then any later pages, asked of
+/// `transport`.
+pub(crate) fn list_restarted_tools(
+    config: &McpServerConfig,
+    server: &str,
+    transport: &dyn McpTransport,
+    first_page: Value,
+    should_cancel: &dyn Fn() -> bool,
+) -> Result<McpToolListing, String> {
+    let mut first_page = Some(first_page);
+    list_server_tools(config, server, |cursor| match (cursor, first_page.take()) {
+        (None, Some(page)) => Ok(page),
+        (cursor, _) => transport.list_tools_or_cancel(cursor, should_cancel),
+    })
 }
 
 fn list_server_tools(
@@ -1776,6 +1814,7 @@ impl McpRegistry {
                     capabilities: McpServerCapabilities::resource_capable_for_test(),
                     instructions: Mutex::default(),
                     reconnected_tools: Mutex::default(),
+                    restart_tools_page: Mutex::default(),
                     reconnect_failure: Mutex::default(),
                     stop: Arc::default(),
                     transport: Mutex::new(Arc::new(StaticResourceTransport {
@@ -1813,6 +1852,7 @@ impl McpRegistry {
                         capabilities: McpServerCapabilities::resource_capable_for_test(),
                         instructions: Mutex::default(),
                         reconnected_tools: Mutex::default(),
+                        restart_tools_page: Mutex::default(),
                         reconnect_failure: Mutex::default(),
                         stop: Arc::default(),
                         transport: Mutex::new(Arc::from(transport)),
@@ -2690,6 +2730,7 @@ impl McpRegistry {
                     capabilities: McpServerCapabilities::resource_capable_for_test(),
                     instructions: Mutex::default(),
                     reconnected_tools: Mutex::default(),
+                    restart_tools_page: Mutex::default(),
                     reconnect_failure: Mutex::default(),
                     stop: Arc::default(),
                     transport: Mutex::new(Arc::new(StaticResourceListingTransport {
@@ -2719,6 +2760,7 @@ impl McpRegistry {
                     capabilities: McpServerCapabilities::resource_capable_for_test(),
                     instructions: Mutex::default(),
                     reconnected_tools: Mutex::default(),
+                    restart_tools_page: Mutex::default(),
                     reconnect_failure: Mutex::default(),
                     stop: Arc::default(),
                     transport: Mutex::new(Arc::new(StaticResourceListingTransport {
@@ -2816,6 +2858,7 @@ impl McpRegistry {
                     capabilities: McpServerCapabilities::resource_capable_for_test(),
                     instructions: Mutex::default(),
                     reconnected_tools: Mutex::default(),
+                    restart_tools_page: Mutex::default(),
                     reconnect_failure: Mutex::default(),
                     stop: Arc::default(),
                     transport: Mutex::new(Arc::new(StaticResourceTemplateListingTransport {
@@ -2845,6 +2888,7 @@ impl McpRegistry {
                     capabilities: McpServerCapabilities::resource_capable_for_test(),
                     instructions: Mutex::default(),
                     reconnected_tools: Mutex::default(),
+                    restart_tools_page: Mutex::default(),
                     reconnect_failure: Mutex::default(),
                     stop: Arc::default(),
                     transport: Mutex::new(Arc::new(StaticResourceTemplateListingTransport {
@@ -2876,7 +2920,18 @@ impl McpRegistry {
         let client = self
             .client(&tool_ref.server)
             .ok_or_else(|| format!("MCP server '{}' is not connected", tool_ref.server))?;
-        let result = client.call_tool(tool_ref, arguments, elicitation_handler, should_cancel);
+        // The definition the call was allowed for: the one the registry
+        // holds, as the gate read it.
+        let gated = self
+            .read()
+            .definition_digest(&tool_ref.server, &tool_ref.tool);
+        let result = client.call_tool(
+            tool_ref,
+            gated.as_deref(),
+            arguments,
+            elicitation_handler,
+            should_cancel,
+        );
         self.note_answer(&tool_ref.server, &client, &result);
         let result = result.map_err(model_auth_error);
         let result: CallToolResult = serde_json::from_value(result?)

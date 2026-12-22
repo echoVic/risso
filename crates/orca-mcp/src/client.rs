@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use crate::connection_stop::McpConnectionStop;
 use crate::legacy_sse::MCP_SSE_EVENT_STREAM_CLOSED;
-use crate::registry::{McpToolListing, list_transport_tools};
+use crate::registry::{McpToolListing, list_restarted_tools, list_transport_tools};
 use crate::transport::{self, McpElicitationHandler, McpTransport};
 use orca_core::mcp_types::{McpServerConfig, McpToolLoading, McpToolRef, McpTransportKind};
 
@@ -24,6 +24,9 @@ pub(crate) struct McpClient {
     pub(crate) capabilities: McpServerCapabilities,
     pub(crate) instructions: Mutex<Option<String>>,
     pub(crate) reconnected_tools: Mutex<Option<McpToolListing>>,
+    /// The first page of the tools a stdio server lists when it is started
+    /// again, which the request it was started for checks its tool against.
+    pub(crate) restart_tools_page: Mutex<Option<Value>>,
     /// Stops its server, through whichever transport it has.
     pub(crate) stop: Arc<McpConnectionStop>,
     /// Why a reconnect of a stdio server failed, unless one has connected
@@ -131,6 +134,8 @@ struct ReconnectedServer {
     transport: Arc<dyn McpTransport>,
     instructions: Option<String>,
     tools: Option<McpToolListing>,
+    /// The first page of the tools listed, when they are not in `tools`.
+    tools_page: Option<Value>,
 }
 
 impl McpClient {
@@ -151,29 +156,80 @@ impl McpClient {
     /// Calls the tool `name`. A failed call is never sent again, but a
     /// failure that stopped the server connects it again first, as
     /// [`Self::request`] does, so that the next call can go through.
+    ///
+    /// `gated` is the digest of the tool's definition the call was allowed
+    /// for. A stdio server started again on the way lists its tools first,
+    /// for the registry to take in place of its own, and the call is not
+    /// sent when the tool is not listed with that definition.
     pub(crate) fn call_tool(
         &self,
         tool: &McpToolRef,
+        gated: Option<&str>,
         arguments: Value,
         elicitation_handler: Option<&dyn McpElicitationHandler>,
         should_cancel: Option<&dyn Fn() -> bool>,
     ) -> Result<Value, String> {
-        self.request_or_cancel(
-            should_cancel.unwrap_or(&|| false),
-            |transport| {
-                let generation = transport.session_generation();
-                if generation != 0 && tool.session_generation != Some(generation) {
-                    return Err(format!("MCP server '{}' changed its tools. Review its current tools and submit the tool call again.", self.server_name));
-                }
-                transport.call_tool_with_elicitation_handler_or_cancel(
-                    &tool.tool,
-                    arguments,
-                    elicitation_handler,
-                    should_cancel.unwrap_or(&|| false),
-                )
-            },
-        )
+        let cancel = should_cancel.unwrap_or(&|| false);
+        let changed_tools = || {
+            format!(
+                "MCP server '{}' changed its tools. Review its current tools and submit the tool call again.",
+                self.server_name
+            )
+        };
+        self.request_after_restart_or_cancel(cancel, |transport, restarted| {
+            let generation = transport.session_generation();
+            if generation != 0 && tool.session_generation != Some(generation) {
+                return Err(changed_tools());
+            }
+            if restarted && !self.restart_lists_definition(transport, &tool.tool, gated, cancel)? {
+                return Err(changed_tools());
+            }
+            transport.call_tool_with_elicitation_handler_or_cancel(
+                &tool.tool,
+                arguments,
+                elicitation_handler,
+                should_cancel.unwrap_or(&|| false),
+            )
+        })
         .map_err(|error| error.to_string())
+    }
+
+    /// Whether the stdio server just started again lists the tool `name`
+    /// with the definition whose digest is `gated`. Its tools are left for
+    /// the registry to take in place of its own, so that a changed one is
+    /// checked before it is called.
+    fn restart_lists_definition(
+        &self,
+        transport: &dyn McpTransport,
+        name: &str,
+        gated: Option<&str>,
+        should_cancel: &dyn Fn() -> bool,
+    ) -> Result<bool, String> {
+        let page = self
+            .restart_tools_page
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let listed = match page {
+            Some(page) => Some(list_restarted_tools(
+                &self.config,
+                &self.server_name,
+                transport,
+                page,
+                should_cancel,
+            )?),
+            None => None,
+        };
+        let mut reconnected = self
+            .reconnected_tools
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if listed.is_some() {
+            *reconnected = listed;
+        }
+        Ok(reconnected
+            .as_ref()
+            .is_some_and(|listing| listing.lists_definition(name, gated)))
     }
 
     pub(crate) fn list_resources_or_cancel(
@@ -245,7 +301,17 @@ impl McpClient {
         should_cancel: &dyn Fn() -> bool,
         request: impl FnOnce(&dyn McpTransport) -> Result<Value, String>,
     ) -> Result<Value, McpRequestError> {
-        self.restart_closed_stdio_server(should_cancel)?;
+        self.request_after_restart_or_cancel(should_cancel, |transport, _| request(transport))
+    }
+
+    /// [`Self::request_or_cancel`], telling `request` whether its stdio
+    /// server was started again on the way.
+    fn request_after_restart_or_cancel(
+        &self,
+        should_cancel: &dyn Fn() -> bool,
+        request: impl FnOnce(&dyn McpTransport, bool) -> Result<Value, String>,
+    ) -> Result<Value, McpRequestError> {
+        let restarted = self.restart_closed_stdio_server(should_cancel)?;
         let (result, failed) = {
             let transport = self.lock_transport_or_cancel(should_cancel)?;
             // Checked with the transport held, for a request that waited for
@@ -254,7 +320,7 @@ impl McpClient {
                 return Err(McpRequestError::Cancelled);
             }
             let generation = transport.session_generation();
-            let result = request(transport.as_ref());
+            let result = request(transport.as_ref(), restarted);
             if transport.session_generation() != generation {
                 let tools = list_transport_tools(
                     &self.config,
@@ -316,18 +382,18 @@ impl McpClient {
     /// left it so. A cancel stops the start, or the wait for the transport
     /// before it, and leaves the server to the next request. One that
     /// cannot start leaves why in [`Self::take_reconnect_failure`], and the
-    /// request fails with it.
+    /// request fails with it. Whether this started the server again.
     fn restart_closed_stdio_server(
         &self,
         should_cancel: &dyn Fn() -> bool,
-    ) -> Result<(), McpRequestError> {
+    ) -> Result<bool, McpRequestError> {
         if self.config.transport != McpTransportKind::Stdio {
-            return Ok(());
+            return Ok(false);
         }
         let closed = {
             let transport = self.lock_transport_or_cancel(should_cancel)?;
             if !transport.is_closed() {
-                return Ok(());
+                return Ok(false);
             }
             Arc::clone(&*transport)
         };
@@ -337,7 +403,7 @@ impl McpClient {
         let restarted = self.reconnect(&closed, None, should_cancel);
         self.note_reconnect(&restarted);
         match restarted {
-            Ok(_) => Ok(()),
+            Ok(reconnected) => Ok(reconnected == Reconnected::Replaced),
             Err(ReconnectFailure::Cancelled) => Err(McpRequestError::Cancelled),
             Err(ReconnectFailure::CapReached(error) | ReconnectFailure::Failed(error)) => {
                 Err(McpRequestError::from_message(error))
@@ -439,6 +505,10 @@ impl McpClient {
             .reconnected_tools
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = connected.tools;
+        *self
+            .restart_tools_page
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = connected.tools_page;
     }
 
     pub(crate) fn take_reconnected_tools(&self) -> Option<McpToolListing> {
@@ -492,23 +562,23 @@ impl McpClient {
             )
         })?;
         let initialize_result = transport.initialize_or_cancel(should_cancel)?;
-        let tools = if config.tool_loading == McpToolLoading::OnDemand
+        let (tools, tools_page) = if config.tool_loading == McpToolLoading::OnDemand
             || transport.session_generation() != 0
         {
-            Some(list_transport_tools(
-                config,
-                &self.server_name,
-                transport.as_ref(),
-                should_cancel,
-            )?)
+            let tools =
+                list_transport_tools(config, &self.server_name, transport.as_ref(), should_cancel)?;
+            (Some(tools), None)
         } else {
-            let _ = transport.list_tools_or_cancel(None, should_cancel)?;
-            None
+            (
+                None,
+                Some(transport.list_tools_or_cancel(None, should_cancel)?),
+            )
         };
         Ok(ReconnectedServer {
             transport,
             instructions: instructions_from_initialize_result(&initialize_result),
             tools,
+            tools_page,
         })
     }
 
