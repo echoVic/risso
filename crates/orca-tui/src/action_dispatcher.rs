@@ -857,9 +857,12 @@ fn route_action(
             let _ = std::thread::Builder::new()
                 .name("orca-tui-mcp-accept".to_string())
                 .spawn(move || {
-                    let notice =
+                    let acceptance =
                         crate::mcp_server_actions::accept_tool_definition(servers, &tool, &digest);
-                    let _ = notices.send(TuiEvent::Notice(notice));
+                    if acceptance.accepted {
+                        let _ = notices.send(TuiEvent::McpToolDefinitionAccepted { tool, digest });
+                    }
+                    let _ = notices.send(TuiEvent::Notice(acceptance.notice));
                 });
         }
         UserAction::RunMcpPrompt {

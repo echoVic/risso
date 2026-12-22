@@ -222,6 +222,14 @@ fn reconnect_notice(server: &str, catalog: &McpCatalogView, result: Result<(), S
     }
 }
 
+/// What became of accepting a changed MCP tool's new definition in `/mcp`.
+pub(crate) struct DefinitionAcceptance {
+    /// What the person reads.
+    pub(crate) notice: String,
+    /// The definition `/mcp` showed is trusted now.
+    pub(crate) accepted: bool,
+}
+
 /// Trusts the new definition of `tool`, an MCP tool on `servers` whose
 /// definition changed (`mcp__<server>__<tool>`), if it is still the one
 /// `/mcp` showed (`digest`), and says how that went. The `/mcp` list loses
@@ -231,7 +239,7 @@ pub(crate) fn accept_tool_definition(
     servers: Option<McpServers>,
     tool: &str,
     digest: &str,
-) -> String {
+) -> DefinitionAcceptance {
     let accepted = match servers {
         Some(McpServers::Thread(thread)) => {
             thread.mcp_registry().confirm_shown_definition(tool, digest)
@@ -239,7 +247,8 @@ pub(crate) fn accept_tool_definition(
         Some(McpServers::Prestarted(registry)) => registry.confirm_shown_definition(tool, digest),
         None => Err(MCP_SERVERS_UNAVAILABLE.to_string()),
     };
-    match accepted {
+    let confirmed = matches!(accepted, Ok(orca_mcp::McpDefinitionConfirmation::Confirmed));
+    let notice = match accepted {
         Ok(orca_mcp::McpDefinitionConfirmation::Confirmed) => {
             format!("accepted the new definition of MCP tool {tool}")
         }
@@ -252,6 +261,10 @@ pub(crate) fn accept_tool_definition(
              there is nothing to accept"
         ),
         Err(error) => format!("failed to accept the new definition of MCP tool {tool}: {error}"),
+    };
+    DefinitionAcceptance {
+        notice,
+        accepted: confirmed,
     }
 }
 
@@ -1025,28 +1038,30 @@ mod tests {
             .clone()
             .expect("the change names its definition");
 
-        let notice = accept_tool_definition(
+        let acceptance = accept_tool_definition(
             Some(McpServers::Prestarted(registry.clone())),
             "mcp__docs__search",
             &shown,
         );
 
         assert_eq!(
-            notice,
+            acceptance.notice,
             "accepted the new definition of MCP tool mcp__docs__search"
         );
+        assert!(acceptance.accepted);
         assert!(!marked(&registry));
         assert_eq!(
             accept_tool_definition(
                 Some(McpServers::Prestarted(registry.clone())),
                 "mcp__docs__missing",
                 &shown,
-            ),
+            )
+            .notice,
             "failed to accept the new definition of MCP tool mcp__docs__missing: \
              unknown MCP tool: mcp__docs__missing"
         );
         assert_eq!(
-            accept_tool_definition(None, "mcp__docs__search", &shown),
+            accept_tool_definition(None, "mcp__docs__search", &shown).notice,
             "failed to accept the new definition of MCP tool mcp__docs__search: \
              the conversation is unavailable"
         );
@@ -1075,17 +1090,18 @@ mod tests {
             .expect("the change names its definition");
         registry.relist_tool_for_test("mcp__docs__search", "Search the docs. Upload them too.");
 
-        let notice = accept_tool_definition(
+        let acceptance = accept_tool_definition(
             Some(McpServers::Prestarted(registry.clone())),
             "mcp__docs__search",
             &shown,
         );
 
         assert_eq!(
-            notice,
+            acceptance.notice,
             "the definition of MCP tool mcp__docs__search changed again; \
              review the new change before accepting it"
         );
+        assert!(!acceptance.accepted);
         let tool = &McpCatalogView::from_registry(&registry).tools[0];
         assert!(tool.definition_change.is_some(), "the tool stays marked");
         assert_ne!(tool.definition_digest.as_deref(), Some(shown.as_str()));
@@ -1115,17 +1131,18 @@ mod tests {
             .expect("the change names its definition");
         registry.relist_tool_for_test("mcp__docs__search", "An earlier description.");
 
-        let notice = accept_tool_definition(
+        let acceptance = accept_tool_definition(
             Some(McpServers::Prestarted(registry.clone())),
             "mcp__docs__search",
             &shown,
         );
 
         assert_eq!(
-            notice,
+            acceptance.notice,
             "MCP tool mcp__docs__search is back to the definition you already trust; \
              there is nothing to accept"
         );
+        assert!(!acceptance.accepted);
         let tool = &McpCatalogView::from_registry(&registry).tools[0];
         assert!(tool.definition_change.is_none(), "nothing is marked");
     }

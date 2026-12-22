@@ -76,8 +76,10 @@ pub(crate) fn continue_allowed_background_approvals(
 
 /// Whether a parked call the policy would run still waits for the user:
 /// - a call to an MCP tool whose definition changed, whatever the mode,
-///   rules or tools allowed for this session say. The runtime says so when
-///   it parks the call; the MCP catalog may hear of the change only later;
+///   rules or tools allowed for this session say, until the person accepts
+///   that definition in `/mcp`. The runtime says so, naming the definition,
+///   when it parks the call; the MCP catalog may hear of the change only
+///   later, so a tool it does not mark is no proof of an acceptance;
 /// - an irreversible shell command, as it would ask in the foreground,
 ///   unless an allow rule names each of its irreversible parts or a tool
 ///   allowed for this session covers it.
@@ -87,7 +89,14 @@ fn parked_call_needs_person(
     policy: &ApprovalPolicy,
     call: &PendingToolCallSummary,
 ) -> bool {
-    if call.mcp_definition_changed || state.mcp_definition_changed(&call.name) {
+    let parked_on_a_change = call.mcp_definition_changed
+        && !state.mcp_definition_accepted(&call.name, call.mcp_definition_digest.as_deref());
+    let listed_as_changed = state.mcp_catalog.tools.iter().any(|listed| {
+        listed.rule_name == call.name
+            && listed.definition_change.is_some()
+            && !state.mcp_definition_accepted(&call.name, listed.definition_digest.as_deref())
+    });
+    if parked_on_a_change || listed_as_changed {
         return true;
     }
     !state.approval_is_allowlisted(&call.name, call.target.as_deref())
@@ -406,6 +415,80 @@ mod tests {
 
         assert!(rx.try_iter().next().is_none());
         assert!(system_lines(&state).is_empty());
+    }
+
+    /// A full-auto state with a parked call to `mcp__docs__search`, whose
+    /// request says the tool changed to the definition `sha256:new`, after
+    /// the person accepted the definition `accepted` in `/mcp`.
+    fn parked_after_accepting(
+        accepted: &str,
+    ) -> (
+        AppState,
+        BackgroundTaskSummary,
+        mpsc::Sender<UserAction>,
+        mpsc::Receiver<UserAction>,
+    ) {
+        let (tx, rx) = mpsc::unbounded();
+        let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), "/tmp".into());
+        state.approval_mode = ApprovalMode::FullAuto;
+        state.status = AppStatus::Idle;
+        let mut task = parked(ActionKind::Read, "mcp__docs__search");
+        let call = task.pending_tool_call.as_mut().expect("a parked call");
+        call.mcp_definition_changed = true;
+        call.mcp_definition_change = Some("Changed since 2026-12-21: description.".to_string());
+        call.mcp_definition_digest = Some("sha256:new".to_string());
+        state.replace_workflow_tasks_for_test(vec![task.clone()]);
+        state.update(TuiEvent::McpToolDefinitionAccepted {
+            tool: "mcp__docs__search".to_string(),
+            digest: accepted.to_string(),
+        });
+        (state, task, tx, rx)
+    }
+
+    /// Once the person accepted, in `/mcp`, the definition the parked call's
+    /// request names, the call is like any other parked call: its card no
+    /// longer says the tool changed, and the mode runs it.
+    #[test]
+    fn a_parked_call_whose_new_definition_was_accepted_is_like_any_other() {
+        let config = crate::test_support::test_run_config();
+        let (mut state, task, tx, rx) = parked_after_accepting("sha256:new");
+
+        assert!(state.open_background_approval_dialog(&task));
+        let card = state.approval_dialog.take().expect("the card is open");
+        assert_eq!(card.diff.as_deref(), Some("{}"));
+        assert_eq!(card.shown_mcp_definition_digest, None);
+        state.status = AppStatus::Idle;
+
+        continue_allowed_background_approvals(&mut state, &config, &tx);
+
+        assert!(rx.try_iter().any(|action| matches!(
+            action,
+            UserAction::ResolveBackgroundApproval { id, approved: true, .. } if id == "deploy-call"
+        )));
+    }
+
+    /// Accepting another definition of the tool than the one the parked
+    /// call's request names, as when the runtime heard of a newer change
+    /// before the `/mcp` list did, releases nothing: the call waits, and
+    /// its card still says what changed.
+    #[test]
+    fn accepting_another_definition_leaves_the_parked_call_waiting() {
+        let config = crate::test_support::test_run_config();
+        let (mut state, task, tx, rx) = parked_after_accepting("sha256:older");
+
+        continue_allowed_background_approvals(&mut state, &config, &tx);
+        assert!(rx.try_iter().next().is_none());
+
+        assert!(state.open_background_approval_dialog(&task));
+        let card = state.approval_dialog.as_ref().expect("the card is open");
+        assert_eq!(
+            card.diff.as_deref(),
+            Some("Changed since 2026-12-21: description.\n\n{}")
+        );
+        assert_eq!(
+            card.shown_mcp_definition_digest.as_deref(),
+            Some("sha256:new")
+        );
     }
 
     #[test]
@@ -1138,6 +1221,46 @@ mod tests {
                 && stopped.status == TaskStatus::Cancelled
                 && stopped.is_backgrounded
         }));
+        tui.quit();
+    }
+
+    /// Accepting the tool's new definition in `/mcp` releases the call
+    /// parked on it: the mode runs the read-only tool, without a card.
+    #[cfg(unix)]
+    #[test]
+    fn accepting_the_new_definition_in_mcp_releases_the_parked_call() {
+        let (_home, _fixture, mut tui) = a_turn_in_the_background();
+        let task = parked_task(&tui);
+        let digest = tui
+            .state
+            .mcp_catalog
+            .tools
+            .iter()
+            .find(|tool| tool.rule_name == "mcp__docs__echo")
+            .and_then(|tool| tool.definition_digest.clone())
+            .expect("/mcp marks the tool changed");
+
+        // What `/mcp` sends once the person confirms Ctrl+A on the tool.
+        tui.state
+            .event_tx
+            .send(UserAction::McpAcceptToolDefinition {
+                tool: "mcp__docs__echo".to_string(),
+                digest,
+            })
+            .unwrap();
+        until_it_runs_or_asks_again(&mut tui, &task.id);
+
+        assert!(
+            tui.state.approval_dialog.is_none(),
+            "a card: {:?}",
+            tui.state.approval_dialog.as_ref().map(|card| &card.diff)
+        );
+        assert!(
+            tui.state
+                .workflow_tasks()
+                .iter()
+                .any(|done| done.id == task.id && done.status == TaskStatus::Completed)
+        );
         tui.quit();
     }
 }

@@ -1361,6 +1361,7 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
     1,
   ],
   ["crates/orca-tui/src/state_reducer.rs:update:self.workflow_provider_retries.insert", 1],
+  ["crates/orca-tui/src/state_reducer.rs:update:self.accepted_mcp_definitions.insert", 1],
   ["crates/orca-tui/src/types.rs:reset_view_projection:self.workflow_provider_retries.clear", 1],
   [
     "crates/orca-tui/src/types.rs:reset_view_projection:self.announced_startup_warnings.clear",

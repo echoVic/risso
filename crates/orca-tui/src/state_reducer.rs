@@ -1544,6 +1544,9 @@ impl AppState {
             TuiEvent::McpActionFinished { server } => {
                 self.mcp_actions_in_flight.remove(&server);
             }
+            TuiEvent::McpToolDefinitionAccepted { tool, digest } => {
+                self.accepted_mcp_definitions.insert((tool, digest));
+            }
             TuiEvent::McpPromptExpanded {
                 server,
                 prompt,

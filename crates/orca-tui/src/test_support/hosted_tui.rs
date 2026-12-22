@@ -497,7 +497,8 @@ impl Tui {
     }
 
     /// Shows the renderer `event` as `orca` does: the word that the turn a
-    /// held message waits for is active, or will not be, ends the hold.
+    /// held message waits for is active, or will not be, ends the hold; and
+    /// after each event, parked calls the session's policy runs continue.
     fn show(&mut self, event: TuiEvent) {
         let action_tx = self.state.event_tx.clone();
         match event {
@@ -517,6 +518,11 @@ impl Tui {
             }
             event => self.state.update(event),
         }
+        crate::background_approval_actions::continue_allowed_background_approvals(
+            &mut self.state,
+            &self.config,
+            &action_tx,
+        );
     }
 
     /// Runs the slash command `command`, as the composer does.
