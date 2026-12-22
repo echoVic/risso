@@ -1982,7 +1982,11 @@ fn redact_stored_message(message: &mut StoredMessage) {
             nested_instruction,
             ..
         } => {
-            let redacted = redact_sensitive_text(content);
+            // A finished workflow's notice is redacted value by value, so
+            // it still reads back as one.
+            let redacted =
+                crate::workflow_notice::redact_saved_notice(content, redact_sensitive_text)
+                    .unwrap_or_else(|| redact_sensitive_text(content));
             let changed = redacted != *content;
             if changed {
                 redact_fragment_metadata(content, &redacted, context_fragments);

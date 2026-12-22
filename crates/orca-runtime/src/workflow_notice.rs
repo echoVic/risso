@@ -52,50 +52,31 @@ impl WorkflowResultNotice {
     /// from a saved conversation, with its summary as the person saw it.
     /// `None` for any other message.
     pub fn from_model_notice(text: &str) -> Option<Self> {
-        let body = text
-            .strip_prefix("<task-notification>\n")?
-            .strip_suffix("\n</task-notification>")?;
-        let (fields, summary) = body.split_once("\n<summary>")?;
-        let summary = summary.strip_suffix("</summary>")?;
-        let mut fields = fields.split('\n').peekable();
-        let mut field = |tag: &str, optional: bool| -> Option<String> {
-            let value = fields
-                .peek()
-                .and_then(|line| line.strip_prefix(&format!("<{tag}>")))
-                .and_then(|line| line.strip_suffix(&format!("</{tag}>")))
-                .map(xml_unescape);
-            match value {
-                Some(value) => {
-                    fields.next();
-                    Some(value)
-                }
-                None if optional => Some(String::new()),
-                None => None,
-            }
+        let fields = written_fields(text)?;
+        let value = |tag: &str| {
+            fields
+                .iter()
+                .find(|(field, _)| *field == tag)
+                .map(|(_, value)| xml_unescape(value))
+                .unwrap_or_default()
         };
-        let notice = Self {
-            task_id: field("task-id", false)?,
-            tool_use_id: field("tool-use-id", false)?,
-            run_id: field("run-id", false)?,
-            name: field("name", true)?,
-            status: field("status", false)?,
-            summary: String::new(),
-        };
-        if fields.next().is_some() {
-            return None;
-        }
+        let (_, summary) = fields.last()?;
         // A marked summary sits on lines of its own between the tags.
         let marked = summary
             .strip_prefix('\n')
             .and_then(|inner| inner.strip_suffix('\n'))
             .filter(|inner| !orca_core::external_content::marked_sources(inner).is_empty());
         let summary = match marked {
-            Some(inner) => orca_core::external_content::unmark(inner).into_owned(),
-            None => summary.to_owned(),
+            Some(inner) => orca_core::external_content::unmark(inner),
+            None => std::borrow::Cow::Borrowed(*summary),
         };
         Some(Self {
+            task_id: value("task-id"),
+            tool_use_id: value("tool-use-id"),
+            run_id: value("run-id"),
+            name: value("name"),
+            status: value("status"),
             summary: xml_unescape(&summary),
-            ..notice
         })
     }
 
@@ -144,6 +125,64 @@ impl WorkflowResultNotices {
             }
         }
     }
+}
+
+/// The fields of a notice, in the order [`WorkflowResultNotice::model_notice`]
+/// writes them, each on a line of its own. The summary follows them. A notice
+/// saved before notices named their workflow has no `name`.
+const FIELDS: [(&str, bool); 5] = [
+    ("task-id", false),
+    ("tool-use-id", false),
+    ("run-id", false),
+    ("name", true),
+    ("status", false),
+];
+
+/// The values of a notice as [`WorkflowResultNotice::model_notice`] wrote
+/// them, by tag and in order, the summary last: escaped, and the summary
+/// marked when it was. A field the notice leaves out is not listed. `None`
+/// for any other text.
+fn written_fields(text: &str) -> Option<Vec<(&'static str, &str)>> {
+    let body = text
+        .strip_prefix("<task-notification>\n")?
+        .strip_suffix("\n</task-notification>")?;
+    let (fields, summary) = body.split_once("\n<summary>")?;
+    let summary = summary.strip_suffix("</summary>")?;
+    let mut lines = fields.split('\n').peekable();
+    let mut written = Vec::with_capacity(FIELDS.len() + 1);
+    for (tag, optional) in FIELDS {
+        let line: Option<&str> = lines.peek().copied();
+        let value = line
+            .and_then(|line| line.strip_prefix(&format!("<{tag}>")))
+            .and_then(|line| line.strip_suffix(&format!("</{tag}>")));
+        match value {
+            Some(value) => {
+                lines.next();
+                written.push((tag, value));
+            }
+            None if optional => {}
+            None => return None,
+        }
+    }
+    if lines.next().is_some() {
+        return None;
+    }
+    written.push(("summary", summary));
+    Some(written)
+}
+
+/// A notice as it is saved: each value redacted by `redact` on its own,
+/// and the tags around it kept. Redacting the notice as one text would carry
+/// a secret's value, or an unclosed quote after its key, past its closing
+/// tag, and would not see a key at the start of a value, which touches its
+/// opening tag. `None` for any other text, which is redacted as usual.
+pub(crate) fn redact_saved_notice(text: &str, redact: impl Fn(&str) -> String) -> Option<String> {
+    let mut saved = String::from("<task-notification>\n");
+    for (tag, value) in written_fields(text)? {
+        saved.push_str(&format!("<{tag}>{}</{tag}>\n", redact(value)));
+    }
+    saved.push_str("</task-notification>");
+    Some(saved)
 }
 
 fn xml_escape(value: &str) -> String {
@@ -226,6 +265,70 @@ mod tests {
         ] {
             assert_eq!(WorkflowResultNotice::from_model_notice(other), None);
         }
+    }
+
+    /// A notice is saved redacted. A secret in its name or summary is
+    /// redacted, and the notice still reads back after the conversation is
+    /// loaded: a value redacted to its end does not take the closing tag
+    /// with it.
+    #[test]
+    fn a_saved_notice_keeps_its_tags_when_a_value_is_redacted() {
+        use crate::history::{SessionWriter, load_session};
+
+        let home = crate::history::isolated_test_orca_home_subdir("workflow-notice-save");
+        crate::history::with_test_orca_home(&home, |_| {
+            let source = ExternalSource::new("Workflow", Some("via web_search"));
+            let cases = [
+                ("Review token: x", "Two findings. Tokens: 12000", None),
+                ("Review", "Two findings. Tokens: 12000", Some(&source)),
+                ("token: x", "token: abc123 was in the log.", None),
+                ("Review", "Set api_key=\"abc", None),
+                ("Review", "It printed sk-abcdef", None),
+            ];
+            let expected = [
+                (
+                    "Review token: <redacted>",
+                    "Two findings. Tokens: <redacted>",
+                ),
+                ("Review", "Two findings. Tokens: <redacted>"),
+                ("token: <redacted>", "token: <redacted> was in the log."),
+                ("Review", "Set api_key=\"<redacted>"),
+                ("Review", "It printed <redacted>"),
+            ];
+            let cwd = std::env::current_dir().unwrap();
+            let mut writer = SessionWriter::start(&cwd, "mock", None, "workflow").unwrap();
+            for (name, summary, source) in cases {
+                let mut held = notice(summary);
+                held.name = name.into();
+                // As a turn's opening saves the notice it delivers.
+                assert!(
+                    writer
+                        .append_system_delivery_once(&held.model_notice(source))
+                        .unwrap()
+                );
+            }
+            let saved = load_session(&writer.session_id().unwrap()).unwrap();
+            let read: Vec<_> = saved
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    orca_core::conversation::Message::System { content, .. } => Some(content),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(read.len(), expected.len());
+            let unread: Vec<_> = read
+                .into_iter()
+                .zip(expected)
+                .filter(|(content, (name, summary))| {
+                    let mut want = notice(summary);
+                    want.name = (*name).into();
+                    WorkflowResultNotice::from_model_notice(content) != Some(want)
+                })
+                .map(|(content, _)| content)
+                .collect();
+            assert!(unread.is_empty(), "{unread:#?}");
+        });
     }
 
     #[test]
