@@ -1040,10 +1040,9 @@ pub(crate) fn saved_as(live: &Message, saved: &Message) -> bool {
         stored
     };
     match (redacted(live), redacted(saved)) {
-        (
-            StoredMessage::User { content: live, .. },
-            StoredMessage::User { content: saved, .. },
-        ) => live == saved,
+        (StoredMessage::User { content: live, .. }, StoredMessage::User { content: saved, .. }) => {
+            live == saved
+        }
         (
             StoredMessage::Assistant {
                 content: live,
@@ -1064,8 +1063,7 @@ pub(crate) fn saved_as(live: &Message, saved: &Message) -> bool {
         }
         (
             StoredMessage::Tool {
-                tool_call_id: live,
-                ..
+                tool_call_id: live, ..
             },
             StoredMessage::Tool {
                 tool_call_id: saved,
