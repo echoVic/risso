@@ -176,6 +176,7 @@ fn resolve_approval(
             approved,
             confirmed_mcp_definition_digest: shown_mcp_definition_digest.filter(|_| approved),
             kept_rule: kept_rule(option),
+            by_the_mode: false,
         });
         state.set_status(AppStatus::Idle);
     } else {

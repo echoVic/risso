@@ -1294,6 +1294,9 @@ pub enum UserAction {
         /// The "always allow" rule the person chose with the answer, which
         /// the TUI kept as they chose it, whatever becomes of the answer.
         kept_rule: Option<KeptApprovalRule>,
+        /// The approval mode let the call go on, not a person, and a line
+        /// said so already.
+        by_the_mode: bool,
     },
     StopTask {
         task_id: String,

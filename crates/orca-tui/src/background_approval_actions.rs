@@ -76,6 +76,7 @@ pub(crate) fn continue_allowed_background_approvals(
             approved: true,
             confirmed_mcp_definition_digest: None,
             kept_rule: None,
+            by_the_mode: true,
         });
     }
     ask_for_a_call_parked_in_the_foreground(state);
@@ -1065,6 +1066,7 @@ mod tests {
                 approved: true,
                 confirmed_mcp_definition_digest: None,
                 kept_rule: None,
+                by_the_mode: true,
             });
         // The call that asks again in the conversation leaves its task
         // waiting, as the parked one did: only the card tells them apart.

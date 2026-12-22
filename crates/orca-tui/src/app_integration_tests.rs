@@ -2693,7 +2693,7 @@ fn background_approval_resolution_sends_request_scoped_action() {
 
     assert!(matches!(
         rx.try_recv(),
-        Ok(UserAction::ResolveBackgroundApproval { id, approved, confirmed_mcp_definition_digest: None, kept_rule: None })
+        Ok(UserAction::ResolveBackgroundApproval { id, approved, confirmed_mcp_definition_digest: None, kept_rule: None, .. })
             if id == "approval-background" && approved
     ));
     assert_eq!(state.status, AppStatus::Idle);
@@ -2987,6 +2987,7 @@ fn background_approval_action_denial_stops_task_and_refreshes_tasks() {
                 approved: false,
                 confirmed_mcp_definition_digest: None,
                 kept_rule: None,
+                by_the_mode: false,
             })
             .unwrap();
         let mut stopped = false;
@@ -3390,6 +3391,7 @@ fn visiting_background_approval_denies_mains_request() {
             approved: false,
             confirmed_mcp_definition_digest: None,
             kept_rule: None,
+            by_the_mode: false,
         });
         let answer = harness.recv_until(|event| {
             matches!(event, TuiEvent::Notice(text) if text.starts_with("Denied;"))
@@ -8184,6 +8186,7 @@ fn approved_background_tool_call_executes_and_completes_session() {
                 approved: true,
                 confirmed_mcp_definition_digest: None,
                 kept_rule: None,
+                by_the_mode: false,
             })
             .unwrap();
 
@@ -8296,6 +8299,7 @@ fn approved_background_tool_call_does_not_prompt_again_for_same_tool() {
                 approved: true,
                 confirmed_mcp_definition_digest: None,
                 kept_rule: None,
+                by_the_mode: false,
             })
             .unwrap();
 

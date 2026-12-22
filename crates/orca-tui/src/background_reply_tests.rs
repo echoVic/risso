@@ -675,3 +675,32 @@ fn allowing_a_call_parked_before_a_later_turn_keeps_the_newest_context_count() {
     });
     tui.quit();
 }
+
+/// A call the mode lets go on says so in one line: no second line says it
+/// was approved, as for a call a person allows.
+#[test]
+fn a_call_the_mode_lets_go_on_says_so_once() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.call("read_file", serde_json::json!({"path": "one.txt"}), 120);
+    tui.until("the TUI to let the reply go on", |state| {
+        !state.continued_background_approvals.is_empty()
+    });
+    model.next().say("Read.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.show_for(std::time::Duration::from_millis(300), |_| {});
+    let said = notices(&tui.state);
+    assert_eq!(
+        said.iter()
+            .filter(|line| line.starts_with("Background session continues with read_file"))
+            .count(),
+        1,
+        "{said:?}"
+    );
+    assert!(
+        !said.iter().any(|line| line.starts_with("Approved;")),
+        "{said:?}"
+    );
+    tui.quit();
+}

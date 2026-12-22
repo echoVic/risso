@@ -29,6 +29,7 @@ pub(crate) enum HostedTaskAction {
         approved: bool,
         confirmed_mcp_definition_digest: Option<String>,
         kept_rule: Option<crate::protocol::KeptApprovalRule>,
+        by_the_mode: bool,
     },
 }
 
@@ -66,6 +67,7 @@ pub(crate) fn handle_hosted_task_action(
             approved,
             confirmed_mcp_definition_digest,
             kept_rule,
+            by_the_mode,
         } => {
             let resolved = submit_background_approval_response_for_tui(
                 actions.as_ref(),
@@ -73,6 +75,7 @@ pub(crate) fn handle_hosted_task_action(
                 approved,
                 confirmed_mcp_definition_digest.as_deref(),
                 kept_rule,
+                by_the_mode,
                 control,
                 event_tx,
             );
@@ -167,6 +170,7 @@ fn submit_background_approval_response_for_tui(
     approved: bool,
     confirmed_mcp_definition_digest: Option<&str>,
     kept_rule: Option<crate::protocol::KeptApprovalRule>,
+    by_the_mode: bool,
     control: &TuiSurfaceTaskControl,
     event_tx: &mpsc::Sender<TuiEvent>,
 ) -> bool {
@@ -197,12 +201,15 @@ fn submit_background_approval_response_for_tui(
         Ok((crate::surface_client::BackgroundApprovalAnswer::Answered(task_id), projection)) => {
             let label = task_notice_label(&projection.workflow_tasks, &task_id);
             let _ = projection_tx.send(TuiEvent::SurfaceProjectionSynced(Box::new(projection)));
-            let notice = if approved {
-                format!("Approved; {label} continues in the background.")
-            } else {
-                format!("Denied; {label} stops.")
-            };
-            let _ = event_tx.send(TuiEvent::Notice(notice));
+            // The line that the mode lets the call go on said it all.
+            if !by_the_mode {
+                let notice = if approved {
+                    format!("Approved; {label} continues in the background.")
+                } else {
+                    format!("Denied; {label} stops.")
+                };
+                let _ = event_tx.send(TuiEvent::Notice(notice));
+            }
             true
         }
         Err(error) => {
@@ -393,6 +400,7 @@ mod tests {
                 approved: false,
                 confirmed_mcp_definition_digest: None,
                 kept_rule: None,
+                by_the_mode: false,
             },
             None,
             &control,
