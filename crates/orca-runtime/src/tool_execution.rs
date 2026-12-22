@@ -1631,6 +1631,15 @@ impl ToolExecutionActor {
             return ApprovalGateExecution::default();
         }
 
+        if let Some(parked) = permission_overlay.preapproved_kind_of(&invocation.effective.id)
+            && !parked_call_is_still_the_call_allowed(
+                mcp_registry,
+                invocation.effective.name.as_str(),
+                parked,
+            )
+        {
+            permission_overlay.withhold_preapproval();
+        }
         let mut definition_change = mcp_definition_change(mcp_registry, invocation);
         if let Some(mut approval) = approval_request_for_invocation(invocation)
             && (agent_common::requires_approval(approval.action) || definition_change.is_some())
@@ -2320,6 +2329,35 @@ fn mcp_definition_change(
         tool_types::ToolName::Mcp(name) => registry?.definition_change(name),
         _ => None,
     }
+}
+
+/// Whether the Allow given for a call parked as a `parked` call to `name`
+/// still stands. An MCP tool's definition says what kind of call a call to
+/// it is, a read or a write, and the definition may have changed, and the
+/// change been accepted, since the call parked. The Allow was given for the
+/// call as it parked, by the person or by the mode for that kind of call; a
+/// call the tool makes another kind of call now goes through the approval
+/// gate as any call does, which decides with what the tool is now. So does
+/// a call to a tool its server does not list: what it is now is not known.
+/// The gate asks this once the turn has waited for the servers to start.
+/// Any other call stands: its tool does not change while it waits.
+pub(crate) fn parked_call_is_still_the_call_allowed(
+    registry: Option<&McpRegistry>,
+    name: &str,
+    parked: crate::surface::SurfaceToolAction,
+) -> bool {
+    if !name.starts_with("mcp__") {
+        return true;
+    }
+    let Some(registry) = registry else {
+        return false;
+    };
+    orca_tools::registry::tool_registry_with_mcp_and_external(Some(registry), &[])
+        .resolve(name)
+        .is_some_and(|resolved| {
+            crate::runtime_host::surface_tool_action(resolved.spec.capabilities.action_kind())
+                == parked
+        })
 }
 
 /// Puts what changed in a changed MCP tool's definition on `approval`:
@@ -5746,5 +5784,56 @@ mod tests {
                 .as_deref()
                 .is_some_and(|error| error.contains("interaction channel closed"))
         );
+    }
+}
+
+#[cfg(test)]
+mod parked_call_tests {
+    use super::*;
+
+    /// A registry whose server `docs` offers `echo`, read-only or not.
+    fn docs(read_only: bool) -> McpRegistry {
+        McpRegistry::from_tools_for_test(vec![orca_core::mcp_types::McpTool {
+            server: "docs".to_string(),
+            name: "echo".to_string(),
+            schema_name: "mcp__docs__echo".to_string(),
+            description: Some("Echo the text.".to_string()),
+            input_schema: serde_json::json!({"type": "object"}),
+            read_only,
+        }])
+    }
+
+    #[test]
+    fn an_allow_stands_only_while_the_tool_makes_the_call_the_same_kind_of_call() {
+        let read = crate::surface::SurfaceToolAction::Read;
+        let write = crate::surface::SurfaceToolAction::Write;
+        let echo = "mcp__docs__echo";
+        let still = |read_only: bool, name: &str, parked| {
+            parked_call_is_still_the_call_allowed(Some(&docs(read_only)), name, parked)
+        };
+
+        assert!(still(true, echo, read));
+        assert!(still(false, echo, write));
+        assert!(
+            !still(false, echo, read),
+            "a read whose tool writes now is asked again"
+        );
+        assert!(
+            !still(true, echo, write),
+            "a write whose tool only reads now goes through the gate, which runs it"
+        );
+        assert!(
+            !still(false, "mcp__docs__unlisted", read),
+            "a tool not listed does not keep the Allow: what it is is not known"
+        );
+        assert!(
+            !parked_call_is_still_the_call_allowed(None, echo, read),
+            "without the servers nothing is known about the tool"
+        );
+        assert!(still(
+            false,
+            "bash",
+            crate::surface::SurfaceToolAction::Shell
+        ));
     }
 }

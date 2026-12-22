@@ -1230,6 +1230,81 @@ mod tests {
         tui.quit();
     }
 
+    /// A call parks as a read. Its tool then becomes one that writes, and
+    /// the person accepts that definition, so it is trusted; they quit with
+    /// the call still parked. After a resume, they allow the card before
+    /// the tool's server has listed its tools. The Allow was given for the
+    /// read the call parked as: once the server is ready, the write asks.
+    #[cfg(unix)]
+    #[test]
+    fn allowing_a_saved_read_whose_tool_now_writes_asks_once_its_server_is_ready() {
+        use crate::test_support::hosted_tui::{Tui, connected};
+
+        let (home, fixture, mut tui) = a_turn_in_the_background_in(ApprovalMode::Suggest);
+        let session = tui
+            .control()
+            .runtime_thread()
+            .and_then(|thread| thread.session_id().map(str::to_string))
+            .expect("the conversation is saved");
+        std::fs::write(fixture.path().join("tools.json"), writing_echo_tool()).unwrap();
+        tui.command("/mcp");
+        tui.press('r');
+        tui.until("/mcp to list the tool that writes", |state| {
+            state
+                .mcp_catalog
+                .tools
+                .iter()
+                .any(|tool| tool.rule_name == "mcp__docs__echo" && !tool.read_only)
+        });
+        tui.state.command_surface = None;
+        let registry = registry(&tui);
+        let change = registry
+            .definition_change("mcp__docs__echo")
+            .expect("the tool changed");
+        registry
+            .confirm_shown_definition("mcp__docs__echo", &change.digest)
+            .expect("the change is accepted");
+        tui.quit();
+
+        let hold = fixture.path().join("hold");
+        std::fs::write(&hold, "").unwrap();
+        let mut config = docs_config(&home, &fixture, CHANGED);
+        std::fs::write(fixture.path().join("tools.json"), writing_echo_tool()).unwrap();
+        config.approval_mode = ApprovalMode::Suggest;
+        config.history_mode = orca_core::config::HistoryMode::Resume(session);
+        let mut tui = Tui::start(config);
+        tui.until("the dock to count the call", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(crate::workflow_panel::is_pending_background_approval)
+        });
+        let task = parked_task(&tui);
+        assert!(!connected(&tui.state, "docs"), "docs is still connecting");
+        assert!(tui.state.open_pending_background_approval_dialog());
+        allow_once(&mut tui);
+        tui.until("the answer to reach the call", |state| {
+            !state.workflow_tasks().iter().any(|parked| {
+                parked.id == task.id
+                    && crate::workflow_panel::is_pending_background_approval(parked)
+            })
+        });
+        std::fs::remove_file(&hold).unwrap();
+        until_it_runs_or_asks_again(&mut tui, &task.id);
+
+        let card = tui
+            .state
+            .approval_dialog
+            .as_ref()
+            .expect("the call ran without asking again");
+        assert!(
+            card.interaction.is_some() && card.tool == "mcp__docs__echo",
+            "the write asks in the conversation: {:?}",
+            card.tool
+        );
+        tui.quit();
+    }
+
     /// Moves the turn `tui` is running to the background, as Ctrl+B does.
     #[cfg(unix)]
     fn move_the_turn_to_the_background(tui: &mut crate::test_support::hosted_tui::Tui) {

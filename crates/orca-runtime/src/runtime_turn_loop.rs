@@ -1518,6 +1518,7 @@ mod tests {
                 orca_core::thread_identity::TurnId::new(),
             ),
             preapproved_tool_call_id: Some("tool-1".to_string()),
+            preapproved_kind: None,
         };
         let mut input = RuntimeTurnLoopInput {
             actor: &mut actor,

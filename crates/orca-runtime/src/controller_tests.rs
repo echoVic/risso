@@ -115,6 +115,7 @@ fn child_write_survives_resumed_generations_in_the_same_turn() {
             .with_continuation(crate::background_turn::RuntimeTurnContinuation {
                 response,
                 preapproved_tool_call_id: None,
+                preapproved_kind: None,
             });
         let outcome = thread
             .run_request_with_event_factory_and_cancel_outcome(

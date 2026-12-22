@@ -14,6 +14,9 @@ pub struct ApprovedBackgroundTurnContinuation {
 pub struct RuntimeTurnContinuation {
     pub response: RuntimeModelResponse,
     pub preapproved_tool_call_id: Option<String>,
+    /// The kind of call the preapproved call was committed as, when it is
+    /// known: the Allow stands only while the call is still that kind.
+    pub preapproved_kind: Option<crate::surface::SurfaceToolAction>,
 }
 
 impl ApprovedBackgroundTurnContinuation {
@@ -21,6 +24,7 @@ impl ApprovedBackgroundTurnContinuation {
         RuntimeTurnContinuation {
             response: self.response,
             preapproved_tool_call_id: self.preapproved_tool_call_id,
+            preapproved_kind: None,
         }
     }
 }
@@ -30,6 +34,7 @@ impl RuntimeTurnContinuation {
         Self {
             response: RuntimeModelResponse::new(response, turn_id),
             preapproved_tool_call_id: None,
+            preapproved_kind: None,
         }
     }
 

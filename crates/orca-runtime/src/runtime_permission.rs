@@ -268,6 +268,9 @@ pub struct TurnPermissionOverlay {
     strict_auto_review: bool,
     preapproved_tool_call_id: Option<String>,
     pub(crate) preapproved_patch_fingerprint: Option<[u8; 32]>,
+    /// The kind of call the preapproved call was committed as, when known:
+    /// the Allow stands only while its tool still makes it that kind.
+    pub(crate) preapproved_kind: Option<crate::surface::SurfaceToolAction>,
     /// Tool calls whose interactive approval named the `.git` they write, so
     /// bash does not ask a second time.
     git_metadata_write_approvals: Vec<String>,
@@ -330,6 +333,24 @@ impl TurnPermissionOverlay {
 
     pub(crate) fn set_preapproved_tool_call_id(&mut self, id: Option<String>) {
         self.preapproved_tool_call_id = id;
+    }
+
+    /// The kind of call the preapproved call `id` was committed as, if `id`
+    /// is the preapproved call and its kind is known.
+    pub(crate) fn preapproved_kind_of(
+        &self,
+        id: &str,
+    ) -> Option<crate::surface::SurfaceToolAction> {
+        self.preapproved_kind
+            .filter(|_| self.preapproved_tool_call_id.as_deref() == Some(id))
+    }
+
+    /// Takes the preapproval back: the call goes through the approval gate
+    /// as any call of the turn does.
+    pub(crate) fn withhold_preapproval(&mut self) {
+        self.preapproved_tool_call_id = None;
+        self.preapproved_patch_fingerprint = None;
+        self.preapproved_kind = None;
     }
 
     pub(crate) fn consume_preapproved_tool_call_id(&mut self, id: &str) -> bool {
@@ -583,6 +604,7 @@ mod tests {
             strict_auto_review: false,
             preapproved_tool_call_id: Some("approval-only".to_string()),
             preapproved_patch_fingerprint: None,
+            preapproved_kind: None,
             git_metadata_write_approvals: Vec::new(),
         };
         let current = TurnPermissionOverlay {
@@ -604,6 +626,7 @@ mod tests {
             strict_auto_review: true,
             preapproved_tool_call_id: None,
             preapproved_patch_fingerprint: None,
+            preapproved_kind: None,
             git_metadata_write_approvals: Vec::new(),
         };
 
