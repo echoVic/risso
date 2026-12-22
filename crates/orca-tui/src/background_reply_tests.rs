@@ -359,3 +359,133 @@ fn a_reply_with_two_calls_parked_before_a_quit_goes_on_after_a_resume() {
     tui.quit();
     drop(home);
 }
+
+/// The id of the conversation's turn in the dock.
+fn the_turn_id(state: &AppState) -> String {
+    state
+        .workflow_tasks()
+        .iter()
+        .find(|task| task.task_type == TaskType::MainSession)
+        .map(|task| task.id.clone())
+        .expect("the conversation's turn")
+}
+
+/// A turn brought back to the foreground before the model answers goes on
+/// as a foreground turn: its call asks in the conversation, and runs once
+/// allowed.
+#[test]
+fn a_reply_to_a_turn_brought_back_before_it_came_asks_in_the_conversation() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+    });
+
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("read_file", serde_json::json!({"path": "a.txt"})),
+        ],
+        120,
+    );
+    tui.until("the call to ask", |state| {
+        state
+            .approval_dialog
+            .as_ref()
+            .is_some_and(|card| card.tool == "bash")
+    });
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    request.say("Done.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// A turn brought back before its model answered, and parked on the
+/// reply's call, ends on a stop, and the conversation goes on.
+#[test]
+fn stopping_a_turn_brought_back_and_parked_ends_it() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask {
+            task_id: task_id.clone(),
+        })
+        .unwrap();
+    tui.until("the turn to come back", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+    });
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the dock to count the call", parked);
+    tui.state.approval_dialog = None;
+    tui.state
+        .event_tx
+        .send(UserAction::StopTask {
+            task_id,
+            origin: orca_runtime::surface::StopOrigin::AgentsPanel,
+            target: None,
+        })
+        .unwrap();
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+
+    tui.send("What now?");
+    let request = model.next();
+    no_call_lacks_its_result(&request.body);
+    request.say("Nothing.", 150);
+    tui.until_event("the next turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// A turn brought back before its model answered, whose reply holds calls
+/// the mode runs, runs them without a card.
+#[test]
+fn a_reply_to_a_turn_brought_back_that_the_mode_runs_runs_without_a_card() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+    });
+    request.calls(
+        &[
+            ("read_file", serde_json::json!({"path": "a.txt"})),
+            ("read_file", serde_json::json!({"path": "b.txt"})),
+        ],
+        120,
+    );
+    tui.until("the TUI to let the call go on", |state| {
+        !state.continued_background_approvals.is_empty()
+    });
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    assert!(tui.state.approval_dialog.is_none());
+    request.say("Done.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}

@@ -74,6 +74,36 @@ pub(crate) fn continue_allowed_background_approvals(
             confirmed_mcp_definition_digest: None,
         });
     }
+    ask_for_a_call_parked_in_the_foreground(state);
+}
+
+/// A turn the person brought back before its model answered parks on the
+/// reply's first call like a turn in the background: the call asks here,
+/// as a call of a turn in the foreground does.
+fn ask_for_a_call_parked_in_the_foreground(state: &mut AppState) {
+    if state.approval_dialog.is_some() {
+        return;
+    }
+    let Some(task) = state
+        .workflow_tasks()
+        .iter()
+        .find(|task| {
+            task.task_type == orca_core::task_types::TaskType::MainSession
+                && !task.is_backgrounded
+                && crate::workflow_panel::is_pending_background_approval(task)
+                && task.pending_tool_call.as_ref().is_some_and(|call| {
+                    !state.continued_background_approvals.contains(&call.id)
+                        && !state.asked_parked_calls.contains(&call.id)
+                })
+        })
+        .cloned()
+    else {
+        return;
+    };
+    if let Some(call) = task.pending_tool_call.as_ref() {
+        state.asked_parked_calls.insert(call.id.clone());
+    }
+    state.open_background_approval_dialog(&task);
 }
 
 /// Whether a parked call the policy would run still waits for the user:

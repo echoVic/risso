@@ -4846,7 +4846,14 @@ impl ThreadActor {
                 .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
                     message: "background approval projected task disappeared".to_string(),
                 })?;
-            if task.revision.get() != pending.task.task_revision.get().saturating_add(1)
+            // The task left the background after the call parked, or before
+            // it: a task in the foreground when it parked needs no other
+            // commit to be the person's.
+            let foreground_since =
+                task.revision.get() == pending.task.task_revision.get().saturating_add(1);
+            let foreground_when_parked = pending.task.background_owner.is_none()
+                && task.revision == pending.task.task_revision;
+            if !(foreground_since || foreground_when_parked)
                 || task.backgrounded
                 || task.background_fence.is_some()
                 || task.status != surface::SurfaceTaskStatus::ApprovalRequired
@@ -4897,7 +4904,7 @@ impl ThreadActor {
             let running_revision =
                 surface::TaskRevision::try_new(task.revision.get().saturating_add(1))
                     .expect("task revision did not exhaust");
-            let background_fence = pending.task.background_owner.clone().ok_or_else(|| {
+            let background_fence = self.parked_background_fence(pending).ok_or_else(|| {
                 RuntimeHostError::ThreadStartFailed {
                     message: "background approval task lost its background owner".to_string(),
                 }
@@ -5194,6 +5201,25 @@ impl ThreadActor {
         Ok(())
     }
 
+    /// The background fence of the operation a call parked in: the one the
+    /// card names, or for a turn that was in the foreground when it parked,
+    /// the one its provider ran under.
+    fn parked_background_fence(
+        &self,
+        pending: &PendingBackgroundApprovalResolution,
+    ) -> Option<surface::SurfaceBackgroundFence> {
+        pending.task.background_owner.clone().or_else(|| {
+            self.resident_surface
+                .coordinator
+                .state()
+                .snapshot()
+                .background_operations
+                .iter()
+                .find(|background| background.operation_id == pending.fence.operation_id)
+                .map(|background| background.fence.clone())
+        })
+    }
+
     pub(super) fn settle_denied_background_approval(
         &mut self,
         pending: &mut PendingBackgroundApprovalResolution,
@@ -5225,7 +5251,7 @@ impl ThreadActor {
             .ok_or_else(|| RuntimeHostError::ThreadStartFailed {
                 message: "denied background approval task disappeared".to_string(),
             })?;
-        let background_fence = pending.task.background_owner.clone().ok_or_else(|| {
+        let background_fence = self.parked_background_fence(pending).ok_or_else(|| {
             RuntimeHostError::ThreadStartFailed {
                 message: "denied background approval lost its background owner".to_string(),
             }
@@ -5248,7 +5274,9 @@ impl ThreadActor {
             && task.revision == pending.task.task_revision;
         let owns_explicit_foreground = !task.backgrounded
             && task.background_fence.is_none()
-            && task.revision == foreground_revision;
+            && (task.revision == foreground_revision
+                || (pending.task.background_owner.is_none()
+                    && task.revision == pending.task.task_revision));
         match task.status {
             surface::SurfaceTaskStatus::ApprovalRequired => {
                 if !owns_original_background && !owns_explicit_foreground {

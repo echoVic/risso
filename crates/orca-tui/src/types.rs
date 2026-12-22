@@ -659,6 +659,9 @@ pub struct AppState {
     pub approval_allowlist: std::collections::HashSet<String>,
     /// Parked background tool calls already resumed on the session's policy.
     pub(crate) continued_background_approvals: std::collections::HashSet<String>,
+    /// Calls of a turn in the foreground that parked, whose card was shown:
+    /// each is shown once, and waits in the dock if the person closes it.
+    pub(crate) asked_parked_calls: std::collections::HashSet<String>,
     /// The definitions of changed MCP tools the person accepted in `/mcp`
     /// this session, as (tool, digest): a call parked on one of them no
     /// longer waits for the person on its account.
@@ -1264,6 +1267,7 @@ impl AppState {
             interaction: InteractionState::default(),
             approval_allowlist: std::collections::HashSet::new(),
             continued_background_approvals: std::collections::HashSet::new(),
+            asked_parked_calls: std::collections::HashSet::new(),
             accepted_mcp_definitions: std::collections::HashSet::new(),
             denied_approval_stops_turn: false,
             runtime_turn_id: None,

@@ -725,7 +725,9 @@ impl ThreadActor {
                 task: surface::SurfaceTaskFence {
                     task_id: typed.task_id.clone(),
                     task_revision: next_task_revision,
-                    background_owner: Some(typed.fence.clone()),
+                    // None for a turn brought back to the foreground before
+                    // the model answered: it parks in the conversation.
+                    background_owner: task.background_fence.clone(),
                 },
                 mcp_definition_changed: change.is_some(),
                 mcp_definition_digest: change

@@ -2857,7 +2857,8 @@ fn drain_operation_with_boundary(
     let mut projected_terminal_usage = None;
     let mut projected_compacted_event = None;
     let mut delivery = OperationDeliveryGuard::for_reader(event_tx, operation_id, controller);
-    while (!terminal_seen || terminal_receipt.is_none()) && !sealed {
+    let mut parked = false;
+    while (!terminal_seen || terminal_receipt.is_none()) && !sealed && !parked {
         if projection.active_generation_fence(operation_id).is_some()
             && controller.begin_surface_background_handoff(operation_id)
         {
@@ -2963,6 +2964,13 @@ fn drain_operation_with_boundary(
                                 if &record.operation_id == operation_id
                         )
                     });
+                    // A turn brought back from the background before its
+                    // model answered parks on the reply's first call.
+                    parked |= batch
+                        .events
+                        .as_slice()
+                        .iter()
+                        .any(|envelope| parks(&envelope.event, operation_id));
                     send_operation_requests(&batch, operation_id, controller, &mut delivery);
                     match projection.project_typed_batch(&batch) {
                         Ok(events) => {
@@ -3007,7 +3015,7 @@ fn drain_operation_with_boundary(
                 }
                 SurfaceSubscriptionItem::Sealed { .. } => sealed = true,
             }
-            if sealed || terminal_seen {
+            if sealed || terminal_seen || parked {
                 break;
             }
             next_item = subscription.try_recv();
@@ -3058,6 +3066,30 @@ fn drain_operation_with_boundary(
             }
         }
     }
+    if parked && terminal_receipt.is_none() && failure.is_none() {
+        // The runtime holds the turn, as after a hand-off, until the call
+        // is answered: its card opens here, and waits in the dock if the
+        // person closes it.
+        controller.release_parked_surface(operation_id);
+        controller.remember_surface_delivery_watermark(
+            operation_id.clone(),
+            projection.delivery_watermark(operation_id),
+        );
+        waiter_guard.cancel_and_join();
+        if let Err(error) = spawn_background_presentation(
+            surface,
+            operation_id.clone(),
+            controller,
+            event_tx.clone(),
+        ) {
+            let _ = event_tx.send(TuiEvent::Error(format!(
+                "typed TUI could not supervise background presentation: {error}"
+            )));
+        }
+        return Ok(TuiHostedOperationOutcome::Turn {
+            status: "backgrounded".to_string(),
+        });
+    }
     if let Some(terminal) = terminal_receipt {
         let status = terminal_status(terminal.terminal.clone()).to_string();
         controller.complete_surface(operation_id);
@@ -3103,6 +3135,21 @@ fn drain_operation_with_boundary(
     Ok(TuiHostedOperationOutcome::Turn {
         status: status.to_string(),
     })
+}
+
+/// Whether `event` parks the operation on a call its provider ran in the
+/// background.
+fn parks(event: &SurfaceEvent, operation_id: &SurfaceOperationId) -> bool {
+    matches!(
+        event,
+        SurfaceEvent::Interaction(orca_runtime::surface::InteractionPatch::Requested {
+            interaction,
+        }) if &interaction.fence.operation_id == operation_id
+            && matches!(
+                interaction.request,
+                orca_runtime::surface::SurfaceInteractionRequest::BackgroundApproval { .. }
+            )
+    )
 }
 
 fn send_operation_requests(

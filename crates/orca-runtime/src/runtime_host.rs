@@ -9106,7 +9106,7 @@ fn reconcile_durable_provider_outcomes_on_start(
                 task: surface::SurfaceTaskFence {
                     task_id: task.task_id.clone(),
                     task_revision: next_task_revision,
-                    background_owner: Some(background_fence.clone()),
+                    background_owner: task.background_fence.clone(),
                 },
                 mcp_definition_changed: change.is_some(),
                 mcp_definition_digest: change
