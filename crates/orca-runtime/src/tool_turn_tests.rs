@@ -553,9 +553,35 @@ mod scheduler_network {
         delay: Duration,
         served: usize,
     ) -> FetchRun {
-        let cwd = tempfile::tempdir().unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
+        run_fetches_at(
+            listener,
+            Some(Arc::new(LocalFetch { address })),
+            config,
+            requests,
+            failed_id,
+            operation,
+            delay,
+            served,
+        )
+    }
+
+    /// Runs `requests` while `listener` answers each fetch with its path.
+    /// Without a `handler`, `web_fetch` is Risso's own tool, so the requests
+    /// must point at the listener.
+    #[allow(clippy::too_many_arguments)]
+    fn run_fetches_at(
+        listener: TcpListener,
+        handler: Option<Arc<dyn RuntimeNormalToolHandler>>,
+        config: RunConfig,
+        requests: &[ToolRequest],
+        failed_id: Option<&'static str>,
+        operation: Option<&mut OperationContext>,
+        delay: Duration,
+        served: usize,
+    ) -> FetchRun {
+        let cwd = tempfile::tempdir().unwrap();
         listener.set_nonblocking(true).unwrap();
         let count = served;
         let active = Arc::new(AtomicUsize::new(0));
@@ -660,7 +686,7 @@ mod scheduler_network {
             None,
         );
         let start = Instant::now();
-        let outcome = with_test_normal_handler(Arc::new(LocalFetch { address }), || {
+        let run = || {
             run_tool_turns(RuntimeToolTurnsContext {
                 step_context: step,
                 sampling_state: &mut RuntimeSamplingRequestState::new(),
@@ -680,7 +706,11 @@ mod scheduler_network {
                     batch_child_executor: unused_child_executor::<io::Sink>,
                 },
             })
-        })
+        };
+        let outcome = match handler {
+            Some(handler) => with_test_normal_handler(handler, run),
+            None => run(),
+        }
         .unwrap();
         let elapsed = start.elapsed();
         server.join().unwrap();
@@ -1023,6 +1053,94 @@ mod scheduler_network {
                 ..
             }
         ));
+    }
+
+    /// Each page a parallel batch fetched is marked as data, as it is when
+    /// the fetches run one by one, and the turn counts every page it read.
+    #[test]
+    fn fetches_in_a_parallel_batch_are_marked_like_fetches_run_one_by_one() {
+        use orca_core::external_content::{marked_sources, unmark};
+        let run_with = |parallel: usize| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let fetch_at = |id: &str| ToolRequest {
+                id: id.to_string(),
+                name: ToolName::WebFetch,
+                action: ActionKind::Network,
+                target: None,
+                raw_arguments: Some(json!({"url": format!("http://{address}/{id}")}).to_string()),
+            };
+            let (config, mut operation) = budgeted_network_config(parallel, Some(10), None);
+            let run = run_fetches_at(
+                listener,
+                None,
+                config,
+                &[fetch_at("a"), fetch_at("b")],
+                None,
+                Some(&mut operation),
+                DELAY,
+                2,
+            );
+            assert!(matches!(run.outcome, ToolTurnOutcome::Continue));
+            (run, address.to_string())
+        };
+        // What the model reads of each page, and the source it names, with
+        // the fixture's address left out.
+        let read = |run: &FetchRun, address: &str| {
+            let results = run
+                .conversation
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    Message::Tool {
+                        tool_call_id,
+                        content,
+                        ..
+                    } => {
+                        let sources = marked_sources(content)
+                            .iter()
+                            .map(|source| source.label().replace(address, "fixture"))
+                            .collect::<Vec<_>>();
+                        Some((tool_call_id.clone(), sources, unmark(content).into_owned()))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            let reads = run
+                .conversation
+                .external_reads()
+                .iter()
+                .map(|source| source.label().replace(address, "fixture"))
+                .collect::<Vec<_>>();
+            (results, reads)
+        };
+        let (together, together_at) = run_with(2);
+        let (one_by_one, one_by_one_at) = run_with(1);
+        assert_eq!(together.peak, 2, "the two fetches ran together");
+        assert_eq!(one_by_one.peak, 1);
+
+        let (results, reads) = read(&together, &together_at);
+        for (id, sources, text) in &results {
+            assert_eq!(sources, &[format!("web_fetch http://fixture/{id}")]);
+            assert!(text.contains(id.as_str()), "{id}: {text}");
+            assert!(!text.contains("external-data"), "{id}: {text}");
+        }
+        assert_eq!(
+            results
+                .iter()
+                .map(|(id, ..)| id.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert_eq!(
+            reads,
+            ["web_fetch http://fixture/a", "web_fetch http://fixture/b"]
+        );
+        assert_eq!(
+            (results, reads),
+            read(&one_by_one, &one_by_one_at),
+            "a parallel batch is marked like fetches run one by one"
+        );
     }
 
     #[test]
