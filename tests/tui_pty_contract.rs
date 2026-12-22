@@ -5033,6 +5033,7 @@ fn tui_console_rejects_a_preview_that_exceeds_the_decoded_budget() {
         content: "x".repeat(2 * 1024 * 1024),
         images: vec![],
         pinned: false,
+        origin: Default::default(),
     };
     for _ in 0..33 {
         writer.append_message(&message).unwrap();

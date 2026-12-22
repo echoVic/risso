@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::thread_store::sessions_dir;
 use orca_core::config::{ActivePermissionProfile, AdditionalWorkingDirectory};
 use orca_core::conversation::{
-    Conversation, Message, SummaryState, SystemPromptRecord, is_delivered_notice,
+    Conversation, Message, SummaryState, SystemPromptRecord, UserOrigin, is_delivered_notice,
     is_internal_image_analysis, normalize_tool_boundaries,
 };
 use orca_core::{approval_rules::PermissionRules, approval_types::ApprovalMode};
@@ -441,11 +441,21 @@ pub(crate) fn resume_conversation_in_cwd(
 /// notices delivered just before it; a turn Risso started after it (an
 /// alarm, a wake, a goal's next step) kept what it read. Notices delivered
 /// after the last answer, or after a turn that was cut off, are for the
-/// next turn. Where the history cannot tell, more is counted, never less.
+/// next turn; context Risso pinned after them does not change that. Where
+/// the history cannot tell, more is counted, never less.
 fn restore_external_reads(conversation: &mut Conversation) {
     use orca_core::external_content::marked_sources;
     let messages = &conversation.messages;
     let is_system = |message: &Message| matches!(message, Message::System { .. });
+    let written_by_risso = |message: &Message| {
+        matches!(
+            message,
+            Message::User {
+                origin: UserOrigin::Risso,
+                ..
+            }
+        )
+    };
     let start = (0..messages.len())
         .rev()
         .find(|&index| starts_a_persons_turn(messages, index))
@@ -458,7 +468,9 @@ fn restore_external_reads(conversation: &mut Conversation) {
     // Notices after the last answer are the next turn's. After a turn that
     // was cut off, they may have reached it or have been delivered while
     // idle, so they count for both.
-    let last = messages.iter().rposition(|message| !is_system(message));
+    let last = messages
+        .iter()
+        .rposition(|message| !is_system(message) && !written_by_risso(message));
     let next_turn_from = last.map_or(0, |last| last + 1).max(start);
     let this_turn_to = match last {
         Some(last) if is_final_answer(&messages[last]) => next_turn_from,
@@ -494,16 +506,25 @@ fn restore_external_reads(conversation: &mut Conversation) {
     }
 }
 
-/// Whether the message at `index` is a prompt a person gave to start a turn:
-/// not one Risso wrote, and not one given while a turn ran, which follows a
-/// tool's result rather than the last turn's answer.
+/// Whether the message at `index` is a prompt a person gave to start a turn,
+/// as saved with it. A message saved before Risso recorded that is told by
+/// its text and place: not one Risso wrote, and not one given while a turn
+/// ran, which follows a tool's result rather than the last turn's answer.
 fn starts_a_persons_turn(messages: &[Message], index: usize) -> bool {
     let Message::User {
-        content, images, ..
+        content,
+        images,
+        origin,
+        ..
     } = &messages[index]
     else {
         return false;
     };
+    match origin {
+        UserOrigin::Prompt => return true,
+        UserOrigin::Steer | UserOrigin::Risso => return false,
+        UserOrigin::Unrecorded => {}
+    }
     let written_by_risso = (images.is_empty() && is_internal_image_analysis(content))
         || crate::runtime_host::written_by_risso(content);
     !written_by_risso
@@ -1540,6 +1561,33 @@ mod tests {
                     result("c1", "local".into()),
                 ],
                 vec![resource.clone()],
+                vec![],
+            ),
+            (
+                "context Risso pinned after the last answer, after a report delivered while idle",
+                vec![
+                    Message::user("summarize the page".into()).with_user_origin(UserOrigin::Prompt),
+                    call("c1", "web_fetch"),
+                    result("c1", mark(&page, "Page.")),
+                    answer("Done."),
+                    notice(&report),
+                    Message::pinned_user("Pinned note.".into()).with_user_origin(UserOrigin::Risso),
+                ],
+                vec![page.clone()],
+                vec![report.clone()],
+            ),
+            (
+                "a message given while the turn ran, after a reply with no tool call",
+                vec![
+                    Message::user("summarize the page".into()).with_user_origin(UserOrigin::Prompt),
+                    call("c1", "web_fetch"),
+                    result("c1", mark(&page, "Page.")),
+                    answer("Here it is."),
+                    Message::user("and check the tests".into()).with_user_origin(UserOrigin::Steer),
+                    call("c2", "read_file"),
+                    result("c2", "local".into()),
+                ],
+                vec![page.clone()],
                 vec![],
             ),
             (

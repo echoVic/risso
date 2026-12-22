@@ -259,6 +259,30 @@ pub struct SystemPromptRecord {
     pub redacted: bool,
 }
 
+/// Who wrote a user message, as far as Risso recorded it. A reload reads it
+/// to tell where the turn under way began.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserOrigin {
+    /// Not recorded: the message was saved before Risso recorded it, or was
+    /// made where Risso does not say.
+    #[default]
+    Unrecorded,
+    /// A prompt a person gave that started a turn.
+    Prompt,
+    /// A message a person gave while a turn ran.
+    Steer,
+    /// Text Risso wrote: context it pins to the conversation, or the prompt
+    /// of a turn it started.
+    Risso,
+}
+
+impl UserOrigin {
+    pub fn is_unrecorded(&self) -> bool {
+        *self == Self::Unrecorded
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Message {
     System {
@@ -271,6 +295,7 @@ pub enum Message {
         content: String,
         images: Vec<ImageInput>,
         pinned: bool,
+        origin: UserOrigin,
     },
     Assistant {
         content: Option<String>,
@@ -352,6 +377,7 @@ impl Message {
             content,
             images: Vec::new(),
             pinned: false,
+            origin: UserOrigin::Unrecorded,
         }
     }
 
@@ -360,6 +386,7 @@ impl Message {
             content,
             images,
             pinned: false,
+            origin: UserOrigin::Unrecorded,
         }
     }
 
@@ -368,6 +395,7 @@ impl Message {
             content,
             images: Vec::new(),
             pinned: true,
+            origin: UserOrigin::Unrecorded,
         }
     }
 
@@ -376,7 +404,19 @@ impl Message {
             content,
             images,
             pinned: true,
+            origin: UserOrigin::Unrecorded,
         }
+    }
+
+    /// This message with `origin` recorded, when it is a user message.
+    pub fn with_user_origin(mut self, origin: UserOrigin) -> Self {
+        if let Self::User {
+            origin: recorded, ..
+        } = &mut self
+        {
+            *recorded = origin;
+        }
+        self
     }
 
     pub fn is_pinned(&self) -> bool {
@@ -1232,7 +1272,7 @@ impl Conversation {
     pub fn backtrack_last_user(&mut self) -> Option<String> {
         let index = self.messages.iter().rposition(|message| {
             matches!(message,
-                Message::User { content, images, pinned: false }
+                Message::User { content, images, pinned: false, .. }
                     if !images.is_empty() || !is_internal_image_analysis(content))
         })?;
         let prompt = match &self.messages[index] {
@@ -1256,7 +1296,7 @@ impl Conversation {
         let mut index = None;
         for (position, message) in self.messages.iter().enumerate() {
             if matches!(message,
-                Message::User { content, images, pinned }
+                Message::User { content, images, pinned, .. }
                     if is_rewindable_user_prompt(content, images, *pinned))
             {
                 if seen == ordinal {

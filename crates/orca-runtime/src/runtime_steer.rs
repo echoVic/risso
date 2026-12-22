@@ -1,6 +1,6 @@
 use std::io;
 
-use orca_core::conversation::{Conversation, Message};
+use orca_core::conversation::{Conversation, Message, UserOrigin};
 
 use crate::lifecycle::RuntimeTurnContext;
 use crate::thread_store::SessionWriter;
@@ -25,7 +25,7 @@ impl RuntimeSteerStep {
 
         let mut injected = 0;
         while steer_handle.consume_next(|text| {
-            let message = Message::user(text.to_owned());
+            let message = Message::user(text.to_owned()).with_user_origin(UserOrigin::Steer);
             if let Some(writer) = input.history_writer.as_deref_mut() {
                 writer.append_message(&message)?;
             }

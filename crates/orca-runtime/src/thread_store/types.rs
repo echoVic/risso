@@ -9,7 +9,7 @@ use orca_core::config::{
     ActivePermissionProfile, AdditionalWorkingDirectory, PermissionProfileNetworkAccess,
 };
 use orca_core::conversation::{
-    ImageInput, Message, NestedInstructionSource, NestedInstructionVersion, RawToolCall,
+    ImageInput, Message, NestedInstructionSource, NestedInstructionVersion, RawToolCall, UserOrigin,
 };
 use orca_core::cost_types::UsageTotals;
 use orca_core::event_schema::EventEnvelope;
@@ -599,6 +599,8 @@ pub(crate) enum StoredMessage {
         images: Vec<ImageInput>,
         #[serde(default)]
         pinned: bool,
+        #[serde(default, skip_serializing_if = "UserOrigin::is_unrecorded")]
+        origin: UserOrigin,
     },
     Assistant {
         content: Option<String>,
@@ -786,6 +788,16 @@ where
     Ok(serde_json::from_value(raw).ok())
 }
 
+/// An origin this build does not know, written by a newer one, reads as
+/// not recorded, so the message still loads.
+fn deserialize_user_origin<'de, D>(deserializer: D) -> Result<UserOrigin, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", tag = "role")]
 enum StoredMessageWire {
@@ -806,6 +818,8 @@ enum StoredMessageWire {
         images: Vec<ImageInput>,
         #[serde(default)]
         pinned: bool,
+        #[serde(default, deserialize_with = "deserialize_user_origin")]
+        origin: UserOrigin,
     },
     Assistant {
         content: Option<String>,
@@ -851,10 +865,12 @@ impl<'de> Deserialize<'de> for StoredMessage {
                 content,
                 images,
                 pinned,
+                origin,
             } => Ok(Self::User {
                 content,
                 images,
                 pinned,
+                origin,
             }),
             StoredMessageWire::Assistant {
                 content,
@@ -908,10 +924,12 @@ impl From<&Message> for StoredMessage {
                 content,
                 images,
                 pinned,
+                origin,
             } => Self::User {
                 content: content.clone(),
                 images: images.clone(),
                 pinned: *pinned,
+                origin: *origin,
             },
             Message::Assistant {
                 content,
@@ -967,10 +985,12 @@ impl From<StoredMessage> for Message {
                 content,
                 images,
                 pinned,
+                origin,
             } => Self::User {
                 content,
                 images,
                 pinned,
+                origin,
             },
             StoredMessage::Assistant {
                 content,
@@ -1289,5 +1309,33 @@ mod tests {
             serde_json::to_value(&metadata).unwrap()["agent_scope"]["root_thread_id"],
             "root-thread"
         );
+    }
+
+    #[test]
+    fn a_user_message_keeps_who_wrote_it_and_older_or_newer_files_still_load() {
+        use super::{Message, StoredMessage, UserOrigin};
+        let origin_of = |value: serde_json::Value| match Message::from(
+            serde_json::from_value::<StoredMessage>(value).unwrap(),
+        ) {
+            Message::User {
+                content, origin, ..
+            } => (content, origin),
+            other => panic!("a user message: {other:?}"),
+        };
+        for origin in [UserOrigin::Prompt, UserOrigin::Steer, UserOrigin::Risso] {
+            let message = Message::user("hello".into()).with_user_origin(origin);
+            let saved = serde_json::to_value(StoredMessage::from(&message)).unwrap();
+            assert_eq!(origin_of(saved), ("hello".into(), origin));
+        }
+        // Not recorded: saved as before, and a file without it loads.
+        let saved = serde_json::to_value(StoredMessage::from(&Message::user("hi".into()))).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({"role": "user", "content": "hi", "pinned": false})
+        );
+        assert_eq!(origin_of(saved), ("hi".into(), UserOrigin::Unrecorded));
+        // An origin a newer build wrote reads as not recorded.
+        let newer = serde_json::json!({"role": "user", "content": "hi", "origin": "someday"});
+        assert_eq!(origin_of(newer), ("hi".into(), UserOrigin::Unrecorded));
     }
 }

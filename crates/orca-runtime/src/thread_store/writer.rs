@@ -943,7 +943,7 @@ fn is_rewindable_user_message(message: &StoredMessage) -> bool {
     matches!(
         message,
         StoredMessage::User {
-            content, images, pinned
+            content, images, pinned, ..
         } if is_rewindable_user_prompt(content, images, *pinned)
     )
 }
@@ -4553,6 +4553,7 @@ mod tests {
                 content: "valid".to_string(),
                 images: Vec::new(),
                 pinned: false,
+                origin: Default::default(),
             },
         })
         .expect("serialize valid record");
@@ -4610,6 +4611,7 @@ mod tests {
                 content: "valid".to_string(),
                 images: Vec::new(),
                 pinned: false,
+                origin: Default::default(),
             },
         })
         .expect("serialize valid record");
@@ -4640,6 +4642,7 @@ mod tests {
                 content: "complete without newline".to_string(),
                 images: Vec::new(),
                 pinned: false,
+                origin: Default::default(),
             },
         })
         .expect("serialize valid record");
@@ -4660,6 +4663,7 @@ mod tests {
                 content: "valid prefix".to_string(),
                 images: Vec::new(),
                 pinned: false,
+                origin: Default::default(),
             },
         })
         .expect("serialize valid record");
@@ -4690,6 +4694,7 @@ mod tests {
                 content: "valid prefix".to_string(),
                 images: Vec::new(),
                 pinned: false,
+                origin: Default::default(),
             },
         })
         .expect("serialize valid record");
@@ -4727,6 +4732,7 @@ mod tests {
                 content: "compressed prefix".to_string(),
                 images: Vec::new(),
                 pinned: false,
+                origin: Default::default(),
             },
         })
         .expect("serialize valid record");

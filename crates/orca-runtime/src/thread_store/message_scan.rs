@@ -280,6 +280,7 @@ fn offer<T>(
             content,
             images,
             pinned,
+            ..
         } if is_rewindable_user_prompt(content, images, *pinned) => visit(SavedMessage {
             role: SavedRole::User,
             text: content,

@@ -172,6 +172,7 @@ mod tests {
                 content: "hello".to_string(),
                 images: Vec::new(),
                 pinned: false,
+                origin: Default::default(),
             },
             Message::Assistant {
                 cut_short: None,
@@ -198,6 +199,7 @@ mod tests {
             content: "hello".to_string(),
             images: Vec::new(),
             pinned: false,
+            origin: Default::default(),
         };
 
         let item = message_to_thread_json(&message);

@@ -1142,7 +1142,10 @@ impl InteractiveSession {
 
     pub fn add_pinned_context(&mut self, content: String) {
         self.conversation.add_user_pinned(content);
-        if let Some(message) = self.conversation.messages.last().cloned() {
+        // Risso wrote it: a reload must not take it for a person's prompt.
+        if let Some(message) = self.conversation.messages.pop() {
+            let message = message.with_user_origin(orca_core::conversation::UserOrigin::Risso);
+            self.conversation.messages.push(message.clone());
             self.append_message(&message);
         }
     }
@@ -3067,6 +3070,7 @@ mod tests {
                     content: "previous".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
                 })
                 .expect("message");
             writer.complete("success").expect("complete");
@@ -3163,6 +3167,7 @@ mod tests {
                     content: "previous".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
                 })
                 .expect("message");
             writer.complete("success").expect("complete");

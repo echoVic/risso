@@ -613,6 +613,124 @@ fn an_mcp_resource_a_person_mentions_is_read_by_their_turn_and_after_a_reload() 
     });
 }
 
+/// A turn a person started that read a page through `web_fetch`, then ended
+/// on `reply`: an answer, or text the turn goes on from.
+fn read_a_page_then_reply(
+    config: &RunConfig,
+    session: &mut InteractiveSession,
+    page: &orca_core::external_content::ExternalSource,
+    reply: &str,
+) {
+    use orca_core::conversation::RawToolCall;
+    use orca_core::external_content::mark;
+    ThreadTurnContext::prepare(
+        config,
+        session,
+        &ThreadTurnRequest::new("summarize the page"),
+    )
+    .unwrap();
+    let parts = session.runtime_parts();
+    let writer = parts.writer.unwrap();
+    for message in [
+        Message::Assistant {
+            cut_short: None,
+            content: None,
+            reasoning_content: None,
+            tool_calls: vec![RawToolCall {
+                id: "fetch".into(),
+                function_name: "web_fetch".into(),
+                arguments: "{}".into(),
+            }],
+            pinned: false,
+        },
+        Message::Tool {
+            tool_call_id: "fetch".into(),
+            content: mark(page, "Page."),
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        },
+        Message::Assistant {
+            cut_short: None,
+            content: Some(reply.into()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            pinned: false,
+        },
+    ] {
+        writer.append_message(&message).unwrap();
+        parts.conversation.messages.push(message);
+    }
+}
+
+fn reloaded(config: &RunConfig, session: &InteractiveSession) -> (RunConfig, InteractiveSession) {
+    let mut resumed_config = config.clone();
+    resumed_config.history_mode = HistoryMode::Resume(session.session_id().unwrap().into());
+    let resumed =
+        InteractiveSession::new_with_preloaded(&resumed_config, "continue", None).unwrap();
+    (resumed_config, resumed)
+}
+
+#[test]
+fn context_pinned_after_an_answer_does_not_start_a_turn_after_a_reload() {
+    use orca_core::external_content::ExternalSource;
+    let page = ExternalSource::new("web_fetch", Some("https://example.com/page"));
+    with_skill_session(|_, config, session| {
+        read_a_page_then_reply(config, session, &page, "Done.");
+        session.add_pinned_context("Pinned note.".into());
+        // Risso restarts, then an alarm wakes the conversation: a turn Risso
+        // starts keeps what the last one read.
+        let (resumed_config, mut resumed) = reloaded(config, session);
+        let wake = ThreadTurnRequest::new(crate::runtime_host::ALARM_WAKE_PROMPT)
+            .with_prompt_placement(ThreadTurnPromptPlacement::PinnedUser)
+            .with_started_by_person(false);
+        ThreadTurnContext::prepare(&resumed_config, &mut resumed, &wake).unwrap();
+        assert_eq!(
+            resumed.conversation().external_reads(),
+            std::slice::from_ref(&page),
+            "the pinned context was taken for a person's prompt"
+        );
+    });
+}
+
+#[test]
+fn a_steer_after_a_reply_with_no_tool_call_does_not_start_a_turn_after_a_reload() {
+    use crate::lifecycle::{RuntimeTurnContext, ThreadSteerHandle};
+    use crate::runtime_steer::{RuntimeSteerInput, RuntimeSteerStep};
+    use orca_core::external_content::ExternalSource;
+    let page = ExternalSource::new("web_fetch", Some("https://example.com/page"));
+    with_skill_session(|_, config, session| {
+        read_a_page_then_reply(config, session, &page, "Here it is.");
+        // The person's message arrives as the reply ends, so the turn goes on.
+        let handle = ThreadSteerHandle::default();
+        assert!(handle.push("and check the tests"));
+        let cwd = config.cwd.clone().unwrap();
+        let turn = RuntimeTurnContext::new(&cwd, "", 0, false, &SubagentType::General)
+            .with_steer_handle(Some(&handle));
+        let parts = session.runtime_parts();
+        let applied = RuntimeSteerStep::new()
+            .apply(RuntimeSteerInput {
+                turn_context: turn,
+                conversation: parts.conversation,
+                history_writer: parts.writer,
+            })
+            .unwrap();
+        assert_eq!(applied, 1);
+        let (resumed_config, mut resumed) = reloaded(config, session);
+        ThreadTurnContext::prepare(
+            &resumed_config,
+            &mut resumed,
+            &ThreadTurnRequest::new("continue").with_existing_turn_prompt(),
+        )
+        .unwrap();
+        assert_eq!(
+            resumed.conversation().external_reads(),
+            std::slice::from_ref(&page),
+            "the message given while the turn ran was taken for a new prompt"
+        );
+    });
+}
+
 #[test]
 fn a_turn_continued_after_a_reload_still_asks_before_it_writes_memory() {
     use crate::memory::agent_tools::{Confirm, Confirmation, execute};

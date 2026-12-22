@@ -2376,6 +2376,7 @@ pub fn render_summary_delta(collapsed: &[Message]) -> RenderedSummaryDelta {
                 content,
                 images,
                 pinned,
+                origin,
             } => {
                 let mut summary_content = content.clone();
                 if !images.is_empty() {
@@ -2392,6 +2393,7 @@ pub fn render_summary_delta(collapsed: &[Message]) -> RenderedSummaryDelta {
                     content: rendered,
                     images: Vec::new(),
                     pinned: *pinned,
+                    origin: *origin,
                 }
             }
             Message::Assistant {

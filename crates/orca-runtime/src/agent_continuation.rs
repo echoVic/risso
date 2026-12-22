@@ -28,8 +28,8 @@ use orca_core::conversation::{
     NestedInstructionSource, NestedInstructionVersion, PLAN_CONTEXT_FRAGMENT_ID,
     PLAN_CONTEXT_MAX_TOKENS, ProviderForkPrefix, RUNTIME_CONTEXT_FRAGMENT_ID,
     RUNTIME_CONTEXT_MAX_TOKENS, RawToolCall, SKILL_CONTEXT_FRAGMENT_ID, SKILL_CONTEXT_MAX_TOKENS,
-    SKILLS_CONTEXT_FRAGMENT_ID, SummaryState, SystemPromptRecord, normalize_tool_boundaries,
-    repaired_missing_tool_result,
+    SKILLS_CONTEXT_FRAGMENT_ID, SummaryState, SystemPromptRecord, UserOrigin,
+    normalize_tool_boundaries, repaired_missing_tool_result,
 };
 use orca_core::external_config::ExternalToolConfig;
 use orca_core::subagent_config::FrozenAgentConfig;
@@ -683,6 +683,7 @@ impl StoredChildMessage {
                 content,
                 images,
                 pinned,
+                ..
             } => Self::User {
                 content: content.clone(),
                 images: images.clone(),
@@ -739,6 +740,7 @@ impl StoredChildMessage {
                 content: content.clone(),
                 images: images.clone(),
                 pinned: *pinned,
+                origin: UserOrigin::Unrecorded,
             },
             Self::Assistant {
                 content,

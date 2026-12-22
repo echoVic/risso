@@ -11,7 +11,7 @@ use std::time::Duration;
 use orca_core::brand::launched_command_name;
 use orca_core::cancel::CancelToken;
 use orca_core::config::{HistoryMode, OutputFormat, RunConfig};
-use orca_core::conversation::Message;
+use orca_core::conversation::{Message, UserOrigin};
 use orca_core::cost_types::UsageTotals;
 use orca_core::event_schema::{EventFactory, RunStatus};
 use orca_core::event_sink::{EventObserver, EventSink};
@@ -529,11 +529,14 @@ impl<'a> ThreadTurnContext<'a> {
             // the last one. A turn Risso starts (an alarm, a wake for finished
             // agents, a goal's next step, a finished workflow's result) keeps
             // what the last one read.
-            if request.started_by_person() && !crate::runtime_host::written_by_risso(&prompt) {
-                parts.conversation.start_turn_external_reads();
-            } else {
-                parts.conversation.continue_turn_external_reads();
-            }
+            let origin =
+                if request.started_by_person() && !crate::runtime_host::written_by_risso(&prompt) {
+                    parts.conversation.start_turn_external_reads();
+                    UserOrigin::Prompt
+                } else {
+                    parts.conversation.continue_turn_external_reads();
+                    UserOrigin::Risso
+                };
             // What the prompt brings in from outside, such as an MCP
             // resource a person mentioned, is read by this turn.
             for source in orca_core::external_content::marked_sources(&prompt) {
@@ -548,12 +551,15 @@ impl<'a> ThreadTurnContext<'a> {
                 }
                 parts.conversation.messages.push(note);
             }
+            // Saved with the prompt, so a reload can tell where a person
+            // started a turn.
             let message = match request.prompt_placement() {
                 ThreadTurnPromptPlacement::BacktrackableUser => {
-                    Message::user_with_images(prompt.clone(), images)
+                    Message::user_with_images(prompt.clone(), images).with_user_origin(origin)
                 }
                 ThreadTurnPromptPlacement::PinnedUser => {
                     Message::pinned_user_with_images(prompt.clone(), images)
+                        .with_user_origin(origin)
                 }
                 ThreadTurnPromptPlacement::PinnedSystem => Message::pinned_system(prompt.clone()),
                 ThreadTurnPromptPlacement::ExistingTurn => unreachable!(),
