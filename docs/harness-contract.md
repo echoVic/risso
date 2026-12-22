@@ -422,6 +422,12 @@ rewind appends a `session.rewind` record that the transcript loader folds in:
  "recorded_at":"..."}
 ```
 
+In a running conversation, the runtime then removes the items of the removed
+turns from the conversation's surface, so the terminal UI, a switch back to the
+conversation and a resume show the kept conversation. After `risso rewind`,
+which runs outside the conversation, this happens the next time the
+conversation is opened.
+
 Rewind never changes recorded token usage or budget history, and it keeps the
 same session id. A file restore is refused when the workspace moved: the
 session metadata's `cwd` and the target snapshot's `root` are compared after

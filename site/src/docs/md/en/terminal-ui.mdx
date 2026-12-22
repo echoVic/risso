@@ -134,11 +134,12 @@ With an empty input, `Esc` takes back your last message: the conversation
 rewinds to before it and the message returns to the input as you typed it, so
 you can edit it. Turns Risso started after it, for an alarm, finished agents or
 a goal's next step, go with it. A saved conversation keeps this rewind, as it
-keeps one made with `/rewind`: after a resume the message stays taken back, the
-model does not read it, and `/rewind` no longer lists it. If the rewind cannot
-be saved, nothing is taken back and Risso says why. Files and resources its `@`
-mentions attached do not come back with it; choose them again from the `@` list
-to attach them. Text you typed that looks like an attachment comes back whole.
+keeps one made with `/rewind`: after a resume, or a switch to another
+conversation and back, the message and what came after it are not shown, the
+model does not read them, and `/rewind` no longer lists the message. If the
+rewind cannot be saved, nothing is taken back and Risso says why. Files and
+resources its `@` mentions attached do not come back with it; choose them again
+from the `@` list to attach them. Text you typed that looks like an attachment comes back whole.
 A message an MCP prompt sent leaves the input empty, since you did not type its
 text. A message saved before Risso recorded what you typed comes back whole, as
 it was saved, with what its `@` mentions attached. `/rewind` puts a message back
