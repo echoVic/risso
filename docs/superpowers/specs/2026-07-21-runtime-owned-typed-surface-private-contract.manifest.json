@@ -4860,7 +4860,7 @@
         "crates/orca-tui/src/hosted_controller.rs:468"
       ],
       "interaction_mutation",
-      "UserAction::ResolveBackgroundApproval{id,approved,confirmed_mcp_definition_digest}",
+      "UserAction::ResolveBackgroundApproval{id,approved,confirmed_mcp_definition_digest,kept_rule,by_the_mode}",
       "RespondInteraction(exact BackgroundApproval route)",
       "RespondInteraction(exact BackgroundApproval route)",
       [

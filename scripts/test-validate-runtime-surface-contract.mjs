@@ -1159,8 +1159,8 @@ expectReviewedDrift("source ACP dispositions cannot authorize themselves", (mani
   for (const [actionId, pattern, replacement] of [
     [
       "ResolveBackgroundApproval",
-      /\bHostedTaskAction::ResolveBackgroundApproval\s*\{\s*id\s*,\s*approved\s*,\s*confirmed_mcp_definition_digest\s*,?\s*\}/,
-      "HostedTaskAction::RemovedResolveBackgroundApproval { id, approved, confirmed_mcp_definition_digest }",
+      /\bHostedTaskAction::ResolveBackgroundApproval\s*\{\s*id\s*,\s*approved\s*,\s*confirmed_mcp_definition_digest\s*,\s*kept_rule\s*,\s*by_the_mode\s*,?\s*\}/,
+      "HostedTaskAction::RemovedResolveBackgroundApproval { id, approved, confirmed_mcp_definition_digest, kept_rule, by_the_mode }",
     ],
     [
       "StopTask",
@@ -1205,8 +1205,8 @@ expectReviewedDrift("source ACP dispositions cannot authorize themselves", (mani
     [
       "ResolveBackgroundApproval",
       "ResolveBackgroundApproval",
-      /\bHostedTaskAction::ResolveBackgroundApproval\s*\{\s*id\s*,\s*approved\s*,\s*confirmed_mcp_definition_digest\s*,?\s*\}\s*=>/,
-      "HostedTaskAction::RemovedResolveBackgroundApproval { id, approved, confirmed_mcp_definition_digest } =>",
+      /\bHostedTaskAction::ResolveBackgroundApproval\s*\{\s*id\s*,\s*approved\s*,\s*confirmed_mcp_definition_digest\s*,\s*kept_rule\s*,\s*by_the_mode\s*,?\s*\}\s*=>/,
+      "HostedTaskAction::RemovedResolveBackgroundApproval { id, approved, confirmed_mcp_definition_digest, kept_rule, by_the_mode } =>",
     ],
     [
       "StopTask",

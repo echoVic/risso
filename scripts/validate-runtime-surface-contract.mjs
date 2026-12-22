@@ -804,11 +804,11 @@ const TUI_ACTION_SOURCE_ANCHORS = new Map([
     new Map([
       [
         "crates/orca-tui/src/hosted_controller.rs",
-        /\bHostedTaskAction::ResolveBackgroundApproval\s*\{\s*id\s*,\s*approved\s*,\s*confirmed_mcp_definition_digest\s*,?\s*\}/,
+        /\bHostedTaskAction::ResolveBackgroundApproval\s*\{\s*id\s*,\s*approved\s*,\s*confirmed_mcp_definition_digest\s*,\s*kept_rule\s*,\s*by_the_mode\s*,?\s*\}/,
       ],
       [
         "crates/orca-tui/src/background_tasks.rs",
-        /\bHostedTaskAction::ResolveBackgroundApproval\s*\{\s*id\s*,\s*approved\s*,\s*confirmed_mcp_definition_digest\s*,?\s*\}\s*=>/,
+        /\bHostedTaskAction::ResolveBackgroundApproval\s*\{\s*id\s*,\s*approved\s*,\s*confirmed_mcp_definition_digest\s*,\s*kept_rule\s*,\s*by_the_mode\s*,?\s*\}\s*=>/,
       ],
     ]),
   ],
@@ -1362,6 +1362,11 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ],
   ["crates/orca-tui/src/state_reducer.rs:update:self.workflow_provider_retries.insert", 1],
   ["crates/orca-tui/src/state_reducer.rs:update:self.accepted_mcp_definitions.insert", 1],
+  ["crates/orca-tui/src/approval_actions.rs:resolve_approval:state.asked_parked_calls.insert", 1],
+  [
+    "crates/orca-tui/src/background_approval_actions.rs:ask_for_a_call_parked_in_the_foreground:state.asked_parked_calls.insert",
+    1,
+  ],
   ["crates/orca-tui/src/types.rs:reset_view_projection:self.workflow_provider_retries.clear", 1],
   [
     "crates/orca-tui/src/types.rs:reset_view_projection:self.announced_startup_warnings.clear",
@@ -1596,7 +1601,7 @@ const BASELINE_HARMLESS_ASSOCIATED_FUNCTION_SHA256 = new Map([
   ],
   [
     "crates/orca-tui/src/surface_client.rs:stop_task",
-    "c82e1f378534ac1642b3b4b1b5d3a30ed12286fb50da6a045916929a59111ad2",
+    "6e02f810e4129c0b8afbe889d0efcf65eef88b2bc5eda1c2092aa276f2b28180",
   ],
 ]);
 const BASELINE_UNRESOLVED_USER_ACTION_SEND_FUNCTION_SHA256 = new Map([]);
