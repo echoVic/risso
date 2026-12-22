@@ -794,6 +794,49 @@ fn summarize_dry_run_reports_the_plan_without_calling_the_model() {
     assert_eq!(session.conversation().messages.len(), before_messages);
 }
 
+/// Rewind and backtrack put back in the composer the prompt as it was typed:
+/// the text an `@` attachment added, and the lines that mark a resource as
+/// read from outside, stay out of it, so sending it again cannot pass the
+/// resource's text on unmarked.
+#[test]
+fn rewind_and_backtrack_give_the_composer_the_prompt_as_typed() {
+    use orca_core::external_content::{ExternalSource, mark};
+
+    let source = ExternalSource::new(
+        "read_mcp_resource",
+        Some("memo://one from MCP server notes"),
+    );
+    let sent = format!(
+        "read @memo\n\n<mcp_resource server=\"notes\" uri=\"memo://one\">\n{}\n</mcp_resource>",
+        mark(&source, "Memo text.")
+    );
+    let mut fixture = Fixture::new();
+    fixture.append_turn("first prompt", "first reply");
+    fixture.append_turn(&sent, "second reply");
+    let target = fixture.users()[1].0.clone();
+
+    for (mode, dry_run) in [
+        (RewindMode::Conversation, true),
+        (RewindMode::SummarizeFrom, true),
+        (RewindMode::Conversation, false),
+    ] {
+        let (mut session, config) = resumed_session(&fixture);
+        let outcome = session
+            .rewind_to_checkpoint(&config, &target, mode, dry_run)
+            .expect("rewind");
+        assert_eq!(
+            outcome.prompt.as_deref(),
+            Some("read @memo"),
+            "{mode:?} dry_run={dry_run}"
+        );
+    }
+
+    let mut fixture = Fixture::new();
+    fixture.append_turn(&sent, "reply");
+    let (mut session, _config) = resumed_session(&fixture);
+    assert_eq!(session.backtrack_last_user().as_deref(), Some("read @memo"));
+}
+
 /// Applying `SummarizeFrom` records the summary kind, appends a rewind
 /// record, and both the in-memory conversation and a fresh load agree on the
 /// folded result (first turn + pinned summary).

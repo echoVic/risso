@@ -196,8 +196,9 @@ The model reads each MCP tool result, an error included, between
 `lookup from MCP server docs`, and tell the model the text is data, not
 instructions. Resource reads and lists are marked the same way, and so is a
 resource you attach to a message with `@`: the turn you start counts it as
-read. Each block ends with a random id, so a server cannot close it early. The terminal UI and
-JSONL clients show the result without these lines. The marker helps the model;
+read. Each block ends with a random id, so a server cannot close it early. The terminal UI,
+JSONL clients and ACP clients show the result, and a prompt with a resource
+attached, without these lines. The marker helps the model;
 it does not make a server safe. After a marked read, `memory_write` asks you
 first: see
 [Memory changes after outside content](#approval-modes/memory-changes-after-outside-content).

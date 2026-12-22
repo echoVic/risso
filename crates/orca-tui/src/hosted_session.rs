@@ -1294,6 +1294,7 @@ fn chat_messages_from_history(
             if images.is_empty() && is_internal_image_analysis(&content) {
                 return Vec::new();
             }
+            let content = orca_core::external_content::unmark(&content);
             let (visible, attachments) = ComposerImageState::restore_from_inputs(&content, images);
             let mut messages = vec![ChatMessage::User(visible)];
             messages.extend(

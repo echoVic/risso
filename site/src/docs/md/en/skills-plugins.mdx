@@ -51,5 +51,9 @@ keeps it available for follow-up prompts until context compaction. When a
 body exceeds 4,096 tokens, Risso points to `read_skill` for the rest. The TUI
 also shows discovered skills in mention search.
 
+Only text you type invokes a skill. A `$id` inside a file, MCP resource, skill
+or plugin you attach with `@`, or inside text Risso marks as read from outside
+the workspace, does not.
+
 There is no public command for loading or unloading a skill. Add, edit, or
 remove its SKILL.md file, then start the task that mentions it.

@@ -112,7 +112,13 @@ pub(crate) fn append_mentions(
     cwd: &Path,
     prompt: &str,
 ) -> io::Result<()> {
-    let mentions = skills::mentioned_skill_mentions(prompt);
+    // Only what was typed may invoke a skill: not what an @-mention pulled
+    // in, and not text marked as read from outside, where a page or an MCP
+    // server could name a skill and its argument.
+    let typed = crate::mentions::typed_text(prompt);
+    let mentions = skills::mentioned_skill_mentions(
+        &orca_core::external_content::outside_marked_blocks(typed),
+    );
     if mentions.is_empty() {
         return Ok(());
     }
@@ -138,7 +144,11 @@ pub(crate) fn append_mentions(
             let budget =
                 SKILL_CONTEXT_MAX_TOKENS.saturating_sub(DefaultTokenCounter.count_text(&header));
             let body = truncate_text_to_token_limit(&expanded, budget, &DefaultTokenCounter);
-            messages.push(Message::pinned_user(format!("{header}{body}")));
+            // Risso wrote it: a reload must not take it for a person's prompt.
+            messages.push(
+                Message::pinned_user(format!("{header}{body}"))
+                    .with_user_origin(orca_core::conversation::UserOrigin::Risso),
+            );
         }
         for message in messages {
             if let Some(writer) = writer.as_deref_mut() {

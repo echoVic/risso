@@ -2982,6 +2982,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(prepared.persisted_analyses.len(), 1);
+        // Risso wrote it: a reload must not take it for a person's prompt.
+        assert!(matches!(
+            &prepared.persisted_analyses[0],
+            orca_core::conversation::Message::User {
+                origin: orca_core::conversation::UserOrigin::Risso,
+                ..
+            }
+        ));
         let analysis = prepared.persisted_analyses[0].content_str().unwrap();
         let record: serde_json::Value =
             serde_json::from_str(analysis.split_once('\n').unwrap().1).unwrap();

@@ -188,7 +188,8 @@ pub(crate) fn prepare_image_conversation_with_usage(
         }
         // JSON contains quoted instructions as data. The user role and prefix
         // preserve the existing compaction grouping without system authority.
-        let message = Message::user(render_analysis_message(&analysis, &description));
+        let message = Message::user(render_analysis_message(&analysis, &description))
+            .with_user_origin(orca_core::conversation::UserOrigin::Risso);
         prepared.messages.push(message);
     }
     refresh_snapshot_status(&mut prepared, &observations, query);

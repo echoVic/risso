@@ -13331,8 +13331,12 @@ fn surface_input_for_persisted_presentation(
     }
 }
 
+/// What people see of a prompt: the text the model read, without the lines
+/// that mark text as read from outside.
 fn surface_input_presentation_text(input: &surface::SurfaceInput) -> surface::DisplayText {
-    surface_persisted_display_text(input.canonical_text.as_str())
+    surface_persisted_display_text(&orca_core::external_content::unmark(
+        input.canonical_text.as_str(),
+    ))
 }
 
 pub(crate) fn surface_persisted_display_text(text: &str) -> surface::DisplayText {
@@ -25104,13 +25108,13 @@ impl ThreadActor {
 
     fn persist_pending_steer_inputs(&self, state: &mut ThreadActorState, active: &ActiveOperation) {
         for input in active.steer_handle.drain() {
-            let message = Message::user(input);
-            state
-                .thread
-                .session_mut()
-                .conversation_mut()
-                .messages
-                .push(message.clone());
+            let conversation = state.thread.session_mut().conversation_mut();
+            crate::runtime_steer::note_steered_resources(conversation, &input);
+            // Saved as a steer, as a message the turn reads is: a reload must
+            // not take it for a person's new prompt.
+            let message =
+                Message::user(input).with_user_origin(orca_core::conversation::UserOrigin::Steer);
+            conversation.messages.push(message.clone());
             state.thread.session_mut().append_message(&message);
         }
     }

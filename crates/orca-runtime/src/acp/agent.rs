@@ -4678,6 +4678,90 @@ mod tests {
         assert!(error.contains("after durable terminal EndTurn"));
     }
 
+    /// A turn that attached an MCP resource reaches a client following the
+    /// session as it happens, without the lines that mark the resource's text.
+    #[tokio::test]
+    async fn a_followed_prompt_shows_an_attached_resource_without_its_marker_lines() {
+        use orca_core::external_content::{ExternalSource, mark};
+
+        const TIMEOUT: Duration = Duration::from_secs(10);
+        let cwd = tempfile::tempdir().unwrap();
+        let config = test_run_config(cwd.path().to_path_buf());
+        let source = ExternalSource::new(
+            "read_mcp_resource",
+            Some("memo://one from MCP server notes"),
+        );
+        let resource = |text: &str| {
+            format!(
+                "summarize @memo\n\n<mcp_resource server=\"notes\" uri=\"memo://one\">\n{text}\n</mcp_resource>"
+            )
+        };
+        let sent = resource(&mark(&source, "Memo text."));
+        let host = RuntimeHost::start().unwrap();
+        let surface_host = host.surface_handle().bind_new_connection();
+        let config_for_thread = config.clone();
+        let thread = tokio::task::spawn_blocking(move || {
+            surface_host
+                .start_thread(config_for_thread, "ACP followed prompt")
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let surface = thread.acp_surface().unwrap();
+        let session_id = SessionId::new("followed-resource-prompt");
+        let (observer_tx, mut observer_rx) = mpsc::channel(128);
+        let observer = super::super::observer::Observer::start(
+            surface.clone(),
+            session_id.clone(),
+            AcpNotificationSender::Buffered(observer_tx),
+            config.approval_mode,
+            config,
+        )
+        .await
+        .unwrap();
+        let (prompt_tx, _prompt_rx) = mpsc::channel(128);
+        let (operation_id, result) = tokio::time::timeout(
+            TIMEOUT,
+            tokio::task::spawn_blocking(move || {
+                let capabilities = AcpClientCapabilityProfile::negotiated_for_test();
+                let input =
+                    decode_prompt_content(&[ContentBlock::from(sent)], capabilities).unwrap();
+                let prepared =
+                    prepare_surface_prompt(&surface, &session_id, input, 1, capabilities, None)
+                        .unwrap();
+                let operation_id = prepared.operation_id.clone();
+                let result = drain_surface_prompt(
+                    prepared,
+                    session_id,
+                    AcpNotificationSender::Buffered(prompt_tx),
+                );
+                (operation_id, result)
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        result.unwrap();
+        observer
+            .delivery()
+            .wait_terminal(&operation_id)
+            .await
+            .unwrap();
+        let mut shown = Vec::new();
+        while let Ok(note) = observer_rx.try_recv() {
+            if let SessionUpdate::UserMessageChunk(chunk) = note.update
+                && let ContentBlock::Text(text) = chunk.content
+            {
+                shown.push(text.text);
+            }
+        }
+        drop(observer);
+        tokio::task::spawn_blocking(move || host.shutdown().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(shown, [resource("Memo text.")]);
+    }
+
     #[tokio::test]
     async fn a_kept_reply_with_split_redaction_is_not_resent() {
         use std::io::{BufRead, BufReader, Read, Write};
