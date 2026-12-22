@@ -889,7 +889,7 @@ pub(crate) fn stop_task(
             BackgroundApprovalAnswer::Answered(_) => {
                 Ok((projection, TaskStopDisposition::Stopping))
             }
-            BackgroundApprovalAnswer::AlreadyAnswered => Err(
+            BackgroundApprovalAnswer::AnsweredBefore { .. } => Err(
                 "its waiting call was answered meanwhile; stop it again if it still runs"
                     .to_string()
                     .into(),
@@ -1368,8 +1368,65 @@ pub(crate) fn foreground_task(
 pub(crate) enum BackgroundApprovalAnswer {
     /// The answer reached the call of the task with this id.
     Answered(String),
-    /// The call was answered before: nothing was sent and no task moved.
-    AlreadyAnswered,
+    /// The call was answered before, here or in another terminal, and the
+    /// runtime kept that answer: this one was not used. `allowed` is the
+    /// answer kept, when known.
+    AnsweredBefore { allowed: Option<bool> },
+}
+
+/// The answer `receipt` records to a parked call, if it is one: whether it
+/// allowed the call.
+fn allowed_by(
+    receipt: &orca_runtime::surface::SurfaceInteractionResolutionReceipt,
+) -> Option<bool> {
+    match receipt.safe_projection {
+        orca_runtime::surface::SurfaceInteractionSafeProjection::BackgroundApproval { allowed } => {
+            Some(allowed)
+        }
+        _ => None,
+    }
+}
+
+/// What tests run once the answer to a parked call is ready to go and
+/// before it is sent, by the call's id: what another terminal may do in
+/// that window.
+#[cfg(test)]
+type BeforeTheAnswerIsSent = Vec<(String, Box<dyn FnOnce() + Send>)>;
+#[cfg(test)]
+static BEFORE_THE_ANSWER_IS_SENT: std::sync::Mutex<BeforeTheAnswerIsSent> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Runs `then` once the answer to the parked call `call_id` is ready to go,
+/// before it is sent.
+#[cfg(test)]
+pub(crate) fn before_the_answer_is_sent_for_test(
+    call_id: &str,
+    then: impl FnOnce() + Send + 'static,
+) {
+    BEFORE_THE_ANSWER_IS_SENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push((call_id.to_string(), Box::new(then)));
+}
+
+fn before_the_answer_is_sent(call_id: &str) {
+    #[cfg(test)]
+    {
+        let then = {
+            let mut hooks = BEFORE_THE_ANSWER_IS_SENT
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            hooks
+                .iter()
+                .position(|(id, _)| id == call_id)
+                .map(|index| hooks.remove(index).1)
+        };
+        if let Some(then) = then {
+            then();
+        }
+    }
+    #[cfg(not(test))]
+    let _ = call_id;
 }
 
 pub(crate) fn resolve_background_approval(
@@ -1433,14 +1490,19 @@ pub(crate) fn resolve_background_approval(
         }
         // A card shown before the call was answered, here or in another
         // terminal: the answer is not sent, and the task stays where it is.
-        if snapshot
-            .interactions
-            .iter()
-            .any(|interaction| for_the_call(&interaction))
-        {
+        if let Some(answered) = snapshot.interactions.iter().find(for_the_call) {
+            let allowed = match &answered.lifecycle {
+                orca_runtime::surface::SurfaceInteractionLifecycle::Resolved { receipt } => {
+                    allowed_by(receipt)
+                }
+                _ => None,
+            };
             let projection = SurfaceProjectionState::from_surface_snapshot(snapshot);
             detach(&surface, &attachment.client);
-            return Ok((BackgroundApprovalAnswer::AlreadyAnswered, projection));
+            return Ok((
+                BackgroundApprovalAnswer::AnsweredBefore { allowed },
+                projection,
+            ));
         }
         let last_observed = format!(
             "tasks={} interactions={} background={} history={}",
@@ -1544,6 +1606,9 @@ pub(crate) fn resolve_background_approval(
     } else {
         SurfaceAllowDeny::Deny
     };
+    before_the_answer_is_sent(approval_id);
+    // Whether an earlier try may have reached the runtime unanswered.
+    let mut tried_before = false;
     let result = loop {
         match attachment.client.respond_interaction_by_id(
             SurfaceRequestId::new(),
@@ -1558,14 +1623,27 @@ pub(crate) fn resolve_background_approval(
             Err(orca_runtime::surface::SurfaceClientCommandError::RuntimeUnavailable)
                 if Instant::now() < deadline =>
             {
+                tried_before = true;
                 std::thread::sleep(Duration::from_millis(10));
             }
             result => break result,
         }
     }
     .map_err(|error| format!("background approval response failed: {error:?}"));
-    match result? {
-        MutationReply::Committed { .. } => {}
+    // Another terminal may answer between the look above and this answer:
+    // the runtime then keeps the first, and says so. The same answer, kept
+    // from a try that reached the runtime but heard nothing back, is this
+    // one.
+    let answered_before = match result? {
+        MutationReply::Committed { value, .. } => match value.disposition {
+            orca_runtime::surface::RespondInteractionDisposition::Resolved { .. } => None,
+            orca_runtime::surface::RespondInteractionDisposition::AlreadyResolved {
+                winning_receipt,
+            } => {
+                let allowed = allowed_by(&winning_receipt);
+                (!tried_before || allowed != Some(approved)).then_some(allowed)
+            }
+        },
         MutationReply::Deferred { .. } => {
             return Err("background approval response was deferred".to_string());
         }
@@ -1574,7 +1652,7 @@ pub(crate) fn resolve_background_approval(
                 "background approval response was not committed: {mutation:?}"
             ));
         }
-    }
+    };
     if let Some((mut guard, mut projection)) = foreground_run.take() {
         projection.focus_operation(operation_id.clone());
         let outcome = drain_operation(
@@ -1598,7 +1676,10 @@ pub(crate) fn resolve_background_approval(
     }
     let snapshot = read_snapshot(thread).map_err(|error| error.to_string())?;
     Ok((
-        BackgroundApprovalAnswer::Answered(task_id),
+        match answered_before {
+            Some(allowed) => BackgroundApprovalAnswer::AnsweredBefore { allowed },
+            None => BackgroundApprovalAnswer::Answered(task_id),
+        },
         SurfaceProjectionState::from_surface_snapshot(&snapshot),
     ))
 }

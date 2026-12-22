@@ -1511,7 +1511,7 @@ mod tests {
             matches!(
                 tui.state.transcript.messages.last(),
                 Some(ChatMessage::System { text, .. })
-                    if text == "This call was already answered; nothing was changed."
+                    if text == "This call was already denied; your answer was not used."
             ),
             "{:?}",
             tui.state.transcript.messages.last()
@@ -1521,6 +1521,76 @@ mod tests {
                 && stopped.status == TaskStatus::Cancelled
                 && stopped.is_backgrounded
         }));
+        tui.quit();
+    }
+
+    /// Another terminal denies the call while this one sends its "allow":
+    /// the runtime keeps the first answer, and the person here is told that
+    /// theirs was not used, not that the turn goes on.
+    #[cfg(unix)]
+    #[test]
+    fn allowing_a_card_another_terminal_denies_meanwhile_says_the_answer_was_not_used() {
+        let (_home, _model, request, mut tui) = a_first_turn_moved_to_the_background();
+        request.call(
+            "bash",
+            serde_json::json!({"command": "touch made-by-the-call"}),
+            120,
+        );
+        tui.until("the dock to count the call", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(crate::workflow_panel::is_pending_background_approval)
+        });
+        let task = parked_task(&tui);
+        let call_id = task
+            .pending_tool_call
+            .as_ref()
+            .expect("the call")
+            .id
+            .clone();
+        assert!(tui.state.open_pending_background_approval_dialog());
+
+        let thread = tui
+            .control()
+            .runtime_thread()
+            .expect("the conversation")
+            .typed_surface();
+        let denied_elsewhere = call_id.clone();
+        crate::surface_client::before_the_answer_is_sent_for_test(&call_id, move || {
+            // Another terminal denies the call, as a TUI answers one.
+            let (other_terminal, _) = crossbeam_channel::unbounded();
+            crate::surface_client::resolve_background_approval(
+                &thread,
+                &denied_elsewhere,
+                false,
+                None,
+                &crate::operation_controller::TuiSurfaceTaskControl::new(),
+                &other_terminal,
+            )
+            .expect("the other terminal answers");
+        });
+
+        allow_once(&mut tui);
+        tui.until_event("what became of the answer", |event| {
+            matches!(event, TuiEvent::Notice(_) | TuiEvent::Error(_))
+        });
+
+        assert!(
+            matches!(
+                tui.state.transcript.messages.last(),
+                Some(ChatMessage::System { text, .. })
+                    if text == "This call was already denied; your answer was not used."
+            ),
+            "{:?}",
+            tui.state.transcript.messages.last()
+        );
+        tui.until("the turn to stop", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(|stopped| stopped.id == task.id && stopped.status == TaskStatus::Cancelled)
+        });
         tui.quit();
     }
 

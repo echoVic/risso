@@ -185,11 +185,19 @@ fn submit_background_approval_response_for_tui(
         control,
         projection_tx,
     ) {
-        Ok((crate::surface_client::BackgroundApprovalAnswer::AlreadyAnswered, projection)) => {
+        Ok((
+            crate::surface_client::BackgroundApprovalAnswer::AnsweredBefore { allowed },
+            projection,
+        )) => {
             let _ = projection_tx.send(TuiEvent::SurfaceProjectionSynced(Box::new(projection)));
-            let _ = event_tx.send(TuiEvent::Notice(
-                "This call was already answered; nothing was changed.".to_string(),
-            ));
+            let answered = match allowed {
+                Some(true) => "allowed",
+                Some(false) => "denied",
+                None => "answered",
+            };
+            let _ = event_tx.send(TuiEvent::Notice(format!(
+                "This call was already {answered}; your answer was not used."
+            )));
             false
         }
         Ok((crate::surface_client::BackgroundApprovalAnswer::Answered(task_id), projection)) => {
