@@ -592,15 +592,18 @@ impl AppState {
         let target = pending_tool_call.target.clone();
         let background_task_id = task.id.clone();
         // What changed in a changed MCP tool leads the card, as it leads
-        // the card of a call waiting in the conversation. Only a card that
-        // shows it can confirm that definition.
+        // the card of a call waiting in the conversation, until the person
+        // accepts that definition in `/mcp`. Only a card that shows it can
+        // confirm that definition.
+        let accepted =
+            self.mcp_definition_accepted(&tool, pending_tool_call.mcp_definition_digest.as_deref());
         let (preview, shown_mcp_definition_digest) = match &pending_tool_call.mcp_definition_change
         {
-            Some(change) => (
+            Some(change) if !accepted => (
                 format!("{change}\n\n{}", pending_tool_call.arguments),
                 pending_tool_call.mcp_definition_digest.clone(),
             ),
-            None => (pending_tool_call.arguments.clone(), None),
+            _ => (pending_tool_call.arguments.clone(), None),
         };
         let options = ApprovalDialog::options_for(&tool, target.as_deref());
         self.set_status(AppStatus::WaitingApproval);

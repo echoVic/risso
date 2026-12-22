@@ -297,7 +297,9 @@ the current mode and permission rules would run that tool without asking, the
 turn continues by itself and the conversation notes it. An irreversible shell
 command waits for you unless an allow rule names it or a tool allowed for this
 session covers it. A call to an MCP tool whose definition changed always
-waits for you.
+waits for you. If another terminal answered the call before you did, your
+answer is not sent and the turn stays where it is: Risso says `This call was
+already answered; nothing was changed.`
 
 ## Plan mode
 

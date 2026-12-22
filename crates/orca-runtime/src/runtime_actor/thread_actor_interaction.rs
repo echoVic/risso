@@ -9,7 +9,10 @@ const DETACHED_PERMISSION_DRAIN_LIMIT: usize = 32;
 /// definition back, confirms it, so the call resumes without asking again.
 /// A card that did not say what changed, an answer that does not name the
 /// definition, or a definition that changed after the card was raised
-/// confirms nothing, and the resumed call asks again.
+/// confirms nothing, and the resumed call asks again. So does an Allow for
+/// a tool its server has not listed yet, as while it connects after a
+/// restart: the registry does not know the tool, and the call asks again,
+/// saying what changed, once the server is ready.
 pub(super) fn confirm_parked_mcp_definition(
     registry: &orca_mcp::McpRegistry,
     request: &surface::SurfaceInteractionRequest,

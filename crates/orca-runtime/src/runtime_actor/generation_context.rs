@@ -579,6 +579,11 @@ fn next_context_revision(
     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "context revision is invalid"))
 }
 
+/// The events that record a provider response of a turn in the background.
+///
+/// They never include the context count: a background scope may not change
+/// the thread's context, so a batch with it is refused for good. The count
+/// is brought up to date by the next response in the foreground.
 pub(crate) fn build_background_provider_response_events(
     snapshot: &surface::SurfaceSnapshot,
     fence: &surface::SurfaceBackgroundFence,
@@ -598,11 +603,7 @@ pub(crate) fn build_background_provider_response_events(
                 .any(|response_item| response_item.id() == id)
         })
     }) {
-        return Ok(context_usage_events(
-            snapshot,
-            scope,
-            response.attempt_usage,
-        ));
+        return Ok(Vec::new());
     }
     let normalized =
         normalize_provider_response(response, "background provider response", registry)?;
@@ -611,7 +612,7 @@ pub(crate) fn build_background_provider_response_events(
         &fence.operation_fence,
         scope,
         normalized,
-        response.attempt_usage,
+        None,
         response.cut_short,
     ))
 }

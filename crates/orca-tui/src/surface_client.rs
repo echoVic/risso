@@ -1321,6 +1321,15 @@ pub(crate) fn foreground_task(
     Ok(SurfaceProjectionState::from_surface_snapshot(&snapshot))
 }
 
+/// What became of a person's answer to a parked call.
+#[derive(Debug)]
+pub(crate) enum BackgroundApprovalAnswer {
+    /// The answer reached the call of the task with this id.
+    Answered(String),
+    /// The call was answered before: nothing was sent and no task moved.
+    AlreadyAnswered,
+}
+
 pub(crate) fn resolve_background_approval(
     thread: &RuntimeSurfaceThreadHandle,
     approval_id: &str,
@@ -1328,7 +1337,7 @@ pub(crate) fn resolve_background_approval(
     confirmed_mcp_definition_digest: Option<&str>,
     controller: &TuiSurfaceTaskControl,
     event_tx: &mpsc::Sender<TuiEvent>,
-) -> Result<(String, SurfaceProjectionState), String> {
+) -> Result<(BackgroundApprovalAnswer, SurfaceProjectionState), String> {
     let surface = thread.surface();
     let deadline = Instant::now() + Duration::from_secs(5);
     let (attachment, interaction) = loop {
@@ -1356,23 +1365,40 @@ pub(crate) fn resolve_background_approval(
             }
             _ => return Err("background approval responder attachment unavailable".to_string()),
         };
-        let interaction = attachment
-            .baseline
-            .snapshot
+        let snapshot = &attachment.baseline.snapshot;
+        let for_the_call = |interaction: &&orca_runtime::surface::SurfaceInteractionView| {
+            matches!(
+                &interaction.request,
+                orca_runtime::surface::SurfaceInteractionRequest::BackgroundApproval {
+                    tool,
+                    ..
+                } if tool.tool_call_id.as_str() == approval_id
+            )
+        };
+        let open = snapshot
             .interactions
             .iter()
+            .filter(for_the_call)
             .find(|interaction| {
                 matches!(
-                    &interaction.request,
-                    orca_runtime::surface::SurfaceInteractionRequest::BackgroundApproval {
-                        tool,
-                        ..
-                    } if tool.tool_call_id.as_str() == approval_id
+                    interaction.lifecycle,
+                    orca_runtime::surface::SurfaceInteractionLifecycle::Requested
                 )
             })
             .cloned();
-        if let Some(interaction) = interaction {
+        if let Some(interaction) = open {
             break (attachment, interaction);
+        }
+        // A card shown before the call was answered, here or in another
+        // terminal: the answer is not sent, and the task stays where it is.
+        if snapshot
+            .interactions
+            .iter()
+            .any(|interaction| for_the_call(&interaction))
+        {
+            let projection = SurfaceProjectionState::from_surface_snapshot(snapshot);
+            detach(&surface, &attachment.client);
+            return Ok((BackgroundApprovalAnswer::AlreadyAnswered, projection));
         }
         let last_observed = format!(
             "tasks={} interactions={} background={} history={}",
@@ -1530,7 +1556,7 @@ pub(crate) fn resolve_background_approval(
     }
     let snapshot = read_snapshot(thread).map_err(|error| error.to_string())?;
     Ok((
-        task_id,
+        BackgroundApprovalAnswer::Answered(task_id),
         SurfaceProjectionState::from_surface_snapshot(&snapshot),
     ))
 }

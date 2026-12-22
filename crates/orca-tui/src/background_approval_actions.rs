@@ -76,8 +76,10 @@ pub(crate) fn continue_allowed_background_approvals(
 
 /// Whether a parked call the policy would run still waits for the user:
 /// - a call to an MCP tool whose definition changed, whatever the mode,
-///   rules or tools allowed for this session say. The runtime says so when
-///   it parks the call; the MCP catalog may hear of the change only later;
+///   rules or tools allowed for this session say, until the person accepts
+///   that definition in `/mcp`. The runtime says so, naming the definition,
+///   when it parks the call; the MCP catalog may hear of the change only
+///   later, so a tool it does not mark is no proof of an acceptance;
 /// - an irreversible shell command, as it would ask in the foreground,
 ///   unless an allow rule names each of its irreversible parts or a tool
 ///   allowed for this session covers it.
@@ -87,7 +89,14 @@ fn parked_call_needs_person(
     policy: &ApprovalPolicy,
     call: &PendingToolCallSummary,
 ) -> bool {
-    if call.mcp_definition_changed || state.mcp_definition_changed(&call.name) {
+    let parked_on_a_change = call.mcp_definition_changed
+        && !state.mcp_definition_accepted(&call.name, call.mcp_definition_digest.as_deref());
+    let listed_as_changed = state.mcp_catalog.tools.iter().any(|listed| {
+        listed.rule_name == call.name
+            && listed.definition_change.is_some()
+            && !state.mcp_definition_accepted(&call.name, listed.definition_digest.as_deref())
+    });
+    if parked_on_a_change || listed_as_changed {
         return true;
     }
     !state.approval_is_allowlisted(&call.name, call.target.as_deref())
@@ -406,6 +415,80 @@ mod tests {
 
         assert!(rx.try_iter().next().is_none());
         assert!(system_lines(&state).is_empty());
+    }
+
+    /// A full-auto state with a parked call to `mcp__docs__search`, whose
+    /// request says the tool changed to the definition `sha256:new`, after
+    /// the person accepted the definition `accepted` in `/mcp`.
+    fn parked_after_accepting(
+        accepted: &str,
+    ) -> (
+        AppState,
+        BackgroundTaskSummary,
+        mpsc::Sender<UserAction>,
+        mpsc::Receiver<UserAction>,
+    ) {
+        let (tx, rx) = mpsc::unbounded();
+        let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), "/tmp".into());
+        state.approval_mode = ApprovalMode::FullAuto;
+        state.status = AppStatus::Idle;
+        let mut task = parked(ActionKind::Read, "mcp__docs__search");
+        let call = task.pending_tool_call.as_mut().expect("a parked call");
+        call.mcp_definition_changed = true;
+        call.mcp_definition_change = Some("Changed since 2026-12-21: description.".to_string());
+        call.mcp_definition_digest = Some("sha256:new".to_string());
+        state.replace_workflow_tasks_for_test(vec![task.clone()]);
+        state.update(TuiEvent::McpToolDefinitionAccepted {
+            tool: "mcp__docs__search".to_string(),
+            digest: accepted.to_string(),
+        });
+        (state, task, tx, rx)
+    }
+
+    /// Once the person accepted, in `/mcp`, the definition the parked call's
+    /// request names, the call is like any other parked call: its card no
+    /// longer says the tool changed, and the mode runs it.
+    #[test]
+    fn a_parked_call_whose_new_definition_was_accepted_is_like_any_other() {
+        let config = crate::test_support::test_run_config();
+        let (mut state, task, tx, rx) = parked_after_accepting("sha256:new");
+
+        assert!(state.open_background_approval_dialog(&task));
+        let card = state.approval_dialog.take().expect("the card is open");
+        assert_eq!(card.diff.as_deref(), Some("{}"));
+        assert_eq!(card.shown_mcp_definition_digest, None);
+        state.status = AppStatus::Idle;
+
+        continue_allowed_background_approvals(&mut state, &config, &tx);
+
+        assert!(rx.try_iter().any(|action| matches!(
+            action,
+            UserAction::ResolveBackgroundApproval { id, approved: true, .. } if id == "deploy-call"
+        )));
+    }
+
+    /// Accepting another definition of the tool than the one the parked
+    /// call's request names, as when the runtime heard of a newer change
+    /// before the `/mcp` list did, releases nothing: the call waits, and
+    /// its card still says what changed.
+    #[test]
+    fn accepting_another_definition_leaves_the_parked_call_waiting() {
+        let config = crate::test_support::test_run_config();
+        let (mut state, task, tx, rx) = parked_after_accepting("sha256:older");
+
+        continue_allowed_background_approvals(&mut state, &config, &tx);
+        assert!(rx.try_iter().next().is_none());
+
+        assert!(state.open_background_approval_dialog(&task));
+        let card = state.approval_dialog.as_ref().expect("the card is open");
+        assert_eq!(
+            card.diff.as_deref(),
+            Some("Changed since 2026-12-21: description.\n\n{}")
+        );
+        assert_eq!(
+            card.shown_mcp_definition_digest.as_deref(),
+            Some("sha256:new")
+        );
     }
 
     #[test]
@@ -838,6 +921,421 @@ mod tests {
                 .is_some_and(|shown| shown.starts_with("Changed since ")),
             "the card asking again says what changed: {:?}",
             card.diff
+        );
+        tui.quit();
+    }
+
+    /// A card saved with the conversation says what changed when it is
+    /// opened after a resume, even before the tool's server is connected.
+    /// Allowing it then confirms nothing, since the tool is not known yet:
+    /// the call asks again, saying what changed, once the server is ready.
+    #[cfg(unix)]
+    #[test]
+    fn allowing_a_saved_card_while_its_server_connects_asks_again() {
+        use crate::test_support::hosted_tui::{Tui, connected};
+
+        let (home, fixture, mut tui) = a_turn_in_the_background();
+        let session = tui
+            .control()
+            .runtime_thread()
+            .and_then(|thread| thread.session_id().map(str::to_string))
+            .expect("the conversation is saved");
+        tui.quit();
+
+        let hold = fixture.path().join("hold");
+        std::fs::write(&hold, "").unwrap();
+        let mut config = docs_config(&home, &fixture, CHANGED);
+        config.history_mode = orca_core::config::HistoryMode::Resume(session);
+        let mut tui = Tui::start(config);
+        tui.until("the dock to count the call", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(crate::workflow_panel::is_pending_background_approval)
+        });
+        let task = parked_task(&tui);
+        assert!(!connected(&tui.state, "docs"), "docs is still connecting");
+        assert!(tui.state.open_pending_background_approval_dialog());
+        let shown = tui
+            .state
+            .approval_dialog
+            .as_ref()
+            .and_then(|card| card.diff.clone())
+            .unwrap_or_default();
+        assert!(
+            shown.starts_with("Changed since "),
+            "the card shows {shown:?}"
+        );
+
+        allow_once(&mut tui);
+        tui.until("the answer to reach the call", |state| {
+            !state.workflow_tasks().iter().any(|parked| {
+                parked.id == task.id
+                    && crate::workflow_panel::is_pending_background_approval(parked)
+            })
+        });
+        std::fs::remove_file(&hold).unwrap();
+        until_it_runs_or_asks_again(&mut tui, &task.id);
+
+        assert!(
+            registry(&tui)
+                .definition_change("mcp__docs__echo")
+                .is_some(),
+            "the change was confirmed"
+        );
+        let card = tui
+            .state
+            .approval_dialog
+            .as_ref()
+            .expect("the call ran without asking again");
+        assert!(
+            card.tool == "mcp__docs__echo"
+                && card
+                    .diff
+                    .as_deref()
+                    .is_some_and(|shown| shown.starts_with("Changed since ")),
+            "the call asks again, saying what changed: {:?} {:?}",
+            card.tool,
+            card.diff
+        );
+        tui.quit();
+    }
+
+    /// Moves the turn `tui` is running to the background, as Ctrl+B does.
+    #[cfg(unix)]
+    fn move_the_turn_to_the_background(tui: &mut crate::test_support::hosted_tui::Tui) {
+        let action_tx = tui.state.event_tx.clone();
+        crate::running_actions::handle_running_shortcut(
+            crate::shortcuts::RunningShortcut::BackgroundCurrentTurn,
+            &mut tui.state,
+            &action_tx,
+        );
+        tui.until("the turn to move to the background", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(|task| task.task_type == TaskType::MainSession && task.is_backgrounded)
+        });
+    }
+
+    /// Whether the conversation's turn in the background has ended `status`.
+    #[cfg(unix)]
+    fn the_background_turn_is(state: &crate::types::AppState, status: TaskStatus) -> bool {
+        state
+            .workflow_tasks()
+            .iter()
+            .any(|task| task.task_type == TaskType::MainSession && task.status == status)
+    }
+
+    /// `orca` in suggest with a model that answers slowly and says how many
+    /// tokens it read, as a provider does. The first message of the new
+    /// conversation moves to the background before the model answers.
+    /// Returns the home, the model, its request, held, and the TUI last.
+    #[cfg(unix)]
+    fn a_first_turn_moved_to_the_background() -> (
+        crate::test_support::OrcaHomeGuard,
+        crate::test_support::hosted_tui::HeldModel,
+        crate::test_support::hosted_tui::HeldRequest,
+        crate::test_support::hosted_tui::Tui,
+    ) {
+        use crate::test_support::hosted_tui::{HeldModel, Tui, config};
+
+        let home = crate::test_support::isolate_orca_home();
+        let mut config = config(home.path(), Vec::new());
+        config.approval_mode = ApprovalMode::Suggest;
+        let model = HeldModel::serve(&mut config);
+        let mut tui = Tui::start(config);
+        tui.send("Make the file.");
+        let request = model.next();
+        move_the_turn_to_the_background(&mut tui);
+        (home, model, request, tui)
+    }
+
+    /// The model's call that needs approval in a first turn moved to the
+    /// background parks, and works as in a later turn: its card opens, and
+    /// once allowed the call runs and the turn goes on to its end.
+    #[cfg(unix)]
+    #[test]
+    fn a_first_turn_in_the_background_parks_its_call() {
+        let (_home, model, request, mut tui) = a_first_turn_moved_to_the_background();
+
+        request.call(
+            "bash",
+            serde_json::json!({"command": "touch made-by-the-call"}),
+            120,
+        );
+
+        tui.until("the dock to count the call", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(crate::workflow_panel::is_pending_background_approval)
+        });
+        assert!(tui.state.open_pending_background_approval_dialog());
+        assert_eq!(
+            tui.state
+                .approval_dialog
+                .as_ref()
+                .map(|card| card.tool.as_str()),
+            Some("bash")
+        );
+        allow_once(&mut tui);
+        let request = model.next();
+        assert!(
+            request.body["messages"]
+                .as_array()
+                .is_some_and(|messages| messages.iter().any(|message| {
+                    message["role"] == "tool" && message["tool_call_id"] == "call-1"
+                })),
+            "the model hears what the call did: {}",
+            request.body
+        );
+        request.say("The file is made.", 150);
+        tui.until("the turn in the background to end", |state| {
+            the_background_turn_is(state, TaskStatus::Completed)
+        });
+        tui.quit();
+    }
+
+    /// A first turn moved to the background whose model answers in text
+    /// ends, done.
+    #[cfg(unix)]
+    #[test]
+    fn a_first_turn_in_the_background_that_answers_in_text_ends() {
+        let (_home, _model, request, mut tui) = a_first_turn_moved_to_the_background();
+
+        request.say("The file is made.", 120);
+
+        tui.until("the turn in the background to end", |state| {
+            the_background_turn_is(state, TaskStatus::Completed)
+        });
+        tui.quit();
+    }
+
+    /// A first turn moved to the background and stopped before its model
+    /// answers ends, cancelled.
+    #[cfg(unix)]
+    #[test]
+    fn a_first_turn_in_the_background_that_is_stopped_ends() {
+        let (_home, _model, request, mut tui) = a_first_turn_moved_to_the_background();
+        let task_id = tui
+            .state
+            .workflow_tasks()
+            .iter()
+            .find(|task| task.task_type == TaskType::MainSession)
+            .map(|task| task.id.clone())
+            .expect("the turn in the background");
+
+        tui.state
+            .event_tx
+            .send(UserAction::StopTask {
+                task_id,
+                origin: orca_runtime::surface::StopOrigin::AgentsPanel,
+                target: None,
+            })
+            .unwrap();
+        tui.until("the turn in the background to end", |state| {
+            the_background_turn_is(state, TaskStatus::Cancelled)
+        });
+        request.say("The file is made.", 120);
+        tui.quit();
+    }
+
+    /// After `/new`, the first turn of the new conversation moved to the
+    /// background parks its call too.
+    #[cfg(unix)]
+    #[test]
+    fn the_first_turn_after_new_in_the_background_parks_its_call() {
+        use crate::test_support::hosted_tui::{HeldModel, Tui, config};
+
+        let home = crate::test_support::isolate_orca_home();
+        let mut config = config(home.path(), Vec::new());
+        config.approval_mode = ApprovalMode::Suggest;
+        let model = HeldModel::serve(&mut config);
+        let mut tui = Tui::start(config);
+        tui.send("hello");
+        model.next().say("Hello.", 60);
+        tui.until_event("the first conversation's turn to end", |event| {
+            matches!(event, TuiEvent::SessionCompleted { .. })
+        });
+        tui.command("/new");
+        tui.until_event("the new conversation", |event| {
+            matches!(event, TuiEvent::NewSessionStarted)
+        });
+
+        tui.send("Make the file.");
+        let request = model.next();
+        move_the_turn_to_the_background(&mut tui);
+        request.call(
+            "bash",
+            serde_json::json!({"command": "touch made-by-the-call"}),
+            120,
+        );
+
+        tui.until("the dock to count the call", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(crate::workflow_panel::is_pending_background_approval)
+        });
+        tui.quit();
+    }
+
+    /// After a resume, the first turn moved to the background parks its
+    /// call too.
+    #[cfg(unix)]
+    #[test]
+    fn the_first_turn_after_a_resume_in_the_background_parks_its_call() {
+        use crate::test_support::hosted_tui::{HeldModel, Tui, config};
+
+        let home = crate::test_support::isolate_orca_home();
+        let mut config = config(home.path(), Vec::new());
+        config.approval_mode = ApprovalMode::Suggest;
+        let model = HeldModel::serve(&mut config);
+        let mut tui = Tui::start(config.clone());
+        tui.send("hello");
+        model.next().say("Hello.", 60);
+        tui.until_event("the first turn to end", |event| {
+            matches!(event, TuiEvent::SessionCompleted { .. })
+        });
+        let session = tui
+            .control()
+            .runtime_thread()
+            .and_then(|thread| thread.session_id().map(str::to_string))
+            .expect("the conversation is saved");
+        tui.quit();
+
+        config.history_mode = orca_core::config::HistoryMode::Resume(session);
+        let mut tui = Tui::start(config);
+        tui.send("Make the file.");
+        let request = model.next();
+        move_the_turn_to_the_background(&mut tui);
+        request.call(
+            "bash",
+            serde_json::json!({"command": "touch made-by-the-call"}),
+            120,
+        );
+
+        tui.until("the dock to count the call", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(crate::workflow_panel::is_pending_background_approval)
+        });
+        tui.quit();
+    }
+
+    /// Allowing a card whose call another terminal already answered sends
+    /// no answer and moves no task: the person is told it was answered.
+    #[cfg(unix)]
+    #[test]
+    fn allowing_a_card_answered_elsewhere_changes_nothing() {
+        let (_home, _model, request, mut tui) = a_first_turn_moved_to_the_background();
+        request.call(
+            "bash",
+            serde_json::json!({"command": "touch made-by-the-call"}),
+            120,
+        );
+        tui.until("the dock to count the call", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(crate::workflow_panel::is_pending_background_approval)
+        });
+        let task = parked_task(&tui);
+        let call_id = task
+            .pending_tool_call
+            .as_ref()
+            .expect("the call")
+            .id
+            .clone();
+        assert!(tui.state.open_pending_background_approval_dialog());
+
+        // Another terminal denies the call, as a TUI answers one.
+        let thread = tui
+            .control()
+            .runtime_thread()
+            .expect("the conversation")
+            .typed_surface();
+        let (other_terminal, _) = crossbeam_channel::unbounded();
+        crate::surface_client::resolve_background_approval(
+            &thread,
+            &call_id,
+            false,
+            None,
+            &crate::operation_controller::TuiSurfaceTaskControl::new(),
+            &other_terminal,
+        )
+        .expect("the other terminal answers");
+        tui.until("the turn to stop", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(|stopped| stopped.id == task.id && stopped.status == TaskStatus::Cancelled)
+        });
+        assert!(
+            tui.state.approval_dialog.is_some(),
+            "the card is still open"
+        );
+
+        allow_once(&mut tui);
+        tui.until_event("what became of the answer", |event| {
+            matches!(event, TuiEvent::Notice(_) | TuiEvent::Error(_))
+        });
+
+        assert!(
+            matches!(
+                tui.state.transcript.messages.last(),
+                Some(ChatMessage::System { text, .. })
+                    if text == "This call was already answered; nothing was changed."
+            ),
+            "{:?}",
+            tui.state.transcript.messages.last()
+        );
+        assert!(tui.state.workflow_tasks().iter().any(|stopped| {
+            stopped.id == task.id
+                && stopped.status == TaskStatus::Cancelled
+                && stopped.is_backgrounded
+        }));
+        tui.quit();
+    }
+
+    /// Accepting the tool's new definition in `/mcp` releases the call
+    /// parked on it: the mode runs the read-only tool, without a card.
+    #[cfg(unix)]
+    #[test]
+    fn accepting_the_new_definition_in_mcp_releases_the_parked_call() {
+        let (_home, _fixture, mut tui) = a_turn_in_the_background();
+        let task = parked_task(&tui);
+        let digest = tui
+            .state
+            .mcp_catalog
+            .tools
+            .iter()
+            .find(|tool| tool.rule_name == "mcp__docs__echo")
+            .and_then(|tool| tool.definition_digest.clone())
+            .expect("/mcp marks the tool changed");
+
+        // What `/mcp` sends once the person confirms Ctrl+A on the tool.
+        tui.state
+            .event_tx
+            .send(UserAction::McpAcceptToolDefinition {
+                tool: "mcp__docs__echo".to_string(),
+                digest,
+            })
+            .unwrap();
+        until_it_runs_or_asks_again(&mut tui, &task.id);
+
+        assert!(
+            tui.state.approval_dialog.is_none(),
+            "a card: {:?}",
+            tui.state.approval_dialog.as_ref().map(|card| &card.diff)
+        );
+        assert!(
+            tui.state
+                .workflow_tasks()
+                .iter()
+                .any(|done| done.id == task.id && done.status == TaskStatus::Completed)
         );
         tui.quit();
     }

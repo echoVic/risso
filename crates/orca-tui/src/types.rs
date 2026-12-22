@@ -659,6 +659,10 @@ pub struct AppState {
     pub approval_allowlist: std::collections::HashSet<String>,
     /// Parked background tool calls already resumed on the session's policy.
     pub(crate) continued_background_approvals: std::collections::HashSet<String>,
+    /// The definitions of changed MCP tools the person accepted in `/mcp`
+    /// this session, as (tool, digest): a call parked on one of them no
+    /// longer waits for the person on its account.
+    pub(crate) accepted_mcp_definitions: std::collections::HashSet<(String, String)>,
     /// The user just denied an approval, so the turn's "approval required"
     /// stop is their answer, not a failure to ask.
     pub(crate) denied_approval_stops_turn: bool,
@@ -1260,6 +1264,7 @@ impl AppState {
             interaction: InteractionState::default(),
             approval_allowlist: std::collections::HashSet::new(),
             continued_background_approvals: std::collections::HashSet::new(),
+            accepted_mcp_definitions: std::collections::HashSet::new(),
             denied_approval_stops_turn: false,
             runtime_turn_id: None,
             startup_history_pending: false,
@@ -2259,6 +2264,15 @@ impl AppState {
             .tools
             .iter()
             .any(|listed| listed.rule_name == tool && listed.definition_change.is_some())
+    }
+
+    /// Whether the person accepted in `/mcp`, this session, the definition
+    /// `digest` of the MCP tool `tool`.
+    pub(crate) fn mcp_definition_accepted(&self, tool: &str, digest: Option<&str>) -> bool {
+        digest.is_some_and(|digest| {
+            self.accepted_mcp_definitions
+                .contains(&(tool.to_string(), digest.to_string()))
+        })
     }
 
     /// True if a pending approval for this tool/target was already granted an
