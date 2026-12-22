@@ -421,16 +421,21 @@ impl TuiSurfaceActions {
         confirmed_mcp_definition_digest: Option<&str>,
         control: &TuiSurfaceTaskControl,
         event_tx: &mpsc::Sender<TuiEvent>,
-    ) -> Result<(String, SurfaceProjectionState), String> {
-        let (task_id, tasks) = crate::surface_client::resolve_background_approval(
+    ) -> Result<
+        (
+            crate::surface_client::BackgroundApprovalAnswer,
+            SurfaceProjectionState,
+        ),
+        String,
+    > {
+        crate::surface_client::resolve_background_approval(
             &self.thread,
             approval_id,
             approved,
             confirmed_mcp_definition_digest,
             control,
             event_tx,
-        )?;
-        Ok((task_id, tasks))
+        )
     }
 
     pub(crate) fn launch_workflow(

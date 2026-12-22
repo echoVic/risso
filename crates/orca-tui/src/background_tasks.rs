@@ -185,7 +185,14 @@ fn submit_background_approval_response_for_tui(
         control,
         projection_tx,
     ) {
-        Ok((task_id, projection)) => {
+        Ok((crate::surface_client::BackgroundApprovalAnswer::AlreadyAnswered, projection)) => {
+            let _ = projection_tx.send(TuiEvent::SurfaceProjectionSynced(Box::new(projection)));
+            let _ = event_tx.send(TuiEvent::Notice(
+                "This call was already answered; nothing was changed.".to_string(),
+            ));
+            false
+        }
+        Ok((crate::surface_client::BackgroundApprovalAnswer::Answered(task_id), projection)) => {
             let label = task_notice_label(&projection.workflow_tasks, &task_id);
             let _ = projection_tx.send(TuiEvent::SurfaceProjectionSynced(Box::new(projection)));
             let notice = if approved {

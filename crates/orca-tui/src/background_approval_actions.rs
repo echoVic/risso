@@ -1065,4 +1065,79 @@ mod tests {
         });
         tui.quit();
     }
+
+    /// Allowing a card whose call another terminal already answered sends
+    /// no answer and moves no task: the person is told it was answered.
+    #[cfg(unix)]
+    #[test]
+    fn allowing_a_card_answered_elsewhere_changes_nothing() {
+        let (_home, _model, request, mut tui) = a_first_turn_moved_to_the_background();
+        request.call(
+            "bash",
+            serde_json::json!({"command": "touch made-by-the-call"}),
+            120,
+        );
+        tui.until("the dock to count the call", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(crate::workflow_panel::is_pending_background_approval)
+        });
+        let task = parked_task(&tui);
+        let call_id = task
+            .pending_tool_call
+            .as_ref()
+            .expect("the call")
+            .id
+            .clone();
+        assert!(tui.state.open_pending_background_approval_dialog());
+
+        // Another terminal denies the call, as a TUI answers one.
+        let thread = tui
+            .control()
+            .runtime_thread()
+            .expect("the conversation")
+            .typed_surface();
+        let (other_terminal, _) = crossbeam_channel::unbounded();
+        crate::surface_client::resolve_background_approval(
+            &thread,
+            &call_id,
+            false,
+            None,
+            &crate::operation_controller::TuiSurfaceTaskControl::new(),
+            &other_terminal,
+        )
+        .expect("the other terminal answers");
+        tui.until("the turn to stop", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .any(|stopped| stopped.id == task.id && stopped.status == TaskStatus::Cancelled)
+        });
+        assert!(
+            tui.state.approval_dialog.is_some(),
+            "the card is still open"
+        );
+
+        allow_once(&mut tui);
+        tui.until_event("what became of the answer", |event| {
+            matches!(event, TuiEvent::Notice(_) | TuiEvent::Error(_))
+        });
+
+        assert!(
+            matches!(
+                tui.state.transcript.messages.last(),
+                Some(ChatMessage::System { text, .. })
+                    if text == "This call was already answered; nothing was changed."
+            ),
+            "{:?}",
+            tui.state.transcript.messages.last()
+        );
+        assert!(tui.state.workflow_tasks().iter().any(|stopped| {
+            stopped.id == task.id
+                && stopped.status == TaskStatus::Cancelled
+                && stopped.is_backgrounded
+        }));
+        tui.quit();
+    }
 }
