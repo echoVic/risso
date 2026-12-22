@@ -8440,11 +8440,12 @@ fn cancelled_generation_persists_unconsumed_steer_input() {
     host.shutdown().expect("shutdown runtime host");
 }
 
-/// A message given while a turn ran, kept when the turn is interrupted and
-/// resumed before it read the message, is saved as a steer: a reload must
-/// not take it for a person's new prompt and drop what the turn had read.
-#[test]
-fn an_unread_steer_kept_across_an_interrupt_is_saved_as_a_steer() {
+/// Steers a turn with `text`, then interrupts and resumes it before it read
+/// the message, so the message is kept for the resumed turn. Returns the
+/// thread once the resumed turn has ended.
+fn keep_a_steer_across_an_interrupt(
+    text: &str,
+) -> orca_runtime::runtime_host::RuntimeThreadSnapshot {
     let first_gate = ManualGate::new();
     let second_gate = ManualGate::new();
     let executor = Arc::new(ScriptedExecutor::new([
@@ -8464,7 +8465,7 @@ fn an_unread_steer_kept_across_an_interrupt_is_saved_as_a_steer() {
         .expect("start first turn");
     first_gate.wait_until_entered();
     assert!(matches!(
-        operation.steer("and check the tests").expect("queue steer"),
+        operation.steer(text).expect("queue steer"),
         SteerOperationResult::Accepted { .. }
     ));
     operation.interrupt().expect("interrupt first turn");
@@ -8476,6 +8477,16 @@ fn an_unread_steer_kept_across_an_interrupt_is_saved_as_a_steer() {
         .wait_timeout(TEST_TIMEOUT)
         .expect("finish operation");
     let snapshot = thread.snapshot().expect("read completed snapshot");
+    host.shutdown().expect("shutdown runtime host");
+    snapshot
+}
+
+/// A message given while a turn ran, kept when the turn is interrupted and
+/// resumed before it read the message, is saved as a steer: a reload must
+/// not take it for a person's new prompt and drop what the turn had read.
+#[test]
+fn an_unread_steer_kept_across_an_interrupt_is_saved_as_a_steer() {
+    let snapshot = keep_a_steer_across_an_interrupt("and check the tests");
     let origins = snapshot
         .messages()
         .iter()
@@ -8487,7 +8498,25 @@ fn an_unread_steer_kept_across_an_interrupt_is_saved_as_a_steer() {
         })
         .collect::<Vec<_>>();
     assert_eq!(origins, [orca_core::conversation::UserOrigin::Steer]);
-    host.shutdown().expect("shutdown runtime host");
+}
+
+/// A kept message that carries an MCP resource, marked as its expansion
+/// marked it, counts the resource as read by the turn, as a reload does.
+#[test]
+fn a_resource_in_a_steer_kept_across_an_interrupt_is_read_by_the_turn() {
+    use orca_core::external_content::{ExternalSource, mark};
+    let resource = ExternalSource::new(
+        "read_mcp_resource",
+        Some("memo://one from MCP server notes"),
+    );
+    let snapshot = keep_a_steer_across_an_interrupt(&format!(
+        "and see @memo\n\n<mcp_resource server=\"notes\" uri=\"memo://one\">\n{}\n</mcp_resource>",
+        mark(&resource, "Memo.")
+    ));
+    assert_eq!(
+        snapshot.conversation().external_reads(),
+        std::slice::from_ref(&resource)
+    );
 }
 
 #[test]

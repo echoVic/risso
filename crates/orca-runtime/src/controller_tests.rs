@@ -885,6 +885,56 @@ fn context_pinned_after_an_answer_does_not_start_a_turn_after_a_reload() {
     });
 }
 
+/// A message given while a turn ran that carries an MCP resource, marked as
+/// its expansion marked it (a queued prompt sent as a steer is stored
+/// expanded), counts the resource as read by the turn, as a reload does.
+#[test]
+fn a_resource_in_a_steer_is_read_by_the_turn_live_and_after_a_reload() {
+    use crate::lifecycle::{RuntimeTurnContext, ThreadSteerHandle};
+    use crate::runtime_steer::{RuntimeSteerInput, RuntimeSteerStep};
+    use orca_core::external_content::{ExternalSource, mark};
+    let resource = ExternalSource::new(
+        "read_mcp_resource",
+        Some("memo://one from MCP server notes"),
+    );
+    with_skill_session(|_, config, session| {
+        ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new("summarize")).unwrap();
+        let handle = ThreadSteerHandle::default();
+        assert!(handle.push(&format!(
+            "and see @memo\n\n<mcp_resource server=\"notes\" uri=\"memo://one\">\n{}\n</mcp_resource>",
+            mark(&resource, "Memo.")
+        )));
+        let cwd = config.cwd.clone().unwrap();
+        let turn = RuntimeTurnContext::new(&cwd, "", 0, false, &SubagentType::General)
+            .with_steer_handle(Some(&handle));
+        let parts = session.runtime_parts();
+        let applied = RuntimeSteerStep::new()
+            .apply(RuntimeSteerInput {
+                turn_context: turn,
+                conversation: parts.conversation,
+                history_writer: parts.writer,
+            })
+            .unwrap();
+        assert_eq!(applied, 1);
+        assert_eq!(
+            session.conversation().external_reads(),
+            std::slice::from_ref(&resource),
+            "the turn did not count the resource in the message given while it ran"
+        );
+        let (resumed_config, mut resumed) = reloaded(config, session);
+        ThreadTurnContext::prepare(
+            &resumed_config,
+            &mut resumed,
+            &ThreadTurnRequest::new("continue").with_existing_turn_prompt(),
+        )
+        .unwrap();
+        assert_eq!(
+            resumed.conversation().external_reads(),
+            std::slice::from_ref(&resource)
+        );
+    });
+}
+
 #[test]
 fn a_steer_after_a_reply_with_no_tool_call_does_not_start_a_turn_after_a_reload() {
     use crate::lifecycle::{RuntimeTurnContext, ThreadSteerHandle};
