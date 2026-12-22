@@ -168,6 +168,8 @@ fn resolve_approval(
         else {
             return;
         };
+        // Answered: its card is not opened again while the answer goes.
+        state.asked_parked_calls.insert(id.clone());
         // Only the change the card showed is confirmed, and only by allowing.
         let _ = action_tx.send(UserAction::ResolveBackgroundApproval {
             id,

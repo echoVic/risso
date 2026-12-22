@@ -659,8 +659,9 @@ pub struct AppState {
     pub approval_allowlist: std::collections::HashSet<String>,
     /// Parked background tool calls already resumed on the session's policy.
     pub(crate) continued_background_approvals: std::collections::HashSet<String>,
-    /// Calls of a turn in the foreground that parked, whose card was shown:
-    /// each is shown once, and waits in the dock if the person closes it.
+    /// Parked calls whose card was opened by itself or answered: a call of
+    /// a turn in the foreground that parks opens its card once, and waits
+    /// in the dock if the person closes it.
     pub(crate) asked_parked_calls: std::collections::HashSet<String>,
     /// The definitions of changed MCP tools the person accepted in `/mcp`
     /// this session, as (tool, digest): a call parked on one of them no
