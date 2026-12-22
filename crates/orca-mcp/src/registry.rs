@@ -2119,7 +2119,9 @@ impl McpRegistry {
     /// `schema_name` as the one the person trusts, so it is no longer
     /// changed, here or in a later session. It records whatever the
     /// definition is now: to confirm the one a person was shown, use
-    /// [`Self::confirm_shown_definition`].
+    /// [`Self::confirm_shown_definition`]. Only tests use it: a person
+    /// confirms what they were shown.
+    #[cfg(any(test, feature = "test-utils"))]
     pub fn confirm_definition(&self, schema_name: &str) -> Result<(), String> {
         let mut inner = self.write();
         let (_, _, _, definition) = inner.definition_mut(schema_name)?;
