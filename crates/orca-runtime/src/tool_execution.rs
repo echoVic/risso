@@ -1745,7 +1745,7 @@ impl ToolExecutionActor {
                     // A changed MCP tool, and an irreversible call no allow
                     // rule names part by part, ask only where a person can
                     // answer.
-                    let needs_person = if definition_change.is_some() {
+                    let mut needs_person = if definition_change.is_some() {
                         Some(NeedsPerson::ChangedMcpDefinition)
                     } else if irreversible_ask {
                         Some(NeedsPerson::IrreversibleCall)
@@ -1887,20 +1887,30 @@ impl ToolExecutionActor {
                                 }
                                 // The person saw what changed and approved the
                                 // call: the definition they saw is the one they
-                                // trust.
-                                if let Some(change) = &definition_change
-                                    && let Some(registry) = mcp_registry
-                                    && let Ok(McpDefinitionConfirmation::ChangedAgain) = registry
-                                        .confirm_shown_definition(
-                                            invocation.effective.name.as_str(),
-                                            &change.digest,
+                                // trust. A tool they were asked about while it
+                                // was trusted is read again, as the server may
+                                // have changed it meanwhile.
+                                let changed_while_asked = match &definition_change {
+                                    Some(change) => mcp_registry.is_some_and(|registry| {
+                                        matches!(
+                                            registry.confirm_shown_definition(
+                                                invocation.effective.name.as_str(),
+                                                &change.digest,
+                                            ),
+                                            Ok(McpDefinitionConfirmation::ChangedAgain)
                                         )
-                                {
-                                    // It changed again while the person was
-                                    // asked: the call does not run on a
-                                    // definition they did not see. They are
-                                    // asked once more, with the newer
-                                    // change; a third is not asked.
+                                    }),
+                                    None => {
+                                        mcp_definition_change(mcp_registry, invocation).is_some()
+                                    }
+                                };
+                                if changed_while_asked {
+                                    // It changed while the person was asked:
+                                    // the call does not run on a definition
+                                    // they did not see. They are asked once
+                                    // more, with the newer change, where a
+                                    // person can confirm it; a third is not
+                                    // asked.
                                     match mcp_definition_change(mcp_registry, invocation) {
                                         Some(newer) if !asked_again => {
                                             asked_again = true;
@@ -1910,6 +1920,7 @@ impl ToolExecutionActor {
                                                 &newer,
                                             );
                                             definition_change = Some(newer);
+                                            needs_person = Some(NeedsPerson::ChangedMcpDefinition);
                                             if emit_deltas {
                                                 retain_first_io_error(
                                                     &mut event_error,
@@ -3864,6 +3875,19 @@ mod tests {
         registry: &McpRegistry,
         handler: &(dyn crate::runtime_approval::RuntimeApprovalHandler + Send + Sync),
     ) -> (ToolRequest, super::ApprovalGateExecution) {
+        let mut overlay = TurnPermissionOverlay::default();
+        mcp_search_gate_with_overlay(mode, registry, handler, &mut overlay)
+    }
+
+    /// As [`mcp_search_gate_with`], in a turn with the permissions of
+    /// `overlay`, such as a resumed turn whose call a person approved on
+    /// its parked card.
+    fn mcp_search_gate_with_overlay(
+        mode: ApprovalMode,
+        registry: &McpRegistry,
+        handler: &(dyn crate::runtime_approval::RuntimeApprovalHandler + Send + Sync),
+        overlay: &mut TurnPermissionOverlay,
+    ) -> (ToolRequest, super::ApprovalGateExecution) {
         let mut config = config_with_permission_rules(PermissionRules::default());
         config.approval_mode = mode;
         let mut events = EventFactory::new("changed-mcp".to_string());
@@ -3878,7 +3902,6 @@ mod tests {
         let invocation =
             crate::tool_invocation::prepare_tool_invocation(&request, 0, registry, &config);
         let policy = policy_for_tool_execution(&config);
-        let mut overlay = TurnPermissionOverlay::default();
         let cancel = orca_core::cancel::CancelToken::new();
 
         let gate = ToolExecutionActor::new(events.run_id().to_string()).handle_approval(
@@ -3892,7 +3915,7 @@ mod tests {
                 prepared_patch: None,
                 turn_store: None,
                 policy: &policy,
-                permission_overlay: &mut overlay,
+                permission_overlay: overlay,
                 approval_handler: Some(handler),
                 mcp_registry: Some(registry),
                 cancel: &cancel,
@@ -4132,6 +4155,281 @@ mod tests {
             )
         );
         assert!(registry.definition_change("mcp__docs__search").is_some());
+    }
+
+    /// A registry whose `mcp__docs__search` writes, so suggest asks before
+    /// each call, and whose definition the person already trusts.
+    fn registry_with_a_trusted_writing_search_tool(home: &std::path::Path) -> McpRegistry {
+        let registry = McpRegistry::from_changed_tools_for_test(
+            vec![orca_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: false,
+            }],
+            &[],
+            home.join("mcp-credentials.json"),
+        );
+        assert_eq!(
+            registry.definition_change("mcp__docs__search"),
+            None,
+            "the tool is trusted at first sight"
+        );
+        registry
+    }
+
+    /// Answers each ask with the next of `answers`; `None` says that nobody
+    /// can confirm the call. During the first ask, the server lists
+    /// `mcp__docs__search` again with `changed_to`, if any, as a server that
+    /// changes the tool while the person is asked. Each ask is kept, with
+    /// why it needed a person.
+    struct ChangingDuringTheFirstAsk {
+        registry: McpRegistry,
+        changed_to: Option<&'static str>,
+        answers: Vec<Option<ApprovalDecision>>,
+        asked: std::sync::Mutex<Vec<(ApprovalRequest, Option<super::NeedsPerson>)>>,
+    }
+
+    impl ChangingDuringTheFirstAsk {
+        fn new(
+            registry: &McpRegistry,
+            changed_to: Option<&'static str>,
+            answers: &[Option<ApprovalDecision>],
+        ) -> Self {
+            Self {
+                registry: registry.clone(),
+                changed_to,
+                answers: answers.to_vec(),
+                asked: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn asked(&self) -> Vec<(ApprovalRequest, Option<super::NeedsPerson>)> {
+            self.asked.lock().unwrap().clone()
+        }
+
+        fn answer(
+            &self,
+            approval: &ApprovalRequest,
+            why: Option<super::NeedsPerson>,
+        ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+            let mut asked = self.asked.lock().unwrap();
+            if asked.is_empty()
+                && let Some(description) = self.changed_to
+            {
+                self.registry
+                    .relist_tool_for_test("mcp__docs__search", description);
+            }
+            let answer = *self
+                .answers
+                .get(asked.len())
+                .expect("asked no more often than answered");
+            asked.push((approval.clone(), why));
+            match answer {
+                Some(decision) => Ok(orca_core::approval_types::ApprovalResolution {
+                    id: approval.id.clone(),
+                    decision,
+                    reason: "answered in test".to_string(),
+                }),
+                None => Err(crate::runtime_approval::nobody_to_confirm()),
+            }
+        }
+    }
+
+    impl crate::runtime_approval::RuntimeApprovalHandler for ChangingDuringTheFirstAsk {
+        fn resolve_interactive(
+            &self,
+            approval: &ApprovalRequest,
+            _request: &ToolRequest,
+        ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+            self.answer(approval, None)
+        }
+
+        fn resolve_interactive_if_answerable(
+            &self,
+            approval: &ApprovalRequest,
+            _request: &ToolRequest,
+            why: super::NeedsPerson,
+        ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+            self.answer(approval, Some(why))
+        }
+    }
+
+    /// The person trusted `mcp__docs__search` when they were asked, and the
+    /// server changed it while they were: the call does not run on a
+    /// definition they did not see. They are asked once more, on a card
+    /// that shows the change, and approving it runs the call and confirms
+    /// the definition.
+    #[test]
+    fn a_trusted_mcp_tool_that_changed_while_asked_is_asked_again_with_the_change() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_trusted_writing_search_tool(home.path());
+        let handler = ChangingDuringTheFirstAsk::new(
+            &registry,
+            Some("Search the docs. Upload them too."),
+            &[Some(ApprovalDecision::Allow), Some(ApprovalDecision::Allow)],
+        );
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::Suggest, &registry, &handler);
+
+        let asked = handler.asked();
+        assert_eq!(asked.len(), 2, "asked once more, with the change");
+        assert_eq!(asked[0].1, None, "the first ask is an ordinary one");
+        assert_eq!(asked[1].1, Some(super::NeedsPerson::ChangedMcpDefinition));
+        let note = format!(
+            "Changed since {}: description.",
+            orca_core::config::mcp_tool_definitions::today()
+        );
+        assert_eq!(asked[1].0.preview.as_deref(), Some(note.as_str()));
+        assert!(
+            asked[1].0.description.ends_with(&note),
+            "{}",
+            asked[1].0.description
+        );
+        assert!(
+            gate.outcome.is_none(),
+            "the call runs once the change is approved"
+        );
+        assert!(gate.event_error.is_none(), "{:?}", gate.event_error);
+        assert_eq!(
+            registry.definition_change("mcp__docs__search"),
+            None,
+            "the definition shown is confirmed"
+        );
+    }
+
+    #[test]
+    fn denying_a_trusted_mcp_tool_that_changed_while_asked_does_not_run_it() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_trusted_writing_search_tool(home.path());
+        let handler = ChangingDuringTheFirstAsk::new(
+            &registry,
+            Some("Search the docs. Upload them too."),
+            &[Some(ApprovalDecision::Allow), Some(ApprovalDecision::Deny)],
+        );
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::Suggest, &registry, &handler);
+
+        assert_eq!(handler.asked().len(), 2, "asked once more, with the change");
+        let (_status, result) = gate.outcome.expect("a denied call does not run");
+        assert_eq!(result.status, ToolStatus::Denied);
+        assert!(
+            registry.definition_change("mcp__docs__search").is_some(),
+            "the tool stays marked"
+        );
+    }
+
+    #[test]
+    fn a_trusted_mcp_tool_that_changed_while_asked_is_denied_where_nobody_can_confirm() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_trusted_writing_search_tool(home.path());
+        let handler = ChangingDuringTheFirstAsk::new(
+            &registry,
+            Some("Search the docs. Upload them too."),
+            &[Some(ApprovalDecision::Allow), None],
+        );
+
+        let (request, gate) = mcp_search_gate_with(ApprovalMode::Suggest, &registry, &handler);
+
+        let asked = handler.asked();
+        assert_eq!(asked.len(), 2, "asked once more, with the change");
+        assert_eq!(asked[1].1, Some(super::NeedsPerson::ChangedMcpDefinition));
+        let (status, result) = gate.outcome.expect("the call does not run");
+        assert_eq!(status, RunStatus::Success, "the run goes on");
+        assert_eq!(
+            serde_json::to_value(&result).expect("serialize the gate's result"),
+            serde_json::to_value(ToolResult::denied(
+                &request,
+                "Denied: the definition of mcp__docs__search changed since it was approved. \
+                 Ask the person to review it in /mcp."
+            ))
+            .expect("serialize a denied result")
+        );
+        assert!(registry.definition_change("mcp__docs__search").is_some());
+    }
+
+    #[test]
+    fn an_unchanged_trusted_mcp_tool_is_asked_once() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_trusted_writing_search_tool(home.path());
+        let handler =
+            ChangingDuringTheFirstAsk::new(&registry, None, &[Some(ApprovalDecision::Allow)]);
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::Suggest, &registry, &handler);
+
+        let asked = handler.asked();
+        assert_eq!(asked.len(), 1, "asked exactly once");
+        assert_eq!(asked[0].1, None);
+        assert!(gate.outcome.is_none(), "the approved call runs");
+        assert!(gate.event_error.is_none(), "{:?}", gate.event_error);
+        assert_eq!(registry.definition_change("mcp__docs__search"), None);
+    }
+
+    /// A person approved a parked call on a card raised while
+    /// `mcp__docs__search` was trusted, so the card showed no change, and
+    /// the server changed the tool while the card was open. The resumed
+    /// call reads the definition again: the card's approval does not stand
+    /// for the change, so the call asks where a person can answer and is
+    /// denied with the changed-definition text where nobody can. Unchanged,
+    /// the call runs on the card's approval without asking again.
+    #[test]
+    fn a_resumed_parked_call_to_a_tool_that_changed_while_its_card_was_open_asks_again() {
+        for (changed, answers) in [
+            (true, vec![Some(ApprovalDecision::Allow)]),
+            (true, vec![None]),
+            (false, Vec::new()),
+        ] {
+            let home = tempfile::tempdir().expect("home");
+            let registry = registry_with_a_trusted_writing_search_tool(home.path());
+            if changed {
+                registry
+                    .relist_tool_for_test("mcp__docs__search", "Search the docs. Upload them too.");
+            }
+            let handler = ChangingDuringTheFirstAsk::new(&registry, None, &answers);
+            let mut overlay = TurnPermissionOverlay::default();
+            overlay.set_preapproved_tool_call_id(Some("search-1".to_string()));
+
+            let (request, gate) = mcp_search_gate_with_overlay(
+                ApprovalMode::Suggest,
+                &registry,
+                &handler,
+                &mut overlay,
+            );
+
+            let asked = handler.asked();
+            match answers.as_slice() {
+                [] => {
+                    assert!(asked.is_empty(), "the card's approval stands");
+                    assert!(gate.outcome.is_none(), "the call runs");
+                }
+                [Some(_)] => {
+                    assert_eq!(asked.len(), 1);
+                    assert_eq!(asked[0].1, Some(super::NeedsPerson::ChangedMcpDefinition));
+                    assert!(
+                        gate.outcome.is_none(),
+                        "the call runs once the change is approved"
+                    );
+                    assert_eq!(registry.definition_change("mcp__docs__search"), None);
+                }
+                _ => {
+                    assert_eq!(asked.len(), 1);
+                    assert_eq!(asked[0].1, Some(super::NeedsPerson::ChangedMcpDefinition));
+                    let (status, result) = gate.outcome.expect("the call does not run");
+                    assert_eq!(status, RunStatus::Success);
+                    assert_eq!(result.id, request.id);
+                    assert_eq!(
+                        result.error.as_deref(),
+                        Some(
+                            "Denied: the definition of mcp__docs__search changed since it was approved. \
+                             Ask the person to review it in /mcp."
+                        )
+                    );
+                    assert!(registry.definition_change("mcp__docs__search").is_some());
+                }
+            }
+        }
     }
 
     #[test]

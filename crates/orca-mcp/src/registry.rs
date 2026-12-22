@@ -16,8 +16,8 @@ use crate::connection_stop::McpConnectionStop;
 use crate::transport::{self, McpElicitationHandler, McpTransport};
 use orca_core::config::mcp_tool_definitions::{
     McpToolDefinitionChange, McpToolDefinitionCheck, McpToolFingerprint,
-    check_mcp_tool_definitions, confirm_mcp_tool_definition, load_mcp_tool_definitions,
-    mcp_tool_definitions_path, today,
+    check_mcp_tool_definitions, confirm_mcp_tool_definition, load_mcp_tool_definition,
+    load_mcp_tool_definitions, mcp_tool_definitions_path, today,
 };
 use orca_core::conversation::ImageInput;
 use orca_core::mcp_types::{
@@ -190,9 +190,10 @@ struct McpRegistryInner {
     /// `errors`: each kind is reported once.
     definitions_store_reported: BTreeSet<DefinitionsStoreProblem>,
     /// Definitions the person confirmed that the store could not take, by
-    /// server and tool name, with their digest: they are trusted for as long
-    /// as the registry lives, a reconnect included.
-    unsaved_confirmations: HashMap<(String, String), String>,
+    /// server and tool name: they are trusted for as long as the registry
+    /// lives, a reconnect included, until a later confirmation reaches the
+    /// store.
+    unsaved_confirmations: HashMap<(String, String), UnsavedConfirmation>,
     /// Whether the registry was closed ([`McpRegistry::close`]): its servers
     /// are stopped for good, and no connection is put in place any more.
     closed: bool,
@@ -559,6 +560,13 @@ impl McpRegistryInner {
                 BTreeMap::new()
             }
         };
+        let server_name = self.servers[index].name.clone();
+        if changes.keys().any(|name| {
+            self.unsaved_confirmations
+                .contains_key(&(server_name.clone(), name.clone()))
+        }) {
+            self.forget_superseded_confirmations(&server_name);
+        }
         let mut marked = false;
         let server = &mut self.servers[index];
         for name in names {
@@ -566,7 +574,7 @@ impl McpRegistryInner {
                 let confirmed_here = self
                     .unsaved_confirmations
                     .get(&(server.name.clone(), name.clone()))
-                    .is_some_and(|digest| *digest == definition.fingerprint.digest);
+                    .is_some_and(|unsaved| unsaved.digest == definition.fingerprint.digest);
                 definition.state = match changes.remove(&name) {
                     Some(change) if !confirmed_here => {
                         marked = true;
@@ -581,24 +589,68 @@ impl McpRegistryInner {
 
     /// Records the current definition of the tool named `schema_name` as
     /// the one the person trusts, and marks it so. When the store cannot
-    /// take it, it is trusted while the registry lives, and that is
-    /// reported once.
+    /// take it, it is trusted while the registry lives, until a later
+    /// confirmation of the tool reaches the store, and that is reported
+    /// once.
     fn trust_definition(&mut self, schema_name: &str) -> Result<(), String> {
         let (path, server, tool, definition) = self.definition_mut(schema_name)?;
         let saved =
             confirm_mcp_tool_definition(&path, &server, &tool, &definition.fingerprint, &today());
         definition.state = McpToolDefinitionState::Trusted;
         let digest = definition.fingerprint.digest.clone();
-        if let Err(error) = saved {
-            self.unsaved_confirmations.insert((server, tool), digest);
-            self.report_definitions_store(
-                DefinitionsStoreProblem::Unsaved,
-                format!(
-                    "Confirmed MCP tool definitions are not saved and hold only for this session: {error}"
-                ),
-            );
+        let key = (server, tool);
+        match saved {
+            // The store holds this confirmation now: one kept in memory
+            // before it no longer stands.
+            Ok(()) => {
+                self.unsaved_confirmations.remove(&key);
+            }
+            Err(error) => {
+                note_definitions_store_read();
+                let stored = load_mcp_tool_definition(&path, &key.0, &key.1)
+                    .ok()
+                    .flatten()
+                    .map(|record| record.fingerprint.digest);
+                self.unsaved_confirmations
+                    .insert(key, UnsavedConfirmation { digest, stored });
+                self.report_definitions_store(
+                    DefinitionsStoreProblem::Unsaved,
+                    format!(
+                        "Confirmed MCP tool definitions are not saved and hold only for this session: {error}"
+                    ),
+                );
+            }
         }
         Ok(())
+    }
+
+    /// Forgets each confirmation of a tool of `server` kept in memory that
+    /// the store no longer stands behind: the store holds another record of
+    /// the tool than when the person confirmed it, so a later confirmation,
+    /// in this session or another, reached it. A store that cannot be read
+    /// forgets them all.
+    fn forget_superseded_confirmations(&mut self, server: &str) {
+        let path = self
+            .credentials_path
+            .as_deref()
+            .map(mcp_tool_definitions_path);
+        let records = path.and_then(|path| {
+            note_definitions_store_read();
+            load_mcp_tool_definitions(&path).ok()
+        });
+        self.unsaved_confirmations.retain(|(owner, tool), unsaved| {
+            if owner != server {
+                return true;
+            }
+            let Some(records) = &records else {
+                return false;
+            };
+            let stored = records
+                .get(server)
+                .and_then(|records| records.get(&canonical_mcp_name(tool)))
+                .map(|record| &record.fingerprint.digest);
+            stored == unsaved.stored.as_ref()
+        });
     }
 
     /// Reports a problem with the definitions store among the registry's
@@ -719,6 +771,17 @@ thread_local! {
     /// How often this thread had the registry read the definitions store
     /// to take back the marks of confirmed tools.
     static DEFINITIONS_STORE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A definition the person confirmed that the store could not take.
+#[derive(Clone, Debug)]
+struct UnsavedConfirmation {
+    /// The digest of the definition confirmed.
+    digest: String,
+    /// The digest of the record the store held for the tool then, if it
+    /// held one it could read. The confirmation stands while the store
+    /// still holds that record.
+    stored: Option<String>,
 }
 
 /// Counts a read of the definitions store, in tests.

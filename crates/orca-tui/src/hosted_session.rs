@@ -21,7 +21,7 @@ use orca_runtime::lifecycle::{
 };
 use orca_runtime::protocol::{PermissionGrantScope, PermissionResponseDecision};
 use orca_runtime::runtime_host::{
-    PromptQueueInteractionHandlers, RuntimeThreadHandle, runtime_wake_for_prompt,
+    PromptQueueInteractionHandlers, RuntimeThreadHandle, RuntimeWake, runtime_wake_for_prompt,
 };
 use orca_runtime::runtime_permission::{RuntimePermissionRequest, RuntimePermissionResponse};
 use orca_runtime::schedules::delivery::PresentedDelivery;
@@ -870,9 +870,7 @@ pub(crate) fn hosted_projection_batch_from_snapshot(
             HistoryTarget::Conversation => {
                 project_saved_deliveries(snapshot, conversation.messages, &transcript)
             }
-            HistoryTarget::Side => {
-                attach_history_images(conversation.messages, &transcript.messages)
-            }
+            HistoryTarget::Side => with_saved_details(conversation.messages, &transcript.messages),
         };
     } else if matches!(target, HistoryTarget::Conversation)
         && thread.session_id().is_none()
@@ -1069,7 +1067,7 @@ fn project_saved_deliveries(
     transcript: &history::SessionTranscript,
 ) -> Vec<ChatMessage> {
     if transcript.deliveries.is_empty() {
-        return attach_history_images(messages, &transcript.messages);
+        return with_saved_details(messages, &transcript.messages);
     }
     let mut raw_positions = None;
     let deliveries = transcript.deliveries.iter().map(|entry| {
@@ -1106,7 +1104,7 @@ fn project_saved_deliveries(
         };
         (&entry.delivery, saved_text, raw_position)
     });
-    attach_history_images(place_deliveries(snapshot, deliveries), &transcript.messages)
+    with_saved_details(place_deliveries(snapshot, deliveries), &transcript.messages)
 }
 
 fn place_deliveries<'a>(
@@ -1156,6 +1154,39 @@ fn remove_delivered_alarm_wake_notes(rows: &mut Vec<ChatMessage>) {
         previous_was_alarm = row.is_alarm_delivery();
         if !suppress {
             rows.push(row);
+        }
+    }
+}
+
+/// The rows read back from the surface, with what only the saved
+/// conversation holds: the images sent with each prompt, and the result
+/// each finished workflow's turn read.
+fn with_saved_details(projected: Vec<ChatMessage>, history: &[Message]) -> Vec<ChatMessage> {
+    let mut rows = attach_history_images(projected, history);
+    describe_workflow_results(&mut rows, history);
+    rows
+}
+
+/// Puts the note the live run showed into the plain note the surface gives
+/// for the prompt of each finished workflow's turn. The k-th plain note
+/// stands for the k-th such prompt of the saved conversation; when their
+/// numbers differ, the notes stay plain.
+fn describe_workflow_results(rows: &mut [ChatMessage], history: &[Message]) {
+    let mut results = SavedWorkflowResults::default();
+    let notes = history
+        .iter()
+        .filter_map(|message| results.note_for(message))
+        .collect::<Vec<_>>();
+    let plain = rows
+        .iter_mut()
+        .filter(|row| {
+            matches!(row, ChatMessage::System { text, .. }
+                if text == crate::state_reducer::WORKFLOW_RESULT_NOTE)
+        })
+        .collect::<Vec<_>>();
+    if plain.len() == notes.len() {
+        for (row, note) in plain.into_iter().zip(notes) {
+            *row = note;
         }
     }
 }
@@ -1372,6 +1403,45 @@ pub(crate) struct HistoryReplay {
     /// The script of each `run_script` call not yet answered, if its
     /// arguments held one.
     scripts: HashMap<String, Option<String>>,
+    workflow_results: SavedWorkflowResults,
+}
+
+/// Reads a saved conversation in order for the finished workflows its
+/// turns answered: the notice a turn's opening delivers comes before the
+/// prompt Risso wrote for the turn.
+#[derive(Default)]
+struct SavedWorkflowResults {
+    held: Option<orca_runtime::workflow_notice::WorkflowResultNotice>,
+}
+
+impl SavedWorkflowResults {
+    /// The note shown for `message` when it is the prompt of a finished
+    /// workflow's turn: the note the live run showed, from the notice
+    /// delivered since the last user message.
+    fn note_for(&mut self, message: &Message) -> Option<ChatMessage> {
+        match message {
+            Message::System { content, .. } => {
+                if let Some(notice) =
+                    orca_runtime::workflow_notice::WorkflowResultNotice::from_model_notice(content)
+                {
+                    self.held = Some(notice);
+                }
+                None
+            }
+            Message::User { content, .. }
+                if runtime_wake_for_prompt(content) == Some(RuntimeWake::WorkflowResult) =>
+            {
+                Some(crate::state_reducer::saved_workflow_result_note(
+                    self.held.take().as_ref(),
+                ))
+            }
+            Message::User { .. } => {
+                self.held = None;
+                None
+            }
+            _ => None,
+        }
+    }
 }
 
 struct HistoryToolCall {
@@ -1549,6 +1619,9 @@ impl HistoryReplay {
                     },
                 );
             }
+        }
+        if let Some(note) = self.workflow_results.note_for(&message) {
+            return vec![note];
         }
         let tool_call_id = match &message {
             Message::Tool { tool_call_id, .. } => Some(tool_call_id.clone()),
@@ -1740,12 +1813,17 @@ mod tests {
         use orca_runtime::runtime_host::{
             ALARM_WAKE_PROMPT, CHILD_RESULTS_WAKE_PROMPT, RuntimeWake,
         };
+        use orca_runtime::workflow_notice::WORKFLOW_RESULT_PROMPT;
 
         for (prompt, expected) in [
             (Some(ALARM_WAKE_PROMPT), Some(RuntimeWake::Alarm)),
             (
                 Some(CHILD_RESULTS_WAKE_PROMPT),
                 Some(RuntimeWake::ChildResults),
+            ),
+            (
+                Some(WORKFLOW_RESULT_PROMPT),
+                Some(RuntimeWake::WorkflowResult),
             ),
             (Some("typed by the user"), None),
             (None, None),
@@ -2884,6 +2962,86 @@ mod delivery_history_tests {
                 "{rows:?}"
             );
         }
+    }
+
+    /// A reopened conversation shows the prompt of a finished workflow's turn
+    /// as the note the live run showed, with the result the turn's opening
+    /// delivered. The prompt is still one of the user messages the runtime
+    /// counts, so images keep to the message they were sent with.
+    #[test]
+    fn a_reopened_workflow_turn_shows_its_result_and_keeps_later_images() {
+        use orca_runtime::surface::{
+            SurfaceInputCorrelationId, SurfaceInputPresentation, SurfaceUserInputState,
+        };
+        use orca_runtime::workflow_notice::{WORKFLOW_RESULT_PROMPT, WorkflowResultNotice};
+
+        let home = isolate_orca_home();
+        let mut writer =
+            history::SessionWriter::start(home.path(), "mock", None, "workflow").unwrap();
+        writer.enter_turn(orca_core::thread_identity::TurnId::new());
+        let notice = WorkflowResultNotice {
+            task_id: "task-review".into(),
+            tool_use_id: "call-review".into(),
+            run_id: "run-review".into(),
+            name: "Review".into(),
+            status: "completed".into(),
+            summary: "Two findings.".into(),
+        };
+        let image = orca_core::conversation::ImageInput {
+            source: orca_core::conversation::ImageSource::Url {
+                url: "https://example.com/image.png".to_string(),
+            },
+            detail: orca_core::conversation::ImageDetail::High,
+        };
+        for message in [
+            Message::user("Start the review.".into()),
+            Message::system(notice.model_notice(None)),
+            Message::user(WORKFLOW_RESULT_PROMPT.into()),
+            Message::user_with_images("inspect [Image #1]".into(), vec![image]),
+        ] {
+            writer.append_message(&message).unwrap();
+        }
+        let saved = history::list_sessions(1).unwrap().remove(0);
+        let user = |text: &str| SurfaceItem::UserMessage {
+            id: SurfaceItemId::new(),
+            turn_id: SurfaceTurnId::new(),
+            pinned: false,
+            input: SurfaceUserInputState::Pending {
+                presentation: SurfaceInputPresentation::Visible {
+                    text: DisplayText::new(text),
+                },
+                correlation_id: SurfaceInputCorrelationId::try_from_bytes(
+                    *uuid::Uuid::now_v7().as_bytes(),
+                )
+                .unwrap(),
+            },
+            origin: SurfaceItemOrigin::UserInput,
+        };
+        let mut snapshot = crate::hosted_child::tests::snapshot_with_child(1, 5);
+        snapshot.tasks.clear();
+        snapshot.items = vec![
+            user("Start the review."),
+            user(WORKFLOW_RESULT_PROMPT),
+            user("inspect [Image #1]"),
+        ];
+
+        let rows = reopen(&snapshot, &saved.session_id);
+        assert!(
+            matches!(
+                rows.as_slice(),
+                [
+                    ChatMessage::User(first),
+                    note @ ChatMessage::System { text, .. },
+                    ChatMessage::User(later),
+                    ChatMessage::Image(image),
+                ] if first == "Start the review."
+                    && text == "Workflow completed. Review: Two findings."
+                    && note.counts_as_a_user_message()
+                    && later == "inspect [Image #1]"
+                    && image.label == "[Image #1]"
+            ),
+            "{rows:?}"
+        );
     }
 
     #[test]

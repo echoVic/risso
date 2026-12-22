@@ -63,6 +63,17 @@ impl ChatMessage {
     pub(crate) fn is_alarm_wake_note(&self) -> bool {
         matches!(self, Self::System { text, .. } if text == crate::state_reducer::ALARM_WAKE_NOTE)
     }
+
+    /// Whether the row stands for one of the user messages the runtime
+    /// counts: a prompt the person sent, or the note shown for the prompt of
+    /// a finished workflow's turn. A rewind names its message by that count.
+    pub(crate) fn counts_as_a_user_message(&self) -> bool {
+        match self {
+            Self::User(_) => true,
+            Self::System { text, .. } => crate::state_reducer::is_workflow_result_note(text),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Default)]

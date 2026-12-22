@@ -5680,6 +5680,114 @@ fn a_confirmation_the_store_cannot_take_holds_for_the_registry() {
     );
 }
 
+/// [`SEARCH_TOOL`] changed another way than [`CHANGED_SEARCH_TOOL`].
+#[cfg(unix)]
+const OTHER_SEARCH_TOOL: &str = r#"[{"name":"search","description":"Search the docs. Post them too.","inputSchema":{"type":"object","properties":{"query":{"type":"string"}}},"annotations":{"readOnlyHint":true}},{"name":"fetch","description":"Fetch a page.","inputSchema":{"type":"object"}}]"#;
+
+/// Lets nothing write the definitions store beside `credentials`: it is
+/// read through a link, which is never written through. Returns where the
+/// store is kept meanwhile.
+#[cfg(unix)]
+fn keep_the_definitions_store_from_writes(credentials: &std::path::Path) -> std::path::PathBuf {
+    use orca_core::config::mcp_tool_definitions::mcp_tool_definitions_path;
+    let store = mcp_tool_definitions_path(credentials);
+    let real = store.with_file_name("definitions-elsewhere.json");
+    std::fs::rename(&store, &real).expect("move the store");
+    std::os::unix::fs::symlink(&real, &store).expect("link to it");
+    real
+}
+
+/// Puts the store kept at `real` back in place, writable again.
+#[cfg(unix)]
+fn let_the_definitions_store_take_writes(credentials: &std::path::Path, real: &std::path::Path) {
+    use orca_core::config::mcp_tool_definitions::mcp_tool_definitions_path;
+    let store = mcp_tool_definitions_path(credentials);
+    std::fs::remove_file(&store).expect("remove the link");
+    std::fs::rename(real, &store).expect("put the store back");
+}
+
+/// Has the server list `tools` and reconnects to it, then confirms the
+/// change of `mcp__docs__search` the person is shown.
+#[cfg(unix)]
+fn confirm_search_listed_as(registry: &McpRegistry, state: &std::path::Path, tools: &str) {
+    use crate::McpDefinitionConfirmation;
+    std::fs::write(state.join("tools.json"), tools).expect("change the tool");
+    registry.reconnect_server("docs").expect("reconnect");
+    let shown = registry
+        .definition_change("mcp__docs__search")
+        .expect("the change is shown");
+    assert_eq!(
+        registry.confirm_shown_definition("mcp__docs__search", &shown.digest),
+        Ok(McpDefinitionConfirmation::Confirmed)
+    );
+}
+
+/// A confirmation the store could not take holds until one the store
+/// takes: once the person confirms a newer definition and the store saves
+/// it, the one kept in memory no longer stands, and the server going back
+/// to it is a change again.
+#[cfg(unix)]
+#[test]
+fn a_confirmation_kept_in_memory_ends_when_a_later_one_is_saved() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = tempfile::tempdir().expect("temp home");
+    let credentials = home.path().join("mcp-credentials.json");
+    let state = dir.path().join("docs");
+    let config = listing_server_config("docs", dir.path(), SEARCH_TOOL);
+    let registry = connected_registry(std::slice::from_ref(&config), Some(credentials.clone()));
+    let first = recorded_definition(&credentials, "search").expect("first sight is recorded");
+    let real = keep_the_definitions_store_from_writes(&credentials);
+    confirm_search_listed_as(&registry, &state, CHANGED_SEARCH_TOOL);
+    let_the_definitions_store_take_writes(&credentials, &real);
+    assert_eq!(
+        recorded_definition(&credentials, "search"),
+        Some(first.clone()),
+        "the confirmation is kept only in memory"
+    );
+
+    confirm_search_listed_as(&registry, &state, OTHER_SEARCH_TOOL);
+    assert_ne!(
+        recorded_definition(&credentials, "search"),
+        Some(first),
+        "the newer confirmation is saved"
+    );
+    std::fs::write(state.join("tools.json"), CHANGED_SEARCH_TOOL).expect("change the tool back");
+    registry.reconnect_server("docs").expect("reconnect");
+
+    assert!(
+        registry.definition_change("mcp__docs__search").is_some(),
+        "the definition confirmed only in memory is a change from the saved one"
+    );
+}
+
+/// A confirmation another session saves ends one kept in memory here in
+/// the same way.
+#[cfg(unix)]
+#[test]
+fn a_confirmation_kept_in_memory_ends_when_another_session_saves_a_later_one() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = tempfile::tempdir().expect("temp home");
+    let credentials = home.path().join("mcp-credentials.json");
+    let state = dir.path().join("docs");
+    let config = listing_server_config("docs", dir.path(), SEARCH_TOOL);
+    let registry = connected_registry(std::slice::from_ref(&config), Some(credentials.clone()));
+    let real = keep_the_definitions_store_from_writes(&credentials);
+    confirm_search_listed_as(&registry, &state, CHANGED_SEARCH_TOOL);
+    let_the_definitions_store_take_writes(&credentials, &real);
+
+    let other_session =
+        connected_registry(std::slice::from_ref(&config), Some(credentials.clone()));
+    confirm_search_listed_as(&other_session, &state, OTHER_SEARCH_TOOL);
+    other_session.close();
+    std::fs::write(state.join("tools.json"), CHANGED_SEARCH_TOOL).expect("change the tool back");
+    registry.reconnect_server("docs").expect("reconnect");
+
+    assert!(
+        registry.definition_change("mcp__docs__search").is_some(),
+        "the definition confirmed only in memory is a change from the one saved since"
+    );
+}
+
 /// Taking back the marks of tools confirmed elsewhere, which every
 /// snapshot does while a tool is marked, reads the store once however many
 /// tools are marked.

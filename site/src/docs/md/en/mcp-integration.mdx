@@ -373,6 +373,9 @@ showed. Denying it leaves the tool marked. If the server changed the tool again
 while you were asked, nothing is confirmed and the call does not run yet. Risso
 asks once more, with the newer change. If the tool changed again during that
 question too, the call is denied with the text below and the run goes on.
+A tool that was still trusted when you were asked is checked again after you
+approve. If it changed while you were asked, the call does not run yet: Risso
+shows the change and asks once more, in the same way.
 A background session's waiting call shows what changed at the top of its card,
 above the call's arguments. Approving it confirms the definition it showed, and
 the call goes on without asking a second time. A card that does not say what
@@ -401,7 +404,9 @@ JSON is reported with the line and column where it breaks. If the file can be
 read but not written, for example because the Risso home is read-only, Risso
 still marks changed tools. Only the tools it sees for the first time go
 unrecorded, and it says so once. A definition you confirm there is trusted
-until the session ends, and Risso says once that it was not saved. A tool that a server stops offering keeps its
+until the session ends, and Risso says once that it was not saved. Once a
+later confirmation of the same tool is saved, in this session or another, the
+unsaved one no longer counts. A tool that a server stops offering keeps its
 entry. `risso mcp list` and `risso mcp get` do not connect to servers, so they
 check nothing.
 

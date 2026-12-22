@@ -4195,6 +4195,9 @@ mod scheduled_runs {
                     }
                     None => assert_eq!(request.last_user(), SCHEDULE_SEED_PROMPT),
                     Some(RuntimeWake::Alarm) => panic!("unexpected alarm wake in the agent case"),
+                    Some(RuntimeWake::WorkflowResult) => {
+                        panic!("unexpected workflow wake in the agent case")
+                    }
                 }
                 assert!(
                     request

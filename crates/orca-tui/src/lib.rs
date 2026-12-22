@@ -179,6 +179,7 @@ pub(crate) mod test_support {
             task_id: "workflow-task".to_string(),
             tool_use_id: "workflow-call".to_string(),
             run_id: "workflow-run".to_string(),
+            name: "workflow".to_string(),
             status: "completed".to_string(),
             summary: summary.to_string(),
         }
