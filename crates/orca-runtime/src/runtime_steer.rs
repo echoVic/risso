@@ -44,9 +44,7 @@ impl RuntimeSteerStep {
 /// as read by that turn, as a reload counts it: a queued prompt, stored with
 /// its mentions expanded, can be sent as such a message.
 pub(crate) fn note_steered_resources(conversation: &mut Conversation, text: &str) {
-    for source in crate::mentions::mentioned_resource_reads(text) {
-        conversation.note_external_read(&source);
-    }
+    conversation.note_external_reads(&crate::mentions::mentioned_resource_reads(text));
 }
 
 #[cfg(test)]
