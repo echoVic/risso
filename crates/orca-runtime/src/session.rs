@@ -1111,10 +1111,11 @@ impl InteractiveSession {
         self.complete_with_error_durable(status, error)
     }
 
-    /// Takes back the last prompt and returns what the person typed of it,
-    /// for the composer.
-    pub fn backtrack_last_user(&mut self) -> Option<String> {
-        self.conversation.backtrack_last_user()
+    /// Takes back the last message the person sent, with everything after
+    /// it, and returns what they typed of it, for the composer. A recorded
+    /// conversation saves it: see [`crate::rewind::take_back_last_message`].
+    pub fn backtrack_last_user(&mut self, config: &RunConfig) -> io::Result<Option<String>> {
+        crate::rewind::take_back_last_message(self, config)
     }
 
     pub fn set_model(&mut self, model: Option<&str>) {
@@ -3053,7 +3054,7 @@ mod tests {
             session.append_message(&last);
 
             assert_eq!(
-                session.backtrack_last_user(),
+                session.backtrack_last_user(&cfg).expect("backtrack"),
                 Some("first prompt".to_string())
             );
             assert_eq!(session.conversation().messages.len(), 1);

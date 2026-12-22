@@ -91,6 +91,28 @@ impl Fixture {
             .expect("assistant message");
     }
 
+    /// A turn whose prompt is saved as given by `origin`.
+    fn append_turn_from(
+        &mut self,
+        origin: orca_core::conversation::UserOrigin,
+        prompt: &str,
+        reply: &str,
+    ) {
+        self.writer.enter_turn(TurnId::new());
+        self.writer
+            .append_message(&Message::user(prompt.to_string()).with_user_origin(origin))
+            .expect("user message");
+        self.writer
+            .append_message(&Message::Assistant {
+                cut_short: None,
+                content: Some(reply.to_string()),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                pinned: false,
+            })
+            .expect("assistant message");
+    }
+
     fn users(&self) -> Vec<(String, String)> {
         read_effective_user_messages(&self.transcript)
             .expect("effective users")
@@ -849,8 +871,14 @@ fn rewind_and_backtrack_give_the_composer_the_prompt_as_typed() {
 
         let mut fixture = Fixture::new();
         fixture.append_typed_turn(&sent, typed, "reply");
-        let (mut session, _config) = resumed_session(&fixture);
-        assert_eq!(session.backtrack_last_user().as_deref(), Some(restored));
+        let (mut session, config) = resumed_session(&fixture);
+        assert_eq!(
+            session
+                .backtrack_last_user(&config)
+                .expect("backtrack")
+                .as_deref(),
+            Some(restored)
+        );
     }
 }
 
@@ -885,8 +913,14 @@ fn typed_text_that_looks_like_an_attachment_comes_back_whole() {
 
     let mut fixture = Fixture::new();
     fixture.append_turn(typed, "reply");
-    let (mut session, _config) = resumed_session(&fixture);
-    assert_eq!(session.backtrack_last_user().as_deref(), Some(typed));
+    let (mut session, config) = resumed_session(&fixture);
+    assert_eq!(
+        session
+            .backtrack_last_user(&config)
+            .expect("backtrack")
+            .as_deref(),
+        Some(typed)
+    );
 }
 
 /// Applying `SummarizeFrom` records the summary kind, appends a rewind
@@ -1309,5 +1343,160 @@ fn a_deletion_copy_skips_links_and_folders_a_build_makes_again() {
             format!("rm -rf {}", root.join("sock").display()),
             "a special file".to_string()
         ))
+    );
+}
+
+/// The text of each user and assistant message of `conversation`.
+fn conversation_texts(conversation: &Conversation) -> Vec<String> {
+    conversation
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, .. } => Some(format!("user: {content}")),
+            Message::Assistant { content, .. } => Some(format!(
+                "assistant: {}",
+                content.as_deref().unwrap_or_default()
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The prompts `/rewind` lists for the conversation `fixture` saved.
+fn rewind_list(fixture: &Fixture) -> Vec<String> {
+    crate::rewind::checkpoint_views(&fixture.transcript)
+        .expect("checkpoints")
+        .into_iter()
+        .map(|view| view.prompt_preview)
+        .collect()
+}
+
+/// Esc takes back the last message a person sent, with everything after
+/// it, and saves that as a rewind of the conversation: a resumed
+/// conversation, `/rewind`'s list and the saved file all agree it is gone.
+/// Taken back twice, it takes back the message before. A prompt Risso
+/// wrote, such as the one an alarm's turn starts with, is not taken back
+/// in place of the person's, whether it was saved with who gave it or,
+/// before Risso recorded that, is told by its text.
+#[test]
+fn esc_takes_back_the_persons_last_message_for_good() {
+    use crate::runtime_host::ALARM_WAKE_PROMPT;
+    use orca_core::conversation::UserOrigin;
+
+    for (prompt_origin, alarm_origin) in [
+        (UserOrigin::Prompt, UserOrigin::Risso),
+        (UserOrigin::Unrecorded, UserOrigin::Unrecorded),
+    ] {
+        let case = format!("{prompt_origin:?}");
+        let mut fixture = Fixture::new();
+        fixture.append_turn_from(prompt_origin, "first prompt", "first reply");
+        fixture.append_turn_from(prompt_origin, "second prompt", "second reply");
+        fixture.append_turn_from(alarm_origin, ALARM_WAKE_PROMPT, "the alarm fired");
+        let (mut session, config) = resumed_session(&fixture);
+
+        assert_eq!(
+            session.backtrack_last_user(&config).expect("taken back"),
+            Some("second prompt".to_string()),
+            "{case}"
+        );
+        let kept = vec!["user: first prompt", "assistant: first reply"];
+        assert_eq!(conversation_texts(session.conversation()), kept, "{case}");
+        let (resumed, _) = resumed_session(&fixture);
+        assert_eq!(conversation_texts(resumed.conversation()), kept, "{case}");
+        assert_eq!(rewind_list(&fixture), vec!["first prompt"], "{case}");
+        let saved = std::fs::read_to_string(&fixture.transcript).expect("transcript");
+        let rewinds = saved
+            .lines()
+            .filter(|line| line.contains(r#""type":"session.rewind""#))
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("record"))
+            .collect::<Vec<_>>();
+        assert_eq!(rewinds.len(), 1, "{case}");
+        assert_eq!(rewinds[0]["conversation"]["kind"], "truncate", "{case}");
+        assert!(rewinds[0]["files"].is_null(), "{case}");
+
+        assert_eq!(
+            session.backtrack_last_user(&config).expect("taken back"),
+            Some("first prompt".to_string()),
+            "{case}"
+        );
+        assert!(
+            conversation_texts(session.conversation()).is_empty(),
+            "{case}"
+        );
+        let (resumed, _) = resumed_session(&fixture);
+        assert!(
+            conversation_texts(resumed.conversation()).is_empty(),
+            "{case}"
+        );
+        assert!(rewind_list(&fixture).is_empty(), "{case}");
+        assert_eq!(session.backtrack_last_user(&config).expect("nothing"), None);
+    }
+}
+
+/// With history off, Esc takes back the person's last message in memory,
+/// as before, and not the prompt of an alarm's turn after it.
+#[test]
+fn esc_with_history_off_takes_back_the_persons_last_message() {
+    use crate::runtime_host::ALARM_WAKE_PROMPT;
+    use orca_core::conversation::UserOrigin;
+
+    let home = tempfile::tempdir().expect("home");
+    let _home_guard = redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().expect("workspace");
+    let mut config = orca_core::config::RunConfig::default();
+    config.cwd = Some(cwd.path().to_path_buf());
+    config.history_mode = orca_core::config::HistoryMode::Disabled;
+    let mut session =
+        InteractiveSession::new_with_preloaded(&config, "history off", None).expect("session");
+    assert!(session.writer_path().is_none());
+    let reply = |text: &str| Message::Assistant {
+        cut_short: None,
+        content: Some(text.to_string()),
+        reasoning_content: None,
+        tool_calls: Vec::new(),
+        pinned: false,
+    };
+    session.conversation_mut().messages.extend([
+        Message::user("check the logs".to_string()).with_user_origin(UserOrigin::Prompt),
+        reply("done"),
+        Message::user(ALARM_WAKE_PROMPT.to_string()).with_user_origin(UserOrigin::Risso),
+        reply("the alarm fired"),
+    ]);
+
+    assert_eq!(
+        session.backtrack_last_user(&config).expect("taken back"),
+        Some("check the logs".to_string())
+    );
+    assert!(conversation_texts(session.conversation()).is_empty());
+}
+
+/// When the rewind cannot be saved, Esc says so and takes nothing back:
+/// the conversation and the saved file stay the same.
+#[cfg(unix)]
+#[test]
+fn esc_takes_nothing_back_when_it_cannot_be_saved() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (fixture, _) = two_turn_fixture();
+    let (mut session, config) = resumed_session(&fixture);
+    let before = conversation_texts(session.conversation());
+    let saved = std::fs::read_to_string(&fixture.transcript).expect("transcript");
+    std::fs::set_permissions(&fixture.transcript, std::fs::Permissions::from_mode(0o444))
+        .expect("read-only transcript");
+
+    let error = session
+        .backtrack_last_user(&config)
+        .expect_err("the rewind cannot be saved");
+
+    std::fs::set_permissions(&fixture.transcript, std::fs::Permissions::from_mode(0o644))
+        .expect("writable transcript");
+    assert_eq!(
+        error.to_string(),
+        "the rewind could not be saved, so the conversation was not changed: Permission denied (os error 13)"
+    );
+    assert_eq!(conversation_texts(session.conversation()), before);
+    assert_eq!(
+        std::fs::read_to_string(&fixture.transcript).expect("transcript"),
+        saved
     );
 }
