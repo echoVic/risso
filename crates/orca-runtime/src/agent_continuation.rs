@@ -741,6 +741,7 @@ impl StoredChildMessage {
                 images: images.clone(),
                 pinned: *pinned,
                 origin: UserOrigin::Unrecorded,
+                typed: None,
             },
             Self::Assistant {
                 content,

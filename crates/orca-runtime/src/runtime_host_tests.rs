@@ -533,6 +533,82 @@ fn surface_request_text_numbers_only_images_and_skips_empty_text() {
     );
 }
 
+/// A prompt a client built from what was typed and what it attached goes
+/// through the surface as `Text` and `Attached` blocks: they join back to
+/// the prompt, with no line break beside an attached block, and the
+/// resolved input says what of it was typed.
+#[test]
+fn attached_blocks_join_back_to_the_prompt_and_say_what_was_typed() {
+    use orca_core::conversation::TypedParts;
+    let typed = "check @memo";
+    let prompt = format!("{typed}\n\n<file path=\"memo\">\nMemo.\n</file>");
+    let image = surface::SurfaceInputRequestBlock::Image {
+        source: surface::SurfaceImageSource::Url {
+            url: surface::CanonicalUri::try_new("https://example.com/image.png").unwrap(),
+        },
+        detail: surface::SurfaceImageDetail::Low,
+    };
+    for (record, with_image, text, typed_parts) in [
+        (
+            Some(TypedParts::new([0..typed.len()])),
+            false,
+            prompt.clone(),
+            Some(TypedParts::new([0..typed.len()])),
+        ),
+        (
+            Some(TypedParts::new([0..typed.len()])),
+            true,
+            format!("{prompt}\n[Image #1]"),
+            Some(TypedParts::new([
+                0..typed.len(),
+                prompt.len() + 1..prompt.len() + 11,
+            ])),
+        ),
+        // Nothing typed: an MCP prompt's text.
+        (
+            Some(TypedParts::none()),
+            false,
+            prompt.clone(),
+            Some(TypedParts::none()),
+        ),
+        // All typed: one text block, as before.
+        (None, false, prompt.clone(), None),
+    ] {
+        let mut blocks = surface::SurfaceInputRequest::prompt_blocks(&prompt, record.as_ref());
+        if with_image {
+            blocks.push(image.clone());
+        }
+        let request = surface::SurfaceInputRequest {
+            blocks: surface::NonEmptyVec::try_new(blocks).unwrap(),
+        };
+        let resolved = resolve_surface_input(&request).unwrap();
+        assert_eq!(resolved.canonical_text.as_str(), text, "{record:?}");
+        assert_eq!(
+            surface_input_typed_parts(&resolved),
+            typed_parts,
+            "{record:?}"
+        );
+    }
+    // A frame around typed text, as a recurring run's prompt has.
+    let framed = "<task>\nRun $deploy\n</task>";
+    let record = TypedParts::new([7..18]);
+    let blocks = surface::SurfaceInputRequest::prompt_blocks(framed, Some(&record));
+    assert!(matches!(
+        blocks.as_slice(),
+        [
+            surface::SurfaceInputRequestBlock::Attached { .. },
+            surface::SurfaceInputRequestBlock::Text { text },
+            surface::SurfaceInputRequestBlock::Attached { .. },
+        ] if text.as_str() == "Run $deploy"
+    ));
+    let resolved = resolve_surface_input(&surface::SurfaceInputRequest {
+        blocks: surface::NonEmptyVec::try_new(blocks).unwrap(),
+    })
+    .unwrap();
+    assert_eq!(resolved.canonical_text.as_str(), framed);
+    assert_eq!(surface_input_typed_parts(&resolved), Some(record));
+}
+
 #[test]
 fn surface_inline_image_accounting_uses_decoded_bytes() {
     let bytes = [7_u8];

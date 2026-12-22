@@ -386,7 +386,7 @@ pub(crate) fn bootstrap_agent_conversation(
     }
     crate::skill_context::refresh_catalog(&mut conversation, cwd);
     conversation.add_user(prompt.to_string());
-    crate::skill_context::append_mentions(&mut conversation, None, cwd, prompt)
+    crate::skill_context::append_mentions(&mut conversation, None, cwd, prompt, None)
         .expect("appending skill context without a writer cannot fail");
     conversation
 }
@@ -1111,12 +1111,10 @@ impl InteractiveSession {
         self.complete_with_error_durable(status, error)
     }
 
-    /// Takes back the last prompt and returns it as it was typed, for the
-    /// composer: what an `@` mention attached, marked or not, stays out.
+    /// Takes back the last prompt and returns what the person typed of it,
+    /// for the composer.
     pub fn backtrack_last_user(&mut self) -> Option<String> {
-        self.conversation
-            .backtrack_last_user()
-            .map(|prompt| crate::mentions::typed_text(&prompt).to_owned())
+        self.conversation.backtrack_last_user()
     }
 
     pub fn set_model(&mut self, model: Option<&str>) {
@@ -3075,6 +3073,7 @@ mod tests {
                     images: Vec::new(),
                     pinned: false,
                     origin: Default::default(),
+                    typed: None,
                 })
                 .expect("message");
             writer.complete("success").expect("complete");
@@ -3172,6 +3171,7 @@ mod tests {
                     images: Vec::new(),
                     pinned: false,
                     origin: Default::default(),
+                    typed: None,
                 })
                 .expect("message");
             writer.complete("success").expect("complete");

@@ -9,7 +9,8 @@ use orca_core::config::{
     ActivePermissionProfile, AdditionalWorkingDirectory, PermissionProfileNetworkAccess,
 };
 use orca_core::conversation::{
-    ImageInput, Message, NestedInstructionSource, NestedInstructionVersion, RawToolCall, UserOrigin,
+    ImageInput, Message, NestedInstructionSource, NestedInstructionVersion, RawToolCall,
+    TypedParts, UserOrigin,
 };
 use orca_core::cost_types::UsageTotals;
 use orca_core::event_schema::EventEnvelope;
@@ -601,6 +602,10 @@ pub(crate) enum StoredMessage {
         pinned: bool,
         #[serde(default, skip_serializing_if = "UserOrigin::is_unrecorded")]
         origin: UserOrigin,
+        /// What of `content` a person typed, when not all of it; a file
+        /// written before Risso recorded it has none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        typed: Option<TypedParts>,
     },
     Assistant {
         content: Option<String>,
@@ -788,6 +793,16 @@ where
     Ok(serde_json::from_value(raw).ok())
 }
 
+/// A record of the typed parts this build cannot read loads as none: the
+/// message comes back whole.
+fn deserialize_typed_parts<'de, D>(deserializer: D) -> Result<Option<TypedParts>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).ok())
+}
+
 /// An origin this build does not know, written by a newer one, reads as
 /// not recorded, so the message still loads.
 fn deserialize_user_origin<'de, D>(deserializer: D) -> Result<UserOrigin, D::Error>
@@ -820,6 +835,8 @@ enum StoredMessageWire {
         pinned: bool,
         #[serde(default, deserialize_with = "deserialize_user_origin")]
         origin: UserOrigin,
+        #[serde(default, deserialize_with = "deserialize_typed_parts")]
+        typed: Option<TypedParts>,
     },
     Assistant {
         content: Option<String>,
@@ -866,11 +883,13 @@ impl<'de> Deserialize<'de> for StoredMessage {
                 images,
                 pinned,
                 origin,
+                typed,
             } => Ok(Self::User {
                 content,
                 images,
                 pinned,
                 origin,
+                typed,
             }),
             StoredMessageWire::Assistant {
                 content,
@@ -925,11 +944,13 @@ impl From<&Message> for StoredMessage {
                 images,
                 pinned,
                 origin,
+                typed,
             } => Self::User {
                 content: content.clone(),
                 images: images.clone(),
                 pinned: *pinned,
                 origin: *origin,
+                typed: typed.clone(),
             },
             Message::Assistant {
                 content,
@@ -986,11 +1007,13 @@ impl From<StoredMessage> for Message {
                 images,
                 pinned,
                 origin,
+                typed,
             } => Self::User {
                 content,
                 images,
                 pinned,
                 origin,
+                typed,
             },
             StoredMessage::Assistant {
                 content,
@@ -1337,5 +1360,31 @@ mod tests {
         // An origin a newer build wrote reads as not recorded.
         let newer = serde_json::json!({"role": "user", "content": "hi", "origin": "someday"});
         assert_eq!(origin_of(newer), ("hi".into(), UserOrigin::Unrecorded));
+    }
+
+    #[test]
+    fn a_user_message_keeps_what_was_typed_of_it_and_older_files_still_load() {
+        use super::{Message, StoredMessage, TypedParts};
+        let typed_of = |value: serde_json::Value| match Message::from(
+            serde_json::from_value::<StoredMessage>(value).unwrap(),
+        ) {
+            Message::User { typed, .. } => typed,
+            other => panic!("a user message: {other:?}"),
+        };
+        let typed = TypedParts::new([0..5]);
+        let message = Message::user("hello\n\n<file>".into()).with_typed_parts(Some(typed.clone()));
+        let saved = serde_json::to_value(StoredMessage::from(&message)).unwrap();
+        assert_eq!(saved["typed"], serde_json::json!([[0, 5]]));
+        assert_eq!(typed_of(saved), Some(typed));
+        // Typed whole: saved as before, and a file without it loads.
+        let saved = serde_json::to_value(StoredMessage::from(&Message::user("hi".into()))).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({"role": "user", "content": "hi", "pinned": false})
+        );
+        assert_eq!(typed_of(saved), None);
+        // A record this build cannot read loads as none.
+        let newer = serde_json::json!({"role": "user", "content": "hi", "typed": {"from": 0}});
+        assert_eq!(typed_of(newer), None);
     }
 }

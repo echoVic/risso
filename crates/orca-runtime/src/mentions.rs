@@ -618,6 +618,8 @@ pub struct MentionBindings {
 pub struct ExpandedPrompt {
     pub text: String,
     pub images: Vec<ImageInput>,
+    /// What of `text` the person typed, when not all of it.
+    pub typed: Option<orca_core::conversation::TypedParts>,
 }
 
 impl MentionBindings {
@@ -756,31 +758,20 @@ pub(crate) fn mentioned_resource_reads(
         .collect()
 }
 
-/// How each block an @-mention appends to a prompt begins, after the blank
-/// line that separates it: a file, a skill, a plugin, an MCP resource or
-/// resource template, or an image. `typed_text` relies on this list, and a
-/// test checks it against what expansion writes.
-const MENTION_BLOCK_STARTS: [&str; 6] = [
-    "\n\n<file path=\"",
-    "\n\n<skills>\n",
-    "\n\n<plugin name=\"",
-    "\n\n<mcp_resource server=\"",
-    "\n\n<mcp_resource_template server=\"",
-    "\n\n[Attached image: ",
-];
-
-/// The part of a prompt a person typed: the text before the first block
-/// an @-mention appended. Expansion puts every block after the typed text,
-/// so nothing a mention pulled in (a file, a resource, a skill's body) lies
-/// before it. Typed text that itself holds such a block start is cut there,
-/// which only leaves out more.
-pub(crate) fn typed_text(prompt: &str) -> &str {
-    let end = MENTION_BLOCK_STARTS
-        .iter()
-        .filter_map(|start| prompt.find(start))
-        .min()
-        .unwrap_or(prompt.len());
-    &prompt[..end]
+/// What of an expanded prompt a person typed, when not all of it: the input,
+/// which expansion puts first, with what the mentions attached after it.
+pub fn expansion_typed_parts(
+    input: &str,
+    expanded: &str,
+) -> Option<orca_core::conversation::TypedParts> {
+    use orca_core::conversation::TypedParts;
+    if expanded == input {
+        None
+    } else if expanded.starts_with(input) {
+        Some(TypedParts::new([0..input.len()]))
+    } else {
+        Some(TypedParts::none())
+    }
 }
 
 pub fn expand_mentions(
@@ -848,8 +839,10 @@ pub fn expand_mentions_for_model(
             )?);
         }
     }
+    let text = append_mention_blocks(input, text_blocks)?;
     Ok(ExpandedPrompt {
-        text: append_mention_blocks(input, text_blocks)?,
+        typed: expansion_typed_parts(input, &text),
+        text,
         images,
     })
 }
@@ -1448,6 +1441,14 @@ pub(crate) fn resource_mention_for_test(text: &str) -> (orca_mcp::McpRegistry, M
 mod tests {
     use super::*;
 
+    /// The one part of `expanded` its record says was typed.
+    fn typed_of<'a>(input: &str, expanded: &'a str) -> &'a str {
+        let typed = expansion_typed_parts(input, expanded).expect("something was attached");
+        let parts = typed.parts(expanded).expect("the record fits");
+        assert_eq!(parts.len(), 1, "{parts:?}");
+        parts[0]
+    }
+
     #[test]
     fn an_mcp_resource_mention_is_marked_as_read_from_its_server() {
         use orca_core::external_content::{ExternalSource, marked_sources};
@@ -1701,7 +1702,8 @@ mod tests {
         .unwrap();
 
         assert!(expanded.text.contains("[Attached image: @image.png]"));
-        assert_eq!(typed_text(&expanded.text), input);
+        assert_eq!(typed_of(input, &expanded.text), input);
+        assert_eq!(expanded.typed, expansion_typed_parts(input, &expanded.text));
         assert!(matches!(
             expanded.images.as_slice(),
             [ImageInput {
@@ -1908,7 +1910,7 @@ mod tests {
 
         assert!(expanded.contains("second root"));
         assert!(!expanded.contains("first root"));
-        assert_eq!(typed_text(&expanded), input);
+        assert_eq!(typed_of(input, &expanded), input);
     }
 
     #[test]
@@ -2168,9 +2170,9 @@ mod tests {
         assert!(plugin_expanded.contains("<plugin name=\"review-plugin\""));
         assert!(plugin_expanded.contains("Plugin review instructions"));
         assert!(!plugin_expanded.contains("<skills>"));
-        // Each block starts where `typed_text` looks for it.
-        assert_eq!(typed_text(&skill_expanded), input);
-        assert_eq!(typed_text(&plugin_expanded), input);
+        // What was typed comes first, the blocks after it.
+        assert_eq!(typed_of(input, &skill_expanded), input);
+        assert_eq!(typed_of(input, &plugin_expanded), input);
     }
 
     #[test]
@@ -2284,8 +2286,8 @@ mod tests {
         .unwrap();
         assert!(template_expanded.contains("<mcp_resource_template"));
         assert!(template_expanded.contains("memo://{id}"));
-        assert_eq!(typed_text(&expanded), input);
-        assert_eq!(typed_text(&template_expanded), template_input);
+        assert_eq!(typed_of(input, &expanded), input);
+        assert_eq!(typed_of(template_input, &template_expanded), template_input);
 
         let stale_bindings = MentionBindings::from_bindings(
             template_input,

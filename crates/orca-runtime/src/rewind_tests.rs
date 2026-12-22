@@ -66,9 +66,19 @@ impl Fixture {
     }
 
     pub(crate) fn append_turn(&mut self, prompt: &str, reply: &str) {
+        self.append_typed_turn(prompt, None, reply);
+    }
+
+    /// A turn whose prompt is saved with `typed`, what of it a person typed.
+    pub(crate) fn append_typed_turn(
+        &mut self,
+        prompt: &str,
+        typed: Option<orca_core::conversation::TypedParts>,
+        reply: &str,
+    ) {
         self.writer.enter_turn(TurnId::new());
         self.writer
-            .append_message(&Message::user(prompt.to_string()))
+            .append_message(&Message::user(prompt.to_string()).with_typed_parts(typed))
             .expect("user message");
         self.writer
             .append_message(&Message::Assistant {
@@ -794,12 +804,14 @@ fn summarize_dry_run_reports_the_plan_without_calling_the_model() {
     assert_eq!(session.conversation().messages.len(), before_messages);
 }
 
-/// Rewind and backtrack put back in the composer the prompt as it was typed:
-/// the text an `@` attachment added, and the lines that mark a resource as
-/// read from outside, stay out of it, so sending it again cannot pass the
-/// resource's text on unmarked.
+/// Rewind and backtrack put back in the composer what the person typed of a
+/// prompt, as its record says: the text an `@` attachment added, and the
+/// lines that mark a resource as read from outside, stay out of it, so
+/// sending it again cannot pass the resource's text on unmarked. A prompt
+/// saved without a record comes back whole, the resource still marked.
 #[test]
 fn rewind_and_backtrack_give_the_composer_the_prompt_as_typed() {
+    use orca_core::conversation::TypedParts;
     use orca_core::external_content::{ExternalSource, mark};
 
     let source = ExternalSource::new(
@@ -810,14 +822,54 @@ fn rewind_and_backtrack_give_the_composer_the_prompt_as_typed() {
         "read @memo\n\n<mcp_resource server=\"notes\" uri=\"memo://one\">\n{}\n</mcp_resource>",
         mark(&source, "Memo text.")
     );
+    for (typed, restored) in [
+        (Some(TypedParts::new([0.."read @memo".len()])), "read @memo"),
+        (None, sent.as_str()),
+    ] {
+        let mut fixture = Fixture::new();
+        fixture.append_turn("first prompt", "first reply");
+        fixture.append_typed_turn(&sent, typed.clone(), "second reply");
+        let target = fixture.users()[1].0.clone();
+
+        for (mode, dry_run) in [
+            (RewindMode::Conversation, true),
+            (RewindMode::SummarizeFrom, true),
+            (RewindMode::Conversation, false),
+        ] {
+            let (mut session, config) = resumed_session(&fixture);
+            let outcome = session
+                .rewind_to_checkpoint(&config, &target, mode, dry_run)
+                .expect("rewind");
+            assert_eq!(
+                outcome.prompt.as_deref(),
+                Some(restored),
+                "{mode:?} dry_run={dry_run}"
+            );
+        }
+
+        let mut fixture = Fixture::new();
+        fixture.append_typed_turn(&sent, typed, "reply");
+        let (mut session, _config) = resumed_session(&fixture);
+        assert_eq!(session.backtrack_last_user().as_deref(), Some(restored));
+    }
+}
+
+/// Text a person typed or pasted comes back whole, though it holds a blank
+/// line and the start of what an `@` attachment adds, with more after it:
+/// nothing in it was attached.
+#[test]
+fn typed_text_that_looks_like_an_attachment_comes_back_whole() {
+    let typed = "compare these\n\n<file path=\"notes.md\">\npasted by hand\n</file>\n\
+                 and this sentence after it";
     let mut fixture = Fixture::new();
     fixture.append_turn("first prompt", "first reply");
-    fixture.append_turn(&sent, "second reply");
+    fixture.append_turn(typed, "second reply");
     let target = fixture.users()[1].0.clone();
 
     for (mode, dry_run) in [
         (RewindMode::Conversation, true),
         (RewindMode::SummarizeFrom, true),
+        (RewindMode::SummarizeUpTo, true),
         (RewindMode::Conversation, false),
     ] {
         let (mut session, config) = resumed_session(&fixture);
@@ -826,15 +878,15 @@ fn rewind_and_backtrack_give_the_composer_the_prompt_as_typed() {
             .expect("rewind");
         assert_eq!(
             outcome.prompt.as_deref(),
-            Some("read @memo"),
+            Some(typed),
             "{mode:?} dry_run={dry_run}"
         );
     }
 
     let mut fixture = Fixture::new();
-    fixture.append_turn(&sent, "reply");
+    fixture.append_turn(typed, "reply");
     let (mut session, _config) = resumed_session(&fixture);
-    assert_eq!(session.backtrack_last_user().as_deref(), Some("read @memo"));
+    assert_eq!(session.backtrack_last_user().as_deref(), Some(typed));
 }
 
 /// Applying `SummarizeFrom` records the summary kind, appends a rewind

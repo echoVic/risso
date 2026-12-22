@@ -11,6 +11,11 @@ enum SubmittedTurnKind {
         bindings: mentions::MentionBindings,
         attachments: Vec<ComposerImageAttachment>,
         resolved_images: Vec<orca_core::conversation::ImageInput>,
+        /// The prompt expanded for the model, once it is: `prompt` and
+        /// `bindings` stay the composer's own.
+        model_prompt: Option<String>,
+        /// What of the expanded prompt the person typed, when not all of it.
+        typed: Option<orca_core::conversation::TypedParts>,
     },
     WorkflowNotification(PendingWorkflowNotification),
 }
@@ -50,6 +55,8 @@ impl SubmittedTurn {
                 prompt,
                 attachments: Vec::new(),
                 resolved_images: Vec::new(),
+                model_prompt: None,
+                typed: None,
             },
             presentation: SubmittedTurnPresentation::user(),
             queued_id: None,
@@ -67,6 +74,8 @@ impl SubmittedTurn {
                 bindings,
                 attachments,
                 resolved_images: Vec::new(),
+                model_prompt: None,
+                typed: None,
             },
             presentation: SubmittedTurnPresentation::user(),
             queued_id: None,
@@ -85,6 +94,8 @@ impl SubmittedTurn {
                 bindings,
                 attachments,
                 resolved_images: Vec::new(),
+                model_prompt: None,
+                typed: None,
             },
             presentation: SubmittedTurnPresentation::user(),
             queued_id: Some(id),
@@ -106,8 +117,38 @@ impl SubmittedTurn {
 
     pub(crate) fn prompt(&self) -> &str {
         match &self.kind {
-            SubmittedTurnKind::User { prompt, .. } => prompt,
+            SubmittedTurnKind::User {
+                prompt,
+                model_prompt,
+                ..
+            } => model_prompt.as_deref().unwrap_or(prompt),
             SubmittedTurnKind::WorkflowNotification(_) => WORKFLOW_RESULT_PROMPT,
+        }
+    }
+
+    /// The person's message as the runtime queues it: the composer's own
+    /// text with its bindings, read again when its turn starts.
+    pub(crate) fn queue_input(&self) -> Option<orca_runtime::prompt_queue::PromptQueueInput> {
+        match &self.kind {
+            SubmittedTurnKind::User {
+                prompt,
+                bindings,
+                attachments,
+                ..
+            } => Some(orca_runtime::prompt_queue::PromptQueueInput {
+                text: prompt.clone(),
+                mention_bindings: bindings.clone(),
+                images: ComposerImageState::image_inputs(attachments),
+            }),
+            SubmittedTurnKind::WorkflowNotification(_) => None,
+        }
+    }
+
+    /// What of [`Self::prompt`] the person typed, when not all of it.
+    pub(crate) fn typed_parts(&self) -> Option<&orca_core::conversation::TypedParts> {
+        match &self.kind {
+            SubmittedTurnKind::User { typed, .. } => typed.as_ref(),
+            SubmittedTurnKind::WorkflowNotification(_) => None,
         }
     }
 
@@ -187,6 +228,7 @@ impl SubmittedTurn {
             SubmittedTurnKind::WorkflowNotification(_) => Ok(mentions::ExpandedPrompt {
                 text: WORKFLOW_RESULT_PROMPT.to_owned(),
                 images: Vec::new(),
+                typed: None,
             }),
         }
     }
@@ -204,11 +246,18 @@ impl SubmittedTurn {
 
     pub(crate) fn with_model_input(mut self, input: mentions::ExpandedPrompt) -> Self {
         self.kind = match self.kind {
-            SubmittedTurnKind::User { attachments, .. } => SubmittedTurnKind::User {
-                bindings: mentions::MentionBindings::new(&input.text),
-                prompt: input.text,
+            SubmittedTurnKind::User {
+                prompt,
+                bindings,
+                attachments,
+                ..
+            } => SubmittedTurnKind::User {
+                prompt,
+                bindings,
                 attachments,
                 resolved_images: input.images,
+                model_prompt: Some(input.text),
+                typed: input.typed,
             },
             kind @ SubmittedTurnKind::WorkflowNotification(_) => kind,
         };

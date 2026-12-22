@@ -4062,13 +4062,15 @@ impl ThreadActor {
     ///
     /// On refusal a surface-observed queue rolls back and pauses rather
     /// than running the input a second time outside the surface.
+    /// `typed` is what of `prompt` a person typed, when not all of it.
     pub(super) fn start_runtime_turn_on_surface(
         &mut self,
         prompt: &str,
+        typed: Option<&orca_core::conversation::TypedParts>,
         images: &[orca_core::conversation::ImageInput],
         runtime_started: RuntimeStartedTurn,
     ) -> Result<OperationId, surface::SurfaceClientCommandError> {
-        self.start_runtime_turn_on_surface_with_output(prompt, images, runtime_started, None)
+        self.start_runtime_turn_on_surface_with_output(prompt, typed, images, runtime_started, None)
     }
 
     /// A delegated child turn, started as an operation of the child's
@@ -4077,6 +4079,7 @@ impl ThreadActor {
     pub(super) fn start_delegated_turn_on_surface(
         &mut self,
         prompt: &str,
+        typed: Option<&orca_core::conversation::TypedParts>,
         runtime_started: RuntimeStartedTurn,
         writer: Box<dyn HostedOperationWriter>,
     ) -> Result<OperationHandle, RuntimeHostError> {
@@ -4090,7 +4093,13 @@ impl ThreadActor {
             });
         }
         let operation_id = self
-            .start_runtime_turn_on_surface_with_output(prompt, &[], runtime_started, Some(writer))
+            .start_runtime_turn_on_surface_with_output(
+                prompt,
+                typed,
+                &[],
+                runtime_started,
+                Some(writer),
+            )
             .map_err(|error| RuntimeHostError::ThreadStartFailed {
                 message: format!("the child's surface did not admit the turn: {error:?}"),
             })?;
@@ -4110,6 +4119,7 @@ impl ThreadActor {
     fn start_runtime_turn_on_surface_with_output(
         &mut self,
         prompt: &str,
+        typed: Option<&orca_core::conversation::TypedParts>,
         images: &[orca_core::conversation::ImageInput],
         runtime_started: RuntimeStartedTurn,
         output_writer: Option<Box<dyn HostedOperationWriter>>,
@@ -4119,9 +4129,7 @@ impl ThreadActor {
         if self.resident_surface.0.is_none() || self.active.is_some() {
             return Err(UNAVAILABLE);
         }
-        let mut blocks = vec![surface::SurfaceInputRequestBlock::Text {
-            text: surface::DisplayText::new(prompt),
-        }];
+        let mut blocks = surface::SurfaceInputRequest::prompt_blocks(prompt, typed);
         for image in images {
             blocks.push(surface_image_request_block(image).ok_or(UNAVAILABLE)?);
         }
@@ -5006,6 +5014,10 @@ impl ThreadActor {
             .join(" ");
         #[cfg(not(test))]
         let provider_input = resolved_input.canonical_text.as_str().to_string();
+        // What of the prompt a person typed, from its blocks; a test that
+        // reshapes the prompt above keeps none.
+        let typed_parts = surface_input_typed_parts(&resolved_input)
+            .filter(|_| provider_input == resolved_input.canonical_text.as_str());
         let images = resolved_input
             .blocks
             .as_slice()
@@ -5026,6 +5038,7 @@ impl ThreadActor {
             } else {
                 HostedTurnRequest::new(provider_input)
             }
+            .with_typed_parts(typed_parts)
             .with_images(images)
             .with_backtrack_target(backtrack_target)
             .with_task_description(resolved_input.canonical_text.as_str())
@@ -7877,6 +7890,7 @@ impl ThreadActor {
         let interaction_command_tx = self.handle.command_tx.clone();
         let interaction_fence = fence.clone();
         let mut hosted_request = HostedTurnRequest::new(resolved_input.canonical_text.as_str())
+            .with_typed_parts(surface_input_typed_parts(&resolved_input))
             .with_backtrack_target(matches!(
                 &operation.intent.origin,
                 surface::OperationOrigin::TuiUser

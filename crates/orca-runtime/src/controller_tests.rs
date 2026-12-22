@@ -703,17 +703,20 @@ fn only_what_a_person_typed_invokes_a_skill_not_what_a_mention_pulled_in() {
                 })
                 .collect();
             let bindings = MentionBindings::from_bindings(input, bound);
-            crate::mentions::expand_mentions(
+            let prompt = crate::mentions::expand_mentions(
                 input,
                 &bindings,
                 &cwd,
                 std::slice::from_ref(&cwd),
                 &registry,
             )
-            .unwrap()
+            .unwrap();
+            let typed = crate::mentions::expansion_typed_parts(input, &prompt);
+            ThreadTurnRequest::new(prompt).with_typed_parts(typed)
         };
 
-        let prompt = expand("read @memo and @notes.md");
+        let request = expand("read @memo and @notes.md");
+        let prompt = request.prompt();
         assert!(
             prompt.contains("$orca-test-deploy:from-the-server"),
             "{prompt}"
@@ -722,7 +725,7 @@ fn only_what_a_person_typed_invokes_a_skill_not_what_a_mention_pulled_in() {
             prompt.contains("$orca-test-deploy:from-the-file"),
             "{prompt}"
         );
-        ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new(prompt)).unwrap();
+        ThreadTurnContext::prepare(config, session, &request).unwrap();
         assert_eq!(
             invoked_skills(session.conversation()),
             [] as [String; 0],
@@ -731,8 +734,8 @@ fn only_what_a_person_typed_invokes_a_skill_not_what_a_mention_pulled_in() {
 
         // Typed beside the mentions, the skill is invoked with the person's
         // argument and nothing else.
-        let prompt = expand("$orca-test-deploy:staging read @memo and @notes.md");
-        ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new(prompt)).unwrap();
+        let request = expand("$orca-test-deploy:staging read @memo and @notes.md");
+        ThreadTurnContext::prepare(config, session, &request).unwrap();
         let invoked = invoked_skills(session.conversation());
         assert_eq!(invoked.len(), 2, "{invoked:?}");
         assert!(invoked[1].ends_with("]\nDeploy to staging."), "{invoked:?}");
@@ -763,6 +766,21 @@ fn a_skill_named_in_marked_text_is_not_invoked_for_an_agent_either() {
         let conversation =
             crate::session::bootstrap_agent_conversation(None, system(), &cwd, &prompt);
         let invoked = invoked_skills(&conversation);
+        assert_eq!(invoked.len(), 2, "{invoked:?}");
+        assert!(invoked[1].ends_with("]\nDeploy to staging."), "{invoked:?}");
+    });
+}
+
+/// Text a person typed that holds a blank line and what looks like the
+/// start of an attachment is all typed: a skill named after it is invoked.
+#[test]
+fn a_skill_typed_after_text_that_looks_like_an_attachment_is_invoked() {
+    with_skill_session(|home, config, session| {
+        write_test_skill(home, "orca-test-deploy", "Deploy", "Deploy to {{arg}}.");
+        let prompt = "compare these\n\n<file path=\"notes.md\">\npasted by hand\n</file>\n\
+                      then $orca-test-deploy:staging";
+        ThreadTurnContext::prepare(config, session, &ThreadTurnRequest::new(prompt)).unwrap();
+        let invoked = invoked_skills(session.conversation());
         assert_eq!(invoked.len(), 2, "{invoked:?}");
         assert!(invoked[1].ends_with("]\nDeploy to staging."), "{invoked:?}");
     });

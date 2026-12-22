@@ -32,6 +32,7 @@ pub(crate) fn hosted_turn_request(
     goal_mode_active: bool,
 ) -> HostedTurnRequest {
     HostedTurnRequest::new(submitted_turn.prompt().to_string())
+        .with_typed_parts(submitted_turn.typed_parts().cloned())
         .with_images(submitted_turn.images().to_vec())
         .with_goal_tools(goal_mode_active)
         .with_goal_usage_tracking(goal_mode_active)

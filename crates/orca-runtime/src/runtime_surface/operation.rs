@@ -145,6 +145,52 @@ pub enum SurfaceInputRequestBlock {
         #[serde(default)]
         detail: SurfaceImageDetail,
     },
+    /// Text the client put in the prompt that the person did not type: what
+    /// an `@` mention attached, the text of an MCP prompt they ran, the
+    /// frame of a recurring run. It joins `Text` or `Attached` text beside it
+    /// with no line break, and it never invokes a skill.
+    Attached {
+        text: DisplayText,
+    },
+}
+
+impl SurfaceInputRequest {
+    /// The text blocks of `text`, the prompt a client built: `Text` for
+    /// each part `typed` names and `Attached` for the rest, which join back
+    /// to `text`. Without a record all of it was typed.
+    pub fn prompt_blocks(
+        text: &str,
+        typed: Option<&orca_core::conversation::TypedParts>,
+    ) -> Vec<SurfaceInputRequestBlock> {
+        let Some(parts) = typed.filter(|typed| typed.parts(text).is_some()) else {
+            return vec![SurfaceInputRequestBlock::Text {
+                text: DisplayText::new(text),
+            }];
+        };
+        let mut blocks = Vec::new();
+        let mut end = 0;
+        let attach = |blocks: &mut Vec<_>, piece: &str| {
+            if !piece.is_empty() {
+                blocks.push(SurfaceInputRequestBlock::Attached {
+                    text: DisplayText::new(piece),
+                });
+            }
+        };
+        for range in parts.ranges() {
+            attach(&mut blocks, &text[end..range.start]);
+            blocks.push(SurfaceInputRequestBlock::Text {
+                text: DisplayText::new(&text[range.clone()]),
+            });
+            end = range.end;
+        }
+        attach(&mut blocks, &text[end..]);
+        if blocks.is_empty() {
+            blocks.push(SurfaceInputRequestBlock::Text {
+                text: DisplayText::new(""),
+            });
+        }
+        blocks
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -170,6 +216,9 @@ pub enum SurfaceInputBlock {
     Image {
         source: SurfaceImageSource,
         detail: SurfaceImageDetail,
+    },
+    Attached {
+        text: DisplayText,
     },
 }
 

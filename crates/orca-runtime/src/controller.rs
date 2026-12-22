@@ -336,6 +336,7 @@ impl RuntimeBackgroundWorkflows {
 pub struct ThreadTurnRequest {
     turn_id: TurnId,
     prompt: String,
+    typed_parts: Option<orca_core::conversation::TypedParts>,
     images: Vec<orca_core::conversation::ImageInput>,
     prompt_placement: ThreadTurnPromptPlacement,
     tool_mode: ThreadTurnToolMode,
@@ -552,13 +553,17 @@ impl<'a> ThreadTurnContext<'a> {
             }
             // Saved with the prompt, so a reload can tell where a person
             // started a turn.
+            let typed = request.typed_parts().cloned();
             let message = match request.prompt_placement() {
                 ThreadTurnPromptPlacement::BacktrackableUser => {
-                    Message::user_with_images(prompt.clone(), images).with_user_origin(origin)
+                    Message::user_with_images(prompt.clone(), images)
+                        .with_user_origin(origin)
+                        .with_typed_parts(typed)
                 }
                 ThreadTurnPromptPlacement::PinnedUser => {
                     Message::pinned_user_with_images(prompt.clone(), images)
                         .with_user_origin(origin)
+                        .with_typed_parts(typed)
                 }
                 ThreadTurnPromptPlacement::PinnedSystem => Message::pinned_system(prompt.clone()),
                 ThreadTurnPromptPlacement::ExistingTurn => unreachable!(),
@@ -572,6 +577,7 @@ impl<'a> ThreadTurnContext<'a> {
                 parts.writer.as_deref_mut(),
                 &cwd,
                 &prompt,
+                request.typed_parts(),
             )?;
         }
 
@@ -1280,6 +1286,7 @@ impl ThreadTurnRequest {
         Self {
             turn_id: TurnId::new(),
             prompt: prompt.into(),
+            typed_parts: None,
             images: Vec::new(),
             prompt_placement: ThreadTurnPromptPlacement::BacktrackableUser,
             tool_mode: ThreadTurnToolMode::Standard,
@@ -1339,6 +1346,17 @@ impl ThreadTurnRequest {
 
     pub fn prompt(&self) -> &str {
         &self.prompt
+    }
+
+    /// What of the prompt a person typed, when not all of it. It is saved
+    /// with the prompt, and only it may invoke a skill.
+    pub fn with_typed_parts(mut self, typed: Option<orca_core::conversation::TypedParts>) -> Self {
+        self.typed_parts = typed;
+        self
+    }
+
+    pub fn typed_parts(&self) -> Option<&orca_core::conversation::TypedParts> {
+        self.typed_parts.as_ref()
     }
 
     pub fn with_images(mut self, images: Vec<orca_core::conversation::ImageInput>) -> Self {

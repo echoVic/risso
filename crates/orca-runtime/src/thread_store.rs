@@ -173,6 +173,7 @@ mod tests {
                 images: Vec::new(),
                 pinned: false,
                 origin: Default::default(),
+                typed: None,
             },
             Message::Assistant {
                 cut_short: None,
@@ -200,6 +201,7 @@ mod tests {
             images: Vec::new(),
             pinned: false,
             origin: Default::default(),
+            typed: None,
         };
 
         let item = message_to_thread_json(&message);

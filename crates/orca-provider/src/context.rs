@@ -2377,6 +2377,7 @@ pub fn render_summary_delta(collapsed: &[Message]) -> RenderedSummaryDelta {
                 images,
                 pinned,
                 origin,
+                typed,
             } => {
                 let mut summary_content = content.clone();
                 if !images.is_empty() {
@@ -2394,6 +2395,7 @@ pub fn render_summary_delta(collapsed: &[Message]) -> RenderedSummaryDelta {
                     images: Vec::new(),
                     pinned: *pinned,
                     origin: *origin,
+                    typed: if compacted { None } else { typed.clone() },
                 }
             }
             Message::Assistant {

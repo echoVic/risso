@@ -1717,7 +1717,7 @@ pub(crate) fn set_goal_and_run_with_committed(
                     .map(|goal| ExpectedGoal::Exact(goal_fence(goal)))
                     .unwrap_or(ExpectedGoal::None),
                 token_budget: snapshot.goal.as_ref().and_then(|goal| goal.token_budget),
-                input: supplied_goal_input(objective.as_str(), &[])?,
+                input: supplied_goal_input(objective.as_str(), None, &[])?,
                 objective,
             })
         },
@@ -1743,7 +1743,7 @@ pub(crate) fn resume_goal_and_run(
                 .ok_or_else(|| io::Error::other("no goal is currently set"))?;
             Ok(GoalMutationAction::ResumeAndRun {
                 fence: goal_fence(goal),
-                input: supplied_goal_input(&prompt, &[])?,
+                input: supplied_goal_input(&prompt, None, &[])?,
             })
         },
     )
@@ -1752,6 +1752,7 @@ pub(crate) fn resume_goal_and_run(
 pub(crate) fn resume_goal_and_run_multimodal(
     thread: &RuntimeSurfaceThreadHandle,
     prompt: String,
+    typed: Option<orca_core::conversation::TypedParts>,
     images: Vec<ImageInput>,
     controller: &TuiSurfaceTaskControl,
     event_tx: &mpsc::Sender<TuiEvent>,
@@ -1769,7 +1770,7 @@ pub(crate) fn resume_goal_and_run_multimodal(
                 .ok_or_else(|| io::Error::other("no goal is currently set"))?;
             Ok(GoalMutationAction::ResumeAndRun {
                 fence: goal_fence(goal),
-                input: supplied_goal_input(&prompt, &images)?,
+                input: supplied_goal_input(&prompt, typed.as_ref(), &images)?,
             })
         },
     )
@@ -1795,7 +1796,7 @@ pub(crate) fn resume_goal_and_run_with_started(
                 .ok_or_else(|| io::Error::other("no goal is currently set"))?;
             Ok(GoalMutationAction::ResumeAndRun {
                 fence: goal_fence(goal),
-                input: supplied_goal_input(&prompt, &[])?,
+                input: supplied_goal_input(&prompt, None, &[])?,
             })
         },
     )
@@ -1907,10 +1908,12 @@ fn committed_goal_output(
     }
 }
 
-fn supplied_goal_input(prompt: &str, images: &[ImageInput]) -> io::Result<GoalRunInput> {
-    let mut blocks = vec![SurfaceInputRequestBlock::Text {
-        text: DisplayText::new(prompt),
-    }];
+fn supplied_goal_input(
+    prompt: &str,
+    typed: Option<&orca_core::conversation::TypedParts>,
+    images: &[ImageInput],
+) -> io::Result<GoalRunInput> {
+    let mut blocks = SurfaceInputRequest::prompt_blocks(prompt, typed);
     blocks.extend(images.iter().map(surface_image_block));
     Ok(GoalRunInput::Supplied {
         request: SurfaceInputRequest {
@@ -2343,9 +2346,8 @@ fn run_typed_surface(
         let _ = event_tx
             .send(event.at_surface_cursor(controller.view().is_some(), projection.cursor()));
     }
-    let mut input_blocks = vec![SurfaceInputRequestBlock::Text {
-        text: orca_runtime::surface::DisplayText::new(request.prompt()),
-    }];
+    let mut input_blocks =
+        SurfaceInputRequest::prompt_blocks(request.prompt(), request.typed_parts());
     input_blocks.extend(request.images().iter().map(surface_image_block));
     let intent = OperationRequestIntent {
         correlation: OperationIngressCorrelation::TuiUser,
