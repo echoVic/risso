@@ -5578,6 +5578,38 @@ fn a_definition_that_changed_again_after_it_was_shown_is_not_confirmed() {
     );
 }
 
+/// The person is shown one change, and the server goes back to the
+/// definition they already trust before they answer: there is nothing to
+/// confirm, and that is not a newer change.
+#[test]
+fn a_definition_that_went_back_to_the_trusted_one_is_already_trusted() {
+    use crate::McpDefinitionConfirmation;
+    let home = tempfile::tempdir().expect("temp home");
+    let registry = McpRegistry::from_changed_tools_for_test(
+        vec![McpTool {
+            server: "docs".to_string(),
+            name: "search".to_string(),
+            schema_name: "mcp__docs__search".to_string(),
+            description: Some("Search the docs.".to_string()),
+            input_schema: serde_json::json!({"type": "object"}),
+            read_only: true,
+        }],
+        &["mcp__docs__search"],
+        home.path().join("mcp-credentials.json"),
+    );
+    let shown = registry
+        .definition_change("mcp__docs__search")
+        .expect("the change is shown");
+    registry.relist_tool_for_test("mcp__docs__search", "An earlier description.");
+    assert_eq!(registry.definition_change("mcp__docs__search"), None);
+
+    assert_eq!(
+        registry.confirm_shown_definition("mcp__docs__search", &shown.digest),
+        Ok(McpDefinitionConfirmation::AlreadyTrusted)
+    );
+    assert_eq!(registry.definition_change("mcp__docs__search"), None);
+}
+
 /// In a home that cannot be written, a confirmation is not lost: the tool
 /// is trusted for as long as the registry lives, a reconnect included, and
 /// the store problem is reported once.

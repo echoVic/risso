@@ -247,6 +247,10 @@ pub(crate) fn accept_tool_definition(
             "the definition of MCP tool {tool} changed again; \
              review the new change before accepting it"
         ),
+        Ok(orca_mcp::McpDefinitionConfirmation::AlreadyTrusted) => format!(
+            "MCP tool {tool} is back to the definition you already trust; \
+             there is nothing to accept"
+        ),
         Err(error) => format!("failed to accept the new definition of MCP tool {tool}: {error}"),
     }
 }
@@ -1085,6 +1089,45 @@ mod tests {
         let tool = &McpCatalogView::from_registry(&registry).tools[0];
         assert!(tool.definition_change.is_some(), "the tool stays marked");
         assert_ne!(tool.definition_digest.as_deref(), Some(shown.as_str()));
+    }
+
+    /// The server went back to the definition the person trusts after
+    /// `/mcp` showed the change: nothing is marked, so nothing is left to
+    /// review.
+    #[test]
+    fn accepting_a_definition_that_went_back_to_the_trusted_one_says_it_is_trusted() {
+        let home = tempfile::tempdir().unwrap();
+        let registry = orca_mcp::McpRegistry::from_changed_tools_for_test(
+            vec![orca_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: true,
+            }],
+            &["mcp__docs__search"],
+            home.path().join("mcp-credentials.json"),
+        );
+        let shown = McpCatalogView::from_registry(&registry).tools[0]
+            .definition_digest
+            .clone()
+            .expect("the change names its definition");
+        registry.relist_tool_for_test("mcp__docs__search", "An earlier description.");
+
+        let notice = accept_tool_definition(
+            Some(McpServers::Prestarted(registry.clone())),
+            "mcp__docs__search",
+            &shown,
+        );
+
+        assert_eq!(
+            notice,
+            "MCP tool mcp__docs__search is back to the definition you already trust; \
+             there is nothing to accept"
+        );
+        let tool = &McpCatalogView::from_registry(&registry).tools[0];
+        assert!(tool.definition_change.is_none(), "nothing is marked");
     }
 
     #[test]

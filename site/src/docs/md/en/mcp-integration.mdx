@@ -377,7 +377,8 @@ definition it showed, and the call goes on without asking a second time.
 In `/mcp`, the `tools` tab marks a changed tool and shows what changed. Press
 `Ctrl+A` and confirm to accept the new definition without calling the tool. If
 the definition changed again since the tab showed it, Risso says so and the
-tool stays marked with the newer change.
+tool stays marked with the newer change. If it changed back to the definition
+you already trust, Risso says that, and the tool is no longer marked.
 
 Where nobody can confirm, the call is denied and the run goes on. That covers
 `risso exec`, a scheduled task, a subagent, and any other run with nobody

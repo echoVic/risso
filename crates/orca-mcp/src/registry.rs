@@ -166,6 +166,9 @@ pub enum McpDefinitionConfirmation {
     /// The definition changed again after they were shown it: nothing is
     /// recorded, and the tool stays marked with the newer change.
     ChangedAgain,
+    /// The definition changed back to the one they already trust after
+    /// they were shown the change: nothing is recorded or marked.
+    AlreadyTrusted,
 }
 
 #[derive(Clone, Default)]
@@ -2133,8 +2136,10 @@ impl McpRegistry {
     /// the person trusts, if it is still the one they were shown: the one
     /// whose [`McpToolDefinitionChange::digest`] is `shown_digest`. When it
     /// changed again since, nothing is recorded and the tool stays marked,
-    /// with the newer change once it is compared. A definition already
-    /// trusted, confirmed meanwhile elsewhere, is confirmed already.
+    /// with the newer change once it is compared; when it changed back to
+    /// the one the person already trusts, nothing is recorded or marked. A
+    /// definition already trusted, confirmed meanwhile elsewhere, is
+    /// confirmed already.
     pub fn confirm_shown_definition(
         &self,
         schema_name: &str,
@@ -2143,7 +2148,10 @@ impl McpRegistry {
         let mut inner = self.write();
         let (_, _, _, definition) = inner.definition_mut(schema_name)?;
         if definition.fingerprint.digest != shown_digest {
-            return Ok(McpDefinitionConfirmation::ChangedAgain);
+            return Ok(match definition.state {
+                McpToolDefinitionState::Trusted => McpDefinitionConfirmation::AlreadyTrusted,
+                _ => McpDefinitionConfirmation::ChangedAgain,
+            });
         }
         if matches!(definition.state, McpToolDefinitionState::Trusted) {
             return Ok(McpDefinitionConfirmation::Confirmed);
