@@ -10256,9 +10256,9 @@ fn rewind_completed_truncates_the_view_and_restores_the_prompt() {
 }
 
 /// The runtime counts the prompt of a finished workflow's turn among the
-/// conversation's user messages, and the view shows a note for it. A
-/// rewind names its message by the runtime's count, so the note counts
-/// too: the cut falls before the message the rewind targeted.
+/// conversation's user messages, and a reopened conversation shows a note
+/// in its place. A rewind names its message by the runtime's count, so the
+/// note counts too: the cut falls before the message the rewind targeted.
 #[test]
 fn a_rewind_counts_the_note_shown_for_a_workflow_turn_as_its_message() {
     for note in [
@@ -10266,14 +10266,21 @@ fn a_rewind_counts_the_note_shown_for_a_workflow_turn_as_its_message() {
         crate::state_reducer::WORKFLOW_RESULT_NOTE,
     ] {
         let (mut state, _rx) = test_state();
-        state.push_message(ChatMessage::User("first".to_string()));
-        state.push_message(ChatMessage::System {
-            text: note.to_string(),
-            expanded: false,
+        state.update(TuiEvent::HistoryLoaded {
+            agent_lines: Default::default(),
+            messages: vec![
+                ChatMessage::User("first".to_string()),
+                ChatMessage::System {
+                    text: note.to_string(),
+                    expanded: false,
+                },
+                ChatMessage::Assistant("fixed both".to_string()),
+                ChatMessage::User("second".to_string()),
+                ChatMessage::Assistant("answer two".to_string()),
+            ],
+            plan: None,
+            label: "Resumed saved conversation.".to_string(),
         });
-        state.push_message(ChatMessage::Assistant("fixed both".to_string()));
-        state.push_message(ChatMessage::User("second".to_string()));
-        state.push_message(ChatMessage::Assistant("answer two".to_string()));
         state.update(TuiEvent::RewindCompleted(rewind_outcome(
             orca_core::rewind::RewindMode::Both,
             2,
@@ -10296,6 +10303,353 @@ fn a_rewind_counts_the_note_shown_for_a_workflow_turn_as_its_message() {
             "{:?}",
             state.transcript.messages
         );
+    }
+}
+
+/// The terminal UI as the app runs it: each event goes through the reducer
+/// and then through what follows it, such as starting the turn of a
+/// background workflow that finished.
+struct DrivenTui {
+    state: AppState,
+    actions: mpsc::Receiver<UserAction>,
+    action_tx: mpsc::Sender<UserAction>,
+    pending: bridge::PendingWorkflowNotifications,
+    textarea: ratatui_textarea::TextArea<'static>,
+    vim: crate::vim::VimState,
+    theme: crate::theme::Theme,
+    presentation: crate::terminal_presentation::TerminalPresentation,
+}
+
+impl DrivenTui {
+    fn new() -> Self {
+        let (action_tx, actions) = mpsc::unbounded();
+        Self {
+            state: AppState::new(
+                action_tx.clone(),
+                "0.0.0-test".to_string(),
+                "auto".to_string(),
+                "/tmp".to_string(),
+            ),
+            actions,
+            action_tx,
+            pending: bridge::PendingWorkflowNotifications::new(),
+            textarea: ratatui_textarea::TextArea::default(),
+            vim: crate::vim::VimState::new(false),
+            theme: crate::theme::Theme::named(orca_core::config::ThemeName::Dark),
+            presentation: crate::terminal_presentation::TerminalPresentation::new(
+                false,
+                crate::terminal_presentation::TerminalPresentationProfile {
+                    osc9_supported: false,
+                    tmux_passthrough: false,
+                },
+            ),
+        }
+    }
+
+    fn send(&mut self, event: TuiEvent) {
+        crate::runtime_event_actions::handle_runtime_event(
+            event,
+            &mut self.state,
+            &self.action_tx,
+            &self.pending,
+            &mut self.textarea,
+            &mut self.vim,
+            &self.theme,
+            &mut self.presentation,
+        );
+    }
+
+    /// A prompt the person sent, and the start of its turn.
+    fn typed(&mut self, prompt: &str) {
+        self.state
+            .push_message(ChatMessage::User(prompt.to_string()));
+        self.send(TuiEvent::TurnStarted {
+            turn: 1,
+            task: None,
+            started_at_ms: None,
+        });
+    }
+
+    fn streams(&mut self, text: &str) {
+        self.send(TuiEvent::MessageDelta(text.to_string()));
+    }
+
+    fn turn_ends(&mut self, reply: &str) {
+        self.send(TuiEvent::AssistantResponseCompleted(
+            Some(reply.to_string()),
+            None,
+        ));
+        self.send(TuiEvent::SessionCompleted {
+            status: "success".to_string(),
+        });
+    }
+
+    fn workflow_finishes(&mut self) {
+        self.send(TuiEvent::WorkflowNotification {
+            id: "workflow-1".to_string(),
+            notice: crate::test_support::workflow_result("Two findings."),
+            status: "completed".to_string(),
+            summary: "workflow: Two findings.".to_string(),
+        });
+    }
+
+    /// Whether the terminal UI started the finished workflow's turn. The
+    /// controller then runs it, and the turn's start reaches the view.
+    fn starts_the_workflow_turn(&mut self) -> bool {
+        let started = self
+            .actions
+            .try_iter()
+            .any(|action| matches!(action, UserAction::SubmitWorkflowNotification(_)));
+        if started {
+            self.send(TuiEvent::TurnStarted {
+                turn: 2,
+                task: None,
+                started_at_ms: None,
+            });
+        }
+        started
+    }
+
+    fn rewinds_to(&mut self, ordinal: u32) {
+        self.send(TuiEvent::RewindCompleted(rewind_outcome(
+            orca_core::rewind::RewindMode::Conversation,
+            ordinal,
+            false,
+        )));
+    }
+
+    fn shown(&self) -> Vec<String> {
+        self.state
+            .transcript
+            .messages
+            .iter()
+            .filter_map(|message| match message {
+                ChatMessage::User(text) => Some(format!("user: {text}")),
+                ChatMessage::Assistant(text) | ChatMessage::AssistantChunk { text, .. } => {
+                    Some(format!("assistant: {}", text.trim()))
+                }
+                ChatMessage::System { text, .. } => Some(format!("notice: {text}")),
+                ChatMessage::Delivery(delivery) => Some(format!("delivery: {}", delivery.label)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// What the view shows before `line`, then the rule a rewind to message
+    /// `number` leaves.
+    fn rewound_before(&self, line: &str, number: u32) -> Vec<String> {
+        let shown = self.shown();
+        let end = shown
+            .iter()
+            .position(|shown| shown == line)
+            .unwrap_or_else(|| panic!("{line:?} is not shown: {shown:?}"));
+        let mut kept = shown[..end].to_vec();
+        kept.push(format!("notice: ── Rewound to message #{number} ──"));
+        kept
+    }
+}
+
+fn queued_prompt(text: &str) -> orca_runtime::prompt_queue::PromptQueueSnapshot {
+    orca_runtime::prompt_queue::PromptQueueSnapshot {
+        items: vec![orca_runtime::prompt_queue::QueuedSubmission {
+            id: orca_runtime::prompt_queue::QueuedSubmissionId::new(),
+            client_user_message_id: orca_runtime::prompt_queue::ClientUserMessageId::new(),
+            input: orca_runtime::prompt_queue::PromptQueueInput::text(text),
+            created_at_unix_ms: 1,
+            updated_at_unix_ms: 1,
+        }],
+        ..Default::default()
+    }
+}
+
+/// A workflow ends while the first reply streams, and a second message is
+/// queued. The view shows the workflow's note inside the first reply and
+/// the second message after it; the runtime holds the first message, the
+/// second, then the workflow's prompt, whose turn the terminal UI starts
+/// only after the queued message's. Returns the driven terminal UI and what
+/// it showed when the workflow's turn started.
+fn workflow_finished_mid_reply_with_a_message_queued() -> (DrivenTui, Vec<String>) {
+    let mut tui = DrivenTui::new();
+    tui.typed("First question.");
+    tui.streams("Part one. ");
+    tui.workflow_finishes();
+    tui.streams("Part two.");
+    let queue = queued_prompt("Second question.");
+    let queued_turn = queue.items[0].client_user_message_id.turn_id().to_string();
+    tui.send(TuiEvent::PromptQueueUpdated(queue));
+    tui.turn_ends("Part one. Part two.");
+    assert!(
+        !tui.starts_the_workflow_turn(),
+        "the queued message goes before the workflow's turn"
+    );
+    tui.send(TuiEvent::RuntimeTurnStarted {
+        turn_id: queued_turn,
+        wake: None,
+    });
+    tui.send(TuiEvent::PromptQueueUpdated(
+        orca_runtime::prompt_queue::PromptQueueSnapshot {
+            revision: orca_runtime::prompt_queue::QueueRevision::from_u64(1),
+            ..Default::default()
+        },
+    ));
+    tui.streams("Answer two.");
+    tui.turn_ends("Answer two.");
+    let before_workflow_turn = tui.shown();
+    assert!(tui.starts_the_workflow_turn(), "{before_workflow_turn:?}");
+    tui.streams("Workflow reply.");
+    tui.turn_ends("Workflow reply.");
+    (tui, before_workflow_turn)
+}
+
+/// A rewind to the queued message cuts the view where that message begins,
+/// not at the workflow's note above it: the rest of the first reply, which
+/// the conversation keeps, stays in view.
+#[test]
+fn a_rewind_to_a_queued_message_keeps_the_reply_a_workflow_note_interrupted() {
+    let (mut tui, _) = workflow_finished_mid_reply_with_a_message_queued();
+    let expected = tui.rewound_before("user: Second question.", 2);
+    let note = expected
+        .iter()
+        .position(|line| line == "notice: Workflow completed. workflow: Two findings.")
+        .unwrap_or_else(|| panic!("the note stays: {expected:?}"));
+    assert!(
+        expected[note + 1..]
+            .iter()
+            .any(|line| line.starts_with("assistant:") && line.contains("Part two.")),
+        "the reply goes on below the note: {expected:?}"
+    );
+
+    tui.rewinds_to(1);
+
+    assert_eq!(tui.shown(), expected);
+}
+
+/// A rewind to the prompt of the workflow's turn cuts the view where that
+/// turn began, after the queued message's turn, not at the queued message.
+#[test]
+fn a_rewind_to_a_workflow_turn_started_after_a_queued_message_cuts_where_it_began() {
+    let (mut tui, before_workflow_turn) = workflow_finished_mid_reply_with_a_message_queued();
+    let mut expected = before_workflow_turn;
+    expected.push("notice: ── Rewound to message #3 ──".to_string());
+
+    tui.rewinds_to(2);
+
+    assert_eq!(tui.shown(), expected);
+}
+
+/// Without a queue the workflow's turn starts when the first reply ends. A
+/// rewind to its prompt keeps the whole first reply, the part below the
+/// note included; a rewind to the next message the person sent still cuts
+/// at that message.
+#[test]
+fn a_rewind_to_a_workflow_turn_keeps_the_reply_its_note_interrupted() {
+    let run = || {
+        let mut tui = DrivenTui::new();
+        tui.typed("First question.");
+        tui.streams("Part one. ");
+        tui.workflow_finishes();
+        tui.streams("Part two.");
+        tui.turn_ends("Part one. Part two.");
+        let before_workflow_turn = tui.shown();
+        assert!(tui.starts_the_workflow_turn(), "{before_workflow_turn:?}");
+        tui.streams("Workflow reply.");
+        tui.turn_ends("Workflow reply.");
+        tui.typed("Second question.");
+        tui.streams("Answer two.");
+        tui.turn_ends("Answer two.");
+        (tui, before_workflow_turn)
+    };
+
+    let (mut tui, before_workflow_turn) = run();
+    assert!(
+        tui.shown().starts_with(
+            &[
+                before_workflow_turn.clone(),
+                vec!["assistant: Workflow reply.".to_string()]
+            ]
+            .concat()
+        ),
+        "the workflow's reply does not take the place of the first reply's end: {:?}",
+        tui.shown()
+    );
+    let mut expected = before_workflow_turn;
+    expected.push("notice: ── Rewound to message #2 ──".to_string());
+    assert!(
+        expected
+            .iter()
+            .any(|line| line.starts_with("assistant:") && line.contains("Part two.")),
+        "{expected:?}"
+    );
+    tui.rewinds_to(1);
+    assert_eq!(tui.shown(), expected);
+
+    let (mut tui, _) = run();
+    let expected = tui.rewound_before("user: Second question.", 3);
+    tui.rewinds_to(2);
+    assert_eq!(tui.shown(), expected);
+}
+
+/// The runtime also counts the prompts of the turns Risso starts when an
+/// alarm is due or background agents finish. A rewind names its message by
+/// that count, so each such turn counts where it began, the one whose
+/// alarm's note the view leaves out next to the alarm included.
+#[test]
+fn a_rewind_counts_the_turns_alarms_and_finished_agents_started() {
+    use orca_runtime::runtime_host::RuntimeWake;
+
+    let run = || {
+        let mut tui = DrivenTui::new();
+        tui.typed("First question.");
+        tui.streams("Answer one.");
+        tui.turn_ends("Answer one.");
+        tui.send(TuiEvent::RuntimeTurnStarted {
+            turn_id: "alarm-wake".to_string(),
+            wake: Some(RuntimeWake::Alarm),
+        });
+        tui.streams("The alarm fired.");
+        tui.turn_ends("The alarm fired.");
+        let mut alarm = crate::test_support::delivery("a1", "Alarm due: check CI", None);
+        alarm.kind = orca_runtime::schedules::delivery::DeliveryKind::Alarm;
+        tui.send(TuiEvent::Delivery(alarm));
+        tui.send(TuiEvent::RuntimeTurnStarted {
+            turn_id: "second-alarm-wake".to_string(),
+            wake: Some(RuntimeWake::Alarm),
+        });
+        tui.streams("CI is green.");
+        tui.turn_ends("CI is green.");
+        tui.send(TuiEvent::RuntimeTurnStarted {
+            turn_id: "agents-wake".to_string(),
+            wake: Some(RuntimeWake::ChildResults),
+        });
+        tui.streams("The agents found two things.");
+        tui.turn_ends("The agents found two things.");
+        tui.typed("Second question.");
+        tui.streams("Answer two.");
+        tui.turn_ends("Answer two.");
+        tui
+    };
+    let shown = run().shown();
+    assert!(
+        shown.windows(2).any(|pair| pair
+            == [
+                "delivery: Alarm due: check CI".to_string(),
+                "assistant: CI is green.".to_string()
+            ]),
+        "the alarm's note is left out next to the alarm: {shown:?}"
+    );
+    for (ordinal, first_cut) in [
+        (1, "notice: Alarm due"),
+        (2, "assistant: CI is green."),
+        (
+            3,
+            "notice: Background agents finished; continuing with their results.",
+        ),
+        (4, "user: Second question."),
+    ] {
+        let mut tui = run();
+        let expected = tui.rewound_before(first_cut, ordinal + 1);
+        tui.rewinds_to(ordinal);
+        assert_eq!(tui.shown(), expected, "message #{}", ordinal + 1);
     }
 }
 

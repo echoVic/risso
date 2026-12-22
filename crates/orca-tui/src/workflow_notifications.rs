@@ -13,6 +13,9 @@ pub(crate) fn submit_pending_workflow_notification(
         return;
     }
     if let Some(notification) = state.pending_workflow_notifications.pop_front() {
+        // The workflow's note was shown when it ended, maybe inside an
+        // earlier reply; the turn that reads its result starts here.
+        state.mark_risso_turn_start();
         state.enter_running();
         state.scroll_to_bottom();
         let _ = action_tx.send(UserAction::SubmitWorkflowNotification(notification));

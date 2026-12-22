@@ -1077,15 +1077,15 @@ fn project_saved_deliveries(
             // rows before it so invisible messages do not move the slot.
             let positions = raw_positions.get_or_insert_with(|| {
                 let mut count = 0;
-                HistoryReplay::default()
-                    .convert_transcript(
-                        transcript.messages.clone(),
-                        transcript
-                            .deliveries
-                            .iter()
-                            .map(|entry| (entry.message, entry.delivery.clone())),
-                    )
-                    .into_iter()
+                let mut rows = HistoryReplay::default().convert_transcript(
+                    transcript.messages.clone(),
+                    transcript
+                        .deliveries
+                        .iter()
+                        .map(|entry| (entry.message, entry.delivery.clone())),
+                );
+                remove_delivered_alarm_wake_notes(&mut rows);
+                rows.into_iter()
                     .filter_map(|row| match row {
                         ChatMessage::Delivery(delivery) => Some((delivery.id, count)),
                         _ => {
@@ -1141,21 +1141,15 @@ fn place_deliveries<'a>(
         }
     }
     result.append(insertions.last_mut().expect("trailing insertion slot"));
-    remove_delivered_alarm_wake_notes(&mut result);
     result
 }
 
-fn remove_delivered_alarm_wake_notes(rows: &mut Vec<ChatMessage>) {
-    let mut source = std::mem::take(rows).into_iter().peekable();
-    let mut previous_was_alarm = false;
-    while let Some(row) = source.next() {
-        let suppress = row.is_alarm_wake_note()
-            && (previous_was_alarm || source.peek().is_some_and(ChatMessage::is_alarm_delivery));
-        previous_was_alarm = row.is_alarm_delivery();
-        if !suppress {
-            rows.push(row);
-        }
-    }
+/// Leaves out each alarm's note next to the alarm it announces, as the view
+/// does. History is read back with the note in place, since it marks where
+/// the alarm's turn began; only what shows rows without counting messages,
+/// such as a preview, leaves it out here.
+pub(crate) fn remove_delivered_alarm_wake_notes(rows: &mut Vec<ChatMessage>) {
+    *rows = crate::transcript_state::shown_history(std::mem::take(rows)).0;
 }
 
 /// The rows read back from the surface, with what only the saved
@@ -1576,7 +1570,7 @@ impl HistoryReplay {
             })
             .collect();
 
-        let mut rows = history
+        history
             .into_iter()
             .enumerate()
             .flat_map(|(position, message)| {
@@ -1589,9 +1583,7 @@ impl HistoryReplay {
                         .is_some_and(|result_position| *result_position > position)
                 })
             })
-            .collect();
-        remove_delivered_alarm_wake_notes(&mut rows);
-        rows
+            .collect()
     }
 
     fn convert(
@@ -2631,13 +2623,14 @@ mod delivery_history_tests {
         DisplayText, SequenceNumber, SurfaceItem, SurfaceItemId, SurfaceItemOrigin, SurfaceTurnId,
     };
 
+    /// The rows a reopened conversation shows.
     fn reopen(snapshot: &orca_runtime::surface::SurfaceSnapshot, id: &str) -> Vec<ChatMessage> {
         let (send, receive) = mpsc::unbounded();
         emit_history_from_snapshot(snapshot, &HistoryMode::Resume(id.into()), None, &send).unwrap();
         let TuiEvent::HistoryLoaded { messages, .. } = receive.recv().unwrap() else {
             panic!("history")
         };
-        messages
+        crate::transcript_state::shown_history(messages).0
     }
 
     #[test]
@@ -3037,12 +3030,160 @@ mod delivery_history_tests {
                     ChatMessage::Image(image),
                 ] if first == "Start the review."
                     && text == "Workflow completed. Review: Two findings."
-                    && note.counts_as_a_user_message()
+                    && note.is_risso_turn_note()
                     && later == "inspect [Image #1]"
                     && image.label == "[Image #1]"
             ),
             "{rows:?}"
         );
+    }
+
+    /// A reopened conversation counts its messages as the runtime does: each
+    /// prompt the person sent, and each turn Risso started when an alarm
+    /// was due, background agents finished or a workflow finished. A rewind
+    /// to any of them cuts the view where that message began, the alarm's
+    /// turn whose note is left out next to the alarm included.
+    #[test]
+    fn a_reopened_conversation_rewinds_to_where_each_message_began() {
+        use orca_runtime::runtime_host::{ALARM_WAKE_PROMPT, CHILD_RESULTS_WAKE_PROMPT};
+        use orca_runtime::schedules::delivery::DeliveryKind;
+        use orca_runtime::workflow_notice::{WORKFLOW_RESULT_PROMPT, WorkflowResultNotice};
+
+        let home = isolate_orca_home();
+        let mut writer =
+            history::SessionWriter::start(home.path(), "mock", None, "rewind").unwrap();
+        writer.enter_turn(orca_core::thread_identity::TurnId::new());
+        let saved = history::list_sessions(1).unwrap().remove(0);
+        let reply = |text: &str| Message::Assistant {
+            content: Some(text.to_string()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            cut_short: None,
+            pinned: false,
+        };
+        let notice = WorkflowResultNotice {
+            task_id: "task-review".into(),
+            tool_use_id: "call-review".into(),
+            run_id: "run-review".into(),
+            name: "Review".into(),
+            status: "completed".into(),
+            summary: "Two findings.".into(),
+        };
+        for message in [
+            Message::user("First question.".into()),
+            reply("Answer one."),
+        ] {
+            writer.append_message(&message).unwrap();
+        }
+        let mut alarm = delivery("a1", "Alarm due: check CI", None);
+        alarm.kind = DeliveryKind::Alarm;
+        append_saved_delivery(&saved.path, &alarm, "<alarm>check CI</alarm>");
+        for message in [
+            Message::user(ALARM_WAKE_PROMPT.into()),
+            reply("CI is green."),
+            Message::user(CHILD_RESULTS_WAKE_PROMPT.into()),
+            reply("The agents found two things."),
+            Message::user("Second question.".into()),
+            reply("Answer two."),
+            Message::system(notice.model_notice(None)),
+            Message::user(WORKFLOW_RESULT_PROMPT.into()),
+            reply("Fixed both."),
+            Message::user("Third question.".into()),
+            reply("Answer three."),
+        ] {
+            writer.append_message(&message).unwrap();
+        }
+        let mut snapshot = crate::hosted_child::tests::snapshot_with_child(1, 5);
+        snapshot.tasks.clear();
+        let reopened = || {
+            let (action_tx, _actions) = mpsc::unbounded();
+            let mut state = crate::types::AppState::new(
+                action_tx,
+                "0.0.0-test".to_string(),
+                "auto".to_string(),
+                "/tmp".to_string(),
+            );
+            let (send, receive) = mpsc::unbounded();
+            emit_history_from_snapshot(
+                &snapshot,
+                &HistoryMode::Resume(saved.session_id.clone()),
+                None,
+                &send,
+            )
+            .unwrap();
+            state.update(receive.recv().unwrap());
+            state
+        };
+        let shown = |state: &crate::types::AppState| {
+            state
+                .transcript
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    ChatMessage::User(text) => Some(format!("user: {text}")),
+                    ChatMessage::Assistant(text) => Some(format!("assistant: {text}")),
+                    ChatMessage::System { text, .. } => Some(format!("notice: {text}")),
+                    ChatMessage::Delivery(delivery) => {
+                        Some(format!("delivery: {}", delivery.label))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let all = shown(&reopened());
+        assert_eq!(
+            all,
+            [
+                "user: First question.",
+                "assistant: Answer one.",
+                "delivery: Alarm due: check CI",
+                "assistant: CI is green.",
+                "notice: Background agents finished; continuing with their results.",
+                "assistant: The agents found two things.",
+                "user: Second question.",
+                "assistant: Answer two.",
+                "notice: Workflow completed. Review: Two findings.",
+                "assistant: Fixed both.",
+                "user: Third question.",
+                "assistant: Answer three.",
+                "notice: Resumed saved conversation.",
+            ]
+        );
+        for (ordinal, first_cut) in [
+            (0, "user: First question."),
+            (1, "assistant: CI is green."),
+            (
+                2,
+                "notice: Background agents finished; continuing with their results.",
+            ),
+            (3, "user: Second question."),
+            (4, "notice: Workflow completed. Review: Two findings."),
+            (5, "user: Third question."),
+        ] {
+            let mut state = reopened();
+            let outcome = orca_core::rewind::RewindOutcome {
+                report: orca_core::rewind::RewindReport {
+                    target_message_id: format!("item_{ordinal}"),
+                    ordinal,
+                    mode: orca_core::rewind::RewindMode::Conversation
+                        .as_str()
+                        .to_string(),
+                    conversation: Some(orca_core::rewind::ConversationRewindReport {
+                        kind: "truncate".to_string(),
+                        kept_messages: ordinal,
+                    }),
+                    rewind_id: Some("rw_test".to_string()),
+                    ..Default::default()
+                },
+                prompt: Some(format!("prompt {ordinal}")),
+                user_ordinal: ordinal,
+            };
+            state.update(TuiEvent::RewindCompleted(outcome));
+            let end = all.iter().position(|line| line == first_cut).unwrap();
+            let mut expected = all[..end].to_vec();
+            expected.push(format!("notice: ── Rewound to message #{} ──", ordinal + 1));
+            assert_eq!(shown(&state), expected, "message #{}", ordinal + 1);
+        }
     }
 
     #[test]

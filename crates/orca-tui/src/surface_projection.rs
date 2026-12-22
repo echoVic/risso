@@ -4878,7 +4878,7 @@ mod tests {
                 [ChatMessage::User(typed), note @ ChatMessage::System { text, expanded: false }]
                     if typed == "Start the review."
                         && text == crate::state_reducer::WORKFLOW_RESULT_NOTE
-                        && note.counts_as_a_user_message()
+                        && note.is_risso_turn_note()
             ),
             "{rebuilt:?}"
         );
@@ -4946,7 +4946,7 @@ mod tests {
                 [ChatMessage::User(typed), note @ ChatMessage::System { text, expanded: false }]
                     if typed == "Start the review."
                         && text == live_note
-                        && note.counts_as_a_user_message()
+                        && note.is_risso_turn_note()
             ),
             "{resumed:?}"
         );

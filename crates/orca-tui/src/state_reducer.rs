@@ -736,6 +736,7 @@ impl AppState {
                     match self.queued_message_for_turn(&turn_id) {
                         Some((text, images)) => self.push_user_message_with_images(text, &images),
                         None => {
+                            self.mark_risso_turn_start();
                             let row =
                                 runtime_wake_message(wake.unwrap_or(RuntimeWake::ChildResults));
                             if !row.is_alarm_wake_note()
@@ -1889,11 +1890,11 @@ impl AppState {
         }
     }
 
-    /// Applies an applied rewind to the view: the conversation is cut before
-    /// the `user_ordinal`-th user message (the message the rewind targeted),
-    /// with a rule marking where, and the files report becomes a notice. The
-    /// prompt of the target message goes back to the composer in
-    /// `runtime_event_actions`.
+    /// Applies an applied rewind to the view: the conversation is cut where
+    /// the `user_ordinal`-th user message the runtime counts (the message
+    /// the rewind targeted) begins, with a rule marking where, and the files
+    /// report becomes a notice. The prompt of the target message goes back
+    /// to the composer in `runtime_event_actions`.
     fn apply_rewind_completed(&mut self, outcome: orca_core::rewind::RewindOutcome) {
         self.rewind = None;
         if self
@@ -1926,16 +1927,11 @@ impl AppState {
             });
         } else if touches_conversation {
             let ordinal = outcome.user_ordinal as usize;
-            let target = self
-                .transcript
-                .messages
-                .iter()
-                .enumerate()
-                .filter(|(_, message)| message.counts_as_a_user_message())
-                .map(|(index, _)| index)
-                .nth(ordinal);
-            match target {
-                Some(index) => {
+            match self.transcript.user_message_start(ordinal) {
+                Some((index, earlier_turn_starts)) => {
+                    self.transcript
+                        .risso_turn_starts
+                        .truncate(earlier_turn_starts);
                     self.truncate_messages(index);
                     self.push_message(ChatMessage::System {
                         text: format!("── Rewound to message #{} ──", ordinal + 1),
