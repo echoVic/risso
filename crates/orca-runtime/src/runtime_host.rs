@@ -13801,7 +13801,7 @@ struct PreparedGoalSurfaceContinuation {
     decision_digest: surface::Sha256Digest,
     predecessor_fence: surface::SurfaceOperationFence,
     successor: surface::SurfaceGoalGenerationIdentity,
-    continuation_prompt: String,
+    continuation_prompt: GoalContinuationPrompt,
     legacy_task_id: String,
     started_commit_id: surface::SurfaceCommitId,
     started_events: Vec<surface::OperationPatch>,
@@ -17440,10 +17440,10 @@ fn prepare_goal_surface_continuation_worker(
     });
     let continuation_request = surface::SurfaceInputRequest {
         blocks: surface::NonEmptyVec::try_new(vec![surface::SurfaceInputRequestBlock::Text {
-            text: surface::DisplayText::new(continuation_prompt.as_str()),
+            text: surface::DisplayText::new(continuation_prompt.text.as_str()),
         }])
         .expect("Goal continuation produces one input block"),
-        typed: None,
+        typed: Some(continuation_prompt.typed.clone()),
     };
     let continuation_input = resolve_surface_input(&continuation_request).ok_or_else(|| {
         RuntimeHostError::ThreadStartFailed {
@@ -25068,7 +25068,10 @@ impl ThreadActor {
                     .as_u64()
                     .saturating_add(1);
                 envelope.continuation = usize::try_from(continuation).unwrap_or(usize::MAX);
-                active.request.prompt = goal_continuation_envelope_prompt(&envelope);
+                // The first prompt's record does not fit this one.
+                let prompt = goal_continuation_envelope_prompt(&envelope);
+                active.request.prompt = prompt.text;
+                active.request.typed_parts = Some(prompt.typed);
                 active.request.turn_id = TurnId::new();
                 active.request.continuation = None;
                 active.request.goal_turn_origin =
@@ -26298,7 +26301,31 @@ fn goal_continuation_trigger_name(trigger: GoalContinuationTrigger) -> &'static 
     }
 }
 
-fn goal_continuation_envelope_prompt(envelope: &GoalContinuationEnvelope) -> String {
+/// The prompt of a goal's next step, and what of it counts as typed.
+pub(crate) struct GoalContinuationPrompt {
+    pub(crate) text: String,
+    /// The goal's objective as it stands in the text. The rest is Risso's,
+    /// with up to 4,000 characters of the model's last answer in it, so a
+    /// `$skill:arg` quoted there is not invoked.
+    pub(crate) typed: orca_core::conversation::TypedParts,
+}
+
+fn goal_continuation_envelope_prompt(
+    envelope: &GoalContinuationEnvelope,
+) -> GoalContinuationPrompt {
+    let prompt = goal_continuation_envelope_text(envelope);
+    let start = format!(
+        "[Goal continuation #{}]\nContinue working on this persistent goal.\n\n<objective>\n",
+        envelope.continuation
+    )
+    .len();
+    GoalContinuationPrompt {
+        text: prompt,
+        typed: orca_core::conversation::TypedParts::one(start..start + envelope.objective.len()),
+    }
+}
+
+fn goal_continuation_envelope_text(envelope: &GoalContinuationEnvelope) -> String {
     let token_budget = envelope
         .token_budget
         .map(|budget| budget.to_string())

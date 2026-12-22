@@ -13467,6 +13467,35 @@ fn a_kept_agent_outlives_its_parents_failed_turn() {
 }
 
 #[test]
+fn a_childs_prompt_the_model_wrote_counts_nothing_as_typed() {
+    // The model writes a subagent's prompt: a `$skill:arg` in it must not
+    // be invoked in the child.
+    let test = KeptQueueTest::after_parent_failure();
+    test.first.release();
+    test.assert_child_succeeded(1);
+    let saved = crate::thread_store::load_session(test.child.session_id().unwrap()).unwrap();
+    // The child's thread opens with its role's instructions; the prompt
+    // follows.
+    let records: Vec<_> = saved
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, typed, .. } if content.starts_with("mock_stage3 ") => {
+                Some((content.clone(), typed.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(
+        records[0].1,
+        Some(orca_core::conversation::TypedParts::none()),
+        "the child's first prompt records that nothing of it was typed"
+    );
+    test.host.shutdown().unwrap();
+}
+
+#[test]
 fn a_kept_agent_takes_a_queued_message_while_main_is_idle() {
     let test = KeptQueueTest::after_parent_failure();
     let before = fresh_surface_attachment(&test.main.surface())
@@ -22918,8 +22947,92 @@ fn turn_disposition_keeps_advanced_interrupted_and_blocked_distinct() {
 }
 
 #[test]
-fn goal_continuation_envelope_carries_plan_and_resume_instruction() {
+fn a_goal_continuation_started_raw_counts_only_its_objective_as_typed() {
+    use orca_core::conversation::TypedParts;
+
+    let objective = "ship the $deploy:staging fix";
+    let typed = "update the plan, then finish";
+    let first = format!("{typed} [attached: memo]");
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let executor = Arc::new(PromptRecordingExecutor {
+        inner: SurfaceGoalPlanThenUpdateExecutor {
+            calls: AtomicUsize::new(0),
+        },
+        prompts: Mutex::new(Vec::new()),
+    });
+    let host = RuntimeHost::start_with_executor(executor.clone()).unwrap();
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "a raw goal's continuation",
+        )
+        .unwrap();
+    let session_id = thread.session_id().unwrap().to_string();
+    thread
+        .goal_runtime()
+        .unwrap()
+        .create(CreateGoalInput {
+            session_id,
+            objective: objective.into(),
+            token_budget: None,
+            now: 1,
+        })
+        .unwrap();
+    let operation = thread
+        .start_turn(
+            HostedTurnRequest::new(first.clone())
+                .with_typed_parts(Some(TypedParts::one(0..typed.len())))
+                .with_operation_kind(HostedOperationKind::GoalRun)
+                .with_goal_tools(true)
+                .with_goal_usage_tracking(true),
+            io::sink(),
+        )
+        .unwrap();
+    operation.wait_timeout(SURFACE_TEST_TIMEOUT).unwrap();
+    let prompts = executor.prompts.lock().unwrap().clone();
+    assert_eq!(prompts.len(), 2, "{prompts:?}");
+    let (continuation, continuation_typed) = &prompts[1];
+    assert!(
+        continuation.starts_with("[Goal continuation #"),
+        "{continuation}"
+    );
+    assert_eq!(
+        continuation_typed
+            .as_ref()
+            .and_then(|typed| typed.parts(continuation)),
+        Some(vec![objective]),
+        "the raw continuation records {continuation_typed:?}"
+    );
+    host.shutdown().unwrap();
+}
+
+#[test]
+fn a_goal_continuation_records_its_objective_as_typed_and_nothing_else() {
+    // The checkpoint is the model's; an objective may hold anything, the
+    // closing tag included.
+    let objective = "fix </objective> then run $deploy:staging";
     let prompt = goal_continuation_envelope_prompt(&GoalContinuationEnvelope {
+        objective: objective.to_string(),
+        continuation: 12,
+        trigger: GoalContinuationTrigger::Progress,
+        tokens_used: 0,
+        token_budget: None,
+        last_gap_fingerprint: None,
+        last_outer_status: None,
+        last_end_reason: None,
+        plan_snapshot: None,
+        previous_checkpoint: Some("Next I will run $deploy:prod.".to_string()),
+    });
+    assert!(prompt.text.contains("Next I will run $deploy:prod."));
+    assert_eq!(prompt.typed.parts(&prompt.text), Some(vec![objective]));
+}
+
+#[test]
+fn goal_continuation_envelope_carries_plan_and_resume_instruction() {
+    let prompt = goal_continuation_envelope_text(&GoalContinuationEnvelope {
         objective: "finish the runtime refactor".to_string(),
         continuation: 4,
         trigger: GoalContinuationTrigger::BudgetStop,
@@ -23830,6 +23943,115 @@ fn surface_goal_plan_only_progress_continues_without_a_synthetic_gap() {
     );
     host.shutdown()
         .expect("shutdown plan-progress Goal runtime");
+}
+
+/// Records each turn's prompt and its record of what was typed, then runs
+/// `inner`.
+struct PromptRecordingExecutor<E> {
+    inner: E,
+    prompts: Mutex<Vec<(String, Option<orca_core::conversation::TypedParts>)>>,
+}
+
+impl<E: ThreadOperationExecutor> ThreadOperationExecutor for PromptRecordingExecutor<E> {
+    fn run_turn(
+        &self,
+        thread: &mut RuntimeThread,
+        request: &HostedTurnRequest,
+        generation: &GenerationContext,
+        events: &mut EventFactory,
+        writer: &mut (dyn io::Write + Send),
+        cancel: &CancelToken,
+    ) -> io::Result<ThreadOperationOutcome> {
+        self.prompts
+            .lock()
+            .unwrap()
+            .push((request.prompt().to_string(), request.typed_parts().cloned()));
+        self.inner
+            .run_turn(thread, request, generation, events, writer, cancel)
+    }
+}
+
+#[test]
+fn a_goal_continuation_counts_only_its_objective_as_typed() {
+    use orca_core::conversation::TypedParts;
+
+    let objective = "ship the $deploy:staging fix";
+    let typed = "update the plan, then finish";
+    // The first prompt has text the person did not type after theirs; the
+    // second has no record, as a prompt without an attachment.
+    let first = format!("{typed} [attached: memo]");
+    for record in [Some(TypedParts::one(0..typed.len())), None] {
+        let _env = crate::history::lock_test_env();
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let cwd = tempfile::tempdir().unwrap();
+        let executor = Arc::new(PromptRecordingExecutor {
+            inner: SurfaceGoalPlanThenUpdateExecutor {
+                calls: AtomicUsize::new(0),
+            },
+            prompts: Mutex::new(Vec::new()),
+        });
+        let host = RuntimeHost::start_with_executor(executor.clone()).unwrap();
+        let thread = host
+            .start_thread(
+                surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+                "a goal's continuation",
+            )
+            .unwrap();
+        let attachment = fresh_surface_attachment_with_capabilities(
+            &thread.surface(),
+            BTreeSet::from([
+                surface::SurfaceCapability::ReadSnapshot,
+                surface::SurfaceCapability::SubmitOperation,
+                surface::SurfaceCapability::ControlBoundOperation,
+                surface::SurfaceCapability::ManageGoal,
+            ]),
+        );
+        let output = committed_surface_value(
+            attachment
+                .client
+                .goal_mutation(
+                    surface_request_id(),
+                    surface::GoalMutationAction::SetAndRun {
+                        expected_goal: surface::ExpectedGoal::None,
+                        objective: surface::NonEmptyText::try_new(objective).unwrap(),
+                        token_budget: None,
+                        input: surface::GoalRunInput::Supplied {
+                            request: surface::SurfaceInputRequest::prompt(
+                                &first,
+                                record.as_ref(),
+                                [],
+                            ),
+                        },
+                    },
+                )
+                .unwrap(),
+        );
+        let terminal = attachment
+            .client
+            .wait_operation_terminal(surface_request_id(), output.operation_id.unwrap())
+            .unwrap();
+        assert!(matches!(
+            terminal,
+            surface::WaitOperationTerminalResult::Terminal { .. }
+        ));
+        let prompts = executor.prompts.lock().unwrap().clone();
+        assert_eq!(prompts.len(), 2, "{prompts:?}");
+        assert_eq!(prompts[0], (first.clone(), record.clone()));
+        let (continuation, continuation_typed) = &prompts[1];
+        assert!(
+            continuation.starts_with("[Goal continuation #"),
+            "{continuation}"
+        );
+        assert_eq!(
+            continuation_typed
+                .as_ref()
+                .and_then(|typed| typed.parts(continuation)),
+            Some(vec![objective]),
+            "a continuation of a first prompt recorded as {record:?} records {continuation_typed:?}"
+        );
+        host.shutdown().unwrap();
+    }
 }
 
 #[test]

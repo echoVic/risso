@@ -7033,7 +7033,14 @@ impl ThreadActor {
     pub(super) fn settle_prepared_goal_surface_continuation(
         &mut self,
         prepared: PreparedGoalSurfaceContinuation,
-    ) -> Result<(surface::SurfaceGoalGenerationIdentity, String, String), RuntimeHostError> {
+    ) -> Result<
+        (
+            surface::SurfaceGoalGenerationIdentity,
+            crate::runtime_host::GoalContinuationPrompt,
+            String,
+        ),
+        RuntimeHostError,
+    > {
         let PreparedGoalSurfaceContinuation {
             runtime,
             mutations,
@@ -7115,7 +7122,7 @@ impl ThreadActor {
         mut active: ActiveOperation,
         mut result: OperationTaskResult,
         successor: surface::SurfaceGoalGenerationIdentity,
-        continuation_prompt: String,
+        continuation_prompt: crate::runtime_host::GoalContinuationPrompt,
         legacy_task_id: String,
     ) -> Result<(), RuntimeHostError> {
         if let Err(error) = result.writer.finish_generation(false) {
@@ -7142,7 +7149,9 @@ impl ThreadActor {
             successor.goal_outer_turn_id.as_str().to_string(),
         )
         .map_err(|message| RuntimeHostError::GoalControlFailed { message })?;
-        active.request.prompt = continuation_prompt;
+        // The first prompt's record does not fit this one.
+        active.request.prompt = continuation_prompt.text;
+        active.request.typed_parts = Some(continuation_prompt.typed);
         active.request.turn_id = successor.logical_turn_id.clone();
         active.request.task_id = Some(legacy_task_id);
         active.request.continuation = None;

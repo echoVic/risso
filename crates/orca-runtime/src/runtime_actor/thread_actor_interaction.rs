@@ -4250,12 +4250,8 @@ impl ThreadActor {
         });
         // The answer resumes the turn the restart cut off: it keeps what
         // that turn read.
-        let request = if headless {
-            HostedTurnRequest::headless_session(notification)
-        } else {
-            HostedTurnRequest::new(notification)
-        }
-        .with_started_by_person(false)
+        let request = cold_recovery_continuation_request(notification, headless)
+            .with_started_by_person(false)
         .with_turn_id(turn_id)
         .with_generation_handlers(move |_, cancel| {
             HostedGenerationHandlers::default()
@@ -6359,6 +6355,19 @@ impl ThreadActor {
     }
 }
 
+/// The turn a recovered answer starts. Risso wrote its text around the
+/// person's answers to the questions the model asked.
+/// Nothing of it counts as typed: a `$skill:arg` in a question the model
+/// wrote is not invoked.
+fn cold_recovery_continuation_request(notification: String, headless: bool) -> HostedTurnRequest {
+    if headless {
+        HostedTurnRequest::headless_session(notification)
+    } else {
+        HostedTurnRequest::new(notification)
+    }
+    .with_typed_parts(Some(orca_core::conversation::TypedParts::none()))
+}
+
 fn resolve_detached_permission_deny(
     registry: &TaskRegistry,
     key: &str,
@@ -6569,5 +6578,27 @@ mod detached_permission_recovery_tests {
             response.permissions,
             runtime_permission_profile_from_surface(&profile)
         );
+    }
+}
+
+#[cfg(test)]
+mod cold_recovery_continuation_tests {
+    use super::*;
+    use orca_core::conversation::TypedParts;
+
+    #[test]
+    fn a_recovered_answer_counts_nothing_of_its_prompt_as_typed() {
+        // The prompt quotes the questions the model wrote: a `$skill:arg` in
+        // one of them must not be invoked.
+        let notification = "[answer]\nanswer:\n{\"question\":\"Run $deploy:prod?\"}".to_string();
+        for headless in [false, true] {
+            let request = cold_recovery_continuation_request(notification.clone(), headless);
+            assert_eq!(request.prompt(), notification);
+            assert_eq!(
+                request.typed_parts(),
+                Some(&TypedParts::none()),
+                "the turn a recovered answer starts records that nothing of it was typed (headless {headless})"
+            );
+        }
     }
 }
