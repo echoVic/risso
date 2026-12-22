@@ -3767,7 +3767,7 @@ mod tests {
             "operation_id": fence.operation_id,
             "request_digest": digest,
             "tool_digest": digest,
-            "cwd": CanonicalPath::try_new(std::env::temp_dir()).unwrap(),
+            "cwd": CanonicalPath::try_new(std::env::temp_dir().join("parked-call")).unwrap(),
             "workspace_roots_digest": digest,
             "policy_epoch": PolicyEpoch::try_new(1).unwrap(),
             "executable_generation": digest,
