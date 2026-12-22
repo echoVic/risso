@@ -337,7 +337,9 @@ Risso remembers each MCP tool's definition the first time it sees it: its
 name, description, input schema, its `title`, and the hints `readOnlyHint`,
 `destructiveHint`, `idempotentHint`, and `openWorldHint` as the server sent
 them. A hint the server left out is remembered as left out, not as its
-default. Risso also remembers whether it treats the tool as read-only. It keeps
+default. The order of the names in a schema's `required` list does not count,
+so a server that lists them in another order each time is not changed. Risso
+also remembers whether it treats the tool as read-only. It keeps
 all this in `mcp-tool-definitions.json` in the Risso home, next to the MCP
 logins. The first definition is trusted without asking, so review a server
 before you add it. A tool of an on-demand server is remembered when it is

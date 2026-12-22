@@ -246,7 +246,7 @@ decision = "allow"
 
 ## 工具定义变化时
 
-Risso 第一次见到某个 MCP 工具时，会记下它的定义：名称、描述、输入 schema、`title`，以及服务器发来的 `readOnlyHint`、`destructiveHint`、`idempotentHint` 和 `openWorldHint` 这几个提示。服务器没有提供的提示，记为“没有提供”，而不是记成它的默认值。Risso 还会记下自己是否把这个工具当作只读。这些记录保存在 Risso 主目录的 `mcp-tool-definitions.json` 里，和 MCP 登录信息放在一起。第一次见到的定义直接信任、不会询问，所以添加服务器之前要先审查它。按需加载的服务器，工具在加载时才记录。
+Risso 第一次见到某个 MCP 工具时，会记下它的定义：名称、描述、输入 schema、`title`，以及服务器发来的 `readOnlyHint`、`destructiveHint`、`idempotentHint` 和 `openWorldHint` 这几个提示。服务器没有提供的提示，记为“没有提供”，而不是记成它的默认值。schema 里 `required` 列表中名字的顺序不算在内，所以服务器每次换一种顺序列出这些名字，不算变化。Risso 还会记下自己是否把这个工具当作只读。这些记录保存在 Risso 主目录的 `mcp-tool-definitions.json` 里，和 MCP 登录信息放在一起。第一次见到的定义直接信任、不会询问，所以添加服务器之前要先审查它。按需加载的服务器，工具在加载时才记录。
 
 工具按它在 Risso 里的名字记录，例如 `mcp__docs__search`，所以同一个服务器上的 `Search` 和 `search` 是同一个工具。服务器把工具改名为这个名字的另一种写法，也算定义变化。如果服务器列出的两个工具在 Risso 里名字相同，Risso 保留第一个，比较的也是这一个。
 

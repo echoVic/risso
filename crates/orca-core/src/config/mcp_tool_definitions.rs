@@ -167,22 +167,28 @@ impl McpToolFingerprint {
 }
 
 /// The SHA-256 of `value` written with the keys of every object in order,
-/// in lower-case hexadecimal.
+/// in lower-case hexadecimal. The names of a `required` list are sorted
+/// too, at any depth: a server that builds the list from a set may give
+/// them in another order each time. Every other list keeps its order.
 fn digest(value: &Value) -> String {
     let mut text = String::new();
-    write_canonical(value, &mut text);
+    write_canonical(value, false, &mut text);
     crate::hex::lower(&Sha256::digest(text.as_bytes()))
 }
 
-fn write_canonical(value: &Value, text: &mut String) {
+fn write_canonical(value: &Value, required: bool, text: &mut String) {
     match value {
         Value::Array(values) => {
+            let mut values = values.iter().collect::<Vec<_>>();
+            if required && values.iter().all(|value| value.is_string()) {
+                values.sort_by_key(|value| value.as_str());
+            }
             text.push('[');
-            for (index, value) in values.iter().enumerate() {
+            for (index, value) in values.into_iter().enumerate() {
                 if index > 0 {
                     text.push(',');
                 }
-                write_canonical(value, text);
+                write_canonical(value, false, text);
             }
             text.push(']');
         }
@@ -196,7 +202,7 @@ fn write_canonical(value: &Value, text: &mut String) {
                 }
                 text.push_str(&Value::from(key.as_str()).to_string());
                 text.push(':');
-                write_canonical(value, text);
+                write_canonical(value, key.as_str() == "required", text);
             }
             text.push('}');
         }
@@ -610,6 +616,53 @@ mod tests {
             );
             assert_eq!(changed.changes_since(&original), named, "{part}");
         }
+    }
+
+    /// A server that builds `required` from a set lists the same names in
+    /// another order on each start: that is not a change.
+    #[test]
+    fn the_order_of_required_names_is_not_a_change() {
+        let with_required = |top: Value, nested: Value| {
+            let mut tool = search();
+            tool["inputSchema"]["properties"]["filter"] = json!({
+                "type": "object",
+                "properties": {"path": {"type": "string"}, "kind": {"type": "string"}},
+                "required": nested
+            });
+            tool["inputSchema"]["required"] = top;
+            fingerprint(tool)
+        };
+        let original = with_required(json!(["query", "limit"]), json!(["path", "kind"]));
+
+        assert_eq!(
+            with_required(json!(["limit", "query"]), json!(["kind", "path"])),
+            original,
+            "the order of required names must not matter, at any depth"
+        );
+        for (part, changed) in [
+            (
+                "a name dropped",
+                with_required(json!(["query"]), json!(["path", "kind"])),
+            ),
+            (
+                "a nested name added",
+                with_required(json!(["query", "limit"]), json!(["path", "kind", "mode"])),
+            ),
+        ] {
+            assert_ne!(changed.digest, original.digest, "{part}");
+            assert_eq!(changed.changes_since(&original), ["input schema"], "{part}");
+        }
+
+        let with_enum = |values: Value| {
+            let mut tool = search();
+            tool["inputSchema"]["properties"]["sort"] = json!({"enum": values});
+            fingerprint(tool)
+        };
+        assert_ne!(
+            with_enum(json!(["newest", "oldest"])).digest,
+            with_enum(json!(["oldest", "newest"])).digest,
+            "other arrays keep their order"
+        );
     }
 
     #[test]
