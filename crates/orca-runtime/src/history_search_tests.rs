@@ -340,6 +340,36 @@ fn masks_secrets_in_excerpts_and_titles() {
     assert!(probe.starts_with("No past conversation"), "{probe}");
 }
 
+/// A reply can quote a page with the external-data lines around it, when
+/// the model echoes what it read. A search shows the reply without those
+/// lines, as people see it, and the lines' source does not match.
+#[test]
+fn shows_replies_without_external_data_marker_lines() {
+    use orca_core::external_content::{ExternalSource, mark};
+    let home = home();
+    let page = ExternalSource::new("web_fetch", Some("https://example.com/zebra"));
+    let reply = format!(
+        "The page says:\n{}\nThat is all.",
+        mark(&page, "zebra stripes are data")
+    );
+    let id = save(
+        &home.project,
+        5,
+        &[User("summarize the stripes page"), Reply(&reply)],
+    );
+
+    for args in [
+        json!({"query": "zebra"}),
+        json!({"query": "zebra", "session_id": id}),
+    ] {
+        let text = found(&home.project, args);
+        assert!(text.contains("> zebra stripes are data\n"), "{text}");
+        assert!(!text.contains("external-data"), "{text}");
+    }
+    let label = found(&home.project, json!({"query": "example.com/zebra"}));
+    assert!(label.starts_with("No past conversation"), "{label}");
+}
+
 #[test]
 fn bounds_the_result_to_32_kib_on_a_character_boundary() {
     let home = home();

@@ -172,7 +172,9 @@ fn match_message(
     shape: &Shape,
     order: usize,
 ) -> Option<Found> {
-    let mut text = message.text.to_owned();
+    // A reply that echoes a page it read can hold external-data lines;
+    // search and show the text people see, without them.
+    let mut text = orca_core::external_content::unmark(message.text).into_owned();
     if !message.tools.is_empty() {
         if !text.is_empty() {
             text.push('\n');
