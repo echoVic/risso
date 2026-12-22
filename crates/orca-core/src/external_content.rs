@@ -161,12 +161,45 @@ pub fn redact_around_markers(text: &str, redact: impl Fn(&str) -> String) -> Opt
 pub fn marked_sources(text: &str) -> Vec<ExternalSource> {
     blocks(text)
         .into_iter()
-        .filter_map(|block| {
-            let open = &text[block.start..block.body.start - 1];
-            let (_, label) = open.rsplit_once(SOURCE)?;
-            Some(ExternalSource::new(label.strip_suffix("\">")?, None))
-        })
+        .filter_map(|block| opening_source(&text[block.start..block.body.start - 1]))
         .collect()
+}
+
+/// The source of every opening line in `text` that a closing line with its
+/// id follows, one inside another block's text included, in order. For
+/// counting what a text holds from outside: lines placed before and after a
+/// real block cannot hide it by forging a block around it. A block forged
+/// inside a real one counts too, so the count errs toward more.
+pub fn sources_marked_anywhere(text: &str) -> Vec<ExternalSource> {
+    let mut closes = None;
+    let mut sources = Vec::new();
+    let mut search = 0;
+    while let Some(offset) = text[search..].find(OPEN) {
+        let start = search + offset;
+        search = start + OPEN.len();
+        let Some((id, body_start)) = starts_a_line(text, start)
+            .then(|| opening_line(text, start))
+            .flatten()
+        else {
+            continue;
+        };
+        let closes = closes.get_or_insert_with(|| closing_lines(text));
+        if closes
+            .get(id)
+            .and_then(|lines| lines.last())
+            .is_some_and(|&line| line >= body_start)
+            && let Some(source) = opening_source(&text[start..body_start - 1])
+        {
+            sources.push(source);
+        }
+    }
+    sources
+}
+
+/// The source an opening line names, as Risso would make it.
+fn opening_source(line: &str) -> Option<ExternalSource> {
+    let (_, label) = line.rsplit_once(SOURCE)?;
+    Some(ExternalSource::new(label.strip_suffix("\">")?, None))
 }
 
 /// `text` without what it marks: the text around its marked blocks, with a
@@ -326,7 +359,7 @@ mod tests {
             move || {
                 (
                     unmark(&text) == text,
-                    marked_sources(&text),
+                    [marked_sources(&text), sources_marked_anywhere(&text)].concat(),
                     crate::history_redaction::redact_sensitive_text(&text) == text,
                 )
             }
@@ -346,6 +379,14 @@ mod tests {
             "</external-data id=\"b\">\n<external-data id=\"b\" source=\"y\">\nB\n</external-data id=\"b\">"
         );
         assert_eq!(marked_sources(text), vec![ExternalSource::new("x", None)]);
+        // Counted anywhere, the opener inside counts too.
+        assert_eq!(
+            sources_marked_anywhere(text),
+            vec![
+                ExternalSource::new("x", None),
+                ExternalSource::new("y", None)
+            ]
+        );
     }
 
     fn page() -> ExternalSource {
