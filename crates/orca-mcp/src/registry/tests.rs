@@ -5868,6 +5868,49 @@ fn a_definitions_store_that_cannot_be_locked_still_shows_changes() {
     );
 }
 
+/// A store that could not be locked, and later could not be read: the
+/// second problem trusts every tool, so it is reported too.
+#[cfg(unix)]
+#[test]
+fn each_kind_of_problem_with_the_definitions_store_is_reported_once() {
+    use orca_core::config::mcp_tool_definitions::mcp_tool_definitions_path;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let home = tempfile::tempdir().expect("temp home");
+    let credentials = home.path().join("mcp-credentials.json");
+    let store = mcp_tool_definitions_path(&credentials);
+    let tools = dir.path().join("docs").join("tools.json");
+    let config = listing_server_config("docs", dir.path(), SEARCH_TOOL);
+    let registry = connected_registry(&[config], Some(credentials.clone()));
+    let lock = store.with_file_name("mcp-tool-definitions.json.lock");
+    std::fs::remove_file(&lock).expect("remove the lock file");
+    std::fs::create_dir(&lock).expect("nothing can take the lock");
+    std::fs::write(&tools, changed_search_and_a_new_tool()).expect("change the tools");
+    registry.reconnect_server("docs").expect("reconnect");
+    registry.reconnect_server("docs").expect("reconnect again");
+
+    std::fs::write(&store, "{ not json").expect("break the store");
+    std::fs::write(
+        &tools,
+        changed_search_and_a_new_tool().replace("Look a word up.", "Look a word up again."),
+    )
+    .expect("change the tools again");
+    registry.reconnect_server("docs").expect("reconnect after the store broke");
+    registry.reconnect_server("docs").expect("and once more");
+
+    let reports = store_reports(&registry, &store);
+    assert_eq!(reports.len(), 2, "{:?}", registry.errors());
+    assert!(
+        reports[0].starts_with("MCP tools seen for the first time are not recorded: locking "),
+        "{}",
+        reports[0]
+    );
+    assert!(
+        reports[1].starts_with("MCP tool definitions are not checked for changes: "),
+        "{}",
+        reports[1]
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_definitions_store_that_cannot_be_written_still_shows_changes() {

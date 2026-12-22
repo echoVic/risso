@@ -183,13 +183,23 @@ struct McpRegistryInner {
     /// Where a connection looks for a stored OAuth login. The tool
     /// definitions the person trusts are stored beside it.
     credentials_path: Option<PathBuf>,
-    /// Whether a problem with the definitions store, one that could not be
-    /// read, locked or written, was reported in `errors`: one is reported,
-    /// once.
-    definitions_store_reported: bool,
+    /// The kinds of problem with the definitions store already reported in
+    /// `errors`: each kind is reported once.
+    definitions_store_reported: BTreeSet<DefinitionsStoreProblem>,
     /// Whether the registry was closed ([`McpRegistry::close`]): its servers
     /// are stopped for good, and no connection is put in place any more.
     closed: bool,
+}
+
+/// A kind of problem with the definitions store. A later problem of
+/// another kind is reported too, since it may leave more unchecked.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum DefinitionsStoreProblem {
+    /// It could not be locked or written: tools seen for the first time
+    /// go unrecorded.
+    Unrecorded,
+    /// It could not be read: no tool is checked, and every one is trusted.
+    Unchecked,
 }
 
 pub type McpLoadedTools = BTreeMap<String, BTreeSet<String>>;
@@ -493,7 +503,7 @@ impl McpRegistryInner {
     /// whether one was marked. Without a store, or with one that cannot be
     /// read, every tool is trusted. A store that cannot be locked or written
     /// still marks changed tools, and only the tools seen for the first time
-    /// go unrecorded. Each problem with the store is reported once.
+    /// go unrecorded. Each kind of problem with the store is reported once.
     fn check_definitions(&mut self, index: usize, names: &[String]) -> bool {
         let server = &self.servers[index];
         let unchecked = names
@@ -524,16 +534,18 @@ impl McpRegistryInner {
         let mut changes = match checked {
             Ok(check) => {
                 if let Some(error) = check.unrecorded {
-                    self.report_definitions_store(format!(
-                        "MCP tools seen for the first time are not recorded: {error}"
-                    ));
+                    self.report_definitions_store(
+                        DefinitionsStoreProblem::Unrecorded,
+                        format!("MCP tools seen for the first time are not recorded: {error}"),
+                    );
                 }
                 check.changes
             }
             Err(error) => {
-                self.report_definitions_store(format!(
-                    "MCP tool definitions are not checked for changes: {error}"
-                ));
+                self.report_definitions_store(
+                    DefinitionsStoreProblem::Unchecked,
+                    format!("MCP tool definitions are not checked for changes: {error}"),
+                );
                 BTreeMap::new()
             }
         };
@@ -553,10 +565,9 @@ impl McpRegistryInner {
     }
 
     /// Reports a problem with the definitions store among the registry's
-    /// errors, the first time there is one.
-    fn report_definitions_store(&mut self, problem: String) {
-        if !self.definitions_store_reported {
-            self.definitions_store_reported = true;
+    /// errors, the first time there is one of its `kind`.
+    fn report_definitions_store(&mut self, kind: DefinitionsStoreProblem, problem: String) {
+        if self.definitions_store_reported.insert(kind) {
             self.errors.push(problem);
         }
     }
