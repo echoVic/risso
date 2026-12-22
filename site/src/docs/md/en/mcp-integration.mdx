@@ -380,8 +380,8 @@ shows the change and asks once more, in the same way.
 A local server that stopped is started again when the next request is sent.
 Whenever a server is connected again (a local server that stopped, or whose
 call failed, is started again, or a remote server gets a new connection),
-Risso reads the tools it offers then, and a tool it now offers changed asks
-before its next call. A call already on its way when that happens is not sent:
+Risso reads the tools it offers then, and a tool that changed asks before its
+next call. A call already on its way when that happens is not sent:
 it fails with `MCP server 'docs' changed its tools. Review its current tools
 and submit the tool call again.`, and the next call asks. If the server lists
 its tools on more than one page, Risso reads the rest before the next call to
