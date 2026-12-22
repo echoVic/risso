@@ -1445,6 +1445,7 @@ fn run_threaded_agent_worker(
         task_registry: task_registry.clone(),
         description: description.clone(),
         prompt: request.prompt,
+        typed: None,
         model: request.model,
         reasoning_effort: request.reasoning_effort,
         subagent_type: request.subagent_type,

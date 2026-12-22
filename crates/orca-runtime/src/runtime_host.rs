@@ -3855,6 +3855,8 @@ fn headless_interaction_capabilities() -> BTreeSet<surface::SurfaceInteractionKi
 /// from `HostedTurnRequest`.
 pub(crate) struct DelegatedTurnStart {
     pub(crate) prompt: String,
+    /// What of `prompt` a person typed, when not all of it.
+    pub(crate) typed: Option<orca_core::conversation::TypedParts>,
     pub(crate) headless_root: bool,
     pub(crate) observer: Arc<dyn EventObserver>,
     pub(crate) approval: Option<Arc<dyn RuntimeApprovalHandler + Send + Sync>>,
@@ -4291,6 +4293,7 @@ impl RuntimeThreadHandle {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.try_send(ThreadCommand::StartDelegatedTurnOnSurface {
             prompt: request.prompt,
+            typed: request.typed,
             started,
             writer: Box::new(writer),
             reply: reply_tx,
@@ -6203,6 +6206,7 @@ enum ThreadCommand {
     /// `Err` means nothing started and the caller may start it raw.
     StartDelegatedTurnOnSurface {
         prompt: String,
+        typed: Option<orca_core::conversation::TypedParts>,
         started: RuntimeStartedTurn,
         writer: Box<dyn HostedOperationWriter>,
         reply: SyncSender<Result<OperationHandle, RuntimeHostError>>,
@@ -21831,11 +21835,13 @@ impl ThreadActor {
             }
             ThreadCommand::StartDelegatedTurnOnSurface {
                 prompt,
+                typed,
                 started,
                 writer,
                 reply,
             } => {
-                let result = self.start_delegated_turn_on_surface(&prompt, None, started, writer);
+                let result =
+                    self.start_delegated_turn_on_surface(&prompt, typed.as_ref(), started, writer);
                 let _ = reply.send(result);
             }
             ThreadCommand::LaunchWorkflow { request, reply } => {

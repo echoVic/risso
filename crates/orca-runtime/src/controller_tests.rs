@@ -786,6 +786,36 @@ fn a_skill_typed_after_text_that_looks_like_an_attachment_is_invoked() {
     });
 }
 
+/// A recurring run invokes the skill its task's prompt names, whatever its
+/// notes hold, marked or not; a skill the notes name is not invoked.
+#[test]
+fn a_recurring_tasks_notes_neither_switch_off_its_skill_nor_invoke_one() {
+    let run = crate::schedules::run::test_due_run("Run $orca-test-deploy:nightly");
+    for notes_read in [None, Some("web_search")] {
+        let notes = "Last time: $orca-test-deploy:from-the-notes\n\n<file path=\"a.md\">\n\
+                     \n\n[Attached image: shot.png]";
+        let (prompt, typed) =
+            crate::schedules::run::run_prompt(&run, notes, notes_read, &chrono::Utc);
+        with_skill_session(|home, config, session| {
+            write_test_skill(home, "orca-test-deploy", "Deploy", "Deploy to {{arg}}.");
+            ThreadTurnContext::prepare(
+                config,
+                session,
+                &ThreadTurnRequest::new(prompt.clone())
+                    .with_typed_parts(Some(typed.clone()))
+                    .with_prompt_placement(ThreadTurnPromptPlacement::PinnedUser),
+            )
+            .unwrap();
+            let invoked = invoked_skills(session.conversation());
+            assert_eq!(invoked.len(), 2, "{notes_read:?}: {invoked:?}");
+            assert!(
+                invoked[1].ends_with("]\nDeploy to nightly."),
+                "{notes_read:?}: {invoked:?}"
+            );
+        });
+    }
+}
+
 #[test]
 fn marked_text_risso_wrote_into_a_prompt_is_counted_where_it_was_written() {
     use orca_core::external_content::{ExternalSource, mark_repeatably};

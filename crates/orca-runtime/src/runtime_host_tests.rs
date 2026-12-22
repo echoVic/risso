@@ -13332,6 +13332,7 @@ fn kept_agent_shutdown_persists_its_queued_prompt_before_releasing_the_lease() {
                 CancelToken::new(),
                 DelegatedTurnStart {
                     prompt: String::new(),
+                    typed: None,
                     headless_root: false,
                     observer: Arc::new(|_: &orca_core::event_schema::EventEnvelope| Ok(())),
                     approval: None,
