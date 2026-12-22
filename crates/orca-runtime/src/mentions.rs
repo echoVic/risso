@@ -668,7 +668,7 @@ impl MentionBindings {
     /// For `text` the person did not type, such as what an MCP prompt
     /// returned: arguments they gave it come back inside it.
     pub fn untyped(text: &str) -> Self {
-        Self::new(text).with_untyped_ranges([0..text.len()])
+        Self::new(text).with_untyped_ranges(std::iter::once(0..text.len()))
     }
 
     /// Whether the person typed none of the text.

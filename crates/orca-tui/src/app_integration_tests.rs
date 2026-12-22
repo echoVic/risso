@@ -11240,6 +11240,10 @@ fn a_queued_message_whose_file_is_gone_comes_back_and_the_next_one_runs() {
     tui.quit();
 }
 
+/// Writes one conversation into a throwaway home and workspace.
+#[cfg(unix)]
+type EarlierWriter = Box<dyn Fn(&std::path::Path, &std::path::Path)>;
+
 /// Writes, under the folder `RISSO_EARLIER_VERSION_SESSIONS` names, one
 /// conversation for each thing this version saves that an earlier version
 /// must still open: `<case>/home` is its ORCA_HOME and `<case>/ws` its
@@ -11253,7 +11257,7 @@ fn write_conversations_for_an_earlier_version() {
         return;
     };
     let out = std::path::PathBuf::from(out);
-    let mut cases: Vec<(String, Box<dyn Fn(&std::path::Path, &std::path::Path)>)> = vec![
+    let mut cases: Vec<(String, EarlierWriter)> = vec![
         ("attachment".into(), Box::new(earlier::attachment)),
         ("mcp-prompt".into(), Box::new(earlier::mcp_prompt)),
         ("queued-mention".into(), Box::new(earlier::queued_mention)),
@@ -11439,7 +11443,7 @@ mod earlier {
             target: Default::default(),
             prompt: prompt.clone(),
             bindings: orca_runtime::mentions::MentionBindings::new(&prompt)
-                .with_untyped_ranges([0..server.len()]),
+                .with_untyped_ranges(std::iter::once(0..server.len())),
             images: Vec::new(),
         });
         tui.until_event("the queued turn to start", |event| {
