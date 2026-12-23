@@ -309,12 +309,13 @@ pub fn resolve_workspace_path(cwd: &Path, target: Option<&str>) -> Result<PathBu
 }
 
 /// What a permission rule is matched against for a call that reads
-/// `target` from the workspace at `root`, as write_file names the files it
-/// writes: the path the tool resolves, relative to the workspace, and the
-/// path as the call wrote it, relative to the workspace, where the two
-/// differ. So `./secret.txt`, and an absolute path into the workspace, are
-/// matched as `secret.txt`; the workspace itself is `.`. `None` for a path
-/// that does not resolve inside the workspace, which the tool refuses.
+/// `target` from the workspace at `root`: the path the tool resolves,
+/// relative to the workspace, and the path as the call wrote it, relative
+/// to the workspace, where the two differ. So `./secret.txt`, and an
+/// absolute path into the workspace, are matched as `secret.txt`; the
+/// workspace itself is `.`. Then the same two as absolute paths, for a rule
+/// written as one. `None` for a path that does not resolve inside the
+/// workspace, which the tool refuses.
 pub fn read_rule_targets(root: &Path, target: Option<&str>) -> Option<Vec<String>> {
     let resolved = resolve_workspace_read_path(root, target).ok()?;
     let canonical_root = resolved.root.canonicalize().ok()?;
@@ -330,7 +331,27 @@ pub fn read_rule_targets(root: &Path, target: Option<&str>) -> Option<Vec<String
     {
         targets.push(requested);
     }
+    for path in [&resolved.canonical, &resolved.path] {
+        if let Some(absolute) = absolute_rule_target(path)
+            && !targets.contains(&absolute)
+        {
+            targets.push(absolute);
+        }
+    }
     Some(targets)
+}
+
+/// `path`, an absolute path, as a rule written as one names it: with `/`
+/// between its parts on Windows too, and without the `\\?\` prefix a
+/// resolved Windows path has.
+fn absolute_rule_target(path: &Path) -> Option<String> {
+    let path = path.to_str()?;
+    if cfg!(windows) {
+        let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+        Some(path.replace('\\', "/"))
+    } else {
+        Some(path.to_owned())
+    }
 }
 
 /// What a permission rule is matched against for a `write_file` or `edit`
@@ -340,7 +361,8 @@ pub fn read_rule_targets(root: &Path, target: Option<&str>) -> Option<Vec<String
 /// added as written, and the path as written with `.` and `..` taken out,
 /// as both tools take them out, where the two differ. Both are relative to
 /// the workspace, which is `.`; a path outside it is left out, and `None`
-/// is returned when neither is inside it.
+/// is returned when neither is inside it. Then the file the write reaches as
+/// an absolute path, for a rule written as one.
 pub fn write_rule_targets(cwd: &Path, target: Option<&str>) -> Option<Vec<String>> {
     let target = target.filter(|target| !target.is_empty())?;
     let root = cwd.canonicalize().ok()?;
@@ -367,15 +389,18 @@ pub fn write_rule_targets(cwd: &Path, target: Option<&str>) -> Option<Vec<String
     });
     let reached = written_label
         .as_deref()
-        .and_then(|written| reached_path(&root.join(written), 0))
-        .and_then(|reached| label(&reached));
-    let mut targets: Vec<String> = reached.into_iter().collect();
+        .and_then(|written| reached_path(&root.join(written), 0));
+    let mut targets: Vec<String> = reached.as_deref().and_then(label).into_iter().collect();
     if let Some(written) = written_label
         && targets.first() != Some(&written)
     {
         targets.push(written);
     }
-    (!targets.is_empty()).then_some(targets)
+    if targets.is_empty() {
+        return None;
+    }
+    targets.extend(reached.as_deref().and_then(absolute_rule_target));
+    Some(targets)
 }
 
 /// `path` with `.` left out and each `..` taking out the part before it,

@@ -426,6 +426,11 @@ workspace and a link to `secret.txt` all match `secret*`, in every mode, and a
 path as the call wrote it, so these names never let a write run that would
 otherwise ask.
 
+A rule for one of these file tools written as an absolute path, such as
+`/home/me/project/secret.txt` or `/home/me/project/vault/**`, matches the
+absolute path the tool resolves, so it covers a call that names the file
+relative to the workspace as well.
+
 Without a `pattern`, a rule normally covers every call of its tool, whatever
 the target: every path, nested or absolute, and every command. For `computer`,
 allow rules still respect the separate window and command-running-app limits

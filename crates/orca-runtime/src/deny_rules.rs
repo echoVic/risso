@@ -85,9 +85,9 @@ fn rule_targets(config: &RunConfig, cwd: &Path, request: &ToolRequest) -> Vec<St
 
 /// The refusal of a deny rule of `policy` that covers `request`, the call
 /// `approval` is about, if one does, whatever the mode: matched against
-/// each path the call reads, when it reads one in the workspace, and
-/// against its target otherwise. `cwd` is where the call runs. None for a
-/// call to a tool that meets the rules itself.
+/// each path the call reads, when it reads one in the workspace, relative
+/// and absolute, and against its target as written. `cwd` is where the call
+/// runs. None for a call to a tool that meets the rules itself.
 pub(crate) fn deny_rule_refusal(
     policy: &ApprovalPolicy,
     config: &RunConfig,
@@ -100,12 +100,11 @@ pub(crate) fn deny_rule_refusal(
     }
     let tool = request.name.as_str();
     let targets = rule_targets(config, cwd, request);
-    if targets.is_empty() {
-        return policy.deny_rule_for_tool(approval, tool, request.target.as_deref());
-    }
     targets
         .iter()
-        .find_map(|target| policy.deny_rule_for_tool(approval, tool, Some(target)))
+        .map(|target| Some(target.as_str()))
+        .chain([request.target.as_deref()])
+        .find_map(|target| policy.deny_rule_for_tool(approval, tool, target))
 }
 
 /// Why the approval gate denies `call`, which a background turn parked in

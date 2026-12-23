@@ -535,3 +535,65 @@ fn a_prompt_rule_asks_for_a_write_however_its_path_is_written_and_an_allow_rule_
         );
     }
 }
+
+/// A rule written as an absolute path into the workspace holds for the
+/// file the tool reads or writes, however the call names it: the rule is
+/// matched against the absolute path the tool resolves, so a relative
+/// call is covered too, as well as against the relative ones.
+#[test]
+fn a_rule_written_as_an_absolute_path_holds_inside_the_workspace() {
+    use serde_json::json;
+    let (dir, _home, mut config) = a_workspace_with_a_secret(ApprovalMode::FullAuto, Vec::new());
+    let workspace = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(workspace.join("vault")).unwrap();
+    std::fs::write(workspace.join("vault/key.txt"), SECRET).unwrap();
+    let absolute = |path: &str| workspace.join(path).display().to_string();
+    config.permission_rules.rules = vec![
+        PermissionRule::new("read_file", absolute("secret.txt"), Decision::Deny),
+        PermissionRule::new("read_file", absolute("vault/**"), Decision::Deny),
+        PermissionRule::new("write_file", absolute("secret.txt"), Decision::Deny),
+    ];
+    let secret = absolute("secret.txt");
+    let calls = [
+        ("read_file", json!({"path": "secret.txt"})),
+        ("read_file", json!({"path": secret})),
+        ("read_file", json!({"path": "vault/key.txt"})),
+        ("read_file", json!({"path": "./vault/key.txt"})),
+        (
+            "write_file",
+            json!({"path": "./secret.txt", "content": "overwritten"}),
+        ),
+    ];
+    let mut replies = replies_calling_each(&calls);
+    replies.insert(
+        calls.len(),
+        reply_calling(&[("notes", "read_file", json!({"path": "notes.txt"}))]),
+    );
+    let provider = serve_scripted_provider(&mut config, replies);
+    let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+    for (tool, arguments) in &calls {
+        assert_eq!(
+            run(&config, &mut session),
+            RunStatus::ApprovalRequired,
+            "{tool} {arguments}"
+        );
+    }
+    assert_eq!(run(&config, &mut session), RunStatus::Success);
+    let requests = provider.join().unwrap();
+
+    the_secret_never_reached_the_model(&requests);
+    let last = requests.last().unwrap();
+    for (index, (tool, arguments)) in calls.iter().enumerate() {
+        let result = result_of(last, &format!("write-{index}"));
+        assert!(
+            result.contains(&format!("permission deny rule matches {tool} ")),
+            "{tool} {arguments}: {result}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("secret.txt")).unwrap(),
+        SECRET
+    );
+    assert!(result_of(last, "notes").contains("plain notes"));
+}
