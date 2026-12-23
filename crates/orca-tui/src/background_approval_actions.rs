@@ -261,7 +261,10 @@ mod tests {
         config: &RunConfig,
     ) -> Vec<(String, bool)> {
         let (tx, rx) = mpsc::unbounded();
-        let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), "/tmp".into());
+        // A folder that is there on every system: a command does not run,
+        // and is not looked at, in one that is not.
+        let workspace = std::env::temp_dir().display().to_string();
+        let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), workspace);
         state.approval_mode = mode;
         state.conversation_settings_in_view = true;
         state.status = status;

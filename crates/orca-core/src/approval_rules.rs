@@ -110,10 +110,11 @@ impl CompiledPermissionRules {
     /// The strictest of the deny and prompt rules that match `name`, a name
     /// Risso found for what a call to `tool` reaches, such as the path a
     /// read resolves to. It is matched as the file system would find the
-    /// file: without regard to ASCII case on macOS and Windows, and with a
-    /// `\` of the pattern as `/` on Windows. A name that is an absolute
-    /// path is matched only by a pattern written as one: `**/vault/**` is
-    /// about the folders in the workspace, not those the workspace is in.
+    /// file: without regard to ASCII case on macOS and Windows, and on
+    /// Windows with a `\` as `/` and `\\?\C:\` as `C:\`. A name that is an
+    /// absolute path is matched only by a pattern written as one:
+    /// `**/vault/**` is about the folders in the workspace, not those the
+    /// workspace is in.
     pub fn strictest_for_name(&self, tool: &str, name: &str) -> Option<Decision> {
         self.rules
             .iter()
@@ -283,13 +284,24 @@ impl CompiledGlob {
     /// As [`Self::matches`], for a name ([`CompiledPermissionRules::strictest_for_name`]).
     fn matches_name(&self, name: &str) -> bool {
         let folded = |text: &[u8]| {
-            text.iter()
+            let text = text
+                .iter()
                 .map(|byte| match byte {
                     b'\\' if cfg!(windows) => b'/',
                     byte if cfg!(any(windows, target_os = "macos")) => byte.to_ascii_lowercase(),
                     byte => *byte,
                 })
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            // The prefix of a resolved Windows path names no folder.
+            if !cfg!(windows) {
+                text
+            } else if let Some(share) = text.strip_prefix(b"//?/unc/") {
+                [b"//", share].concat()
+            } else if let Some(path) = text.strip_prefix(b"//?/") {
+                path.to_vec()
+            } else {
+                text
+            }
         };
         let is_absolute = |path: &[u8]| {
             path.first() == Some(&b'/')
@@ -855,6 +867,32 @@ mod tests {
             compiled.matching_decision("bash", Some("Cargo test")),
             Some(Decision::Allow)
         );
+    }
+
+    /// A Windows path with the prefix a resolved one has, `\\?\`, names the
+    /// same file as one without it, in a rule and in what a call reaches.
+    #[cfg(windows)]
+    #[test]
+    fn windows_name_rules_do_not_mind_the_prefix_of_a_resolved_path() {
+        for (pattern, name) in [
+            (r"\\?\C:\work\secret.txt", "C:/work/secret.txt"),
+            (r"C:\work\**", r"\\?\c:\work\deep\secret.txt"),
+            (r"\\?\UNC\nas\share\**", "//nas/share/secret.txt"),
+        ] {
+            let rules = CompiledPermissionRules::from_rules(PermissionRules {
+                rules: vec![PermissionRule::new("read_file", pattern, Decision::Deny)],
+            });
+            assert_eq!(
+                rules.strictest_for_name("read_file", name),
+                Some(Decision::Deny),
+                "{pattern} for {name}"
+            );
+            // A relative rule still leaves an absolute name alone.
+            let rules = CompiledPermissionRules::from_rules(PermissionRules {
+                rules: vec![PermissionRule::new("read_file", "**", Decision::Deny)],
+            });
+            assert_eq!(rules.strictest_for_name("read_file", name), None, "{name}");
+        }
     }
 
     /// On Windows `\` is between two folders as `/` is, in a rule for a path

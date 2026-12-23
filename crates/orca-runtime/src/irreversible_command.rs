@@ -1888,6 +1888,25 @@ mod tests {
     use super::{CommandScope, IrreversibleKind, assess};
     use crate::shell_words::ShellDialect;
 
+    /// What a deletion at `/srv/x` is for a POSIX shell: outside the
+    /// workspace; on Windows, where the shell's `/` is a folder of its own,
+    /// such as Git's, Risso cannot tell where it is.
+    const AT_THE_ROOT: IrreversibleKind = if cfg!(windows) {
+        IrreversibleKind::DeleteUnresolved
+    } else {
+        IrreversibleKind::DeleteOutside
+    };
+
+    /// `path` as a POSIX shell takes it, on Windows too: `C:/Users/me`.
+    fn posix_text(path: &Path) -> String {
+        let text = path.display().to_string();
+        if cfg!(windows) {
+            text.trim_start_matches(r"\\?\").replace('\\', "/")
+        } else {
+            text
+        }
+    }
+
     struct Workspace {
         _root: tempfile::TempDir,
         _home: tempfile::TempDir,
@@ -1955,14 +1974,14 @@ mod tests {
         use IrreversibleKind::*;
         use ShellDialect::{Cmd, Posix, PowerShell};
         let workspace = workspace();
-        let outside = workspace.home.join("project").display().to_string();
+        let outside = posix_text(&workspace.home.join("project"));
         let caught: Vec<(ShellDialect, String, IrreversibleKind)> = vec![
             (Posix, "rm -rf ~/x".into(), DeleteOutside),
             (Posix, format!("rm -rf {outside}"), DeleteOutside),
             (Posix, "rm -rf ../sibling".into(), DeleteOutside),
             (Posix, "rm -r src/../../sibling".into(), DeleteOutside),
-            (Posix, "rmdir /tmp/empty".into(), DeleteOutside),
-            (Posix, "unlink /etc/hosts".into(), DeleteOutside),
+            (Posix, "rmdir /tmp/empty".into(), AT_THE_ROOT),
+            (Posix, "unlink /etc/hosts".into(), AT_THE_ROOT),
             (Posix, "rm -rf \"$BUILD_DIR\"".into(), DeleteUnresolved),
             (Posix, "rm -rf $(cat list)".into(), DeleteUnresolved),
             (Posix, "rm -f `ls`".into(), DeleteUnresolved),
@@ -1971,24 +1990,24 @@ mod tests {
             (Posix, "rm -rf */../../x".into(), DeleteUnresolved),
             (Posix, "cd .. && rm -rf sibling".into(), DeleteOutside),
             (Posix, "cd \"$X\" && rm -rf build".into(), DeleteUnresolved),
-            (Posix, "sudo rm -rf /var/lib/x".into(), DeleteOutside),
+            (Posix, "sudo rm -rf /var/lib/x".into(), AT_THE_ROOT),
             (
                 Posix,
                 "env A=1 nohup time rm -rf /opt/x".into(),
-                DeleteOutside,
+                AT_THE_ROOT,
             ),
-            (Posix, "command rm -- -/x /srv".into(), DeleteOutside),
-            (Posix, "cargo build; rm -rf /srv/data".into(), DeleteOutside),
+            (Posix, "command rm -- -/x /srv".into(), AT_THE_ROOT),
+            (Posix, "cargo build; rm -rf /srv/data".into(), AT_THE_ROOT),
             (
                 Posix,
                 "true && rm -rf /srv/data || echo no".into(),
-                DeleteOutside,
+                AT_THE_ROOT,
             ),
             (Posix, "ls | xargs rm".into(), HiddenDelete),
             (Posix, "find . -name '*.o' -delete".into(), HiddenDelete),
             (Posix, "find . -type f -exec rm {} +".into(), HiddenDelete),
             (Posix, "shred -u secrets.txt".into(), Shred),
-            (Posix, "sh -c 'rm -rf /srv/data'".into(), DeleteOutside),
+            (Posix, "sh -c 'rm -rf /srv/data'".into(), AT_THE_ROOT),
             (
                 Posix,
                 "bash -lc \"git push --force origin main\"".into(),
@@ -2100,7 +2119,7 @@ mod tests {
             (Posix, "rm -rf target/".into()),
             (Posix, "rm notes.txt".into()),
             (Posix, "rm -f does-not-exist.txt".into()),
-            (Posix, format!("rm -rf {}/src", workspace.root.display())),
+            (Posix, format!("rm -rf {}/src", posix_text(&workspace.root))),
             (Posix, "rm -rf src/*.o build/*".into()),
             (Posix, "cd src && rm -rf gen".into()),
             (Posix, "git rm --cached notes.txt".into()),
@@ -2295,8 +2314,8 @@ mod tests {
                     vec![DeleteUnresolved],
                 ),
                 (Posix, "rm -rf x{1..3}".into(), vec![DeleteUnresolved]),
-                (Posix, "rm -rf $'/srv/outside'".into(), vec![DeleteOutside]),
-                (Posix, "rm -rf $'\\x2fsrv'".into(), vec![DeleteOutside]),
+                (Posix, "rm -rf $'/srv/outside'".into(), vec![AT_THE_ROOT]),
+                (Posix, "rm -rf $'\\x2fsrv'".into(), vec![AT_THE_ROOT]),
                 (Posix, "rm -rf $'..'/sibling".into(), vec![DeleteOutside]),
                 (Posix, "rm -rf \"$'..'\"/x".into(), vec![]),
                 // Not a brace list: bash keeps these words as written.
@@ -2319,12 +2338,12 @@ mod tests {
                 (
                     Posix,
                     "bash -o pipefail -c 'rm -rf /srv/x'".into(),
-                    vec![DeleteOutside],
+                    vec![AT_THE_ROOT],
                 ),
                 (
                     Posix,
                     "bash -euo pipefail -c 'rm -rf /srv/x'".into(),
-                    vec![DeleteOutside],
+                    vec![AT_THE_ROOT],
                 ),
                 (
                     Posix,
@@ -2339,7 +2358,7 @@ mod tests {
                 (
                     Posix,
                     "bash <<'EOF'\nrm -rf /srv/x\nEOF".into(),
-                    vec![DeleteOutside],
+                    vec![AT_THE_ROOT],
                 ),
                 (
                     Posix,
@@ -2349,18 +2368,14 @@ mod tests {
                 (
                     Posix,
                     "zsh <<-END\n\trm -rf /srv/x\n\tEND\necho done".into(),
-                    vec![DeleteOutside],
+                    vec![AT_THE_ROOT],
                 ),
                 (
                     Posix,
                     "bash -s <<\"EOF\"\nrm -rf /srv/x\nEOF".into(),
-                    vec![DeleteOutside],
+                    vec![AT_THE_ROOT],
                 ),
-                (
-                    Posix,
-                    "bash <<< 'rm -rf /srv/x'".into(),
-                    vec![DeleteOutside],
-                ),
+                (Posix, "bash <<< 'rm -rf /srv/x'".into(), vec![AT_THE_ROOT]),
                 // An unquoted heredoc runs its substitutions as it is read.
                 (
                     Posix,
@@ -2436,19 +2451,15 @@ mod tests {
                 (
                     Posix,
                     "function f { rm -rf /srv/x; }; f".into(),
-                    vec![DeleteOutside],
+                    vec![AT_THE_ROOT],
                 ),
                 (
                     Posix,
                     "function f() { git push --force; }".into(),
                     vec![ForcePush],
                 ),
-                (
-                    Posix,
-                    "f() { rm -rf /srv/x; }; f".into(),
-                    vec![DeleteOutside],
-                ),
-                (Posix, "f(){ rm -rf /srv/x;}".into(), vec![DeleteOutside]),
+                (Posix, "f() { rm -rf /srv/x; }; f".into(), vec![AT_THE_ROOT]),
+                (Posix, "f(){ rm -rf /srv/x;}".into(), vec![AT_THE_ROOT]),
                 (
                     Posix,
                     "env -C .. rm -rf sibling".into(),
@@ -2459,11 +2470,11 @@ mod tests {
                     "env --chdir=.. rm -rf sibling".into(),
                     vec![DeleteOutside],
                 ),
-                (Posix, "env -C/usr rm -rf data".into(), vec![DeleteOutside]),
+                (Posix, "env -C/usr rm -rf data".into(), vec![AT_THE_ROOT]),
                 (Posix, "env -C src rm -rf gen".into(), vec![]),
-                (Posix, "setsid rm -rf /srv/x".into(), vec![DeleteOutside]),
+                (Posix, "setsid rm -rf /srv/x".into(), vec![AT_THE_ROOT]),
                 (Posix, "setsid -f git push --force".into(), vec![ForcePush]),
-                (Posix, "su -c 'rm -rf /srv/x'".into(), vec![DeleteOutside]),
+                (Posix, "su -c 'rm -rf /srv/x'".into(), vec![AT_THE_ROOT]),
                 (
                     Posix,
                     "su - root -c 'git push --force'".into(),
@@ -2472,9 +2483,9 @@ mod tests {
                 (
                     Posix,
                     "su --command='rm -rf /srv/x' root".into(),
-                    vec![DeleteOutside],
+                    vec![AT_THE_ROOT],
                 ),
-                (Posix, "su -lc 'rm -rf /srv/x'".into(), vec![DeleteOutside]),
+                (Posix, "su -lc 'rm -rf /srv/x'".into(), vec![AT_THE_ROOT]),
                 (Posix, "xargs -J % rm %".into(), vec![HiddenDelete]),
                 (
                     Posix,
@@ -2497,11 +2508,11 @@ mod tests {
                     "su - root -c 'rm -rf build'".into(),
                     vec![DeleteUnresolved],
                 ),
-                (Posix, "sudo -D / rm -rf srv".into(), vec![DeleteOutside]),
+                (Posix, "sudo -D / rm -rf srv".into(), vec![AT_THE_ROOT]),
                 (
                     Posix,
                     "find . -exec sh -c 'rm -rf /srv/x' \\;".into(),
-                    vec![DeleteOutside],
+                    vec![AT_THE_ROOT],
                 ),
                 (
                     Posix,
@@ -2600,7 +2611,7 @@ mod tests {
             &workspace,
             &workspace.root,
             vec![
-                (Posix, "env -S 'rm -rf /srv/x'".into(), vec![DeleteOutside]),
+                (Posix, "env -S 'rm -rf /srv/x'".into(), vec![AT_THE_ROOT]),
                 (
                     Posix,
                     "env -S \"git push --force origin main\"".into(),
@@ -2614,13 +2625,13 @@ mod tests {
                 (
                     Posix,
                     "env --split-string 'rm -rf /srv/x'".into(),
-                    vec![DeleteOutside],
+                    vec![AT_THE_ROOT],
                 ),
-                (Posix, "env -S'rm -rf /srv/x'".into(), vec![DeleteOutside]),
-                (Posix, "env -iS 'rm -rf /srv/x'".into(), vec![DeleteOutside]),
+                (Posix, "env -S'rm -rf /srv/x'".into(), vec![AT_THE_ROOT]),
+                (Posix, "env -iS 'rm -rf /srv/x'".into(), vec![AT_THE_ROOT]),
                 // The split string starts the command; the words after it
                 // follow.
-                (Posix, "env -S 'rm -rf' /srv/x".into(), vec![DeleteOutside]),
+                (Posix, "env -S 'rm -rf' /srv/x".into(), vec![AT_THE_ROOT]),
                 (
                     Posix,
                     "env -S 'FOO=1 sudo git push --force'".into(),
@@ -2629,7 +2640,7 @@ mod tests {
                 (
                     Posix,
                     "env -S 'bash -c \"rm -rf /srv/x\"'".into(),
-                    vec![DeleteOutside],
+                    vec![AT_THE_ROOT],
                 ),
                 (
                     Posix,
@@ -2639,7 +2650,7 @@ mod tests {
                 (
                     Posix,
                     "env -S 'env -S \"rm -rf /srv/x\"'".into(),
-                    vec![DeleteOutside],
+                    vec![AT_THE_ROOT],
                 ),
                 (Posix, "env -S 'rm -rf src/gen'".into(), vec![]),
                 (Posix, "env -S 'echo rm -rf /srv/x'".into(), vec![]),
@@ -2766,10 +2777,7 @@ mod tests {
         let workspace = workspace();
         let roots = [workspace.root.clone()];
         for (command, kind) in [
-            (
-                "rm -rf /srv/outside src notes.txt",
-                IrreversibleKind::DeleteOutside,
-            ),
+            ("rm -rf /srv/outside src notes.txt", AT_THE_ROOT),
             (
                 "rm -rf \"$X\" src notes.txt",
                 IrreversibleKind::DeleteUnresolved,
