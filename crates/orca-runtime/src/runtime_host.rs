@@ -9212,15 +9212,16 @@ fn reconcile_durable_provider_outcomes_on_start(
                 ),
             ]);
             let suspension_batch = runtime_surface_event_batch(&snapshot, suspension_events, None);
-            let parked =
-                if crate::background_turn::parking_refused_for_test(task_registry.session_id()) {
-                    Err(surface::SurfaceCommitError::StalePublisherPermit)
-                } else {
-                    coordinator.commit_provider_background_suspend_batch(
-                        background_fence.clone(),
-                        &suspension_batch,
-                    )
-                };
+            let parked = if let Some(refused) =
+                crate::background_turn::parking_refused_for_test(task_registry.session_id())
+            {
+                Err(refused)
+            } else {
+                coordinator.commit_provider_background_suspend_batch(
+                    background_fence.clone(),
+                    &suspension_batch,
+                )
+            };
             match parked {
                 Ok(_) => {
                     mirror_recovered_typed_provider_outcome(
@@ -9239,12 +9240,18 @@ fn reconcile_durable_provider_outcomes_on_start(
                         })?;
                     continue;
                 }
-                // A rule refuses to park the call, and would on every
-                // resume: the turn ends as failed instead, and the
+                // A rule refuses to park the call, or the batch is too
+                // large or invalid, and would be on every resume: the turn
+                // ends as failed instead, without the reply, and the
                 // conversation opens.
-                Err(surface::SurfaceCommitError::StalePublisherPermit) => {
+                Err(
+                    surface::SurfaceCommitError::StalePublisherPermit
+                    | surface::SurfaceCommitError::OversizedBatch
+                    | surface::SurfaceCommitError::InvalidBatch(_),
+                ) => {
                     outcome.status = TaskStatus::Failed;
                     outcome.error = Some(TURN_THAT_CANNOT_PARK.to_string());
+                    outcome.response = None;
                 }
                 Err(error) => {
                     return Err(RuntimeHostError::ThreadStartFailed {

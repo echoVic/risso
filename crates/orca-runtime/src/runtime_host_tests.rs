@@ -7102,7 +7102,8 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
         | "approval-reused-id"
         | "approval-mcp"
         | "approval-two-calls"
-        | "approval-refused" => {
+        | "approval-refused"
+        | "approval-invalid" => {
             let fixture = serde_json::json!({"marker": release.0, "toolPrompt": "task_list"});
             format!("mock_stream_tool_release_marker {fixture}")
         }
@@ -7139,6 +7140,7 @@ fn run_durable_provider_outcome_seed_child(mode: &str) -> ! {
             | "approval-mcp"
             | "approval-two-calls"
             | "approval-refused"
+            | "approval-invalid"
     )
     .then(|| hold_provider_completion_notification(&reserved.operation_id));
     let admitted = committed_surface_value(
@@ -7429,6 +7431,13 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
     if mode == "approval-refused" {
         crate::background_turn::refuse_parking_for_test(&thread_id);
     }
+    if mode == "approval-invalid" {
+        crate::background_turn::refuse_parking_as_for_test(
+            &thread_id,
+            crate::background_turn::ParkingRefusalForTest::Invalid,
+            None,
+        );
+    }
     let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id));
     let thread = if mode == "approval-mcp" {
         #[cfg(unix)]
@@ -7587,11 +7596,20 @@ fn run_durable_provider_outcome_recovery_child(mode: &str) -> ! {
                 surface::SurfaceInteractionRoute::Unassigned { .. }
             ));
         }
-        "approval-refused" => {
+        "approval-refused" | "approval-invalid" => {
             // A saved reply whose call the runtime refuses to park, as a
-            // rule that never changes its mind would: the turn ends as
-            // failed and says why, and the conversation opens.
+            // rule that never changes its mind would, or takes for an
+            // invalid one: the turn ends as failed and says why, without
+            // the reply, which could not be recorded either, and the
+            // conversation opens.
             assert!(snapshot.background_operations.is_empty());
+            assert!(
+                snapshot.tools.iter().all(|tool| operation
+                    .agent_loop_turns
+                    .iter()
+                    .all(|turn| turn.turn_id != tool.request.turn_id)),
+                "the reply is left out"
+            );
             assert!(matches!(
                 operation.terminal.as_ref().map(|record| &record.terminal),
                 Some(surface::OperationTerminal::Failed { message, .. })
@@ -7838,6 +7856,7 @@ fn cold_restart_preserves_durable_provider_completed_and_approval_outcomes() {
         "approval-mcp",
         "approval-two-calls",
         "approval-refused",
+        "approval-invalid",
     ] {
         for phase in ["seed", "recover"] {
             let phase = format!("{phase}-{mode}");

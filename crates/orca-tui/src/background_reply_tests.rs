@@ -854,10 +854,92 @@ fn notices(state: &AppState) -> Vec<String> {
 /// the model.
 #[test]
 fn a_turn_whose_call_cannot_wait_ends_as_failed_and_the_conversation_opens() {
+    a_turn_that_cannot_park(
+        |session| orca_runtime::background_turn::refuse_parking_for_test(session),
+        |request| request.call("bash", serde_json::json!({"command": "echo first"}), 120),
+    );
+}
+
+/// A reply too large to be recorded with its calls waiting can never
+/// park: its turn ends as failed, as a turn whose call is refused does.
+#[test]
+fn a_reply_too_large_to_park_ends_its_turn_as_failed_and_the_conversation_opens() {
+    a_turn_that_cannot_park(
+        |_| {},
+        |request| {
+            let calls = (1..=1_100)
+                .map(|file| {
+                    (
+                        "read_file",
+                        serde_json::json!({"path": format!("{file}.txt")}),
+                    )
+                })
+                .collect::<Vec<_>>();
+            request.calls(&calls, 120);
+        },
+    );
+}
+
+/// A reply whose call has no name cannot be recorded, and never will be:
+/// its turn ends as failed, as a turn whose call is refused does.
+#[test]
+fn a_reply_with_a_call_of_no_name_ends_its_turn_as_failed_and_the_conversation_opens() {
+    a_turn_that_cannot_park(
+        |_| {},
+        |request| request.call("", serde_json::json!({"command": "echo first"}), 120),
+    );
+}
+
+/// A reply the surface takes for an invalid one when its call parks, and
+/// always will: its turn ends as failed, as a turn whose call is refused
+/// does.
+#[test]
+fn a_turn_whose_parked_reply_is_invalid_ends_as_failed_and_the_conversation_opens() {
+    a_turn_that_cannot_park(
+        |session| {
+            orca_runtime::background_turn::refuse_parking_as_for_test(
+                session,
+                orca_runtime::background_turn::ParkingRefusalForTest::Invalid,
+                None,
+            );
+        },
+        |request| request.call("bash", serde_json::json!({"command": "echo first"}), 120),
+    );
+}
+
+/// The thread's owner, lost for a moment while a call parks, is waited
+/// for: the call parks once it is back, and runs once allowed.
+#[test]
+fn a_call_parks_once_the_owner_lost_for_a_moment_is_back() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    orca_runtime::background_turn::refuse_parking_as_for_test(
+        &session_of(&tui),
+        orca_runtime::background_turn::ParkingRefusalForTest::OwnerLost,
+        Some(3),
+    );
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the call to park", parked);
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    no_call_lacks_its_result(&request.body);
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.quit();
+}
+
+/// A turn in the background, whose reply `answer` gives and whose call
+/// cannot park after `refuse` is given the session: the turn ends as failed
+/// and its task says so in one line, instead of running for good, and
+/// without the reply, which could not be recorded either. `orca` quits at
+/// once, and the conversation opens again, valid for the model.
+fn a_turn_that_cannot_park(refuse: impl FnOnce(&str), answer: impl FnOnce(HeldRequest)) {
     let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
     let session = session_of(&tui);
-    orca_runtime::background_turn::refuse_parking_for_test(&session);
-    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    refuse(&session);
+    answer(request);
     tui.until("the turn to end as failed", |state| {
         the_turn_is(state, TaskStatus::Failed)
     });
@@ -874,6 +956,17 @@ fn a_turn_whose_call_cannot_wait_ends_as_failed_and_the_conversation_opens() {
         [Some(
             "The background turn ended: its tool call could not wait for approval.".to_string()
         )]
+    );
+    let thread = tui.control().runtime_thread().unwrap().typed_surface();
+    let snapshot = crate::surface_client::read_snapshot(&thread).expect("thread snapshot");
+    assert!(
+        snapshot.tools.is_empty(),
+        "the reply is left out: {:?}",
+        snapshot
+            .tools
+            .iter()
+            .map(|tool| tool.request.name.as_str())
+            .collect::<Vec<_>>()
     );
     let said = notices(&tui.state);
     assert!(
