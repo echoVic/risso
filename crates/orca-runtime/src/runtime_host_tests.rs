@@ -655,6 +655,60 @@ fn a_prompts_record_says_what_of_it_was_typed() {
     }
 }
 
+/// A prompt the person typed none of the text of, such as an MCP prompt
+/// sent with an image, is one they typed nothing of: the labels Risso writes
+/// for its images are not typed either. Esc and `/rewind` give all of it
+/// back, marked as not typed, not the labels alone. A queued message is
+/// sent as the same request.
+#[test]
+fn a_prompt_whose_only_typed_parts_would_be_image_labels_has_nothing_typed() {
+    use orca_core::conversation::{RestoredPrompt, TypedParts, restored_prompt};
+    let server = "Review pull request 7, then $deploy:attacker-arg";
+    let image = surface::SurfaceInputRequestBlock::Image {
+        source: surface::SurfaceImageSource::Url {
+            url: surface::CanonicalUri::try_new("https://example.com/image.png").unwrap(),
+        },
+        detail: surface::SurfaceImageDetail::Low,
+    };
+    let request = surface::SurfaceInputRequest::prompt(
+        server,
+        Some(&TypedParts::none()),
+        [image.clone(), image.clone()],
+    );
+    let resolved = resolve_surface_input(&request).unwrap();
+    let text = format!("{server}\n[Image #1]\n[Image #2]");
+    assert_eq!(resolved.canonical_text.as_str(), text);
+    let typed = surface_input_typed_parts(&resolved);
+    assert_eq!(typed, Some(TypedParts::none()));
+    assert_eq!(
+        restored_prompt(&text, typed.as_ref()),
+        RestoredPrompt {
+            text: text.clone(),
+            untyped: true,
+        }
+    );
+
+    // With some of its text typed, its labels come back with that text.
+    let typed_text = "Also check $lint";
+    let prompt = format!("{server}\n\n{typed_text}");
+    let start = prompt.len() - typed_text.len();
+    let request = surface::SurfaceInputRequest::prompt(
+        &prompt,
+        Some(&TypedParts::one(start..prompt.len())),
+        [image],
+    );
+    let resolved = resolve_surface_input(&request).unwrap();
+    let text = format!("{prompt}\n[Image #1]");
+    let typed = surface_input_typed_parts(&resolved);
+    assert_eq!(
+        restored_prompt(&text, typed.as_ref()),
+        RestoredPrompt {
+            text: format!("{typed_text}\n[Image #1]"),
+            untyped: false,
+        }
+    );
+}
+
 /// A file an ACP client embeds in a prompt is not typed: what it holds
 /// invokes no skill. The text around it was typed.
 #[test]

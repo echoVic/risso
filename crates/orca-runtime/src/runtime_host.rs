@@ -13204,7 +13204,8 @@ enum PromptPiece {
 /// `None` when they typed all of it. Pieces join with a line break, and
 /// empty pieces are left out. `record` is the request's: the byte ranges of
 /// the joined text that were typed, which only the text pieces can be; one
-/// that does not fit the text says nothing was.
+/// that does not fit the text says nothing was. An image's label counts as
+/// typed beside typed text, and not in a prompt none of whose text was.
 fn join_prompt_pieces<'a>(
     pieces: impl IntoIterator<Item = (std::borrow::Cow<'a, str>, PromptPiece)>,
     record: Option<&orca_core::conversation::TypedParts>,
@@ -13230,9 +13231,14 @@ fn join_prompt_pieces<'a>(
     });
     let mut typed = Vec::new();
     let mut whole = true;
+    let mut text_typed = false;
     for (span, kind) in spans {
         match (kind, &record) {
-            (PromptPiece::Image, _) | (PromptPiece::Text, None) => typed.push(span),
+            (PromptPiece::Image, _) => typed.push(span),
+            (PromptPiece::Text, None) => {
+                typed.push(span);
+                text_typed = true;
+            }
             (PromptPiece::Text, Some(record)) => {
                 let before = typed.len();
                 typed.extend(
@@ -13241,10 +13247,16 @@ fn join_prompt_pieces<'a>(
                         .map(|range| range.start.max(span.start)..range.end.min(span.end))
                         .filter(|range| range.start < range.end),
                 );
+                text_typed |= typed.len() > before;
                 whole &= typed[before..] == [span];
             }
             (PromptPiece::Embedded, _) => whole = false,
         }
+    }
+    // A prompt the person typed none of the text of, such as an MCP
+    // prompt with an image, they typed nothing of: the labels are Risso's.
+    if !whole && !text_typed {
+        typed.clear();
     }
     (
         text,
