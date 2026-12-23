@@ -58,10 +58,24 @@ pub(crate) fn written_rule_targets(cwd: &Path, request: &ToolRequest) -> Vec<Str
 /// What a rule is matched against for `request`, a call to a tool that
 /// reads a path of the workspace: the path as the tool resolves it,
 /// relative to the workspace, and as the call wrote it where that differs
-/// (see [`orca_tools::read_rule_targets`]). Empty for any other call, and
-/// for a path that does not resolve; the call's own target is matched then.
+/// (see [`orca_tools::read_rule_targets`]). For `grep`, whose target is its
+/// search pattern, that is the file or folder in its `path`, the workspace
+/// when it names none. Empty for any other call, and for a path that does
+/// not resolve; the call's own target is matched then.
 fn rule_targets(config: &RunConfig, cwd: &Path, request: &ToolRequest) -> Vec<String> {
-    if !is_one_of(
+    let path = if is_one_of(&request.name, &[ToolName::Grep]) {
+        let arguments = request
+            .raw_arguments
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+        Some(
+            arguments
+                .as_ref()
+                .and_then(|arguments| arguments.get("path")?.as_str())
+                .unwrap_or(".")
+                .to_owned(),
+        )
+    } else if is_one_of(
         &request.name,
         &[
             ToolName::ReadFile,
@@ -70,17 +84,19 @@ fn rule_targets(config: &RunConfig, cwd: &Path, request: &ToolRequest) -> Vec<St
             ToolName::Glob,
         ],
     ) {
+        request.target.clone()
+    } else {
         return Vec::new();
-    }
-    // The root the read tools resolve a path from.
-    let root = match config.tools.workspace_read_root.as_deref() {
-        Some(root) => root.to_path_buf(),
-        None => match cwd.canonicalize() {
-            Ok(root) => root,
-            Err(_) => return Vec::new(),
-        },
     };
-    orca_tools::read_rule_targets(&root, request.target.as_deref()).unwrap_or_default()
+    orca_tools::read_rule_targets(&read_root(config, cwd), path.as_deref()).unwrap_or_default()
+}
+
+/// The root the read tools resolve a path from, for a call run in `cwd`.
+fn read_root(config: &RunConfig, cwd: &Path) -> std::path::PathBuf {
+    match config.tools.workspace_read_root.as_deref() {
+        Some(root) => root.to_path_buf(),
+        None => cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf()),
+    }
 }
 
 /// The refusal of a deny rule of `policy` that covers `request`, the call

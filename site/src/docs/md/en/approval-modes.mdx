@@ -431,6 +431,16 @@ A rule for one of these file tools written as an absolute path, such as
 absolute path the tool resolves, so it covers a call that names the file
 relative to the workspace as well.
 
+A rule for `grep` matches its search pattern, and the file or folder its
+`path` names, resolved as a read's path is; a `grep` without a `path` names the
+workspace. A rule matches the path a call names, not every file the call
+reads: a search of a folder reads each file in it, and a shell command can read
+a file it does not name. To keep a file from being read, deny `read_file`,
+`read_document` and `grep` for its path; list it in the workspace's `.ignore`
+file, so that a search of a folder that holds it skips it, as it skips hidden
+files such as `.env`; and keep commands asking, in `suggest` or `plan`, or deny
+`bash`, since a `bash` rule matches only the command line.
+
 Without a `pattern`, a rule normally covers every call of its tool, whatever
 the target: every path, nested or absolute, and every command. For `computer`,
 allow rules still respect the separate window and command-running-app limits

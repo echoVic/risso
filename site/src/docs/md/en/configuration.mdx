@@ -169,11 +169,17 @@ Targets include:
 | --- | --- |
 | `bash` | Command line. |
 | File tools | File path, relative to the workspace: `./notes.txt` and an absolute path into the workspace match as `notes.txt`. For `write_file` and `edit`, only a deny or `prompt` rule matches the file the write reaches; an allow rule matches the path as the call wrote it. A rule written as an absolute path matches the absolute path the tool resolves. |
+| `grep` | Search pattern, and the file or folder in `path`, as for the file tools; the workspace without a `path`. |
 | `computer` | App bundle id, `bundle#window:<id>` for your existing window, or a target ending in `#secure` for password entry. |
 | MCP tools | Canonical tool name, such as `mcp__github__create_issue`; normally omit `pattern`. |
 | `read_mcp_resource` | `server:uri`. |
 | `read_skill` | The `id` argument, usually the skill directory name. |
 | `Workflow` | Script path, otherwise workflow name or draft id. Inline code does not match any pattern rule, including wildcards. |
+
+A rule matches the path a call names, not every file the call reads: a `grep`
+of a folder reads each file in it, and a `bash` command can read a file it does
+not name. To keep a file from being read, see
+[Approval Modes](#approval-modes/permission-rules).
 
 Outside `full-auto`, app, wildcard and whole-tool allow rules do not cover
 your existing windows. Only an exact `bundle#window:<id>` allow covers that

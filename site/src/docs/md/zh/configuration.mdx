@@ -135,11 +135,15 @@ max_checkpoints = 100     # 每个会话保留的检查点数（最小 1）
 | --- | --- |
 | `bash` | 命令行。 |
 | 文件工具 | 文件路径，相对于工作区：`./notes.txt` 和指向工作区内的绝对路径都按 `notes.txt` 匹配。对 `write_file` 和 `edit`，只有 deny 或 `prompt` 规则会匹配写入实际到达的文件；allow 规则匹配调用里写的路径。写成绝对路径的规则匹配工具解析出的绝对路径。 |
+| `grep` | 搜索模式，以及 `path` 中的文件或文件夹（与文件工具相同）；不写 `path` 时为整个工作区。 |
 | `computer` | 应用 bundle id；你的已有窗口为 `bundle#window:<id>`；密码输入的目标以 `#secure` 结尾。 |
 | MCP 工具 | 规范工具名，如 `mcp__github__create_issue`；通常不写 `pattern`。 |
 | `read_mcp_resource` | `server:uri`。 |
 | `read_skill` | `id` 参数，通常是 skill 的目录名。 |
 | `Workflow` | 优先用脚本路径，否则用工作流名称或草稿 id。内联代码不匹配任何带 pattern 的规则，包括通配符。 |
+
+规则匹配调用写明的路径，而不是调用读到的每个文件：对文件夹的 `grep` 会读其中每个文件，
+`bash` 命令也可以读它没写出的文件。怎样让一个文件不被读取，见[审批模式](#approval-modes/权限规则)。
 
 在 `full-auto` 之外，应用、通配符和整个工具的 allow 规则都不覆盖你的已有窗口，只有精确的
 `bundle#window:<id>` allow 才覆盖这个窗口，且不预先批准其中的密码输入。

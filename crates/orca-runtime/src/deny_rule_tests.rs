@@ -597,3 +597,72 @@ fn a_rule_written_as_an_absolute_path_holds_inside_the_workspace() {
     );
     assert!(result_of(last, "notes").contains("plain notes"));
 }
+
+/// A rule for `grep` matches the file or folder the search names in
+/// `path`, resolved as a read's path is, as well as the search pattern: a
+/// search of a file a rule denies does not run, from the model or from a
+/// script, and nothing of the file reaches the model. A search no rule
+/// names still runs. A search of the whole workspace is not one the rule
+/// names; what keeps the file out of it is an ignore file, as the docs say.
+#[test]
+fn a_deny_rule_for_grep_holds_for_the_path_it_searches() {
+    use serde_json::json;
+    let (dir, _home, mut config) = a_workspace_with_a_secret(
+        ApprovalMode::Suggest,
+        vec![PermissionRule::new("grep", "secret*", Decision::Deny)],
+    );
+    config.tools.script.enabled = true;
+    std::fs::write(dir.path().join(".ignore"), "secret.txt\n").unwrap();
+    let script = r#"try {
+        return await tools.grep({ pattern: "launch", path: "./secret.txt" });
+    } catch (error) {
+        return "refused: " + (error.message || error);
+    }"#;
+    let calls = [
+        ("grep", json!({"pattern": "launch", "path": "secret.txt"})),
+        ("grep", json!({"pattern": "launch", "path": "./secret.txt"})),
+    ];
+    let mut replies = replies_calling_each(&calls);
+    replies.insert(
+        calls.len(),
+        reply_calling(&[
+            ("script", "run_script", json!({ "script": script })),
+            (
+                "notes",
+                "grep",
+                json!({"pattern": "plain", "path": "notes.txt"}),
+            ),
+            ("everywhere", "grep", json!({"pattern": "launch|plain"})),
+        ]),
+    );
+    let provider = serve_scripted_provider(&mut config, replies);
+    let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+    for (tool, arguments) in &calls {
+        assert_eq!(
+            run(&config, &mut session),
+            RunStatus::ApprovalRequired,
+            "{tool} {arguments}"
+        );
+    }
+    assert_eq!(run(&config, &mut session), RunStatus::Success);
+    let requests = provider.join().unwrap();
+
+    the_secret_never_reached_the_model(&requests);
+    let last = requests.last().unwrap();
+    for (index, (tool, arguments)) in calls.iter().enumerate() {
+        let result = result_of(last, &format!("write-{index}"));
+        assert!(
+            result.contains("permission deny rule matches grep secret.txt"),
+            "{tool} {arguments}: {result}"
+        );
+    }
+    let script = result_of(last, "script");
+    assert!(
+        script.contains("refused: permission deny rule matches grep secret.txt"),
+        "{script}"
+    );
+    assert!(result_of(last, "notes").contains("plain notes"));
+    let everywhere = result_of(last, "everywhere");
+    assert!(everywhere.contains("plain notes"), "{everywhere}");
+}
