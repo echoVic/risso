@@ -44,7 +44,7 @@ impl Step {
             6 | 7 => Self::Compact,
             8 | 9 => Self::Rewind(k),
             10 | 11 => Self::Esc,
-            _ if k % 2 == 0 => Self::Fork,
+            _ if k.is_multiple_of(2) => Self::Fork,
             _ => Self::Reopen,
         }
     }
