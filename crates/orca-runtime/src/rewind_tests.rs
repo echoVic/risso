@@ -2002,6 +2002,104 @@ fn esc_and_rewind_work_in_a_fork_at_once() {
     assert_eq!(loaded_texts(&fixture).len(), 6);
 }
 
+/// The turn the saved conversation at `path` saved the message `text` in.
+fn saved_turn_of(path: &Path, text: &str) -> TurnId {
+    std::fs::read_to_string(path)
+        .expect("the saved conversation")
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|record| {
+            record["type"] == "conversation.message" && record["message"]["content"] == text
+        })
+        .and_then(|record| serde_json::from_value(record["turn_id"].clone()).ok())
+        .unwrap_or_else(|| panic!("no turn saved for {text:?}"))
+}
+
+/// In a fork, the rule a rewind leaves numbers the message as `/rewind`
+/// lists it, and Esc and `/rewind` name the turns of the copied messages
+/// they remove, as the fork saved them, so that their rows go too.
+#[test]
+fn a_rewind_in_a_fork_names_the_turns_of_the_copied_messages_it_removes() {
+    let mut fixture = Fixture::new();
+    for turn in 1..=2 {
+        fixture.append_turn(&format!("prompt {turn}"), &format!("reply {turn}"));
+    }
+    let (mut fork, _) = forked_session(&fixture);
+    let fork_id = fork.session_id().expect("a saved fork").to_string();
+    let fork_path = fork.writer_path().expect("a saved fork").to_path_buf();
+    let writer = fork.writer_mut().expect("a saved fork");
+    for turn in 3..=4 {
+        writer.enter_turn(TurnId::new());
+        for message in [
+            Message::user(format!("prompt {turn}")),
+            Message::Assistant {
+                cut_short: None,
+                content: Some(format!("reply {turn}")),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                pinned: false,
+            },
+        ] {
+            writer.append_message(&message).expect("saved");
+        }
+    }
+    drop(fork);
+    let transcript = load_session(&fork_id).expect("the fork");
+    let mut config = orca_core::config::RunConfig::default();
+    config.cwd = Some(fixture.cwd().to_path_buf());
+    config.history_mode = orca_core::config::HistoryMode::Resume(fork_id.clone());
+    let mut fork = InteractiveSession::new_with_preloaded(&config, "rewind fork", Some(transcript))
+        .expect("the fork resumed");
+
+    let listed = read_effective_user_messages(&fork_path).expect("listed messages");
+    assert_eq!(
+        listed
+            .iter()
+            .map(|message| message.prompt.as_str())
+            .collect::<Vec<_>>(),
+        ["prompt 1", "prompt 2", "prompt 3", "prompt 4"]
+    );
+    for message in &listed {
+        let outcome = fork
+            .rewind_to_checkpoint(&config, &message.message_id, RewindMode::Conversation, true)
+            .expect("a dry run");
+        assert_eq!(
+            outcome.user_ordinal, message.ordinal,
+            "the rule numbers {:?} as /rewind lists it",
+            message.prompt
+        );
+    }
+
+    assert_eq!(
+        fork.backtrack_last_user(&config).expect("Esc").as_deref(),
+        Some("prompt 4")
+    );
+    let rewound = crate::thread_store::read_rewound_turns(&fork_path).expect("rewound turns");
+    assert_eq!(
+        rewound.removed,
+        [saved_turn_of(&fork_path, "prompt 4")].into()
+    );
+
+    let outcome = fork
+        .rewind_to_checkpoint(
+            &config,
+            &listed[1].message_id,
+            RewindMode::Conversation,
+            false,
+        )
+        .expect("rewind to the second message, which the fork copied");
+    assert_eq!(outcome.user_ordinal, 1, "the rule says #2");
+    let rewound = crate::thread_store::read_rewound_turns(&fork_path).expect("rewound turns");
+    assert_eq!(
+        rewound.removed,
+        ["prompt 2", "prompt 3", "prompt 4"]
+            .map(|text| saved_turn_of(&fork_path, text))
+            .into(),
+        "the copied second message's turn goes, the first one's stays"
+    );
+    assert!(rewound.cut_inside.is_empty(), "{rewound:?}");
+}
+
 /// The turns a reopened conversation shows for the saved conversation
 /// `session_id`: each turn's item types, in order.
 fn shown_turns(session_id: &str) -> Vec<Vec<String>> {
