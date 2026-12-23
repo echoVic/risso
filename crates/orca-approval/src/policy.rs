@@ -218,6 +218,32 @@ impl ApprovalPolicy {
     }
 }
 
+/// What of the policy refused a call without anybody being asked.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PolicyRefusal {
+    /// A deny rule.
+    Rule,
+    /// The approval mode, whatever the rules say.
+    Mode(ApprovalMode),
+}
+
+impl PolicyRefusal {
+    /// Reads it from `reason`, the one [`ApprovalPolicy`] gave with its
+    /// decision. `None` for any other text, such as that of a call a person
+    /// said no to.
+    pub fn of_reason(reason: &str) -> Option<Self> {
+        if reason.starts_with(&format!(
+            "permission {} rule matches ",
+            Decision::Deny.as_str()
+        )) {
+            return Some(Self::Rule);
+        }
+        let (mode, _) = reason.split_once(" denies ")?;
+        // Only plan refuses by itself; the other modes ask.
+        (mode == ApprovalMode::Plan.as_str()).then_some(Self::Mode(ApprovalMode::Plan))
+    }
+}
+
 /// Why a rule decided a call: `permission deny rule matches read_file
 /// secret.txt`.
 fn rule_reason(decision: Decision, tool: &str, target: Option<&str>) -> String {
@@ -240,6 +266,36 @@ mod tests {
             tool: None,
             target: None,
             preview: None,
+        }
+    }
+
+    /// What refused a call is read back from the reason given with it.
+    #[test]
+    fn a_refusal_says_whether_a_rule_or_the_mode_made_it() {
+        let denied = |policy: ApprovalPolicy| {
+            let resolution =
+                policy.resolve_for_tool(&make_request(ActionKind::Shell), "bash", Some("ls"));
+            assert_eq!(resolution.decision, ApprovalDecision::Deny);
+            PolicyRefusal::of_reason(&resolution.reason)
+        };
+        assert_eq!(
+            denied(
+                ApprovalPolicy::new(ApprovalMode::FullAuto)
+                    .with_rules(vec![PermissionRule::whole_tool("bash", Decision::Deny)])
+            ),
+            Some(PolicyRefusal::Rule)
+        );
+        assert_eq!(
+            denied(ApprovalPolicy::new(ApprovalMode::Plan)),
+            Some(PolicyRefusal::Mode(ApprovalMode::Plan))
+        );
+        for reason in [
+            "user denied",
+            "permission request denied",
+            "suggest requires confirmation for shell",
+            "the server denies access",
+        ] {
+            assert_eq!(PolicyRefusal::of_reason(reason), None, "{reason}");
         }
     }
 

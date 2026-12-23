@@ -5936,6 +5936,106 @@ mod tests {
         }
     }
 
+    /// The last lines of a turn of `prompt` that a refusal of `config`'s own
+    /// ended, nobody asked: as the live conversation shows them, and as it
+    /// is rebuilt from the snapshot.
+    fn closing_lines_of_a_refused_turn(
+        prompt: &str,
+        set: impl FnOnce(&mut RunConfig),
+    ) -> [Vec<crate::transcript_state::ChatMessage>; 2] {
+        let _guard = crate::test_support::lock_process_env();
+        let home = tempfile::tempdir().unwrap();
+        let previous = std::env::var_os("ORCA_HOME");
+        unsafe { std::env::set_var("ORCA_HOME", home.path()) };
+        let mut config = crate::test_support::test_run_config();
+        config.cwd = Some(home.path().to_path_buf());
+        config.history_mode = HistoryMode::Record;
+        set(&mut config);
+        let host = RuntimeHost::start().expect("runtime host");
+        let thread = host
+            .start_thread(config.clone(), "refused call")
+            .expect("runtime thread");
+        let (event_tx, event_rx) = mpsc::unbounded();
+        let outcome = run_through_dispatch(
+            &thread,
+            HostedTurnRequest::new(prompt),
+            config,
+            &TuiSurfaceTaskControl::isolated_for_test(),
+            &event_tx,
+        )
+        .expect("the turn ends");
+        assert!(matches!(
+            outcome,
+            TuiHostedOperationOutcome::Turn { status } if status == "failed"
+        ));
+        let mut live = crate::test_support::test_state();
+        live.enter_running();
+        for event in event_rx.try_iter() {
+            assert!(!matches!(event, TuiEvent::ApprovalNeeded { .. }));
+            live.update(event);
+        }
+        let snapshot = crate::surface_actions::TuiSurfaceActions::new(thread.typed_surface())
+            .read_snapshot()
+            .expect("snapshot after the refusal");
+        let (_, rebuilt) = crate::hosted_session::hosted_projection_batch_from_snapshot(
+            &thread,
+            &snapshot,
+            crate::hosted_session::HistoryTarget::Conversation,
+        );
+        thread.shutdown().expect("thread shutdown");
+        host.shutdown().expect("host shutdown");
+        match previous {
+            Some(previous) => unsafe { std::env::set_var("ORCA_HOME", previous) },
+            None => unsafe { std::env::remove_var("ORCA_HOME") },
+        }
+        [live.transcript.messages, rebuilt.messages]
+    }
+
+    /// A call a deny rule or the mode refused ends the turn with what a
+    /// person can do about it. Nobody was to be asked, so it does not read
+    /// "Approval could not be requested".
+    #[test]
+    fn a_turn_a_rule_or_the_mode_stopped_says_so() {
+        use crate::transcript_state::ChatMessage;
+        let by_rule = closing_lines_of_a_refused_turn("bash pwd", |config| {
+            config.permission_rules.rules = vec![
+                orca_core::approval_rules::PermissionRule::whole_tool(
+                    "bash",
+                    orca_core::approval_types::Decision::Deny,
+                ),
+            ];
+        });
+        let by_mode = closing_lines_of_a_refused_turn("bash pwd", |config| {
+            config.approval_mode = orca_core::approval_types::ApprovalMode::Plan;
+        });
+        for (shown, notice) in [
+            (
+                by_rule,
+                "Stopped: a deny rule refused a call. Change the rule in the config, or tell Risso what to do instead.",
+            ),
+            (
+                by_mode,
+                "Stopped: plan mode refused a call. Change the mode with Shift+Tab, or tell Risso what to do instead.",
+            ),
+        ] {
+            for messages in shown {
+                assert!(
+                    matches!(
+                        messages.last(),
+                        Some(ChatMessage::System { text, .. }) if text == notice
+                    ),
+                    "{messages:?}"
+                );
+                assert!(
+                    !messages
+                        .iter()
+                        .any(|message| matches!(message, ChatMessage::Diagnostic(_))),
+                    "{messages:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn typed_ordinary_turn_routes_permission_through_runtime_surface() {
         let _guard = crate::test_support::lock_process_env();

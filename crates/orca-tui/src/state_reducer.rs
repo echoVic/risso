@@ -1530,7 +1530,12 @@ impl AppState {
                     });
                     return;
                 }
-                self.push_message(ChatMessage::Diagnostic(diagnostic));
+                // Whatever its form, it explains the end of the turn, so the
+                // turn's failed status after it adds nothing.
+                self.turn_diagnostic_seen = true;
+                let line =
+                    crate::approval_actions::closing_line(diagnostic, &self.transcript.messages);
+                self.push_message(line);
             }
             // The renderer exits on it before it gets here.
             TuiEvent::BackendExited(reason) => {

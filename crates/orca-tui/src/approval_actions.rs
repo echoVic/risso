@@ -14,6 +14,47 @@ use crate::types::{AppState, AppStatus, ApprovalOption};
 /// runtime's "approval required" diagnostic.
 pub(crate) const DENIED_APPROVAL_NOTICE: &str = "Denied. Tell Risso what to do instead.";
 
+/// The line that ends the last turn of `rows`: `ending`, or, when a deny rule
+/// or the mode refused the call that stopped the turn, what refused it and
+/// what the person can do. The runtime ends such a turn as one whose
+/// approval nobody could be asked for, but nobody was to be asked.
+pub(crate) fn closing_line(
+    ending: crate::diagnostics::TuiDiagnostic,
+    rows: &[crate::transcript_state::ChatMessage],
+) -> crate::transcript_state::ChatMessage {
+    use crate::transcript_state::ChatMessage;
+    use orca_approval::PolicyRefusal;
+    let refusal = (ending.code() == "permission.approval_unavailable")
+        .then(|| {
+            rows.iter()
+                .rev()
+                .take_while(|row| !matches!(row, ChatMessage::User(_)))
+                .find_map(|row| match row {
+                    ChatMessage::ToolCall { status, output, .. } if status == "denied" => {
+                        Some(output.as_deref().and_then(PolicyRefusal::of_reason))
+                    }
+                    _ => None,
+                })
+        })
+        .flatten()
+        .flatten();
+    let text = match refusal {
+        Some(PolicyRefusal::Rule) => {
+            "Stopped: a deny rule refused a call. Change the rule in the config, or tell Risso what to do instead."
+                .to_string()
+        }
+        Some(PolicyRefusal::Mode(mode)) => format!(
+            "Stopped: {} mode refused a call. Change the mode with Shift+Tab, or tell Risso what to do instead.",
+            mode.as_str()
+        ),
+        None => return ChatMessage::Diagnostic(ending),
+    };
+    ChatMessage::System {
+        text,
+        expanded: false,
+    }
+}
+
 /// Resolve the approval dialog by the chosen option. The "always allow"
 /// options record a session allowlist entry so later matching approvals are
 /// auto-granted by the app event loop; the "(saved)" options additionally

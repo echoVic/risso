@@ -413,8 +413,10 @@ read-only MCP call a deny rule covers does not run, whether the model makes it
 alone, in a batch of reads, from a `run_script` script, in a subagent or a
 workflow agent, under `risso exec`, or in a turn that goes on from the
 background. Risso denies it as it denies a `bash` call a rule denies: the model
-reads which rule matched, and the turn ends. So is a `request_permissions`
-call a deny rule names, also in `full-auto`, which otherwise grants it. A
+reads which rule matched, and the turn ends. In the terminal UI its last line
+says that a deny rule, or plan mode, refused a call, and what you can do. A
+`request_permissions` call a deny rule names is denied the same way, also in
+`full-auto`, which otherwise grants it. A
 `prompt` rule does not make a read ask, and no mode asks before a read. The
 path a rule for `read_file`, `read_document`, `list_files` or `glob` matches is
 the one the tool reads, relative to the workspace, and the path as the call
@@ -460,7 +462,10 @@ a file it does not name. To keep a file from being read, deny `read_file`,
 `read_document` and `grep` for its path; list it in the workspace's `.ignore`
 file, so that a search of a folder that holds it skips it, as it skips hidden
 files such as `.env`; and keep commands asking, in `suggest` or `plan`, or deny
-`bash`, since a `bash` rule matches only the command line.
+`bash`, since a `bash` rule matches only the command line. A file you name
+yourself with `@`, such as `@secret.txt`, is attached to your message also when
+a rule denies `read_file` for it: the rules are for the model's calls, and you
+chose that file.
 
 Without a `pattern`, a rule normally covers every call of its tool, whatever
 the target: every path, nested or absolute, and every command. For `computer`,
