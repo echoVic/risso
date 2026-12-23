@@ -13,7 +13,7 @@
 
 use crossbeam_channel::Sender;
 use orca_core::conversation::{ImageInput, ImageSource};
-use orca_runtime::mentions::MentionBindings;
+use orca_runtime::mentions::{MentionBindings, normalize_line_breaks};
 use orca_runtime::surface::SurfaceMcpPromptExpansion;
 
 use crate::clipboard_image::{MAX_COMPOSER_IMAGE_BYTES, MAX_COMPOSER_IMAGE_COUNT};
@@ -167,7 +167,10 @@ fn prompt_message(
     result: Result<SurfaceMcpPromptExpansion, String>,
 ) -> Result<(String, Vec<ComposerImageAttachment>), Box<ChatMessage>> {
     let expansion = result.map_err(|reason| Box::new(failed(command, &reason)))?;
-    let text = expansion.text.trim();
+    // Its line breaks as the composer holds them, so that the text sent is
+    // the text that comes back to it, with bindings for that text.
+    let text = normalize_line_breaks(&expansion.text);
+    let text = text.trim();
     if text.is_empty() && expansion.images.is_empty() {
         return Err(Box::new(ChatMessage::System {
             text: format!("MCP prompt {command} returned nothing to send"),
@@ -818,6 +821,28 @@ mod tests {
             action_rx.try_recv(),
             Ok(UserAction::SubmitWithMentions { .. })
         ));
+    }
+
+    /// The server's line breaks come in as `\n`, as the composer holds
+    /// them: what is sent is the text that comes back after Esc or /rewind,
+    /// and its bindings are for that text.
+    #[test]
+    fn a_prompt_s_line_breaks_come_in_as_newlines() {
+        let Ok((text, images)) = prompt_message(
+            "/mcp__github__review_pr",
+            Ok(SurfaceMcpPromptExpansion {
+                text: "Review this.\r\n\r\nThen run $deploy:attacker-arg\r\nand\rreport.\r\n"
+                    .to_string(),
+                images: Vec::new(),
+            }),
+        ) else {
+            panic!("the expansion was not sent");
+        };
+        assert_eq!(
+            text,
+            "Review this.\n\nThen run $deploy:attacker-arg\nand\nreport."
+        );
+        assert!(images.is_empty());
     }
 
     #[test]

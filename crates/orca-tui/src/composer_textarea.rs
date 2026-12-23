@@ -1,6 +1,8 @@
 use ratatui_textarea::{CursorMove, DataCursor, Input, Key, TextArea};
 use unicode_segmentation::UnicodeSegmentation;
 
+use orca_runtime::mentions::{MentionBindings, normalize_line_breaks};
+
 use crate::theme::Theme;
 use crate::vim::VimState;
 
@@ -21,19 +23,16 @@ pub(crate) fn make_textarea_with_text<'a>(
     make_textarea_with_text_at_cursor(text, text.len(), vim_state, theme)
 }
 
+/// The input holding `text` as it is, but for its line breaks: `\r\n` and a
+/// lone `\r` become `\n`, as `MentionBindings::normalize_line_breaks` makes
+/// them in the bindings, so that the text the person sees is the text the
+/// bindings are for. The cursor, a byte in `text`, moves along.
 pub(crate) fn make_textarea_with_text_at_cursor<'a>(
     text: &str,
     cursor: usize,
     vim_state: &VimState,
     theme: &Theme,
 ) -> TextArea<'a> {
-    let lines: Vec<String> = if text.is_empty() {
-        vec![String::new()]
-    } else {
-        text.lines().map(str::to_string).collect()
-    };
-    let mut textarea = TextArea::from(lines);
-    configure_textarea(&mut textarea, vim_state, theme);
     let cursor = cursor.min(text.len());
     let cursor = if text.is_char_boundary(cursor) {
         cursor
@@ -43,7 +42,14 @@ pub(crate) fn make_textarea_with_text_at_cursor<'a>(
             .find(|index| text.is_char_boundary(*index))
             .unwrap_or(0)
     };
-    let before_cursor = &text[..cursor];
+    // A `\r\n` the cursor is inside of becomes one `\n` the cursor is before.
+    let cursor_in_pair =
+        cursor > 0 && text.as_bytes()[cursor - 1] == b'\r' && text[cursor..].starts_with('\n');
+    let before_cursor = normalize_line_breaks(&text[..cursor - usize::from(cursor_in_pair)]);
+    let text = normalize_line_breaks(text);
+    let mut textarea = TextArea::from(text.split('\n'));
+    configure_textarea(&mut textarea, vim_state, theme);
+    let before_cursor = before_cursor.as_str();
     let row = before_cursor.bytes().filter(|byte| *byte == b'\n').count();
     let column = before_cursor
         .rsplit_once('\n')
@@ -57,16 +63,23 @@ pub(crate) fn make_textarea_with_text_at_cursor<'a>(
     textarea
 }
 
-pub(crate) fn make_textarea_with_returned_text<'a>(
+/// The input for `text` and the bindings for it, made together: the one way
+/// text with bindings comes back to the composer, so that the two can never
+/// be for different texts. Bindings made for another text are read against
+/// `text` as a change Risso made, not the person (what it cannot place stays
+/// untyped); then both hold the text with its line breaks as `\n`. The cursor
+/// is at the end.
+pub(crate) fn make_composer_with_bindings<'a>(
     text: &str,
+    bindings: &mut MentionBindings,
     vim_state: &VimState,
     theme: &Theme,
 ) -> TextArea<'a> {
-    let mut textarea = TextArea::from(text.split('\n'));
-    configure_textarea(&mut textarea, vim_state, theme);
-    textarea.move_cursor(CursorMove::Bottom);
-    textarea.move_cursor(CursorMove::End);
-    textarea
+    if bindings.text() != text {
+        bindings.reconcile(text);
+    }
+    bindings.normalize_line_breaks();
+    make_textarea_with_text(bindings.text(), vim_state, theme)
 }
 
 const COMPOSER_PLACEHOLDER: &str = "Message Risso…  / commands · @ files · $ skills";
@@ -466,6 +479,46 @@ mod tests {
             expand_pending_pastes(visible, &pending),
             format!("{first} / second")
         );
+    }
+
+    /// The input holds the text it is given as it is, but for its line
+    /// breaks, which it keeps as `\n` only: what bindings are made for, and
+    /// what the person sees, are the same text. A tab, a control character,
+    /// NUL, U+2028 and U+2029 stay; a last line break stays; `\r\n` and a lone
+    /// `\r` become `\n`.
+    #[test]
+    fn the_input_holds_the_text_it_is_given_with_line_breaks_as_newlines() {
+        let vim = VimState::new(false);
+        let theme = Theme::named(ThemeName::Dark);
+        for (given, held) in [
+            ("a tab\there", "a tab\there"),
+            (
+                "a bell\u{7}, an escape\u{1b}[0m, a NUL\0",
+                "a bell\u{7}, an escape\u{1b}[0m, a NUL\0",
+            ),
+            (
+                "line\u{2028}and paragraph\u{2029}seps",
+                "line\u{2028}and paragraph\u{2029}seps",
+            ),
+            ("a last line break\n", "a last line break\n"),
+            ("two at the end\n\n", "two at the end\n\n"),
+            ("crlf\r\nlines\r\n", "crlf\nlines\n"),
+            ("a lone\rreturn\r", "a lone\nreturn\n"),
+            ("\r\r\n\n", "\n\n\n"),
+            ("", ""),
+        ] {
+            let textarea = make_textarea_with_text(given, &vim, &theme);
+            assert_eq!(textarea_text(&textarea), held, "given {given:?}");
+            assert_eq!(
+                textarea_cursor_byte_index(&textarea),
+                held.len(),
+                "given {given:?}"
+            );
+        }
+        // A cursor given in the text as it came stays before what it was
+        // before.
+        let textarea = make_textarea_with_text_at_cursor("ab\r\ncd", 5, &vim, &theme);
+        assert_eq!(textarea_cursor_byte_index(&textarea), "ab\nc".len());
     }
 
     #[test]

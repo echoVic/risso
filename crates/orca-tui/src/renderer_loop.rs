@@ -205,6 +205,8 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                         }
                     };
                     let before = offset.map(|_| input_placement(state));
+                    let text_before =
+                        offset.map(|_| crate::composer_textarea::textarea_text(textarea));
                     let exit = RendererIterationEventRouter::new(
                         runtime,
                         state,
@@ -222,13 +224,22 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                     .route(event, Instant::now(), || clear_terminal(terminal))?;
                     // Each input event's edit is its own: what the person did
                     // not type moves with it as it would one key at a time,
-                    // not with all of a batch's edits read as one, and it is
-                    // where the cursor is.
-                    if offset.is_some() {
-                        state.mention_bindings.reconcile_at(
-                            &crate::composer_textarea::textarea_text(textarea),
-                            crate::composer_textarea::textarea_cursor_byte_index(textarea),
-                        );
+                    // not with all of a batch's edits read as one. It is the
+                    // person's edit, read where the cursor is, when the
+                    // bindings were for the text the event found; any other
+                    // change, such as text Risso put in without bindings for
+                    // it, is not read at the cursor, and what it puts inside
+                    // untyped text stays untyped.
+                    if let Some(text_before) = text_before {
+                        let text = crate::composer_textarea::textarea_text(textarea);
+                        if state.mention_bindings.text() == text_before {
+                            state.mention_bindings.reconcile_at(
+                                &text,
+                                crate::composer_textarea::textarea_cursor_byte_index(textarea),
+                            );
+                        } else {
+                            state.mention_bindings.reconcile(&text);
+                        }
                     }
                     if let Some(offset) = offset
                         && (resize
@@ -992,6 +1003,51 @@ mod tests {
                 .map(|range| &text[range])
                 .collect::<Vec<_>>(),
             [kept]
+        );
+    }
+
+    /// A change in the input that no key of the person's made, such as text
+    /// Risso put in without bindings for it, is not read at the cursor: what
+    /// it puts inside untyped text stays untyped, wherever the cursor is
+    /// when the next key comes.
+    #[test]
+    fn a_change_no_key_made_is_not_read_at_the_cursor() {
+        use crate::composer_textarea::textarea_text;
+        use orca_runtime::mentions::MentionBindings;
+
+        let server = "Review it, then $deploy:prod";
+        let changed = "Review it, then $lint $deploy:prod";
+        let mut fixture = Fixture::new();
+        fixture.textarea.insert_str(changed);
+        fixture.state.mention_bindings = MentionBindings::untyped(server);
+        fixture
+            .textarea
+            .move_cursor(ratatui_textarea::CursorMove::Jump(
+                0,
+                "Review it, then $lint ".len() as u16,
+            ));
+        fixture.queue_key(KeyCode::Left, KeyModifiers::NONE);
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        fixture.queue_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let mut terminal = terminal();
+
+        assert_eq!(
+            fixture
+                .run(&mut terminal, |_| Ok(()), |_| {}, |_, _, _| {})
+                .unwrap(),
+            130
+        );
+
+        let text = textarea_text(&fixture.textarea);
+        assert_eq!(text, changed);
+        assert_eq!(
+            fixture
+                .state
+                .mention_bindings
+                .untyped_ranges()
+                .map(|range| &text[range])
+                .collect::<Vec<_>>(),
+            [changed]
         );
     }
 
