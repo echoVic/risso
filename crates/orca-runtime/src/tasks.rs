@@ -7271,6 +7271,11 @@ impl PersistedTaskRecord {
                 changed = true;
             }
         }
+        // Written back where v0.6.5, which reads a frozen definition
+        // strictly, reads it.
+        if let Some(intent) = record.subagent_launch_intent.as_mut() {
+            changed |= intent.request.move_frozen_effort_beside();
+        }
         (record, changed)
     }
 }

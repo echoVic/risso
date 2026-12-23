@@ -93,8 +93,12 @@ pub struct EffectiveAgentDefinition {
     pub system_prompt: String,
     pub allowed_tools: Vec<String>,
     pub model: Option<String>,
-    /// Absent when the agent sets none, so older frozen snapshots keep their bytes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The effort the agent's file sets. Never written: v0.6.5 reads a
+    /// frozen definition with `deny_unknown_fields`, so a frozen effort is
+    /// saved beside the definition (the launch request's and the
+    /// continuation's `reasoning_effort`). Read for a definition a build
+    /// that saved it here wrote.
+    #[serde(default, skip_serializing)]
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
@@ -792,8 +796,6 @@ mod tests {
 
     #[test]
     fn a_frozen_definition_without_effort_keeps_its_old_shape() {
-        use crate::config::ReasoningEffort;
-
         // Frozen definitions are hashed into continuation records, so an agent
         // that sets no effort must serialize exactly as it did before.
         let old = serde_json::json!({
@@ -806,16 +808,49 @@ mod tests {
         let definition: EffectiveAgentDefinition = serde_json::from_value(old.clone()).unwrap();
         assert_eq!(definition.reasoning_effort, None);
         assert_eq!(serde_json::to_value(&definition).unwrap(), old);
+    }
 
-        let with_effort = EffectiveAgentDefinition {
+    /// v0.6.5 reads a frozen definition with `deny_unknown_fields`, so the
+    /// effort an agent's file sets is never written into one; a definition
+    /// a build of this branch wrote with it still reads here.
+    #[test]
+    fn a_definition_reads_an_effort_but_never_writes_one() {
+        use crate::config::ReasoningEffort;
+
+        #[derive(Debug, Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[allow(dead_code)]
+        struct EarlierDefinition {
+            name: String,
+            description: String,
+            system_prompt: String,
+            allowed_tools: Vec<String>,
+            model: Option<String>,
+        }
+
+        let definition = EffectiveAgentDefinition {
+            name: "audit".into(),
+            description: "Review source".into(),
+            system_prompt: "Inspect code.".into(),
+            allowed_tools: vec!["read_file".into()],
+            model: None,
             reasoning_effort: Some(ReasoningEffort::High),
-            ..definition
         };
-        let value = serde_json::to_value(&with_effort).unwrap();
-        assert_eq!(value["reasoning_effort"], "high");
+        let value = serde_json::to_value(&definition).unwrap();
+        assert!(value.get("reasoning_effort").is_none(), "{value}");
+        serde_json::from_value::<EarlierDefinition>(value).expect("v0.6.5 reads it");
+
+        let written_by_this_branch = serde_json::json!({
+            "name": "audit",
+            "description": "Review source",
+            "system_prompt": "Inspect code.",
+            "allowed_tools": ["read_file"],
+            "model": null,
+            "reasoning_effort": "high"
+        });
         assert_eq!(
-            serde_json::from_value::<EffectiveAgentDefinition>(value).unwrap(),
-            with_effort
+            serde_json::from_value::<EffectiveAgentDefinition>(written_by_this_branch).unwrap(),
+            definition
         );
     }
 

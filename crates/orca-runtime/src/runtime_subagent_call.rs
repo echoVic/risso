@@ -1993,12 +1993,24 @@ fn run_subagent_worker(
         .unwrap_or(requested_isolation);
     let mut child_config = config.clone();
     delegation.apply_to(&mut child_config, model.clone());
+    // A custom agent's effort is frozen with it, beside its definition: a
+    // resume takes the continuation's, a launch the one `freeze_agent_request`
+    // chose.
+    let frozen_effort = match source.as_ref() {
+        Some(source) => source.compatibility.reasoning_effort,
+        None => frozen_agent.as_ref().and(reasoning_effort),
+    };
     let frozen_agent = match source.as_ref() {
         Some(source) => crate::subagent::restore_frozen_agent(&config, source),
         None => Ok(frozen_agent),
     };
     let frozen_agent = match frozen_agent.and_then(|frozen| {
-        crate::subagent::apply_frozen_agent(&mut child_config, &subagent_type, frozen.as_ref())?;
+        crate::subagent::apply_frozen_agent(
+            &mut child_config,
+            &subagent_type,
+            frozen.as_ref(),
+            frozen_effort,
+        )?;
         Ok(frozen)
     }) {
         Ok(frozen) => frozen,
@@ -2070,6 +2082,7 @@ fn run_subagent_worker(
     let compatibility = ContinuationCompatibility {
         subagent_type: serialized_subagent_type(&subagent_type)
             .unwrap_or_else(|| "general".to_string()),
+        reasoning_effort: frozen_agent.as_ref().and(frozen_effort),
         frozen_agent,
         model: compatibility_model,
         isolation,
@@ -4077,6 +4090,7 @@ mod tests {
                 compatibility: ContinuationCompatibility {
                     subagent_type: "general".to_string(),
                     frozen_agent: None,
+                    reasoning_effort: None,
                     model: None,
                     isolation: SubagentIsolation::None,
                     effective_cwd: std::env::temp_dir().display().to_string(),
@@ -4132,6 +4146,7 @@ mod tests {
                 compatibility: ContinuationCompatibility {
                     subagent_type: "general".to_string(),
                     frozen_agent: None,
+                    reasoning_effort: None,
                     model: Some(orca_core::model::LEGACY_FLASH_MODEL.to_string()),
                     isolation: SubagentIsolation::None,
                     effective_cwd: std::env::temp_dir().display().to_string(),

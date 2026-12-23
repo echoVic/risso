@@ -11195,6 +11195,14 @@ fn write_conversations_for_an_earlier_version() {
             Box::new(earlier::allowed_changed_tool),
         ),
         ("esc".into(), Box::new(earlier::esc)),
+        (
+            "custom-agent-effort".into(),
+            Box::new(earlier::custom_agent_effort),
+        ),
+        (
+            "builtin-agent-effort".into(),
+            Box::new(earlier::builtin_agent_effort),
+        ),
     ];
     for mode in orca_core::rewind::RewindMode::ALL {
         cases.push((
@@ -11628,6 +11636,48 @@ mod earlier {
             "the second turn wrote no file"
         );
         tui
+    }
+
+    /// A custom agent whose file sets a reasoning effort runs: its frozen
+    /// definition is saved with its task and its continuation.
+    pub(super) fn custom_agent_effort(home: &Path, ws: &Path) {
+        let agents = home.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        std::fs::write(
+            agents.join("audit.md"),
+            "---\nname: audit\ndescription: Inspect source\ntools: [read_file]\nreasoning_effort: low\n---\nInspect the source.\n",
+        )
+        .unwrap();
+        agent_with_effort(
+            home,
+            ws,
+            serde_json::json!({"mode": "sync", "description": "inspect",
+                "prompt": "Inspect the source.", "subagent_type": "audit"}),
+        );
+    }
+
+    /// A built-in agent the model starts at an effort of its own.
+    pub(super) fn builtin_agent_effort(home: &Path, ws: &Path) {
+        agent_with_effort(
+            home,
+            ws,
+            serde_json::json!({"mode": "sync", "description": "inspect",
+                "prompt": "Inspect the source.", "subagent_type": "explorer",
+                "reasoning_effort": "high"}),
+        );
+    }
+
+    fn agent_with_effort(home: &Path, ws: &Path, arguments: serde_json::Value) {
+        let mut config = start(home, ws, Vec::new());
+        config.approval_mode = ApprovalMode::FullAuto;
+        let model = crate::test_support::hosted_tui::HeldModel::serve(&mut config);
+        let mut tui = Tui::start(config);
+        tui.send("Ask an agent to inspect the source.");
+        model.next().call("subagent", arguments, 10);
+        model.next().say("The source is fine.", 20);
+        model.next().say("The agent says the source is fine.", 30);
+        ended(&mut tui);
+        tui.quit();
     }
 
     pub(super) fn esc(home: &Path, ws: &Path) {

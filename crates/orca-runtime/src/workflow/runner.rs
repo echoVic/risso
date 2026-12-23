@@ -2374,6 +2374,7 @@ impl WorkflowRunner {
         let compatibility = ContinuationCompatibility {
             subagent_type: "general".to_string(),
             frozen_agent: None,
+            reasoning_effort: None,
             model: compatibility_model,
             isolation,
             effective_cwd,

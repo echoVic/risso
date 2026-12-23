@@ -4812,6 +4812,94 @@ fn restart_requeues_an_admitted_launch_that_never_started() {
     );
 }
 
+fn walkdir_tasks_json(root: &std::path::Path) -> std::path::PathBuf {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path.file_name().is_some_and(|name| name == "tasks.json") {
+                return path;
+            }
+        }
+    }
+    panic!("no tasks.json under {}", root.display());
+}
+
+/// A build of this branch froze a custom agent's effort inside its
+/// definition, which v0.6.5 reads with `deny_unknown_fields`. Such a launch
+/// still reads here, with the effort beside the definition, and is written
+/// back the way v0.6.5 reads it.
+#[test]
+fn a_launch_saved_with_the_effort_inside_its_frozen_definition_reads_with_it_beside() {
+    use orca_core::config::ReasoningEffort;
+
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let limits = orca_core::subagent_config::SubagentLimits::default();
+    let registry =
+        TaskRegistry::new_persistent("frozen-effort".into(), root.path().into()).unwrap();
+    let mut intent = queued_launch_intent(cwd.path());
+    intent.request.subagent_type = orca_core::subagent_types::SubagentType::Custom("audit".into());
+    intent.request.reasoning_effort = Some(ReasoningEffort::Low);
+    intent.request.frozen_agent = Some(orca_core::subagent_config::FrozenAgentConfig {
+        definition: orca_core::subagent_types::agent_definition::EffectiveAgentDefinition {
+            name: "audit".into(),
+            description: "Inspect source".into(),
+            system_prompt: "Inspect the source.".into(),
+            allowed_tools: vec!["read_file".into()],
+            model: None,
+            reasoning_effort: None,
+        },
+        delegation: orca_core::config::DelegationSnapshot::default(),
+    });
+    let submission = registry
+        .execution_scope(&limits)
+        .submit_subagent_with_intent(
+            "recover me".into(),
+            Some("audit".into()),
+            Some("stable-root".into()),
+            now_ms(),
+            Some(intent),
+            false,
+        )
+        .unwrap();
+    drop(registry);
+
+    // Put the effort where a build of this branch wrote it.
+    let tasks = walkdir_tasks_json(root.path());
+    let mut saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&tasks).unwrap()).unwrap();
+    saved[&submission.task_id]["subagent_launch_intent"]["request"]["frozen_agent"]["definition"]
+        ["reasoning_effort"] = "low".into();
+    std::fs::write(&tasks, serde_json::to_vec_pretty(&saved).unwrap()).unwrap();
+
+    let recovered =
+        TaskRegistry::new_persistent("frozen-effort".into(), root.path().into()).unwrap();
+    let launches = recovered
+        .queued_subagent_launches(Some("stable-root"))
+        .unwrap();
+    let request = &launches[0].1.request;
+    assert_eq!(request.reasoning_effort, Some(ReasoningEffort::Low));
+    assert_eq!(
+        request.frozen_agent.as_ref().unwrap().definition.reasoning_effort,
+        None
+    );
+
+    recovered.fail(&submission.task_id, "never ran".into()).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&tasks).unwrap()).unwrap();
+    let request = &saved[&submission.task_id]["subagent_launch_intent"]["request"];
+    assert_eq!(request["reasoning_effort"], "low", "{request}");
+    assert!(
+        request["frozen_agent"]["definition"]
+            .get("reasoning_effort")
+            .is_none(),
+        "{request}"
+    );
+}
+
 #[test]
 fn restart_never_replays_a_launch_after_execution_started() {
     let root = tempfile::tempdir().unwrap();
@@ -4908,6 +4996,7 @@ mod continuation_blocker_tests {
                 compatibility: ContinuationCompatibility {
                     subagent_type: "general".into(),
                     frozen_agent: None,
+                    reasoning_effort: None,
                     model: None,
                     isolation: SubagentIsolation::None,
                     effective_cwd: std::env::temp_dir().display().to_string(),
