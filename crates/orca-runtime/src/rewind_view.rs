@@ -22,9 +22,11 @@
 //! - A rewind to a message given while a turn ran (a steer) cuts inside that
 //!   turn: what the turn showed before the message was saved stays, the rest
 //!   goes. The cut is the surface's sequence number when the message was
-//!   saved. A user message of that turn on the surface beyond the ones the
-//!   transcript keeps (a steer sent through a client that shows it) also
-//!   starts the cut.
+//!   saved. The turn's user messages on the surface beyond the ones the
+//!   transcript keeps go wherever they sit: a client that shows a steer as it
+//!   is sent (`risso serve`) places it before tool results the turn saved
+//!   first. Only where the file does not say when the message was saved does
+//!   the first of those user messages start the cut.
 //! - A summarize removes nothing: its summary stands for the turns it
 //!   replaced. A later truncate that removes the summary removes them too.
 //! - What the join cannot place stays in view: a turn no saved message names
@@ -48,7 +50,7 @@
 //! no tools and adds no items; it only removes them. The plan stays as it
 //! is, as a rewind left it before.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::path::Path;
 
@@ -63,46 +65,57 @@ pub(crate) fn items_cut_by_rewinds(
     snapshot: &surface::SurfaceSnapshot,
     rewound: &RewoundTurns,
 ) -> Vec<surface::SurfaceItemId> {
+    items_cut(&snapshot.items, &snapshot.transcript_positions, rewound)
+}
+
+/// [`items_cut_by_rewinds`] on the surface's items and their positions.
+fn items_cut(
+    items: &[surface::SurfaceItem],
+    positions: &BTreeMap<String, surface::SequenceNumber>,
+    rewound: &RewoundTurns,
+) -> Vec<surface::SurfaceItemId> {
     if rewound.is_empty() {
         return Vec::new();
     }
     let position = |id: &surface::SurfaceItemId| {
-        snapshot
-            .transcript_positions
+        positions
             .get(&format!("item:{}", id.as_str()))
             .map(|seq| seq.get())
     };
-    // Where each turn cut inside starts: the sequence number when the first
-    // removed message was saved, or the turn's first user message on the
-    // surface beyond the ones the transcript keeps, whichever comes first.
+    // Where each turn cut inside starts: the surface's sequence number when
+    // the first message the rewind removed from it was saved. Where the file
+    // does not say, the first of the turn's user messages on the surface
+    // beyond the ones the transcript keeps.
     let mut cut_from = rewound
         .cut_inside
         .iter()
         .filter_map(|(turn, cut)| Some((turn, cut.surface_seq?)))
         .collect::<HashMap<&TurnId, u64>>();
+    // Those user messages go wherever the surface placed them: a client that
+    // shows a steer as it is sent places it before the tool results its turn
+    // saved first, and those stay.
+    let mut surplus = HashSet::new();
     let mut user_messages = HashMap::<&TurnId, usize>::new();
-    for item in snapshot.items.iter() {
+    for item in items {
         if let surface::SurfaceItem::UserMessage { id, turn_id, .. } = item
             && let Some(cut) = rewound.cut_inside.get(turn_id)
         {
             let seen = user_messages.entry(turn_id).or_default();
             *seen += 1;
-            if *seen == cut.kept_prompts + 1
-                && let Some(at) = position(id)
-            {
-                cut_from
-                    .entry(turn_id)
-                    .and_modify(|from| *from = (*from).min(at))
-                    .or_insert(at);
+            if *seen <= cut.kept_prompts {
+                continue;
+            }
+            surplus.insert(id);
+            if let Some(at) = position(id) {
+                cut_from.entry(turn_id).or_insert(at);
             }
         }
     }
-    snapshot
-        .items
+    items
         .iter()
         .filter_map(|item| {
             let (id, turn) = item_turn(item)?;
-            if rewound.removed.contains(turn) {
+            if rewound.removed.contains(turn) || surplus.contains(id) {
                 return Some(id.clone());
             }
             let from = cut_from.get(turn)?;
@@ -444,4 +457,180 @@ fn finish_backtrack<L: surface::SurfaceCommitLedger>(
         &terminal,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::thread_store::TurnCut;
+
+    /// The items of one conversation, each at its position on the surface.
+    struct Items {
+        items: Vec<surface::SurfaceItem>,
+        positions: BTreeMap<String, surface::SequenceNumber>,
+        names: HashMap<surface::SurfaceItemId, &'static str>,
+    }
+
+    impl Items {
+        fn new() -> Self {
+            Self {
+                items: Vec::new(),
+                positions: BTreeMap::new(),
+                names: HashMap::new(),
+            }
+        }
+
+        fn add(
+            &mut self,
+            name: &'static str,
+            at: Option<u64>,
+            item: impl FnOnce(surface::SurfaceItemId) -> surface::SurfaceItem,
+        ) {
+            let id = surface::SurfaceItemId::new();
+            if let Some(at) = at {
+                self.positions.insert(
+                    format!("item:{}", id.as_str()),
+                    surface::SequenceNumber::new(at),
+                );
+            }
+            self.names.insert(id.clone(), name);
+            self.items.push(item(id));
+        }
+
+        fn user(&mut self, name: &'static str, turn: &TurnId, at: Option<u64>) {
+            let turn_id = turn.clone();
+            self.add(name, at, |id| surface::SurfaceItem::UserMessage {
+                id,
+                turn_id,
+                input: surface::SurfaceUserInputState::Resolved {
+                    fact: surface::SurfaceResolvedInputFact::NonReplayable {
+                        presentation: surface::SurfaceInputPresentation::Visible {
+                            text: surface::DisplayText::new(name),
+                        },
+                        live_capsule_incarnation: surface::SurfaceIncarnation::try_from_bytes(
+                            *uuid::Uuid::now_v7().as_bytes(),
+                        )
+                        .unwrap(),
+                    },
+                },
+                pinned: false,
+                origin: surface::SurfaceItemOrigin::UserInput,
+            });
+        }
+
+        fn reply(&mut self, name: &'static str, turn: &TurnId, at: Option<u64>) {
+            let turn_id = turn.clone();
+            self.add(name, at, |id| surface::SurfaceItem::AssistantMessage {
+                id,
+                turn_id,
+                text: surface::DisplayText::new(name),
+                pinned: false,
+                cut_short: None,
+            });
+        }
+
+        fn note(&mut self, name: &'static str, at: Option<u64>) {
+            self.add(name, at, |id| surface::SurfaceItem::SystemMessage {
+                id,
+                content: surface::DisplayText::new(name),
+                pinned: false,
+                origin: surface::SurfaceItemOrigin::HistoryMaterialization,
+            });
+        }
+
+        /// The names of the items `rewound` cuts, in surface order.
+        fn cut(&self, rewound: &RewoundTurns) -> Vec<&'static str> {
+            items_cut(&self.items, &self.positions, rewound)
+                .iter()
+                .map(|id| self.names[id])
+                .collect()
+        }
+    }
+
+    fn cut_inside(turn: &TurnId, kept_prompts: usize, surface_seq: Option<u64>) -> RewoundTurns {
+        RewoundTurns {
+            removed: Default::default(),
+            cut_inside: [(
+                turn.clone(),
+                TurnCut {
+                    kept_prompts,
+                    surface_seq,
+                },
+            )]
+            .into(),
+        }
+    }
+
+    /// A turn a truncate removed whole loses every item; system messages and
+    /// other turns stay.
+    #[test]
+    fn a_removed_turn_loses_all_its_items() {
+        let (kept, gone) = (TurnId::new(), TurnId::new());
+        let mut items = Items::new();
+        items.user("kept prompt", &kept, Some(1));
+        items.reply("kept reply", &kept, Some(2));
+        items.note("a notice", Some(3));
+        items.user("gone prompt", &gone, Some(4));
+        items.reply("gone reply", &gone, None);
+        let rewound = RewoundTurns {
+            removed: [gone].into(),
+            cut_inside: Default::default(),
+        };
+        assert_eq!(items.cut(&rewound), ["gone prompt", "gone reply"]);
+        assert!(items.cut(&RewoundTurns::default()).is_empty());
+    }
+
+    /// A steer a client showed as it was sent sits on the surface before
+    /// the tool result its turn saved first. The cut is where the steer was
+    /// saved: the tool result stays, and the steer goes on its own.
+    #[test]
+    fn a_steer_shown_early_cuts_where_it_was_saved() {
+        let turn = TurnId::new();
+        let mut items = Items::new();
+        items.user("prompt", &turn, Some(1));
+        items.reply("call", &turn, Some(2));
+        items.user("steer", &turn, Some(3));
+        items.reply("tool result", &turn, Some(4));
+        items.reply("reply after the steer", &turn, Some(6));
+        assert_eq!(
+            items.cut(&cut_inside(&turn, 1, Some(5))),
+            ["steer", "reply after the steer"]
+        );
+    }
+
+    /// A steer saved before anything was committed has no saved position:
+    /// the cut starts at the steer on the surface.
+    #[test]
+    fn without_a_saved_position_the_cut_starts_at_the_steer() {
+        let turn = TurnId::new();
+        let mut items = Items::new();
+        items.user("prompt", &turn, Some(1));
+        items.reply("reply before", &turn, Some(2));
+        items.user("steer", &turn, Some(3));
+        items.reply("reply after", &turn, Some(4));
+        items.reply("no position", &turn, None);
+        assert_eq!(
+            items.cut(&cut_inside(&turn, 1, None)),
+            ["steer", "reply after"]
+        );
+    }
+
+    /// The messages the transcript keeps stay, the later ones go, and an item
+    /// whose position is unknown stays.
+    #[test]
+    fn a_cut_after_two_kept_prompts_keeps_both() {
+        let turn = TurnId::new();
+        let mut items = Items::new();
+        items.user("prompt", &turn, Some(1));
+        items.user("first steer", &turn, Some(2));
+        items.reply("reply", &turn, Some(3));
+        items.user("second steer", &turn, Some(5));
+        items.reply("no position", &turn, None);
+        items.user("third steer", &turn, None);
+        items.reply("last reply", &turn, Some(6));
+        assert_eq!(
+            items.cut(&cut_inside(&turn, 2, Some(4))),
+            ["second steer", "third steer", "last reply"]
+        );
+    }
 }
