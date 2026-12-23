@@ -113,3 +113,47 @@ fn a_third_esc_after_compact_and_two_turns_removes_the_kept_messages_rows() {
         assert_three_views_after_compact(harness, home, &expected);
     });
 }
+
+/// A rewind to a message given while a turn ran keeps what the turn showed
+/// before it. After `/compact`, which keeps or summarizes that first part,
+/// a reopened conversation still shows it. Before, opening the conversation
+/// removed the whole turn for good.
+#[test]
+fn the_kept_part_of_a_turn_cut_at_a_steer_stays_after_compact_and_a_reopen() {
+    with_orca_home(|home| {
+        let mut harness =
+            AttachedHostedTuiHarness::start(compact_config(home, HistoryMode::Record));
+        harness.typed_turn("first prompt");
+        let marker = home.join("steer-release");
+        let prompt = format!("mock_stream_release_marker {}", marker.display());
+        harness
+            .state
+            .push_message(ChatMessage::User(prompt.clone()));
+        harness.send(UserAction::Submit(prompt.clone(), Default::default()));
+        harness.recv_until_timeout(TURN, |event| matches!(event, TuiEvent::MessageDelta(_)));
+        harness.send(UserAction::SubmitNow {
+            target: Default::default(),
+            prompt: "steer words".to_string(),
+            bindings: Default::default(),
+            images: Default::default(),
+        });
+        harness.recv_until_timeout(TURN, |event| {
+            matches!(event, TuiEvent::PromptSteered { .. })
+        });
+        std::fs::write(&marker, "").unwrap();
+        harness.recv_until_timeout(TURN, |event| {
+            matches!(event, TuiEvent::SessionCompleted { .. })
+        });
+        harness.typed_turn("third prompt");
+        harness.rewinds("steer words", RewindMode::Conversation);
+        let kept = harness.switched_back();
+        assert!(
+            kept.contains(&format!("user: {prompt}")),
+            "the steered turn's prompt stays: {kept:?}"
+        );
+
+        harness.compacts();
+
+        assert_three_views_after_compact(harness, home, &kept);
+    });
+}
