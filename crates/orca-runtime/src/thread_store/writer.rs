@@ -1323,12 +1323,12 @@ pub(crate) fn read_rewound_turns(path: &Path) -> io::Result<RewoundTurns> {
             _ => {}
         }
     }
-    let held = fold
-        .current
-        .messages
-        .iter()
-        .chain(fold.current.summaries_stand_for());
-    Ok(turns_cut(held, &removed, &surface_seq))
+    Ok(turns_cut(
+        &fold.current.messages,
+        fold.current.summaries_stand_for(),
+        &removed,
+        &surface_seq,
+    ))
 }
 
 /// A message as [`read_rewound_turns`] folds it.
@@ -1403,13 +1403,18 @@ impl FoldedMessage for TurnSlot {
 }
 
 /// What the truncates took out of each turn, given the messages the
-/// conversation holds at the end (`kept`, with those its summaries stand
-/// for) and those the truncates removed. A message counts as held when the
-/// conversation holds it, or a summary that stands for it. A turn loses its
-/// items from the first message removed and not held; when it holds a
-/// message after that one, it keeps them all: when in doubt, keep.
+/// conversation holds at the end (`kept`), what its summaries stand for
+/// (`stood_for`, and what each kept summary stands for), and the messages
+/// the truncates removed. A message counts as held when the conversation
+/// holds it, or a summary that stands for it. A turn loses its items from
+/// the first message removed and not held; when the conversation holds a
+/// message of it after that one, it keeps them all: when in doubt, keep. A
+/// summary that stands for messages after that one does not keep them: a
+/// cut that took back a turn's prompt from a compacted conversation, whose
+/// summary stands for the tool calls after it, removes the turn.
 fn turns_cut<'a>(
     kept: impl IntoIterator<Item = &'a TurnSlot>,
+    stood_for: impl IntoIterator<Item = &'a TurnSlot>,
     removed: &'a [TurnSlot],
     surface_seq: &[Option<u64>],
 ) -> RewoundTurns {
@@ -1420,14 +1425,39 @@ fn turns_cut<'a>(
         }
         out
     }
-    // The records of each turn the conversation holds, and whether each is
-    // a message a `/rewind` can go back to.
-    let mut held = BTreeMap::<&TurnId, BTreeMap<usize, bool>>::new();
-    for slot in said(kept) {
+    /// A held record: whether it is a message a `/rewind` can go back to,
+    /// and whether the conversation holds it rather than a summary.
+    #[derive(Clone, Copy)]
+    struct Held {
+        prompt: bool,
+        in_conversation: bool,
+    }
+    // The records of each turn the conversation holds.
+    let mut held = BTreeMap::<&TurnId, BTreeMap<usize, Held>>::new();
+    let mut summarized = Vec::new();
+    for slot in kept {
+        if let Some(turn) = &slot.turn {
+            let entry = held.entry(turn).or_default();
+            entry.insert(
+                slot.record,
+                Held {
+                    prompt: slot.prompt,
+                    in_conversation: true,
+                },
+            );
+        }
+        summarized.extend(said(&slot.stands_for));
+    }
+    summarized.extend(said(stood_for));
+    for slot in summarized {
         if let Some(turn) = &slot.turn {
             held.entry(turn)
                 .or_default()
-                .insert(slot.record, slot.prompt);
+                .entry(slot.record)
+                .or_insert(Held {
+                    prompt: slot.prompt,
+                    in_conversation: false,
+                });
         }
     }
     // The first record of each turn the truncates removed that the
@@ -1450,20 +1480,29 @@ fn turns_cut<'a>(
     }
     let mut rewound = RewoundTurns::default();
     for (turn, first) in first_removed {
-        match held.get(turn) {
-            None => {
-                rewound.removed.insert(turn.clone());
-            }
-            Some(records) if records.keys().all(|record| *record < first) => {
-                rewound.cut_inside.insert(
-                    turn.clone(),
-                    TurnCut {
-                        kept_prompts: records.values().filter(|prompt| **prompt).count(),
-                        surface_seq: surface_seq.get(first).copied().flatten(),
-                    },
-                );
-            }
-            Some(_) => {}
+        let records = held.get(turn);
+        if records
+            .is_some_and(|records| records.range(first..).any(|(_, held)| held.in_conversation))
+        {
+            continue;
+        }
+        let kept_prompts = records.map_or(0, |records| {
+            records
+                .range(..first)
+                .filter(|(_, held)| held.prompt)
+                .count()
+        });
+        let holds_before = records.is_some_and(|records| records.range(..first).next().is_some());
+        if holds_before {
+            rewound.cut_inside.insert(
+                turn.clone(),
+                TurnCut {
+                    kept_prompts,
+                    surface_seq: surface_seq.get(first).copied().flatten(),
+                },
+            );
+        } else {
+            rewound.removed.insert(turn.clone());
         }
     }
     rewound

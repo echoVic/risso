@@ -114,6 +114,26 @@ fn a_third_esc_after_compact_and_two_turns_removes_the_kept_messages_rows() {
     });
 }
 
+/// Esc after `/compact` takes back a turn that ran a tool. The compaction
+/// kept its prompt and last reply, and its summary stands for the call and
+/// the result between them; all of the turn's rows go. Before, its rows
+/// stayed, as the summary still stood for part of the turn.
+#[test]
+fn esc_after_compact_removes_the_rows_of_a_turn_that_ran_a_tool() {
+    with_orca_home(|home| {
+        let mut harness =
+            AttachedHostedTuiHarness::start(compact_config(home, HistoryMode::Record));
+        harness.typed_turn("first prompt");
+        harness.typed_turn("bash echo hello-from-bash");
+        let expected = before(&harness.switched_back(), "user: bash echo hello-from-bash");
+        harness.compacts();
+
+        assert_eq!(harness.escapes(), "bash echo hello-from-bash");
+
+        assert_three_views_after_compact(harness, home, &expected);
+    });
+}
+
 /// A rewind to a message given while a turn ran keeps what the turn showed
 /// before it. After `/compact`, which keeps or summarizes that first part,
 /// a reopened conversation still shows it. Before, opening the conversation
