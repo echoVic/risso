@@ -541,3 +541,57 @@ fn a_turn_in_the_background_is_refused_while_a_workflow_also_runs() {
     );
     tui.quit();
 }
+
+/// The notice a side conversation gives for a command of the main one.
+const MAIN_ONLY: &str = "this command is unavailable in a side conversation; return to main first";
+
+/// Sends `action` and waits for the side conversation's notice that it
+/// is the main conversation's.
+fn refused_in_the_side_conversation(tui: &mut Tui, action: UserAction) {
+    let before = tui.state.transcript.messages.len();
+    tui.state.event_tx.send(action).unwrap();
+    tui.until("the notice", |state| {
+        state.transcript.messages[before..]
+            .iter()
+            .any(|row| matches!(row, ChatMessage::System { text, .. } if text == MAIN_ONLY))
+    });
+}
+
+/// A side conversation is the one the terminal UI runs with history off.
+/// Its turn can go to the background, and Esc and `/rewind` take back
+/// nothing there: they are the main conversation's commands, so the
+/// runtime is not asked. Were it asked, its rule for a conversation without
+/// a file would refuse Esc as well, as the turn is shown after the message.
+#[test]
+fn in_a_side_conversation_esc_takes_back_nothing_of_a_turn_in_the_background() {
+    let (home, model, mut tui) = start();
+    tui.send("first message");
+    model.next().say("reply one", 10);
+    tui.until_event("the first turn ends", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.command("/side");
+    tui.until("the side conversation", |state| {
+        state.side_conversation_active()
+    });
+    tui.until_event("its runtime", |event| {
+        matches!(event, TuiEvent::MentionRuntimeReady(_))
+    });
+    tui.send("side message");
+    let side = model.next();
+    assert_eq!(user_messages(&side.body), ["first message", "side message"]);
+    to_background(&mut tui);
+
+    refused_in_the_side_conversation(&mut tui, UserAction::Backtrack);
+    refused_in_the_side_conversation(&mut tui, UserAction::ListRewindCheckpoints);
+    assert!(
+        rows(&tui.state).contains(&"user: side message".to_string()),
+        "{:?}",
+        rows(&tui.state)
+    );
+
+    side.say("side reply", 10);
+    until_the_background_turn_ends(&mut tui);
+    tui.quit();
+    drop(home);
+}
