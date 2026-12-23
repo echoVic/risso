@@ -2919,6 +2919,53 @@ fn a_plan_mode_note_stands_for_no_summary() {
     assert_eq!(plan_context(loaded.conversation()), None, "a reload");
 }
 
+/// What a hook adds to a conversation is pinned too, but stands for no
+/// summary: Esc of a later turn that made the plan removes it, as a reload
+/// has none.
+#[test]
+fn what_a_hook_added_stands_for_no_summary() {
+    let mut fixture = Fixture::new();
+    fixture.append_turn("prompt 1", "reply 1");
+    let (mut session, config) = resumed_session(&fixture);
+    let outcome = crate::hooks::HookOutcome {
+        injected_context: vec!["The build is green.".to_string()],
+        ..Default::default()
+    };
+    let added = crate::hooks::conversation_with_hook_context(&Conversation::new(), &outcome)
+        .messages
+        .pop()
+        .expect("the hook's context");
+    live_turn(
+        &mut session,
+        vec![
+            added,
+            Message::user("prompt 2".to_string()),
+            reply("reply 2"),
+        ],
+    );
+    let (call, result, plan) = plan_update("plan-3", "Fix it");
+    live_turn(
+        &mut session,
+        vec![
+            Message::user("prompt 3".to_string()),
+            call,
+            result,
+            reply("reply 3"),
+        ],
+    );
+    session.conversation_mut().replace_plan_state(plan);
+
+    let prompt = session.backtrack_last_user(&config).expect("Esc");
+    assert_eq!(prompt.as_deref(), Some("prompt 3"));
+    assert_eq!(
+        plan_context(session.conversation()),
+        None,
+        "the plan went with its turn"
+    );
+    let (loaded, _) = resumed_session(&fixture);
+    assert_eq!(plan_context(loaded.conversation()), None, "a reload");
+}
+
 /// When the conversation in memory does not hold what the file holds before
 /// the cut, a cut rebuilds the conversation from the file, as a load does.
 #[test]
@@ -3276,6 +3323,53 @@ fn a_retention_record_of_an_earlier_version_evicts_what_it_did() {
         .map(|view| view.snapshot_evicted)
         .collect::<Vec<_>>();
     assert_eq!(evicted, [true, false, false]);
+}
+
+/// An earlier version could evict a checkpoint and keep one saved before it:
+/// after `/compact` the ordinals started again, and it kept the highest.
+/// Restoring files to the kept one needs what every later one saved, so it
+/// is refused as evicted too, before any file changes.
+#[test]
+fn a_checkpoint_with_an_evicted_one_after_it_cannot_be_restored() {
+    let mut fixture = Fixture::new();
+    for index in 0..3 {
+        fixture.writer.enter_turn(TurnId::new());
+        fixture
+            .writer
+            .append_message(&Message::user(format!("prompt {index}")))
+            .expect("user message");
+    }
+    let users = fixture.users();
+    for (user, ordinal) in [(0, 1), (1, 2), (2, 0)] {
+        let record = fixture.snapshot_record(users[user].0.clone(), ordinal, Vec::new(), None);
+        fixture
+            .writer
+            .append_file_snapshot(record)
+            .expect("snapshot record");
+    }
+    fixture
+        .writer
+        .append_snapshot_retention(crate::thread_store::SnapshotRetentionRecord {
+            schema_version: 1,
+            session_id: fixture.session_id.clone(),
+            evicted_through_ordinal: 1,
+            evicted_snapshots: None,
+            recorded_at: chrono::Utc::now(),
+        })
+        .expect("retention record");
+
+    let views = crate::rewind::checkpoint_views(&fixture.transcript).expect("views");
+    let shown = views
+        .iter()
+        .map(|view| (view.snapshot_evicted, view.files_available))
+        .collect::<Vec<_>>();
+    assert_eq!(shown, [(true, false); 3]);
+    let (mut session, config) = resumed_session(&fixture);
+    let error = session
+        .rewind_to_checkpoint(&config, &users[1].0, RewindMode::Code, false)
+        .expect_err("refused");
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+    assert!(error.to_string().contains("snapshot_evicted"), "{error}");
 }
 
 /// "Summarize up to" a message after `/compact` summarizes what the

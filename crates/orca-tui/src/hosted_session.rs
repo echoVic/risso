@@ -872,13 +872,10 @@ pub(crate) fn hosted_projection_batch_from_snapshot(
             );
         }
     }
-    if let Some(message) = crate::surface_projection::latest_terminal_message(snapshot) {
-        conversation.messages.push(match message {
-            ChatMessage::Diagnostic(ending) => {
-                crate::approval_actions::closing_line(ending, &conversation.messages)
-            }
-            message => message,
-        });
+    if let Some(message) =
+        crate::surface_projection::latest_terminal_message(snapshot, &conversation.messages)
+    {
+        conversation.messages.push(message);
     }
     (projection, conversation)
 }

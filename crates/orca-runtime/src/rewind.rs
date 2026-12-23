@@ -1769,9 +1769,9 @@ fn cut_in_memory(session: &mut InteractiveSession, at: usize, loaded: Conversati
 /// `update_plan` call made. When no kept call made one and a summary stands
 /// for messages before the kept ones, a compaction's or one `/rewind`
 /// wrote, the call that made the plan may be among those, so the plan
-/// stays as it is. Otherwise there is none. Of the pinned system messages
-/// a saved conversation keeps, only a note of a switch of plan mode is not
-/// a summary.
+/// stays as it is. Otherwise there is none. The pinned system messages a
+/// saved conversation keeps are summaries, but for a note of a switch of plan
+/// mode and what a hook added.
 fn forget_plans_made_in(conversation: &mut Conversation, removed: &[Message]) {
     if plans_made(removed).next().is_none() {
         return;
@@ -1779,7 +1779,8 @@ fn forget_plans_made_in(conversation: &mut Conversation, removed: &[Message]) {
     let summarized = !conversation.summary.is_empty()
         || conversation.messages.iter().any(|message| {
             matches!(message, Message::System { content, pinned: true, .. }
-                if !crate::agent_common::is_plan_mode_note(content))
+                if !crate::agent_common::is_plan_mode_note(content)
+                    && !crate::hooks::is_hook_context(content))
         });
     match plans_made(&conversation.messages).last() {
         Some(update) => conversation

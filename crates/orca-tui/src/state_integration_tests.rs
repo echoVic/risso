@@ -2560,6 +2560,61 @@ fn schedule_card_ignores_session_grants_and_refuses_always_options() {
     assert!(!state.denied_approval_stops_turn);
 }
 
+/// The person said no to a call, and then a deny rule refused one, which is
+/// what stopped the turn: the line that ends it names the rule. With their
+/// own no last, it says that.
+#[test]
+fn the_refusal_that_stopped_the_turn_names_its_end() {
+    let call = |id: &str, output: &str| ChatMessage::ToolCall {
+        id: id.to_string(),
+        name: "bash".to_string(),
+        target: Some("pwd".to_string()),
+        status: "denied".to_string(),
+        output: Some(output.to_string()),
+        diff: None,
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    };
+    let rule = "permission deny rule matches bash pwd";
+    let own = "user denied";
+    for (outputs, ending) in [
+        (
+            [own, rule],
+            "Stopped: a deny rule refused a call. Change the rule in the config, or tell Risso what to do instead.",
+        ),
+        ([rule, own], crate::approval_actions::DENIED_APPROVAL_NOTICE),
+    ] {
+        let mut state = state();
+        state.enter_running();
+        for (id, output) in outputs.into_iter().enumerate() {
+            state.push_message(call(&id.to_string(), output));
+        }
+        state.denied_approval_stops_turn = true;
+        state.update(TuiEvent::Diagnostic(
+            crate::diagnostics::TuiDiagnostic::from_surface_terminal(
+                &orca_runtime::surface::OperationTerminal::Failed {
+                    class: orca_runtime::surface::FailureClass::LegacyApprovalRequired,
+                    message: orca_runtime::surface::SafeDiagnosticText::try_new(
+                        "approval required",
+                    )
+                    .unwrap(),
+                },
+            )
+            .unwrap(),
+        ));
+        assert!(
+            matches!(
+                state.transcript.messages.last(),
+                Some(ChatMessage::System { text, .. }) if text == ending
+            ),
+            "{:?}",
+            state.transcript.messages
+        );
+        assert!(!state.denied_approval_stops_turn);
+    }
+}
+
 #[test]
 fn a_memory_card_is_confirmed_or_refused_like_a_recurring_task() {
     let mut state = state();

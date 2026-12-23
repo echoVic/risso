@@ -1690,9 +1690,11 @@ impl ToolExecutionActor {
                 .collect();
             let gate = RuntimeToolApprovalPolicy::new(policy, permission_overlay)
                 .with_changed_mcp_definition(definition_change.is_some())
-                .with_target_names(crate::deny_rules::written_rule_targets(
+                .with_target_names(crate::deny_rules::gate_rule_targets(
+                    config,
                     cwd,
                     &invocation.effective,
+                    &targets,
                 ))
                 .resolve_with_targets(
                     approval.clone(),
@@ -4692,6 +4694,33 @@ mod tests {
             dir.path(),
             &config,
             "*** Update File: a\n*** Move to: ./private/a",
+            None,
+            None,
+        );
+        assert_eq!(
+            completion.result.status,
+            orca_core::tool_types::ToolStatus::Denied
+        );
+        assert!(!dir.path().join("private").exists());
+    }
+
+    /// A rule written as an absolute path holds for a patch as for the
+    /// other tools that write.
+    #[test]
+    fn apply_patch_approval_checks_absolute_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "old\n").unwrap();
+        let rule = dir.path().canonicalize().unwrap().join("private/**");
+        let rule = rule.to_str().unwrap().trim_start_matches(r"\\?\");
+        let mut config = config_with_permission_rules(PermissionRules {
+            rules: vec![PermissionRule::new("apply_patch", rule, Decision::Deny)],
+        });
+        config.tools.apply_patch = true;
+        config.approval_mode = ApprovalMode::AutoEdit;
+        let completion = execute_patch_test(
+            dir.path(),
+            &config,
+            "*** Update File: a\n*** Move to: private/a",
             None,
             None,
         );

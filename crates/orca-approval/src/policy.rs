@@ -133,7 +133,8 @@ impl ApprovalPolicy {
     /// As [`Self::resolve_for_tool`], for a call whose target also goes by
     /// `names`, such as the path relative to the workspace of the file a
     /// write reaches. A deny or a prompt rule that matches one of the names
-    /// counts as if it matched `target`, and the strictest decision wins. An
+    /// ([`CompiledPermissionRules::strictest_for_name`]) counts as if it
+    /// matched `target`, and the strictest decision wins. An
     /// allow rule still has to match `target` itself, so the names never let
     /// a call run that would have asked or been denied without them.
     pub fn resolve_for_tool_named(
@@ -147,8 +148,9 @@ impl ApprovalPolicy {
         let strictest = names
             .iter()
             .filter_map(|name| {
-                let decision = self.rules.matching_decision(tool, Some(name))?;
-                (decision != Decision::Allow).then_some((decision, name))
+                self.rules
+                    .strictest_for_name(tool, name)
+                    .map(|decision| (decision, name))
             })
             .max_by_key(|(decision, _)| *decision);
         let Some((decision, name)) = strictest else {
@@ -189,13 +191,20 @@ impl ApprovalPolicy {
         tool: &str,
         target: Option<&str>,
     ) -> Option<ApprovalResolution> {
-        (self.rules.matching_decision(tool, target) == Some(Decision::Deny)).then(|| {
-            ApprovalResolution {
-                id: request.id.clone(),
-                decision: ApprovalDecision::Deny,
-                reason: rule_reason(Decision::Deny, tool, target),
-            }
-        })
+        (self.rules.matching_decision(tool, target) == Some(Decision::Deny))
+            .then(|| refused_by_rule(request, tool, target))
+    }
+
+    /// As [`Self::deny_rule_for_tool`], for a call that goes by `name`, as
+    /// [`CompiledPermissionRules::strictest_for_name`] matches it.
+    pub fn deny_rule_for_name(
+        &self,
+        request: &ApprovalRequest,
+        tool: &str,
+        name: &str,
+    ) -> Option<ApprovalResolution> {
+        (self.rules.strictest_for_name(tool, name) == Some(Decision::Deny))
+            .then(|| refused_by_rule(request, tool, Some(name)))
     }
 
     /// Whether a call the runtime recognized as irreversible must still be
@@ -241,6 +250,18 @@ impl PolicyRefusal {
         let (mode, _) = reason.split_once(" denies ")?;
         // Only plan refuses by itself; the other modes ask.
         (mode == ApprovalMode::Plan.as_str()).then_some(Self::Mode(ApprovalMode::Plan))
+    }
+}
+
+fn refused_by_rule(
+    request: &ApprovalRequest,
+    tool: &str,
+    target: Option<&str>,
+) -> ApprovalResolution {
+    ApprovalResolution {
+        id: request.id.clone(),
+        decision: ApprovalDecision::Deny,
+        reason: rule_reason(Decision::Deny, tool, target),
     }
 }
 

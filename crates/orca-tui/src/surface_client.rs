@@ -5906,11 +5906,30 @@ mod tests {
             )),
             "{messages:?}"
         );
+        // A rule refused a call after they said no to one: the rule is what
+        // stopped the turn.
+        let mut refused_after = messages.clone();
+        refused_after.push(crate::transcript_state::ChatMessage::ToolCall {
+            id: "refused-after".to_string(),
+            name: "bash".to_string(),
+            target: Some("pwd".to_string()),
+            status: "denied".to_string(),
+            output: Some("permission deny rule matches bash pwd".to_string()),
+            diff: None,
+            kind: None,
+            memory_heading: None,
+            expanded: false,
+        });
+        assert!(matches!(
+            crate::surface_projection::latest_terminal_message(&snapshot, &refused_after),
+            Some(crate::transcript_state::ChatMessage::System { text, .. })
+                if text.starts_with("Stopped: a deny rule refused a call.")
+        ));
         // Nobody asked, or a headless run answered no for nobody: the turn
         // still ends with its diagnostic.
         let shows_approval_unavailable = |snapshot: &orca_runtime::surface::SurfaceSnapshot| {
             matches!(
-                crate::surface_projection::latest_terminal_message(snapshot),
+                crate::surface_projection::latest_terminal_message(snapshot, &messages),
                 Some(crate::transcript_state::ChatMessage::Diagnostic(diagnostic))
                     if diagnostic.code() == "permission.approval_unavailable"
             )

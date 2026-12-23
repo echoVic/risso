@@ -282,10 +282,16 @@ impl<'a> RuntimeToolDispatchScheduler<'a> {
         };
         network
             .policy
-            .resolve_for_tool(
+            .resolve_for_tool_named(
                 &approval,
                 invocation.effective.name.as_str(),
                 approval.target.as_deref().or(request.target.as_deref()),
+                &crate::deny_rules::gate_rule_targets(
+                    self.config,
+                    network.cwd,
+                    &invocation.effective,
+                    &[],
+                ),
             )
             .decision
             == ApprovalDecision::Allow

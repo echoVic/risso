@@ -110,7 +110,7 @@ impl<'a> RuntimeToolApprovalPolicy<'a> {
 
     /// Other names of the call's target that deny and prompt rules match as
     /// well, such as the file a write reaches
-    /// ([`crate::deny_rules::written_rule_targets`]). They never let a call
+    /// ([`crate::deny_rules::gate_rule_targets`]). They never let a call
     /// run that would have asked.
     pub(crate) fn with_target_names(mut self, names: Vec<String>) -> Self {
         self.target_names = names;
@@ -261,7 +261,8 @@ pub(crate) struct ToolApprovalGate {
 
 /// How `policy` resolves a call to `tool` with `target`: against each of
 /// `targets`, the files a patch names, the strictest winning, or against
-/// `target`, deny and prompt rules also against its other `names`.
+/// `target`; deny and prompt rules also against the other `names` of what the
+/// call reaches.
 pub(crate) fn resolve_for_request(
     policy: &ApprovalPolicy,
     approval: &ApprovalRequest,
@@ -273,7 +274,7 @@ pub(crate) fn resolve_for_request(
     if !targets.is_empty() {
         return targets
             .iter()
-            .map(|path| policy.resolve_for_tool(approval, tool, Some(path)))
+            .map(|path| policy.resolve_for_tool_named(approval, tool, Some(path), names))
             .max_by_key(|resolution| match resolution.decision {
                 ApprovalDecision::Deny => 2,
                 ApprovalDecision::Ask => 1,

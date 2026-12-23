@@ -162,6 +162,13 @@ impl VimState {
             .map(|value| value.text.as_str())
     }
 
+    /// The first key of the insert escape, while the next key has yet to tell
+    /// what it is, with when it stops waiting: each such key's own.
+    pub(crate) fn held_key(&self) -> Option<(char, Instant)> {
+        self.pending_insert_escape
+            .map(|pending| (pending.character, pending.deadline))
+    }
+
     /// How many times a register was written, and what the last write put
     /// in: each write puts it in the unnamed register too.
     pub(crate) fn register_writes(&self) -> (u64, Option<&str>) {

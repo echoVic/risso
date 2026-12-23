@@ -2920,10 +2920,11 @@ pub(crate) fn operation_terminal_events(terminal: &OperationTerminal) -> Vec<Tui
 }
 
 /// How the latest finished turn of `snapshot` ended, for a conversation
-/// rebuilt from it: the runtime's diagnostic, or, for a turn the user stopped
-/// by denying an approval, the notice the live turn showed in its place.
+/// rebuilt from it with `rows`: the line the live turn ended with
+/// ([`crate::approval_actions::closing_line`]).
 pub(crate) fn latest_terminal_message(
     snapshot: &orca_runtime::surface::SurfaceSnapshot,
+    rows: &[crate::transcript_state::ChatMessage],
 ) -> Option<crate::transcript_state::ChatMessage> {
     if snapshot
         .foreground_operation
@@ -2938,14 +2939,9 @@ pub(crate) fn latest_terminal_message(
         .chain(snapshot.operation_history.iter().rev())
         .find(|operation| operation.terminal.is_some())?;
     let terminal = &operation.terminal.as_ref()?.terminal;
-    if stopped_by_a_denied_approval(snapshot, operation, terminal) {
-        return Some(crate::transcript_state::ChatMessage::System {
-            text: crate::approval_actions::DENIED_APPROVAL_NOTICE.to_string(),
-            expanded: false,
-        });
-    }
+    let answered_no = stopped_by_a_denied_approval(snapshot, operation, terminal);
     crate::diagnostics::TuiDiagnostic::from_surface_terminal(terminal)
-        .map(crate::transcript_state::ChatMessage::Diagnostic)
+        .map(|ending| crate::approval_actions::closing_line(ending, rows, answered_no))
 }
 
 /// The operation ended for want of an approval after the user answered one of

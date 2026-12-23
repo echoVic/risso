@@ -42,17 +42,56 @@ fn meets_deny_rules_itself(tool: &ToolName) -> bool {
 }
 
 /// What a rule is matched against, besides the call's own target, for
-/// `request`, a `write_file` or `edit` call that runs in `cwd`: the file it
-/// writes, relative to the workspace, and the path as the call wrote it with
-/// `.` and `..` taken out (see [`orca_tools::write_rule_targets`]). Empty
-/// for any other call. A deny or prompt rule that matches one of them holds
-/// for the call; an allow rule still has to match the call's own target
+/// `request`, a call the gate asks the policy about, which runs in `cwd`. For
+/// `write_file`, `edit` and a patch that changes the files `patched`: each
+/// file written, relative to the workspace, and the path as the call wrote it
+/// with `.` and `..` taken out (see [`orca_tools::write_rule_targets`]). For
+/// `read_document`, which reaches out and reads a file too: that file, as
+/// for the other reads ([`rule_targets`]). Empty for any other call. A deny
+/// or prompt rule that matches one of them holds for the call; an allow rule
+/// still has to match the call's own target
 /// ([`ApprovalPolicy::resolve_for_tool_named`]).
-pub(crate) fn written_rule_targets(cwd: &Path, request: &ToolRequest) -> Vec<String> {
-    if !is_one_of(&request.name, &[ToolName::WriteFile, ToolName::Edit]) {
-        return Vec::new();
+pub(crate) fn gate_rule_targets(
+    config: &RunConfig,
+    cwd: &Path,
+    request: &ToolRequest,
+    patched: &[&str],
+) -> Vec<String> {
+    if is_one_of(&request.name, &[ToolName::ReadDocument]) {
+        return rule_targets(config, cwd, request);
     }
-    orca_tools::write_rule_targets(cwd, request.target.as_deref()).unwrap_or_default()
+    let written = if is_one_of(&request.name, &[ToolName::WriteFile, ToolName::Edit]) {
+        request.target.as_deref().into_iter().collect()
+    } else {
+        patched.to_vec()
+    };
+    let targets = written
+        .into_iter()
+        .filter_map(|path| orca_tools::write_rule_targets(cwd, Some(path)))
+        .flatten()
+        .collect();
+    with_paths_in(cwd, targets)
+}
+
+/// `targets`, and each relative one of them as an absolute path in `cwd`,
+/// the folder as the session has it, for a rule written with that path: it
+/// may go through a link, and the tools resolve it.
+fn with_paths_in(cwd: &Path, mut targets: Vec<String>) -> Vec<String> {
+    if cwd.is_absolute() {
+        let paths = targets
+            .iter()
+            .filter(|target| Path::new(target).is_relative())
+            .filter_map(|target| {
+                let path = match target.as_str() {
+                    "." => cwd.to_path_buf(),
+                    target => cwd.join(target),
+                };
+                orca_tools::absolute_rule_target(&path)
+            })
+            .collect::<Vec<_>>();
+        targets.extend(paths);
+    }
+    targets
 }
 
 /// What a rule is matched against for `request`, a call to a tool that
@@ -60,11 +99,12 @@ pub(crate) fn written_rule_targets(cwd: &Path, request: &ToolRequest) -> Vec<Str
 /// relative to the workspace, and as the call wrote it where that differs
 /// (see [`orca_tools::read_rule_targets`]). For `grep`, whose target is its
 /// search pattern, that is the file or folder in its `path`, the workspace
-/// when it names none. For `glob`, it is the folder its listing begins in
-/// (see [`glob_folder`]). A folder that `glob` or `list_files` lists is
-/// also named with a `/` at its end, which a rule for what the folder holds,
-/// such as `vault/**` or `vault/*`, matches. Empty for any other call, and
-/// for a path that does not resolve; the call's own target is matched then.
+/// when it names none. For `glob` and `list_files`, it is the folder the
+/// listing begins in (see [`glob_folder`]). A folder that one of these three
+/// searches or lists is also named with a `/` at its end, which a rule for
+/// what the folder holds, such as `vault/**` or `vault/*`, matches. Empty
+/// for any other call, and for a path that does not resolve; the call's own
+/// target is matched then.
 fn rule_targets(config: &RunConfig, cwd: &Path, request: &ToolRequest) -> Vec<String> {
     let arguments = || {
         request
@@ -74,11 +114,15 @@ fn rule_targets(config: &RunConfig, cwd: &Path, request: &ToolRequest) -> Vec<St
             .unwrap_or_default()
     };
     let root = read_root(config, cwd);
+    let searches = is_one_of(
+        &request.name,
+        &[ToolName::Grep, ToolName::Glob, ToolName::ListFiles],
+    );
     let (path, targets) = if is_one_of(&request.name, &[ToolName::Grep]) {
         let path = arguments()["path"].as_str().unwrap_or(".").to_owned();
         let targets = orca_tools::read_rule_targets(&root, Some(&path));
         (path, targets)
-    } else if is_one_of(&request.name, &[ToolName::Glob]) {
+    } else if searches {
         let arguments = arguments();
         let base = arguments["path"].as_str().unwrap_or(".");
         let folder = glob_folder(base, &arguments);
@@ -89,14 +133,7 @@ fn rule_targets(config: &RunConfig, cwd: &Path, request: &ToolRequest) -> Vec<St
                 orca_tools::read_rule_targets(&root, Some(base)),
             ),
         }
-    } else if is_one_of(
-        &request.name,
-        &[
-            ToolName::ReadFile,
-            ToolName::ReadDocument,
-            ToolName::ListFiles,
-        ],
-    ) {
+    } else if is_one_of(&request.name, &[ToolName::ReadFile, ToolName::ReadDocument]) {
         // A read without a path reads the workspace, as the tools do.
         let path = request.target.clone().unwrap_or_else(|| ".".into());
         let targets = orca_tools::read_rule_targets(&root, Some(&path));
@@ -104,9 +141,8 @@ fn rule_targets(config: &RunConfig, cwd: &Path, request: &ToolRequest) -> Vec<St
     } else {
         return Vec::new();
     };
-    let mut targets = targets.unwrap_or_default();
-    if is_one_of(&request.name, &[ToolName::Glob, ToolName::ListFiles]) && root.join(&path).is_dir()
-    {
+    let mut targets = with_paths_in(cwd, targets.unwrap_or_default());
+    if searches && root.join(&path).is_dir() {
         let folders = targets
             .iter()
             .filter(|target| target.as_str() != ".")
@@ -127,6 +163,15 @@ fn glob_folder(base: &str, arguments: &serde_json::Value) -> String {
     let pattern = match arguments["pattern"].as_str() {
         Some(pattern) if arguments["mode"].as_str() != Some("fuzzy") => pattern,
         _ => return base.to_owned(),
+    };
+    // On Windows `\` is between two folders, as `/` is; elsewhere it takes
+    // the meaning from the character after it.
+    let slashed;
+    let pattern = if cfg!(windows) {
+        slashed = pattern.replace('\\', "/");
+        &slashed
+    } else {
+        pattern
     };
     let start = match pattern.find(['*', '?', '[', '{', '\\']) {
         None => pattern,
@@ -164,12 +209,19 @@ pub(crate) fn deny_rule_refusal(
         return None;
     }
     let tool = request.name.as_str();
-    let targets = rule_targets(config, cwd, request);
-    targets
+    let mut names = rule_targets(config, cwd, request);
+    let mut written = Some(request.target.as_deref());
+    if is_one_of(&request.name, &[ToolName::ReadFile, ToolName::ReadDocument]) && !names.is_empty()
+    {
+        // The path as written is one more name of the file, so that an
+        // absolute one meets only a rule written as an absolute path.
+        names.extend(request.target.clone());
+        written = None;
+    }
+    names
         .iter()
-        .map(|target| Some(target.as_str()))
-        .chain([request.target.as_deref()])
-        .find_map(|target| policy.deny_rule_for_tool(approval, tool, target))
+        .find_map(|name| policy.deny_rule_for_name(approval, tool, name))
+        .or_else(|| policy.deny_rule_for_tool(approval, tool, written?))
 }
 
 /// Why the approval gate denies `call`, which a background turn parked in
@@ -199,7 +251,7 @@ pub fn parked_call_gate_denial(
         preview: None,
     };
     if gate_asks_the_policy(&request.name, call.action) {
-        let resolution = parked_call_resolution(policy, workspace, call);
+        let resolution = parked_call_resolution(policy, config, workspace, call);
         return (resolution.decision == ApprovalDecision::Deny).then_some(resolution.reason);
     }
     deny_rule_refusal(policy, config, workspace, &approval, &request)
@@ -207,13 +259,14 @@ pub fn parked_call_gate_denial(
 }
 
 /// How `policy` resolves `call`, which a background turn parked in
-/// `workspace`, as the approval gate resolves it when the call goes on:
-/// for a write, a rule also meets the file it writes
-/// ([`written_rule_targets`]). A surface lets the call go on by itself only
+/// `workspace`, as the approval gate resolves it when the call goes on: a
+/// rule also meets the file a write or a `read_document` names
+/// ([`gate_rule_targets`]). A surface lets the call go on by itself only
 /// where this allows it, since the gate does not ask again about a call
 /// let go on.
 pub fn parked_call_resolution(
     policy: &ApprovalPolicy,
+    config: &RunConfig,
     workspace: &Path,
     call: &PendingToolCallSummary,
 ) -> ApprovalResolution {
@@ -236,6 +289,6 @@ pub fn parked_call_resolution(
         &approval,
         &call.name,
         call.target.as_deref(),
-        &written_rule_targets(workspace, &request),
+        &gate_rule_targets(config, workspace, &request, &[]),
     )
 }

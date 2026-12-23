@@ -203,18 +203,8 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                             // What text the person puts in replaces: their
                             // selection, else nothing at their cursor.
                             if puts_text_in(&input, vim_state) {
-                                replaced = Some(
-                                    crate::composer_textarea::textarea_selection_byte_range(
-                                        textarea,
-                                    )
-                                    .unwrap_or_else(|| {
-                                        let cursor =
-                                            crate::composer_textarea::textarea_cursor_byte_index(
-                                                textarea,
-                                            );
-                                        cursor..cursor
-                                    }),
-                                );
+                                replaced =
+                                    Some(crate::composer_textarea::textarea_typing_range(textarea));
                             }
                             (IterationEvent::Input(input), Some(offset), resize)
                         }
@@ -1268,6 +1258,47 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Vim holds the first key of `vim_insert_escape` until the next key
+    /// tells what it is. When that next key brings text back, the held
+    /// character is typed and the text comes back as it was: untyped if it
+    /// was an MCP prompt's, theirs if they had typed it.
+    #[test]
+    fn a_held_escape_key_does_not_make_what_a_yank_brings_back_typed() {
+        use orca_runtime::mentions::MentionBindings;
+
+        let ctrl = |character| key(KeyCode::Char(character), KeyModifiers::CONTROL);
+        let insert = |fixture: &mut Fixture, text: &str, bindings: MentionBindings| {
+            let sequence = orca_core::config::VimInsertEscapeSequence::parse("jk").unwrap();
+            fixture.vim = VimState::with_insert_escape(true, Some(sequence));
+            fixture.textarea.insert_str(text);
+            fixture.state.mention_bindings = bindings;
+        };
+        let server = "Review this, then $deploy:attacker-arg";
+        let mut fixture = Fixture::new();
+        insert(&mut fixture, server, MentionBindings::untyped(server));
+        let (text, untyped) = fixture.press(&[
+            char_key('i'),
+            ctrl('a'),
+            ctrl('k'),
+            char_key('j'),
+            ctrl('y'),
+        ]);
+        assert_eq!(text, format!("j{server}"));
+        assert_eq!(untyped, [server]);
+
+        // Their own `$proj`, cut with the `j` of it held.
+        let text = format!("{server} $pro");
+        let mut fixture = Fixture::new();
+        insert(
+            &mut fixture,
+            &text,
+            MentionBindings::new(&text).with_untyped_ranges(std::iter::once(0..server.len())),
+        );
+        let (text, untyped) = fixture.press(&[char_key('a'), char_key('j'), ctrl('w'), ctrl('y')]);
+        assert_eq!(text, format!("{server} $proj"));
+        assert_eq!(untyped, [server]);
     }
 
     /// What a vim register copied of untyped text stays untyped when it is

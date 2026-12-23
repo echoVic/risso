@@ -667,6 +667,203 @@ fn a_deny_rule_for_grep_holds_for_the_path_it_searches() {
     assert!(everywhere.contains("plain notes"), "{everywhere}");
 }
 
+/// A rule for what a folder holds covers a `grep` of that folder, or of a
+/// folder in it, which reads the files the rule is about.
+#[test]
+fn a_rule_for_a_folder_covers_a_search_of_it() {
+    use serde_json::json;
+    let (dir, _home, mut config) = a_workspace_with_a_secret(
+        ApprovalMode::Suggest,
+        vec![PermissionRule::new("grep", "vault/**", Decision::Deny)],
+    );
+    std::fs::create_dir_all(dir.path().join("vault/inner")).unwrap();
+    std::fs::write(dir.path().join("vault/key.txt"), SECRET).unwrap();
+    std::fs::write(dir.path().join("vault/inner/deep.txt"), SECRET).unwrap();
+    let calls = [
+        ("grep", json!({"pattern": "launch", "path": "vault"})),
+        (
+            "grep",
+            json!({"pattern": "launch", "path": "./vault/inner/"}),
+        ),
+    ];
+    let mut replies = replies_calling_each(&calls);
+    replies.insert(
+        calls.len(),
+        reply_calling(&[(
+            "notes",
+            "grep",
+            json!({"pattern": "plain", "path": "notes.txt"}),
+        )]),
+    );
+    let provider = serve_scripted_provider(&mut config, replies);
+    let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+    for (tool, arguments) in &calls {
+        assert_eq!(
+            run(&config, &mut session),
+            RunStatus::ApprovalRequired,
+            "{tool} {arguments}"
+        );
+    }
+    assert_eq!(run(&config, &mut session), RunStatus::Success);
+    let requests = provider.join().unwrap();
+    the_secret_never_reached_the_model(&requests);
+    let last = requests.last().unwrap();
+    for (index, folder) in ["vault/", "vault/inner"].into_iter().enumerate() {
+        assert_eq!(
+            result_of(last, &format!("write-{index}")),
+            format!("ERROR: permission deny rule matches grep {folder}")
+        );
+    }
+    assert!(result_of(last, "notes").contains("plain notes"));
+}
+
+/// `read_document` reaches out, so the mode is asked about it, but it reads
+/// a file as well: a deny rule holds, and a prompt rule asks, however the
+/// path is written.
+#[test]
+fn a_rule_for_read_document_holds_however_its_path_is_written() {
+    use serde_json::json;
+    for (decision, refusal) in [
+        (
+            Decision::Deny,
+            "permission deny rule matches read_document secret.pdf",
+        ),
+        (Decision::Prompt, "interactive confirmation unavailable"),
+    ] {
+        let (dir, _home, mut config) = a_workspace_with_a_secret(
+            ApprovalMode::FullAuto,
+            vec![PermissionRule::new("read_document", "secret*", decision)],
+        );
+        // Nobody answers here: a call that asks is refused as unanswered.
+        config.output_format = OutputFormat::Jsonl;
+        let workspace = dir.path().canonicalize().unwrap();
+        std::fs::write(workspace.join("secret.pdf"), SECRET).unwrap();
+        let absolute = workspace.join("secret.pdf").display().to_string();
+        let calls = [
+            ("read_document", json!({"path": "secret.pdf"})),
+            ("read_document", json!({"path": "./secret.pdf"})),
+            ("read_document", json!({"path": absolute})),
+        ];
+        let provider = serve_scripted_provider(&mut config, replies_calling_each(&calls));
+        let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+        for (tool, arguments) in &calls {
+            assert_eq!(
+                run(&config, &mut session),
+                RunStatus::ApprovalRequired,
+                "{decision:?} {tool} {arguments}"
+            );
+        }
+        assert_eq!(run(&config, &mut session), RunStatus::Success);
+        let requests = provider.join().unwrap();
+        for index in 0..calls.len() {
+            let result = result_of(requests.last().unwrap(), &format!("write-{index}"));
+            assert!(result.contains(refusal), "{decision:?}: {result}");
+        }
+    }
+}
+
+/// A rule written relative to the workspace is about what the workspace
+/// holds, not about the folders the workspace itself is in: `**/vault/**`
+/// covers `vault/key.txt` of a workspace in a folder called `vault`, and
+/// none of its other files, for a read and for a write.
+#[test]
+fn a_relative_rule_is_not_about_the_folders_the_workspace_is_in() {
+    use serde_json::json;
+    let (dir, _home, mut config) = a_workspace_with_a_secret(
+        ApprovalMode::FullAuto,
+        vec![
+            PermissionRule::new("read_file", "**/vault/**", Decision::Deny),
+            PermissionRule::new("write_file", "**/vault/**", Decision::Deny),
+        ],
+    );
+    let workspace = dir.path().join("vault/project");
+    std::fs::create_dir_all(workspace.join("vault")).unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    std::fs::write(workspace.join("vault/key.txt"), SECRET).unwrap();
+    std::fs::write(workspace.join("notes.txt"), "plain notes").unwrap();
+    config.cwd = Some(workspace.clone());
+    let absolute = workspace.join("notes.txt").display().to_string();
+    let denied = [
+        ("read_file", json!({"path": "vault/key.txt"})),
+        (
+            "write_file",
+            json!({"path": "./vault/key.txt", "content": "overwritten"}),
+        ),
+    ];
+    let mut replies = replies_calling_each(&denied);
+    replies.insert(
+        denied.len(),
+        reply_calling(&[
+            ("read", "read_file", json!({"path": "notes.txt"})),
+            ("absolute", "read_file", json!({"path": absolute})),
+            (
+                "write",
+                "write_file",
+                json!({"path": "new.txt", "content": "new"}),
+            ),
+        ]),
+    );
+    let provider = serve_scripted_provider(&mut config, replies);
+    let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+    for (tool, arguments) in &denied {
+        assert_eq!(
+            run(&config, &mut session),
+            RunStatus::ApprovalRequired,
+            "{tool} {arguments}"
+        );
+    }
+    assert_eq!(run(&config, &mut session), RunStatus::Success);
+    let requests = provider.join().unwrap();
+    the_secret_never_reached_the_model(&requests);
+    let last = requests.last().unwrap();
+    for read in ["read", "absolute"] {
+        assert!(result_of(last, read).contains("plain notes"), "{read}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("new.txt")).unwrap(),
+        "new"
+    );
+}
+
+/// A rule written with the path the session was started in holds, also
+/// when that path goes through a link.
+#[cfg(unix)]
+#[test]
+fn an_absolute_rule_holds_by_the_path_the_session_has() {
+    use serde_json::json;
+    let (dir, _home, mut config) = a_workspace_with_a_secret(ApprovalMode::FullAuto, Vec::new());
+    let link = dir.path().join("link");
+    std::fs::create_dir(dir.path().join("project")).unwrap();
+    std::fs::write(dir.path().join("project/key.txt"), SECRET).unwrap();
+    std::os::unix::fs::symlink("project", &link).unwrap();
+    config.cwd = Some(link.clone());
+    let rule = link.join("key.txt").display().to_string();
+    config.permission_rules.rules = ["read_file", "write_file"]
+        .map(|tool| PermissionRule::new(tool, rule.clone(), Decision::Deny))
+        .into();
+    let calls = [
+        ("read_file", json!({"path": "key.txt"})),
+        (
+            "write_file",
+            json!({"path": "key.txt", "content": "overwritten"}),
+        ),
+    ];
+    let provider = serve_scripted_provider(&mut config, replies_calling_each(&calls));
+    let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+    for (tool, arguments) in &calls {
+        assert_eq!(
+            run(&config, &mut session),
+            RunStatus::ApprovalRequired,
+            "{tool} {arguments}"
+        );
+    }
+    assert_eq!(run(&config, &mut session), RunStatus::Success);
+    the_secret_never_reached_the_model(&provider.join().unwrap());
+}
+
 /// A rule for what a folder holds, such as `vault/**`, covers a `glob` or
 /// `list_files` call that lists that folder, whether the folder is the
 /// call's `path` or the part of the glob pattern before its first wildcard;
@@ -694,6 +891,7 @@ fn a_rule_for_a_folder_covers_a_listing_of_it() {
             "list_files",
             json!({"path": "./vault/inner", "pattern": "*.txt"}),
         ),
+        ("list_files", json!({"pattern": "vault/*"})),
     ];
     let mut replies = replies_calling_each(&calls);
     replies.insert(

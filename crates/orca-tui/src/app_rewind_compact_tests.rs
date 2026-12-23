@@ -134,6 +134,32 @@ fn esc_after_compact_removes_the_rows_of_a_turn_that_ran_a_tool() {
     });
 }
 
+/// Esc after `/compact` until the conversation's first message is taken
+/// back: the compaction kept that message, so its rows go with those of the
+/// messages sent since, and none is left. Before, the first message's rows
+/// stayed: the view took them for a turn the summary stood for.
+#[test]
+fn esc_after_compact_removes_the_rows_of_the_first_message() {
+    let first = "bash echo hello-from-bash";
+    for sent_since in [None, Some("second prompt")] {
+        with_orca_home(|home| {
+            let mut harness =
+                AttachedHostedTuiHarness::start(compact_config(home, HistoryMode::Record));
+            harness.typed_turn(first);
+            let expected = before(&harness.switched_back(), &format!("user: {first}"));
+            harness.compacts();
+            if let Some(prompt) = sent_since {
+                harness.typed_turn(prompt);
+                assert_eq!(harness.escapes(), prompt);
+            }
+
+            assert_eq!(harness.escapes(), first);
+
+            assert_three_views_after_compact(harness, home, &expected);
+        });
+    }
+}
+
 /// A rewind to a message given while a turn ran keeps what the turn showed
 /// before it. After `/compact`, which keeps or summarizes that first part,
 /// a reopened conversation still shows it. Before, opening the conversation

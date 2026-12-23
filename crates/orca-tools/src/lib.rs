@@ -343,11 +343,14 @@ pub fn read_rule_targets(root: &Path, target: Option<&str>) -> Option<Vec<String
 
 /// `path`, an absolute path, as a rule written as one names it: with `/`
 /// between its parts on Windows too, and without the `\\?\` prefix a
-/// resolved Windows path has.
-fn absolute_rule_target(path: &Path) -> Option<String> {
+/// resolved Windows path has (`\\?\UNC\` for one on another computer).
+pub fn absolute_rule_target(path: &Path) -> Option<String> {
     let path = path.to_str()?;
     if cfg!(windows) {
-        let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+        let path = match path.strip_prefix(r"\\?\UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => path.strip_prefix(r"\\?\").unwrap_or(path).to_owned(),
+        };
         Some(path.replace('\\', "/"))
     } else {
         Some(path.to_owned())
@@ -382,11 +385,19 @@ pub fn write_rule_targets(cwd: &Path, target: Option<&str>) -> Option<Vec<String
     };
     // An absolute path may name the workspace as the session has it, not
     // as it resolves.
-    let written_label = label(&written).or_else(|| {
-        let relative = lexically_normalized(&cwd.join(target));
-        let relative = relative.strip_prefix(cwd).ok()?;
-        label(&root.join(relative))
-    });
+    let written_label = label(&written)
+        .or_else(|| {
+            let relative = lexically_normalized(&cwd.join(target));
+            let relative = relative.strip_prefix(cwd).ok()?;
+            label(&root.join(relative))
+        })
+        .or_else(|| {
+            // Nor as either: on Windows with another case, or without the
+            // prefix of a resolved path. The tools find the file all the
+            // same, so its place in the workspace is the one they find.
+            let path = resolve_workspace_write_path(cwd, target).ok()?;
+            label(&root.join(path.strip_prefix(cwd).ok()?))
+        });
     let reached = written_label
         .as_deref()
         .and_then(|written| reached_path(&root.join(written), 0));
@@ -828,6 +839,35 @@ mod tests {
             resolve_workspace_path(plain, Some("C:foo")).unwrap_err(),
             "drive-relative paths are not supported: C:foo",
         );
+    }
+
+    /// The tools find a file by a path in another case, or without the
+    /// prefix of a resolved one, so a rule for it meets a write to it there.
+    #[cfg(windows)]
+    #[test]
+    fn windows_write_rules_meet_a_file_however_its_absolute_path_is_written() {
+        let fixture = workspace_tempdir().unwrap();
+        let verbatim = fixture.path().canonicalize().unwrap();
+        let plain = PathBuf::from(verbatim.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+        fs::write(plain.join("secret.txt"), "").unwrap();
+        for name in ["secret.txt", "missing.txt"] {
+            let written = plain.join(name).to_str().unwrap().to_owned();
+            for cwd in [&verbatim, &plain] {
+                for target in [
+                    written.clone(),
+                    written.replace('\\', "/"),
+                    written.to_ascii_uppercase(),
+                    verbatim.join(name).to_str().unwrap().to_owned(),
+                ] {
+                    let targets = write_rule_targets(cwd, Some(&target)).unwrap_or_default();
+                    assert!(
+                        targets.iter().any(|known| known.eq_ignore_ascii_case(name)),
+                        "{target} in {}: {targets:?}",
+                        cwd.display()
+                    );
+                }
+            }
+        }
     }
 
     #[cfg(windows)]

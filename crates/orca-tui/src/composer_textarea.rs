@@ -126,6 +126,15 @@ pub(crate) fn textarea_cursor_byte_index(textarea: &TextArea) -> usize {
 }
 
 /// Where the selection is in the text, in bytes, when there is one.
+/// What text put in the input replaces: the selection, or the empty range at
+/// the cursor.
+pub(crate) fn textarea_typing_range(textarea: &TextArea) -> std::ops::Range<usize> {
+    textarea_selection_byte_range(textarea).unwrap_or_else(|| {
+        let cursor = textarea_cursor_byte_index(textarea);
+        cursor..cursor
+    })
+}
+
 pub(crate) fn textarea_selection_byte_range(textarea: &TextArea) -> Option<std::ops::Range<usize>> {
     let ((start_row, start_column), (end_row, end_column)) = textarea.selection_range()?;
     let lines = textarea.lines();

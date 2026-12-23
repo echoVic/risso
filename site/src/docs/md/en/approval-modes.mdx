@@ -405,8 +405,10 @@ strictest wins. A rule matches the tool name and the call's target: the command
 line for `bash`, and the path for file tools. In a `bash` pattern, `*` matches
 any text, `/` included, so `rm -rf *` also catches `rm -rf /tmp/build`. In a
 path pattern, `*` and `?` stay within one directory and `**` crosses
-directories. On Windows, matching ignores ASCII case. Rules cannot lift plan
-mode's limits.
+directories. On Windows, matching ignores ASCII case, and a `\` in a path
+pattern is a `/`; on macOS, a deny or `prompt` rule ignores ASCII case for the
+file or folder a call reaches, since `SECRET.txt` opens `secret.txt` there.
+Rules cannot lift plan mode's limits.
 
 A deny rule holds for every call it names, reads included: a `read_file` or a
 read-only MCP call a deny rule covers does not run, whether the model makes it
@@ -435,14 +437,17 @@ workspace and a link to `secret.txt` all match `secret*`, in every mode, and a
 path as the call wrote it, so these names never let a write run that would
 otherwise ask.
 
-A rule for one of these file tools written as an absolute path, such as
-`/home/me/project/secret.txt` or `/home/me/project/vault/**`, matches the
-absolute path the tool resolves, so it covers a call that names the file
-relative to the workspace as well.
+A deny or `prompt` rule for one of these file tools, or for `apply_patch`,
+written as an absolute path, such as `/home/me/project/secret.txt` or
+`/home/me/project/vault/**`, matches the absolute path the tool resolves, so it
+covers a call that names the file relative to the workspace as well. A rule
+that is not an absolute path is about what the workspace holds: it does not
+match for the name of a folder the workspace itself is in, except for a write
+whose call gives an absolute path, which is matched as written too.
 
 A rule for `glob` or `list_files` matches the folder the listing begins in:
-its `path`, joined for `glob` to the part of the pattern before the folder its
-first wildcard is in, so `{"pattern": "vault/*.txt"}` begins in `vault`. A
+its `path`, joined to the part of the `pattern` before the folder its first
+wildcard is in, so `{"pattern": "vault/*.txt"}` begins in `vault`. A
 rule for what a folder holds, such as `vault/**`, covers a listing of that
 folder and of any folder in it; `vault/*` covers a listing of `vault` itself.
 A listing that begins in a folder above, such as `{"pattern": "**/*.txt"}`, is
@@ -456,7 +461,8 @@ gives.
 
 A rule for `grep` matches its search pattern, and the file or folder its
 `path` names, resolved as a read's path is; a `grep` without a `path` names the
-workspace. A rule matches the path a call names, not every file the call
+workspace. A rule for what a folder holds, such as `vault/**`, covers a search
+of that folder and of any folder in it. A rule matches the path a call names, not every file the call
 reads: a search of a folder reads each file in it, and a shell command can read
 a file it does not name. To keep a file from being read, deny `read_file`,
 `read_document` and `grep` for its path; list it in the workspace's `.ignore`

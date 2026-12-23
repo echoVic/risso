@@ -169,7 +169,7 @@
       "deny-rule-symlinked-write-fixture",
       "crates/orca-runtime/src/deny_rule_tests.rs",
       "unix_std_api",
-      1
+      2
     ],
     [
       "home-migration-link-and-permission-mode-fixtures",

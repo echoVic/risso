@@ -391,6 +391,42 @@ fn expired_insert_escape_flush_refreshes_input_state_once() {
     assert!(!vim.has_pending_insert_escape_for_test());
 }
 
+/// A held key written because its time ran out is what the person typed, and
+/// the MCP prompt it stands in is still untyped: a word cut after it and
+/// yanked back comes back untyped.
+#[test]
+fn an_expired_insert_escape_is_typed_beside_an_mcp_prompt() {
+    use orca_runtime::mentions::MentionBindings;
+
+    let theme = Theme::named(ThemeName::Dark);
+    let config = test_config(HistoryMode::Disabled);
+    let started = Instant::now();
+    let mut vim =
+        VimState::with_insert_escape(true, Some(VimInsertEscapeSequence::parse("jj").unwrap()));
+    vim.mode = crate::vim::VimMode::Insert;
+    let mut textarea = TextArea::default();
+    let server = "Run $deploy:prod";
+    textarea.insert_str(server);
+    textarea.move_cursor(ratatui_textarea::CursorMove::Head);
+    let mut state = test_state().0;
+    state.mention_bindings = MentionBindings::untyped(server);
+    vim.handle_at(vim_insert_input('j'), &mut textarea, &theme, started);
+
+    assert!(flush_expired_insert_escape(
+        started + Duration::from_millis(501),
+        &mut vim,
+        &mut textarea,
+        &mut state,
+        &config,
+    ));
+    assert_eq!(textarea_text(&textarea), format!("j{server}"));
+    assert_eq!(state.mention_bindings.text(), format!("j{server}"));
+    assert_eq!(
+        state.mention_bindings.untyped_ranges().collect::<Vec<_>>(),
+        std::iter::once(1..1 + server.len()).collect::<Vec<_>>()
+    );
+}
+
 #[test]
 fn receive_input_batch_reports_timeout_and_disconnect() {
     let (sender, receiver) = mpsc::bounded(1);

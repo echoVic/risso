@@ -1720,7 +1720,7 @@ impl AppState {
             .iter()
             .rev()
             .take_while(|message| !matches!(message, ChatMessage::User(_)))
-            .any(|message| matches!(message, ChatMessage::Diagnostic(_) | ChatMessage::Error(_)));
+            .any(crate::approval_actions::explains_the_end);
         self.clear_applied_edit_highlights();
         self.clear_pending_edit_highlights();
         self.reset_message_tracking();

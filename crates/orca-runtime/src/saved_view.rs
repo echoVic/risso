@@ -110,8 +110,7 @@ pub fn read_conversation_before_turns(
     let snapshot = SessionRecordSnapshot::open(&transcript.path)?;
     let mut drawn_before = false;
     let mut first_shown = None;
-    // The first message of each turn not shown that something the view draws
-    // comes before.
+    // The first message of each turn not shown.
     let mut others: Vec<(TurnId, String)> = Vec::new();
     let mut compacted = false;
     let mut rewound_after_compaction = false;
@@ -136,8 +135,7 @@ pub fn read_conversation_before_turns(
             first_shown = id;
             break;
         }
-        if drawn_before
-            && let (Some(turn), Some(id)) = (turn_id, id)
+        if let (Some(turn), Some(id)) = (turn_id, id)
             && others.last().is_none_or(|(last, _)| *last != turn)
         {
             others.push((turn, id.as_str().to_owned()));

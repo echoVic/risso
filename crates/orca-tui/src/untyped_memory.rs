@@ -12,12 +12,13 @@
 use std::collections::VecDeque;
 use std::hash::{BuildHasher, RandomState};
 use std::ops::Range;
+use std::time::Instant;
 
 use orca_runtime::mentions::MentionBindings;
 use ratatui_textarea::TextArea;
 
 use crate::composer_textarea::{
-    textarea_cursor_byte_index, textarea_selection_byte_range, textarea_text,
+    textarea_cursor_byte_index, textarea_selection_byte_range, textarea_text, textarea_typing_range,
 };
 use crate::vim::VimState;
 
@@ -54,6 +55,26 @@ pub(crate) struct InputBefore {
     /// Where what a key copies can begin: at the selection, or at the start
     /// of the cursor's line.
     copy_starts: [Option<usize>; 2],
+    /// The key vim held, with the input as it is once that key is written.
+    held: Option<((char, Instant), HeldKeyWritten)>,
+}
+
+/// The input once the key vim held is written in it.
+struct HeldKeyWritten {
+    text: String,
+    replaced: Range<usize>,
+    cursor: usize,
+    copy_starts: [Option<usize>; 2],
+}
+
+/// Where what a key copies of `textarea` can begin.
+fn copy_starts(textarea: &TextArea<'_>) -> [Option<usize>; 2] {
+    let selection = textarea_selection_byte_range(textarea);
+    let line = textarea.lines()[..textarea.cursor().0]
+        .iter()
+        .map(|line| line.len() + 1)
+        .sum();
+    [selection.map(|range| range.start), Some(line)]
 }
 
 impl InputBefore {
@@ -62,18 +83,43 @@ impl InputBefore {
         textarea: &TextArea<'_>,
         vim_state: &VimState,
     ) -> Self {
-        let selection = textarea_selection_byte_range(textarea);
-        let line = textarea.lines()[..textarea.cursor().0]
-            .iter()
-            .map(|line| line.len() + 1)
-            .sum();
+        let held = vim_state.held_key().map(|key| {
+            let mut written = textarea.clone();
+            written.insert_char(key.0);
+            let written = HeldKeyWritten {
+                text: textarea_text(&written),
+                replaced: textarea_typing_range(textarea),
+                cursor: textarea_cursor_byte_index(&written),
+                copy_starts: copy_starts(&written),
+            };
+            (key, written)
+        });
         Self {
             text: textarea_text(textarea),
             bindings: bindings.clone(),
             yank: textarea.yank_text(),
             register_writes: vim_state.register_writes().0,
-            copy_starts: [selection.map(|range| range.start), Some(line)],
+            copy_starts: copy_starts(textarea),
+            held,
         }
+    }
+
+    /// When the event wrote the key vim held, the input as that key left it:
+    /// the key is the person's typing, and what the event did comes after it.
+    fn past_held_key(&mut self, bindings: &mut MentionBindings, vim_state: &VimState) {
+        let Some((key, written)) = self.held.take() else {
+            return;
+        };
+        if vim_state.held_key() == Some(key) || self.bindings.text() != self.text {
+            return;
+        }
+        self.bindings
+            .reconcile_edit(&written.text, Some(written.replaced), written.cursor);
+        if bindings.text() == self.text {
+            *bindings = self.bindings.clone();
+        }
+        self.text = written.text;
+        self.copy_starts = written.copy_starts;
     }
 }
 
@@ -89,12 +135,19 @@ impl UntypedMemory {
     pub(crate) fn after_event(
         &mut self,
         bindings: &mut MentionBindings,
-        before: InputBefore,
+        mut before: InputBefore,
         replaced: Option<Range<usize>>,
         textarea: &TextArea<'_>,
         vim_state: &VimState,
     ) {
         let text = textarea_text(textarea);
+        // A key that puts text in puts the held one in with it.
+        if replaced.is_none() && text != before.text {
+            if before.bindings.text() == before.text {
+                self.remember_draft(&before.bindings);
+            }
+            before.past_held_key(bindings, vim_state);
+        }
         let changed = text != before.text;
         let known_before = before.bindings.text() == before.text;
         if changed && known_before {

@@ -14,39 +14,63 @@ use crate::types::{AppState, AppStatus, ApprovalOption};
 /// runtime's "approval required" diagnostic.
 pub(crate) const DENIED_APPROVAL_NOTICE: &str = "Denied. Tell Risso what to do instead.";
 
-/// The line that ends the last turn of `rows`: `ending`, or, when a deny rule
-/// or the mode refused the call that stopped the turn, what refused it and
-/// what the person can do. The runtime ends such a turn as one whose
-/// approval nobody could be asked for, but nobody was to be asked.
+/// What begins the line for a turn a deny rule or the mode stopped.
+const STOPPED: &str = "Stopped: ";
+
+/// Whether `row` says why a turn ended as it did: an error, or a line
+/// [`closing_line`] puts in the place of one.
+pub(crate) fn explains_the_end(row: &ChatMessage) -> bool {
+    match row {
+        ChatMessage::Diagnostic(_) | ChatMessage::Error(_) => true,
+        ChatMessage::System { text, .. } => {
+            text == DENIED_APPROVAL_NOTICE || text.starts_with(STOPPED)
+        }
+        _ => false,
+    }
+}
+
+/// The line that ends the last turn of `rows`: `ending`, or, for a turn a
+/// refused call stopped, who refused it and what the person can do. That is a
+/// deny rule or the mode when the last refused call was theirs; else the
+/// person, when `answered_no` says they answered one of the turn's approvals
+/// no. The runtime ends each of these as a turn whose approval nobody could
+/// be asked for.
 pub(crate) fn closing_line(
     ending: crate::diagnostics::TuiDiagnostic,
-    rows: &[crate::transcript_state::ChatMessage],
-) -> crate::transcript_state::ChatMessage {
-    use crate::transcript_state::ChatMessage;
+    rows: &[ChatMessage],
+    answered_no: bool,
+) -> ChatMessage {
     use orca_approval::PolicyRefusal;
-    let refusal = (ending.code() == "permission.approval_unavailable")
-        .then(|| {
-            rows.iter()
-                .rev()
-                .take_while(|row| !matches!(row, ChatMessage::User(_)))
-                .find_map(|row| match row {
-                    ChatMessage::ToolCall { status, output, .. } if status == "denied" => {
-                        Some(output.as_deref().and_then(PolicyRefusal::of_reason))
-                    }
+    if ending.code() != "permission.approval_unavailable" {
+        return ChatMessage::Diagnostic(ending);
+    }
+    let refusal = rows
+        .iter()
+        .rev()
+        .take_while(|row| !matches!(row, ChatMessage::User(_)))
+        .find_map(|row| match row {
+            ChatMessage::ToolCall { status, output, .. } => {
+                let refusal = output.as_deref().and_then(PolicyRefusal::of_reason);
+                match status.as_str() {
+                    "denied" => Some(refusal),
+                    // An attached conversation's rows do not tell a refused
+                    // call from a failed one.
+                    "failed" => refusal.map(Some),
                     _ => None,
-                })
+                }
+            }
+            _ => None,
         })
-        .flatten()
         .flatten();
     let text = match refusal {
-        Some(PolicyRefusal::Rule) => {
-            "Stopped: a deny rule refused a call. Change the rule in the config, or tell Risso what to do instead."
-                .to_string()
-        }
+        Some(PolicyRefusal::Rule) => format!(
+            "{STOPPED}a deny rule refused a call. Change the rule in the config, or tell Risso what to do instead."
+        ),
         Some(PolicyRefusal::Mode(mode)) => format!(
-            "Stopped: {} mode refused a call. Change the mode with Shift+Tab, or tell Risso what to do instead.",
+            "{STOPPED}{} mode refused a call. Change the mode with Shift+Tab, or tell Risso what to do instead.",
             mode.as_str()
         ),
+        None if answered_no => DENIED_APPROVAL_NOTICE.to_string(),
         None => return ChatMessage::Diagnostic(ending),
     };
     ChatMessage::System {

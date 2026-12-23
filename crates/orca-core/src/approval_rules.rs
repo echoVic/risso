@@ -106,6 +106,28 @@ impl CompiledPermissionRules {
             .map(|rule| rule.decision)
             .max()
     }
+
+    /// The strictest of the deny and prompt rules that match `name`, a name
+    /// Risso found for what a call to `tool` reaches, such as the path a
+    /// read resolves to. It is matched as the file system would find the
+    /// file: without regard to ASCII case on macOS and Windows, and with a
+    /// `\` of the pattern as `/` on Windows. A name that is an absolute
+    /// path is matched only by a pattern written as one: `**/vault/**` is
+    /// about the folders in the workspace, not those the workspace is in.
+    pub fn strictest_for_name(&self, tool: &str, name: &str) -> Option<Decision> {
+        self.rules
+            .iter()
+            .filter(|rule| {
+                rule.decision != Decision::Allow
+                    && rule.matches_tool(tool)
+                    && rule
+                        .pattern
+                        .as_ref()
+                        .is_none_or(|pattern| pattern.matches_name(name))
+            })
+            .map(|rule| rule.decision)
+            .max()
+    }
 }
 
 impl CompiledPermissionRule {
@@ -258,6 +280,28 @@ impl CompiledGlob {
         }
     }
 
+    /// As [`Self::matches`], for a name ([`CompiledPermissionRules::strictest_for_name`]).
+    fn matches_name(&self, name: &str) -> bool {
+        let folded = |text: &[u8]| {
+            text.iter()
+                .map(|byte| match byte {
+                    b'\\' if cfg!(windows) => b'/',
+                    byte if cfg!(any(windows, target_os = "macos")) => byte.to_ascii_lowercase(),
+                    byte => *byte,
+                })
+                .collect::<Vec<_>>()
+        };
+        let is_absolute = |path: &[u8]| {
+            path.first() == Some(&b'/')
+                || (cfg!(windows)
+                    && path.len() > 1
+                    && path[0].is_ascii_alphabetic()
+                    && path[1] == b':')
+        };
+        let (pattern, name) = (folded(&self.pattern), folded(name.as_bytes()));
+        (is_absolute(&pattern) || !is_absolute(&name)) && glob_matches(&pattern, &name, self.target)
+    }
+
     fn matches(&self, value: &str) -> bool {
         #[cfg(windows)]
         {
@@ -398,6 +442,47 @@ mod tests {
             rules: vec![PermissionRule::whole_tool("glob", Decision::Deny)],
         });
         assert_eq!(rules.matching_decision("grep", Some(".")), None);
+    }
+
+    #[test]
+    fn a_name_of_what_a_call_reaches_meets_deny_and_prompt_rules_only() {
+        let decision_for = |pattern: &str, decision, name: &str| {
+            CompiledPermissionRules::from_rules(PermissionRules {
+                rules: vec![PermissionRule::new("write_file", pattern, decision)],
+            })
+            .strictest_for_name("write_file", name)
+        };
+        for decision in [Decision::Deny, Decision::Prompt] {
+            assert_eq!(decision_for(".env*", decision, ".env"), Some(decision));
+            assert_eq!(
+                decision_for("/work/vault/**", decision, "/work/vault/key.txt"),
+                Some(decision)
+            );
+            // A relative pattern is not about the folders above the
+            // workspace, which only an absolute name holds.
+            assert_eq!(
+                decision_for("**/vault/**", decision, "/work/vault/project/main.rs"),
+                None
+            );
+            assert_eq!(
+                decision_for("**/vault/**", decision, "vault/key.txt"),
+                Some(decision)
+            );
+            // The file system finds `.env` by `.ENV` on macOS and Windows.
+            assert_eq!(
+                decision_for(".env*", decision, ".ENV"),
+                cfg!(any(windows, target_os = "macos")).then_some(decision)
+            );
+            assert_eq!(
+                decision_for(r"vault\**", decision, "vault/key.txt"),
+                cfg!(windows).then_some(decision)
+            );
+            assert_eq!(
+                decision_for(r"C:\work\vault\**", decision, "c:/work/vault/key.txt"),
+                cfg!(windows).then_some(decision)
+            );
+        }
+        assert_eq!(decision_for("**", Decision::Allow, "notes.txt"), None);
     }
 
     #[test]

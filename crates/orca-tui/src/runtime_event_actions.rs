@@ -11,6 +11,7 @@ use crate::composer_textarea::{
     NOTHING_TO_BACKTRACK_HINT, expand_pending_pastes_with_bindings, make_composer_with_bindings,
     make_textarea_with_text, textarea_text,
 };
+use crate::insert_escape::write_held_key;
 use crate::protocol::{TuiEvent, UserAction};
 use crate::terminal_presentation::{TerminalNotification, TerminalPresentation};
 use crate::theme::Theme;
@@ -65,7 +66,7 @@ pub(crate) fn handle_interaction_response_ack(
                 if let Some(visible_text) =
                     state.restore_pending_interaction_submission(&key, message)
                 {
-                    vim_state.flush_pending_insert_escape(textarea);
+                    write_held_key(state, vim_state, textarea);
                     vim_state.reset_insert(textarea, theme);
                     sync_vim_mode_label(state, vim_state);
                     *textarea = make_composer_with_bindings(
@@ -95,7 +96,7 @@ fn apply_interaction_operation_rejection(
     let previous_status = state.status;
     state.update(TuiEvent::OperationRejected(message));
     if state.status != previous_status {
-        vim_state.flush_pending_insert_escape(textarea);
+        write_held_key(state, vim_state, textarea);
         vim_state.cancel_pending_command();
     }
 }
@@ -208,7 +209,7 @@ pub(crate) fn append_to_draft(
     vim_state: &mut VimState,
     theme: &Theme,
 ) {
-    vim_state.flush_pending_insert_escape(textarea);
+    write_held_key(state, vim_state, textarea);
     vim_state.reset_insert(textarea, theme);
     sync_vim_mode_label(state, vim_state);
     let mut draft = textarea_text(textarea);
@@ -226,7 +227,7 @@ fn restore_conversation_draft(
 ) {
     use crate::queued_input::QueuedComposerState;
 
-    vim_state.flush_pending_insert_escape(textarea);
+    write_held_key(state, vim_state, textarea);
     let visible_text = textarea_text(textarea);
     let images = state.composer_images.attachments_for_text(&visible_text);
     let previous_draft = QueuedComposerState {
@@ -304,7 +305,7 @@ pub(crate) fn handle_runtime_event(
         && !crate::types::ApprovalDialog::is_confirmation_preview(tool, preview.as_deref())
         && state.approval_is_allowlisted(tool, target.as_deref())
     {
-        vim_state.flush_pending_insert_escape(textarea);
+        write_held_key(state, vim_state, textarea);
         vim_state.cancel_pending_command();
         let _ = action_tx.send(UserAction::RespondToInteraction {
             key: key.clone(),
@@ -355,7 +356,7 @@ pub(crate) fn handle_runtime_event(
             })
             .collect::<Vec<_>>();
         if !returned.is_empty() {
-            vim_state.flush_pending_insert_escape(textarea);
+            write_held_key(state, vim_state, textarea);
             let mut draft = textarea_text(textarea);
             for entry in returned {
                 let input = entry.submission.input.clone();
@@ -386,7 +387,7 @@ pub(crate) fn handle_runtime_event(
         if entries.is_empty() {
             return;
         }
-        vim_state.flush_pending_insert_escape(textarea);
+        write_held_key(state, vim_state, textarea);
         let mut draft = textarea_text(textarea);
         for entry in entries {
             let input = entry.input;
@@ -410,7 +411,7 @@ pub(crate) fn handle_runtime_event(
         return;
     }
     let mut draft = returned.as_ref().map(|_| {
-        vim_state.flush_pending_insert_escape(textarea);
+        write_held_key(state, vim_state, textarea);
         textarea_text(textarea)
     });
     let workflow_notification_turn_boundary = is_workflow_notification_turn_boundary(&tui_event);
@@ -470,7 +471,7 @@ pub(crate) fn handle_runtime_event(
             | TuiEvent::ScheduleRunReturned(_)
     );
     if schedule_opening {
-        vim_state.flush_pending_insert_escape(textarea);
+        write_held_key(state, vim_state, textarea);
         let mut child_vim = vim_state.clone();
         let mut child_textarea = crate::composer_textarea::make_textarea(&child_vim, theme);
         child_vim.reset_insert(&mut child_textarea, theme);
@@ -521,7 +522,7 @@ pub(crate) fn handle_runtime_event(
         restore_conversation_draft(state, &previous, &next, textarea, vim_state, theme);
     }
     if let Some(composer) = state.take_ready_queued_composer_state() {
-        vim_state.flush_pending_insert_escape(textarea);
+        write_held_key(state, vim_state, textarea);
         vim_state.reset_insert(textarea, theme);
         sync_vim_mode_label(state, vim_state);
         state.mention_bindings = composer.mention_bindings;
@@ -540,7 +541,7 @@ pub(crate) fn handle_runtime_event(
         }
     }
     if state.status != previous_status {
-        vim_state.flush_pending_insert_escape(textarea);
+        write_held_key(state, vim_state, textarea);
         vim_state.cancel_pending_command();
     }
     if let Some(notification) = terminal_notification {
@@ -551,7 +552,7 @@ pub(crate) fn handle_runtime_event(
         remove_pending_workflow_notification_by_id(state, &id);
     }
     if let Some((prompt, untyped)) = restored_composer {
-        vim_state.flush_pending_insert_escape(textarea);
+        write_held_key(state, vim_state, textarea);
         vim_state.reset_insert(textarea, theme);
         sync_vim_mode_label(state, vim_state);
         state.composer_images.clear_attachments();
@@ -571,13 +572,13 @@ pub(crate) fn handle_runtime_event(
             make_composer_with_bindings(&draft, &mut state.mention_bindings, vim_state, theme);
     }
     if new_session_started {
-        vim_state.flush_pending_insert_escape(textarea);
+        write_held_key(state, vim_state, textarea);
         vim_state.reset_insert(textarea, theme);
         sync_vim_mode_label(state, vim_state);
         *textarea = make_textarea_with_text("", vim_state, theme);
     }
     if let Some(mut composer) = state.returned_child_edit.take() {
-        vim_state.flush_pending_insert_escape(textarea);
+        write_held_key(state, vim_state, textarea);
         let mut draft = textarea_text(textarea);
         let text = expand_pending_pastes_with_bindings(
             &composer.visible_text,
@@ -605,7 +606,7 @@ pub(crate) fn handle_runtime_event(
         }
     }
     if state.status != initial_status {
-        vim_state.flush_pending_insert_escape(textarea);
+        write_held_key(state, vim_state, textarea);
         vim_state.cancel_pending_command();
     }
     if state.viewport.auto_scroll {

@@ -349,6 +349,14 @@ fn apply_hook_stdout(stdout: &str, outcome: &mut HookOutcome) -> Result<(), Stri
     }
 }
 
+/// What begins the message that gives the model the context hooks added.
+const HOOK_CONTEXT: &str = "[Hook context]";
+
+/// Whether `content` is a message of [`conversation_with_hook_context`].
+pub(crate) fn is_hook_context(content: &str) -> bool {
+    content.starts_with(HOOK_CONTEXT)
+}
+
 pub fn conversation_with_hook_context(
     conversation: &Conversation,
     outcome: &HookOutcome,
@@ -356,7 +364,7 @@ pub fn conversation_with_hook_context(
     let mut conversation = conversation.clone();
     if !outcome.injected_context.is_empty() {
         conversation.add_system_pinned(format!(
-            "[Hook context]\n{}",
+            "{HOOK_CONTEXT}\n{}",
             outcome.injected_context.join("\n\n")
         ));
     }

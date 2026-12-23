@@ -1515,26 +1515,18 @@ impl AppState {
             TuiEvent::Diagnostic(diagnostic) => {
                 self.finish_assistant_stream();
                 self.clear_receiving_tool_progress();
-                // The runtime ends a turn whose approval was denied the same
-                // way as one nobody could approve; after the user's own "no"
-                // that is their answer, not an error. The notice explains the
-                // end, so the turn's failed status after it adds nothing.
-                if self.denied_approval_stops_turn
-                    && diagnostic.code() == "permission.approval_unavailable"
-                {
-                    self.denied_approval_stops_turn = false;
-                    self.turn_diagnostic_seen = true;
-                    self.push_message(ChatMessage::System {
-                        text: crate::approval_actions::DENIED_APPROVAL_NOTICE.to_string(),
-                        expanded: false,
-                    });
-                    return;
-                }
                 // Whatever its form, it explains the end of the turn, so the
                 // turn's failed status after it adds nothing.
                 self.turn_diagnostic_seen = true;
-                let line =
-                    crate::approval_actions::closing_line(diagnostic, &self.transcript.messages);
+                let answered_no = self.denied_approval_stops_turn;
+                if diagnostic.code() == "permission.approval_unavailable" {
+                    self.denied_approval_stops_turn = false;
+                }
+                let line = crate::approval_actions::closing_line(
+                    diagnostic,
+                    &self.transcript.messages,
+                    answered_no,
+                );
                 self.push_message(line);
             }
             // The renderer exits on it before it gets here.

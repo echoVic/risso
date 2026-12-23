@@ -1643,9 +1643,11 @@ pub(crate) fn read_snapshots(path: &Path) -> io::Result<Vec<FileSnapshotRecord>>
     Ok(snapshots)
 }
 
-/// Every `session.snapshot` record in file order, each with whether the
-/// latest `session.snapshot_retention` record evicted it (see
-/// [`SnapshotRetentionRecord`]).
+/// Every `session.snapshot` record in file order, each with whether its files
+/// can no longer be restored: the latest `session.snapshot_retention` record
+/// evicted it (see [`SnapshotRetentionRecord`]), or one written after it,
+/// whose pre-images a restore to it needs too. An earlier version could evict
+/// one and keep an older one.
 pub(crate) fn read_snapshots_and_evictions(
     path: &Path,
 ) -> io::Result<Vec<(FileSnapshotRecord, bool)>> {
@@ -1670,13 +1672,14 @@ pub(crate) fn read_snapshots_and_evictions(
             None => index < *written && snapshot.ordinal <= record.evicted_through_ordinal,
         },
     };
+    let last_evicted = snapshots
+        .iter()
+        .enumerate()
+        .rposition(|(index, snapshot)| evicted(index, snapshot));
     Ok(snapshots
         .into_iter()
         .enumerate()
-        .map(|(index, snapshot)| {
-            let evicted = evicted(index, &snapshot);
-            (snapshot, evicted)
-        })
+        .map(|(index, snapshot)| (snapshot, last_evicted.is_some_and(|last| index <= last)))
         .collect())
 }
 

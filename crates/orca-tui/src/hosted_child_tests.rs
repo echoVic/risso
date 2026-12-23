@@ -6177,9 +6177,18 @@ fn an_agents_conversation_shows_no_row_for_the_context_risso_pinned() {
     let view = |visit: &AgentVisit| {
         crate::rewind_background_tests::rows_of(&visit.state.transcript.messages)
     };
-    // The agent's turn runs: nothing is said yet.
-    assert_eq!(view(&visit), Vec::<String>::new(), "the agent's view");
-    assert_eq!(read_child_back(&child), Vec::<String>::new(), "read again");
+    // The agent's turn runs: its brief is all that can be said yet, once the
+    // turn saved it.
+    let brief = format!("user: mock_stage3 hold {}", test.child_marker.display());
+    for (rows, read) in [
+        (view(&visit), "the agent's view"),
+        (read_child_back(&child), "read again"),
+    ] {
+        assert!(
+            rows.is_empty() || rows == [brief.clone()],
+            "{read}: {rows:?}"
+        );
+    }
 
     std::fs::write(&*test.child_marker, b"").unwrap();
     wait_for_surface(&child, |snapshot| {
@@ -6191,10 +6200,7 @@ fn an_agents_conversation_shows_no_row_for_the_context_risso_pinned() {
         .then_some(())
     });
     // The agent's brief and its answer.
-    let ended = vec![
-        format!("user: mock_stage3 hold {}", test.child_marker.display()),
-        "assistant: stage3 reply hold".to_string(),
-    ];
+    let ended = vec![brief, "assistant: stage3 reply hold".to_string()];
     assert_eq!(read_child_back(&child), ended, "read again once it ended");
     test.finish_main();
     drop(visit);

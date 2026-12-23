@@ -49,6 +49,7 @@ pub(crate) fn continue_allowed_background_approvals(
             // file it writes.
             let resolution = orca_runtime::parked_call_resolution(
                 &policy,
+                config,
                 Path::new(&state.workspace_path),
                 call,
             );
