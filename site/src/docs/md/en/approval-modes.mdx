@@ -321,13 +321,16 @@ of the reply shows one row with what it runs, running and then done. When the
 reply holds several tool calls, the turn waits on the first; the others then
 run or ask in the conversation as in any turn, and none of them runs twice.
 Denying the waiting call ends the turn without running any call of the reply,
-and so does stopping the turn. An allowed call to an MCP tool is checked again
-before it runs when the tool now makes another kind of call than when the call
-started waiting, for example it was read-only and now writes: it then asks
-where such a call asks. A turn you bring back to the foreground before the
-model answers goes on as a turn in the foreground: its calls run or ask in the
-conversation. A turn you bring back while its call waits asks for that call in
-the conversation.
+and so does stopping the turn. Where the conversation shows the reply's calls,
+the waiting call's row then says denied and the others say cancelled, also
+when another terminal denied it and after a resume; a stop ends the rows the
+same way, since it ends the turn as a deny of the waiting call does. An
+allowed call to an MCP tool is checked again before it runs when the tool now
+makes another kind of call than when the call started waiting, for example it
+was read-only and now writes: it then asks where such a call asks. A turn you
+bring back to the foreground before the model answers goes on as a turn in the
+foreground: its calls run or ask in the conversation. A turn you bring back
+while its call waits asks for that call in the conversation.
 
 If another terminal answered the call first, your answer is not used. The
 turn stays where it is when the other answer arrived before yours brought the

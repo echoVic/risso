@@ -3846,6 +3846,11 @@ fn monitor_background_presentation(
             last_task = Some(snapshot_task);
         }
         if snapshot_operation_is_terminal(&attachment.baseline.snapshot, operation_id) {
+            // It ended while nothing looked, as on a reattach after a gap.
+            if let Some(ended) = projection.calls_ended_with(operation_id) {
+                let _ =
+                    send_background_presentation_event(event_tx, controller, cancellation, ended);
+            }
             detach(surface, &attachment.client);
             return Ok(());
         }
@@ -3900,6 +3905,16 @@ fn monitor_background_presentation(
                         last_task = Some(current_task);
                     }
                     if terminal {
+                        // The calls of a reply that waited end with it: the
+                        // runtime commits no end for them.
+                        if let Some(ended) = projection.calls_ended_with(operation_id) {
+                            let _ = send_background_presentation_event(
+                                event_tx,
+                                controller,
+                                cancellation,
+                                ended,
+                            );
+                        }
                         break false;
                     }
                 }

@@ -345,6 +345,43 @@ impl AppState {
         }
     }
 
+    /// Ends the row of `call`, which ended with its turn, if the row still
+    /// runs; a call with no such row gets none.
+    fn end_call_with_its_turn(&mut self, call: &crate::surface_projection::CallEndedWithItsTurn) {
+        let Some(index) = self.transcript.messages.iter().rposition(|message| {
+            matches!(
+                message,
+                ChatMessage::ToolCall { id, status, .. }
+                    if id == &call.id && matches!(status.as_str(), "running" | "receiving")
+            )
+        }) else {
+            return;
+        };
+        let mut script = false;
+        self.mutate_message(index, |message| {
+            let ChatMessage::ToolCall {
+                name,
+                status,
+                output,
+                ..
+            } = message
+            else {
+                unreachable!();
+            };
+            script = name == SCRIPT_TOOL;
+            *status = call.status.to_string();
+            *output = Some(call.output.to_string());
+        });
+        if script {
+            self.transcript
+                .script_runs
+                .entry(call.id.clone())
+                .or_insert_with(ScriptRun::live)
+                .end = Some(ScriptEnd::from_status(call.status, call.output.to_string()));
+            self.refresh_script_row(&call.id);
+        }
+    }
+
     /// Rewrites a `run_script` row from its run's parts.
     fn refresh_script_row(&mut self, id: &str) {
         let Some(run) = self.transcript.script_runs.get(id) else {
@@ -1166,6 +1203,11 @@ impl AppState {
                 self.show_known_command_end(message_index);
                 if status == "completed" {
                     self.submit_edit_highlight_for_message(message_index);
+                }
+            }
+            TuiEvent::CallsEndedWithTheirTurn(calls) => {
+                for call in calls {
+                    self.end_call_with_its_turn(&call);
                 }
             }
             TuiEvent::PlanUpdated { explanation, plan } => {
