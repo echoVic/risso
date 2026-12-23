@@ -855,7 +855,7 @@ fn notices(state: &AppState) -> Vec<String> {
 #[test]
 fn a_turn_whose_call_cannot_wait_ends_as_failed_and_the_conversation_opens() {
     a_turn_that_cannot_park(
-        |session| orca_runtime::background_turn::refuse_parking_for_test(session),
+        orca_runtime::background_turn::refuse_parking_for_test,
         |request| request.call("bash", serde_json::json!({"command": "echo first"}), 120),
     );
 }
