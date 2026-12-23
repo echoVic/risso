@@ -10695,6 +10695,37 @@ mod jsonl_resume_generation_regression_tests {
 
 /// An image of a queued message as the input block a surface operation is
 /// requested with. `None` for one that could not have been attached.
+/// Why the surface would refuse a turn's `images`, when it would: all of
+/// them over its inline limit, each within it, or one it cannot take.
+pub(super) fn surface_refused_images(
+    images: &[orca_core::conversation::ImageInput],
+) -> Option<String> {
+    let request = images
+        .iter()
+        .map(surface_image_request_block)
+        .collect::<Option<Vec<_>>>()
+        .map(|blocks| surface::SurfaceInputRequest::prompt("", None, blocks));
+    if request.as_ref().and_then(surface_request_images).is_some() {
+        return None;
+    }
+    let inline_bytes = images
+        .iter()
+        .filter_map(|image| match &image.source {
+            orca_core::conversation::ImageSource::Base64 { data, .. } => {
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.as_bytes())
+                    .ok()
+                    .map(|bytes| bytes.len())
+            }
+            _ => None,
+        })
+        .sum::<usize>();
+    Some(if inline_bytes > 5 * 1024 * 1024 {
+        "attached images exceed Risso's 5 MiB inline limit".to_string()
+    } else {
+        "an attached image could not be sent".to_string()
+    })
+}
+
 fn surface_image_request_block(
     image: &orca_core::conversation::ImageInput,
 ) -> Option<surface::SurfaceInputRequestBlock> {

@@ -19083,13 +19083,7 @@ impl ThreadActor {
             // The message goes back to the person with why, and the ones
             // behind it go on.
             Err(error) => {
-                let Some(returned) = self.prompt_queue.return_prepared(&item.id, error.clone())
-                else {
-                    return self.reject_prompt_queue_dispatch(error, "mention expansion");
-                };
-                let _ = self.persist_prompt_queue(&returned);
-                self.handle.prompt_queue_updates.send_replace(returned);
-                return self.try_drain_prompt_queue();
+                return self.return_prepared_queue_message(&item.id, error, "mention expansion");
             }
         };
         let crate::mentions::ExpandedPrompt {
@@ -19114,6 +19108,17 @@ impl ThreadActor {
         // After admission the active operation owns the head and is cancelled.
         if self.close_stopped_idle_task_queue() {
             return;
+        }
+        // Images the surface would refuse, such as ones each within its
+        // inline limit but over it together, would pause the queue: the
+        // message goes back to the person with why, as one whose mentions
+        // cannot be read does.
+        if self.task_prompt_queue.is_none()
+            && started.surface_observers.is_some()
+            && self.resident_surface.0.is_some()
+            && let Some(reason) = thread_actor_operation::surface_refused_images(&images)
+        {
+            return self.return_prepared_queue_message(&item.id, reason, "image admission");
         }
         self.reset_alarm_wakes();
         let start = match self.start_runtime_turn_on_surface(
@@ -19166,6 +19171,22 @@ impl ThreadActor {
                 self.reject_prompt_queue_dispatch(error.to_string(), "runtime start reply")
             }
         }
+    }
+
+    /// Gives the prepared queued message back to the person with why, and
+    /// goes on with the ones behind it.
+    fn return_prepared_queue_message(
+        &mut self,
+        id: &crate::prompt_queue::QueuedSubmissionId,
+        reason: String,
+        boundary: &str,
+    ) {
+        let Some(returned) = self.prompt_queue.return_prepared(id, reason.clone()) else {
+            return self.reject_prompt_queue_dispatch(reason, boundary);
+        };
+        let _ = self.persist_prompt_queue(&returned);
+        self.handle.prompt_queue_updates.send_replace(returned);
+        self.try_drain_prompt_queue();
     }
 
     fn reject_prompt_queue_dispatch(&mut self, message: String, boundary: &str) {

@@ -27116,6 +27116,79 @@ fn a_queued_message_that_cannot_be_read_comes_back_and_the_queue_goes_on() {
     host.shutdown().expect("shutdown prompt queue host");
 }
 
+/// A queued message the surface would refuse, its images each within the
+/// inline limit but over it together, comes back to the person with why,
+/// as one whose mentions cannot be read does, and the message queued behind
+/// it runs. Before, the queue paused with the reason only on stderr.
+#[test]
+fn a_queued_message_whose_images_are_over_the_limit_together_comes_back() {
+    use base64::Engine as _;
+
+    let cwd = tempfile::tempdir().unwrap();
+    let root = cwd.path().canonicalize().unwrap();
+    let host = RuntimeHost::start().expect("start prompt queue host");
+    let thread = host
+        .start_thread(
+            surface_test_config(root.clone(), HistoryMode::Record),
+            "queued images",
+        )
+        .expect("start prompt queue thread");
+    // Followed as the terminal UI follows the queue.
+    let (sender, _follows) = mpsc::channel();
+    thread.set_prompt_queue_surface_observer(
+        Arc::new(|_: &orca_core::event_schema::EventEnvelope| Ok(())),
+        sender,
+    );
+    let running = thread
+        .start_turn(
+            HostedTurnRequest::new("mock_stream_delay_ms 250"),
+            io::sink(),
+        )
+        .expect("start active turn");
+    let image = orca_core::conversation::ImageInput {
+        source: orca_core::conversation::ImageSource::Base64 {
+            media_type: "image/png".into(),
+            data: base64::engine::general_purpose::STANDARD.encode(vec![7u8; 3 * 1024 * 1024]),
+        },
+        detail: orca_core::conversation::ImageDetail::High,
+    };
+    let mut heavy = crate::prompt_queue::PromptQueueInput::text("look at these");
+    heavy.images = vec![image.clone(), image];
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: heavy.clone(),
+        })
+        .expect("queue the message with images");
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: "queued after it".into(),
+        })
+        .expect("queue the next message");
+    running.wait();
+
+    let queue = settled_prompt_queue(&thread);
+    assert!(!queue.paused, "the queue stopped at the message: {queue:?}");
+    let [returned] = queue.returned.as_slice() else {
+        panic!("the message did not come back: {queue:?}");
+    };
+    assert_eq!(returned.submission.input, heavy);
+    assert_eq!(
+        returned.reason,
+        "attached images exceed Risso's 5 MiB inline limit"
+    );
+    let snapshot = thread.snapshot().expect("thread snapshot");
+    let users = snapshot
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(users, vec!["mock_stream_delay_ms 250", "queued after it"]);
+    host.shutdown().expect("shutdown prompt queue host");
+}
+
 #[test]
 fn a_queued_prompt_turn_announces_itself_by_its_queue_turn_id() {
     let cwd = tempfile::tempdir().unwrap();
