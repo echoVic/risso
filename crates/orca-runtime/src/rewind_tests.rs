@@ -2186,6 +2186,62 @@ fn a_fork_of_a_compacted_conversation_keeps_its_summary() {
     assert_eq!(held_summary(&loaded), Some(summary), "the parent, loaded");
 }
 
+/// A fork's first turn in plan mode saves the note of the switch before its
+/// prompt. After `/compact`, a reopened fork still finds where its own turns
+/// begin, so what it took over comes before them.
+#[test]
+fn a_reopened_fork_finds_its_first_turn_after_plan_mode_and_compact() {
+    use orca_core::approval_types::ApprovalMode;
+
+    let (fixture, parent, _) = compactable_session();
+    drop(parent);
+    let (mut fork, mut fork_config) = forked_session(&fixture);
+    fork_config.model_runtime.auto_compact_token_limit = Some(20_000);
+    fork_config.model_runtime.soft_compact_token_limit = Some(10_000);
+    let note = crate::agent_common::plan_mode_switch_note(fork.conversation(), ApprovalMode::Plan)
+        .expect("a switch into plan mode");
+    live_turn(
+        &mut fork,
+        vec![
+            Message::pinned_system(note),
+            Message::user("prompt 9".to_string()),
+            reply("reply 9"),
+        ],
+    );
+    let path = fork.writer_path().expect("a saved fork").to_path_buf();
+    let own_turn = crate::saved_view::read_saved_messages(&path)
+        .expect("the saved messages")
+        .last()
+        .and_then(|message| message.turn_id.clone())
+        .expect("the fork's turn");
+    compact(&mut fork, &fork_config);
+    let fork_id = fork.session_id().expect("a saved fork").to_string();
+    drop(fork);
+
+    let transcript = load_session(&fork_id).expect("the fork reopened");
+    let earlier =
+        crate::saved_view::read_conversation_before_turns(&transcript, |turn| *turn == own_turn)
+            .expect("the saved conversation")
+            .expect("what the fork took over");
+    let words = |text: &str| text.split(' ').take(2).collect::<Vec<_>>().join(" ");
+    let drawn = earlier
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, .. } => Some(words(content)),
+            Message::Assistant {
+                content: Some(content),
+                ..
+            } => Some(words(content)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let took_over = (1..=8)
+        .flat_map(|turn| [format!("prompt {turn}"), format!("reply {turn}")])
+        .collect::<Vec<_>>();
+    assert_eq!(drawn, took_over);
+}
+
 /// The [`short_texts`] of a resume of the saved conversation `session_id`.
 fn loaded_texts_of(session_id: &str, cwd: &Path) -> Vec<String> {
     let transcript = load_session(session_id).expect("transcript");

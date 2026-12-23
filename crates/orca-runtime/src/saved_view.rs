@@ -50,12 +50,14 @@ pub fn read_saved_messages(path: &Path) -> io::Result<Vec<SavedMessage>> {
 }
 
 /// The part of the saved conversation `transcript` that comes before the
-/// first message saved in a turn `shown` holds: what no item of the surface
-/// stands for, such as the turns a fork took over, or those of a
-/// conversation saved before turns were committed to the surface. `None`
-/// when no saved message is in such a turn, when nothing the view draws
-/// comes before that message, or when that message is not in what the
-/// model reads (after /compact the model reads a summary instead).
+/// first message saved in a turn `shown` holds, a note saved before its
+/// prompt (as of a switch of plan mode) left out: what no item of the
+/// surface stands for, such as the turns a fork took over, or those of a
+/// conversation saved before turns were committed to the surface. After
+/// /compact, that message is found in the conversation from before the
+/// compaction. `None` when no saved message is in such a turn, when
+/// nothing the view draws comes before that message, or when that message
+/// is not in the conversation, as after a rewind took it out.
 ///
 /// The part is found by turn and by message id, not by counting rows.
 pub fn read_conversation_before_turns(
@@ -73,8 +75,16 @@ pub fn read_conversation_before_turns(
         else {
             continue;
         };
+        let system = matches!(Message::from(message), Message::System { .. });
         if !turn_id.as_ref().is_some_and(&shown) {
-            drawn_before |= !matches!(Message::from(message), Message::System { .. });
+            drawn_before |= !system;
+            continue;
+        }
+        // A system message saved in the turn is a note before its prompt.
+        // A compaction keeps it, found by its text in the conversation as
+        // it stands, so a cut before it would leave out what came before
+        // the compaction: the cut goes before the prompt.
+        if system {
             continue;
         }
         let Some(id) = id.filter(|_| drawn_before) else {
