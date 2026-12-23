@@ -208,6 +208,8 @@ decision = "deny"
 
 deny 规则对它写明的每个调用都成立，读取也不例外：被 deny 规则覆盖的 `read_file` 或只读 MCP 调用不会执行，无论模型是单独调用、在一批读取里调用、由 `run_script` 脚本调用、在子代理或工作流代理里调用、在 `risso exec` 下调用，还是在从后台继续的轮次里调用。Risso 拒绝它的方式和拒绝被规则拒绝的 `bash` 调用一样：模型会读到匹配的是哪条规则，这一轮随即结束。被 deny 规则写明的 `request_permissions` 调用也是如此，在本来会直接批准它的 `full-auto` 下也一样。`prompt` 规则不会让读取询问你，也没有哪个模式会在读取前询问。`read_file`、`read_document`、`list_files` 或 `glob` 的规则匹配的是工具实际读取的路径（相对于工作区），两者不同时也匹配调用里写的路径，和写入的文件一样：`./secret.txt` 和指向工作区内的绝对路径都会匹配 `secret*`。`schedule` 和 `memory_write` 自己检查 deny 规则，匹配的是定期任务或记忆的名称：模型会读到匹配的是哪条规则，什么都不保存，这一轮继续进行。
 
+`write_file` 或 `edit` 的规则匹配调用里写的路径。deny 或 `prompt` 规则还会匹配这次写入实际到达的文件（相对于工作区）：去掉 `.` 和 `..`，跟随链接，文件或文件夹尚不存在时也是如此。因此 `./secret.txt`、指向工作区内的绝对路径和指向 `secret.txt` 的链接都会匹配 `secret*`，任何模式下都是如此，`prompt` 规则在 `full-auto` 下也会询问。allow 规则仍须匹配调用里写的路径，所以这些名称不会让原本需要询问的写入直接执行。
+
 不写 `pattern` 的规则通常覆盖这个工具的所有调用，不论目标是什么：任何路径（包括嵌套路径和绝对路径）、任何命令。`computer` 的 allow 规则仍受前文的窗口和可执行命令应用的限制。这与 `pattern = "*"` 不同，后者在路径里不跨目录。写 allow 规则时要当心：`tool = "bash"`、`decision = "allow"` 而不写 `pattern`，会让 Risso 不经询问执行任何命令。
 
 MCP 工具的名字是 `mcp__<server>__<tool>`，规则可以精确匹配某一个；写成 `mcp__<server>__*`（或者只写 `mcp__<server>`）就覆盖该服务器上的所有工具。MCP 规则不要写 `pattern`：MCP 调用的目标就是工具自己的名字，比如 `mcp__github__create_issue`，pattern 只能重复 `tool` 已经写明的内容。规则里 `mcp__` 名字的服务器段和工具段，会按 Risso 给 MCP 工具命名的方式规范化：转成小写，连续的其他字符换成一个 `_`，所以 `mcp__My-Server__deleteRepo` 指的是工具 `mcp__my_server__deleterepo`。`/mcp` 面板里服务器的详情列出了每个工具在规则里的写法。

@@ -41,12 +41,25 @@ fn meets_deny_rules_itself(tool: &ToolName) -> bool {
     is_one_of(tool, &[ToolName::Schedule, ToolName::MemoryWrite])
 }
 
+/// What a rule is matched against, besides the call's own target, for
+/// `request`, a `write_file` or `edit` call that runs in `cwd`: the file it
+/// writes, relative to the workspace, and the path as the call wrote it with
+/// `.` and `..` taken out (see [`orca_tools::write_rule_targets`]). Empty
+/// for any other call. A deny or prompt rule that matches one of them holds
+/// for the call; an allow rule still has to match the call's own target
+/// ([`ApprovalPolicy::resolve_for_tool_named`]).
+pub(crate) fn written_rule_targets(cwd: &Path, request: &ToolRequest) -> Vec<String> {
+    if !is_one_of(&request.name, &[ToolName::WriteFile, ToolName::Edit]) {
+        return Vec::new();
+    }
+    orca_tools::write_rule_targets(cwd, request.target.as_deref()).unwrap_or_default()
+}
+
 /// What a rule is matched against for `request`, a call to a tool that
 /// reads a path of the workspace: the path as the tool resolves it,
-/// relative to the workspace, and as the call wrote it where that differs,
-/// as write_file's are (see [`orca_tools::read_rule_targets`]). Empty for
-/// any other call, and for a path that does not resolve; the call's own
-/// target is matched then.
+/// relative to the workspace, and as the call wrote it where that differs
+/// (see [`orca_tools::read_rule_targets`]). Empty for any other call, and
+/// for a path that does not resolve; the call's own target is matched then.
 fn rule_targets(config: &RunConfig, cwd: &Path, request: &ToolRequest) -> Vec<String> {
     if !is_one_of(
         &request.name,
@@ -122,9 +135,43 @@ pub fn parked_call_gate_denial(
         preview: None,
     };
     if gate_asks_the_policy(&request.name, call.action) {
-        let resolution = policy.resolve_for_tool(&approval, &call.name, call.target.as_deref());
+        let resolution = parked_call_resolution(policy, workspace, call);
         return (resolution.decision == ApprovalDecision::Deny).then_some(resolution.reason);
     }
     deny_rule_refusal(policy, config, workspace, &approval, &request)
         .map(|resolution| resolution.reason)
+}
+
+/// How `policy` resolves `call`, which a background turn parked in
+/// `workspace`, as the approval gate resolves it when the call goes on:
+/// for a write, a rule also meets the file it writes
+/// ([`written_rule_targets`]). A surface lets the call go on by itself only
+/// where this allows it, since the gate does not ask again about a call
+/// let go on.
+pub fn parked_call_resolution(
+    policy: &ApprovalPolicy,
+    workspace: &Path,
+    call: &PendingToolCallSummary,
+) -> ApprovalResolution {
+    let request = ToolRequest {
+        id: call.id.clone(),
+        name: ToolName::plain(call.name.clone()),
+        action: call.action,
+        target: call.target.clone(),
+        raw_arguments: Some(call.arguments.clone()),
+    };
+    let approval = ApprovalRequest {
+        id: call.id.clone(),
+        action: call.action,
+        description: String::new(),
+        tool: Some(call.name.clone()),
+        target: call.target.clone(),
+        preview: None,
+    };
+    policy.resolve_for_tool_named(
+        &approval,
+        &call.name,
+        call.target.as_deref(),
+        &written_rule_targets(workspace, &request),
+    )
 }

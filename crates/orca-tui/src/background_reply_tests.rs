@@ -802,6 +802,76 @@ fn a_parked_read_a_rule_denies_does_not_run() {
     }
 }
 
+/// A parked write of a file a rule denies does not run however the model
+/// writes its path, and a parked write a prompt rule names once its path
+/// is resolved waits for the person, in full-auto too: the gate would ask,
+/// so nothing may let it go on by itself.
+#[test]
+fn a_parked_write_meets_the_rules_for_the_file_it_writes() {
+    let rules = |config: &mut orca_core::config::RunConfig| {
+        let workspace = config.cwd.clone().expect("the workspace");
+        std::fs::write(workspace.join("secret.txt"), SECRET).unwrap();
+        std::fs::write(workspace.join("todo.txt"), "plain todo").unwrap();
+        for (pattern, decision) in [
+            ("secret*", orca_core::approval_types::Decision::Deny),
+            ("todo.txt", orca_core::approval_types::Decision::Prompt),
+        ] {
+            config
+                .permission_rules
+                .rules
+                .push(orca_core::approval_rules::PermissionRule::new(
+                    "write_file",
+                    pattern,
+                    decision,
+                ));
+        }
+    };
+    let (home, model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::FullAuto, rules);
+    request.call(
+        "write_file",
+        serde_json::json!({"path": "./secret.txt", "content": "overwritten"}),
+        120,
+    );
+    denied_as_in_the_foreground(
+        &mut tui,
+        &model,
+        "permission deny rule matches write_file secret.txt",
+    );
+    let workspace = tui.state.workspace_path.clone();
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(&workspace).join("secret.txt")).unwrap(),
+        SECRET
+    );
+    tui.quit();
+    drop(home);
+
+    let (_home, _model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::FullAuto, rules);
+    request.call(
+        "write_file",
+        serde_json::json!({"path": "./todo.txt", "content": "new todo"}),
+        120,
+    );
+    tui.until("the dock to count the call", parked);
+    tui.until("the conversation's settings", |state| {
+        state.conversation_settings_in_view && state.approval_mode == ApprovalMode::FullAuto
+    });
+    tui.show_for(std::time::Duration::from_secs(2), |_| {});
+    assert!(
+        tui.state.continued_background_approvals.is_empty(),
+        "{:?}",
+        notices(&tui.state)
+    );
+    assert!(parked(&tui.state));
+    let workspace = tui.state.workspace_path.clone();
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(&workspace).join("todo.txt")).unwrap(),
+        "plain todo"
+    );
+    tui.quit();
+}
+
 /// A `request_permissions` call that asks to write `elsewhere`.
 fn ask_to_write(request: HeldRequest, elsewhere: &std::path::Path) {
     request.call(

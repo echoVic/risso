@@ -2,7 +2,7 @@ use std::path::Path;
 
 use crossbeam_channel as mpsc;
 use orca_approval::ApprovalPolicy;
-use orca_core::approval_types::{ApprovalDecision, ApprovalRequest};
+use orca_core::approval_types::ApprovalDecision;
 use orca_core::config::RunConfig;
 use orca_core::task_types::PendingToolCallSummary;
 
@@ -44,16 +44,14 @@ pub(crate) fn continue_allowed_background_approvals(
                 && !state.calls_the_mode_could_not_let_go.contains(&call.id)
         })
         .filter_map(|(task, call)| {
-            let request = ApprovalRequest {
-                id: call.id.clone(),
-                action: call.action,
-                description: String::new(),
-                tool: Some(call.name.clone()),
-                target: call.target.clone(),
-                preview: None,
-            };
             let target = call.target.as_deref();
-            let resolution = policy.resolve_for_tool(&request, &call.name, target);
+            // As the gate resolves it: a write also meets the rules for the
+            // file it writes.
+            let resolution = orca_runtime::parked_call_resolution(
+                &policy,
+                Path::new(&state.workspace_path),
+                call,
+            );
             let gate_denial = orca_runtime::parked_call_gate_denial(
                 &policy,
                 config,

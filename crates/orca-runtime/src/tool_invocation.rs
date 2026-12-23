@@ -1412,6 +1412,7 @@ mod tests {
                     &[],
                     requested.name.as_str(),
                     approval.target.as_deref(),
+                    &[],
                 );
                 assert_eq!(decision.decision, expected);
             }

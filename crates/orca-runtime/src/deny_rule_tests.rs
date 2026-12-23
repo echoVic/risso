@@ -369,3 +369,169 @@ fn a_tool_that_meets_deny_rules_itself_is_left_to_them() {
             .is_some_and(|why| why.contains("permission deny rule matches read_file")),
     );
 }
+
+/// One call per reply: `writes` as tool and arguments, called `write-0`,
+/// `write-1` and so on, then a reply with no call.
+fn replies_calling_each(writes: &[(&str, serde_json::Value)]) -> Vec<serde_json::Value> {
+    let mut replies = writes
+        .iter()
+        .enumerate()
+        .map(|(index, (tool, arguments))| {
+            reply_calling(&[(&format!("write-{index}"), tool, arguments.clone())])
+        })
+        .collect::<Vec<_>>();
+    replies.push(scripted_reply());
+    replies
+}
+
+/// A deny rule for `write_file` or `edit` holds for the file the call
+/// writes, however its path is written: from `./`, as an absolute path into
+/// the workspace, through `..`, through a link to the file or to a folder,
+/// and for a file or a folder that does not exist yet. The turn ends as on
+/// a denied bash call, nothing is written, and a write no rule names runs.
+#[test]
+fn a_deny_rule_refuses_a_write_however_its_path_is_written() {
+    use serde_json::json;
+    let (dir, _home, mut config) = a_workspace_with_a_secret(
+        ApprovalMode::FullAuto,
+        vec![
+            PermissionRule::new("write_file", "secret*", Decision::Deny),
+            PermissionRule::new("edit", "secret*", Decision::Deny),
+            PermissionRule::new("write_file", "vault/**", Decision::Deny),
+        ],
+    );
+    let workspace = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(workspace.join("vault")).unwrap();
+    std::fs::create_dir(workspace.join("sub")).unwrap();
+    let absolute = workspace.join("secret.txt").display().to_string();
+    let write = |path: &str| {
+        (
+            "write_file",
+            json!({"path": path, "content": "overwritten"}),
+        )
+    };
+    let edit = |path: &str| {
+        (
+            "edit",
+            json!({"path": path, "old_text": "launch", "new_text": "lunch"}),
+        )
+    };
+    let mut writes = vec![
+        write("./secret.txt"),
+        write(&absolute),
+        write("sub/../secret.txt"),
+        // A file, and a folder, that do not exist yet.
+        write("./secret-new.txt"),
+        write("./vault/new/key.txt"),
+        edit("./secret.txt"),
+        edit(&absolute),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("secret.txt", workspace.join("link.txt")).unwrap();
+        symlink("vault", workspace.join("vault-link")).unwrap();
+        symlink("secret-later.txt", workspace.join("later-link.txt")).unwrap();
+        writes.extend([
+            write("link.txt"),
+            write("vault-link/key.txt"),
+            // A link to a file that does not exist yet.
+            write("later-link.txt"),
+            edit("link.txt"),
+        ]);
+    }
+    if workspace.join("SECRET.TXT").exists() {
+        writes.push(write("SECRET.TXT"));
+    }
+    let mut replies = replies_calling_each(&writes);
+    replies.insert(
+        writes.len(),
+        reply_calling(&[(
+            "notes",
+            "write_file",
+            json!({"path": "./notes.txt", "content": "new notes"}),
+        )]),
+    );
+    let provider = serve_scripted_provider(&mut config, replies);
+    let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+    for (tool, arguments) in &writes {
+        assert_eq!(
+            run(&config, &mut session),
+            RunStatus::ApprovalRequired,
+            "{tool} {arguments}"
+        );
+    }
+    assert_eq!(run(&config, &mut session), RunStatus::Success);
+    let requests = provider.join().unwrap();
+
+    let last = requests.last().unwrap();
+    for (index, (tool, arguments)) in writes.iter().enumerate() {
+        let result = result_of(last, &format!("write-{index}"));
+        assert!(
+            result.contains(&format!("permission deny rule matches {tool} ")),
+            "{tool} {arguments}: {result}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("secret.txt")).unwrap(),
+        SECRET
+    );
+    for missing in [
+        "secret-new.txt",
+        "secret-later.txt",
+        "vault/new",
+        "vault/key.txt",
+    ] {
+        assert!(!workspace.join(missing).exists(), "{missing}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("notes.txt")).unwrap(),
+        "new notes"
+    );
+}
+
+/// A prompt rule for a write asks however its path is written, in
+/// full-auto too, since the strictest rule wins. An allow rule is no
+/// broader than it was: it still has to name the path as the call wrote
+/// it, so `./notes.txt` asks under an allow rule for `notes.txt`, as it did,
+/// and `notes.txt` does not.
+#[test]
+fn a_prompt_rule_asks_for_a_write_however_its_path_is_written_and_an_allow_rule_is_no_broader() {
+    use serde_json::json;
+    for (mode, rule, path, asks) in [
+        (ApprovalMode::FullAuto, Decision::Prompt, "./todo.txt", true),
+        (ApprovalMode::FullAuto, Decision::Prompt, "todo.txt", true),
+        (ApprovalMode::Suggest, Decision::Allow, "./todo.txt", true),
+        (ApprovalMode::Suggest, Decision::Allow, "todo.txt", false),
+    ] {
+        let (dir, _home, mut config) = a_workspace_with_a_secret(
+            mode,
+            vec![PermissionRule::new("write_file", "todo.txt", rule)],
+        );
+        // Nobody answers here: a call that asks is refused as unanswered.
+        config.output_format = OutputFormat::Jsonl;
+        let writes = [("write_file", json!({"path": path, "content": "new todo"}))];
+        let provider = serve_scripted_provider(&mut config, replies_calling_each(&writes));
+        let mut session = InteractiveSession::new_with_preloaded(&config, "rules", None).unwrap();
+
+        let status = run(&config, &mut session);
+        let case = format!("{mode:?} {rule:?} {path}");
+        let todo = std::fs::read_to_string(dir.path().join("todo.txt")).unwrap();
+        if asks {
+            assert_eq!(status, RunStatus::ApprovalRequired, "{case}");
+            assert_eq!(todo, "plain todo", "{case}");
+            assert_eq!(run(&config, &mut session), RunStatus::Success, "{case}");
+        } else {
+            assert_eq!(status, RunStatus::Success, "{case}");
+            assert_eq!(todo, "new todo", "{case}");
+        }
+        let requests = provider.join().unwrap();
+        let result = result_of(requests.last().unwrap(), "write-0");
+        assert_eq!(
+            result.contains("interactive confirmation unavailable"),
+            asks,
+            "{case}: {result}"
+        );
+    }
+}

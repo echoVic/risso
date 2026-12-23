@@ -417,6 +417,15 @@ and an absolute path into the workspace both match `secret*`. `schedule` and
 memory's name: the model reads which rule matched, nothing is saved, and the
 turn goes on.
 
+A rule for `write_file` or `edit` matches the path as the call wrote it. A
+deny or `prompt` rule also matches the file the write reaches, relative to the
+workspace: with `.` and `..` taken out and links followed, also for a file or a
+folder that does not exist yet. So `./secret.txt`, an absolute path into the
+workspace and a link to `secret.txt` all match `secret*`, in every mode, and a
+`prompt` rule asks in `full-auto` too. An allow rule still has to match the
+path as the call wrote it, so these names never let a write run that would
+otherwise ask.
+
 Without a `pattern`, a rule normally covers every call of its tool, whatever
 the target: every path, nested or absolute, and every command. For `computer`,
 allow rules still respect the separate window and command-running-app limits

@@ -333,6 +333,88 @@ pub fn read_rule_targets(root: &Path, target: Option<&str>) -> Option<Vec<String
     Some(targets)
 }
 
+/// What a permission rule is matched against for a `write_file` or `edit`
+/// call that writes `target` in the workspace at `cwd`, besides the path as
+/// the call wrote it: the file the write reaches, with links followed (also
+/// a link to a file that does not exist yet) and any folders still missing
+/// added as written, and the path as written with `.` and `..` taken out,
+/// as both tools take them out, where the two differ. Both are relative to
+/// the workspace, which is `.`; a path outside it is left out, and `None`
+/// is returned when neither is inside it.
+pub fn write_rule_targets(cwd: &Path, target: Option<&str>) -> Option<Vec<String>> {
+    let target = target.filter(|target| !target.is_empty())?;
+    let root = cwd.canonicalize().ok()?;
+    let written = lexically_normalized(&root.join(target));
+    let label = |path: &Path| {
+        path.strip_prefix(&root)
+            .ok()
+            .and_then(Path::to_str)
+            .map(|label| {
+                let label = if cfg!(windows) {
+                    label.replace('\\', "/")
+                } else {
+                    label.to_owned()
+                };
+                if label.is_empty() { ".".into() } else { label }
+            })
+    };
+    // An absolute path may name the workspace as the session has it, not
+    // as it resolves.
+    let written_label = label(&written).or_else(|| {
+        let relative = lexically_normalized(&cwd.join(target));
+        let relative = relative.strip_prefix(cwd).ok()?;
+        label(&root.join(relative))
+    });
+    let reached = written_label
+        .as_deref()
+        .and_then(|written| reached_path(&root.join(written), 0))
+        .and_then(|reached| label(&reached));
+    let mut targets: Vec<String> = reached.into_iter().collect();
+    if let Some(written) = written_label
+        && targets.first() != Some(&written)
+    {
+        targets.push(written);
+    }
+    (!targets.is_empty()).then_some(targets)
+}
+
+/// `path` with `.` left out and each `..` taking out the part before it,
+/// without looking at the file system, as `write_file` and `edit` resolve
+/// the path they write.
+fn lexically_normalized(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            std::path::Component::CurDir => {}
+            component => normalized.push(component),
+        }
+    }
+    normalized
+}
+
+/// The file the system reaches when it opens `path` to write it: each link
+/// followed, a link to something that does not exist yet included, and the
+/// parts that do not exist yet added as they are. `None` for a loop of
+/// links or a part that cannot be read.
+fn reached_path(path: &Path, links: usize) -> Option<PathBuf> {
+    const MOST_LINKS: usize = 40;
+    match path.canonicalize() {
+        Ok(path) => return Some(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    let parent = reached_path(path.parent()?, links)?;
+    let candidate = parent.join(path.file_name()?);
+    match std::fs::read_link(&candidate) {
+        Ok(link) if links < MOST_LINKS => reached_path(&parent.join(link), links + 1),
+        Ok(_) => None,
+        Err(_) => Some(candidate),
+    }
+}
+
 pub(crate) struct ResolvedWorkspacePath {
     pub path: PathBuf,
     pub root: PathBuf,
