@@ -17,7 +17,7 @@ use crate::types::AppState;
 /// What the line says, in part.
 const IN_THE_BACKGROUND: &str = "still runs in the background";
 
-fn rows(state: &AppState) -> Vec<String> {
+pub(crate) fn rows(state: &AppState) -> Vec<String> {
     state
         .transcript
         .messages
@@ -73,7 +73,7 @@ fn answer(tui: &mut Tui, action: UserAction, answers: fn(&TuiEvent) -> bool) -> 
     seen.into_inner().expect("an answer")
 }
 
-fn esc(tui: &mut Tui) -> TuiEvent {
+pub(crate) fn esc(tui: &mut Tui) -> TuiEvent {
     answer(tui, UserAction::Backtrack, |event| {
         matches!(
             event,
@@ -83,7 +83,7 @@ fn esc(tui: &mut Tui) -> TuiEvent {
 }
 
 /// `/rewind` with the conversation mode to the message `prompt`.
-fn rewind_to(tui: &mut Tui, prompt: &str) -> TuiEvent {
+pub(crate) fn rewind_to(tui: &mut Tui, prompt: &str) -> TuiEvent {
     let thread = tui.control().runtime_thread().expect("the conversation");
     let checkpoints = thread.list_rewind_checkpoints().expect("the checkpoints");
     let target = checkpoints
@@ -121,7 +121,7 @@ fn user_messages(body: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
-fn start() -> (crate::test_support::OrcaHomeGuard, HeldModel, Tui) {
+pub(crate) fn start() -> (crate::test_support::OrcaHomeGuard, HeldModel, Tui) {
     let home = crate::test_support::isolate_orca_home();
     let mut config = config(home.path(), Vec::new());
     config.approval_mode = ApprovalMode::FullAuto;

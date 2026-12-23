@@ -101,6 +101,8 @@ mod rewind_actions;
 #[cfg(test)]
 mod rewind_background_tests;
 mod rewind_panel;
+#[cfg(test)]
+mod rewind_queue_tests;
 mod rewound_view;
 mod running_actions;
 mod runtime_event_actions;
