@@ -490,6 +490,101 @@ fn a_reply_to_a_turn_brought_back_that_the_mode_runs_runs_without_a_card() {
     tui.quit();
 }
 
+/// Whether the conversation's turn is back in the foreground and the card
+/// of its call to `tool` is open.
+fn back_and_asking(state: &AppState, tool: &str) -> bool {
+    state
+        .workflow_tasks()
+        .iter()
+        .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+        && state
+            .approval_dialog
+            .as_ref()
+            .is_some_and(|card| card.tool == tool)
+}
+
+/// The person brings a turn back with `f` while another turn runs in the
+/// foreground: the action waits for that turn, and meanwhile the first
+/// turn parks. Brought back once it parked, the turn's call asks in the
+/// conversation, and the answer reaches it.
+#[test]
+fn a_turn_brought_back_after_it_parked_asks_in_the_conversation() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the dock to count the call", parked);
+
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back and its call to ask", |state| {
+        back_and_asking(state, "bash")
+    });
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1"]);
+    request.say("Done.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// The turn parks after the TUI looked at it and before it brings it
+/// back: the TUI looks again and brings it back, and the call asks in the
+/// conversation, with no error.
+#[test]
+fn a_turn_that_parks_while_it_is_brought_back_asks_in_the_conversation() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    let thread = tui.control().runtime_thread().unwrap().typed_surface();
+    crate::surface_client::before_the_task_comes_back_for_test(&task_id, move || {
+        request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !crate::surface_client::read_snapshot(&thread)
+            .unwrap()
+            .interactions
+            .iter()
+            .any(|interaction| {
+                matches!(
+                    interaction.request,
+                    orca_runtime::surface::SurfaceInteractionRequest::BackgroundApproval { .. }
+                ) && matches!(
+                    interaction.lifecycle,
+                    orca_runtime::surface::SurfaceInteractionLifecycle::Requested
+                )
+            })
+        {
+            assert!(std::time::Instant::now() < deadline, "the turn parks");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back and its call to ask", |state| {
+        back_and_asking(state, "bash")
+    });
+    assert!(
+        notices(&tui.state)
+            .iter()
+            .all(|notice| !notice.contains("did not commit")),
+        "no error: {:?}",
+        notices(&tui.state)
+    );
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1"]);
+    request.say("Done.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
 /// A conversation in `mode` whose turn in the background parked on a
 /// bash call, quit and resumed with `config_mode` in the config and
 /// `command_line_mode` given on the command line. Returns the home, the
