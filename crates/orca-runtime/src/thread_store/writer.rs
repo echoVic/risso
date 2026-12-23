@@ -1593,8 +1593,46 @@ pub(crate) fn read_snapshots(path: &Path) -> io::Result<Vec<FileSnapshotRecord>>
     Ok(snapshots)
 }
 
+/// Every `session.snapshot` record in file order, each with whether the
+/// latest `session.snapshot_retention` record evicted it (see
+/// [`SnapshotRetentionRecord`]).
+pub(crate) fn read_snapshots_and_evictions(
+    path: &Path,
+) -> io::Result<Vec<(FileSnapshotRecord, bool)>> {
+    let mut snapshots = Vec::new();
+    // The latest retention record, with the number of snapshots written
+    // before it.
+    let mut latest: Option<(SnapshotRetentionRecord, usize)> = None;
+    for record in iter_records(path, HydrateImages::NotToolMessages)? {
+        match record? {
+            SessionRecord::FileSnapshot(snapshot) => snapshots.push(snapshot),
+            SessionRecord::SnapshotRetention(retention) => {
+                latest = Some((retention, snapshots.len()));
+            }
+            _ => {}
+        }
+    }
+    let evicted = |index: usize, snapshot: &FileSnapshotRecord| match &latest {
+        None => false,
+        Some((record, written)) => match record.evicted_snapshots {
+            Some(count) => index < usize::try_from(count).unwrap_or(usize::MAX),
+            // A record of an earlier version.
+            None => index < *written && snapshot.ordinal <= record.evicted_through_ordinal,
+        },
+    };
+    Ok(snapshots
+        .into_iter()
+        .enumerate()
+        .map(|(index, snapshot)| {
+            let evicted = evicted(index, &snapshot);
+            (snapshot, evicted)
+        })
+        .collect())
+}
+
 /// Latest `session.snapshot_retention` watermark in the transcript (last one
 /// wins). `None` means no snapshots have been evicted for this session.
+#[cfg(test)]
 pub(crate) fn read_snapshot_retention(path: &Path) -> io::Result<Option<SnapshotRetentionRecord>> {
     let mut latest = None;
     for record in iter_records(path, HydrateImages::NotToolMessages)? {

@@ -180,6 +180,7 @@ fn retention_record(
         schema_version: 1,
         session_id: session_id.to_string(),
         evicted_through_ordinal,
+        evicted_snapshots: None,
         recorded_at: Utc::now(),
     }
 }

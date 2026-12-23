@@ -1008,18 +1008,16 @@ fn session_workspace(path: &Path) -> io::Result<PathBuf> {
 /// Path-only form of [`list_checkpoints`], reused by the contract tests.
 pub(crate) fn checkpoint_views(path: &Path) -> io::Result<Vec<RewindCheckpointView>> {
     let users = read_effective_user_messages(path)?;
-    let snapshots = read_snapshots(path)?;
-    let evicted_through = snapshot_retention_watermark(path)?;
+    let snapshots = crate::thread_store::read_snapshots_and_evictions(path)?;
     Ok(users
         .into_iter()
         .map(|user| {
-            let snapshot = snapshots
+            let found = snapshots
                 .iter()
-                .find(|snapshot| snapshot.at_message_id == user.message_id);
+                .find(|(snapshot, _)| snapshot.at_message_id == user.message_id);
+            let snapshot = found.map(|(snapshot, _)| snapshot);
             let stats = snapshot.and_then(|snapshot| snapshot.change_stats.as_ref());
-            let evicted = snapshot.is_some()
-                && evicted_through
-                    .is_some_and(|through| snapshot.is_some_and(|s| s.ordinal <= through));
+            let evicted = found.is_some_and(|(_, evicted)| *evicted);
             let mut unavailable_reasons = Vec::new();
             if snapshot.is_none() {
                 unavailable_reasons.push("snapshot_missing".to_string());
@@ -1273,9 +1271,12 @@ fn apply_rewind_at(
     let target_user = users
         .iter()
         .find(|user| user.message_id == target_message_id);
-    let target_snapshot = snapshots
+    // Snapshots come in the order they were written, which is the order of
+    // their turns; their ordinals start again after Esc or `/compact`.
+    let target_index = snapshots
         .iter()
-        .find(|snapshot| snapshot.at_message_id == target_message_id);
+        .position(|snapshot| snapshot.at_message_id == target_message_id);
+    let target_snapshot = target_index.map(|index| &snapshots[index]);
     if mode.includes_conversation() && target_user.is_none() && matches!(at, RewindAt::Message(_)) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
@@ -1361,10 +1362,8 @@ fn apply_rewind_at(
         }
         // A restore never remaps paths across roots: every snapshot that
         // participates in the plan must have been recorded in this workspace.
-        for candidate in snapshots
-            .iter()
-            .filter(|candidate| candidate.ordinal >= target_ordinal)
-        {
+        let target_snapshot = target_index.expect("validated above");
+        for candidate in &snapshots[target_snapshot..] {
             let candidate_root = PathBuf::from(&candidate.root);
             let canonical = candidate_root.canonicalize().map_err(|error| {
                 io::Error::new(
@@ -1404,7 +1403,7 @@ fn apply_rewind_at(
             .join(&store_session_id);
         let store = RewindStore::open(&store_dir)?;
         let views = snapshot_views(&snapshots);
-        let plan = build_plan(&root, &store, &views, PlanOptions { target_ordinal })?;
+        let plan = build_plan(&root, &store, &views, PlanOptions { target_snapshot })?;
         report.files = files_report_from_plan(&plan);
         report.stats = RewindStats {
             insertions: plan.insertions,
@@ -1790,15 +1789,9 @@ fn pending_rewind_journal(session_id: Option<&str>) -> io::Result<Option<String>
     Applier::new(PathBuf::new(), store, journal_dir).pending_journal()
 }
 
-/// Highest ordinal whose snapshot blob state is no longer promised.
-fn snapshot_retention_watermark(path: &Path) -> io::Result<Option<u32>> {
-    Ok(crate::thread_store::read_snapshot_retention(path)?
-        .map(|record| record.evicted_through_ordinal))
-}
-
-/// Retains the newest [`MAX_CHECKPOINTS`] snapshots by turn ordinal and
-/// appends an eviction watermark for the rest; then best-effort garbage
-/// collects the blobs that only evicted snapshots referenced.
+/// Retains the [`MAX_CHECKPOINTS`] snapshots written last and appends an
+/// eviction watermark for the rest; then best-effort garbage collects the
+/// blobs that only evicted snapshots referenced.
 #[cfg(test)]
 pub(crate) fn enforce_snapshot_retention(
     writer: &mut SessionWriter,
@@ -1817,22 +1810,30 @@ pub(crate) fn enforce_snapshot_retention_with_limit(
 ) -> io::Result<()> {
     let max_checkpoints = max_checkpoints.max(1);
     let path = writer.path().to_path_buf();
-    let mut snapshots = read_snapshots(&path)?;
+    // In the order they were written: the ordinals start again after Esc,
+    // a rewind or `/compact`.
+    let snapshots = crate::thread_store::read_snapshots_and_evictions(&path)?;
     if snapshots.len() <= max_checkpoints {
         return Ok(());
     }
-    snapshots.sort_by_key(|snapshot| snapshot.ordinal);
-    let oldest_kept = snapshots[snapshots.len() - max_checkpoints].ordinal;
-    let evicted_through_ordinal = oldest_kept.saturating_sub(1);
-    if snapshot_retention_watermark(&path)?
-        .is_some_and(|previous| previous >= evicted_through_ordinal)
-    {
+    let evicted = snapshots.len() - max_checkpoints;
+    // An eviction is never taken back: its pre-images may be gone.
+    if snapshots[..evicted].iter().all(|(_, gone)| *gone) {
         return Ok(());
     }
+    // For versions that read only the ordinal: below every kept one, where
+    // that is possible.
+    let evicted_through_ordinal = snapshots[evicted..]
+        .iter()
+        .map(|(snapshot, _)| snapshot.ordinal)
+        .min()
+        .unwrap_or_default()
+        .saturating_sub(1);
     writer.append_snapshot_retention(crate::thread_store::SnapshotRetentionRecord {
         schema_version: REWIND_SCHEMA_VERSION,
         session_id: session_id.to_string(),
         evicted_through_ordinal,
+        evicted_snapshots: Some(u32::try_from(evicted).unwrap_or(u32::MAX)),
         recorded_at: Utc::now(),
     })?;
     // Eviction promises only conversation rewind for the dropped ordinals, so
@@ -1844,8 +1845,8 @@ pub(crate) fn enforce_snapshot_retention_with_limit(
     Ok(())
 }
 
-/// Deletes the blobs that only evicted snapshots (`ordinal <=` the retention
-/// watermark) referenced. Retained snapshots and their pre-images stay live.
+/// Deletes the blobs that only evicted snapshots referenced. Retained
+/// snapshots and their pre-images stay live.
 fn gc_evicted_snapshot_blobs(path: &Path, session_id: &str) -> io::Result<()> {
     let Some(home) = orca_core::home::orca_home() else {
         return Ok(());
@@ -1854,10 +1855,9 @@ fn gc_evicted_snapshot_blobs(path: &Path, session_id: &str) -> io::Result<()> {
     if !store_dir.is_dir() {
         return Ok(());
     }
-    let watermark = snapshot_retention_watermark(path)?;
     let mut live = BTreeSet::new();
-    for snapshot in read_snapshots(path)? {
-        if watermark.is_some_and(|through| snapshot.ordinal <= through) {
+    for (snapshot, evicted) in crate::thread_store::read_snapshots_and_evictions(path)? {
+        if evicted {
             continue;
         }
         for entry in snapshot.files.values() {

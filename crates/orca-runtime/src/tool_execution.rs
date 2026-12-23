@@ -4748,7 +4748,7 @@ mod tests {
             &cwd,
             &store,
             &[crate::rewind_tests::snapshot_view(&snapshot)],
-            orca_rewind::PlanOptions { target_ordinal: 0 },
+            orca_rewind::PlanOptions { target_snapshot: 0 },
         )
         .unwrap();
         let report =
@@ -5213,7 +5213,7 @@ mod tests {
             &cwd,
             &store,
             &[crate::rewind_tests::snapshot_view(&snapshot)],
-            orca_rewind::PlanOptions { target_ordinal: 0 },
+            orca_rewind::PlanOptions { target_snapshot: 0 },
         )
         .unwrap();
         let report =

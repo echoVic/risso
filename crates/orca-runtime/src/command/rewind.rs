@@ -125,10 +125,11 @@ fn execute(request: &RewindCommandRequest) -> io::Result<RewindReport> {
     }
 
     let snapshots = crate::thread_store::read_snapshots(&path)?;
-    let target_snapshot = snapshots
+    // In the order they were written, which is the order of their turns.
+    let target_index = snapshots
         .iter()
-        .find(|snapshot| snapshot.at_message_id == target)
-        .cloned();
+        .position(|snapshot| snapshot.at_message_id == target);
+    let target_snapshot = target_index.map(|index| snapshots[index].clone());
 
     let mut report = RewindReport {
         target_message_id: target.clone(),
@@ -195,7 +196,7 @@ fn execute(request: &RewindCommandRequest) -> io::Result<RewindReport> {
             &store,
             &views,
             PlanOptions {
-                target_ordinal: snapshot.ordinal,
+                target_snapshot: target_index.expect("the snapshot above"),
             },
         )?;
 
@@ -661,13 +662,9 @@ fn execute_prune(request: &RewindCommandRequest) -> io::Result<serde_json::Value
             "removed_blobs": 0u64, "removed_bytes": 0u64,
         }));
     }
-    let retention = crate::thread_store::read_snapshot_retention(&path)?;
-    let evicted_through = retention
-        .as_ref()
-        .map(|record| record.evicted_through_ordinal);
     let mut live = std::collections::BTreeSet::new();
-    for snapshot in crate::thread_store::read_snapshots(&path)? {
-        if evicted_through.is_some_and(|through| snapshot.ordinal <= through) {
+    for (snapshot, evicted) in crate::thread_store::read_snapshots_and_evictions(&path)? {
+        if evicted {
             continue;
         }
         for entry in snapshot.files.values() {

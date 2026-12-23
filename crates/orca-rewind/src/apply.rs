@@ -1129,7 +1129,7 @@ mod tests {
             &fixture.root,
             &fixture.store,
             &[snapshot],
-            PlanOptions { target_ordinal: 1 },
+            PlanOptions { target_snapshot: 0 },
         )
         .expect("plan");
         assert_eq!(plan.writes.len(), 2, "a.txt and c.txt are rewritten");

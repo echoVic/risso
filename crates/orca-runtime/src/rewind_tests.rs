@@ -294,7 +294,7 @@ fn snapshot_round_trips_and_plan_restores_the_turn() {
         &fixture.cwd().canonicalize().expect("canonical cwd"),
         &store,
         &views,
-        PlanOptions { target_ordinal: 0 },
+        PlanOptions { target_snapshot: 0 },
     )
     .expect("plan");
     // Dry run: the plan already carries the authoritative statistics.
@@ -661,7 +661,7 @@ fn rewind_restores_every_file_a_patch_changed() {
         &cwd,
         &store,
         &[snapshot_view(&snapshot)],
-        PlanOptions { target_ordinal: 0 },
+        PlanOptions { target_snapshot: 0 },
     )
     .unwrap();
     let report = Applier::new(cwd.clone(), store, fixture.store_dir().join("journals"))
@@ -2709,4 +2709,228 @@ fn summarize_up_to_leaves_out_the_saved_system_prompt() {
     let texts = texts_and_summaries(session.conversation());
     assert_eq!(texts[0], "summary", "{texts:?}");
     assert_eq!(texts[1], "user: third prompt", "{texts:?}");
+}
+
+/// A live turn that writes `edits`, each a file and what it holds after,
+/// and saves its file checkpoint as the runtime does at the turn's end.
+/// Returns the id of its prompt.
+fn editing_turn(
+    session: &mut InteractiveSession,
+    config: &orca_core::config::RunConfig,
+    prompt: &str,
+    edits: &[(&str, &str)],
+) -> String {
+    live_turn(session, vec![Message::user(prompt.to_string())]);
+    let writer = session.writer_mut().expect("a saved session");
+    let id = writer.last_committed_message_id().expect("the prompt");
+    let cwd = config
+        .cwd
+        .as_deref()
+        .expect("a cwd")
+        .canonicalize()
+        .expect("canonical cwd");
+    let conversation = session.conversation().clone();
+    let turn = crate::rewind::begin_turn(config, &cwd, &id, &conversation, session.writer_mut())
+        .expect("a checkpoint");
+    for (name, text) in edits {
+        turn.capture_pre_image(&cwd, &write_request(name));
+        std::fs::write(cwd.join(name), text).expect("written");
+    }
+    let done = reply(&format!("done: {prompt}"));
+    let writer = session.writer_mut().expect("a saved session");
+    writer.append_message(&done).expect("saved");
+    session.conversation_mut().messages.push(done);
+    turn.finish(session)
+        .expect("saved")
+        .expect("the turn changed files");
+    id
+}
+
+/// What `name` holds in the fixture's workspace.
+fn workspace_text(fixture: &Fixture, name: &str) -> String {
+    std::fs::read_to_string(fixture.cwd().join(name)).expect("a workspace file")
+}
+
+/// Restoring files goes back to how they were when the message was sent:
+/// from its own checkpoint and the ones saved after it. Before, the
+/// checkpoints were picked by the message's place among the person's
+/// messages, which starts again after Esc, so a restore to a new second
+/// prompt went back to before the second prompt Esc took back.
+#[test]
+fn restoring_files_after_esc_goes_back_to_the_message_only() {
+    let fixture = Fixture::new();
+    fixture.write_workspace_file("kept.txt", "kept 0\n");
+    fixture.write_workspace_file("file.txt", "version 1\n");
+    let (mut session, config) = resumed_session(&fixture);
+    editing_turn(
+        &mut session,
+        &config,
+        "first prompt",
+        &[("kept.txt", "kept 1\n")],
+    );
+    editing_turn(
+        &mut session,
+        &config,
+        "second prompt",
+        &[("file.txt", "version 2\n")],
+    );
+    // Esc takes the second prompt back and leaves the files as they are.
+    session.backtrack_last_user(&config).expect("taken back");
+    let again = editing_turn(
+        &mut session,
+        &config,
+        "second prompt again",
+        &[("file.txt", "version 3\n")],
+    );
+
+    session
+        .rewind_to_checkpoint(&config, &again, RewindMode::Code, false)
+        .expect("files restored");
+
+    assert_eq!(workspace_text(&fixture, "file.txt"), "version 2\n");
+    assert_eq!(workspace_text(&fixture, "kept.txt"), "kept 1\n");
+}
+
+/// The same after `/compact`, after which the place of a message among the
+/// person's messages starts again from the ones it kept.
+#[test]
+fn restoring_files_after_compact_goes_back_to_the_message_only() {
+    let (fixture, mut session, config) = compactable_session();
+    fixture.write_workspace_file("kept.txt", "kept 0\n");
+    fixture.write_workspace_file("file.txt", "version 0\n");
+    editing_turn(
+        &mut session,
+        &config,
+        "prompt 9",
+        &[("file.txt", "version 1\n")],
+    );
+    editing_turn(
+        &mut session,
+        &config,
+        "prompt 10",
+        &[("file.txt", "version 2\n"), ("kept.txt", "kept 1\n")],
+    );
+    editing_turn(
+        &mut session,
+        &config,
+        "prompt 11",
+        &[("file.txt", "version 3\n")],
+    );
+    compact(&mut session, &config);
+    let target = editing_turn(
+        &mut session,
+        &config,
+        "prompt 12",
+        &[("file.txt", "version 4\n")],
+    );
+    let ordinals = read_snapshots(&fixture.transcript)
+        .expect("the checkpoints")
+        .iter()
+        .map(|snapshot| snapshot.ordinal)
+        .collect::<Vec<_>>();
+    assert!(ordinals[3] < ordinals[0], "{ordinals:?}");
+
+    session
+        .rewind_to_checkpoint(&config, &target, RewindMode::Code, false)
+        .expect("files restored");
+
+    assert_eq!(workspace_text(&fixture, "file.txt"), "version 3\n");
+    assert_eq!(workspace_text(&fixture, "kept.txt"), "kept 1\n");
+}
+
+/// Retention keeps the checkpoints saved last, and their pre-images, also
+/// when the place of their message starts again. Before, it kept the ones
+/// with the highest place, and dropped the checkpoint saved last.
+#[test]
+fn retention_keeps_the_checkpoints_saved_last() {
+    let mut fixture = Fixture::new();
+    for index in 0..3 {
+        fixture.writer.enter_turn(TurnId::new());
+        fixture
+            .writer
+            .append_message(&Message::user(format!("prompt {index}")))
+            .expect("user message");
+    }
+    let store = fixture.store();
+    let mut blobs = Vec::new();
+    // The last is saved after `/compact`: its place starts again.
+    for ((message_id, _), ordinal) in fixture.users().into_iter().zip([5, 6, 0]) {
+        let blob = store
+            .put_bytes(format!("before {ordinal}\n").as_bytes(), None)
+            .expect("pre-image blob");
+        let entry = SnapshotFileEntry {
+            pre: Some(blob_ref(&PreImage::Blob(blob.clone()))),
+            post_sha256: None,
+        };
+        let record = fixture.snapshot_record(
+            message_id,
+            ordinal,
+            vec![(format!("file{ordinal}.txt"), entry)],
+            None,
+        );
+        fixture
+            .writer
+            .append_file_snapshot(record)
+            .expect("snapshot record");
+        blobs.push(blob);
+    }
+
+    crate::rewind::enforce_snapshot_retention_with_limit(
+        &mut fixture.writer,
+        &fixture.session_id,
+        2,
+    )
+    .expect("retention");
+
+    let views = crate::rewind::checkpoint_views(&fixture.transcript).expect("views");
+    let evicted = views
+        .iter()
+        .map(|view| view.snapshot_evicted)
+        .collect::<Vec<_>>();
+    assert_eq!(evicted, [true, false, false]);
+    assert!(store.read_blob(&blobs[0]).is_err(), "collected");
+    assert_eq!(store.read_blob(&blobs[2]).expect("kept"), b"before 0\n");
+}
+
+/// A retention record of an earlier version names an ordinal only: it
+/// still evicts the checkpoints saved before it with that ordinal or a
+/// lower one, and not one saved after it whose ordinal started again.
+#[test]
+fn a_retention_record_of_an_earlier_version_evicts_what_it_did() {
+    let mut fixture = Fixture::new();
+    for index in 0..3 {
+        fixture.writer.enter_turn(TurnId::new());
+        fixture
+            .writer
+            .append_message(&Message::user(format!("prompt {index}")))
+            .expect("user message");
+    }
+    let users = fixture.users();
+    let save = |fixture: &mut Fixture, user: usize, ordinal: u32| {
+        let record = fixture.snapshot_record(users[user].0.clone(), ordinal, Vec::new(), None);
+        fixture
+            .writer
+            .append_file_snapshot(record)
+            .expect("snapshot record");
+    };
+    save(&mut fixture, 0, 0);
+    save(&mut fixture, 1, 1);
+    fixture
+        .writer
+        .append_snapshot_retention(crate::thread_store::SnapshotRetentionRecord {
+            schema_version: 1,
+            session_id: fixture.session_id.clone(),
+            evicted_through_ordinal: 0,
+            evicted_snapshots: None,
+            recorded_at: chrono::Utc::now(),
+        })
+        .expect("retention record");
+    save(&mut fixture, 2, 0);
+
+    let views = crate::rewind::checkpoint_views(&fixture.transcript).expect("views");
+    let evicted = views
+        .iter()
+        .map(|view| view.snapshot_evicted)
+        .collect::<Vec<_>>();
+    assert_eq!(evicted, [true, false, false]);
 }
