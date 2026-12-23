@@ -802,6 +802,76 @@ fn a_parked_read_a_rule_denies_does_not_run() {
     }
 }
 
+/// A parked write of a file a rule denies does not run however the model
+/// writes its path, and a parked write a prompt rule names once its path
+/// is resolved waits for the person, in full-auto too: the gate would ask,
+/// so nothing may let it go on by itself.
+#[test]
+fn a_parked_write_meets_the_rules_for_the_file_it_writes() {
+    let rules = |config: &mut orca_core::config::RunConfig| {
+        let workspace = config.cwd.clone().expect("the workspace");
+        std::fs::write(workspace.join("secret.txt"), SECRET).unwrap();
+        std::fs::write(workspace.join("todo.txt"), "plain todo").unwrap();
+        for (pattern, decision) in [
+            ("secret*", orca_core::approval_types::Decision::Deny),
+            ("todo.txt", orca_core::approval_types::Decision::Prompt),
+        ] {
+            config
+                .permission_rules
+                .rules
+                .push(orca_core::approval_rules::PermissionRule::new(
+                    "write_file",
+                    pattern,
+                    decision,
+                ));
+        }
+    };
+    let (home, model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::FullAuto, rules);
+    request.call(
+        "write_file",
+        serde_json::json!({"path": "./secret.txt", "content": "overwritten"}),
+        120,
+    );
+    denied_as_in_the_foreground(
+        &mut tui,
+        &model,
+        "permission deny rule matches write_file secret.txt",
+    );
+    let workspace = tui.state.workspace_path.clone();
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(&workspace).join("secret.txt")).unwrap(),
+        SECRET
+    );
+    tui.quit();
+    drop(home);
+
+    let (_home, _model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::FullAuto, rules);
+    request.call(
+        "write_file",
+        serde_json::json!({"path": "./todo.txt", "content": "new todo"}),
+        120,
+    );
+    tui.until("the dock to count the call", parked);
+    tui.until("the conversation's settings", |state| {
+        state.conversation_settings_in_view && state.approval_mode == ApprovalMode::FullAuto
+    });
+    tui.show_for(std::time::Duration::from_secs(2), |_| {});
+    assert!(
+        tui.state.continued_background_approvals.is_empty(),
+        "{:?}",
+        notices(&tui.state)
+    );
+    assert!(parked(&tui.state));
+    let workspace = tui.state.workspace_path.clone();
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(&workspace).join("todo.txt")).unwrap(),
+        "plain todo"
+    );
+    tui.quit();
+}
+
 /// A `request_permissions` call that asks to write `elsewhere`.
 fn ask_to_write(request: HeldRequest, elsewhere: &std::path::Path) {
     request.call(
@@ -1709,4 +1779,181 @@ fn denying_a_reply_to_a_turn_brought_back_before_it_came_ends_the_rows_of_both_c
             ("call-2", "echo second", "cancelled"),
         ],
     );
+}
+
+/// How the person takes back the message they gave while a turn ran.
+#[derive(Clone, Copy, Debug)]
+enum TakeBack {
+    /// `/rewind` to the message, in the conversation only.
+    Rewind,
+    /// Esc, which takes back the person's last message.
+    Esc,
+}
+
+/// The rows of `id` a switch back to the conversation of `tui` shows.
+fn switched_back_rows_of(tui: &Tui, id: &str) -> Vec<(Option<String>, String)> {
+    let thread = tui
+        .control()
+        .runtime_thread()
+        .expect("the conversation has a thread");
+    let (_, conversation) = crate::hosted_session::read_hosted_projection_batch(
+        &thread,
+        crate::hosted_session::HistoryTarget::Conversation,
+    )
+    .unwrap();
+    let mut state = crate::test_support::test_state();
+    state.update(conversation.into_event(None));
+    rows_of(&state, id)
+}
+
+/// Whether `state` shows the person's message `text`.
+fn shows_the_message(state: &AppState, text: &str) -> bool {
+    state.transcript.messages.iter().any(|message| {
+        matches!(message, crate::transcript_state::ChatMessage::User(shown) if shown == text)
+    })
+}
+
+/// Takes back the person's message `steer` of `tui` as `how` says, and
+/// shows what comes after.
+fn take_back(tui: &mut Tui, steer: &str, how: TakeBack) {
+    match how {
+        TakeBack::Rewind => {
+            let checkpoints = std::cell::RefCell::new(None);
+            tui.state
+                .event_tx
+                .send(UserAction::ListRewindCheckpoints)
+                .unwrap();
+            tui.until_event("the checkpoints", |event| match event {
+                TuiEvent::RewindCheckpoints(listed) => {
+                    *checkpoints.borrow_mut() = Some(listed.clone());
+                    true
+                }
+                TuiEvent::RewindDisabled | TuiEvent::Error(_) => {
+                    panic!("no checkpoints: {event:?}")
+                }
+                _ => false,
+            });
+            let checkpoints = checkpoints.into_inner().unwrap();
+            let target = checkpoints
+                .iter()
+                .find(|checkpoint| checkpoint.prompt_preview.starts_with(steer))
+                .unwrap_or_else(|| panic!("no checkpoint for the steer: {checkpoints:?}"));
+            tui.state
+                .event_tx
+                .send(UserAction::RewindToCheckpoint {
+                    target: target.message_id.clone(),
+                    mode: orca_core::rewind::RewindMode::Conversation,
+                    dry_run: false,
+                })
+                .unwrap();
+            tui.until_event("the rewind", |event| match event {
+                TuiEvent::RewindCompleted(_) => true,
+                TuiEvent::RewindFailed(_) => panic!("the rewind failed: {event:?}"),
+                _ => false,
+            });
+        }
+        TakeBack::Esc => {
+            tui.state.event_tx.send(UserAction::Backtrack).unwrap();
+            tui.until_event("Esc", |event| match event {
+                TuiEvent::Backtracked { prompt, .. } => {
+                    assert_eq!(prompt, steer, "Esc takes back the steer");
+                    true
+                }
+                TuiEvent::NothingToBacktrack | TuiEvent::Error(_) => {
+                    panic!("Esc took nothing back: {event:?}")
+                }
+                _ => false,
+            });
+        }
+    }
+    tui.show_for(std::time::Duration::from_millis(500), |_| {});
+}
+
+/// A message the person gives while a turn runs (a steer), then Ctrl+B:
+/// the reply to the steer parks on the first of two calls, the person
+/// brings the turn back and denies the call, and takes the steer back as
+/// `how` says. The kept first part of the turn has its turn id, but the
+/// rows of the two calls go with the steer and the reply that made them:
+/// live, on a switch back and after a resume.
+fn the_rows_of_the_calls_of_a_steer_go_with_it(how: TakeBack) {
+    let home = crate::test_support::isolate_orca_home();
+    let mut config = config(home.path(), Vec::new());
+    config.approval_mode = ApprovalMode::Suggest;
+    let model = HeldModel::serve(&mut config);
+
+    let mut tui = Tui::start(config);
+    tui.send("Look at the files.");
+    let first = model.next();
+    let steer = "Look at the tests too.";
+    tui.state
+        .event_tx
+        .send(UserAction::SubmitNow {
+            target: Default::default(),
+            prompt: steer.to_string(),
+            bindings: Default::default(),
+            images: Default::default(),
+        })
+        .unwrap();
+    tui.until_event("the steer to be taken", |event| {
+        matches!(event, TuiEvent::PromptSteered { .. })
+    });
+    first.say("A first look.", 100);
+    let second = model.next();
+    assert!(
+        second.body.to_string().contains(steer),
+        "the reply answers the steer: {}",
+        second.body
+    );
+    move_the_turn_to_the_background(&mut tui);
+    two_calls(second);
+    bring_back_the_parked_turn(&mut tui);
+    answer(&mut tui, ApprovalOption::Deny);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+    tui.until("the rows to end", |state| {
+        one_row(state, "call-1", "echo first", "denied")
+            && one_row(state, "call-2", "echo second", "cancelled")
+    });
+
+    take_back(&mut tui, steer, how);
+
+    for id in ["call-1", "call-2"] {
+        assert_eq!(rows_of(&tui.state, id), [], "{how:?}, live: {id}");
+        assert_eq!(
+            switched_back_rows_of(&tui, id),
+            [],
+            "{how:?}, a switch back: {id}"
+        );
+    }
+    assert!(
+        !shows_the_message(&tui.state, steer),
+        "{how:?}: {:?}",
+        tui.state.transcript.messages
+    );
+
+    let session = session_of(&tui);
+    let mut config = tui.run_config().clone();
+    tui.quit();
+    config.history_mode = orca_core::config::HistoryMode::Resume(session);
+    let mut tui = Tui::start(config);
+    tui.until("the conversation to come back", |state| {
+        shows_the_message(state, "Look at the files.")
+    });
+    tui.show_for(std::time::Duration::from_millis(500), |_| {});
+    for id in ["call-1", "call-2"] {
+        assert_eq!(rows_of(&tui.state, id), [], "{how:?}, resumed: {id}");
+    }
+    tui.quit();
+    drop(home);
+}
+
+#[test]
+fn a_rewind_to_a_steer_takes_the_rows_of_the_calls_of_its_reply() {
+    the_rows_of_the_calls_of_a_steer_go_with_it(TakeBack::Rewind);
+}
+
+#[test]
+fn esc_after_a_steer_takes_the_rows_of_the_calls_of_its_reply() {
+    the_rows_of_the_calls_of_a_steer_go_with_it(TakeBack::Esc);
 }

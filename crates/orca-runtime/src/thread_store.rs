@@ -75,6 +75,16 @@ pub(crate) use writer::{
 pub(crate) use writer::{read_snapshot_retention, read_snapshots, skipped_rewind_warnings};
 pub(crate) use writer::{redact_fragment_metadata, redact_json_value, redact_prompt_record};
 
+/// The turns the rewinds saved in the conversation at `path` cut inside, at
+/// a message given while the turn ran (a steer): what the turn showed after
+/// that message went with the rewind, the calls its last reply left
+/// unfinished too. None when the file holds no such rewind.
+pub fn turns_cut_inside_by_rewinds(
+    path: &std::path::Path,
+) -> std::io::Result<std::collections::BTreeSet<orca_core::thread_identity::TurnId>> {
+    read_rewound_turns(path).map(|turns| turns.cut_inside.into_keys().collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

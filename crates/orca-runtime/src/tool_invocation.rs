@@ -526,16 +526,30 @@ pub fn prepare_tool_invocation_with_external(
         Some(mcp_registry),
         external_tools,
     );
+    prepare_tool_invocation_in(&registry, tool_request, subagent_depth, max_subagent_depth)
+}
+
+/// [`prepare_tool_invocation_with_external`] with the tool registry it
+/// builds, `registry`, built already, for a caller that prepares several
+/// calls.
+pub(crate) fn prepare_tool_invocation_in(
+    registry: &orca_tools::registry::ToolRegistry,
+    tool_request: &ToolRequest,
+    subagent_depth: u32,
+    max_subagent_depth: u32,
+) -> ToolInvocation {
     let effective =
-        normalize_tool_request(&registry, tool_request).unwrap_or_else(|_| tool_request.clone());
+        normalize_tool_request(registry, tool_request).unwrap_or_else(|_| tool_request.clone());
     let action = if effective.name == ToolName::Subagent && subagent_depth >= max_subagent_depth {
         None
     } else {
-        Some(orca_tools::canonical_action_kind_with_mcp_and_external(
-            &effective,
-            Some(mcp_registry),
-            external_tools,
-        ))
+        Some(
+            registry
+                .resolve(effective.name.as_str())
+                .map_or(effective.action, |resolved| {
+                    resolved.spec.capabilities.action_kind()
+                }),
+        )
     };
 
     ToolInvocation {
@@ -1412,6 +1426,7 @@ mod tests {
                     &[],
                     requested.name.as_str(),
                     approval.target.as_deref(),
+                    &[],
                 );
                 assert_eq!(decision.decision, expected);
             }

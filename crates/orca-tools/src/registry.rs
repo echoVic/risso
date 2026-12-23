@@ -607,6 +607,18 @@ pub fn tool_registry_for_session(
     tool_registry_with_memory(mcp_registry, external_tools, apply_patch, alarms, true)
 }
 
+#[cfg(feature = "test-utils")]
+thread_local! {
+    static REGISTRY_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many tool registries this thread has built, for a test that keeps
+/// count of the work a caller does.
+#[cfg(feature = "test-utils")]
+pub fn registry_builds_on_this_thread() -> usize {
+    REGISTRY_BUILDS.with(std::cell::Cell::get)
+}
+
 pub fn tool_registry_with_memory(
     mcp_registry: Option<&McpRegistry>,
     external_tools: &[ExternalToolConfig],
@@ -614,6 +626,8 @@ pub fn tool_registry_with_memory(
     alarms: orca_core::config::AlarmsConfig,
     agent_memory: bool,
 ) -> ToolRegistry {
+    #[cfg(feature = "test-utils")]
+    REGISTRY_BUILDS.with(|builds| builds.set(builds.get() + 1));
     let mut registry = ToolRegistry::new();
     register_builtin_tools(&mut registry, apply_patch);
     if agent_memory {

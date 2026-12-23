@@ -41,40 +41,118 @@ fn meets_deny_rules_itself(tool: &ToolName) -> bool {
     is_one_of(tool, &[ToolName::Schedule, ToolName::MemoryWrite])
 }
 
+/// What a rule is matched against, besides the call's own target, for
+/// `request`, a `write_file` or `edit` call that runs in `cwd`: the file it
+/// writes, relative to the workspace, and the path as the call wrote it with
+/// `.` and `..` taken out (see [`orca_tools::write_rule_targets`]). Empty
+/// for any other call. A deny or prompt rule that matches one of them holds
+/// for the call; an allow rule still has to match the call's own target
+/// ([`ApprovalPolicy::resolve_for_tool_named`]).
+pub(crate) fn written_rule_targets(cwd: &Path, request: &ToolRequest) -> Vec<String> {
+    if !is_one_of(&request.name, &[ToolName::WriteFile, ToolName::Edit]) {
+        return Vec::new();
+    }
+    orca_tools::write_rule_targets(cwd, request.target.as_deref()).unwrap_or_default()
+}
+
 /// What a rule is matched against for `request`, a call to a tool that
 /// reads a path of the workspace: the path as the tool resolves it,
-/// relative to the workspace, and as the call wrote it where that differs,
-/// as write_file's are (see [`orca_tools::read_rule_targets`]). Empty for
-/// any other call, and for a path that does not resolve; the call's own
-/// target is matched then.
+/// relative to the workspace, and as the call wrote it where that differs
+/// (see [`orca_tools::read_rule_targets`]). For `grep`, whose target is its
+/// search pattern, that is the file or folder in its `path`, the workspace
+/// when it names none. For `glob`, it is the folder its listing begins in
+/// (see [`glob_folder`]). A folder that `glob` or `list_files` lists is
+/// also named with a `/` at its end, which a rule for what the folder holds,
+/// such as `vault/**` or `vault/*`, matches. Empty for any other call, and
+/// for a path that does not resolve; the call's own target is matched then.
 fn rule_targets(config: &RunConfig, cwd: &Path, request: &ToolRequest) -> Vec<String> {
-    if !is_one_of(
+    let arguments = || {
+        request
+            .raw_arguments
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .unwrap_or_default()
+    };
+    let root = read_root(config, cwd);
+    let (path, targets) = if is_one_of(&request.name, &[ToolName::Grep]) {
+        let path = arguments()["path"].as_str().unwrap_or(".").to_owned();
+        let targets = orca_tools::read_rule_targets(&root, Some(&path));
+        (path, targets)
+    } else if is_one_of(&request.name, &[ToolName::Glob]) {
+        let arguments = arguments();
+        let base = arguments["path"].as_str().unwrap_or(".");
+        let folder = glob_folder(base, &arguments);
+        match orca_tools::read_rule_targets(&root, Some(&folder)) {
+            Some(targets) => (folder, Some(targets)),
+            None => (
+                base.to_owned(),
+                orca_tools::read_rule_targets(&root, Some(base)),
+            ),
+        }
+    } else if is_one_of(
         &request.name,
         &[
             ToolName::ReadFile,
             ToolName::ReadDocument,
             ToolName::ListFiles,
-            ToolName::Glob,
         ],
     ) {
+        // A read without a path reads the workspace, as the tools do.
+        let path = request.target.clone().unwrap_or_else(|| ".".into());
+        let targets = orca_tools::read_rule_targets(&root, Some(&path));
+        (path, targets)
+    } else {
         return Vec::new();
-    }
-    // The root the read tools resolve a path from.
-    let root = match config.tools.workspace_read_root.as_deref() {
-        Some(root) => root.to_path_buf(),
-        None => match cwd.canonicalize() {
-            Ok(root) => root,
-            Err(_) => return Vec::new(),
-        },
     };
-    orca_tools::read_rule_targets(&root, request.target.as_deref()).unwrap_or_default()
+    let mut targets = targets.unwrap_or_default();
+    if is_one_of(&request.name, &[ToolName::Glob, ToolName::ListFiles]) && root.join(&path).is_dir()
+    {
+        let folders = targets
+            .iter()
+            .filter(|target| target.as_str() != ".")
+            .map(|target| format!("{target}/"))
+            .collect::<Vec<_>>();
+        targets.extend(folders);
+    }
+    targets
+}
+
+/// The folder a `glob` call with `arguments` lists, inside `base`, its
+/// `path`: `base` joined to the part of the glob pattern before the
+/// folder its first wildcard is in, `vault` for `vault/*.txt` and
+/// `vault/inner` for `vault/inner/**`, or the file a pattern without a
+/// wildcard names. Just `base` for a pattern that begins with a wildcard
+/// and for a fuzzy search, which lists all of `base`.
+fn glob_folder(base: &str, arguments: &serde_json::Value) -> String {
+    let pattern = match arguments["pattern"].as_str() {
+        Some(pattern) if arguments["mode"].as_str() != Some("fuzzy") => pattern,
+        _ => return base.to_owned(),
+    };
+    let start = match pattern.find(['*', '?', '[', '{', '\\']) {
+        None => pattern,
+        Some(wildcard) => pattern[..wildcard]
+            .rfind('/')
+            .map_or("", |slash| &pattern[..slash]),
+    };
+    if start.is_empty() {
+        return base.to_owned();
+    }
+    Path::new(base).join(start).to_string_lossy().into_owned()
+}
+
+/// The root the read tools resolve a path from, for a call run in `cwd`.
+fn read_root(config: &RunConfig, cwd: &Path) -> std::path::PathBuf {
+    match config.tools.workspace_read_root.as_deref() {
+        Some(root) => root.to_path_buf(),
+        None => cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf()),
+    }
 }
 
 /// The refusal of a deny rule of `policy` that covers `request`, the call
 /// `approval` is about, if one does, whatever the mode: matched against
-/// each path the call reads, when it reads one in the workspace, and
-/// against its target otherwise. `cwd` is where the call runs. None for a
-/// call to a tool that meets the rules itself.
+/// each path the call reads, when it reads one in the workspace, relative
+/// and absolute, and against its target as written. `cwd` is where the call
+/// runs. None for a call to a tool that meets the rules itself.
 pub(crate) fn deny_rule_refusal(
     policy: &ApprovalPolicy,
     config: &RunConfig,
@@ -87,12 +165,11 @@ pub(crate) fn deny_rule_refusal(
     }
     let tool = request.name.as_str();
     let targets = rule_targets(config, cwd, request);
-    if targets.is_empty() {
-        return policy.deny_rule_for_tool(approval, tool, request.target.as_deref());
-    }
     targets
         .iter()
-        .find_map(|target| policy.deny_rule_for_tool(approval, tool, Some(target)))
+        .map(|target| Some(target.as_str()))
+        .chain([request.target.as_deref()])
+        .find_map(|target| policy.deny_rule_for_tool(approval, tool, target))
 }
 
 /// Why the approval gate denies `call`, which a background turn parked in
@@ -122,9 +199,43 @@ pub fn parked_call_gate_denial(
         preview: None,
     };
     if gate_asks_the_policy(&request.name, call.action) {
-        let resolution = policy.resolve_for_tool(&approval, &call.name, call.target.as_deref());
+        let resolution = parked_call_resolution(policy, workspace, call);
         return (resolution.decision == ApprovalDecision::Deny).then_some(resolution.reason);
     }
     deny_rule_refusal(policy, config, workspace, &approval, &request)
         .map(|resolution| resolution.reason)
+}
+
+/// How `policy` resolves `call`, which a background turn parked in
+/// `workspace`, as the approval gate resolves it when the call goes on:
+/// for a write, a rule also meets the file it writes
+/// ([`written_rule_targets`]). A surface lets the call go on by itself only
+/// where this allows it, since the gate does not ask again about a call
+/// let go on.
+pub fn parked_call_resolution(
+    policy: &ApprovalPolicy,
+    workspace: &Path,
+    call: &PendingToolCallSummary,
+) -> ApprovalResolution {
+    let request = ToolRequest {
+        id: call.id.clone(),
+        name: ToolName::plain(call.name.clone()),
+        action: call.action,
+        target: call.target.clone(),
+        raw_arguments: Some(call.arguments.clone()),
+    };
+    let approval = ApprovalRequest {
+        id: call.id.clone(),
+        action: call.action,
+        description: String::new(),
+        tool: Some(call.name.clone()),
+        target: call.target.clone(),
+        preview: None,
+    };
+    policy.resolve_for_tool_named(
+        &approval,
+        &call.name,
+        call.target.as_deref(),
+        &written_rule_targets(workspace, &request),
+    )
 }

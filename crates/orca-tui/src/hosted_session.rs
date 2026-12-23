@@ -1117,8 +1117,12 @@ fn project_saved_deliveries(
     transcript: &history::SessionTranscript,
     shown_earlier: &HashSet<String>,
 ) -> Vec<ChatMessage> {
+    // A file it cannot read cuts no turn: the rows stay as the surface has
+    // them.
+    let cut_inside = orca_runtime::thread_store::turns_cut_inside_by_rewinds(&transcript.path)
+        .unwrap_or_default();
     let rows = with_saved_details(
-        crate::surface_projection::positioned_history_from_surface_snapshot(snapshot),
+        crate::surface_projection::positioned_history_after_rewinds(snapshot, &cut_inside),
         SavedTurns::read(transcript),
     );
     if transcript

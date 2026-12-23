@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::approval_types::Decision;
 use crate::mcp_types::{canonical_mcp_name, mcp_tool_server};
+use crate::tool_types::ToolName;
 
 /// Reserved Workflow target for inline code. `None` is matched as an empty
 /// string and would newly match an explicit empty permission pattern. This
@@ -89,6 +90,13 @@ impl CompiledPermissionRules {
                 .map(CompiledPermissionRule::new)
                 .collect(),
         }
+    }
+
+    /// Whether any of the rules denies.
+    pub fn has_deny_rule(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.decision == Decision::Deny)
     }
 
     pub fn matching_decision(&self, tool: &str, target: Option<&str>) -> Option<Decision> {
@@ -179,11 +187,31 @@ impl CompiledPermissionRule {
     /// A rule's `tool`, in canonical form, matches a call's tool name either
     /// literally, or, for a server-level rule (`mcp__<server>` or
     /// `mcp__<server>__*`), when the call is for a tool on that server.
+    /// A deny or prompt rule also matches the other names of its tool
+    /// ([`one_tool_name`]); an allow rule keeps to the name it gives.
     fn matches_tool(&self, tool: &str) -> bool {
         if self.tool == tool {
             return true;
         }
+        if self.decision != Decision::Allow && one_tool_name(&self.tool) == one_tool_name(tool) {
+            return true;
+        }
         mcp_server_rule_name(&self.tool).is_some_and(|server| mcp_tool_server(tool) == Some(server))
+    }
+}
+
+/// The one name of the tool `tool` names: `glob` for `list_files`, which
+/// the tool registry registers as an alias of `glob`, and for any other
+/// spelling [`ToolName::plain`] reads as a built-in tool, that tool's name,
+/// such as `Workflow` for `workflow`. Any other name is returned as it is.
+fn one_tool_name(tool: &str) -> Cow<'_, str> {
+    if tool == "list_files" {
+        return Cow::Borrowed("glob");
+    }
+    match ToolName::plain(tool) {
+        ToolName::External(_) => Cow::Borrowed(tool),
+        name if name.as_str() == tool => Cow::Borrowed(tool),
+        name => Cow::Owned(name.as_str().to_owned()),
     }
 }
 
@@ -337,6 +365,40 @@ fn glob_match(
 mod tests {
     use super::*;
     use crate::approval_types::Decision;
+
+    #[test]
+    fn a_deny_or_prompt_rule_holds_for_every_name_of_its_tool() {
+        // `list_files` is an alias of `glob`; `workflow`, `workflow_draft`
+        // and `workflow_draft_action` are other spellings of `Workflow`,
+        // `WorkflowDraft` and `WorkflowDraftAction`.
+        for (rule_tool, call_tool) in [
+            ("glob", "list_files"),
+            ("list_files", "glob"),
+            ("workflow", "Workflow"),
+            ("workflow_draft", "WorkflowDraft"),
+            ("workflow_draft_action", "WorkflowDraftAction"),
+        ] {
+            for decision in [Decision::Deny, Decision::Prompt] {
+                let rules = CompiledPermissionRules::from_rules(PermissionRules {
+                    rules: vec![PermissionRule::whole_tool(rule_tool, decision)],
+                });
+                assert_eq!(
+                    rules.matching_decision(call_tool, Some(".")),
+                    Some(decision),
+                    "{rule_tool} {decision:?} for {call_tool}"
+                );
+            }
+            // An allow rule keeps to the name it gives.
+            let rules = CompiledPermissionRules::from_rules(PermissionRules {
+                rules: vec![PermissionRule::whole_tool(rule_tool, Decision::Allow)],
+            });
+            assert_eq!(rules.matching_decision(call_tool, Some(".")), None);
+        }
+        let rules = CompiledPermissionRules::from_rules(PermissionRules {
+            rules: vec![PermissionRule::whole_tool("glob", Decision::Deny)],
+        });
+        assert_eq!(rules.matching_decision("grep", Some(".")), None);
+    }
 
     #[test]
     fn compiled_permission_rule_matches_tool_and_glob_pattern() {

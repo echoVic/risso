@@ -15,6 +15,8 @@
 
 模型连续发出 `web_search`、`web_fetch`、`read_document` 等读取请求时，Risso 可以将它们与相邻的本地只读调用一起并行执行，每批最多 `tools.max_read_parallel` 个调用。只有当前审批策略已允许批内所有调用时才会并行。如果其中有调用需要审批，Risso 会逐个处理这一批请求。设置 `--max-tool-calls`、`--max-cost-usd` 等预算时，含网络读取的一批调用必须放得进剩余预算。每个调用按一次工具调用计，费用按 DeepSeek 对它最多可能收取的金额计。放不下时，Risso 把这一批缩短到放得下的调用；只剩一个调用时就单独执行。设置费用上限时，`read_document` 逐个执行，因为它的费用取决于页数。对同一份文档的读取按顺序执行。结果按模型发出请求的顺序记录。
 
+连续的、等待子代理完成的 `subagent` 调用（`"mode": "sync"`）也会并行执行，最多 `subagents.max_running` 个，前提是当前审批策略不询问就允许其中每一个，比如没有规则写明它们时的 `auto-edit` 和 `full-auto`。模式或规则要询问或拒绝的调用会单独走审批，和其他 `subagent` 调用一样。
+
 ## 选择模式
 
 没有配置模式时，新 TUI 会话默认使用 `full-auto`（yolo），直接运行 `risso` 即开启
@@ -207,6 +209,16 @@ decision = "deny"
 `decision` 可以是 `allow`、`prompt` 或 `deny`；多条规则同时匹配时，取最严格的一条。规则按工具名和调用目标匹配：`bash` 的目标是命令行，文件工具的目标是路径。在 `bash` 的 pattern 里，`*` 匹配任意文本（包括 `/`），所以 `rm -rf *` 也能拦住 `rm -rf /tmp/build`。在路径 pattern 里，`*` 和 `?` 不跨目录，`**` 可以跨目录。Windows 上匹配不区分 ASCII 大小写。规则不能放宽 plan 模式的限制。
 
 deny 规则对它写明的每个调用都成立，读取也不例外：被 deny 规则覆盖的 `read_file` 或只读 MCP 调用不会执行，无论模型是单独调用、在一批读取里调用、由 `run_script` 脚本调用、在子代理或工作流代理里调用、在 `risso exec` 下调用，还是在从后台继续的轮次里调用。Risso 拒绝它的方式和拒绝被规则拒绝的 `bash` 调用一样：模型会读到匹配的是哪条规则，这一轮随即结束。被 deny 规则写明的 `request_permissions` 调用也是如此，在本来会直接批准它的 `full-auto` 下也一样。`prompt` 规则不会让读取询问你，也没有哪个模式会在读取前询问。`read_file`、`read_document`、`list_files` 或 `glob` 的规则匹配的是工具实际读取的路径（相对于工作区），两者不同时也匹配调用里写的路径，和写入的文件一样：`./secret.txt` 和指向工作区内的绝对路径都会匹配 `secret*`。`schedule` 和 `memory_write` 自己检查 deny 规则，匹配的是定期任务或记忆的名称：模型会读到匹配的是哪条规则，什么都不保存，这一轮继续进行。
+
+`write_file` 或 `edit` 的规则匹配调用里写的路径。deny 或 `prompt` 规则还会匹配这次写入实际到达的文件（相对于工作区）：去掉 `.` 和 `..`，跟随链接，文件或文件夹尚不存在时也是如此。因此 `./secret.txt`、指向工作区内的绝对路径和指向 `secret.txt` 的链接都会匹配 `secret*`，任何模式下都是如此，`prompt` 规则在 `full-auto` 下也会询问。allow 规则仍须匹配调用里写的路径，所以这些名称不会让原本需要询问的写入直接执行。
+
+这些文件工具的规则如果写成绝对路径，比如 `/home/me/project/secret.txt` 或 `/home/me/project/vault/**`，会匹配工具解析出的绝对路径，所以调用里用相对于工作区的路径指定这个文件时也同样适用。
+
+`glob` 或 `list_files` 的规则匹配列出时开始的文件夹：它的 `path`；对 `glob`，再接上 pattern 中第一个通配符所在文件夹之前的部分，所以 `{"pattern": "vault/*.txt"}` 从 `vault` 开始。对文件夹内容的规则，比如 `vault/**`，覆盖对这个文件夹及其中任何文件夹的列出；`vault/*` 覆盖对 `vault` 本身的列出。从更上层文件夹开始的列出，比如 `{"pattern": "**/*.txt"}`，只按那个文件夹匹配，也会返回 `vault` 里的文件名。
+
+deny 或 `prompt` 规则对同一个工具的每个名字都成立：`list_files` 是 `glob` 的另一个名字，所以为其中任何一个写的规则同时覆盖两者；写成 `workflow`、`workflow_draft` 或 `workflow_draft_action` 的规则覆盖 `Workflow`、`WorkflowDraft` 或 `WorkflowDraftAction`。allow 规则只匹配它写出的名字。
+
+`grep` 的规则匹配它的搜索模式，以及 `path` 指定的文件或文件夹（按读取路径的方式解析）；不写 `path` 的 `grep` 指定的是整个工作区。规则匹配的是调用指定的路径，而不是调用读到的每个文件：搜索一个文件夹会读取其中的每个文件，shell 命令也可以读取它没有写出名字的文件。要让一个文件不被读取：为它的路径设置 `read_file`、`read_document` 和 `grep` 的 deny 规则；把它写进工作区的 `.ignore` 文件，这样搜索包含它的文件夹时会跳过它，就像跳过 `.env` 这样的隐藏文件一样；并让命令保持询问（`suggest` 或 `plan` 模式），或者为 `bash` 设置 deny 规则，因为 `bash` 规则只匹配命令行。
 
 不写 `pattern` 的规则通常覆盖这个工具的所有调用，不论目标是什么：任何路径（包括嵌套路径和绝对路径）、任何命令。`computer` 的 allow 规则仍受前文的窗口和可执行命令应用的限制。这与 `pattern = "*"` 不同，后者在路径里不跨目录。写 allow 规则时要当心：`tool = "bash"`、`decision = "allow"` 而不写 `pattern`，会让 Risso 不经询问执行任何命令。
 

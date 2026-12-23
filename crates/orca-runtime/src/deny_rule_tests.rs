@@ -369,3 +369,442 @@ fn a_tool_that_meets_deny_rules_itself_is_left_to_them() {
             .is_some_and(|why| why.contains("permission deny rule matches read_file")),
     );
 }
+
+/// One call per reply: `writes` as tool and arguments, called `write-0`,
+/// `write-1` and so on, then a reply with no call.
+fn replies_calling_each(writes: &[(&str, serde_json::Value)]) -> Vec<serde_json::Value> {
+    let mut replies = writes
+        .iter()
+        .enumerate()
+        .map(|(index, (tool, arguments))| {
+            reply_calling(&[(&format!("write-{index}"), tool, arguments.clone())])
+        })
+        .collect::<Vec<_>>();
+    replies.push(scripted_reply());
+    replies
+}
+
+/// A deny rule for `write_file` or `edit` holds for the file the call
+/// writes, however its path is written: from `./`, as an absolute path into
+/// the workspace, through `..`, through a link to the file or to a folder,
+/// and for a file or a folder that does not exist yet. The turn ends as on
+/// a denied bash call, nothing is written, and a write no rule names runs.
+#[test]
+fn a_deny_rule_refuses_a_write_however_its_path_is_written() {
+    use serde_json::json;
+    let (dir, _home, mut config) = a_workspace_with_a_secret(
+        ApprovalMode::FullAuto,
+        vec![
+            PermissionRule::new("write_file", "secret*", Decision::Deny),
+            PermissionRule::new("edit", "secret*", Decision::Deny),
+            PermissionRule::new("write_file", "vault/**", Decision::Deny),
+        ],
+    );
+    let workspace = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(workspace.join("vault")).unwrap();
+    std::fs::create_dir(workspace.join("sub")).unwrap();
+    let absolute = workspace.join("secret.txt").display().to_string();
+    let write = |path: &str| {
+        (
+            "write_file",
+            json!({"path": path, "content": "overwritten"}),
+        )
+    };
+    let edit = |path: &str| {
+        (
+            "edit",
+            json!({"path": path, "old_text": "launch", "new_text": "lunch"}),
+        )
+    };
+    let mut writes = vec![
+        write("./secret.txt"),
+        write(&absolute),
+        write("sub/../secret.txt"),
+        // A file, and a folder, that do not exist yet.
+        write("./secret-new.txt"),
+        write("./vault/new/key.txt"),
+        edit("./secret.txt"),
+        edit(&absolute),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        symlink("secret.txt", workspace.join("link.txt")).unwrap();
+        symlink("vault", workspace.join("vault-link")).unwrap();
+        symlink("secret-later.txt", workspace.join("later-link.txt")).unwrap();
+        writes.extend([
+            write("link.txt"),
+            write("vault-link/key.txt"),
+            // A link to a file that does not exist yet.
+            write("later-link.txt"),
+            edit("link.txt"),
+        ]);
+    }
+    if workspace.join("SECRET.TXT").exists() {
+        writes.push(write("SECRET.TXT"));
+    }
+    let mut replies = replies_calling_each(&writes);
+    replies.insert(
+        writes.len(),
+        reply_calling(&[(
+            "notes",
+            "write_file",
+            json!({"path": "./notes.txt", "content": "new notes"}),
+        )]),
+    );
+    let provider = serve_scripted_provider(&mut config, replies);
+    let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+    for (tool, arguments) in &writes {
+        assert_eq!(
+            run(&config, &mut session),
+            RunStatus::ApprovalRequired,
+            "{tool} {arguments}"
+        );
+    }
+    assert_eq!(run(&config, &mut session), RunStatus::Success);
+    let requests = provider.join().unwrap();
+
+    let last = requests.last().unwrap();
+    for (index, (tool, arguments)) in writes.iter().enumerate() {
+        let result = result_of(last, &format!("write-{index}"));
+        assert!(
+            result.contains(&format!("permission deny rule matches {tool} ")),
+            "{tool} {arguments}: {result}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("secret.txt")).unwrap(),
+        SECRET
+    );
+    for missing in [
+        "secret-new.txt",
+        "secret-later.txt",
+        "vault/new",
+        "vault/key.txt",
+    ] {
+        assert!(!workspace.join(missing).exists(), "{missing}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("notes.txt")).unwrap(),
+        "new notes"
+    );
+}
+
+/// A prompt rule for a write asks however its path is written, in
+/// full-auto too, since the strictest rule wins. An allow rule is no
+/// broader than it was: it still has to name the path as the call wrote
+/// it, so `./notes.txt` asks under an allow rule for `notes.txt`, as it did,
+/// and `notes.txt` does not.
+#[test]
+fn a_prompt_rule_asks_for_a_write_however_its_path_is_written_and_an_allow_rule_is_no_broader() {
+    use serde_json::json;
+    for (mode, rule, path, asks) in [
+        (ApprovalMode::FullAuto, Decision::Prompt, "./todo.txt", true),
+        (ApprovalMode::FullAuto, Decision::Prompt, "todo.txt", true),
+        (ApprovalMode::Suggest, Decision::Allow, "./todo.txt", true),
+        (ApprovalMode::Suggest, Decision::Allow, "todo.txt", false),
+    ] {
+        let (dir, _home, mut config) = a_workspace_with_a_secret(
+            mode,
+            vec![PermissionRule::new("write_file", "todo.txt", rule)],
+        );
+        // Nobody answers here: a call that asks is refused as unanswered.
+        config.output_format = OutputFormat::Jsonl;
+        let writes = [("write_file", json!({"path": path, "content": "new todo"}))];
+        let provider = serve_scripted_provider(&mut config, replies_calling_each(&writes));
+        let mut session = InteractiveSession::new_with_preloaded(&config, "rules", None).unwrap();
+
+        let status = run(&config, &mut session);
+        let case = format!("{mode:?} {rule:?} {path}");
+        let todo = std::fs::read_to_string(dir.path().join("todo.txt")).unwrap();
+        if asks {
+            assert_eq!(status, RunStatus::ApprovalRequired, "{case}");
+            assert_eq!(todo, "plain todo", "{case}");
+            assert_eq!(run(&config, &mut session), RunStatus::Success, "{case}");
+        } else {
+            assert_eq!(status, RunStatus::Success, "{case}");
+            assert_eq!(todo, "new todo", "{case}");
+        }
+        let requests = provider.join().unwrap();
+        let result = result_of(requests.last().unwrap(), "write-0");
+        assert_eq!(
+            result.contains("interactive confirmation unavailable"),
+            asks,
+            "{case}: {result}"
+        );
+    }
+}
+
+/// A rule written as an absolute path into the workspace holds for the
+/// file the tool reads or writes, however the call names it: the rule is
+/// matched against the absolute path the tool resolves, so a relative
+/// call is covered too, as well as against the relative ones.
+#[test]
+fn a_rule_written_as_an_absolute_path_holds_inside_the_workspace() {
+    use serde_json::json;
+    let (dir, _home, mut config) = a_workspace_with_a_secret(ApprovalMode::FullAuto, Vec::new());
+    let workspace = dir.path().canonicalize().unwrap();
+    std::fs::create_dir(workspace.join("vault")).unwrap();
+    std::fs::write(workspace.join("vault/key.txt"), SECRET).unwrap();
+    let absolute = |path: &str| workspace.join(path).display().to_string();
+    config.permission_rules.rules = vec![
+        PermissionRule::new("read_file", absolute("secret.txt"), Decision::Deny),
+        PermissionRule::new("read_file", absolute("vault/**"), Decision::Deny),
+        PermissionRule::new("write_file", absolute("secret.txt"), Decision::Deny),
+    ];
+    let secret = absolute("secret.txt");
+    let calls = [
+        ("read_file", json!({"path": "secret.txt"})),
+        ("read_file", json!({"path": secret})),
+        ("read_file", json!({"path": "vault/key.txt"})),
+        ("read_file", json!({"path": "./vault/key.txt"})),
+        (
+            "write_file",
+            json!({"path": "./secret.txt", "content": "overwritten"}),
+        ),
+    ];
+    let mut replies = replies_calling_each(&calls);
+    replies.insert(
+        calls.len(),
+        reply_calling(&[("notes", "read_file", json!({"path": "notes.txt"}))]),
+    );
+    let provider = serve_scripted_provider(&mut config, replies);
+    let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+    for (tool, arguments) in &calls {
+        assert_eq!(
+            run(&config, &mut session),
+            RunStatus::ApprovalRequired,
+            "{tool} {arguments}"
+        );
+    }
+    assert_eq!(run(&config, &mut session), RunStatus::Success);
+    let requests = provider.join().unwrap();
+
+    the_secret_never_reached_the_model(&requests);
+    let last = requests.last().unwrap();
+    for (index, (tool, arguments)) in calls.iter().enumerate() {
+        let result = result_of(last, &format!("write-{index}"));
+        assert!(
+            result.contains(&format!("permission deny rule matches {tool} ")),
+            "{tool} {arguments}: {result}"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("secret.txt")).unwrap(),
+        SECRET
+    );
+    assert!(result_of(last, "notes").contains("plain notes"));
+}
+
+/// A rule for `grep` matches the file or folder the search names in
+/// `path`, resolved as a read's path is, as well as the search pattern: a
+/// search of a file a rule denies does not run, from the model or from a
+/// script, and nothing of the file reaches the model. A search no rule
+/// names still runs. A search of the whole workspace is not one the rule
+/// names; what keeps the file out of it is an ignore file, as the docs say.
+#[test]
+fn a_deny_rule_for_grep_holds_for_the_path_it_searches() {
+    use serde_json::json;
+    let (dir, _home, mut config) = a_workspace_with_a_secret(
+        ApprovalMode::Suggest,
+        vec![PermissionRule::new("grep", "secret*", Decision::Deny)],
+    );
+    config.tools.script.enabled = true;
+    std::fs::write(dir.path().join(".ignore"), "secret.txt\n").unwrap();
+    let script = r#"try {
+        return await tools.grep({ pattern: "launch", path: "./secret.txt" });
+    } catch (error) {
+        return "refused: " + (error.message || error);
+    }"#;
+    let calls = [
+        ("grep", json!({"pattern": "launch", "path": "secret.txt"})),
+        ("grep", json!({"pattern": "launch", "path": "./secret.txt"})),
+    ];
+    let mut replies = replies_calling_each(&calls);
+    replies.insert(
+        calls.len(),
+        reply_calling(&[
+            ("script", "run_script", json!({ "script": script })),
+            (
+                "notes",
+                "grep",
+                json!({"pattern": "plain", "path": "notes.txt"}),
+            ),
+            ("everywhere", "grep", json!({"pattern": "launch|plain"})),
+        ]),
+    );
+    let provider = serve_scripted_provider(&mut config, replies);
+    let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+    for (tool, arguments) in &calls {
+        assert_eq!(
+            run(&config, &mut session),
+            RunStatus::ApprovalRequired,
+            "{tool} {arguments}"
+        );
+    }
+    assert_eq!(run(&config, &mut session), RunStatus::Success);
+    let requests = provider.join().unwrap();
+
+    the_secret_never_reached_the_model(&requests);
+    let last = requests.last().unwrap();
+    for (index, (tool, arguments)) in calls.iter().enumerate() {
+        let result = result_of(last, &format!("write-{index}"));
+        assert!(
+            result.contains("permission deny rule matches grep secret.txt"),
+            "{tool} {arguments}: {result}"
+        );
+    }
+    let script = result_of(last, "script");
+    assert!(
+        script.contains("refused: permission deny rule matches grep secret.txt"),
+        "{script}"
+    );
+    assert!(result_of(last, "notes").contains("plain notes"));
+    let everywhere = result_of(last, "everywhere");
+    assert!(everywhere.contains("plain notes"), "{everywhere}");
+}
+
+/// A rule for what a folder holds, such as `vault/**`, covers a `glob` or
+/// `list_files` call that lists that folder, whether the folder is the
+/// call's `path` or the part of the glob pattern before its first wildcard;
+/// a listing of another folder still runs.
+#[test]
+fn a_rule_for_a_folder_covers_a_listing_of_it() {
+    use serde_json::json;
+    let (dir, _home, mut config) = a_workspace_with_a_secret(
+        ApprovalMode::Suggest,
+        vec![
+            PermissionRule::new("glob", "vault/**", Decision::Deny),
+            PermissionRule::new("list_files", "vault/**", Decision::Deny),
+        ],
+    );
+    std::fs::create_dir_all(dir.path().join("vault/inner")).unwrap();
+    std::fs::write(dir.path().join("vault/key.txt"), SECRET).unwrap();
+    std::fs::write(dir.path().join("vault/inner/deep.txt"), SECRET).unwrap();
+    let calls = [
+        ("glob", json!({"pattern": "vault/*"})),
+        ("glob", json!({"path": "vault", "pattern": "*"})),
+        ("glob", json!({"path": ".", "pattern": "vault/**/*.txt"})),
+        ("glob", json!({"path": "./vault", "pattern": "inner/*"})),
+        ("list_files", json!({"path": "vault", "pattern": "*"})),
+        (
+            "list_files",
+            json!({"path": "./vault/inner", "pattern": "*.txt"}),
+        ),
+    ];
+    let mut replies = replies_calling_each(&calls);
+    replies.insert(
+        calls.len(),
+        reply_calling(&[("notes", "glob", json!({"pattern": "notes*"}))]),
+    );
+    let provider = serve_scripted_provider(&mut config, replies);
+    let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+    for (tool, arguments) in &calls {
+        assert_eq!(
+            run(&config, &mut session),
+            RunStatus::ApprovalRequired,
+            "{tool} {arguments}"
+        );
+    }
+    assert_eq!(run(&config, &mut session), RunStatus::Success);
+    let requests = provider.join().unwrap();
+
+    for request in &requests {
+        let request = request.to_string();
+        assert!(!request.contains("key.txt"), "{request}");
+        assert!(!request.contains("deep.txt"), "{request}");
+    }
+    let last = requests.last().unwrap();
+    for (index, (tool, arguments)) in calls.iter().enumerate() {
+        let result = result_of(last, &format!("write-{index}"));
+        assert!(
+            result.contains(&format!("permission deny rule matches {tool} vault/")),
+            "{tool} {arguments}: {result}"
+        );
+    }
+    assert!(result_of(last, "notes").contains("notes.txt"));
+}
+
+/// `list_files` is an alias of `glob`, one tool: a deny rule for either
+/// name refuses a call by the other.
+#[test]
+fn a_deny_rule_for_glob_or_list_files_holds_for_the_other_name() {
+    use serde_json::json;
+    for (rule, call) in [("glob", "list_files"), ("list_files", "glob")] {
+        let (_dir, _home, mut config) = a_workspace_with_a_secret(
+            ApprovalMode::Suggest,
+            vec![PermissionRule::whole_tool(rule, Decision::Deny)],
+        );
+        let calls = [(call, json!({"path": ".", "pattern": "*.txt"}))];
+        let replies = replies_calling_each(&calls);
+        let provider = serve_scripted_provider(&mut config, replies);
+        let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+        assert_eq!(
+            run(&config, &mut session),
+            RunStatus::ApprovalRequired,
+            "a {rule} rule, a {call} call"
+        );
+        // The next turn tells the model why.
+        assert_eq!(run(&config, &mut session), RunStatus::Success);
+        let requests = provider.join().unwrap();
+        let result = result_of(requests.last().unwrap(), "write-0");
+        assert!(
+            result.contains(&format!("permission deny rule matches {call}")),
+            "a {rule} rule, a {call} call: {result}"
+        );
+        assert!(!result.contains("notes.txt"), "{result}");
+    }
+}
+
+/// A `subagent` call a deny rule covers is denied in every mode, whether
+/// it asks to wait for its child (`"mode": "sync"`) or not: the child never
+/// starts, so the model is asked nothing more than the turns' own requests.
+#[test]
+fn a_deny_rule_refuses_a_subagent_call_however_it_asks_to_run() {
+    use serde_json::json;
+    for mode in [
+        ApprovalMode::Suggest,
+        ApprovalMode::Plan,
+        ApprovalMode::FullAuto,
+    ] {
+        for run in ["sync", "async"] {
+            let (_dir, _home, mut config) = a_workspace_with_a_secret(
+                mode,
+                vec![PermissionRule::whole_tool("subagent", Decision::Deny)],
+            );
+            let calls = [(
+                "subagent",
+                json!({"description": "inspect", "prompt": "Inspect the files", "mode": run}),
+            )];
+            let provider = serve_scripted_provider(&mut config, replies_calling_each(&calls));
+            let mut session =
+                InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+            assert_eq!(
+                self::run(&config, &mut session),
+                RunStatus::ApprovalRequired,
+                "{mode:?} {run}"
+            );
+            assert_eq!(self::run(&config, &mut session), RunStatus::Success);
+            let requests = provider.join().unwrap();
+
+            assert_eq!(
+                requests.len(),
+                2,
+                "{mode:?} {run}: the child asked the model"
+            );
+            let result = result_of(requests.last().unwrap(), "write-0");
+            let reason = if mode == ApprovalMode::Plan {
+                "plan denies agent"
+            } else {
+                "permission deny rule matches subagent"
+            };
+            assert!(result.contains(reason), "{mode:?} {run}: {result}");
+        }
+    }
+}

@@ -92,6 +92,7 @@ pub(crate) struct RuntimeToolApprovalPolicy<'a> {
     policy: &'a ApprovalPolicy,
     permission_overlay: &'a mut TurnPermissionOverlay,
     changed_mcp_definition: bool,
+    target_names: Vec<String>,
 }
 
 impl<'a> RuntimeToolApprovalPolicy<'a> {
@@ -103,7 +104,17 @@ impl<'a> RuntimeToolApprovalPolicy<'a> {
             policy,
             permission_overlay,
             changed_mcp_definition: false,
+            target_names: Vec::new(),
         }
+    }
+
+    /// Other names of the call's target that deny and prompt rules match as
+    /// well, such as the file a write reaches
+    /// ([`crate::deny_rules::written_rule_targets`]). They never let a call
+    /// run that would have asked.
+    pub(crate) fn with_target_names(mut self, names: Vec<String>) -> Self {
+        self.target_names = names;
+        self
     }
 
     /// Marks the call as one to an MCP tool whose definition changed since
@@ -153,8 +164,14 @@ impl<'a> RuntimeToolApprovalPolicy<'a> {
                 .clone()
                 .unwrap_or_else(|| request.name.as_str().to_string());
             let target = approval.target.clone().or_else(|| request.target.clone());
-            let decision =
-                resolve_for_request(self.policy, &approval, targets, &tool, target.as_deref());
+            let decision = resolve_for_request(
+                self.policy,
+                &approval,
+                targets,
+                &tool,
+                target.as_deref(),
+                &self.target_names,
+            );
             if decision.decision == ApprovalDecision::Deny {
                 let result = ToolResult::denied(request, decision.reason.clone());
                 return gate(RuntimeApprovalDecision::Denied {
@@ -172,8 +189,14 @@ impl<'a> RuntimeToolApprovalPolicy<'a> {
             .clone()
             .unwrap_or_else(|| request.name.as_str().to_string());
         let target = approval.target.clone().or_else(|| request.target.clone());
-        let decision =
-            resolve_for_request(self.policy, &approval, targets, &tool, target.as_deref());
+        let decision = resolve_for_request(
+            self.policy,
+            &approval,
+            targets,
+            &tool,
+            target.as_deref(),
+            &self.target_names,
+        );
         // A person, or the mode, already approved this call in the
         // background; a deny, of a rule or of plan, still wins, as it does
         // in the foreground.
@@ -236,12 +259,16 @@ pub(crate) struct ToolApprovalGate {
     pub(crate) irreversible_ask: bool,
 }
 
+/// How `policy` resolves a call to `tool` with `target`: against each of
+/// `targets`, the files a patch names, the strictest winning, or against
+/// `target`, deny and prompt rules also against its other `names`.
 pub(crate) fn resolve_for_request(
     policy: &ApprovalPolicy,
     approval: &ApprovalRequest,
     targets: &[&str],
     tool: &str,
     target: Option<&str>,
+    names: &[String],
 ) -> ApprovalResolution {
     if !targets.is_empty() {
         return targets
@@ -254,7 +281,7 @@ pub(crate) fn resolve_for_request(
             })
             .unwrap_or_else(|| policy.resolve_for_tool(approval, tool, None));
     }
-    policy.resolve_for_tool(approval, tool, target)
+    policy.resolve_for_tool_named(approval, tool, target, names)
 }
 
 impl<'a> RuntimeConfigApprovalHandler<'a> {

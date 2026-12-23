@@ -1690,6 +1690,10 @@ impl ToolExecutionActor {
                 .collect();
             let gate = RuntimeToolApprovalPolicy::new(policy, permission_overlay)
                 .with_changed_mcp_definition(definition_change.is_some())
+                .with_target_names(crate::deny_rules::written_rule_targets(
+                    cwd,
+                    &invocation.effective,
+                ))
                 .resolve_with_targets(
                     approval.clone(),
                     &invocation.effective,

@@ -130,6 +130,55 @@ impl ApprovalPolicy {
         }
     }
 
+    /// As [`Self::resolve_for_tool`], for a call whose target also goes by
+    /// `names`, such as the path relative to the workspace of the file a
+    /// write reaches. A deny or a prompt rule that matches one of the names
+    /// counts as if it matched `target`, and the strictest decision wins. An
+    /// allow rule still has to match `target` itself, so the names never let
+    /// a call run that would have asked or been denied without them.
+    pub fn resolve_for_tool_named(
+        &self,
+        request: &ApprovalRequest,
+        tool: &str,
+        target: Option<&str>,
+        names: &[String],
+    ) -> ApprovalResolution {
+        let resolution = self.resolve_for_tool(request, tool, target);
+        let strictest = names
+            .iter()
+            .filter_map(|name| {
+                let decision = self.rules.matching_decision(tool, Some(name))?;
+                (decision != Decision::Allow).then_some((decision, name))
+            })
+            .max_by_key(|(decision, _)| *decision);
+        let Some((decision, name)) = strictest else {
+            return resolution;
+        };
+        let approval_decision = match decision {
+            Decision::Deny => ApprovalDecision::Deny,
+            _ => ApprovalDecision::Ask,
+        };
+        let rank = |decision: ApprovalDecision| match decision {
+            ApprovalDecision::Allow => 0,
+            ApprovalDecision::Ask => 1,
+            ApprovalDecision::Deny => 2,
+        };
+        if rank(approval_decision) <= rank(resolution.decision) {
+            return resolution;
+        }
+        ApprovalResolution {
+            id: request.id.clone(),
+            decision: approval_decision,
+            reason: rule_reason(decision, tool, Some(name)),
+        }
+    }
+
+    /// Whether any rule of the policy denies, so that a call the mode is
+    /// not asked about may meet a deny rule at all.
+    pub fn has_deny_rules(&self) -> bool {
+        self.rules.has_deny_rule()
+    }
+
     /// The refusal of a deny rule that names `tool` and `target`, if one
     /// does, whatever the mode and the kind of call: a deny rule holds for
     /// every call, a read included. Its reason is the one

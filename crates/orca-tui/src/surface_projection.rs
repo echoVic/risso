@@ -1,6 +1,6 @@
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use orca_core::approval_types::ActionKind;
 use orca_core::cost_types::UsageTotals;
@@ -948,6 +948,18 @@ pub(crate) struct PositionedHistoryRow<'a> {
 pub(crate) fn positioned_history_from_surface_snapshot(
     snapshot: &orca_runtime::surface::SurfaceSnapshot,
 ) -> Vec<PositionedHistoryRow<'_>> {
+    positioned_history_after_rewinds(snapshot, &BTreeSet::new())
+}
+
+/// [`positioned_history_from_surface_snapshot`], for a conversation whose
+/// saved rewinds cut inside the turns `cut_inside`, at a message given while
+/// the turn ran. A call that ended with its turn belongs to the turn's last
+/// reply, which came after every such message, so it went with the cut: the
+/// rewind removes nothing from the surface for it, and it gets no row.
+pub(crate) fn positioned_history_after_rewinds<'a>(
+    snapshot: &'a orca_runtime::surface::SurfaceSnapshot,
+    cut_inside: &BTreeSet<orca_runtime::surface::SurfaceTurnId>,
+) -> Vec<PositionedHistoryRow<'a>> {
     let mut rows = Vec::new();
     let mut start = 0;
     for (boundary, position, text) in crate::subagent_lines::positioned_lines(snapshot) {
@@ -964,15 +976,17 @@ pub(crate) fn positioned_history_from_surface_snapshot(
         start = boundary;
     }
     rows.extend(positioned_rows(snapshot, &snapshot.items[start..]));
-    with_calls_ended_with_their_turn(snapshot, rows)
+    with_calls_ended_with_their_turn(snapshot, rows, cut_inside)
 }
 
 /// `rows`, and after the last row of a turn the rows of its calls that ended
 /// with it, which nothing in the record shows: the live conversation showed
-/// them as they were requested, and ended them with the turn.
+/// them as they were requested, and ended them with the turn. A turn a
+/// rewind cut inside (`cut_inside`) lost them with its last reply.
 fn with_calls_ended_with_their_turn<'a>(
     snapshot: &'a orca_runtime::surface::SurfaceSnapshot,
     rows: Vec<PositionedHistoryRow<'a>>,
+    cut_inside: &BTreeSet<orca_runtime::surface::SurfaceTurnId>,
 ) -> Vec<PositionedHistoryRow<'a>> {
     let last_row_of_turn = rows
         .iter()
@@ -981,6 +995,9 @@ fn with_calls_ended_with_their_turn<'a>(
         .collect::<BTreeMap<_, _>>();
     let mut ended_after = BTreeMap::<usize, Vec<_>>::new();
     for (tool, call) in calls_ended_with_their_turn(snapshot, None) {
+        if cut_inside.contains(&tool.request.turn_id) {
+            continue;
+        }
         if let Some(index) = last_row_of_turn.get(&tool.request.turn_id) {
             ended_after.entry(*index).or_default().push(saved_tool_row(
                 &call.id,
