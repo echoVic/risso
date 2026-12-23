@@ -388,8 +388,6 @@ fn a_rewind_that_cannot_be_applied_is_skipped() {
     });
 }
 
-/// Compacts the conversation `fixture` saved to `kept`, as `/compact` saves
-/// it.
 /// The summary a conversation inherits from the one it was started from,
 /// as a fork does, stands before its first messages, so a cut among them
 /// keeps it; earlier versions saved it after them, counting them. A
@@ -426,6 +424,8 @@ fn only_an_inherited_summary_stands_before_the_messages() {
     });
 }
 
+/// Compacts the conversation `fixture` saved to `kept`, as `/compact` saves
+/// it.
 fn append_compaction(fixture: &mut Fixture, before_messages: usize, kept: &[Message]) {
     let mut compacted = orca_core::conversation::Conversation::new();
     compacted.messages.extend(kept.iter().cloned());
