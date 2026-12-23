@@ -11,7 +11,10 @@ use std::path::Path;
 use orca_core::conversation::Message;
 use orca_core::thread_identity::TurnId;
 
-use crate::thread_store::{HydrateImages, SessionRecord, SessionRecordSnapshot};
+use crate::thread_store::{
+    HydrateImages, SessionRecord, SessionRecordSnapshot, SessionTranscript,
+    read_transcript_before_message,
+};
 
 /// A message as the file saved it.
 #[derive(Clone, Debug)]
@@ -44,4 +47,44 @@ pub fn read_saved_messages(path: &Path) -> io::Result<Vec<SavedMessage>> {
         }
     }
     Ok(messages)
+}
+
+/// The part of the saved conversation `transcript` that comes before the
+/// first message saved in a turn `shown` holds: what no item of the surface
+/// stands for, such as the turns a fork took over, or those of a
+/// conversation saved before turns were committed to the surface. `None`
+/// when no saved message is in such a turn, when nothing the view draws
+/// comes before that message, or when that message is not in what the
+/// model reads (after /compact the model reads a summary instead).
+///
+/// The part is found by turn and by message id, not by counting rows.
+pub fn read_conversation_before_turns(
+    transcript: &SessionTranscript,
+    shown: impl Fn(&TurnId) -> bool,
+) -> io::Result<Option<SessionTranscript>> {
+    let snapshot = SessionRecordSnapshot::open(&transcript.path)?;
+    let mut drawn_before = false;
+    for record in snapshot.records(HydrateImages::None)? {
+        let SessionRecord::Message {
+            id,
+            turn_id,
+            message,
+        } = record?
+        else {
+            continue;
+        };
+        if !turn_id.as_ref().is_some_and(&shown) {
+            drawn_before |= !matches!(Message::from(message), Message::System { .. });
+            continue;
+        }
+        let Some(id) = id.filter(|_| drawn_before) else {
+            return Ok(None);
+        };
+        return match read_transcript_before_message(&transcript.path, id.as_str()) {
+            Ok(cut) => Ok(Some(cut.transcript)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        };
+    }
+    Ok(None)
 }

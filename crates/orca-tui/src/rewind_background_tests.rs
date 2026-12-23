@@ -133,12 +133,22 @@ pub(crate) fn start_with(
     change: impl FnOnce(&mut orca_core::config::RunConfig),
 ) -> (crate::test_support::OrcaHomeGuard, HeldModel, Tui) {
     let home = crate::test_support::isolate_orca_home();
-    let mut config = config(home.path(), Vec::new());
+    let (model, tui) = start_in(home.path(), change);
+    (home, model, tui)
+}
+
+/// `orca` in the folder `home`, whose ORCA_HOME the test set, with `config`
+/// changed by `change` first.
+pub(crate) fn start_in(
+    home: &std::path::Path,
+    change: impl FnOnce(&mut orca_core::config::RunConfig),
+) -> (HeldModel, Tui) {
+    let mut config = config(home, Vec::new());
     config.approval_mode = ApprovalMode::FullAuto;
     change(&mut config);
     let model = HeldModel::serve(&mut config);
     let tui = Tui::start(config);
-    (home, model, tui)
+    (model, tui)
 }
 
 #[test]

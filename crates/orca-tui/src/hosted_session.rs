@@ -854,20 +854,7 @@ pub(crate) fn hosted_projection_batch_from_snapshot(
         && let Ok(transcript) = load_saved_history_fallback(session_id)
     {
         conversation.messages = match target {
-            HistoryTarget::Conversation
-                if snapshot.items.is_empty() && !transcript.deliveries.is_empty() =>
-            {
-                let mut rows = HistoryReplay::default().convert_transcript(
-                    transcript.messages,
-                    transcript
-                        .deliveries
-                        .into_iter()
-                        .map(|entry| (entry.message, entry.delivery)),
-                );
-                rows.extend(conversation.messages);
-                rows
-            }
-            HistoryTarget::Conversation => project_saved_deliveries(snapshot, &transcript),
+            HistoryTarget::Conversation => saved_and_projected_rows(snapshot, &transcript),
             HistoryTarget::Side => messages_of(with_saved_details(
                 crate::surface_projection::positioned_history_from_surface_items(snapshot),
                 SavedTurns::read(&transcript),
@@ -1026,22 +1013,14 @@ fn emit_history_from_snapshot(
         && let HistoryMode::Resume(selector) | HistoryMode::Fork(selector) = mode
     {
         let transcript = load_saved_history_fallback(selector)?;
-        let mut replayed = HistoryReplay::default().convert_transcript(
-            transcript.messages,
-            transcript
-                .deliveries
-                .into_iter()
-                .map(|entry| (entry.message, entry.delivery)),
-        );
-        replayed.extend(messages);
-        messages = replayed;
+        messages = saved_and_projected_rows(snapshot, &transcript);
         if plan.is_none() {
             plan = transcript.plan;
         }
     } else if let HistoryMode::Resume(selector) | HistoryMode::Fork(selector) = mode
         && let Ok(transcript) = load_saved_history_fallback(selector)
     {
-        messages = project_saved_deliveries(snapshot, &transcript);
+        messages = saved_and_projected_rows(snapshot, &transcript);
     }
     let label = if matches!(mode, HistoryMode::Fork(_)) {
         "Forked saved conversation."
@@ -1070,52 +1049,121 @@ fn emit_history_from_snapshot(
     Ok(())
 }
 
+/// The rows of the conversation read back from its saved file and its
+/// surface: first the saved messages no item of the surface stands for,
+/// such as the turns a fork took over or those of a conversation saved
+/// before turns were committed to the surface, then the rows of the
+/// surface, with what only the saved conversation holds. Which saved
+/// messages come first is found by turn and message id, so each saved
+/// message and delivery shows once, in the order it was saved.
+fn saved_and_projected_rows(
+    snapshot: &orca_runtime::surface::SurfaceSnapshot,
+    transcript: &history::SessionTranscript,
+) -> Vec<ChatMessage> {
+    let shown: HashSet<_> = snapshot
+        .items
+        .iter()
+        .filter_map(crate::surface_projection::item_turn_id)
+        .collect();
+    let earlier = if shown.is_empty() {
+        // No turn is on the surface: no item stands for a message the view
+        // draws.
+        (snapshot.items.is_empty()
+            || transcript
+                .messages
+                .iter()
+                .any(|message| !matches!(message, Message::System { .. })))
+        .then(|| transcript.clone())
+    } else {
+        // The saved messages before the first one in a turn on the surface.
+        // When none is in such a turn, the file does not say where the
+        // surface's rows begin, and they stay as the surface shows them.
+        orca_runtime::saved_view::read_conversation_before_turns(transcript, |turn| {
+            shown.contains(turn)
+        })
+        .ok()
+        .flatten()
+    };
+    let Some(earlier) = earlier else {
+        return project_saved_deliveries(snapshot, transcript, &HashSet::new());
+    };
+    let shown_earlier: HashSet<String> = earlier
+        .deliveries
+        .iter()
+        .map(|entry| entry.delivery.id.clone())
+        .collect();
+    let mut rows = HistoryReplay::default().convert_transcript(
+        earlier.messages,
+        earlier
+            .deliveries
+            .into_iter()
+            .map(|entry| (entry.message, entry.delivery)),
+    );
+    rows.extend(project_saved_deliveries(
+        snapshot,
+        transcript,
+        &shown_earlier,
+    ));
+    rows
+}
+
+/// The rows of the surface, with the saved deliveries other than those in
+/// `shown_earlier` among them.
 fn project_saved_deliveries(
     snapshot: &orca_runtime::surface::SurfaceSnapshot,
     transcript: &history::SessionTranscript,
+    shown_earlier: &HashSet<String>,
 ) -> Vec<ChatMessage> {
     let rows = with_saved_details(
         crate::surface_projection::positioned_history_from_surface_snapshot(snapshot),
         SavedTurns::read(transcript),
     );
-    if transcript.deliveries.is_empty() {
+    if transcript
+        .deliveries
+        .iter()
+        .all(|entry| shown_earlier.contains(&entry.delivery.id))
+    {
         return messages_of(rows);
     }
     let mut raw_positions = None;
-    let deliveries = transcript.deliveries.iter().map(|entry| {
-        let saved_text = transcript.messages[entry.message].content_str();
-        let raw_position = if entry.delivery.surface_seq.is_none() {
-            // Older records carry a raw message index. Count the drawn raw
-            // rows before it so invisible messages do not move the slot.
-            let positions = raw_positions.get_or_insert_with(|| {
-                let mut count = 0;
-                let mut rows = HistoryReplay::default().convert_transcript(
-                    transcript.messages.clone(),
-                    transcript
-                        .deliveries
-                        .iter()
-                        .map(|entry| (entry.message, entry.delivery.clone())),
-                );
-                remove_delivered_alarm_wake_notes(&mut rows);
-                rows.into_iter()
-                    .filter_map(|row| match row {
-                        ChatMessage::Delivery(delivery) => Some((delivery.id, count)),
-                        _ => {
-                            count += 1;
-                            None
-                        }
-                    })
-                    .collect::<HashMap<_, _>>()
-            });
-            positions
-                .get(&entry.delivery.id)
-                .copied()
-                .unwrap_or_default()
-        } else {
-            0
-        };
-        (&entry.delivery, saved_text, raw_position)
-    });
+    let deliveries = transcript
+        .deliveries
+        .iter()
+        .filter(|entry| !shown_earlier.contains(&entry.delivery.id))
+        .map(|entry| {
+            let saved_text = transcript.messages[entry.message].content_str();
+            let raw_position = if entry.delivery.surface_seq.is_none() {
+                // Older records carry a raw message index. Count the drawn raw
+                // rows before it so invisible messages do not move the slot.
+                let positions = raw_positions.get_or_insert_with(|| {
+                    let mut count = 0;
+                    let mut rows = HistoryReplay::default().convert_transcript(
+                        transcript.messages.clone(),
+                        transcript
+                            .deliveries
+                            .iter()
+                            .map(|entry| (entry.message, entry.delivery.clone())),
+                    );
+                    remove_delivered_alarm_wake_notes(&mut rows);
+                    rows.into_iter()
+                        .filter_map(|row| match row {
+                            ChatMessage::Delivery(delivery) => Some((delivery.id, count)),
+                            _ => {
+                                count += 1;
+                                None
+                            }
+                        })
+                        .collect::<HashMap<_, _>>()
+                });
+                positions
+                    .get(&entry.delivery.id)
+                    .copied()
+                    .unwrap_or_default()
+            } else {
+                0
+            };
+            (&entry.delivery, saved_text, raw_position)
+        });
     place_deliveries(rows, deliveries)
 }
 
@@ -2894,10 +2942,12 @@ mod delivery_history_tests {
             .map(|(id, seq)| (format!("item:{}", id.as_str()), SequenceNumber::new(seq)))
             .collect::<std::collections::BTreeMap<_, _>>()
             .into();
+        // No item of the surface stands for the saved prompt: it comes first,
+        // with the old report after it, as its message index places it.
         let rows = reopen(&snapshot, &saved.session_id);
         assert!(
-            matches!(rows.as_slice(), [ChatMessage::System { text: first, .. }, ChatMessage::Delivery(old), ChatMessage::System { text: last, .. }]
-            if first == "date note" && old.id == "old" && last == "retained"),
+            matches!(rows.as_slice(), [ChatMessage::User(prompt), ChatMessage::Delivery(old), ChatMessage::System { text: first, .. }, ChatMessage::System { text: last, .. }]
+            if prompt == "first saved row" && old.id == "old" && first == "date note" && last == "retained"),
             "{rows:?}"
         );
         let mut unsaved = delivery("unsaved", "Unsaved report", None);

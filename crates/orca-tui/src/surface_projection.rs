@@ -852,14 +852,12 @@ fn positioned_rows<'a>(
     history_rows_from_surface_items(items, &snapshot.tools)
         .into_iter()
         .map(|(item, message)| {
-            let (id, turn_id) = match item {
-                SurfaceItem::SystemMessage { id, .. } => (id, None),
-                SurfaceItem::UserMessage { id, turn_id, .. }
-                | SurfaceItem::AssistantMessage { id, turn_id, .. }
-                | SurfaceItem::AssistantReasoning { id, turn_id, .. }
-                | SurfaceItem::AssistantPlan { id, turn_id, .. }
-                | SurfaceItem::ToolResultMessage { id, turn_id, .. } => (id, Some(turn_id)),
-            };
+            let (SurfaceItem::SystemMessage { id, .. }
+            | SurfaceItem::UserMessage { id, .. }
+            | SurfaceItem::AssistantMessage { id, .. }
+            | SurfaceItem::AssistantReasoning { id, .. }
+            | SurfaceItem::AssistantPlan { id, .. }
+            | SurfaceItem::ToolResultMessage { id, .. }) = item;
             let position = snapshot
                 .transcript_positions
                 .get(&format!("item:{}", id.as_str()))
@@ -872,9 +870,21 @@ fn positioned_rows<'a>(
                 message,
                 position,
                 system_text,
-                turn_id,
+                turn_id: item_turn_id(item),
             }
         })
+}
+
+/// The turn that showed `item`, for the items a turn shows.
+pub(crate) fn item_turn_id(item: &SurfaceItem) -> Option<&orca_runtime::surface::SurfaceTurnId> {
+    match item {
+        SurfaceItem::SystemMessage { .. } => None,
+        SurfaceItem::UserMessage { turn_id, .. }
+        | SurfaceItem::AssistantMessage { turn_id, .. }
+        | SurfaceItem::AssistantReasoning { turn_id, .. }
+        | SurfaceItem::AssistantPlan { turn_id, .. }
+        | SurfaceItem::ToolResultMessage { turn_id, .. } => Some(turn_id),
+    }
 }
 
 #[cfg(test)]
