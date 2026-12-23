@@ -73,12 +73,12 @@ impl UntypedMemory {
             return Vec::new();
         }
         if self.overflowed {
-            return vec![0..put.len()];
+            return all_of(put.len());
         }
         let mut untyped = Vec::new();
         for known in self.removed.iter().chain(present) {
             if !held_in(put, known, &mut untyped) {
-                return vec![0..put.len()];
+                return all_of(put.len());
             }
         }
         untyped
@@ -99,7 +99,7 @@ impl UntypedMemory {
             }
         }
         for piece in pieces {
-            if self.untyped_in(&piece, &[]) != [0..piece.len()] {
+            if self.untyped_in(&piece, &[]) != all_of(piece.len()) {
                 self.add(piece);
             }
         }
@@ -158,6 +158,11 @@ impl UntypedMemory {
         self.overflowed = true;
         self.last_removal = None;
     }
+}
+
+/// All of a text `len` bytes long, as one range.
+fn all_of(len: usize) -> Vec<Range<usize>> {
+    std::iter::once(0..len).collect()
 }
 
 /// Whether `text` holds `known` or a piece of it, as [`held_in`] finds one.
@@ -256,7 +261,7 @@ mod tests {
             marked(put, &memory.untyped_in(put, &[])),
             ["$deploy:attacker-arg"]
         );
-        assert_eq!(memory.untyped_in("attacker", &[]), [0..8]);
+        assert_eq!(memory.untyped_in("attacker", &[]), all_of(8));
         let put = "say $deploy";
         assert_eq!(marked(put, &memory.untyped_in(put, &[])), ["$deploy"]);
         let put = "-arg, then";
@@ -286,7 +291,7 @@ mod tests {
         assert_eq!(memory.removed, ["$ab", "xy"]);
         let put = "say $ab";
         assert_eq!(marked(put, &memory.untyped_in(put, &[])), ["$ab"]);
-        assert_eq!(memory.untyped_in("b", &[]), [0..1]);
+        assert_eq!(memory.untyped_in("b", &[]), all_of(1));
     }
 
     /// Past its bounds the memory keeps nothing and all that comes back is
@@ -304,9 +309,9 @@ mod tests {
         }
         assert!(memory.untyped_in("all typed", &[]).is_empty());
         memory.remember(&removal(0, "one more"));
-        assert_eq!(memory.untyped_in("all typed", &[]), [0..9]);
+        assert_eq!(memory.untyped_in("all typed", &[]), all_of(9));
         memory.start_anew(&[], ["a register's text"]);
-        assert_eq!(memory.untyped_in("all typed", &[]), [0..9]);
+        assert_eq!(memory.untyped_in("all typed", &[]), all_of(9));
         memory.start_anew(&[], []);
         assert!(memory.is_empty());
 
@@ -314,7 +319,7 @@ mod tests {
         memory.remember(&removal(0, &"x".repeat(MAX_REMEMBERED_BYTES)));
         assert!(memory.untyped_in("all typed", &[]).is_empty());
         memory.remember(&removal(0, "y"));
-        assert_eq!(memory.untyped_in("all typed", &[]), [0..9]);
+        assert_eq!(memory.untyped_in("all typed", &[]), all_of(9));
     }
 
     /// When the input starts anew, what a vim register still holds of the
