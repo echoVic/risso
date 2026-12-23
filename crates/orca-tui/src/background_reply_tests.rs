@@ -1351,3 +1351,68 @@ fn allowing_a_call_denied_elsewhere_as_its_turn_comes_back_says_the_answer_was_n
     });
     tui.quit();
 }
+
+/// A turn brought back to the foreground before the model answered, and
+/// parked on the reply's first call there, survives a quit: after the
+/// conversation is resumed, the call's card opens by itself, and allowing
+/// it runs each call of the reply once, each with one row.
+#[test]
+fn a_turn_brought_back_and_parked_before_a_quit_asks_again_after_a_resume() {
+    let (home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+    });
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("read_file", serde_json::json!({"path": "a.txt"})),
+        ],
+        120,
+    );
+    tui.until("the call to ask", |state| {
+        state
+            .approval_dialog
+            .as_ref()
+            .is_some_and(|card| card.tool == "bash")
+    });
+    let session = session_of(&tui);
+    let mut config = tui.run_config().clone();
+    tui.quit();
+
+    config.history_mode = orca_core::config::HistoryMode::Resume(session);
+    let mut tui = Tui::start(config);
+    tui.until("the call to ask again", |state| {
+        state.approval_dialog.as_ref().is_some_and(|card| {
+            card.tool == "bash"
+                && card
+                    .target
+                    .as_deref()
+                    .is_some_and(|target| target.contains("echo first"))
+        })
+    });
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    one_row_per_call(
+        &tui.state,
+        &[
+            ("call-1", "echo first", "completed"),
+            // There is no such file.
+            ("call-2", "a.txt", "failed"),
+        ],
+    );
+    tui.quit();
+    drop(home);
+}
