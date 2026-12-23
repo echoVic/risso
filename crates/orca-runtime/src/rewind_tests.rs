@@ -2784,6 +2784,51 @@ fn a_cut_after_a_compaction_keeps_the_plan() {
     }
 }
 
+/// The notes of a switch into and out of plan mode are pinned, but stand
+/// for no summary: Esc of a later turn that made the plan removes it, as a
+/// reload has none.
+#[test]
+fn a_plan_mode_note_stands_for_no_summary() {
+    use orca_core::approval_types::ApprovalMode;
+
+    let mut fixture = Fixture::new();
+    fixture.append_turn("prompt 1", "reply 1");
+    let (mut session, config) = resumed_session(&fixture);
+    for (turn, mode) in [(2, ApprovalMode::Plan), (3, ApprovalMode::AutoEdit)] {
+        let note = crate::agent_common::plan_mode_switch_note(session.conversation(), mode)
+            .expect("a switch of plan mode");
+        live_turn(
+            &mut session,
+            vec![
+                Message::pinned_system(note),
+                Message::user(format!("prompt {turn}")),
+                reply(&format!("reply {turn}")),
+            ],
+        );
+    }
+    let (call, result, plan) = plan_update("plan-4", "Fix it");
+    live_turn(
+        &mut session,
+        vec![
+            Message::user("prompt 4".to_string()),
+            call,
+            result,
+            reply("reply 4"),
+        ],
+    );
+    session.conversation_mut().replace_plan_state(plan);
+
+    let prompt = session.backtrack_last_user(&config).expect("Esc");
+    assert_eq!(prompt.as_deref(), Some("prompt 4"));
+    assert_eq!(
+        plan_context(session.conversation()),
+        None,
+        "the plan went with its turn"
+    );
+    let (loaded, _) = resumed_session(&fixture);
+    assert_eq!(plan_context(loaded.conversation()), None, "a reload");
+}
+
 /// When the conversation in memory does not hold what the file holds before
 /// the cut, a cut rebuilds the conversation from the file, as a load does.
 #[test]
