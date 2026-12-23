@@ -37,7 +37,7 @@ use orca_core::rewind::{
     ConversationRewindReport, RewindCheckpointView, RewindFilePreview, RewindFilesReport,
     RewindMode, RewindOutcome, RewindReport, RewindSkip, RewindStats, RewindWarning,
 };
-use orca_core::tool_types::{ToolName, ToolRequest};
+use orca_core::tool_types::{ToolName, ToolRequest, ToolStatus};
 use orca_provider::{ProviderConfig, context};
 use orca_rewind::{
     Applier, BlobEncoding, BlobRef as RewindBlobRef, PlanOptions, PlanSkip, PlanWarning, PreImage,
@@ -1753,41 +1753,69 @@ fn cut_in_memory(session: &mut InteractiveSession, at: usize, loaded: Conversati
 }
 
 /// When `removed` made a plan, the model reads the plan the last kept
-/// `update_plan` call made, or none.
+/// `update_plan` call made. When no kept call made one and a summary stands
+/// for messages before the kept ones, a compaction's or one `/rewind`
+/// wrote, the call that made the plan may be among those, so the plan
+/// stays as it is. Otherwise there is none.
 fn forget_plans_made_in(conversation: &mut Conversation, removed: &[Message]) {
-    let plan_calls = |message: &Message| match message {
-        Message::Assistant { tool_calls, .. } => tool_calls
-            .iter()
-            .filter(|call| call.function_name == ToolName::UpdatePlan.as_str())
-            .cloned()
-            .collect::<Vec<_>>(),
-        _ => Vec::new(),
-    };
-    if removed.iter().all(|message| plan_calls(message).is_empty()) {
+    if plans_made(removed).next().is_none() {
         return;
     }
-    let kept = conversation
-        .messages
-        .iter()
-        .rev()
-        .flat_map(|message| plan_calls(message).into_iter().rev())
-        .find_map(|call| {
-            orca_tools::update_plan::parse_args(&ToolRequest {
-                id: call.id,
-                name: ToolName::UpdatePlan,
-                action: ActionKind::Read,
-                target: None,
-                raw_arguments: Some(call.arguments),
-            })
-            .ok()
-        });
-    match kept {
+    let summarized = !conversation.summary.is_empty()
+        || conversation
+            .messages
+            .iter()
+            .any(|message| matches!(message, Message::System { pinned: true, .. }));
+    match plans_made(&conversation.messages).last() {
         Some(update) => conversation
             .replace_plan_state(orca_tools::update_plan::format_context_message(&update)),
+        None if summarized => {}
         None => conversation
             .internal_context
             .remove(PLAN_CONTEXT_FRAGMENT_ID),
     }
+}
+
+/// The plans the `update_plan` calls among `messages` made, in order: a
+/// call whose result failed, or that has no result, made none.
+fn plans_made(
+    messages: &[Message],
+) -> impl Iterator<Item = orca_core::plan_types::UpdatePlanArgs> + '_ {
+    let made = messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Tool {
+                tool_call_id,
+                terminal,
+                ..
+            } if terminal
+                .as_ref()
+                .is_none_or(|terminal| terminal.status == ToolStatus::Completed) =>
+            {
+                Some(tool_call_id.as_str())
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    messages
+        .iter()
+        .flat_map(|message| match message {
+            Message::Assistant { tool_calls, .. } => tool_calls.as_slice(),
+            _ => &[],
+        })
+        .filter(move |call| {
+            call.function_name == ToolName::UpdatePlan.as_str() && made.contains(call.id.as_str())
+        })
+        .filter_map(|call| {
+            orca_tools::update_plan::parse_args(&ToolRequest {
+                id: call.id.clone(),
+                name: ToolName::UpdatePlan,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some(call.arguments.clone()),
+            })
+            .ok()
+        })
 }
 
 /// Rewind blob store directory for a session.

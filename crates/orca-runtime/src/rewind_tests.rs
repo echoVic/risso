@@ -2631,6 +2631,157 @@ fn a_cut_keeps_what_memory_holds_of_the_kept_turns() {
     assert_eq!(loaded_texts(&fixture), short_texts(conversation));
 }
 
+/// An `update_plan` call that failed, with a plan that reads well, and its
+/// result.
+fn failed_plan_update(id: &str, step: &str) -> (Message, Message) {
+    let arguments = format!(r#"{{"plan":[{{"step":"{step}","status":"in_progress"}}]}}"#);
+    let request = ToolRequest {
+        id: id.into(),
+        name: ToolName::UpdatePlan,
+        action: ActionKind::Read,
+        target: None,
+        raw_arguments: Some(arguments.clone()),
+    };
+    let failed = orca_core::tool_types::ToolResult::failed(&request, "cancelled", None);
+    (
+        calling(id, "update_plan", &arguments),
+        Message::Tool {
+            tool_call_id: id.into(),
+            content: "ERROR: cancelled".into(),
+            images: Vec::new(),
+            terminal: Some(failed.terminal().clone()),
+            pinned: false,
+        },
+    )
+}
+
+/// A failed `update_plan` call made no plan: a cut that removes one keeps
+/// the plan there was, and one that keeps one does not read its plan.
+#[test]
+fn a_failed_plan_update_is_no_plan() {
+    let mut fixture = Fixture::new();
+    fixture.append_turn("prompt 1", "reply 1");
+    let (mut session, config) = resumed_session(&fixture);
+    let (made_call, made_result, made) = plan_update("plan-2", "Look around");
+    live_turn(
+        &mut session,
+        vec![
+            Message::user("prompt 2".to_string()),
+            made_call,
+            made_result,
+            reply("reply 2"),
+        ],
+    );
+    session.conversation_mut().replace_plan_state(made.clone());
+    let (failed_call, failed_result) = failed_plan_update("plan-3", "Never made");
+    live_turn(
+        &mut session,
+        vec![
+            Message::user("prompt 3".to_string()),
+            failed_call,
+            failed_result,
+            reply("reply 3"),
+        ],
+    );
+    let (later_call, later_result, later) = plan_update("plan-4", "Fix it");
+    live_turn(
+        &mut session,
+        vec![
+            Message::user("prompt 4".to_string()),
+            later_call,
+            later_result,
+            reply("reply 4"),
+        ],
+    );
+    session.conversation_mut().replace_plan_state(later);
+
+    session.backtrack_last_user(&config).expect("Esc");
+    assert_eq!(
+        plan_context(session.conversation()),
+        Some(made.clone()),
+        "the kept failed call made no plan"
+    );
+    session.backtrack_last_user(&config).expect("Esc");
+    assert_eq!(
+        plan_context(session.conversation()),
+        Some(made),
+        "the removed failed call made no plan"
+    );
+}
+
+/// When a compaction took the `update_plan` call that made the plan out of
+/// the conversation, a cut that keeps no such call keeps the plan as it is,
+/// as the plan from before the removed turn is not known: the model went on
+/// with a plan after the compaction. A removed turn whose call failed made
+/// no plan, so the plan is the one from before it.
+#[test]
+fn a_cut_after_a_compaction_keeps_the_plan() {
+    let long = "long words ".repeat(2000);
+    for removed_call in ["failed", "made"] {
+        let (fixture, mut session, config) = compactable_session();
+        let (made_call, made_result, made) = plan_update("plan-9", "Look around");
+        live_turn(
+            &mut session,
+            vec![
+                Message::user(format!("prompt 9 {long}")),
+                made_call,
+                made_result,
+                reply(&format!("reply 9 {long}")),
+            ],
+        );
+        session.conversation_mut().replace_plan_state(made.clone());
+        live_turn(
+            &mut session,
+            vec![
+                Message::user(format!("prompt 10 {long}")),
+                reply(&format!("reply 10 {long}")),
+            ],
+        );
+        compact(&mut session, &config);
+        let calls = |conversation: &Conversation| {
+            conversation
+                .messages
+                .iter()
+                .filter(|message| {
+                    matches!(message, Message::Assistant { tool_calls, .. } if !tool_calls.is_empty())
+                })
+                .count()
+        };
+        assert_eq!(
+            calls(session.conversation()),
+            0,
+            "the compaction took the call"
+        );
+        assert_eq!(plan_context(session.conversation()), Some(made.clone()));
+        let (call, result, plan) = match removed_call {
+            "failed" => {
+                let (call, result) = failed_plan_update("plan-11", "Never made");
+                (call, result, made.clone())
+            }
+            _ => plan_update("plan-11", "Fix it"),
+        };
+        live_turn(
+            &mut session,
+            vec![
+                Message::user("prompt 11".to_string()),
+                call,
+                result,
+                reply("reply 11"),
+            ],
+        );
+        session.conversation_mut().replace_plan_state(plan.clone());
+
+        let prompt = session.backtrack_last_user(&config).expect("Esc");
+        assert_eq!(prompt.as_deref(), Some("prompt 11"), "{removed_call}");
+        assert_eq!(
+            plan_context(session.conversation()),
+            Some(plan),
+            "{removed_call}"
+        );
+        drop(fixture);
+    }
+}
+
 /// When the conversation in memory does not hold what the file holds before
 /// the cut, a cut rebuilds the conversation from the file, as a load does.
 #[test]
