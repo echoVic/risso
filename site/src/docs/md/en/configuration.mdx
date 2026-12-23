@@ -355,7 +355,7 @@ max_tool_calls = 100   # how many tool calls one script may make
 memory_limit_mb = 64   # how much memory one script may hold; never less than 8
 ```
 
-A script can call `read_file`, `glob`, `grep` and `git_status`, and nothing else. It cannot write, run commands or reach the network, so it needs no approval and works in plan mode, the same as calling those four tools directly. `PreToolUse` hooks run for each call a script makes, and a deny rule holds for it as for the model's own call: a read a deny rule names is refused, and the script is told why.
+A script can call `read_file`, `glob`, `grep` and `git_status`, and nothing else. It cannot write, run commands or reach the network, so it needs no approval and works in plan mode, the same as calling those four tools directly. `PreToolUse` hooks run for each call a script makes, and a deny rule holds for it as for the model's own call: a read a deny rule names is refused, and the script is told why. The rule is met before the hook runs as well as after, so a hook that changes the call's target cannot hide the path the call reads.
 
 - The script runs inside Risso, in a JavaScript engine that has no file, network or process access of its own; every read goes through Risso's own tools. Nothing needs to be installed.
 - Calls a script starts together, as with `Promise.all`, run at the same time, up to `max_read_parallel` at once.

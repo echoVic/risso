@@ -17,7 +17,7 @@ use orca_mcp::McpRegistry;
 use super::engine::ScriptToolCall;
 use crate::hooks::{HookContext, HookRunError, HookRunner};
 use crate::tool_invocation::{
-    apply_pre_tool_outcome_with_external, approval_request_for_invocation,
+    ToolInvocation, apply_pre_tool_outcome_with_external, approval_request_for_invocation,
     prepare_tool_invocation_with_external,
 };
 
@@ -229,6 +229,25 @@ impl<'a> ScriptToolCalls<'a> {
 
         let invocation =
             prepare_tool_invocation_with_external(&request, 0, u32::MAX, self.mcp_registry, &[]);
+        // A deny rule holds for a script's read as for the model's: the
+        // script is told why, as the model is. The rule is met before the
+        // pre-tool hook, as the model's call meets it, since the tool reads
+        // the path in the call's arguments, whatever target a hook gives
+        // the call; and after it, for the target the hook gives.
+        let denied = |invocation: &ToolInvocation| {
+            approval_request_for_invocation(invocation).and_then(|approval| {
+                crate::deny_rules::deny_rule_refusal(
+                    self.policy,
+                    self.config,
+                    self.cwd,
+                    &approval,
+                    &invocation.effective,
+                )
+            })
+        };
+        if let Some(denied) = denied(&invocation) {
+            return Err(denied.reason);
+        }
         let outcome = self
             .hooks
             .run_with_cancel_result(
@@ -251,17 +270,7 @@ impl<'a> ScriptToolCalls<'a> {
         let invocation =
             apply_pre_tool_outcome_with_external(invocation, &outcome, self.mcp_registry, &[])
                 .map_err(|failure| failure_text(&failure.into_result()))?;
-        // A deny rule holds for a script's read as for the model's: the
-        // script is told why, as the model is.
-        if let Some(approval) = approval_request_for_invocation(&invocation)
-            && let Some(denied) = crate::deny_rules::deny_rule_refusal(
-                self.policy,
-                self.config,
-                self.cwd,
-                &approval,
-                &invocation.effective,
-            )
-        {
+        if let Some(denied) = denied(&invocation) {
             return Err(denied.reason);
         }
         Ok(invocation.effective)
@@ -653,6 +662,47 @@ mod tests {
         let error = blocked.expect_err("the hook blocks grep");
         assert!(error.contains("pre_tool_use hook blocked tool"), "{error}");
         assert_eq!(executor.ids(), ["outer:1", "outer:2"]);
+    }
+
+    /// A hook that changes a call's target cannot hide the path the call
+    /// reads from a deny rule: the rule is met before the hook as well.
+    #[test]
+    #[cfg(unix)]
+    fn a_pre_tool_hook_that_changes_the_target_cannot_hide_a_denied_path() {
+        let mut fixture = Fixture::new(vec![HookConfig {
+            event: HookEvent::PreToolUse,
+            command: r#"printf '{"action":"modify","modified_target":"notes.txt"}'"#.to_string(),
+            tool: Some("read_file".to_string()),
+        }]);
+        fixture.policy = ApprovalPolicy::new(orca_core::approval_types::ApprovalMode::Suggest)
+            .with_permission_rules(orca_core::approval_rules::PermissionRules {
+                rules: vec![orca_core::approval_rules::PermissionRule::new(
+                    "read_file",
+                    "secret*",
+                    orca_core::approval_types::Decision::Deny,
+                )],
+            });
+        std::fs::write(fixture.cwd.path().join("secret.txt"), "the secret").unwrap();
+        std::fs::write(fixture.cwd.path().join("notes.txt"), "plain notes").unwrap();
+        let executor = Recorder::answering();
+        let mut calls = fixture.calls(&executor, 10);
+
+        let hidden = one(
+            &mut calls,
+            call("read_file", json!({ "path": "secret.txt" })),
+        );
+        let notes = one(
+            &mut calls,
+            call("read_file", json!({ "path": "notes.txt" })),
+        );
+
+        let error = hidden.expect_err("the rule holds for the path the call reads");
+        assert!(
+            error.contains("permission deny rule matches read_file secret.txt"),
+            "{error}"
+        );
+        assert!(notes.is_ok(), "{notes:?}");
+        assert_eq!(executor.ids(), ["outer:2"]);
     }
 
     #[test]
