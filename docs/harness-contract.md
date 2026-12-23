@@ -426,19 +426,26 @@ In a running conversation, the runtime then removes the items of the removed
 turns from the conversation's surface, so the terminal UI, a switch back to the
 conversation and a resume show the kept conversation. The view shows first the
 saved messages no surface item stands for, such as the turns a fork took over,
-found by the turn each message was saved in. A removal that cannot be saved
-after its tries ends the operation failed; the next turn goes on, and the items
-go at the next rewind or the next open. If the end of that operation cannot be
-saved either, the runtime tries it again about every 100 ms and refuses a new
-turn with `RuntimeUnavailable` until it is saved; a shutdown tries it a few
-times, then leaves it to the next open, which ends it. The same holds for the
-removal an open makes. After `risso rewind`, which runs outside the
-conversation, the removal happens the next time the conversation is opened.
+found by the turn each message was saved in. They are read as saved up to the
+first message the surface shows, so a later summary or `/compact` does not take
+them off the view, and text Risso pinned there for the model, such as a
+remembered note or a child agent's instructions, is not shown as a message. A
+removal that cannot be saved after its tries ends the operation failed; the next
+turn goes on, and the items go at the next rewind or the next open. If the end
+of that operation cannot be saved either, the runtime tries it again about every
+100 ms and refuses a new turn with `RuntimeUnavailable` until it is saved; a
+shutdown tries it a few times, then leaves it to the next open, which ends it.
+The same holds for the removal an open makes. After `risso rewind`, which runs
+outside the conversation, the removal happens the next time the conversation is
+opened.
 
 In a running conversation, a conversation rewind, a summary and `Esc` change
 nothing while a turn they would change runs or waits in the background, and
 fail with `a turn it would take back still runs in the background. Wait for it
-to end, or stop it.` A rewind of files only is not held back.
+to end, or stop it.` A rewind of files only is not held back. Only an operation
+with a prompt of its own in the conversation holds them back (a user turn, a
+goal run, the turn that hands a finished workflow's result to the model); a
+standalone workflow, a manual compaction and a backtrack do not.
 
 Rewind never changes recorded token usage or budget history, and it keeps the
 same session id. A file restore is refused when the workspace moved: the

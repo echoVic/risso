@@ -137,12 +137,15 @@ a goal's next step, go with it. A saved conversation keeps this rewind, as it
 keeps one made with `/rewind`: after a resume, or a switch to another
 conversation and back, the message and what came after it are not shown, the
 model does not read them, and `/rewind` no longer lists the message. What came
-before it stays on screen, also the turns a fork took over. Messages you queued
-stay queued. If the rewind cannot be saved, nothing is taken back and Risso
-says why. While a turn it would take back runs or waits in the background
-(`Ctrl+B`), nothing is taken back either, and Risso says `a turn it would take
-back still runs in the background. Wait for it to end, or stop it.` Files and
-resources its `@` mentions attached do not come back with it; choose them again
+before it stays on screen, also the turns a fork took over, after a summary or
+`/compact` too. Messages you queued stay queued. If the rewind cannot be saved,
+nothing is taken back and Risso says why. While a turn it would take back runs
+or waits in the background (`Ctrl+B`), nothing is taken back either, and Risso
+says `a turn it would take back still runs in the background. Wait for it to
+end, or stop it.` A saved workflow you run from the terminal UI does not hold
+`Esc` back while it runs in the background: no message of the conversation is
+its own, and its result still comes as a turn of its own. Files and resources
+the message's `@` mentions attached do not come back with it; choose them again
 from the `@` list to attach them. Text you typed that looks like an attachment comes back whole.
 A message you typed none of, such as one an MCP prompt sent, comes back whole:
 sent again, a `$id` in it still invokes no skill, while text you add to it
