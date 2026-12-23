@@ -1442,8 +1442,6 @@ pub(crate) enum CallNoLongerWaits {
     Expired,
 }
 
-/// Why the parked call whose request is now `lifecycle` no longer waits for
-/// an answer.
 /// The interaction `interaction_id` of a parked call, if a fresh snapshot of
 /// `thread` has it answered, cancelled or expired: why it no longer waits,
 /// with the snapshot.
@@ -1469,6 +1467,8 @@ fn answered_since_the_look(
     ))
 }
 
+/// Why the parked call whose request is now `lifecycle` no longer waits for
+/// an answer.
 fn why_the_call_no_longer_waits(
     lifecycle: &orca_runtime::surface::SurfaceInteractionLifecycle,
 ) -> CallNoLongerWaits {
