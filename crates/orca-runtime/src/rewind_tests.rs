@@ -2934,3 +2934,54 @@ fn a_retention_record_of_an_earlier_version_evicts_what_it_did() {
         .collect::<Vec<_>>();
     assert_eq!(evicted, [true, false, false]);
 }
+
+/// "Summarize up to" a message after `/compact` summarizes what the
+/// compaction had summarized too: the summary the conversation holds goes
+/// in front of what was said before the message, as the model reads it.
+/// Before, only the messages went, and the compaction's summary was then
+/// dropped with the summary state.
+#[test]
+fn a_summary_up_to_a_message_after_compact_keeps_what_the_compaction_summarized() {
+    let (fixture, mut session, config) = compactable_session();
+    compact(&mut session, &config);
+    let held = session.conversation().summary.clone();
+    let parts = held
+        .baseline
+        .iter()
+        .chain(&held.deltas)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(!parts.is_empty(), "the compaction summarized");
+    for turn in [9, 10] {
+        live_turn(
+            &mut session,
+            vec![
+                Message::user(format!("prompt {turn}")),
+                reply(&format!("reply {turn}")),
+            ],
+        );
+    }
+    let target = read_effective_user_messages(&fixture.transcript)
+        .expect("the list")
+        .into_iter()
+        .find(|user| user.prompt == "prompt 10")
+        .expect("prompt 10")
+        .message_id;
+    let split = crate::thread_store::read_transcript_split_at_message(&fixture.transcript, &target)
+        .expect("a split");
+
+    let said = crate::rewind::said_up_to(&split.before)
+        .iter()
+        .map(|message| match message {
+            Message::System { content, .. } | Message::User { content, .. } => content.clone(),
+            Message::Assistant { content, .. } => content.clone().unwrap_or_default(),
+            _ => String::new(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for part in &parts {
+        assert!(said.contains(part.trim()), "{part:?} is not in {said:?}");
+    }
+    let summary_at = said.find(parts[0].trim()).expect("the summary");
+    assert!(summary_at < said.find("prompt 9").expect("prompt 9"));
+}

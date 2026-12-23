@@ -1120,7 +1120,7 @@ pub(crate) fn summarize_messages(
 /// Risso's own instructions, which are the system prompt saved at the head
 /// of a conversation and its updates, the context Risso adds, and the
 /// project instructions it reads in as it goes.
-fn conversation_said(messages: &[Message]) -> Vec<Message> {
+pub(crate) fn conversation_said(messages: &[Message]) -> Vec<Message> {
     messages
         .iter()
         .enumerate()
@@ -1135,6 +1135,35 @@ fn conversation_said(messages: &[Message]) -> Vec<Message> {
         })
         .map(|(_, message)| message.clone())
         .collect()
+}
+
+/// Leads the summary the conversation held of what came before, when a
+/// summary up to a message summarizes it.
+const SUMMARIZED_BEFORE: &str = "What came before this in the conversation, as it was \
+    summarized when the conversation was compacted:\n\n";
+
+/// What a summary up to a message summarizes: the summary the conversation
+/// holds of what came before, as the model reads it, then what was said
+/// before the message. The summary up to the message replaces both.
+pub(crate) fn said_up_to(before: &crate::thread_store::SessionTranscript) -> Vec<Message> {
+    let mut said = Vec::new();
+    if let Some(state) = crate::history::saved_summary_state(&before.summaries) {
+        let parts = state
+            .baseline
+            .iter()
+            .chain(&state.deltas)
+            .map(|part| part.trim())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>();
+        if !parts.is_empty() {
+            said.push(Message::system(format!(
+                "{SUMMARIZED_BEFORE}{}",
+                parts.join("\n\n")
+            )));
+        }
+    }
+    said.extend(conversation_said(&before.messages));
+    said
 }
 
 fn current_system_prompt(session: &InteractiveSession) -> String {
@@ -1511,11 +1540,7 @@ fn apply_rewind_at(
                     &rewind_cwd(config),
                     &conversation_said(&split.after_messages),
                 )?,
-                _ => summarize_messages(
-                    config,
-                    &rewind_cwd(config),
-                    &conversation_said(&split.before.messages),
-                )?,
+                _ => summarize_messages(config, &rewind_cwd(config), &said_up_to(&split.before))?,
             };
             match mode {
                 RewindMode::SummarizeFrom => {

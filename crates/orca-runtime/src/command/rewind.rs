@@ -442,13 +442,13 @@ fn execute_summarize(
     let (kind, messages, kept_messages, dropped_messages) = match request.mode {
         RewindMode::SummarizeFrom => (
             "summarize_from",
-            split.after_messages.clone(),
+            crate::rewind::conversation_said(&split.after_messages),
             u32::try_from(split.before.messages.len()).unwrap_or(u32::MAX),
             0,
         ),
         RewindMode::SummarizeUpTo => (
             "summarize_up_to",
-            split.before.messages.clone(),
+            crate::rewind::said_up_to(&split.before),
             split.kept_after_messages,
             split.dropped_messages,
         ),
