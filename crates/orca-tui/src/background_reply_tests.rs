@@ -1035,3 +1035,110 @@ fn an_allowed_reply_shows_each_call_once_with_its_command() {
     );
     tui.quit();
 }
+
+/// Starts a new conversation in `tui` with `/new`, sends a message whose
+/// turn moves to the background before `model` answers, and returns the
+/// model's request, held.
+fn a_turn_in_the_background_of_a_new_conversation(tui: &mut Tui, model: &HeldModel) -> HeldRequest {
+    tui.command("/new");
+    tui.until_event("the new conversation", |event| {
+        matches!(event, TuiEvent::NewSessionStarted)
+    });
+    tui.until("the new conversation's settings", |state| {
+        state.conversation_settings_in_view
+    });
+    tui.send("Look again.");
+    let request = model.next();
+    move_the_turn_to_the_background(tui);
+    request
+}
+
+/// The model names its calls `call-1`, `call-2` and so on in every
+/// conversation, as some providers do. A call the mode let go on in an
+/// earlier conversation does not stand for the call of the same id in the
+/// next one: that call goes on too, and says so.
+#[test]
+fn a_call_the_mode_let_go_on_does_not_hold_the_same_id_in_the_next_conversation() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.call("read_file", serde_json::json!({"path": "one.txt"}), 120);
+    tui.until("the TUI to let the reply go on", |state| {
+        state.continued_background_approvals.contains("call-1")
+    });
+    model.next().say("Read.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+
+    let request = a_turn_in_the_background_of_a_new_conversation(&mut tui, &model);
+    request.call("read_file", serde_json::json!({"path": "two.txt"}), 120);
+    tui.until("the TUI to let the reply go on", |state| {
+        state.continued_background_approvals.contains("call-1")
+    });
+
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1"]);
+    assert!(
+        notices(&tui.state)
+            .iter()
+            .any(|line| line.starts_with("Background session continues with read_file two.txt")),
+        "{:?}",
+        notices(&tui.state)
+    );
+    request.say("Read.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// A call whose card opened by itself in an earlier conversation does not
+/// keep the card of the call of the same id in the next one from opening.
+#[test]
+fn a_card_opened_for_a_call_does_not_hold_the_same_id_in_the_next_conversation() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let bring_back = |tui: &mut Tui| {
+        let task_id = the_turn_id(&tui.state);
+        tui.state
+            .event_tx
+            .send(UserAction::ForegroundTask { task_id })
+            .unwrap();
+        tui.until("the turn to come back", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+        });
+    };
+    bring_back(&mut tui);
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the call to ask", |state| {
+        state
+            .approval_dialog
+            .as_ref()
+            .is_some_and(|card| card.tool == "bash")
+    });
+    answer(&mut tui, ApprovalOption::Once);
+    model.next().say("Done.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+
+    let request = a_turn_in_the_background_of_a_new_conversation(&mut tui, &model);
+    bring_back(&mut tui);
+    request.call("bash", serde_json::json!({"command": "echo again"}), 120);
+    tui.until("the call to ask", |state| {
+        state.approval_dialog.as_ref().is_some_and(|card| {
+            card.tool == "bash"
+                && card
+                    .target
+                    .as_deref()
+                    .is_some_and(|target| target.contains("echo again"))
+        })
+    });
+    answer(&mut tui, ApprovalOption::Once);
+    model.next().say("Done.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}

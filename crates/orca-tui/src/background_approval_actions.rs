@@ -36,9 +36,9 @@ pub(crate) fn continue_allowed_background_approvals(
         .workflow_tasks()
         .iter()
         .filter(|task| crate::workflow_panel::is_pending_background_approval(task))
-        .filter_map(|task| task.pending_tool_call.as_ref())
-        .filter(|call| !state.continued_background_approvals.contains(&call.id))
-        .filter_map(|call| {
+        .filter_map(|task| Some((task, task.pending_tool_call.as_ref()?)))
+        .filter(|(_, call)| !state.continued_background_approvals.contains(&call.id))
+        .filter_map(|(task, call)| {
             let request = ApprovalRequest {
                 id: call.id.clone(),
                 action: call.action,
@@ -58,7 +58,7 @@ pub(crate) fn continue_allowed_background_approvals(
                 decision
                     if (decision == ApprovalDecision::Allow
                         || state.approval_is_allowlisted(&call.name, target))
-                        && !parked_call_needs_person(state, config, &policy, call) =>
+                        && !parked_call_needs_person(state, config, &policy, &task.id, call) =>
                 {
                     Some(None)
                 }
@@ -149,6 +149,7 @@ fn parked_call_needs_person(
     state: &AppState,
     config: &RunConfig,
     policy: &ApprovalPolicy,
+    task_id: &str,
     call: &PendingToolCallSummary,
 ) -> bool {
     let parked_on_a_change = call.mcp_definition_changed
@@ -160,7 +161,9 @@ fn parked_call_needs_person(
     });
     if parked_on_a_change
         || listed_as_changed
-        || state.parked_on_a_replaced_definition.contains(&call.id)
+        || state
+            .parked_on_a_replaced_definition
+            .contains(&(task_id.to_string(), call.id.clone()))
     {
         return true;
     }
@@ -625,6 +628,51 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(continued, ["other-call"]);
+    }
+
+    /// A call is held for a replaced definition as the call of its turn:
+    /// the call of the same id in another turn, as in another conversation
+    /// whose provider names its calls the same, is not held for it; and the
+    /// call itself is still held when its turn is in view again.
+    #[test]
+    fn a_call_held_for_a_replaced_definition_is_held_as_the_call_of_its_turn() {
+        let config = crate::test_support::test_run_config();
+        let (tx, rx) = mpsc::unbounded();
+        let mut state = AppState::new(tx.clone(), "test".into(), "mock".into(), "/tmp".into());
+        state.approval_mode = ApprovalMode::FullAuto;
+        state.conversation_settings_in_view = true;
+        state.status = AppStatus::Idle;
+        let held = parked(ActionKind::Read, "mcp__docs__search");
+        state.replace_workflow_tasks_for_test(vec![held.clone()]);
+        state.update(TuiEvent::McpToolDefinitionAccepted {
+            tool: "mcp__docs__search".to_string(),
+            digest: "sha256:new".to_string(),
+        });
+        let continued = |state: &mut AppState| {
+            continue_allowed_background_approvals(state, &config, &tx);
+            rx.try_iter()
+                .filter_map(|action| match action {
+                    UserAction::ResolveBackgroundApproval { id, .. } => Some(id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(continued(&mut state).is_empty(), "the call waits");
+
+        // Another conversation's turn, whose call has the same id and
+        // parked on the definition trusted now.
+        let mut next = parked(ActionKind::Read, "mcp__docs__search");
+        next.id = "next-turn".to_string();
+        next.pending_tool_call
+            .as_mut()
+            .expect("a parked call")
+            .mcp_definition_digest = Some("sha256:new".to_string());
+        state.replace_workflow_tasks_for_test(vec![next]);
+        assert_eq!(continued(&mut state), ["deploy-call"]);
+
+        state.continued_background_approvals.clear();
+        state.replace_workflow_tasks_for_test(vec![held]);
+        assert!(continued(&mut state).is_empty(), "the call still waits");
     }
 
     #[test]

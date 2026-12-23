@@ -1555,11 +1555,11 @@ impl AppState {
                     .workflow_tasks()
                     .iter()
                     .filter(|task| crate::workflow_panel::is_pending_background_approval(task))
-                    .filter_map(|task| task.pending_tool_call.as_ref())
-                    .filter(|call| {
+                    .filter_map(|task| Some((task, task.pending_tool_call.as_ref()?)))
+                    .filter(|(_, call)| {
                         call.name == tool && call.mcp_definition_digest.as_ref() != Some(&digest)
                     })
-                    .map(|call| call.id.clone())
+                    .map(|(task, call)| (task.id.clone(), call.id.clone()))
                     .collect::<Vec<_>>();
                 self.parked_on_a_replaced_definition.extend(replaced);
                 self.accepted_mcp_definitions.insert(tool, digest);
@@ -2110,12 +2110,22 @@ impl AppState {
         {
             return;
         }
+        let conversation =
+            uuid::Uuid::from_bytes(*projection.cursor.thread_id.as_bytes()).to_string();
         if self.conversation_target().task_id().is_some()
-            || self.surface_session.thread_id().is_some_and(|id| {
-                id != uuid::Uuid::from_bytes(*projection.cursor.thread_id.as_bytes()).to_string()
-            })
+            || self
+                .surface_session
+                .thread_id()
+                .is_some_and(|id| id != conversation)
         {
             self.returned_queue_notices.clear();
+        }
+        // Another conversation's calls may have the same ids: what was
+        // remembered of the calls parked in this one does not hold for them.
+        if self.parked_calls_conversation.as_ref() != Some(&conversation) {
+            self.continued_background_approvals.clear();
+            self.asked_parked_calls.clear();
+            self.parked_calls_conversation = Some(conversation);
         }
         if replace_session {
             self.reset_session_projection();
