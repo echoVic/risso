@@ -142,10 +142,54 @@ pub(crate) fn cut_rewound_items<L: surface::SurfaceCommitLedger>(
     coordinator: &mut surface::RuntimeCommitCoordinator<'_, L>,
     path: &Path,
     host_incarnation: &surface::HostIncarnation,
-) -> io::Result<usize> {
-    let rewound = crate::thread_store::read_rewound_turns(path)?;
+) -> Result<usize, CutFailure> {
+    let rewound = crate::thread_store::read_rewound_turns(path).map_err(CutFailure::from)?;
     let items = items_cut_by_rewinds(coordinator.state().snapshot(), &rewound);
     cut_items(coordinator, items, host_incarnation)
+}
+
+/// Why rewound items stay in view.
+#[derive(Debug)]
+pub(crate) struct CutFailure {
+    pub(crate) error: io::Error,
+    /// The Backtrack operation's end, when it did not commit in its tries:
+    /// whoever can try again later takes it, or the operation stays open
+    /// until the conversation opens again.
+    pub(crate) unended: Option<UnendedBacktrack>,
+}
+
+impl std::fmt::Debug for UnendedBacktrack {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("UnendedBacktrack")
+            .field("operation_id", &self.fence.operation_id)
+            .field("terminal", &self.terminal)
+            .field("stopped", &self.stopped)
+            .finish_non_exhaustive()
+    }
+}
+
+impl From<io::Error> for CutFailure {
+    fn from(error: io::Error) -> Self {
+        Self {
+            error,
+            unended: None,
+        }
+    }
+}
+
+/// The end of a Backtrack operation that did not commit in its tries.
+pub(crate) struct UnendedBacktrack {
+    pub(crate) fence: surface::SurfaceOperationFence,
+    pub(crate) request_id: surface::SurfaceRequestId,
+    pub(crate) finalize_intent_id: surface::SurfaceFinalizeIntentId,
+    pub(crate) terminal_commit_id: surface::SurfaceCommitId,
+    pub(crate) terminal: surface::OperationTerminal,
+    /// The batch that did not commit: the generation's stop with the start
+    /// of the finalization or, when that committed, the terminal.
+    pub(crate) batch: surface::SurfaceCommitBatch,
+    /// Whether the stop committed, so only the terminal is left.
+    pub(crate) stopped: bool,
 }
 
 /// Removes `items` from the surface and returns how many it removed.
@@ -154,14 +198,20 @@ pub(crate) fn cut_rewound_items<L: surface::SurfaceCommitLedger>(
 /// the turns a rewind removes have ended. So the cut runs as the contract's
 /// short Backtrack maintenance operation: it is requested and admitted with a
 /// turn of its own, its generation starts, the removals are committed in its
-/// scope, and it ends with one successful terminal. Nothing to remove commits
-/// nothing. A turn that runs or waits leaves the rows in view; the next open
-/// of the conversation cuts them.
-fn cut_items<L: surface::SurfaceCommitLedger>(
+/// scope, and it ends with one terminal. Nothing to remove commits nothing. A
+/// turn that runs or waits leaves the rows in view; the next open of the
+/// conversation cuts them.
+///
+/// Each commit gets the tries the other commit sites give theirs. When the
+/// generation cannot start or a removal cannot commit, the operation still
+/// ends, as failed, so the next turn can start; what stays in view goes at
+/// the next cut, the next open at the latest. When the end itself does not
+/// commit, the failure carries it (see [`CutFailure::unended`]).
+pub(crate) fn cut_items<L: surface::SurfaceCommitLedger>(
     coordinator: &mut surface::RuntimeCommitCoordinator<'_, L>,
     items: Vec<surface::SurfaceItemId>,
     host_incarnation: &surface::HostIncarnation,
-) -> io::Result<usize> {
+) -> Result<usize, CutFailure> {
     if items.is_empty() {
         return Ok(0);
     }
@@ -174,50 +224,71 @@ fn cut_items<L: surface::SurfaceCommitLedger>(
     {
         return Err(io::Error::other(
             "a turn is running, so the rewound messages stay in view until the conversation opens again",
-        ));
+        )
+        .into());
     }
     let failed = |step: &str, error: surface::SurfaceCommitError| {
         io::Error::other(format!(
             "the rewound messages could not be removed from view ({step}): {error:?}"
         ))
     };
-    let fence = start_backtrack(coordinator, &snapshot, host_incarnation)
+    let fence = admit_backtrack(coordinator, &snapshot, host_incarnation)
         .map_err(|error| failed("start", error))?;
-    let limit = usize::try_from(surface::SURFACE_COMMIT_BATCH_EVENT_LIMIT).unwrap_or(usize::MAX);
-    let mut removed = Ok(());
-    for chunk in items.chunks(limit) {
-        let events = chunk
-            .iter()
-            .map(|item_id| {
-                (
-                    surface::SurfaceScope::Generation {
-                        fence: fence.clone(),
-                    },
-                    surface::SurfaceEvent::Item(surface::ItemPatch::Removed {
-                        item_id: item_id.clone(),
-                        reason: surface::ItemRemovalReason::Backtracked,
-                    }),
-                )
-            })
-            .collect();
-        let batch = crate::runtime_host::runtime_surface_event_batch(
-            coordinator.state().snapshot(),
-            events,
-            None,
-        );
-        if let Err(error) = coordinator.commit_generation_batch(fence.clone(), &batch) {
-            removed = Err(failed("remove", error));
-            break;
-        }
+    let outcome = match start_generation(coordinator, &snapshot, &fence) {
+        Ok(()) => remove_items(coordinator, &fence, &items)
+            .map_err(|error| (Unfinished::RemovalFailed, failed("remove", error))),
+        Err(error) => Err((Unfinished::NotStarted, failed("start", error))),
+    };
+    let unfinished = outcome.as_ref().err().map(|(unfinished, _)| *unfinished);
+    let ended = finish_backtrack(coordinator, &fence, unfinished);
+    match (outcome, ended) {
+        (Ok(()), Ok(())) => Ok(items.len()),
+        (Err((_, error)), Ok(())) => Err(error.into()),
+        (outcome, Err((error, unended))) => Err(CutFailure {
+            error: outcome
+                .err()
+                .map_or_else(|| failed("finish", error), |(_, error)| error),
+            unended: Some(unended),
+        }),
     }
-    let ended = finish_backtrack(coordinator, &fence, removed.as_ref().err())
-        .map_err(|error| failed("finish", error));
-    removed.and(ended).map(|()| items.len())
 }
 
-/// Requests, admits and starts the Backtrack operation the removals are
-/// scoped to, and returns its generation's fence.
-fn start_backtrack<L: surface::SurfaceCommitLedger>(
+/// Why the Backtrack operation ends without removing everything.
+#[derive(Clone, Copy)]
+enum Unfinished {
+    /// Its generation's start did not commit.
+    NotStarted,
+    /// A removal did not commit.
+    RemovalFailed,
+}
+
+/// Commits with the tries the other commit sites give a batch: a ledger
+/// failure that may pass is tried again, up to
+/// [`crate::runtime_host::SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS`] tries in
+/// all. Trying the same batch again completes one that reached the ledger in
+/// part, which otherwise refuses every later batch.
+fn retried(
+    mut commit: impl FnMut() -> Result<surface::SurfaceCommitApplied, surface::SurfaceCommitError>,
+) -> Result<(), surface::SurfaceCommitError> {
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match commit() {
+            Ok(_) => return Ok(()),
+            Err(surface::SurfaceCommitError::Ledger(
+                surface::SurfaceLedgerError::AppendFailed
+                | surface::SurfaceLedgerError::PartialAppend
+                | surface::SurfaceLedgerError::CheckpointFailed,
+            )) if tries < crate::runtime_host::SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Requests and admits the Backtrack operation the removals are scoped to,
+/// in one batch, and returns its generation's fence. If the batch does not
+/// commit, there is no operation to end.
+fn admit_backtrack<L: surface::SurfaceCommitLedger>(
     coordinator: &mut surface::RuntimeCommitCoordinator<'_, L>,
     snapshot: &surface::SurfaceSnapshot,
     host_incarnation: &surface::HostIncarnation,
@@ -236,12 +307,7 @@ fn start_backtrack<L: surface::SurfaceCommitLedger>(
             tick: surface::MonotonicTick::new(0),
         },
     );
-    let replayability = surface::Replayability::NonReplayable {
-        reason: surface::NonReplayableReason::Missing,
-        live_capsule: surface::LiveOperationCapsule::Available {
-            incarnation: snapshot.cursor.incarnation.clone(),
-        },
-    };
+    let replayability = backtrack_replayability(snapshot);
     let capability_fingerprint = crate::runtime_host::surface_capability_fingerprint(
         &snapshot.settings.effective,
         &snapshot.tools,
@@ -278,56 +344,71 @@ fn start_backtrack<L: surface::SurfaceCommitLedger>(
         finalization: None,
         terminal: None,
     };
-    let operation_scope = || surface::SurfaceScope::Operation {
-        operation_id: operation_id.clone(),
-    };
-    let requested = crate::runtime_host::runtime_surface_event_batch(
-        coordinator.state().snapshot(),
-        vec![(
-            operation_scope(),
-            surface::SurfaceEvent::Operation(surface::OperationPatch::Requested { operation }),
-        )],
-        None,
-    );
-    coordinator.commit_actor_batch(&requested)?;
-
     let fence = surface::SurfaceOperationFence {
         thread_id: snapshot.thread.thread_id.clone(),
-        thread_owner_epoch: coordinator.state().snapshot().thread.owner_epoch,
+        thread_owner_epoch: snapshot.thread.owner_epoch,
         operation_id: operation_id.clone(),
         generation_id: surface::SurfaceGenerationId::new(0),
     };
     let logical_turn_id = TurnId::new();
+    let operation_scope = || surface::SurfaceScope::Operation {
+        operation_id: operation_id.clone(),
+    };
     let admitted = crate::runtime_host::runtime_surface_event_batch(
         coordinator.state().snapshot(),
-        vec![(
-            operation_scope(),
-            surface::SurfaceEvent::Operation(surface::OperationPatch::Admitted {
-                operation_id: operation_id.clone(),
-                logical_turn_id: logical_turn_id.clone(),
-                input: surface::AdmittedInput::NotApplicable,
-                first_generation: surface::GenerationRecord {
-                    fence: fence.clone(),
-                    logical_turn_id,
-                    input: surface::GenerationInputState::NotApplicable,
-                    predecessor: None,
-                    attempt: surface::GenerationAttempt::Initial,
-                    goal_identity: None,
-                    replayability: replayability.clone(),
-                    required_capabilities: Default::default(),
-                    capability_fingerprint,
-                    phase: surface::GenerationPhase::Reserved,
-                    started_witness: None,
-                    stop_reason: None,
-                },
-            }),
-        )],
+        vec![
+            (
+                operation_scope(),
+                surface::SurfaceEvent::Operation(surface::OperationPatch::Requested { operation }),
+            ),
+            (
+                operation_scope(),
+                surface::SurfaceEvent::Operation(surface::OperationPatch::Admitted {
+                    operation_id: operation_id.clone(),
+                    logical_turn_id: logical_turn_id.clone(),
+                    input: surface::AdmittedInput::NotApplicable,
+                    first_generation: surface::GenerationRecord {
+                        fence: fence.clone(),
+                        logical_turn_id,
+                        input: surface::GenerationInputState::NotApplicable,
+                        predecessor: None,
+                        attempt: surface::GenerationAttempt::Initial,
+                        goal_identity: None,
+                        replayability,
+                        required_capabilities: Default::default(),
+                        capability_fingerprint,
+                        phase: surface::GenerationPhase::Reserved,
+                        started_witness: None,
+                        stop_reason: None,
+                    },
+                }),
+            ),
+        ],
         None,
     );
-    coordinator.commit_actor_batch(&admitted)?;
+    retried(|| coordinator.commit_actor_batch(&admitted))?;
+    Ok(fence)
+}
 
+/// The Backtrack operation's replayability: it runs live only.
+fn backtrack_replayability(snapshot: &surface::SurfaceSnapshot) -> surface::Replayability {
+    surface::Replayability::NonReplayable {
+        reason: surface::NonReplayableReason::Missing,
+        live_capsule: surface::LiveOperationCapsule::Available {
+            incarnation: snapshot.cursor.incarnation.clone(),
+        },
+    }
+}
+
+/// Starts the Backtrack operation's generation.
+fn start_generation<L: surface::SurfaceCommitLedger>(
+    coordinator: &mut surface::RuntimeCommitCoordinator<'_, L>,
+    snapshot: &surface::SurfaceSnapshot,
+    fence: &surface::SurfaceOperationFence,
+) -> Result<(), surface::SurfaceCommitError> {
     let started_commit_id =
-        surface::SurfaceCommitId::try_from_bytes(new_id()).expect("generated UUID is v7");
+        surface::SurfaceCommitId::try_from_bytes(*uuid::Uuid::now_v7().as_bytes())
+            .expect("generated UUID is v7");
     let started = crate::runtime_host::runtime_surface_event_batch(
         coordinator.state().snapshot(),
         vec![(
@@ -341,32 +422,80 @@ fn start_backtrack<L: surface::SurfaceCommitLedger>(
                     settings_revision: snapshot.settings.thread_revision,
                     policy_epoch: snapshot.settings.effective.policy_epoch,
                     durable_replayability_digest: surface::canonical_replayability_digest(
-                        &replayability,
+                        &backtrack_replayability(snapshot),
                     ),
-                    capability_fingerprint,
+                    capability_fingerprint: crate::runtime_host::surface_capability_fingerprint(
+                        &snapshot.settings.effective,
+                        &snapshot.tools,
+                    ),
                 },
             }),
         )],
         Some(started_commit_id),
     );
-    coordinator.commit_generation_batch(fence.clone(), &started)?;
-    Ok(fence)
+    retried(|| coordinator.commit_generation_batch(fence.clone(), &started))
+}
+
+/// Commits one Removed patch (Backtracked) per item, in the scope of the
+/// Backtrack operation's generation.
+fn remove_items<L: surface::SurfaceCommitLedger>(
+    coordinator: &mut surface::RuntimeCommitCoordinator<'_, L>,
+    fence: &surface::SurfaceOperationFence,
+    items: &[surface::SurfaceItemId],
+) -> Result<(), surface::SurfaceCommitError> {
+    let limit = usize::try_from(surface::SURFACE_COMMIT_BATCH_EVENT_LIMIT).unwrap_or(usize::MAX);
+    for chunk in items.chunks(limit) {
+        let events = chunk
+            .iter()
+            .map(|item_id| {
+                (
+                    surface::SurfaceScope::Generation {
+                        fence: fence.clone(),
+                    },
+                    surface::SurfaceEvent::Item(surface::ItemPatch::Removed {
+                        item_id: item_id.clone(),
+                        reason: surface::ItemRemovalReason::Backtracked,
+                    }),
+                )
+            })
+            .collect();
+        let batch = crate::runtime_host::runtime_surface_event_batch(
+            coordinator.state().snapshot(),
+            events,
+            None,
+        );
+        retried(|| coordinator.commit_generation_batch(fence.clone(), &batch))?;
+    }
+    Ok(())
 }
 
 /// Stops the Backtrack operation's generation and commits its terminal:
-/// success, or a runtime failure when a removal did not commit.
+/// success, or a failure when its generation did not start or a removal did
+/// not commit. What did not commit in its tries comes back as the
+/// operation's end to try later.
 fn finish_backtrack<L: surface::SurfaceCommitLedger>(
     coordinator: &mut surface::RuntimeCommitCoordinator<'_, L>,
     fence: &surface::SurfaceOperationFence,
-    failure: Option<&io::Error>,
-) -> Result<(), surface::SurfaceCommitError> {
+    unfinished: Option<Unfinished>,
+) -> Result<(), (surface::SurfaceCommitError, UnendedBacktrack)> {
+    let request_id = coordinator
+        .state()
+        .snapshot()
+        .foreground_operation
+        .as_ref()
+        .filter(|operation| operation.operation_id == fence.operation_id)
+        .map(|operation| operation.request_id.clone())
+        .unwrap_or_else(surface::SurfaceRequestId::new);
     let new_id = || *uuid::Uuid::now_v7().as_bytes();
     let finalize_intent_id =
         surface::SurfaceFinalizeIntentId::try_from_bytes(new_id()).expect("generated UUID is v7");
     let terminal_commit_id =
         surface::SurfaceCommitId::try_from_bytes(new_id()).expect("generated UUID is v7");
     let usage = surface::UsageTotals::default();
-    let (stop_reason, terminal) = match failure {
+    let message =
+        surface::SafeDiagnosticText::try_new("the rewound messages could not be removed from view")
+            .expect("backtrack diagnostic is bounded");
+    let (stop_reason, terminal) = match unfinished {
         None => (
             surface::GenerationStopReason::Completed {
                 status: surface::GenerationCompletionStatus::Success,
@@ -375,22 +504,27 @@ fn finish_backtrack<L: surface::SurfaceCommitLedger>(
                 usage: usage.clone(),
             },
         ),
-        Some(_) => {
-            let message = surface::SafeDiagnosticText::try_new(
-                "the rewound messages could not be removed from view",
-            )
-            .expect("backtrack diagnostic is bounded");
-            (
-                surface::GenerationStopReason::ExecutionFailed {
-                    class: surface::GenerationExecutionFailureClass::RuntimeInvariant,
+        Some(Unfinished::NotStarted) => (
+            surface::GenerationStopReason::NotStarted {
+                reason: surface::NotStartedReason::StartCommitFailure {
                     message: message.clone(),
                 },
-                surface::OperationTerminal::Failed {
-                    class: surface::FailureClass::RuntimeInvariant,
-                    message,
-                },
-            )
-        }
+            },
+            surface::OperationTerminal::Failed {
+                class: surface::FailureClass::Persistence,
+                message,
+            },
+        ),
+        Some(Unfinished::RemovalFailed) => (
+            surface::GenerationStopReason::ExecutionFailed {
+                class: surface::GenerationExecutionFailureClass::RuntimeInvariant,
+                message: message.clone(),
+            },
+            surface::OperationTerminal::Failed {
+                class: surface::FailureClass::RuntimeInvariant,
+                message,
+            },
+        ),
     };
     let operation_scope = surface::SurfaceScope::Operation {
         operation_id: fence.operation_id.clone(),
@@ -424,13 +558,26 @@ fn finish_backtrack<L: surface::SurfaceCommitLedger>(
         ],
         None,
     );
-    coordinator.commit_live_generation_stop_disposition_batch(
-        fence.clone(),
-        fence.operation_id.clone(),
-        finalize_intent_id.clone(),
-        &stop,
-    )?;
-    let terminal = crate::runtime_host::runtime_surface_event_batch(
+    let unended = |batch: surface::SurfaceCommitBatch, stopped: bool| UnendedBacktrack {
+        fence: fence.clone(),
+        request_id: request_id.clone(),
+        finalize_intent_id: finalize_intent_id.clone(),
+        terminal_commit_id: terminal_commit_id.clone(),
+        terminal: terminal.clone(),
+        batch,
+        stopped,
+    };
+    if let Err(error) = retried(|| {
+        coordinator.commit_live_generation_stop_disposition_batch(
+            fence.clone(),
+            fence.operation_id.clone(),
+            finalize_intent_id.clone(),
+            &stop,
+        )
+    }) {
+        return Err((error, unended(stop, false)));
+    }
+    let terminal_batch = crate::runtime_host::runtime_surface_event_batch(
         coordinator.state().snapshot(),
         vec![(
             operation_scope,
@@ -438,7 +585,7 @@ fn finish_backtrack<L: surface::SurfaceCommitLedger>(
                 record: surface::OperationTerminalRecord {
                     operation_id: fence.operation_id.clone(),
                     finalize_intent_id: finalize_intent_id.clone(),
-                    terminal,
+                    terminal: terminal.clone(),
                     usage,
                     source_diagnostic_digest: None,
                     settlement_receipts: Vec::new(),
@@ -449,14 +596,16 @@ fn finish_backtrack<L: surface::SurfaceCommitLedger>(
                 },
             }),
         )],
-        Some(terminal_commit_id),
+        Some(terminal_commit_id.clone()),
     );
-    coordinator.commit_finalizer_batch(
-        fence.operation_id.clone(),
-        finalize_intent_id,
-        &terminal,
-    )?;
-    Ok(())
+    retried(|| {
+        coordinator.commit_finalizer_batch(
+            fence.operation_id.clone(),
+            finalize_intent_id.clone(),
+            &terminal_batch,
+        )
+    })
+    .map_err(|error| (error, unended(terminal_batch.clone(), true)))
 }
 
 #[cfg(test)]

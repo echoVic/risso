@@ -213,7 +213,7 @@ const SUBAGENT_ACTIVITY_DEDUPE_CAPACITY: usize = 4096;
 // window to elapse before turning repeated poll failures into durable health.
 const SUBAGENT_RELAY_FAILURE_POLL_LIMIT: u8 = 120;
 const SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-const SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS: usize = 3;
+pub(crate) const SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS: usize = 3;
 /// Why a turn in the background whose call the runtime refused to park, to
 /// wait for approval, ended as failed.
 const TURN_THAT_CANNOT_PARK: &str =
@@ -12185,7 +12185,13 @@ fn bootstrap_recorded_surface(
             &host_incarnation,
         )
     {
-        tracing::warn!(%error, "a reopened conversation keeps rewound messages in view");
+        // An end that did not commit leaves the operation open until the
+        // next open: no actor runs yet to try it again.
+        tracing::warn!(
+            error = %error.error,
+            unended = error.unended.is_some(),
+            "a reopened conversation keeps rewound messages in view"
+        );
     }
     reconcile_main_session_task_mirrors_on_start(thread, coordinator.state().snapshot());
     hydrate_session_pinned_context_from_surface(
@@ -20963,13 +20969,86 @@ impl ThreadActor {
             return;
         };
         let host_incarnation = resident.hub.authority().host_incarnation().clone();
-        if let Err(error) = crate::rewind_view::cut_rewound_items(
+        let Err(failure) = crate::rewind_view::cut_rewound_items(
             &mut resident.coordinator,
             &path,
             &host_incarnation,
-        ) {
-            tracing::warn!(%error, "a rewind left removed messages in view");
+        ) else {
+            return;
+        };
+        tracing::warn!(error = %failure.error, "a rewind left removed messages in view");
+        if let Some(unended) = failure.unended {
+            self.end_backtrack_later(unended);
         }
+    }
+
+    /// Tries again later the end of a Backtrack operation that did not
+    /// commit, as for a turn whose admission failed, so the operation does
+    /// not hold the next turn.
+    fn end_backtrack_later(&mut self, unended: crate::rewind_view::UnendedBacktrack) {
+        let crate::rewind_view::UnendedBacktrack {
+            fence,
+            request_id,
+            finalize_intent_id,
+            terminal_commit_id,
+            terminal,
+            batch,
+            stopped,
+        } = unended;
+        let retry_at = tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
+        if !stopped {
+            self.resident_surface
+                .commit
+                .prepare_admission_repair(PendingSurfaceAdmissionRepair {
+                    fence,
+                    batch,
+                    original_request_id: request_id,
+                    finalize_intent_id,
+                    terminal_commit_id,
+                    terminal,
+                    legacy_completion: None,
+                    legacy_terminal: None,
+                    goal_recovery_owned: false,
+                    retry_at,
+                });
+            return;
+        }
+        let operation_id = fence.operation_id.clone();
+        let repair = surface::RetryFinalizationToken::new(
+            request_id,
+            fence.thread_id,
+            operation_id.clone(),
+            finalize_intent_id.clone(),
+            terminal_commit_id.clone(),
+            fence.thread_owner_epoch,
+            batch.batch_digest.clone(),
+        );
+        let value = surface::OperationTerminalAtCursor {
+            operation_id: operation_id.clone(),
+            terminal,
+            completion_proof: surface::SurfaceOperationCompletionProof::unverified(
+                "a backtrack runs no tools and has no verifier",
+            ),
+            cursor: batch.cursor_after.clone(),
+            commit_class: batch.commit_class.clone(),
+            batch_digest: batch.batch_digest.clone(),
+        };
+        self.cache_surface_admission_terminal_failure(PendingSurfaceAdmissionTerminal {
+            pending: PendingSurfaceTerminalCommit {
+                batch,
+                value,
+                failure: surface::WaitOperationTerminalResult::TerminalCommitFailure {
+                    operation_id,
+                    finalize_intent_id,
+                    commit_id: terminal_commit_id,
+                    repair,
+                },
+                legacy_completion: None,
+                legacy_terminal: None,
+            },
+            goal_recovery_owned: false,
+            retry_at,
+        });
     }
 
     /// Publish a stream-only runtime event produced by an idle command.

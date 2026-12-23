@@ -621,14 +621,14 @@ fn opening_a_conversation_rewound_without_the_removal_cuts_it() {
             let (mut kept, after) = split_after_rewind(&path);
             let is_commit = |line: &String| line.starts_with("{\"type\":\"runtime.surface_commit.");
             let commits: Vec<_> = after.iter().filter(|line| is_commit(line)).collect();
-            // The removal's operation: requested, admitted, started, the
+            // The removal's operation: requested and admitted, started, the
             // removal itself, stopped and finalizing, and its terminal; each
             // batch is prepared, then committed.
-            assert_eq!(commits.len(), 12, "{after:?}");
+            assert_eq!(commits.len(), 10, "{after:?}");
             if stop_inside_the_removal {
-                // The operation was requested and started, then the process
+                // The operation was admitted and started, then the process
                 // stopped before any item went.
-                kept.extend(commits[..6].iter().map(|line| (*line).clone()));
+                kept.extend(commits[..4].iter().map(|line| (*line).clone()));
             }
             kept.extend(after.iter().filter(|line| !is_commit(line)).cloned());
             write_lines(&path, &kept);

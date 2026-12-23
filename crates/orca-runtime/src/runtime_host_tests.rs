@@ -937,6 +937,355 @@ fn ceiling_refresh_fails_the_start_only_when_it_leaves_a_batch_incomplete() {
     }
 }
 
+/// How one try of a commit fails.
+#[derive(Clone, Copy, Debug)]
+enum TryFailure {
+    /// Nothing reached the ledger.
+    Append,
+    /// Part of the batch reached the ledger.
+    Partial,
+    /// The batch reached the ledger but was not checkpointed.
+    Checkpoint,
+}
+
+/// A ledger whose `step`-th batch fails its first tries as `tries` say. A
+/// batch tried again is the same step.
+struct StepFailingLedger {
+    inner: surface::InMemorySurfaceCommitLedger,
+    step: usize,
+    tries: Vec<TryFailure>,
+    batches: Vec<surface::Sha256Digest>,
+    fail_checkpoint: bool,
+}
+
+impl surface::SurfaceCommitLedger for StepFailingLedger {
+    fn append_complete_batch(
+        &mut self,
+        batch: &surface::SurfaceCommitBatch,
+    ) -> Result<surface::SurfaceBatchReceipt, surface::SurfaceLedgerError> {
+        if self.batches.last() != Some(&batch.batch_digest) {
+            self.batches.push(batch.batch_digest.clone());
+        }
+        if self.batches.len() == self.step + 1 && !self.tries.is_empty() {
+            match self.tries.remove(0) {
+                TryFailure::Append => return Err(surface::SurfaceLedgerError::AppendFailed),
+                TryFailure::Partial => return Err(surface::SurfaceLedgerError::PartialAppend),
+                TryFailure::Checkpoint => self.fail_checkpoint = true,
+            }
+        }
+        self.inner.append_complete_batch(batch)
+    }
+
+    fn checkpoint(
+        &mut self,
+        receipt: &surface::SurfaceBatchReceipt,
+    ) -> Result<(), surface::SurfaceLedgerError> {
+        if std::mem::take(&mut self.fail_checkpoint) {
+            return Err(surface::SurfaceLedgerError::CheckpointFailed);
+        }
+        self.inner.checkpoint(receipt)
+    }
+
+    fn probe_commit(
+        &self,
+        commit_id: &surface::SurfaceCommitId,
+        digest: &surface::Sha256Digest,
+    ) -> surface::CommitProbe {
+        self.inner.probe_commit(commit_id, digest)
+    }
+}
+
+/// The surface's items, as their ids.
+fn surface_item_ids(snapshot: &surface::SurfaceSnapshot) -> Vec<surface::SurfaceItemId> {
+    snapshot
+        .items
+        .iter()
+        .map(|item| match item {
+            surface::SurfaceItem::UserMessage { id, .. }
+            | surface::SurfaceItem::AssistantMessage { id, .. }
+            | surface::SurfaceItem::AssistantReasoning { id, .. }
+            | surface::SurfaceItem::AssistantPlan { id, .. }
+            | surface::SurfaceItem::ToolResultMessage { id, .. }
+            | surface::SurfaceItem::SystemMessage { id, .. } => id.clone(),
+        })
+        .collect()
+}
+
+/// Commits the end of a Backtrack operation that did not commit, as the
+/// thread's actor does when it tries again: the stop if it is left, then the
+/// terminal.
+fn end_backtrack_as_the_actor_does<L: surface::SurfaceCommitLedger>(
+    coordinator: &mut surface::RuntimeCommitCoordinator<'_, L>,
+    unended: &crate::rewind_view::UnendedBacktrack,
+) {
+    let operation_id = unended.fence.operation_id.clone();
+    let terminal = if unended.stopped {
+        unended.batch.clone()
+    } else {
+        coordinator
+            .commit_live_generation_stop_disposition_batch(
+                unended.fence.clone(),
+                operation_id.clone(),
+                unended.finalize_intent_id.clone(),
+                &unended.batch,
+            )
+            .expect("the stop commits later");
+        runtime_surface_event_batch(
+            coordinator.state().snapshot(),
+            vec![(
+                surface::SurfaceScope::Operation {
+                    operation_id: operation_id.clone(),
+                },
+                surface::SurfaceEvent::Operation(surface::OperationPatch::Terminal {
+                    record: surface::OperationTerminalRecord {
+                        operation_id: operation_id.clone(),
+                        finalize_intent_id: unended.finalize_intent_id.clone(),
+                        terminal: unended.terminal.clone(),
+                        usage: surface::UsageTotals::default(),
+                        source_diagnostic_digest: None,
+                        settlement_receipts: Vec::new(),
+                        completion_proof: surface::SurfaceOperationCompletionProof::unverified(
+                            "admission repair terminal has no verifier proof",
+                        ),
+                        committed_at: surface::UnixMillis::new(0),
+                    },
+                }),
+            )],
+            Some(unended.terminal_commit_id.clone()),
+        )
+    };
+    coordinator
+        .commit_finalizer_batch(operation_id, unended.finalize_intent_id.clone(), &terminal)
+        .expect("the terminal commits later");
+}
+
+#[test]
+fn a_backtrack_retries_each_commit_and_always_ends() {
+    let cwd = tempfile::tempdir().expect("cwd");
+    let config = surface_test_config(cwd.path().to_path_buf(), HistoryMode::Disabled);
+    let attempts = SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS;
+    // The Backtrack operation commits, in order: its start, its generation's
+    // start, the removals, its generation's stop and its end.
+    let steps = 5;
+    let cases = [
+        vec![TryFailure::Append],
+        vec![TryFailure::Partial],
+        vec![TryFailure::Checkpoint],
+        vec![TryFailure::Partial, TryFailure::Checkpoint],
+        vec![TryFailure::Append; attempts],
+    ];
+    for step in 0..steps {
+        for tries in &cases {
+            let case = format!("step {step}, {tries:?}");
+            let raw_thread_id = uuid::Uuid::now_v7();
+            let thread_id =
+                surface::SurfaceThreadId::try_from_bytes(*raw_thread_id.as_bytes()).unwrap();
+            let owner_lease = surface::ExclusiveOwnerLease::acquire_process_local_thread(
+                thread_id.clone(),
+                &HostSurfaceClock::now(),
+            )
+            .unwrap();
+            let mut snapshot = initial_surface_snapshot(
+                thread_id,
+                surface::SurfaceIncarnation::try_from_bytes(*raw_thread_id.as_bytes()).unwrap(),
+                surface::ThreadOwnerEpoch::new(owner_lease.owner_epoch()),
+                surface::ThreadPersistence::EphemeralAttached,
+                &config,
+                "backtrack retry",
+                None,
+            )
+            .unwrap();
+            let turn_id = TurnId::new();
+            snapshot.items = ["one", "two", "three"]
+                .into_iter()
+                .map(|text| surface::SurfaceItem::AssistantMessage {
+                    id: surface::SurfaceItemId::new(),
+                    turn_id: turn_id.clone(),
+                    text: surface::DisplayText::new(text),
+                    pinned: false,
+                    cut_short: None,
+                })
+                .collect();
+            let items = surface_item_ids(&snapshot);
+            let ledger = StepFailingLedger {
+                inner: surface::InMemorySurfaceCommitLedger::new(snapshot.cursor.clone()),
+                step,
+                tries: tries.clone(),
+                batches: Vec::new(),
+                fail_checkpoint: false,
+            };
+            let mut coordinator = surface::RuntimeCommitCoordinator::new_with_owned_lease(
+                ledger,
+                surface::SurfaceReducerState::new(snapshot),
+                owner_lease,
+            )
+            .unwrap();
+            let host_incarnation =
+                surface::HostIncarnation::try_from_bytes(*uuid::Uuid::now_v7().as_bytes()).unwrap();
+
+            let cut =
+                crate::rewind_view::cut_items(&mut coordinator, items.clone(), &host_incarnation);
+
+            // A failure the tries absorb changes nothing.
+            if tries.len() < attempts {
+                assert_eq!(cut.as_ref().ok(), Some(&items.len()), "{case}: {cut:?}");
+                assert!(
+                    surface_item_ids(coordinator.state().snapshot()).is_empty(),
+                    "{case}"
+                );
+            }
+            // An end that did not commit in its tries comes back, and the
+            // thread's actor commits it later (as here).
+            let unended = cut
+                .as_ref()
+                .err()
+                .and_then(|failure| failure.unended.as_ref());
+            assert_eq!(
+                unended.map(|unended| unended.stopped),
+                (tries.len() == attempts && step >= 3).then_some(step == 4),
+                "{case}: {cut:?}"
+            );
+            if let Some(unended) = unended {
+                end_backtrack_as_the_actor_does(&mut coordinator, unended);
+            }
+            // Whatever failed, the operation ended and no batch is left
+            // half-written: the next turn can start.
+            let snapshot = coordinator.state().snapshot();
+            assert!(!coordinator.has_incomplete_batch(), "{case}");
+            assert!(
+                snapshot.foreground_operation.is_none() && snapshot.queued_operations.is_empty(),
+                "{case}: the operation stays open: {:?}",
+                snapshot
+                    .foreground_operation
+                    .iter()
+                    .chain(&snapshot.queued_operations)
+                    .map(|operation| operation.phase.clone())
+                    .collect::<Vec<_>>()
+            );
+            if let Some(ended) = snapshot.operation_history.last() {
+                // An end committed later is the success the operation chose.
+                let failed = cut.is_err() && !(tries.len() == attempts && step >= 3);
+                assert_eq!(
+                    matches!(
+                        ended.terminal.as_ref().map(|record| &record.terminal),
+                        Some(surface::OperationTerminal::Failed { .. })
+                    ),
+                    failed,
+                    "{case}: {:?}",
+                    ended.terminal
+                );
+            }
+            // The next cut (the next Esc, or the next open of the
+            // conversation) removes what is left.
+            let left = surface_item_ids(coordinator.state().snapshot());
+            let again =
+                crate::rewind_view::cut_items(&mut coordinator, left.clone(), &host_incarnation);
+            assert_eq!(again.ok(), Some(left.len()), "{case}");
+            assert!(
+                surface_item_ids(coordinator.state().snapshot()).is_empty(),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_esc_whose_backtrack_cannot_end_at_once_holds_no_later_turn() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "a backtrack ended later",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load runtime transcript")
+        .path;
+    let attachment = fresh_surface_attachment(&thread.surface());
+    let run = |prompt: &str| {
+        let reserved = committed_surface_value(
+            attachment
+                .client
+                .reserve_operation(
+                    surface_request_id(),
+                    surface_user_turn_intent(&attachment.baseline.snapshot, prompt),
+                )
+                .unwrap_or_else(|error| panic!("reserve {prompt}: {error:?}")),
+        );
+        committed_surface_value(
+            attachment
+                .client
+                .admit_reserved(
+                    surface_request_id(),
+                    reserved.operation_id.clone(),
+                    reserved.lease.lease_id,
+                )
+                .expect("admit turn"),
+        );
+        match attachment
+            .client
+            .wait_operation_terminal(surface_request_id(), reserved.operation_id)
+            .expect("wait turn terminal")
+        {
+            surface::WaitOperationTerminalResult::Terminal { value } => {
+                matches!(value.terminal, surface::OperationTerminal::Succeeded { .. })
+            }
+            _ => false,
+        }
+    };
+    assert!(run("first"));
+    assert!(run("second"));
+    let user_items = || {
+        fresh_surface_attachment(&thread.surface())
+            .baseline
+            .snapshot
+            .items
+            .iter()
+            .filter(|item| matches!(item, surface::SurfaceItem::UserMessage { .. }))
+            .count()
+    };
+    assert_eq!(user_items(), 2);
+
+    // Every try of the stop of Esc's Backtrack operation fails.
+    surface::JsonlSurfaceCommitLedger::inject_admission_repair_append_failures(
+        transcript_path.clone(),
+        SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS,
+    );
+    assert_eq!(
+        thread.backtrack_last_user().expect("Esc"),
+        Some("second".to_string())
+    );
+    surface::JsonlSurfaceCommitLedger::clear_admission_repair_append_failures(
+        transcript_path.clone(),
+    );
+
+    // The actor ends the operation later, and the next turn runs.
+    wait_for_kept_surface_effect(&thread, |snapshot| {
+        snapshot
+            .operation_history
+            .iter()
+            .any(|operation| {
+                matches!(
+                    operation.intent.kind,
+                    surface::OperationKind::Backtrack { .. }
+                ) && matches!(
+                    operation.terminal.as_ref().map(|record| &record.terminal),
+                    Some(surface::OperationTerminal::Succeeded { .. })
+                )
+            })
+            .then_some(())
+    });
+    assert_eq!(user_items(), 1, "the second turn is cut");
+    assert!(run("third"));
+    assert_eq!(user_items(), 2, "the first and third turns stay");
+    host.shutdown().expect("shutdown runtime host");
+}
+
 fn test_absolute_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(name)
 }
