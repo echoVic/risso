@@ -610,6 +610,18 @@ pub struct MentionBinding {
     pub target: MentionTarget,
 }
 
+/// Where one edit of the person's is, as [`MentionBindings::reconcile_edit`]
+/// reads it, and the untyped text it took.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlacedEdit {
+    /// What it took, in the text before it.
+    pub removed: std::ops::Range<usize>,
+    /// What it put in, in the text after it.
+    pub put: std::ops::Range<usize>,
+    /// The untyped text it took: a piece for each untyped range it cut.
+    pub removed_untyped: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "SavedMentionBindings")]
 pub struct MentionBindings {
@@ -779,32 +791,72 @@ impl MentionBindings {
         replaced: std::ops::Range<usize>,
         cursor: usize,
     ) {
+        self.reconcile_edit(next, Some(replaced), cursor);
+    }
+
+    /// One edit of the person's: as [`Self::reconcile_replacing`] reads it
+    /// when `replaced` is given, else as [`Self::reconcile_at`]. Gives where
+    /// it is and the untyped text it took, `None` when the text is the same.
+    pub fn reconcile_edit(
+        &mut self,
+        next: &str,
+        replaced: Option<std::ops::Range<usize>>,
+        cursor: usize,
+    ) -> Option<PlacedEdit> {
+        if self.text == next {
+            return None;
+        }
+        if let Some(replaced) = replaced
+            && let Some(put_end) = self.replaced_by(next, &replaced)
+        {
+            let edit = self.placed_edit(replaced.start, replaced.end, put_end);
+            let put = next[replaced.start..put_end].to_string();
+            self.replace_range(replaced, &put);
+            return Some(edit);
+        }
+        self.reconcile_placed(next, Some(cursor))
+    }
+
+    /// Where what replaced `replaced` ends in `next`, when `next` is the
+    /// text with that range replaced.
+    fn replaced_by(&self, next: &str, replaced: &std::ops::Range<usize>) -> Option<usize> {
         let previous = self.text.as_str();
-        let kept_after = previous.len().saturating_sub(replaced.end);
-        let put_end = next.len().wrapping_sub(kept_after);
-        let exact = next != previous
-            && replaced.start <= replaced.end
-            && replaced.end <= previous.len()
-            && next.len() >= replaced.start + kept_after
+        let kept_after = previous.len().checked_sub(replaced.end)?;
+        let put_end = next.len().checked_sub(kept_after)?;
+        (replaced.start <= replaced.end
+            && replaced.start <= put_end
             && previous.is_char_boundary(replaced.start)
             && previous.is_char_boundary(replaced.end)
             && next.is_char_boundary(replaced.start)
             && next.is_char_boundary(put_end)
             && next.as_bytes()[..replaced.start] == previous.as_bytes()[..replaced.start]
-            && next.as_bytes()[put_end..] == previous.as_bytes()[replaced.end..];
-        if exact {
-            let put = next[replaced.start..put_end].to_string();
-            self.replace_range(replaced, &put);
-        } else {
-            self.reconcile_at(next, cursor);
+            && next.as_bytes()[put_end..] == previous.as_bytes()[replaced.end..])
+            .then_some(put_end)
+    }
+
+    /// The edit of `start..old_end` of the text into what the new text has
+    /// at `start..new_end`, with the untyped text it takes.
+    fn placed_edit(&self, start: usize, old_end: usize, new_end: usize) -> PlacedEdit {
+        let removed_untyped = self
+            .untyped_ranges
+            .iter()
+            .map(|&(from, to)| (from.max(start), to.min(old_end)))
+            .filter(|&(from, to)| from < to)
+            .map(|(from, to)| self.text[from..to].to_string())
+            .collect();
+        PlacedEdit {
+            removed: start..old_end,
+            put: start..new_end,
+            removed_untyped,
         }
     }
 
-    fn reconcile_placed(&mut self, next: &str, cursor: Option<usize>) {
+    fn reconcile_placed(&mut self, next: &str, cursor: Option<usize>) -> Option<PlacedEdit> {
         if self.text == next {
-            return;
+            return None;
         }
         let (old_start, old_end, new_end) = self.placed_change(next, cursor);
+        let edit = self.placed_edit(old_start, old_end, new_end);
         let (kept, placed) =
             self.untyped_kept_through(old_start, old_end, &next[old_start..new_end]);
         // A change Risso cannot place as one edit, such as line breaks that
@@ -821,6 +873,7 @@ impl MentionBindings {
             self.untyped_ranges.extend(kept);
             self.retain_valid_untyped();
         }
+        Some(edit)
     }
 
     /// Where the one edit that makes `next` of the text is. The place

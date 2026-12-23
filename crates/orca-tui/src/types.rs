@@ -733,6 +733,9 @@ pub struct AppState {
     /// mentions: ↑ on the empty composer brings it back, and sending a
     /// message forgets it.
     pub(crate) cleared_draft: Option<crate::queued_input::QueuedComposerState>,
+    /// The untyped text the person removed from the draft, so that what an
+    /// undo, a redo or a yank brings back of it comes back untyped.
+    pub(crate) untyped_memory: crate::untyped_memory::UntypedMemory,
     pub(crate) composer_images: ComposerImageState,
     pub(crate) queued_submission: QueuedSubmissionState,
     pub(crate) alarms: Option<orca_runtime::AlarmsView>,
@@ -1314,6 +1317,7 @@ impl AppState {
             input_history: load_input_history(),
             pending_pastes: Vec::new(),
             cleared_draft: None,
+            untyped_memory: Default::default(),
             composer_images: ComposerImageState::default(),
             queued_submission: QueuedSubmissionState::default(),
             alarms: None,
