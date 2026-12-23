@@ -295,20 +295,37 @@ the model's reply, and the tasks dock shows `needs approval`. Press `Enter` in
 the dock (with an empty input), or click the row, to open the approval. When
 the conversation's mode and permission rules would run that tool without
 asking, the turn continues by itself and the conversation notes it in one
-line. After a resume, or when you switch to another conversation, a waiting
-call goes on by itself only once that conversation's own settings are loaded;
-a mode you give on the command line when you resume counts, as it does for a
-turn in the foreground. An irreversible shell command waits for you unless an
-allow rule names it or a tool allowed for this session covers it. A call to an
-MCP tool whose definition changed always waits for you.
+line. If letting it go on fails, the call waits for you, and the
+conversation says `Background session needs approval for bash before it can
+continue.` After a resume, or when you switch to another conversation, a
+waiting call goes on by itself only once that conversation's own settings are
+loaded; a mode you give on the command line when you resume counts, as it does
+for a turn in the foreground. Risso remembers waiting calls per conversation,
+so a provider that numbers calls the same way in every conversation, as
+`call_0`, does not mix them up. An irreversible shell command waits for you
+unless an allow rule names it or a tool allowed for this session covers it. A
+call to an MCP tool whose definition changed always waits for you.
 
-Once you allow the call, the turn goes on in the conversation. When the reply
-holds several tool calls, the turn waits on the first; the others then run or
-ask in the conversation as in any turn, and none of them runs twice. Denying
-the waiting call ends the turn without running any call of the reply, and so
-does stopping the turn. A turn you bring back to the foreground before the
+When the rules deny the call, as a deny rule or plan mode may, the call does
+not run, also when its tool is allowed for this session. No card waits for it:
+the conversation says why in one line, such as `Background session does not
+run bash git push origin main: …`, the call's row shows it denied, and the
+turn ends there, as a turn in the foreground does on a denied call. The model
+reads why with your next message. A deny rule also wins over an Allow you give
+on the card, as in the foreground.
+
+Once you allow the call, the turn goes on in the conversation, and each call
+of the reply shows one row with what it runs, running and then done. When the
+reply holds several tool calls, the turn waits on the first; the others then
+run or ask in the conversation as in any turn, and none of them runs twice.
+Denying the waiting call ends the turn without running any call of the reply,
+and so does stopping the turn. An allowed call to an MCP tool is checked again
+before it runs when the tool now makes another kind of call than when the call
+started waiting, for example it was read-only and now writes: it then asks
+where such a call asks. A turn you bring back to the foreground before the
 model answers goes on as a turn in the foreground: its calls run or ask in the
-conversation.
+conversation. A turn you bring back while its call waits asks for that call in
+the conversation.
 
 If another terminal answered the call first, your answer is not used. The
 turn stays where it is when the other answer arrived before yours brought the
@@ -317,12 +334,20 @@ on its way, the turn is back in the foreground and goes on or ends there as
 the other answer says. Risso says which answer was kept, for example `This
 call was already denied; your answer was not used.`, or that the call's
 request was cancelled or expired. An "always allow" option you chose keeps its
-rule all the same, and the notice says so.
+rule all the same, and the notice says whether it stands for this session or
+was saved to your config; a rule that could not be saved stands for this
+session. When the mode let the call go on and another terminal had answered it
+first, the notice says only which answer was kept, such as `This call was
+already denied.`
 
 If Risso cannot record the call as waiting for you, the turn ends as failed
 instead of running on, and its task says `The background turn ended: its tool
-call could not wait for approval.` The conversation opens again when you
-resume it.
+call could not wait for approval.` That is so also for a reply too large to
+record, such as one with more than a thousand tool calls, and for a reply with
+a call that has no tool name. The model's reply is left out of the
+conversation, and the conversation opens again when you resume it. When Risso
+only briefly cannot record the call, it tries again, and the call then waits
+as usual.
 
 ## Plan mode
 
