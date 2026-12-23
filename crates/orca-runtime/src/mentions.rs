@@ -767,6 +767,39 @@ impl MentionBindings {
         self.reconcile_placed(next, Some(cursor));
     }
 
+    /// As [`Self::reconcile_at`], for text the person put in in place of
+    /// `replaced`, a range of the text before: what they had selected, or
+    /// the empty range at their cursor. When `next` is the text with that
+    /// range replaced, that is the edit, and all it put in is typed, also
+    /// where it begins or ends like what it replaced. Else it is read at
+    /// `cursor`, where the cursor is after it.
+    pub fn reconcile_replacing(
+        &mut self,
+        next: &str,
+        replaced: std::ops::Range<usize>,
+        cursor: usize,
+    ) {
+        let previous = self.text.as_str();
+        let kept_after = previous.len().saturating_sub(replaced.end);
+        let put_end = next.len().wrapping_sub(kept_after);
+        let exact = next != previous
+            && replaced.start <= replaced.end
+            && replaced.end <= previous.len()
+            && next.len() >= replaced.start + kept_after
+            && previous.is_char_boundary(replaced.start)
+            && previous.is_char_boundary(replaced.end)
+            && next.is_char_boundary(replaced.start)
+            && next.is_char_boundary(put_end)
+            && next.as_bytes()[..replaced.start] == previous.as_bytes()[..replaced.start]
+            && next.as_bytes()[put_end..] == previous.as_bytes()[replaced.end..];
+        if exact {
+            let put = next[replaced.start..put_end].to_string();
+            self.replace_range(replaced, &put);
+        } else {
+            self.reconcile_at(next, cursor);
+        }
+    }
+
     fn reconcile_placed(&mut self, next: &str, cursor: Option<usize>) {
         if self.text == next {
             return;
@@ -2333,6 +2366,35 @@ mod tests {
             untyped_of(&beside, &format!("{untyped} and $lint")),
             [untyped]
         );
+    }
+
+    /// Text put in place of a range the person selected is that edit when
+    /// the new text is the old one with that range replaced: typed whole,
+    /// the `$` it shares with what it replaced too. A text that is not that
+    /// is read at the cursor; one that did not change keeps what it had.
+    #[test]
+    fn text_put_in_place_of_a_selection_is_that_edit() {
+        let server = "Review it, then $deploy:prod";
+        let selected = server.find('$').unwrap()..server.len();
+        let pasted = "Review it, then $lint:src";
+        let mut bindings = MentionBindings::untyped(server);
+        bindings.reconcile_replacing(pasted, selected.clone(), pasted.len());
+        assert_eq!(untyped_of(&bindings, pasted), ["Review it, then "]);
+        // Read at the cursor, the `$` both have stays untyped.
+        let mut bindings = MentionBindings::untyped(server);
+        bindings.reconcile_at(pasted, pasted.len());
+        assert_eq!(untyped_of(&bindings, pasted), ["Review it, then $"]);
+        // Not that edit: the text changed elsewhere too.
+        let elsewhere = "Review this, then $lint:src";
+        let mut bindings = MentionBindings::untyped(server);
+        bindings.reconcile_replacing(elsewhere, selected.clone(), elsewhere.len());
+        let mut at_cursor = MentionBindings::untyped(server);
+        at_cursor.reconcile_at(elsewhere, elsewhere.len());
+        assert_eq!(bindings, at_cursor);
+        // Nothing changed: nothing becomes typed.
+        let mut bindings = MentionBindings::untyped(server);
+        bindings.reconcile_replacing(server, selected, server.len());
+        assert!(bindings.is_untyped());
     }
 
     /// Line breaks made `\n` move what is untyped along: a range that starts

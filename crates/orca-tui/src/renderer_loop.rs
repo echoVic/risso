@@ -194,10 +194,27 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                 max_runtime_events,
                 Instant::now,
                 |event| {
+                    let mut replaced = None;
                     let (event, offset, resize) = match event {
                         IterationEvent::Input((offset, input)) => {
                             let resize =
                                 matches!(input, BatchedInputEvent::Event(Event::Resize(..)));
+                            // What text the person puts in replaces: their
+                            // selection, else nothing at their cursor.
+                            if puts_text_in(&input, vim_state) {
+                                replaced = Some(
+                                    crate::composer_textarea::textarea_selection_byte_range(
+                                        textarea,
+                                    )
+                                    .unwrap_or_else(|| {
+                                        let cursor =
+                                            crate::composer_textarea::textarea_cursor_byte_index(
+                                                textarea,
+                                            );
+                                        cursor..cursor
+                                    }),
+                                );
+                            }
                             (IterationEvent::Input(input), Some(offset), resize)
                         }
                         IterationEvent::Runtime(event) => {
@@ -233,10 +250,14 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                     if let Some(text_before) = text_before {
                         let text = crate::composer_textarea::textarea_text(textarea);
                         if state.mention_bindings.text() == text_before {
-                            state.mention_bindings.reconcile_at(
-                                &text,
-                                crate::composer_textarea::textarea_cursor_byte_index(textarea),
-                            );
+                            let cursor =
+                                crate::composer_textarea::textarea_cursor_byte_index(textarea);
+                            match replaced.take() {
+                                Some(replaced) => state
+                                    .mention_bindings
+                                    .reconcile_replacing(&text, replaced, cursor),
+                                None => state.mention_bindings.reconcile_at(&text, cursor),
+                            }
                         } else {
                             state.mention_bindings.reconcile(&text);
                         }
@@ -336,6 +357,23 @@ fn input_placement(state: &AppState) -> InputPlacement {
             })
             .map(|console| console.details_tab),
         preview: console.and_then(|console| console.preview.identity()),
+    }
+}
+
+/// Whether `input` is the person putting text in the input: a paste, or a
+/// character typed where typing puts it in, not a shortcut or a command of
+/// vim's.
+fn puts_text_in(input: &BatchedInputEvent, vim_state: &VimState) -> bool {
+    use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+    match input {
+        BatchedInputEvent::Event(Event::Paste(_)) => true,
+        BatchedInputEvent::Event(Event::Key(key)) => {
+            key.kind != KeyEventKind::Release
+                && matches!(key.code, KeyCode::Char(_))
+                && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+                && (!vim_state.enabled || vim_state.mode == crate::vim::VimMode::Insert)
+        }
+        _ => false,
     }
 }
 
@@ -1049,6 +1087,59 @@ mod tests {
                 .collect::<Vec<_>>(),
             [changed]
         );
+    }
+
+    /// What the person pastes or types over a selection replaces all of it,
+    /// and is typed whole: `$lint:src` over a selected untyped `$deploy:prod`
+    /// is typed with its `$`, though the `$` it replaced was the same.
+    #[test]
+    fn what_replaces_a_selection_is_typed_whole() {
+        use crate::composer_textarea::textarea_text;
+        use orca_runtime::mentions::MentionBindings;
+        use ratatui_textarea::CursorMove;
+
+        let server = "Review it, then $deploy:prod";
+        let at = server.find('$').unwrap();
+        for (put, keys) in [(Some("$lint:src"), ""), (None, "$lint")] {
+            let mut fixture = Fixture::new();
+            fixture.textarea.insert_str(server);
+            fixture.state.mention_bindings = MentionBindings::untyped(server);
+            fixture.textarea.move_cursor(CursorMove::Jump(0, at as u16));
+            fixture.textarea.start_selection();
+            fixture.textarea.move_cursor(CursorMove::End);
+            if let Some(pasted) = put {
+                fixture
+                    .input_tx
+                    .send(Event::Paste(pasted.to_string()))
+                    .expect("input receiver alive");
+            }
+            for key in keys.chars() {
+                fixture.queue_key(KeyCode::Char(key), KeyModifiers::NONE);
+            }
+            fixture.state.last_ctrl_c = Some(Instant::now());
+            fixture.queue_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+            let mut terminal = terminal();
+            assert_eq!(
+                fixture
+                    .run(&mut terminal, |_| Ok(()), |_| {}, |_, _, _| {})
+                    .unwrap(),
+                130
+            );
+
+            let text = textarea_text(&fixture.textarea);
+            let replaced = put.unwrap_or(keys);
+            assert_eq!(text, format!("Review it, then {replaced}"));
+            assert_eq!(
+                fixture
+                    .state
+                    .mention_bindings
+                    .untyped_ranges()
+                    .map(|range| &text[range])
+                    .collect::<Vec<_>>(),
+                ["Review it, then "],
+                "{replaced}"
+            );
+        }
     }
 
     /// Types `typed` at byte `at` of `untyped`, an MCP prompt's text in the

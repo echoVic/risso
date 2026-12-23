@@ -107,18 +107,31 @@ pub(crate) fn textarea_text(textarea: &TextArea) -> String {
 
 pub(crate) fn textarea_cursor_byte_index(textarea: &TextArea) -> usize {
     let DataCursor(row, column) = textarea.cursor();
-    let mut cursor = 0usize;
-    for (index, line) in textarea.lines().iter().enumerate() {
-        if index == row {
-            cursor += line
+    byte_index(textarea.lines(), row, column)
+}
+
+/// Where the selection is in the text, in bytes, when there is one.
+pub(crate) fn textarea_selection_byte_range(textarea: &TextArea) -> Option<std::ops::Range<usize>> {
+    let ((start_row, start_column), (end_row, end_column)) = textarea.selection_range()?;
+    let lines = textarea.lines();
+    Some(byte_index(lines, start_row, start_column)..byte_index(lines, end_row, end_column))
+}
+
+/// The byte in the text, its lines joined with `\n`, of the character at
+/// `column` of line `row`.
+fn byte_index(lines: &[String], row: usize, column: usize) -> usize {
+    let mut index = 0usize;
+    for (at, line) in lines.iter().enumerate() {
+        if at == row {
+            index += line
                 .char_indices()
                 .nth(column)
                 .map_or(line.len(), |(offset, _)| offset);
-            return cursor;
+            return index;
         }
-        cursor += line.len() + 1;
+        index += line.len() + 1;
     }
-    cursor
+    index
 }
 
 /// `TextArea::input` for the composer. Left, Right, Up and Down, and their
