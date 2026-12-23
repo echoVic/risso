@@ -18,9 +18,18 @@ use crate::types::{AppState, ApprovalDialog, ApprovalOption};
 fn a_first_turn_in_the_background(
     mode: ApprovalMode,
 ) -> (OrcaHomeGuard, HeldModel, HeldRequest, Tui) {
+    a_first_turn_in_the_background_with(mode, |_| {})
+}
+
+/// [`a_first_turn_in_the_background`], with the config `configure` sets.
+fn a_first_turn_in_the_background_with(
+    mode: ApprovalMode,
+    configure: impl FnOnce(&mut orca_core::config::RunConfig),
+) -> (OrcaHomeGuard, HeldModel, HeldRequest, Tui) {
     let home = crate::test_support::isolate_orca_home();
     let mut config = config(home.path(), Vec::new());
     config.approval_mode = mode;
+    configure(&mut config);
     let model = HeldModel::serve(&mut config);
     let mut tui = Tui::start(config);
     tui.send("Look at the files.");
@@ -582,6 +591,121 @@ fn a_turn_that_parks_while_it_is_brought_back_asks_in_the_conversation() {
     tui.until_event("the turn to end", |event| {
         matches!(event, TuiEvent::SessionCompleted { .. })
     });
+    tui.quit();
+}
+
+/// The result the request `body` gives the model for the call `id`.
+fn result_of(body: &serde_json::Value, id: &str) -> String {
+    body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == id)
+        .map(|message| message["content"].to_string())
+        .unwrap_or_default()
+}
+
+/// A config that denies `git push` with a rule.
+fn deny_git_push(config: &mut orca_core::config::RunConfig) {
+    config
+        .permission_rules
+        .rules
+        .push(orca_core::approval_rules::PermissionRule::new(
+            "bash",
+            "git push*",
+            orca_core::approval_types::Decision::Deny,
+        ));
+}
+
+/// Checks the parked call `call-1`, which the policy denies for `why`, is
+/// denied as in the foreground: no card waits for it and no line says it
+/// runs; its row says it was denied and why, and the turn ends as a
+/// foreground turn does on a call the policy denies. The model hears it
+/// with the next message.
+fn denied_as_in_the_foreground(tui: &mut Tui, model: &HeldModel, why: &str) {
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Failed)
+    });
+    assert!(tui.state.approval_dialog.is_none(), "no card waits for it");
+    assert!(
+        notices(&tui.state)
+            .iter()
+            .all(|notice| !notice.contains("runs it without asking")),
+        "{:?}",
+        notices(&tui.state)
+    );
+    assert!(
+        tui.state.transcript.messages.iter().any(|message| matches!(
+            message,
+            crate::transcript_state::ChatMessage::ToolCall { id, status, output: Some(output), .. }
+                if id == "call-1" && status == "denied" && output.contains(why)
+        )),
+        "the call's row says it was denied: {:?}",
+        tui.state.transcript.messages
+    );
+
+    tui.send("What now?");
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1"]);
+    let result = result_of(&request.body, "call-1");
+    assert!(result.contains(why), "the model hears why: {result}");
+    request.say("Nothing.", 150);
+    tui.until_event("the next turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+}
+
+/// A rule denies the parked call, and its tool is allowed for this
+/// session: the rule wins, as in the foreground, and the call does not
+/// run.
+#[test]
+fn a_call_a_rule_denies_does_not_run_although_its_tool_is_allowed_for_the_session() {
+    let (_home, model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::Suggest, deny_git_push);
+    tui.state.approval_allowlist.insert("bash".to_string());
+
+    request.call(
+        "bash",
+        serde_json::json!({"command": "git push origin main"}),
+        120,
+    );
+
+    denied_as_in_the_foreground(&mut tui, &model, "permission deny rule");
+    tui.quit();
+}
+
+/// In plan, a parked call that would write does not run, as in the
+/// foreground, also with its tool allowed for this session.
+#[test]
+fn a_call_plan_denies_does_not_run_although_its_tool_is_allowed_for_the_session() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Plan);
+    tui.state.approval_allowlist.insert("bash".to_string());
+
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+
+    denied_as_in_the_foreground(&mut tui, &model, "plan denies");
+    tui.quit();
+}
+
+/// A person allows, on its card, a parked call a rule denies, as one may
+/// before the conversation's settings reach the view: the rule wins, as
+/// in the foreground, and the call does not run.
+#[test]
+fn allowing_a_parked_call_a_rule_denies_does_not_run_it() {
+    let (_home, model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::Suggest, deny_git_push);
+    // Until the settings are in view, nothing goes on by itself.
+    tui.state.conversation_settings_in_view = false;
+
+    request.call(
+        "bash",
+        serde_json::json!({"command": "git push origin main"}),
+        120,
+    );
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+
+    denied_as_in_the_foreground(&mut tui, &model, "permission deny rule");
     tui.quit();
 }
 

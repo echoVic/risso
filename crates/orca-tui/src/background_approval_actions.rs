@@ -15,9 +15,10 @@ use crate::types::{AppState, AppStatus};
 /// answering that approval is what resumes it. The ones the session's
 /// policy would have run in the foreground without asking (the approval
 /// mode, the configured permission rules, or a tool allowed for this
-/// session) resume by themselves once no turn runs here; the rest wait for
-/// the user, as before. Some calls wait although the policy would run them
-/// ([`parked_call_needs_person`]).
+/// session) resume by themselves once no turn runs here; so do the ones
+/// the policy denies, which the approval gate then denies, and the turn
+/// ends, as in the foreground; the rest wait for the user, as before. Some calls wait
+/// although the policy would run them ([`parked_call_needs_person`]).
 pub(crate) fn continue_allowed_background_approvals(
     state: &mut AppState,
     config: &RunConfig,
@@ -31,13 +32,13 @@ pub(crate) fn continue_allowed_background_approvals(
     }
     let policy = ApprovalPolicy::new(state.approval_mode)
         .with_permission_rules(config.permission_rules.clone());
-    let allowed = state
+    let going_on = state
         .workflow_tasks()
         .iter()
         .filter(|task| crate::workflow_panel::is_pending_background_approval(task))
         .filter_map(|task| task.pending_tool_call.as_ref())
         .filter(|call| !state.continued_background_approvals.contains(&call.id))
-        .filter(|call| {
+        .filter_map(|call| {
             let request = ApprovalRequest {
                 id: call.id.clone(),
                 action: call.action,
@@ -47,27 +48,48 @@ pub(crate) fn continue_allowed_background_approvals(
                 preview: None,
             };
             let target = call.target.as_deref();
-            let allowed = policy
-                .resolve_for_tool(&request, &call.name, target)
-                .decision
-                == ApprovalDecision::Allow
-                || state.approval_is_allowlisted(&call.name, target);
-            allowed && !parked_call_needs_person(state, config, &policy, call)
+            let resolution = policy.resolve_for_tool(&request, &call.name, target);
+            let goes_on = match resolution.decision {
+                // A call the policy denies goes on to be denied, as in the
+                // foreground: the approval gate denies it, whatever was
+                // allowed for this session, and its row says why. A card for
+                // it would have nothing to allow.
+                ApprovalDecision::Deny => Some(Some(resolution.reason)),
+                decision
+                    if (decision == ApprovalDecision::Allow
+                        || state.approval_is_allowlisted(&call.name, target))
+                        && !parked_call_needs_person(state, config, &policy, call) =>
+                {
+                    Some(None)
+                }
+                _ => None,
+            };
+            goes_on.map(|denied| {
+                (
+                    call.id.clone(),
+                    call.name.clone(),
+                    call.target.clone(),
+                    denied,
+                )
+            })
         })
-        .map(|call| (call.id.clone(), call.name.clone(), call.target.clone()))
         .collect::<Vec<_>>();
-    for (id, tool, target) in allowed {
+    for (id, tool, target, denied) in going_on {
         state.continued_background_approvals.insert(id.clone());
         // An MCP call's target is the tool itself.
         let target = target
             .filter(|target| *target != tool)
             .map(|target| format!(" {target}"))
             .unwrap_or_default();
-        state.push_message(ChatMessage::System {
-            text: format!(
+        let text = match denied {
+            Some(why) => format!("Background session does not run {tool}{target}: {why}."),
+            None => format!(
                 "Background session continues with {tool}{target}: {} runs it without asking.",
                 state.approval_mode.as_str()
             ),
+        };
+        state.push_message(ChatMessage::System {
+            text,
             expanded: false,
         });
         // No card was shown, so no changed definition is confirmed.
@@ -291,14 +313,21 @@ mod tests {
             )
             .is_empty()
         );
-        assert!(
+    }
+
+    /// A call the policy denies goes on, to be denied by the approval gate
+    /// as in the foreground: a card for it would have nothing to allow.
+    #[test]
+    fn a_parked_tool_call_the_policy_denies_goes_on_to_be_denied() {
+        let config = crate::test_support::test_run_config();
+        assert_eq!(
             resumed(
                 ApprovalMode::Plan,
                 parked(ActionKind::Write, "edit"),
                 AppStatus::Idle,
                 &config
-            )
-            .is_empty()
+            ),
+            [("deploy-call".to_string(), true)]
         );
     }
 
