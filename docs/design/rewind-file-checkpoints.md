@@ -471,7 +471,7 @@ plan(target):
 - 自动 compaction 仍按原策略运行；`session.snapshot` 与 compaction 无关。
 - 手动/自动 compaction 在 transcript 里会重置消息列表（`ManualCompactionSnapshot`）；折叠保留 compaction 之前的那份列表，供回退到其中的消息时使用（§8.4）。
 - 若 target 消息来自 compaction 之前（不在当前 `messages` 视图里）：恢复 compaction 之前的对话，并在该消息处截断。这与 live `/rewind` 的行为一致，载入也得到同样的结果。
-- Esc 只在模型当前读到的对话里撤回：compaction 之后就是压缩后的对话。其中还有本人最后发的消息就在那里截断；一条都没有就什么也不撤回。Esc 不会把 compaction 移除的内容带回来。
+- Esc 只在模型当前读到的对话里撤回：compaction 之后就是压缩后的对话。其中还有本人最后发的消息就在那里截断；一条都没有就什么也不撤回。Esc 不会把 compaction 移除的内容带回来。压缩后的对话里的消息没有 id，所以 Esc 撤回的那条消息在 compaction 之前那份列表里的样子仍会列出（history_search 也仍能搜到）；回退到它会恢复 compaction 之前的对话，并在该消息处截断。
 - `summarize_up_to` 把目标之前的一切换成摘要，也包括 compaction 之前的那些列表：之后不能再回退到其中的消息。
 - 部分总结复用摘要器，但要保证不与自动 compaction 并发：`/rewind` 要求 idle，天然互斥。
 
