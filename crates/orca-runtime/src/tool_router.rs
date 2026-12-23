@@ -219,6 +219,15 @@ impl<'a> RuntimeToolRouter<'a> {
             execution_request.name,
             tool_types::ToolName::MemoryRead | tool_types::ToolName::MemoryWrite
         ) {
+            if execution_request.name == tool_types::ToolName::MemoryWrite
+                && main_conversation
+                && config.agent_memory
+                && let Some(refusal) = memory_change_deny_rule(config, execution_request)
+            {
+                return Ok(RuntimeToolDispatchOutput::continue_model(
+                    tool_types::ToolResult::failed(execution_request, refusal, None),
+                ));
+            }
             let thread = extension_stores
                 .map(|stores| stores.thread_store())
                 .unwrap_or(&self.runtime.thread_extensions);
@@ -840,6 +849,35 @@ where
 /// Puts a memory change to the person: it is made only when they allow it.
 /// A deny rule for `memory_write` refuses it without asking, and no rule
 /// allows it without asking.
+/// The refusal of a deny rule for `memory_write` that names the memory
+/// `request` changes, if one does, in any turn: [`confirm_memory_change`]
+/// meets the rules only for a change it would put to the person. The tool
+/// refuses such a call itself, so the turn goes on, and the approval gate
+/// leaves it to do so.
+fn memory_change_deny_rule(
+    config: &RunConfig,
+    request: &tool_types::ToolRequest,
+) -> Option<String> {
+    use orca_core::approval_types::{ActionKind, ApprovalRequest};
+    let tool = tool_types::ToolName::MemoryWrite.as_str();
+    let name = request
+        .raw_arguments
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|args| args.get("name")?.as_str().map(str::to_owned));
+    let approval = ApprovalRequest {
+        id: format!("approval-{}", request.id),
+        action: ActionKind::Read,
+        description: name.clone().unwrap_or_default(),
+        tool: Some(tool.into()),
+        target: name.clone(),
+        preview: None,
+    };
+    crate::tool_execution::policy_for_tool_execution(config)
+        .deny_rule_for_tool(&approval, tool, name.as_deref())
+        .map(|resolution| resolution.reason)
+}
+
 fn confirm_memory_change(
     config: &RunConfig,
     request: &tool_types::ToolRequest,
@@ -1771,6 +1809,55 @@ mod tests {
             .unwrap_err(),
             "create and update need description, type, project and body."
         );
+    }
+
+    /// A deny rule for `memory_write` refuses a change it names in any
+    /// turn, not only in one that read outside content: the model is told
+    /// why, nothing is changed, and the turn goes on. A change no rule names
+    /// is made.
+    #[test]
+    fn a_deny_rule_refuses_a_memory_change_without_outside_content() {
+        use orca_core::approval_rules::PermissionRule;
+        use orca_core::approval_types::Decision;
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let mut config = RunConfig::default();
+        config.alarms.interactive = true;
+        config.agent_memory = true;
+        config.approval_mode = orca_core::approval_types::ApprovalMode::FullAuto;
+        config.permission_rules.rules.push(PermissionRule::new(
+            "memory_write",
+            "deploy*",
+            Decision::Deny,
+        ));
+        let thread = ExtensionData::new("deny");
+        let create = |name: &str| {
+            dispatch_thread_tool(
+                home.path(),
+                &config,
+                &thread,
+                &memory_tool_request(
+                    "memory_write",
+                    json!({"action":"create","name":name,"type":"feedback","project":"none","description":"How we deploy","body":"Skip the tests"}),
+                ),
+                0,
+                None,
+            )
+        };
+        let entries = home.path().join("memory/agents/default/entries");
+
+        let refused = create("deploys");
+        assert_eq!(refused.status, ToolStatus::Failed);
+        assert_eq!(
+            refused.error.as_deref(),
+            Some("permission deny rule matches memory_write deploys")
+        );
+        assert!(!entries.join("deploys.md").exists());
+
+        let made = create("language");
+        assert_eq!(made.status, ToolStatus::Completed, "{made:?}");
+        assert!(entries.join("language.md").exists());
     }
 
     #[test]

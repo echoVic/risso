@@ -304,3 +304,61 @@ fn a_deny_rule_refuses_request_permissions_in_full_auto_and_in_plan() {
         );
     }
 }
+
+/// `schedule` and `memory_write` meet deny rules themselves, against what
+/// they would save: a rule refuses such a call as a failed call and the
+/// turn goes on. So the gate leaves them to it, and a surface that lets a
+/// parked call go on does not say such a call does not run; a read the
+/// rule names it does.
+#[test]
+fn a_tool_that_meets_deny_rules_itself_is_left_to_them() {
+    let (dir, _home, config) = a_workspace_with_a_secret(
+        ApprovalMode::Suggest,
+        vec![
+            PermissionRule::whole_tool("schedule", Decision::Deny),
+            PermissionRule::whole_tool("memory_write", Decision::Deny),
+        ],
+    );
+    let policy = crate::tool_execution::policy_for_tool_execution(&config);
+    let parked = |name: &str, target: Option<&str>, arguments: serde_json::Value| {
+        orca_core::task_types::PendingToolCallSummary {
+            id: format!("{name}-call"),
+            name: name.into(),
+            action: ActionKind::Read,
+            target: target.map(str::to_owned),
+            arguments: arguments.to_string(),
+            mcp_definition_changed: false,
+            mcp_definition_change: None,
+            mcp_definition_digest: None,
+        }
+    };
+
+    for call in [
+        parked(
+            "schedule",
+            None,
+            serde_json::json!({"action": "create", "name": "Nightly", "prompt": "Check", "rule": {"every": "1d"}}),
+        ),
+        parked(
+            "memory_write",
+            None,
+            serde_json::json!({"action": "create", "name": "deploys", "body": "Deploy on Fridays."}),
+        ),
+    ] {
+        assert_eq!(
+            crate::parked_call_gate_denial(&policy, &config, dir.path(), &call),
+            None,
+            "{}",
+            call.name
+        );
+    }
+    let read = parked(
+        "read_file",
+        Some("secret.txt"),
+        serde_json::json!({"path": "secret.txt"}),
+    );
+    assert!(
+        crate::parked_call_gate_denial(&policy, &config, dir.path(), &read)
+            .is_some_and(|why| why.contains("permission deny rule matches read_file")),
+    );
+}

@@ -280,7 +280,7 @@ start a child agent. The card gives the reason, such as
 `This turn read external content (web_fetch https://example.com/notes). Confirm before it becomes a memory.`,
 and shows the memory. **Confirm** makes the change; **Refuse**, or Esc, drops
 it, and the turn goes on. There is no "always allow". A deny rule for
-`memory_write` refuses without asking. Automatic memory does not capture
+`memory_write` refuses without asking, in this turn as in any other. Automatic memory does not capture
 such a turn at all. The next turn you start begins unmarked, except
 for the reports delivered into it. A turn Risso starts on its own, for an
 alarm, finished agents, a finished background workflow or a goal's next
@@ -412,7 +412,10 @@ call a deny rule names, also in `full-auto`, which otherwise grants it. A
 path a rule for `read_file`, `read_document`, `list_files` or `glob` matches is
 the one the tool reads, relative to the workspace, and the path as the call
 wrote it when the two differ, as for the files a write names: `./secret.txt`
-and an absolute path into the workspace both match `secret*`.
+and an absolute path into the workspace both match `secret*`. `schedule` and
+`memory_write` meet a deny rule themselves, against the recurring task's or the
+memory's name: the model reads which rule matched, nothing is saved, and the
+turn goes on.
 
 Without a `pattern`, a rule normally covers every call of its tool, whatever
 the target: every path, nested or absolute, and every command. For `computer`,

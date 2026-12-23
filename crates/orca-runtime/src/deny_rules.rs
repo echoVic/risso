@@ -4,7 +4,8 @@
 //! all the same. So every path a call runs through meets the rules here: a
 //! call of its own, a batch of reads (which ends before the call a rule
 //! denies, so that call meets the gate alone), the calls of a script, and a
-//! call a background turn parked.
+//! call a background turn parked. `schedule` and `memory_write` meet the
+//! rules themselves and are left to it.
 
 use std::path::Path;
 
@@ -21,8 +22,23 @@ use orca_core::tool_types::{ToolName, ToolRequest};
 /// reaches out. `request_permissions` and `schedule` ask the person
 /// themselves, so the gate leaves them to do it.
 pub(crate) fn gate_asks_the_policy(tool: &ToolName, action: ActionKind) -> bool {
-    !matches!(tool, ToolName::RequestPermissions | ToolName::Schedule)
+    !is_one_of(tool, &[ToolName::RequestPermissions, ToolName::Schedule])
         && crate::agent_common::requires_approval(action)
+}
+
+/// Whether `tool` is one of `tools`, by name: the name of a parked call is
+/// a string, which [`ToolName::plain`] does not make into each built-in
+/// tool (`schedule` stays an external name).
+fn is_one_of(tool: &ToolName, tools: &[ToolName]) -> bool {
+    tools.iter().any(|known| known.as_str() == tool.as_str())
+}
+
+/// Whether `tool` meets deny rules itself, against what the call would
+/// save: `schedule` against the task's name and `memory_write` against
+/// the memory's, each refusing the call as a failed call, so that the turn
+/// goes on. The gate leaves such a call to the tool.
+fn meets_deny_rules_itself(tool: &ToolName) -> bool {
+    is_one_of(tool, &[ToolName::Schedule, ToolName::MemoryWrite])
 }
 
 /// What a rule is matched against for `request`, a call to a tool that
@@ -32,9 +48,14 @@ pub(crate) fn gate_asks_the_policy(tool: &ToolName, action: ActionKind) -> bool 
 /// any other call, and for a path that does not resolve; the call's own
 /// target is matched then.
 fn rule_targets(config: &RunConfig, cwd: &Path, request: &ToolRequest) -> Vec<String> {
-    if !matches!(
-        request.name,
-        ToolName::ReadFile | ToolName::ReadDocument | ToolName::ListFiles | ToolName::Glob
+    if !is_one_of(
+        &request.name,
+        &[
+            ToolName::ReadFile,
+            ToolName::ReadDocument,
+            ToolName::ListFiles,
+            ToolName::Glob,
+        ],
     ) {
         return Vec::new();
     }
@@ -52,7 +73,8 @@ fn rule_targets(config: &RunConfig, cwd: &Path, request: &ToolRequest) -> Vec<St
 /// The refusal of a deny rule of `policy` that covers `request`, the call
 /// `approval` is about, if one does, whatever the mode: matched against
 /// each path the call reads, when it reads one in the workspace, and
-/// against its target otherwise. `cwd` is where the call runs.
+/// against its target otherwise. `cwd` is where the call runs. None for a
+/// call to a tool that meets the rules itself.
 pub(crate) fn deny_rule_refusal(
     policy: &ApprovalPolicy,
     config: &RunConfig,
@@ -60,6 +82,9 @@ pub(crate) fn deny_rule_refusal(
     approval: &ApprovalRequest,
     request: &ToolRequest,
 ) -> Option<ApprovalResolution> {
+    if meets_deny_rules_itself(&request.name) {
+        return None;
+    }
     let tool = request.name.as_str();
     let targets = rule_targets(config, cwd, request);
     if targets.is_empty() {
