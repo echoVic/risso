@@ -11,8 +11,8 @@ use crate::runtime_readonly_tool_turn::{collect_readonly_batch, should_run_reado
 use crate::step_context::{RuntimeSamplingRequestState, RuntimeToolDispatchWindow};
 use crate::subagent_execution::{collect_subagent_batch, should_run_subagent_batch};
 use crate::tool_invocation::{
-    approval_request_for_invocation, prepare_tool_invocation_with_external,
-    validate_tool_invocation,
+    approval_request_for_invocation, prepare_tool_invocation_in,
+    prepare_tool_invocation_with_external, validate_tool_invocation,
 };
 
 pub(crate) enum RuntimeToolDispatch<'a> {
@@ -93,13 +93,23 @@ impl<'a> RuntimeToolDispatchScheduler<'a> {
         let current = sampling_state.current_tool_request(tool_requests)?;
         // A call a deny rule covers runs alone, so that the approval gate
         // denies it as it denies a bash call a rule denies, and the turn
-        // ends there: a batch ends before it.
+        // ends there: a batch ends before it. Without a deny rule there is
+        // nothing to check; with one, the tool registry the calls are
+        // prepared with is built once for the dispatch.
         let rules = network
             .as_ref()
+            .filter(|network| network.policy.has_deny_rules())
             .map(|network| (network.policy, network.cwd, network.mcp_registry));
+        let tool_registry = std::cell::OnceCell::new();
         let denied_by_rule = |request: &ToolRequest| {
             rules.is_some_and(|(policy, cwd, mcp_registry)| {
-                self.denied_by_rule(policy, cwd, mcp_registry, request)
+                let registry = tool_registry.get_or_init(|| {
+                    orca_tools::registry::tool_registry_with_mcp_and_external(
+                        Some(mcp_registry),
+                        &self.config.external_tools,
+                    )
+                });
+                self.denied_by_rule(policy, cwd, registry, request)
             })
         };
 
@@ -207,20 +217,20 @@ impl<'a> RuntimeToolDispatchScheduler<'a> {
             .map_or(end, |limit| end.min(start.saturating_add(limit.max(1))))
     }
 
-    /// Whether a deny rule of `policy` covers `request`, run in `cwd`.
+    /// Whether a deny rule of `policy` covers `request`, run in `cwd`, with
+    /// the calls prepared with `registry`.
     fn denied_by_rule(
         &self,
         policy: &ApprovalPolicy,
         cwd: &Path,
-        mcp_registry: &McpRegistry,
+        registry: &orca_tools::registry::ToolRegistry,
         request: &ToolRequest,
     ) -> bool {
-        let invocation = prepare_tool_invocation_with_external(
+        let invocation = prepare_tool_invocation_in(
+            registry,
             request,
             self.subagent_depth,
             self.config.subagents.max_depth,
-            mcp_registry,
-            &self.config.external_tools,
         );
         approval_request_for_invocation(&invocation).is_some_and(|approval| {
             crate::deny_rules::deny_rule_refusal(
@@ -502,6 +512,73 @@ mod tests {
                     );
                     state.advance_tool_cursor_one(requests.len());
                 }
+            }
+        }
+    }
+
+    /// The scheduler checks a read against the deny rules only when the
+    /// policy has one, and then builds the tool registry once a dispatch,
+    /// however many reads and MCP tools there are.
+    #[test]
+    fn scheduler_builds_the_tool_registry_at_most_once_a_dispatch() {
+        let mut config = config();
+        config.tools.max_read_parallel = 8;
+        let reads = (0..8)
+            .map(|index| ToolRequest {
+                raw_arguments: Some(json!({"path": format!("file-{index}.txt")}).to_string()),
+                ..request(
+                    &format!("read-{index}"),
+                    ToolName::ReadFile,
+                    ActionKind::Read,
+                )
+            })
+            .collect::<Vec<_>>();
+        for tools in [0, 300] {
+            let registry = McpRegistry::from_tools_for_test(
+                (0..tools)
+                    .map(|index| orca_core::mcp_types::McpTool {
+                        server: "docs".to_string(),
+                        name: format!("tool{index}"),
+                        schema_name: format!("mcp__docs__tool{index}"),
+                        description: Some("A tool.".to_string()),
+                        input_schema: json!({"type": "object"}),
+                        read_only: true,
+                    })
+                    .collect(),
+            );
+            for deny_rules in [0, 1] {
+                config.permission_rules.rules = (0..deny_rules)
+                    .map(|_| PermissionRule::new("read_file", "secret*", Decision::Deny))
+                    .collect();
+                let policy = crate::tool_execution::policy_for_tool_execution(&config);
+                let scheduler = RuntimeToolDispatchScheduler::new(&config, 0);
+                let builds = orca_tools::registry::registry_builds_on_this_thread();
+                let started = std::time::Instant::now();
+                let dispatch = scheduler
+                    .next_dispatch(
+                        &RuntimeSamplingRequestState::new(),
+                        &reads,
+                        Some(NetworkReadScheduling {
+                            policy: &policy,
+                            cwd: Path::new("."),
+                            mcp_registry: &registry,
+                            sequential_until: &mut 0,
+                            tool_allowed: &|_| true,
+                        }),
+                    )
+                    .unwrap();
+                let elapsed = started.elapsed();
+                let builds = orca_tools::registry::registry_builds_on_this_thread() - builds;
+                eprintln!(
+                    "8 reads, {tools} MCP tools, {deny_rules} deny rule: \
+                     {builds} registry builds in {elapsed:?}"
+                );
+                assert!(matches!(dispatch, RuntimeToolDispatch::ReadonlyBatch(_)));
+                assert_eq!(ids(&dispatch).len(), 8);
+                assert!(
+                    builds <= deny_rules,
+                    "{tools} MCP tools, {deny_rules} deny rule: {builds} registry builds"
+                );
             }
         }
     }

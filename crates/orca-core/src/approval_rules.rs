@@ -92,6 +92,13 @@ impl CompiledPermissionRules {
         }
     }
 
+    /// Whether any of the rules denies.
+    pub fn has_deny_rule(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.decision == Decision::Deny)
+    }
+
     pub fn matching_decision(&self, tool: &str, target: Option<&str>) -> Option<Decision> {
         self.rules
             .iter()

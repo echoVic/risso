@@ -173,6 +173,12 @@ impl ApprovalPolicy {
         }
     }
 
+    /// Whether any rule of the policy denies, so that a call the mode is
+    /// not asked about may meet a deny rule at all.
+    pub fn has_deny_rules(&self) -> bool {
+        self.rules.has_deny_rule()
+    }
+
     /// The refusal of a deny rule that names `tool` and `target`, if one
     /// does, whatever the mode and the kind of call: a deny rule holds for
     /// every call, a read included. Its reason is the one
