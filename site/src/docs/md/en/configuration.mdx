@@ -170,6 +170,7 @@ Targets include:
 | `bash` | Command line. |
 | File tools | File path, relative to the workspace: `./notes.txt` and an absolute path into the workspace match as `notes.txt`. For `write_file` and `edit`, only a deny or `prompt` rule matches the file the write reaches; an allow rule matches the path as the call wrote it. A rule written as an absolute path matches the absolute path the tool resolves. |
 | `grep` | Search pattern, and the file or folder in `path`, as for the file tools; the workspace without a `path`. |
+| `glob`, `list_files` | The folder the listing begins in: `path`, joined for `glob` to the pattern's part before the folder of its first wildcard. A rule for what the folder holds, such as `vault/**`, matches it too. |
 | `computer` | App bundle id, `bundle#window:<id>` for your existing window, or a target ending in `#secure` for password entry. |
 | MCP tools | Canonical tool name, such as `mcp__github__create_issue`; normally omit `pattern`. |
 | `read_mcp_resource` | `server:uri`. |

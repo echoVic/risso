@@ -431,6 +431,14 @@ A rule for one of these file tools written as an absolute path, such as
 absolute path the tool resolves, so it covers a call that names the file
 relative to the workspace as well.
 
+A rule for `glob` or `list_files` matches the folder the listing begins in:
+its `path`, joined for `glob` to the part of the pattern before the folder its
+first wildcard is in, so `{"pattern": "vault/*.txt"}` begins in `vault`. A
+rule for what a folder holds, such as `vault/**`, covers a listing of that
+folder and of any folder in it; `vault/*` covers a listing of `vault` itself.
+A listing that begins in a folder above, such as `{"pattern": "**/*.txt"}`, is
+matched against that folder only, and returns names in `vault` too.
+
 A rule for `grep` matches its search pattern, and the file or folder its
 `path` names, resolved as a read's path is; a `grep` without a `path` names the
 workspace. A rule matches the path a call names, not every file the call

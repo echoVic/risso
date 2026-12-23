@@ -60,35 +60,84 @@ pub(crate) fn written_rule_targets(cwd: &Path, request: &ToolRequest) -> Vec<Str
 /// relative to the workspace, and as the call wrote it where that differs
 /// (see [`orca_tools::read_rule_targets`]). For `grep`, whose target is its
 /// search pattern, that is the file or folder in its `path`, the workspace
-/// when it names none. Empty for any other call, and for a path that does
-/// not resolve; the call's own target is matched then.
+/// when it names none. For `glob`, it is the folder its listing begins in
+/// (see [`glob_folder`]). A folder that `glob` or `list_files` lists is
+/// also named with a `/` at its end, which a rule for what the folder holds,
+/// such as `vault/**` or `vault/*`, matches. Empty for any other call, and
+/// for a path that does not resolve; the call's own target is matched then.
 fn rule_targets(config: &RunConfig, cwd: &Path, request: &ToolRequest) -> Vec<String> {
-    let path = if is_one_of(&request.name, &[ToolName::Grep]) {
-        let arguments = request
+    let arguments = || {
+        request
             .raw_arguments
             .as_deref()
-            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
-        Some(
-            arguments
-                .as_ref()
-                .and_then(|arguments| arguments.get("path")?.as_str())
-                .unwrap_or(".")
-                .to_owned(),
-        )
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .unwrap_or_default()
+    };
+    let root = read_root(config, cwd);
+    let (path, targets) = if is_one_of(&request.name, &[ToolName::Grep]) {
+        let path = arguments()["path"].as_str().unwrap_or(".").to_owned();
+        let targets = orca_tools::read_rule_targets(&root, Some(&path));
+        (path, targets)
+    } else if is_one_of(&request.name, &[ToolName::Glob]) {
+        let arguments = arguments();
+        let base = arguments["path"].as_str().unwrap_or(".");
+        let folder = glob_folder(base, &arguments);
+        match orca_tools::read_rule_targets(&root, Some(&folder)) {
+            Some(targets) => (folder, Some(targets)),
+            None => (
+                base.to_owned(),
+                orca_tools::read_rule_targets(&root, Some(base)),
+            ),
+        }
     } else if is_one_of(
         &request.name,
         &[
             ToolName::ReadFile,
             ToolName::ReadDocument,
             ToolName::ListFiles,
-            ToolName::Glob,
         ],
     ) {
-        request.target.clone()
+        // A read without a path reads the workspace, as the tools do.
+        let path = request.target.clone().unwrap_or_else(|| ".".into());
+        let targets = orca_tools::read_rule_targets(&root, Some(&path));
+        (path, targets)
     } else {
         return Vec::new();
     };
-    orca_tools::read_rule_targets(&read_root(config, cwd), path.as_deref()).unwrap_or_default()
+    let mut targets = targets.unwrap_or_default();
+    if is_one_of(&request.name, &[ToolName::Glob, ToolName::ListFiles]) && root.join(&path).is_dir()
+    {
+        let folders = targets
+            .iter()
+            .filter(|target| target.as_str() != ".")
+            .map(|target| format!("{target}/"))
+            .collect::<Vec<_>>();
+        targets.extend(folders);
+    }
+    targets
+}
+
+/// The folder a `glob` call with `arguments` lists, inside `base`, its
+/// `path`: `base` joined to the part of the glob pattern before the
+/// folder its first wildcard is in, `vault` for `vault/*.txt` and
+/// `vault/inner` for `vault/inner/**`, or the file a pattern without a
+/// wildcard names. Just `base` for a pattern that begins with a wildcard
+/// and for a fuzzy search, which lists all of `base`.
+fn glob_folder(base: &str, arguments: &serde_json::Value) -> String {
+    let pattern = match arguments["pattern"].as_str() {
+        Some(pattern) if arguments["mode"].as_str() != Some("fuzzy") => pattern,
+        _ => return base.to_owned(),
+    };
+    let start = match pattern.find(['*', '?', '[', '{', '\\']) {
+        None => pattern,
+        Some(wildcard) => pattern[..wildcard]
+            .rfind('/')
+            .map_or("", |slash| &pattern[..slash]),
+    };
+    if start.is_empty() {
+        return base.to_owned();
+    }
+    Path::new(base).join(start).to_string_lossy().into_owned()
 }
 
 /// The root the read tools resolve a path from, for a call run in `cwd`.

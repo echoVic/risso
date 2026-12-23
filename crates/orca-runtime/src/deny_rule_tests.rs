@@ -666,3 +666,65 @@ fn a_deny_rule_for_grep_holds_for_the_path_it_searches() {
     let everywhere = result_of(last, "everywhere");
     assert!(everywhere.contains("plain notes"), "{everywhere}");
 }
+
+/// A rule for what a folder holds, such as `vault/**`, covers a `glob` or
+/// `list_files` call that lists that folder, whether the folder is the
+/// call's `path` or the part of the glob pattern before its first wildcard;
+/// a listing of another folder still runs.
+#[test]
+fn a_rule_for_a_folder_covers_a_listing_of_it() {
+    use serde_json::json;
+    let (dir, _home, mut config) = a_workspace_with_a_secret(
+        ApprovalMode::Suggest,
+        vec![
+            PermissionRule::new("glob", "vault/**", Decision::Deny),
+            PermissionRule::new("list_files", "vault/**", Decision::Deny),
+        ],
+    );
+    std::fs::create_dir_all(dir.path().join("vault/inner")).unwrap();
+    std::fs::write(dir.path().join("vault/key.txt"), SECRET).unwrap();
+    std::fs::write(dir.path().join("vault/inner/deep.txt"), SECRET).unwrap();
+    let calls = [
+        ("glob", json!({"pattern": "vault/*"})),
+        ("glob", json!({"path": "vault", "pattern": "*"})),
+        ("glob", json!({"path": ".", "pattern": "vault/**/*.txt"})),
+        ("glob", json!({"path": "./vault", "pattern": "inner/*"})),
+        ("list_files", json!({"path": "vault", "pattern": "*"})),
+        (
+            "list_files",
+            json!({"path": "./vault/inner", "pattern": "*.txt"}),
+        ),
+    ];
+    let mut replies = replies_calling_each(&calls);
+    replies.insert(
+        calls.len(),
+        reply_calling(&[("notes", "glob", json!({"pattern": "notes*"}))]),
+    );
+    let provider = serve_scripted_provider(&mut config, replies);
+    let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+    for (tool, arguments) in &calls {
+        assert_eq!(
+            run(&config, &mut session),
+            RunStatus::ApprovalRequired,
+            "{tool} {arguments}"
+        );
+    }
+    assert_eq!(run(&config, &mut session), RunStatus::Success);
+    let requests = provider.join().unwrap();
+
+    for request in &requests {
+        let request = request.to_string();
+        assert!(!request.contains("key.txt"), "{request}");
+        assert!(!request.contains("deep.txt"), "{request}");
+    }
+    let last = requests.last().unwrap();
+    for (index, (tool, arguments)) in calls.iter().enumerate() {
+        let result = result_of(last, &format!("write-{index}"));
+        assert!(
+            result.contains(&format!("permission deny rule matches {tool} vault/")),
+            "{tool} {arguments}: {result}"
+        );
+    }
+    assert!(result_of(last, "notes").contains("notes.txt"));
+}
