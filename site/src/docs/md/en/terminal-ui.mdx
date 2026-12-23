@@ -170,9 +170,10 @@ A running turn shows an activity line above the input. The queue preview below i
   finishes, and each appears in the conversation as your next message.
   Interrupting pauses the queue; sending a new message resumes it, and
   `/queue` lists, pauses, or starts it. A queued message is read as one you
-  send is, with the images and files it mentions. One that cannot be read, as
-  when a file it mentions was deleted, comes back to the input with a notice
-  that says why, and the messages behind it go on.
+  send is, with the images and files it mentions. One that cannot be read or
+  sent, as when a file it mentions was deleted or its images are over 5 MiB
+  together, comes back to the input with a notice that says why, and the
+  messages behind it go on.
 - `Ctrl+Enter` sends the message now: the running turn reads it after its
   current step. If the turn cannot take it, it jumps to the front of the queue.
   A message with an attachment or an image, or with text you did not type,
