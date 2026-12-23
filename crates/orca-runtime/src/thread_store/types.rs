@@ -496,8 +496,9 @@ pub struct RewindFilesSummary {
 }
 
 /// One `session.rewind` record: the durable conversation cut applied when a
-/// transcript is folded. The kept counts are authoritative; `at_message_id`
-/// is used by the UI and for consistency checks.
+/// transcript is folded. The user message `at_message_id` names places the
+/// cut; a record that names none cuts by its counts, which count the folded
+/// conversation. See `thread_store::rewind_fold`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionRewindRecord {
     #[serde(default = "default_rewind_schema_version")]
@@ -519,15 +520,21 @@ pub struct SessionRewindRecord {
     pub recorded_at: DateTime<Utc>,
 }
 
-/// Retention watermark written by the rewind store: snapshots with
-/// `ordinal <= evicted_through_ordinal` are no longer restorable (they stay in
-/// the log as audit evidence). Audit-only for the transcript fold.
+/// Retention watermark written by the rewind store: the first
+/// `evicted_snapshots` snapshots, in the order they were written, are no
+/// longer restorable (they stay in the log as audit evidence). A record of
+/// an earlier version has no `evicted_snapshots`: it evicted the snapshots
+/// written before it with `ordinal <= evicted_through_ordinal`. The latest
+/// record wins. Audit-only for the transcript fold.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SnapshotRetentionRecord {
     #[serde(default = "default_rewind_schema_version")]
     pub schema_version: u32,
     pub session_id: String,
+    /// What versions before `evicted_snapshots` read.
     pub evicted_through_ordinal: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evicted_snapshots: Option<u32>,
     pub recorded_at: DateTime<Utc>,
 }
 

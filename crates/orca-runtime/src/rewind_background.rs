@@ -100,7 +100,12 @@ fn cuts_saved(
                 path,
                 crate::runtime_host::written_by_risso,
             )? {
-                Some(id) => id,
+                Some(last) => match last.message_id {
+                    Some(id) => id,
+                    // Saved without an id, by an earlier version: before
+                    // every turn of this run, so Esc would cut before them.
+                    None => return Ok(true),
+                },
                 None => return Ok(false),
             }
         }

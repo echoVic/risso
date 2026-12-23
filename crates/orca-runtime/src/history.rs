@@ -399,12 +399,7 @@ pub(crate) fn resume_conversation_in_cwd(
     for message in restored_messages.iter() {
         conversation.messages.push(message.clone());
     }
-    if let Some(summary_state) = transcript
-        .summaries
-        .iter()
-        .rev()
-        .find_map(|record| record.summary_state.clone())
-    {
+    if let Some(summary_state) = saved_summary_state(&transcript.summaries) {
         conversation.summary = summary_state;
         let spill_dir = crate::thread_store::spill::directory(&transcript.meta.session_id);
         conversation.summary.tool_output_spills.retain(|spill| {
@@ -416,21 +411,28 @@ pub(crate) fn resume_conversation_in_cwd(
             .summaries
             .last()
             .map(|record| record.summary.clone());
-    } else if let Some(first_summary) = transcript.summaries.first() {
-        conversation.summary.baseline = Some(first_summary.summary.clone());
-        conversation.summary.deltas = transcript
-            .summaries
-            .iter()
-            .skip(1)
-            .map(|record| record.summary.clone())
-            .collect();
-        conversation.rolling_summary = transcript
-            .summaries
-            .last()
-            .map(|record| record.summary.clone());
     }
     restore_external_reads(&mut conversation);
     conversation
+}
+
+/// The summary state saved `summaries` give a conversation: that of the
+/// latest record that has one, or, from records saved without one, the
+/// first as the baseline and each later one as an update.
+pub(crate) fn saved_summary_state(summaries: &[ContextSummaryRecord]) -> Option<SummaryState> {
+    if let Some(summary_state) = summaries
+        .iter()
+        .rev()
+        .find_map(|record| record.summary_state.clone())
+    {
+        return Some(summary_state);
+    }
+    let (first, later) = summaries.split_first()?;
+    Some(SummaryState {
+        baseline: Some(first.summary.clone()),
+        deltas: later.iter().map(|record| record.summary.clone()).collect(),
+        ..SummaryState::default()
+    })
 }
 
 /// What the turn under way had read from outside the workspace, and what the

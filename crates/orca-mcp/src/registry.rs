@@ -1102,22 +1102,18 @@ pub(crate) struct McpToolListing {
 }
 
 impl McpToolListing {
+    /// The generation of the session the tools were listed on, when the
+    /// transport has sessions.
+    pub(crate) fn session_generation(&self) -> Option<u64> {
+        self.session_generation
+    }
+
     /// The name of each tool, with the digest of its definition.
     pub(crate) fn definitions(&self) -> Vec<(String, String)> {
         self.tools
             .iter()
             .map(|(tool, fingerprint)| (tool.name.clone(), fingerprint.digest.clone()))
             .collect()
-    }
-
-    pub(crate) fn unavailable(server: &str, error: String) -> Self {
-        Self {
-            session_generation: None,
-            tools: Vec::new(),
-            warnings: vec![format!(
-                "MCP server '{server}' could not refresh its tools: {error}"
-            )],
-        }
     }
 }
 

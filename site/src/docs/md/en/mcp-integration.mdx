@@ -392,6 +392,11 @@ it fails with `MCP server 'docs' changed its tools. Review its current tools
 and submit the tool call again.`, and the next call asks. If the server lists
 its tools on more than one page, Risso reads the rest before the next call to
 it. While they cannot be read, the call is not sent, and the error says why.
+After a page fails to load, the next call reads the list again from its first
+page, as a server may refuse the cursor it gave before.
+When a remote server's tools cannot be read on its new connection, Risso keeps
+the tools it had, and the next call to the server reads them first: the call is
+not sent while they cannot be read, and the error says why.
 A background session's waiting call shows what changed at the top of its card,
 above the call's arguments, also after you restart Risso. Approving it while
 the tool's server is connected confirms the definition it showed, and the call

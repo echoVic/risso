@@ -361,6 +361,7 @@ mod tests {
             conversation_available: true,
             files_available: files,
             unavailable_reasons: Vec::new(),
+            before_compaction: false,
         }
     }
 

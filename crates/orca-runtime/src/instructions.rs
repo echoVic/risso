@@ -288,6 +288,11 @@ fn nested_header(identity: &NestedInstructionSource) -> String {
     format!("# {prefix}{scope} from {source}:\n")
 }
 
+/// Whether `text`, a system message, is project instructions Risso read in.
+pub(crate) fn is_project_instructions(text: &str) -> bool {
+    text.starts_with(PROJECT_OPEN)
+}
+
 pub(crate) fn render_nested_record(identity: &NestedInstructionSource, content: &str) -> String {
     format!(
         "{PROJECT_OPEN}{}{}\n{PROJECT_CLOSE}",

@@ -89,6 +89,8 @@ mod rewind_view;
 pub mod saved_view;
 pub use rewind::is_rewind_enabled;
 #[cfg(test)]
+mod rewind_model_tests;
+#[cfg(test)]
 mod rewind_tests;
 mod runtime_actor;
 pub(crate) mod runtime_approval;

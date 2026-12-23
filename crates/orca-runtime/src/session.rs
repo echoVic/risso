@@ -1305,31 +1305,27 @@ fn start_writer_with_messages(
 ) -> Option<SessionWriter> {
     match store.start_writer_from_meta(meta) {
         Ok(mut writer) => {
-            for message in &conversation.messages {
-                if let Err(error) = writer.append_legacy_message(message) {
-                    eprintln!("risso: warning: history write failed: {error}");
-                    return None;
-                }
-            }
-            for version in conversation.nested_instructions.versions.values() {
-                if let Err(error) = writer.append_nested_instruction(version) {
-                    eprintln!("risso: warning: history write failed: {error}");
-                    return None;
-                }
-            }
+            // The summary stands for what came before the messages, so it is
+            // saved before them: a cut among them keeps it.
             if !conversation.summary.is_empty() {
                 let inherited_marker = conversation
                     .summary
                     .latest_rolling()
                     .map(|text| text.to_string())
                     .unwrap_or_default();
-                let count = conversation.messages.len();
-                if let Err(error) = writer.append_summary_state(
-                    count,
-                    count,
-                    inherited_marker,
-                    &conversation.summary,
-                ) {
+                if let Err(error) =
+                    writer.append_summary_state(0, 0, inherited_marker, &conversation.summary)
+                {
+                    eprintln!("risso: warning: history write failed: {error}");
+                    return None;
+                }
+            }
+            if let Err(error) = writer.append_copied_messages(&conversation.messages) {
+                eprintln!("risso: warning: history write failed: {error}");
+                return None;
+            }
+            for version in conversation.nested_instructions.versions.values() {
+                if let Err(error) = writer.append_nested_instruction(version) {
                     eprintln!("risso: warning: history write failed: {error}");
                     return None;
                 }

@@ -10703,6 +10703,7 @@ fn golden_rewind_confirm_dialog() {
             conversation_available: true,
             files_available: true,
             unavailable_reasons: Vec::new(),
+            before_compaction: false,
         }),
         pending: false,
         error: None,

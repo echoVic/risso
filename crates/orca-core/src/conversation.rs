@@ -1507,6 +1507,18 @@ impl Conversation {
         Some(prompt)
     }
 
+    /// Cuts the conversation before the message at `index`, as a rewind
+    /// does, and returns the messages cut. What the conversation read from
+    /// outside the workspace is forgotten with them: the caller counts again
+    /// what the kept messages read.
+    pub fn cut_before(&mut self, index: usize) -> Vec<Message> {
+        let cut = self.messages.split_off(index.min(self.messages.len()));
+        self.external_reads.clear();
+        self.external_reads_for_next_turn.clear();
+        self.refresh_retained_tool_images();
+        cut
+    }
+
     /// Truncates the conversation immediately before the `ordinal`-th
     /// rewindable user message (0-based) and returns that message's prompt.
     ///

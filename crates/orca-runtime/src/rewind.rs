@@ -25,15 +25,19 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use chrono::Utc;
+use orca_core::approval_types::ActionKind;
 use orca_core::config::file::RewindFileConfig;
 use orca_core::config::{HistoryMode, RunConfig};
-use orca_core::conversation::{Conversation, Message, RestoredPrompt, is_internal_image_analysis};
+use orca_core::conversation::{
+    Conversation, Message, PLAN_CONTEXT_FRAGMENT_ID, RestoredPrompt, is_internal_image_analysis,
+    restored_prompt,
+};
 use orca_core::cost_types::UsageTotals;
 use orca_core::rewind::{
     ConversationRewindReport, RewindCheckpointView, RewindFilePreview, RewindFilesReport,
     RewindMode, RewindOutcome, RewindReport, RewindSkip, RewindStats, RewindWarning,
 };
-use orca_core::tool_types::{ToolName, ToolRequest};
+use orca_core::tool_types::{ToolName, ToolRequest, ToolStatus};
 use orca_provider::{ProviderConfig, context};
 use orca_rewind::{
     Applier, BlobEncoding, BlobRef as RewindBlobRef, PlanOptions, PlanSkip, PlanWarning, PreImage,
@@ -46,7 +50,7 @@ use crate::thread_store::{
     BlobRef, ConversationRewindRecord, FileSnapshotRecord, RewindFilesSummary, SessionRewindRecord,
     SessionWriter, SnapshotChangeStats, SnapshotFileEntry, read_effective_user_messages,
     read_last_message_sent_by_person, read_session_meta, read_snapshots,
-    read_transcript_before_message,
+    read_transcript_before_message, saved_as,
 };
 use crate::workspace_observation;
 
@@ -1004,18 +1008,16 @@ fn session_workspace(path: &Path) -> io::Result<PathBuf> {
 /// Path-only form of [`list_checkpoints`], reused by the contract tests.
 pub(crate) fn checkpoint_views(path: &Path) -> io::Result<Vec<RewindCheckpointView>> {
     let users = read_effective_user_messages(path)?;
-    let snapshots = read_snapshots(path)?;
-    let evicted_through = snapshot_retention_watermark(path)?;
+    let snapshots = crate::thread_store::read_snapshots_and_evictions(path)?;
     Ok(users
         .into_iter()
         .map(|user| {
-            let snapshot = snapshots
+            let found = snapshots
                 .iter()
-                .find(|snapshot| snapshot.at_message_id == user.message_id);
+                .find(|(snapshot, _)| snapshot.at_message_id == user.message_id);
+            let snapshot = found.map(|(snapshot, _)| snapshot);
             let stats = snapshot.and_then(|snapshot| snapshot.change_stats.as_ref());
-            let evicted = snapshot.is_some()
-                && evicted_through
-                    .is_some_and(|through| snapshot.is_some_and(|s| s.ordinal <= through));
+            let evicted = found.is_some_and(|(_, evicted)| *evicted);
             let mut unavailable_reasons = Vec::new();
             if snapshot.is_none() {
                 unavailable_reasons.push("snapshot_missing".to_string());
@@ -1036,6 +1038,7 @@ pub(crate) fn checkpoint_views(path: &Path) -> io::Result<Vec<RewindCheckpointVi
                 conversation_available: true,
                 files_available: has_snapshot && !evicted,
                 unavailable_reasons,
+                before_compaction: user.before_compaction,
             }
         })
         .collect())
@@ -1113,6 +1116,56 @@ pub(crate) fn summarize_messages(
     })
 }
 
+/// What of `messages` a summary of the conversation is made of: all but
+/// Risso's own instructions, which are the system prompt saved at the head
+/// of a conversation and its updates, the context Risso adds, and the
+/// project instructions it reads in as it goes.
+pub(crate) fn conversation_said(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(at, message)| match message {
+            Message::System { content, .. } => {
+                !(message.system_prompt_record().is_some()
+                    || message.is_context_fragment_batch()
+                    || crate::instructions::is_project_instructions(content)
+                    || (*at == 0 && message.is_leading_system()))
+            }
+            _ => true,
+        })
+        .map(|(_, message)| message.clone())
+        .collect()
+}
+
+/// Leads the summary the conversation held of what came before, when a
+/// summary up to a message summarizes it.
+const SUMMARIZED_BEFORE: &str = "What came before this in the conversation, as it was \
+    summarized when the conversation was compacted:\n\n";
+
+/// What a summary up to a message summarizes: the summary the conversation
+/// holds of what came before, as the model reads it, then what was said
+/// before the message. The summary up to the message replaces both.
+pub(crate) fn said_up_to(before: &crate::thread_store::SessionTranscript) -> Vec<Message> {
+    let mut said = Vec::new();
+    if let Some(state) = crate::history::saved_summary_state(&before.summaries) {
+        let parts = state
+            .baseline
+            .iter()
+            .chain(&state.deltas)
+            .map(|part| part.trim())
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>();
+        if !parts.is_empty() {
+            said.push(Message::system(format!(
+                "{SUMMARIZED_BEFORE}{}",
+                parts.join("\n\n")
+            )));
+        }
+    }
+    said.extend(conversation_said(&before.messages));
+    said
+}
+
 fn current_system_prompt(session: &InteractiveSession) -> String {
     session
         .conversation()
@@ -1162,10 +1215,16 @@ pub(crate) fn take_back_last_message(
             .conversation_mut()
             .take_back_persons_last_message(written_by_risso));
     };
+    // The conversation the model reads now: after a compaction, the
+    // compacted one. A message the compaction removed is not taken back.
     let Some(target) = read_last_message_sent_by_person(&path, written_by_risso)? else {
         return Ok(None);
     };
-    apply_rewind(session, config, &target, RewindMode::Conversation, false).map(|outcome| {
+    let at = match &target.message_id {
+        Some(message_id) => RewindAt::Message(message_id),
+        None => RewindAt::Position(target.position),
+    };
+    apply_rewind_at(session, config, at, RewindMode::Conversation, false).map(|outcome| {
         outcome.prompt.map(|text| RestoredPrompt {
             text,
             untyped: outcome.prompt_untyped,
@@ -1173,15 +1232,27 @@ pub(crate) fn take_back_last_message(
     })
 }
 
+/// Where a rewind goes.
+#[derive(Clone, Copy, Debug)]
+enum RewindAt<'a> {
+    /// The message saved as this id.
+    Message(&'a str),
+    /// The message at this position of the saved conversation as it stands,
+    /// which has no saved id: a compaction keeps its messages without them.
+    /// Its record names no message and cuts by its counts. Only the
+    /// conversation is rewound this way.
+    Position(usize),
+}
+
 /// Validates and (unless `dry_run`) applies a rewind to `target_message_id`.
 ///
 /// Order matters and mirrors the crash story in the design doc: plan, apply
 /// files, build the rewound conversation, then durably append the
-/// `session.rewind` record. A truncated conversation is put in place only
-/// once its record is saved, so a failed append leaves the conversation as
-/// the file has it; the summarize modes rewrite the conversation first. A
-/// failure to append is reported but never rolls the already-applied files
-/// back (that would need a second write).
+/// `session.rewind` record. The rewound conversation, cut or summarized, is
+/// put in place only once its record is saved, so a failed append leaves
+/// the conversation as the file has it. A failure to append is reported but
+/// never rolls the already-applied files back (that would need a second
+/// write).
 pub(crate) fn apply_rewind(
     session: &mut InteractiveSession,
     config: &RunConfig,
@@ -1189,6 +1260,32 @@ pub(crate) fn apply_rewind(
     mode: RewindMode,
     dry_run: bool,
 ) -> io::Result<RewindOutcome> {
+    apply_rewind_at(
+        session,
+        config,
+        RewindAt::Message(target_message_id),
+        mode,
+        dry_run,
+    )
+}
+
+fn apply_rewind_at(
+    session: &mut InteractiveSession,
+    config: &RunConfig,
+    at: RewindAt<'_>,
+    mode: RewindMode,
+    dry_run: bool,
+) -> io::Result<RewindOutcome> {
+    let target_message_id = match at {
+        RewindAt::Message(message_id) => message_id,
+        RewindAt::Position(_) => "",
+    };
+    if matches!(at, RewindAt::Position(_)) && mode != RewindMode::Conversation {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a message saved without an id can only be taken back from the conversation",
+        ));
+    }
     let (transcript_path, writer_session_id) = {
         let writer = session.writer_mut().ok_or_else(|| {
             io::Error::new(
@@ -1203,10 +1300,13 @@ pub(crate) fn apply_rewind(
     let target_user = users
         .iter()
         .find(|user| user.message_id == target_message_id);
-    let target_snapshot = snapshots
+    // Snapshots come in the order they were written, which is the order of
+    // their turns; their ordinals start again after Esc or `/compact`.
+    let target_index = snapshots
         .iter()
-        .find(|snapshot| snapshot.at_message_id == target_message_id);
-    if mode.includes_conversation() && target_user.is_none() {
+        .position(|snapshot| snapshot.at_message_id == target_message_id);
+    let target_snapshot = target_index.map(|index| &snapshots[index]);
+    if mode.includes_conversation() && target_user.is_none() && matches!(at, RewindAt::Message(_)) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("no saved message matches '{target_message_id}'"),
@@ -1291,10 +1391,8 @@ pub(crate) fn apply_rewind(
         }
         // A restore never remaps paths across roots: every snapshot that
         // participates in the plan must have been recorded in this workspace.
-        for candidate in snapshots
-            .iter()
-            .filter(|candidate| candidate.ordinal >= target_ordinal)
-        {
+        let target_snapshot = target_index.expect("validated above");
+        for candidate in &snapshots[target_snapshot..] {
             let candidate_root = PathBuf::from(&candidate.root);
             let canonical = candidate_root.canonicalize().map_err(|error| {
                 io::Error::new(
@@ -1334,7 +1432,7 @@ pub(crate) fn apply_rewind(
             .join(&store_session_id);
         let store = RewindStore::open(&store_dir)?;
         let views = snapshot_views(&snapshots);
-        let plan = build_plan(&root, &store, &views, PlanOptions { target_ordinal })?;
+        let plan = build_plan(&root, &store, &views, PlanOptions { target_snapshot })?;
         report.files = files_report_from_plan(&plan);
         report.stats = RewindStats {
             insertions: plan.insertions,
@@ -1394,9 +1492,9 @@ pub(crate) fn apply_rewind(
 
     let mut conversation_report: Option<ConversationRewindReport> = None;
     let mut conversation_record: Option<ConversationRewindRecord> = None;
-    // The conversation a truncate leaves, put in place once its record is
-    // saved, and whether it keeps no summary.
-    let mut truncated: Option<(Conversation, bool)> = None;
+    // The conversation the rewind leaves, put in place once its record is
+    // saved, and whether it keeps no summary state.
+    let mut rewound: Option<(Rewound, bool)> = None;
     let mut prompt: Option<String> = None;
     let mut prompt_untyped = false;
     let mut user_ordinal = target_ordinal;
@@ -1437,10 +1535,12 @@ pub(crate) fn apply_rewind(
         } else {
             let system_prompt = current_system_prompt(session);
             let range = match mode {
-                RewindMode::SummarizeFrom => {
-                    summarize_messages(config, &rewind_cwd(config), &split.after_messages)?
-                }
-                _ => summarize_messages(config, &rewind_cwd(config), &split.before.messages)?,
+                RewindMode::SummarizeFrom => summarize_messages(
+                    config,
+                    &rewind_cwd(config),
+                    &conversation_said(&split.after_messages),
+                )?,
+                _ => summarize_messages(config, &rewind_cwd(config), &said_up_to(&split.before))?,
             };
             match mode {
                 RewindMode::SummarizeFrom => {
@@ -1459,7 +1559,7 @@ pub(crate) fn apply_rewind(
                         .push(Message::pinned_system(range.summary.clone()));
                     // The summary may hold what the turn read from outside.
                     conversation.keep_external_reads_from(session.conversation());
-                    session.replace_conversation(conversation);
+                    rewound = Some((Rewound::Replace(conversation), false));
                     dropped_messages = 0;
                 }
                 _ => {
@@ -1476,7 +1576,7 @@ pub(crate) fn apply_rewind(
                         .messages
                         .extend(split.after_messages.iter().cloned());
                     conversation.keep_external_reads_from(session.conversation());
-                    session.replace_conversation(conversation);
+                    rewound = Some((Rewound::Replace(conversation), false));
                 }
             }
             conversation_record = Some(ConversationRewindRecord {
@@ -1486,7 +1586,14 @@ pub(crate) fn apply_rewind(
             });
         }
     } else if mode.includes_conversation() {
-        let cut = read_transcript_before_message(&transcript_path, target_message_id)?;
+        let cut = match at {
+            RewindAt::Message(message_id) => {
+                read_transcript_before_message(&transcript_path, message_id)?
+            }
+            RewindAt::Position(position) => {
+                crate::thread_store::read_transcript_before_position(&transcript_path, position)?
+            }
+        };
         user_ordinal = cut.ordinal;
         prompt = Some(cut.prompt.clone());
         prompt_untyped = cut.prompt_untyped;
@@ -1494,15 +1601,33 @@ pub(crate) fn apply_rewind(
         kept_compactions = cut.kept_compactions;
         kept_summaries = cut.kept_summaries;
         if !dry_run {
-            // Rebuild the conversation from the truncated transcript so the
-            // system prompt and compaction replay match a fresh resume.
+            // The conversation a load of the cut file gives. When the one in
+            // memory holds the same up to the cut, it is cut there instead,
+            // and keeps what saving left out: text as typed, tool images,
+            // the plan's, the goal's and MCP's context.
             let system_prompt = current_system_prompt(session);
-            let conversation = crate::history::resume_conversation_in_cwd(
+            let loaded = crate::history::resume_conversation_in_cwd(
                 &cut.transcript,
                 system_prompt,
                 &rewind_cwd(config),
             );
-            truncated = Some((conversation, cut.kept_summaries == 0));
+            let live = &session.conversation().messages;
+            let in_memory = cut
+                .boundary
+                .as_ref()
+                .and_then(|boundary| live_cut_place(live, &loaded.messages, boundary));
+            let conversation = match in_memory {
+                Some(at) => {
+                    if let Message::User { content, typed, .. } = &live[at] {
+                        let restored = restored_prompt(content, typed.as_ref());
+                        prompt = Some(restored.text);
+                        prompt_untyped = restored.untyped;
+                    }
+                    Rewound::Cut { at, loaded }
+                }
+                None => Rewound::Replace(loaded),
+            };
+            rewound = Some((conversation, cut.kept_summaries == 0));
         }
         conversation_report = Some(ConversationRewindReport {
             kind: "truncate".to_string(),
@@ -1537,7 +1662,7 @@ pub(crate) fn apply_rewind(
             )
         })?;
         writer.append_session_rewind(record).map_err(|error| {
-            let message = match (&truncated, &applied_files) {
+            let message = match (&rewound, &applied_files) {
                 (Some(_), None) => format!(
                     "the rewind could not be saved, so the conversation was not changed: {error}"
                 ),
@@ -1552,8 +1677,11 @@ pub(crate) fn apply_rewind(
             };
             io::Error::new(error.kind(), message)
         })?;
-        if let Some((conversation, keeps_no_summary)) = truncated {
-            session.replace_conversation(conversation);
+        if let Some((conversation, keeps_no_summary)) = rewound {
+            match conversation {
+                Rewound::Replace(conversation) => session.replace_conversation(conversation),
+                Rewound::Cut { at, loaded } => cut_in_memory(session, at, loaded),
+            }
             if keeps_no_summary {
                 session.conversation_mut().clear_summary_state();
             }
@@ -1572,6 +1700,122 @@ pub(crate) fn apply_rewind(
         prompt_untyped,
         user_ordinal,
     })
+}
+
+/// The conversation a rewind leaves.
+enum Rewound {
+    /// This conversation, rebuilt from the file or summarized.
+    Replace(Conversation),
+    /// The conversation in memory, cut before the message at `at`, which
+    /// holds what `loaded`, a load of the cut file, holds before it.
+    Cut { at: usize, loaded: Conversation },
+}
+
+/// Where the conversation in memory, `live`, holds `boundary`, the message
+/// the file is cut at, when it holds before it what `loaded`, a load of the
+/// cut file, holds: the same messages in the same order, as
+/// [`saved_as`] compares them. Notes Risso adds to the system messages, which
+/// a load may leave out, are not compared; summaries are. `None` when the
+/// two do not agree.
+fn live_cut_place(live: &[Message], loaded: &[Message], boundary: &Message) -> Option<usize> {
+    let compared = |message: &Message| !matches!(message, Message::System { pinned: false, .. });
+    let mut live = live
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| compared(message));
+    for saved in loaded.iter().filter(|message| compared(message)) {
+        let (_, kept) = live.next()?;
+        if !saved_as(kept, saved) {
+            return None;
+        }
+    }
+    let (at, message) = live.next()?;
+    (matches!(message, Message::User { .. }) && saved_as(message, boundary)).then_some(at)
+}
+
+/// Cuts the conversation in memory before the message at `at`. What the
+/// kept messages hold stays as it is in memory. What a load rebuilds from
+/// them is taken from `loaded`: what they read from outside the workspace,
+/// the summary state and the instructions they loaded. A plan made in a
+/// removed turn goes with it.
+fn cut_in_memory(session: &mut InteractiveSession, at: usize, loaded: Conversation) {
+    let mut conversation = std::mem::take(session.conversation_mut());
+    let removed = conversation.cut_before(at);
+    conversation.keep_external_reads_from(&loaded);
+    conversation.summary = loaded.summary;
+    conversation.rolling_summary = loaded.rolling_summary;
+    conversation.nested_instructions = loaded.nested_instructions;
+    conversation.repeat_tool_streak = loaded.repeat_tool_streak;
+    conversation.usage_anchor = None;
+    conversation.compaction_hold = None;
+    forget_plans_made_in(&mut conversation, &removed);
+    session.replace_conversation(conversation);
+}
+
+/// When `removed` made a plan, the model reads the plan the last kept
+/// `update_plan` call made. When no kept call made one and a summary stands
+/// for messages before the kept ones, a compaction's or one `/rewind`
+/// wrote, the call that made the plan may be among those, so the plan
+/// stays as it is. Otherwise there is none.
+fn forget_plans_made_in(conversation: &mut Conversation, removed: &[Message]) {
+    if plans_made(removed).next().is_none() {
+        return;
+    }
+    let summarized = !conversation.summary.is_empty()
+        || conversation
+            .messages
+            .iter()
+            .any(|message| matches!(message, Message::System { pinned: true, .. }));
+    match plans_made(&conversation.messages).last() {
+        Some(update) => conversation
+            .replace_plan_state(orca_tools::update_plan::format_context_message(&update)),
+        None if summarized => {}
+        None => conversation
+            .internal_context
+            .remove(PLAN_CONTEXT_FRAGMENT_ID),
+    }
+}
+
+/// The plans the `update_plan` calls among `messages` made, in order: a
+/// call whose result failed, or that has no result, made none.
+fn plans_made(
+    messages: &[Message],
+) -> impl Iterator<Item = orca_core::plan_types::UpdatePlanArgs> + '_ {
+    let made = messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::Tool {
+                tool_call_id,
+                terminal,
+                ..
+            } if terminal
+                .as_ref()
+                .is_none_or(|terminal| terminal.status == ToolStatus::Completed) =>
+            {
+                Some(tool_call_id.as_str())
+            }
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>();
+    messages
+        .iter()
+        .flat_map(|message| match message {
+            Message::Assistant { tool_calls, .. } => tool_calls.as_slice(),
+            _ => &[],
+        })
+        .filter(move |call| {
+            call.function_name == ToolName::UpdatePlan.as_str() && made.contains(call.id.as_str())
+        })
+        .filter_map(|call| {
+            orca_tools::update_plan::parse_args(&ToolRequest {
+                id: call.id.clone(),
+                name: ToolName::UpdatePlan,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some(call.arguments.clone()),
+            })
+            .ok()
+        })
 }
 
 /// Rewind blob store directory for a session.
@@ -1598,15 +1842,9 @@ fn pending_rewind_journal(session_id: Option<&str>) -> io::Result<Option<String>
     Applier::new(PathBuf::new(), store, journal_dir).pending_journal()
 }
 
-/// Highest ordinal whose snapshot blob state is no longer promised.
-fn snapshot_retention_watermark(path: &Path) -> io::Result<Option<u32>> {
-    Ok(crate::thread_store::read_snapshot_retention(path)?
-        .map(|record| record.evicted_through_ordinal))
-}
-
-/// Retains the newest [`MAX_CHECKPOINTS`] snapshots by turn ordinal and
-/// appends an eviction watermark for the rest; then best-effort garbage
-/// collects the blobs that only evicted snapshots referenced.
+/// Retains the [`MAX_CHECKPOINTS`] snapshots written last and appends an
+/// eviction watermark for the rest; then best-effort garbage collects the
+/// blobs that only evicted snapshots referenced.
 #[cfg(test)]
 pub(crate) fn enforce_snapshot_retention(
     writer: &mut SessionWriter,
@@ -1625,22 +1863,30 @@ pub(crate) fn enforce_snapshot_retention_with_limit(
 ) -> io::Result<()> {
     let max_checkpoints = max_checkpoints.max(1);
     let path = writer.path().to_path_buf();
-    let mut snapshots = read_snapshots(&path)?;
+    // In the order they were written: the ordinals start again after Esc,
+    // a rewind or `/compact`.
+    let snapshots = crate::thread_store::read_snapshots_and_evictions(&path)?;
     if snapshots.len() <= max_checkpoints {
         return Ok(());
     }
-    snapshots.sort_by_key(|snapshot| snapshot.ordinal);
-    let oldest_kept = snapshots[snapshots.len() - max_checkpoints].ordinal;
-    let evicted_through_ordinal = oldest_kept.saturating_sub(1);
-    if snapshot_retention_watermark(&path)?
-        .is_some_and(|previous| previous >= evicted_through_ordinal)
-    {
+    let evicted = snapshots.len() - max_checkpoints;
+    // An eviction is never taken back: its pre-images may be gone.
+    if snapshots[..evicted].iter().all(|(_, gone)| *gone) {
         return Ok(());
     }
+    // For versions that read only the ordinal: below every kept one, where
+    // that is possible.
+    let evicted_through_ordinal = snapshots[evicted..]
+        .iter()
+        .map(|(snapshot, _)| snapshot.ordinal)
+        .min()
+        .unwrap_or_default()
+        .saturating_sub(1);
     writer.append_snapshot_retention(crate::thread_store::SnapshotRetentionRecord {
         schema_version: REWIND_SCHEMA_VERSION,
         session_id: session_id.to_string(),
         evicted_through_ordinal,
+        evicted_snapshots: Some(u32::try_from(evicted).unwrap_or(u32::MAX)),
         recorded_at: Utc::now(),
     })?;
     // Eviction promises only conversation rewind for the dropped ordinals, so
@@ -1652,8 +1898,8 @@ pub(crate) fn enforce_snapshot_retention_with_limit(
     Ok(())
 }
 
-/// Deletes the blobs that only evicted snapshots (`ordinal <=` the retention
-/// watermark) referenced. Retained snapshots and their pre-images stay live.
+/// Deletes the blobs that only evicted snapshots referenced. Retained
+/// snapshots and their pre-images stay live.
 fn gc_evicted_snapshot_blobs(path: &Path, session_id: &str) -> io::Result<()> {
     let Some(home) = orca_core::home::orca_home() else {
         return Ok(());
@@ -1662,10 +1908,9 @@ fn gc_evicted_snapshot_blobs(path: &Path, session_id: &str) -> io::Result<()> {
     if !store_dir.is_dir() {
         return Ok(());
     }
-    let watermark = snapshot_retention_watermark(path)?;
     let mut live = BTreeSet::new();
-    for snapshot in read_snapshots(path)? {
-        if watermark.is_some_and(|through| snapshot.ordinal <= through) {
+    for (snapshot, evicted) in crate::thread_store::read_snapshots_and_evictions(path)? {
+        if evicted {
             continue;
         }
         for entry in snapshot.files.values() {

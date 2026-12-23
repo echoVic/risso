@@ -1104,6 +1104,8 @@ done
 /// answered, and its start's number written to `called` first. Starts from
 /// `SLOW_FROM` on answer `initialize` a second late. With `PAGES` `2`, the
 /// tools come on two pages, and the second fails while `fail-page` exists.
+/// With `EXPIRE_CURSOR` `1` too, each first page gives a new cursor, and a
+/// cursor whose page failed is refused from then on.
 #[cfg(unix)]
 struct ChangingServer {
     _dir: tempfile::TempDir,
@@ -1143,16 +1145,23 @@ while IFS= read -r line; do
       ;;
     *'"method":"notifications/initialized"'*)
       ;;
-    *'"method":"tools/list"'*'"cursor":"two"'*)
+    *'"method":"tools/list"'*'"cursor":"two'*)
+      cursor=$(printf '%s' "$line" | sed -n 's/.*"cursor":"\([^"]*\)".*/\1/p')
       if [ -f "$FAIL_PAGE_FILE" ]; then
+        expired="$cursor"
         printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"page two is not ready"}}\n' "$id"
+      elif [ "$EXPIRE_CURSOR" = 1 ] && [ "$cursor" = "$expired" ]; then
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32602,"message":"cursor %s has expired"}}\n' "$id" "$cursor"
       else
         printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"other","description":"another","inputSchema":{"type":"object","properties":{},"required":[]}}]}}\n' "$id"
       fi
       ;;
     *'"method":"tools/list"'*)
       next=""
-      if [ "$PAGES" = 2 ]; then
+      if [ "$PAGES" = 2 ] && [ "$EXPIRE_CURSOR" = 1 ]; then
+        issued=$((issued + 1))
+        next=",\"nextCursor\":\"two-$issued\""
+      elif [ "$PAGES" = 2 ]; then
         next=',"nextCursor":"two"'
       fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"wait","description":"%s","inputSchema":{"type":"object","properties":{},"required":[]}}]%s}}\n' "$id" "$description" "$next"
@@ -1230,8 +1239,9 @@ done
 
 /// What the next call finds after the server was started again by a
 /// request other than that call: a changed tool is asked about before it,
-/// so nothing reaches the server; an unchanged one is called on the first
-/// try, by the start numbered `generation`.
+/// and a call that was not asked about is refused, so nothing reaches the
+/// server; an unchanged one is called on the first try, by the start
+/// numbered `generation`.
 #[cfg(unix)]
 fn assert_next_call_after_restart(
     server: &ChangingServer,
@@ -1258,6 +1268,15 @@ fn assert_next_call_after_restart(
             .definition_change("mcp__changing__wait")
             .unwrap_or_else(|| panic!("{case}: the next call is not asked about the change"));
         assert_eq!(change.changes, vec!["description".to_string()], "{case}");
+        let answer = registry.call_tool(tool, serde_json::json!({}));
+        assert_eq!(
+            answer.map(|output| output.output),
+            Err(
+                "MCP server 'changing' changed its tools. Review its current tools and submit the tool call again."
+                    .to_string()
+            ),
+            "{case}"
+        );
         assert_eq!(server.calls(), "", "{case}: the changed tool was called");
     }
 }
@@ -1406,6 +1425,204 @@ fn a_call_waits_for_the_whole_tool_list_of_a_restarted_server() {
             assert!(registry.definition_change("mcp__changing__wait").is_some());
         }
     }
+}
+
+/// A server started again lists its tools on two pages, the second fails
+/// to load once, and the server lets that page's cursor expire: the next
+/// call lists the tools again from the first page, and goes through.
+#[cfg(unix)]
+#[test]
+fn a_failed_page_is_read_again_from_the_first_page() {
+    let server = ChangingServer::new(&[
+        ("FIRST_CALL", "exit"),
+        ("PAGES", "2"),
+        ("EXPIRE_CURSOR", "1"),
+        ("SAME", "1"),
+    ]);
+    let (registry, tool) = server.registry();
+    std::fs::write(&server.fail_page, "").unwrap();
+    assert!(registry.call_tool(&tool, serde_json::json!({})).is_err());
+    let refused = registry.call_tool(&tool, serde_json::json!({}));
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|error| error.contains("page two is not ready")),
+        "{:?}",
+        refused.map(|output| output.output)
+    );
+    std::fs::remove_file(&server.fail_page).unwrap();
+
+    let next = registry.call_tool(&tool, serde_json::json!({}));
+    assert_eq!(
+        next.map(|output| output.output),
+        Ok("answered by 2".to_string())
+    );
+    assert_eq!(server.calls(), "2\n");
+}
+
+/// A remote server whose session is renewed during a call, and whose tools
+/// then fail to list once: the registry keeps the tools it had, and no call
+/// is sent before they are listed again. The next call lists them and,
+/// as the tool did not change, goes through.
+#[test]
+fn a_remote_server_keeps_its_tools_when_its_new_session_cannot_list_them() {
+    use std::sync::atomic::AtomicU64;
+
+    struct RenewingTransport {
+        generation: AtomicU64,
+        renew_at_next_call: AtomicBool,
+        lists_to_fail: AtomicUsize,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl McpTransport for RenewingTransport {
+        fn session_generation(&self) -> u64 {
+            self.generation.load(Ordering::SeqCst)
+        }
+
+        fn initialize(&self) -> Result<Value, String> {
+            Ok(serde_json::json!({"capabilities": {"tools": {}}}))
+        }
+
+        fn list_tools(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            if self
+                .lists_to_fail
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok()
+            {
+                return Err("the new session is not ready".to_string());
+            }
+            // The tool takes an argument from the third session on.
+            let schema = if self.generation.load(Ordering::SeqCst) > 2 {
+                serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}})
+            } else {
+                serde_json::json!({"type": "object"})
+            };
+            Ok(serde_json::json!({"tools": [
+                {"name": "echo", "inputSchema": schema}
+            ]}))
+        }
+
+        fn call_tool(&self, _name: &str, _arguments: Value) -> Result<Value, String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.renew_at_next_call.swap(false, Ordering::SeqCst) {
+                self.generation.fetch_add(1, Ordering::SeqCst);
+                self.lists_to_fail.store(1, Ordering::SeqCst);
+            }
+            Ok(serde_json::json!({"content": [], "isError": false}))
+        }
+
+        fn list_resources(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Err("not used".to_string())
+        }
+
+        fn list_resource_templates(&self, _cursor: Option<&str>) -> Result<Value, String> {
+            Err("not used".to_string())
+        }
+
+        fn read_resource(&self, _uri: &str) -> Result<Value, String> {
+            Err("not used".to_string())
+        }
+    }
+
+    let config = McpServerConfig {
+        name: "remote".to_string(),
+        transport: McpTransportKind::Http,
+        url: Some("http://127.0.0.1:9/mcp".to_string()),
+        ..Default::default()
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let transport = Arc::new(RenewingTransport {
+        generation: AtomicU64::new(1),
+        renew_at_next_call: AtomicBool::new(true),
+        lists_to_fail: AtomicUsize::new(0),
+        calls: Arc::clone(&calls),
+    });
+    let registry = McpRegistry::from_inner(McpRegistryInner {
+        servers: vec![McpServerEntry {
+            name: "remote".to_string(),
+            config: config.clone(),
+            state: McpServerState::Starting,
+            generation: FIRST_CONNECTION,
+            stop: Arc::default(),
+            tools: Vec::new(),
+            definitions: HashMap::new(),
+            tool_session_generation: None,
+            tool_warnings: Vec::new(),
+            prompts: Vec::new(),
+            prompts_error: None,
+            errors: Vec::new(),
+            startup: None,
+        }],
+        ..Default::default()
+    });
+    let connected = connect_server_with_transport(
+        &config,
+        "remote",
+        None,
+        transport.clone(),
+        Arc::default(),
+        orca_core::brand::COMMAND_NAME,
+    );
+    let _ = registry.finish_connecting("remote", FIRST_CONNECTION, connected);
+    let call = || {
+        let tool = registry
+            .resolve_tool("mcp__remote__echo")
+            .expect("the registry keeps the tool");
+        registry
+            .call_tool(&tool, serde_json::json!({}))
+            .map(|output| output.output)
+    };
+
+    // The session is renewed during this call, which goes through.
+    assert!(call().is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(schema_names(&registry), ["mcp__remote__echo"]);
+
+    transport.lists_to_fail.store(1, Ordering::SeqCst);
+    let refused = call();
+    assert_eq!(
+        refused,
+        Err(
+            "MCP server 'remote' could not list its tools, so the call was not sent: the new session is not ready"
+                .to_string()
+        )
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "called before the list was read"
+    );
+    assert_eq!(schema_names(&registry), ["mcp__remote__echo"]);
+
+    let listed = call();
+    assert!(listed.is_ok(), "{listed:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(call().is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    // Renewed again, the session cannot list its tools at first, then
+    // lists the tool changed: the call that lists it is not sent.
+    transport.renew_at_next_call.store(true, Ordering::SeqCst);
+    assert!(call().is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    let changed = call();
+    assert_eq!(
+        changed,
+        Err(
+            "MCP server 'remote' changed its tools. Review its current tools and submit the tool call again."
+                .to_string()
+        )
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        4,
+        "the changed tool was not called"
+    );
+    assert!(call().is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
 }
 
 /// The registry's definition of a tool changes between the gate and the
