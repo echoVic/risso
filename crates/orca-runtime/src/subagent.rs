@@ -674,7 +674,9 @@ mod tests {
             );
             assert_eq!(
                 saved.get("reasoning_effort").cloned(),
-                request.reasoning_effort.map(|effort| effort.as_str().into())
+                request
+                    .reasoning_effort
+                    .map(|effort| effort.as_str().into())
             );
             request.reasoning_effort
         };

@@ -4883,13 +4883,19 @@ fn a_launch_saved_with_the_effort_inside_its_frozen_definition_reads_with_it_bes
     let request = &launches[0].1.request;
     assert_eq!(request.reasoning_effort, Some(ReasoningEffort::Low));
     assert_eq!(
-        request.frozen_agent.as_ref().unwrap().definition.reasoning_effort,
+        request
+            .frozen_agent
+            .as_ref()
+            .unwrap()
+            .definition
+            .reasoning_effort,
         None
     );
 
-    recovered.fail(&submission.task_id, "never ran".into()).unwrap();
-    let saved: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&tasks).unwrap()).unwrap();
+    recovered
+        .fail(&submission.task_id, "never ran".into())
+        .unwrap();
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&tasks).unwrap()).unwrap();
     let request = &saved[&submission.task_id]["subagent_launch_intent"]["request"];
     assert_eq!(request["reasoning_effort"], "low", "{request}");
     assert!(

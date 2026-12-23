@@ -4821,7 +4821,9 @@ fn execute_custom_effort_fixture(
 }
 
 /// Every saved JSON file under `root` that holds a frozen agent.
-fn files_with_a_frozen_agent(root: &std::path::Path) -> Vec<(std::path::PathBuf, serde_json::Value)> {
+fn files_with_a_frozen_agent(
+    root: &std::path::Path,
+) -> Vec<(std::path::PathBuf, serde_json::Value)> {
     fn frozen_in(value: &serde_json::Value) -> bool {
         match value {
             serde_json::Value::Object(map) => {
@@ -4838,7 +4840,9 @@ fn files_with_a_frozen_agent(root: &std::path::Path) -> Vec<(std::path::PathBuf,
             let path = entry.unwrap().path();
             if path.is_dir() {
                 pending.push(path);
-            } else if path.extension().is_some_and(|extension| extension == "json")
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
                 && let Ok(value) =
                     serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap())
                 && frozen_in(&value)
@@ -4870,7 +4874,10 @@ fn read_frozen_definitions_as_v065(value: &serde_json::Value) -> usize {
                     .unwrap_or_else(|error| panic!("v0.6.5 refuses {frozen}: {error}"));
                 1
             });
-            own + map.values().map(read_frozen_definitions_as_v065).sum::<usize>()
+            own + map
+                .values()
+                .map(read_frozen_definitions_as_v065)
+                .sum::<usize>()
         }
         serde_json::Value::Array(items) => items.iter().map(read_frozen_definitions_as_v065).sum(),
         _ => 0,
@@ -4898,8 +4905,7 @@ fn a_custom_agents_effort_is_saved_beside_its_frozen_definition_and_kept_on_resu
     let mut config = config(SubagentConfig::default());
     config.subagents.inherited_tools = Some(vec!["read_file".into(), "subagent".into()]);
     let open = || {
-        TaskRegistry::new_persistent("custom-effort".into(), storage.path().to_path_buf())
-            .unwrap()
+        TaskRegistry::new_persistent("custom-effort".into(), storage.path().to_path_buf()).unwrap()
     };
     let run = |arguments: serde_json::Value| {
         let registry = open();
@@ -4932,7 +4938,11 @@ fn a_custom_agents_effort_is_saved_beside_its_frozen_definition_and_kept_on_resu
             path.display()
         );
     }
-    assert_eq!(continuation.1["reasoning_effort"], "low", "{}", continuation.1);
+    assert_eq!(
+        continuation.1["reasoning_effort"], "low",
+        "{}",
+        continuation.1
+    );
 
     let selector = continuation.1["continuation_id"]
         .as_str()
@@ -4971,7 +4981,10 @@ fn a_custom_agents_effort_is_saved_beside_its_frozen_definition_and_kept_on_resu
         );
         serde_json::to_value(digest).unwrap()
     };
-    assert_eq!(payload(&record["frozen_agent"]), record["compatibility_hash"]);
+    assert_eq!(
+        payload(&record["frozen_agent"]),
+        record["compatibility_hash"]
+    );
     let mut frozen = record["frozen_agent"].clone();
     frozen["definition"]["reasoning_effort"] = "low".into();
     record["compatibility_hash"] = payload(&frozen);
