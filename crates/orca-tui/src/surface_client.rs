@@ -1444,6 +1444,31 @@ pub(crate) enum CallNoLongerWaits {
 
 /// Why the parked call whose request is now `lifecycle` no longer waits for
 /// an answer.
+/// The interaction `interaction_id` of a parked call, if a fresh snapshot of
+/// `thread` has it answered, cancelled or expired: why it no longer waits,
+/// with the snapshot.
+fn answered_since_the_look(
+    thread: &RuntimeSurfaceThreadHandle,
+    interaction_id: &orca_runtime::surface::SurfaceInteractionId,
+) -> Option<(BackgroundApprovalAnswer, SurfaceProjectionState)> {
+    let snapshot = read_snapshot(thread).ok()?;
+    let interaction = snapshot
+        .interactions
+        .iter()
+        .find(|interaction| &interaction.interaction_id == interaction_id)?;
+    if matches!(
+        interaction.lifecycle,
+        orca_runtime::surface::SurfaceInteractionLifecycle::Requested
+    ) {
+        return None;
+    }
+    let why = why_the_call_no_longer_waits(&interaction.lifecycle);
+    Some((
+        BackgroundApprovalAnswer::NotUsed(why),
+        SurfaceProjectionState::from_surface_snapshot(&snapshot),
+    ))
+}
+
 fn why_the_call_no_longer_waits(
     lifecycle: &orca_runtime::surface::SurfaceInteractionLifecycle,
 ) -> CallNoLongerWaits {
@@ -1708,6 +1733,7 @@ pub(crate) fn resolve_background_approval(
         guard.bind_operation(operation_id.clone());
         guard.preserve_operation();
         if task.backgrounded {
+            before_the_task_comes_back(&task_id);
             match attachment.client.task_control(
                 SurfaceRequestId::new(),
                 TaskControlAction::Foreground {
@@ -1726,6 +1752,14 @@ pub(crate) fn resolve_background_approval(
                     ));
                 }
                 Ok(MutationReply::Uncommitted { mutation }) => {
+                    // Another answer landed after the look and moved the
+                    // turn on: this answer is not used, and the turn stays
+                    // where the other answer left it.
+                    if let Some(answered) =
+                        answered_since_the_look(thread, &interaction.interaction_id)
+                    {
+                        return Ok(answered);
+                    }
                     return Err(format!(
                         "background approval task foreground did not commit: {mutation:?}"
                     ));

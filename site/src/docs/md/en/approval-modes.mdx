@@ -310,8 +310,11 @@ does stopping the turn. A turn you bring back to the foreground before the
 model answers goes on as a turn in the foreground: its calls run or ask in the
 conversation.
 
-If another terminal answered the call first, your answer is not used and the
-turn stays where it is. Risso says which answer was kept, for example `This
+If another terminal answered the call first, your answer is not used. The
+turn stays where it is when the other answer arrived before yours brought the
+turn back to the foreground; when it arrived after that, while your answer was
+on its way, the turn is back in the foreground and goes on or ends there as
+the other answer says. Risso says which answer was kept, for example `This
 call was already denied; your answer was not used.`, or that the call's
 request was cancelled or expired. An "always allow" option you chose keeps its
 rule all the same, and the notice says so.

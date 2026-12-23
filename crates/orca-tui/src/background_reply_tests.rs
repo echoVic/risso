@@ -1309,3 +1309,45 @@ fn a_call_the_mode_failed_to_let_go_on_waits_for_the_person() {
     });
     tui.quit();
 }
+
+/// Another terminal denies a parked call just as the person allows it
+/// here, before the turn could come back to the foreground: the answer here
+/// is not used, the person is told so as when the other answer came first,
+/// and the turn stops.
+#[test]
+fn allowing_a_call_denied_elsewhere_as_its_turn_comes_back_says_the_answer_was_not_used() {
+    let (_home, _model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the call to park", parked);
+    let task_id = the_turn_id(&tui.state);
+    let thread = tui.control().runtime_thread().unwrap().typed_surface();
+    crate::surface_client::before_the_task_comes_back_for_test(&task_id, move || {
+        // Another terminal denies the call, as a TUI answers one.
+        let (other_terminal, _) = crossbeam_channel::unbounded();
+        crate::surface_client::resolve_background_approval(
+            &thread,
+            "call-1",
+            false,
+            None,
+            &crate::operation_controller::TuiSurfaceTaskControl::new(),
+            &other_terminal,
+        )
+        .expect("the other terminal answers");
+    });
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+    tui.until_event("what became of the answer", |event| {
+        matches!(event, TuiEvent::Notice(_) | TuiEvent::Error(_))
+    });
+    let said = notices(&tui.state);
+    assert!(
+        said.iter()
+            .any(|line| line == "This call was already denied; your answer was not used."),
+        "{said:?}"
+    );
+    assert!(!said.iter().any(|line| line.contains("commit")), "{said:?}");
+    tui.until("the turn to stop", |state| {
+        the_turn_is(state, TaskStatus::Cancelled)
+    });
+    tui.quit();
+}
