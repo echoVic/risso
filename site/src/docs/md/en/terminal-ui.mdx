@@ -459,13 +459,18 @@ its end. This `Esc` comes before the ones that clear a draft or take back a
 message, and the draft stays. During a turn, `Esc` first closes an open
 slash menu or `@` mention popup. When neither is open, `Esc` interrupts the
 turn and the prompt runs on. The text
-goes out as the server wrote it: an `@path` in it is not a mention, and Risso
-reads no file for it. A `$id` in it invokes no skill, nor does one in the
-arguments you gave, which come back inside the server's text. That holds when
-the text is back in the input, from the queue with `Alt+↑`, after a turn that
-failed or was stopped, or with `Esc` or `/rewind`: what you type before, after
-or inside it is yours, and the rest still invokes nothing. Text you recall
-with `↑` from your history is yours.
+goes out as the server wrote it, each line break as a newline: an `@path` in
+it is not a mention, and Risso reads no file for it. A `$id` in it invokes no
+skill, nor does one in the arguments you gave, which come back inside the
+server's text. That holds when the text is back in the input, from the queue
+with `Alt+↑`, after a turn that failed or was stopped, or with `Esc` or
+`/rewind`: what you type before, after or inside it is yours, and the rest
+still invokes nothing. What you paste or type over a selection of it is yours,
+all of it. Text that vim's undo (`u`) or redo (`Ctrl+R`), a yank (`Ctrl+Y`)
+or vim's `p` brings back is not typing: what of it was the prompt's text, or
+a piece of it, still invokes nothing, also when a vim register brings it into
+a later draft. Text you type again key by key, or paste, is yours. Text you
+recall with `↑` from your history is yours.
 When the server reports an error, or its answer is empty or more than one
 message can carry (over 1,048,576 characters of
 text, more than 600 images, or images over 5 MiB in all), the conversation
