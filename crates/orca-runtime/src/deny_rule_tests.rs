@@ -94,8 +94,16 @@ fn the_secret_never_reached_the_model(requests: &[serde_json::Value]) {
 #[test]
 fn a_deny_rule_refuses_a_read_however_its_path_is_written() {
     let (dir, _home, mut config) = a_workspace_with_a_secret(ApprovalMode::Suggest, Vec::new());
-    let absolute = dir.path().join("secret.txt").display().to_string();
-    let paths = ["secret.txt", "./secret.txt", absolute.as_str()];
+    // The workspace as the run knows it: on macOS the temporary directory is
+    // behind a link, and the read tools refuse a path that goes through it.
+    let workspace = dir.path().canonicalize().unwrap();
+    let absolute = workspace.join("secret.txt").display().to_string();
+    let mut paths = vec!["secret.txt", "./secret.txt", absolute.as_str()];
+    // Where the file system ignores case, so does the rule: the path the
+    // tool resolves has the case of the file's name.
+    if workspace.join("SECRET.TXT").exists() {
+        paths.push("SECRET.TXT");
+    }
     let mut replies = paths
         .iter()
         .enumerate()
@@ -116,7 +124,7 @@ fn a_deny_rule_refuses_a_read_however_its_path_is_written() {
     let provider = serve_scripted_provider(&mut config, replies);
     let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
 
-    for path in paths {
+    for path in &paths {
         assert_eq!(
             run(&config, &mut session),
             RunStatus::ApprovalRequired,
@@ -127,7 +135,7 @@ fn a_deny_rule_refuses_a_read_however_its_path_is_written() {
     let requests = provider.join().unwrap();
 
     the_secret_never_reached_the_model(&requests);
-    let last = &requests[4];
+    let last = requests.last().unwrap();
     for (index, path) in paths.iter().enumerate() {
         let result = result_of(last, &format!("read-{index}"));
         assert!(
