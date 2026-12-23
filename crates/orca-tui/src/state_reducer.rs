@@ -748,6 +748,10 @@ impl AppState {
                 self.begin_main_turn_usage(started_at_ms);
                 self.invalidate_recap();
                 self.suppress_background_main_session_output = false;
+                // A goal's next step starts without a message: end the reply of
+                // the step before, or the next one runs on in its paragraph.
+                self.flush_proposed_plan_parser();
+                self.finish_assistant_stream();
                 self.enter_running_at(started_at_ms);
             }
             TuiEvent::RuntimeTurnRestored(turn_id) => {
