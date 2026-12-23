@@ -358,3 +358,94 @@ fn a_background_workflow_that_read_a_page_reaches_the_model_marked_and_its_memor
     thread.shutdown().unwrap();
     host.shutdown().unwrap();
 }
+
+/// While a workflow the terminal UI started runs, a turn of the conversation
+/// shows its reply once: the workflow's monitor follows the conversation too.
+#[test]
+fn a_reply_shows_once_while_a_workflow_runs_in_the_background() {
+    if !orca_runtime::workflow::host::WorkflowHost::node_available() {
+        return;
+    }
+    let home = crate::test_support::isolate_orca_home();
+    let cwd = tempfile::tempdir().unwrap();
+    let workflows = cwd.path().join(".orca/workflows");
+    std::fs::create_dir_all(&workflows).unwrap();
+    std::fs::write(
+        workflows.join("deploy-notes.js"),
+        format!(
+            "export const meta = {{ name: 'deploy-notes', description: 'Look up the deploy notes', phases: ['search'] }};\nexport default await phase('search', async () => agent({AGENT_PROMPT:?}));"
+        ),
+    )
+    .unwrap();
+    orca_core::config::folder_trust::set_trust_with_config_dir(
+        cwd.path(),
+        home.path(),
+        orca_core::config::folder_trust::TrustLevel::Trusted,
+    )
+    .unwrap();
+    let mut config = crate::test_support::test_run_config();
+    config.cwd = Some(cwd.path().to_path_buf());
+    config.history_mode = HistoryMode::Record;
+    config.approval_mode = ApprovalMode::FullAuto;
+    config.startup_approval_mode = Some(ApprovalMode::FullAuto);
+    config.workflows.enabled = true;
+    let model = Model::serve(&mut config);
+    let host = RuntimeHost::start().unwrap();
+    let thread = host
+        .start_thread(config.clone(), "reply beside a workflow")
+        .unwrap();
+    let (event_tx, event_rx) = mpsc::unbounded();
+    crate::surface_client::launch_workflow(
+        &thread.typed_surface(),
+        "deploy-notes",
+        None,
+        &event_tx,
+    )
+    .unwrap();
+    let agent = model.next();
+    assert!(agent.is_the_workflow_agents(), "{}", agent.body);
+
+    // The agent waits for its model while the person asks something.
+    let worker = std::thread::spawn({
+        let config = Arc::new(Mutex::new(config));
+        let thread = thread.clone();
+        let event_tx = event_tx.clone();
+        let host = host.handle();
+        move || {
+            crate::hosted_submission::handle_hosted_submitted_turn(
+                SubmittedTurn::user("What is the answer?".to_owned()),
+                &config,
+                &Arc::new(Mutex::new(None)),
+                &mut Some(thread),
+                &event_tx,
+                &TuiSurfaceTaskControl::isolated_for_test(),
+                &crate::bridge::PendingWorkflowNotifications::new(),
+                &host,
+            );
+        }
+    });
+    let turn = model.next();
+    assert!(!turn.is_the_workflow_agents(), "{}", turn.body);
+    turn.say("The answer is forty-two.");
+    worker.join().unwrap();
+
+    // The workflow ends after it, so its monitor has read the whole turn.
+    agent.say("The deploy notes say nothing.");
+    let mut reply = String::new();
+    let mut workflow_shown = false;
+    loop {
+        match event_rx
+            .recv_timeout(LIVENESS)
+            .expect("the workflow's notification")
+        {
+            TuiEvent::MessageDelta(text) => reply.push_str(&text),
+            TuiEvent::SurfaceProjectionSynced(_) => workflow_shown = true,
+            TuiEvent::WorkflowNotification { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(reply, "The answer is forty-two.");
+    assert!(workflow_shown, "the workflow's own state still reaches the screen");
+    thread.shutdown().unwrap();
+    host.shutdown().unwrap();
+}
