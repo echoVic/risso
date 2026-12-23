@@ -168,6 +168,24 @@ fn esc_takes_back_nothing_of_a_turn_that_runs_in_the_background() {
         matches!(&refused, TuiEvent::Error(line) if line.contains(IN_THE_BACKGROUND)),
         "{refused:?}"
     );
+    // The screen says why, not that Risso failed and to report it.
+    let shown = tui
+        .state
+        .transcript
+        .messages
+        .iter()
+        .find_map(|message| match message {
+            ChatMessage::Diagnostic(shown) => Some(shown),
+            _ => None,
+        })
+        .expect("the refusal on screen");
+    assert_eq!(shown.code(), "rewind.turn_in_background");
+    assert_eq!(shown.title(), "Nothing was taken back");
+    assert_eq!(
+        shown.detail(),
+        "a turn it would take back still runs in the background. Wait for it to end, or stop it."
+    );
+    assert_eq!(shown.action(), None);
     assert!(
         rows(&tui.state).contains(&"user: second message".to_string()),
         "{:?}",

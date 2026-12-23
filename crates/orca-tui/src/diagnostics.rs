@@ -110,6 +110,19 @@ impl TuiDiagnostic {
                 Some(LOST_CONNECTION_ACTION),
             );
         }
+        // Esc on a turn that still runs in the background. The line says what
+        // to do; nothing failed, so nothing is to be retried or reported.
+        if let Some(cause) = message.strip_prefix("rewind failed: ")
+            && cause.contains("still runs in the background")
+        {
+            return Self::new(
+                DiagnosticLevel::Warning,
+                "rewind.turn_in_background",
+                "Nothing was taken back",
+                cause,
+                None,
+            );
+        }
         if let Some(cause) = message.strip_prefix(WORKFLOW_NOT_STARTED_PREFIX) {
             return Self::new(
                 DiagnosticLevel::Error,
