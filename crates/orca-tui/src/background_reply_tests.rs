@@ -923,3 +923,28 @@ fn a_call_the_mode_lets_go_on_says_so_once() {
     );
     tui.quit();
 }
+
+/// A person allows a parked call: the turn comes back to the conversation
+/// and runs there, after the answer and before any line could follow it,
+/// and its rows show what happens. No line says it continues in the
+/// background.
+#[test]
+fn allowing_a_parked_call_says_nothing_about_the_background() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+    model.next().say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.show_for(std::time::Duration::from_millis(300), |_| {});
+    let said = notices(&tui.state);
+    assert!(
+        !said
+            .iter()
+            .any(|line| line.contains("continues in the background")),
+        "{said:?}"
+    );
+    tui.quit();
+}

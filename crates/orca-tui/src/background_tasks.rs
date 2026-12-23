@@ -202,14 +202,12 @@ fn submit_background_approval_response_for_tui(
         Ok((crate::surface_client::BackgroundApprovalAnswer::Answered(task_id), projection)) => {
             let label = task_notice_label(&projection.workflow_tasks, &task_id);
             let _ = projection_tx.send(TuiEvent::SurfaceProjectionSynced(Box::new(projection)));
-            // The line that the mode lets the call go on said it all.
-            if !by_the_mode {
-                let notice = if approved {
-                    format!("Approved; {label} continues in the background.")
-                } else {
-                    format!("Denied; {label} stops.")
-                };
-                let _ = event_tx.send(TuiEvent::Notice(notice));
+            // Only a person's deny is said. An allowed call's turn has come
+            // back to the conversation and run there by now, and its rows
+            // show what happens; the line that the mode lets a call go on
+            // said it all.
+            if !approved && !by_the_mode {
+                let _ = event_tx.send(TuiEvent::Notice(format!("Denied; {label} stops.")));
             }
             true
         }
