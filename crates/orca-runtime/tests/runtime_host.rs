@@ -3508,7 +3508,16 @@ mod scheduled_runs {
     fn task(store: &ScheduleStore) -> (Task, Arc<AtomicI64>) {
         let now = Arc::new(AtomicI64::new(START));
         let clock = now.clone();
-        store.set_clock(Arc::new(move || clock.load(Ordering::Acquire)));
+        let (read, reads) = mpsc::channel();
+        store.set_clock(Arc::new(move || {
+            let _ = read.send(());
+            clock.load(Ordering::Acquire)
+        }));
+        // The step from the real time to `START` looks to the owner like a
+        // machine that slept: a run that is live as the owner sees it is
+        // stopped and made up for by another. No run is live before this
+        // returns, so the owner sees the step here.
+        reads.recv_timeout(LIVENESS).expect("schedule pass");
         let draft = TaskDraft {
             name: "Daily commit summary".into(),
             rule: Rule::Every {

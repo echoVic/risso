@@ -1861,6 +1861,10 @@ fn return_from_marker_held_agent(scenario: ReturnScenario) {
             );
             std::thread::sleep(Duration::from_millis(25));
         }
+        // The session file has the text a moment before main's snapshot does.
+        // A return in between reads a snapshot without it, and the text then
+        // streams in as half a line, which is not shown until it is whole.
+        std::thread::sleep(Duration::from_secs(1));
     }
     if interrupt {
         assert_screen_has_text(
