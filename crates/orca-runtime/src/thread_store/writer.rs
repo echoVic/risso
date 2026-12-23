@@ -1285,6 +1285,9 @@ pub(crate) struct PersonMessage {
     /// Its saved id, when it has one: a compaction keeps its messages
     /// without them.
     pub(crate) message_id: Option<String>,
+    /// For a compaction's copy, the id the message it copies was saved
+    /// with, when it has one.
+    pub(crate) copy_of: Option<String>,
     /// Its position in the conversation as it stands.
     pub(crate) position: usize,
 }
@@ -1309,6 +1312,7 @@ pub(crate) fn read_last_message_sent_by_person(
                 .sent_by_person(&written_by_risso)
                 .then(|| PersonMessage {
                     message_id: anchor.clone(),
+                    copy_of: list.copy_of[position].clone(),
                     position,
                 })
         }))

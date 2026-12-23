@@ -1733,6 +1733,40 @@ fn esc_after_compact_takes_back_the_message_in_the_compacted_conversation() {
     assert_eq!(loaded_texts(&fixture), Vec::<String>::new());
 }
 
+/// After `/compact`, the person's last message is a copy the compaction
+/// kept, without an id. Esc is refused for a turn that runs in the
+/// background only when that turn saved a message at or after the message
+/// the copy is of, as without the compaction.
+#[test]
+fn esc_after_compact_is_refused_only_for_a_background_turn_it_would_cut() {
+    use crate::rewind_background::{RewindTarget, cuts_saved};
+    use std::collections::HashSet;
+
+    let (fixture, mut session, config) = compactable_session();
+    compact(&mut session, &config);
+    let saved = crate::saved_view::read_saved_messages(&fixture.transcript).expect("saved");
+    let turn_of = |prompt: &str| {
+        saved
+            .iter()
+            .find(|saved| {
+                matches!(&saved.message, Message::User { content, .. } if content.starts_with(prompt))
+            })
+            .and_then(|saved| saved.turn_id.clone())
+            .expect("a turn")
+    };
+    let cuts = |prompt: &str| {
+        cuts_saved(
+            &fixture.transcript,
+            &[HashSet::from([turn_of(prompt)])],
+            RewindTarget::LastSentByPerson,
+            RewindMode::Conversation,
+        )
+        .expect("the saved conversation")
+    };
+    assert!(!cuts("prompt 1 "), "a turn wholly before the message");
+    assert!(cuts("prompt 8 "), "the turn of the message");
+}
+
 /// `/compact` keeps the last message without its id; `/rewind` lists it
 /// once, by the id it was saved with, as the message its numbers count.
 /// After Esc takes it back, `/rewind` no longer lists it and history search

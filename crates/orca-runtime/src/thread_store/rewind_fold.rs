@@ -163,7 +163,7 @@ pub(super) struct FoldedConversation<T = Message> {
     pub(super) anchors: Vec<Option<String>>,
     /// For a compaction's copy of a message, the id that message was saved
     /// with, which `/rewind` lists the copy by.
-    copy_of: Vec<Option<String>>,
+    pub(super) copy_of: Vec<Option<String>>,
     /// Whether a later compaction kept a copy of each message: `/rewind`
     /// lists the copy instead.
     copied: Vec<bool>,

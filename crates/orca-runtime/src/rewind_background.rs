@@ -87,7 +87,7 @@ fn background_turns(snapshot: &surface::SurfaceSnapshot) -> Vec<HashSet<TurnId>>
         .collect()
 }
 
-fn cuts_saved(
+pub(crate) fn cuts_saved(
     path: &Path,
     turns: &[HashSet<TurnId>],
     target: RewindTarget<'_>,
@@ -100,10 +100,12 @@ fn cuts_saved(
                 path,
                 crate::runtime_host::written_by_risso,
             )? {
-                Some(last) => match last.message_id {
+                // A compaction's copy is placed by the message it copies.
+                Some(last) => match last.message_id.or(last.copy_of) {
                     Some(id) => id,
-                    // Saved without an id, by an earlier version: before
-                    // every turn of this run, so Esc would cut before them.
+                    // Saved without an id, by an earlier version, or a copy
+                    // of such a message: before every turn of this run, so
+                    // Esc would cut before them.
                     None => return Ok(true),
                 },
                 None => return Ok(false),
