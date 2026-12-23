@@ -831,6 +831,9 @@ pub(crate) struct PositionedHistoryRow<'a> {
     pub(crate) message: crate::transcript_state::ChatMessage,
     pub(crate) position: Option<u64>,
     pub(crate) system_text: Option<&'a str>,
+    /// The turn of the item the row shows; none for a system message or an
+    /// agent's line.
+    pub(crate) turn_id: Option<&'a orca_runtime::surface::SurfaceTurnId>,
 }
 
 pub(crate) fn positioned_history_from_surface_snapshot(
@@ -838,35 +841,8 @@ pub(crate) fn positioned_history_from_surface_snapshot(
 ) -> Vec<PositionedHistoryRow<'_>> {
     let mut rows = Vec::new();
     let mut start = 0;
-    let project_items = |items| {
-        history_rows_from_surface_items(items, &snapshot.tools)
-            .into_iter()
-            .map(|(item, message)| {
-                let id = match item {
-                    SurfaceItem::UserMessage { id, .. }
-                    | SurfaceItem::SystemMessage { id, .. }
-                    | SurfaceItem::AssistantMessage { id, .. }
-                    | SurfaceItem::AssistantReasoning { id, .. }
-                    | SurfaceItem::AssistantPlan { id, .. }
-                    | SurfaceItem::ToolResultMessage { id, .. } => id,
-                };
-                let position = snapshot
-                    .transcript_positions
-                    .get(&format!("item:{}", id.as_str()))
-                    .map(|position| position.get());
-                let system_text = match item {
-                    SurfaceItem::SystemMessage { content, .. } => Some(content.as_str()),
-                    _ => None,
-                };
-                PositionedHistoryRow {
-                    message,
-                    position,
-                    system_text,
-                }
-            })
-    };
     for (boundary, position, text) in crate::subagent_lines::positioned_lines(snapshot) {
-        rows.extend(project_items(&snapshot.items[start..boundary]));
+        rows.extend(positioned_rows(snapshot, &snapshot.items[start..boundary]));
         rows.push(PositionedHistoryRow {
             message: crate::transcript_state::ChatMessage::System {
                 text,
@@ -874,11 +850,62 @@ pub(crate) fn positioned_history_from_surface_snapshot(
             },
             position: position.map(|position| position.get()),
             system_text: None,
+            turn_id: None,
         });
         start = boundary;
     }
-    rows.extend(project_items(&snapshot.items[start..]));
+    rows.extend(positioned_rows(snapshot, &snapshot.items[start..]));
     rows
+}
+
+/// The rows of the snapshot's items alone, without the agents' lines, as a
+/// side conversation shows them.
+pub(crate) fn positioned_history_from_surface_items(
+    snapshot: &orca_runtime::surface::SurfaceSnapshot,
+) -> Vec<PositionedHistoryRow<'_>> {
+    positioned_rows(snapshot, &snapshot.items).collect()
+}
+
+fn positioned_rows<'a>(
+    snapshot: &'a orca_runtime::surface::SurfaceSnapshot,
+    items: &'a [SurfaceItem],
+) -> impl Iterator<Item = PositionedHistoryRow<'a>> {
+    history_rows_from_surface_items(items, &snapshot.tools)
+        .into_iter()
+        .map(|(item, message)| {
+            let (SurfaceItem::SystemMessage { id, .. }
+            | SurfaceItem::UserMessage { id, .. }
+            | SurfaceItem::AssistantMessage { id, .. }
+            | SurfaceItem::AssistantReasoning { id, .. }
+            | SurfaceItem::AssistantPlan { id, .. }
+            | SurfaceItem::ToolResultMessage { id, .. }) = item;
+            let position = snapshot
+                .transcript_positions
+                .get(&format!("item:{}", id.as_str()))
+                .map(|position| position.get());
+            let system_text = match item {
+                SurfaceItem::SystemMessage { content, .. } => Some(content.as_str()),
+                _ => None,
+            };
+            PositionedHistoryRow {
+                message,
+                position,
+                system_text,
+                turn_id: item_turn_id(item),
+            }
+        })
+}
+
+/// The turn that showed `item`, for the items a turn shows.
+pub(crate) fn item_turn_id(item: &SurfaceItem) -> Option<&orca_runtime::surface::SurfaceTurnId> {
+    match item {
+        SurfaceItem::SystemMessage { .. } => None,
+        SurfaceItem::UserMessage { turn_id, .. }
+        | SurfaceItem::AssistantMessage { turn_id, .. }
+        | SurfaceItem::AssistantReasoning { turn_id, .. }
+        | SurfaceItem::AssistantPlan { turn_id, .. }
+        | SurfaceItem::ToolResultMessage { turn_id, .. } => Some(turn_id),
+    }
 }
 
 #[cfg(test)]

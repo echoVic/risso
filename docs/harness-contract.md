@@ -424,9 +424,18 @@ rewind appends a `session.rewind` record that the transcript loader folds in:
 
 In a running conversation, the runtime then removes the items of the removed
 turns from the conversation's surface, so the terminal UI, a switch back to the
-conversation and a resume show the kept conversation. After `risso rewind`,
-which runs outside the conversation, this happens the next time the
-conversation is opened.
+conversation and a resume show the kept conversation. The view shows first the
+saved messages no surface item stands for, such as the turns a fork took over,
+found by the turn each message was saved in. A removal that cannot be saved
+after its tries ends the operation failed; the next turn goes on, and the items
+go at the next rewind or the next open. After `risso rewind`, which runs
+outside the conversation, the removal happens the next time the conversation
+is opened.
+
+In a running conversation, a conversation rewind, a summary and `Esc` change
+nothing while a turn they would change runs or waits in the background, and
+fail with `a turn it would take back still runs in the background. Wait for it
+to end, or stop it.` A rewind of files only is not held back.
 
 Rewind never changes recorded token usage or budget history, and it keeps the
 same session id. A file restore is refused when the workspace moved: the

@@ -1688,10 +1688,21 @@ impl AppState {
         self.image_hit_areas = Vec::new();
     }
 
+    /// Shows `messages` in place of the rows, for a conversation taken up
+    /// anew: what waited for the rows before, the queue's copy and the
+    /// deliveries held back, goes too. The queue's copy comes again from the
+    /// runtime once the conversation is bound.
     pub(crate) fn replace_messages(&mut self, messages: impl IntoIterator<Item = ChatMessage>) {
-        self.reset_assistant_stream();
         self.transcript.pending_deliveries.clear();
         self.reset_queued_user_messages();
+        self.replace_rows(messages);
+    }
+
+    /// Shows `messages` in place of the rows of the same conversation, read
+    /// again. What is not a row stays: the queue's copy and the deliveries
+    /// held back until the reply ends.
+    pub(crate) fn replace_rows(&mut self, messages: impl IntoIterator<Item = ChatMessage>) {
+        self.reset_assistant_stream();
         // Local welcome notices are absent from authoritative history snapshots.
         self.transcript
             .messages

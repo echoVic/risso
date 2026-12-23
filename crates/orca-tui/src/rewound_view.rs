@@ -2,14 +2,19 @@
 //! items of the turns the rewind cut from the surface; the view is then read
 //! from the surface again, the way a switch back to the conversation reads
 //! it, so the live view, a switch back and a conversation reopened later
-//! show the same rows. No view counts messages.
+//! show the same rows. No view matches a row to a saved message by counting:
+//! what the saved conversation adds to the rows, the images sent with a
+//! prompt and the note of a finished workflow, comes from the messages saved
+//! in the row's own turn. (Only a delivery saved before deliveries carried a
+//! surface position is still placed by counting the rows before it.)
 //!
 //! The live view had rows that are not read back from the surface: notices,
 //! errors, goal notices, the prompt of a message given while a turn ran and
 //! the plan updates shown as they came. They go, as a switch back loses
 //! them. What the person opened or the rows hold only live, a tool's output
 //! or diff, whether a row was expanded and an image's pixels, is carried
-//! over to the same row of a kept turn.
+//! over to the same row of a kept turn. What is not a row stays as it was:
+//! the queue, which a rewind leaves alone in the runtime too.
 
 use std::collections::HashMap;
 
@@ -37,9 +42,45 @@ pub(crate) fn cuts_conversation(outcome: &RewindOutcome) -> bool {
 }
 
 impl AppState {
-    /// Shows a conversation read again from the surface: after a switch back
-    /// to it, or after a rewind cut it.
+    /// Shows a conversation read again from the surface after a switch back
+    /// to it. The queue's copy goes: the runtime sends it again when the
+    /// conversation is bound.
     pub(crate) fn show_reprojected_conversation(
+        &mut self,
+        agent_lines: AnnouncedAgentLines,
+        messages: Vec<ChatMessage>,
+        plan: Option<(Option<String>, Vec<PlanItem>)>,
+    ) {
+        self.transcript.pending_deliveries.clear();
+        self.reset_queued_user_messages();
+        self.show_conversation_rows(agent_lines, messages, plan);
+    }
+
+    /// Shows the conversation a rewind or Esc kept, read again from the
+    /// surface after the runtime removed the turns it cut. The notices of
+    /// messages that came back to the composer go with the rows they
+    /// followed. The queue is the runtime's and a rewind changes nothing in
+    /// it, so its copy here stays as it is; deliveries held back until a
+    /// reply ended are shown now, since the rows are read again.
+    pub(crate) fn show_rewound_conversation(
+        &mut self,
+        agent_lines: AnnouncedAgentLines,
+        mut messages: Vec<ChatMessage>,
+        plan: Option<(Option<String>, Vec<PlanItem>)>,
+    ) {
+        self.returned_queue_notices.clear();
+        carry_over_live_details(&self.transcript.messages, &mut messages);
+        let held = std::mem::take(&mut self.transcript.pending_deliveries);
+        self.show_conversation_rows(agent_lines, messages, plan);
+        for delivery in held {
+            if !self.delivery_already_visible(&delivery.id) {
+                self.push_message(ChatMessage::Delivery(delivery));
+            }
+        }
+        self.transcript.finalized_count = self.transcript.messages.len();
+    }
+
+    fn show_conversation_rows(
         &mut self,
         agent_lines: AnnouncedAgentLines,
         messages: Vec<ChatMessage>,
@@ -48,7 +89,7 @@ impl AppState {
         self.transcript.awaiting_conversation = false;
         self.announced_subagent_batches = agent_lines.batches;
         self.announced_subagent_terminals = agent_lines.terminals;
-        self.replace_messages(messages);
+        self.replace_rows(messages);
         for text in self.returned_queue_notices.clone() {
             self.push_message(ChatMessage::System {
                 text,
@@ -58,21 +99,6 @@ impl AppState {
         self.settle_restored_command_rows();
         self.restore_plan(plan);
         self.transcript.finalized_count = self.transcript.messages.len();
-    }
-
-    /// Shows the conversation a rewind or Esc kept, read again from the
-    /// surface after the runtime removed the turns it cut. The notices of
-    /// messages that came back to the composer go with the rows they
-    /// followed.
-    pub(crate) fn show_rewound_conversation(
-        &mut self,
-        agent_lines: AnnouncedAgentLines,
-        mut messages: Vec<ChatMessage>,
-        plan: Option<(Option<String>, Vec<PlanItem>)>,
-    ) {
-        self.returned_queue_notices.clear();
-        carry_over_live_details(&self.transcript.messages, &mut messages);
-        self.show_reprojected_conversation(agent_lines, messages, plan);
     }
 }
 

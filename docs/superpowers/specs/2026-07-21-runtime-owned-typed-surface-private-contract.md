@@ -5854,7 +5854,13 @@ turn id saved with each user message; a turn no saved message names keeps
 its items. Opening a recorded conversation runs the same removal for rewinds
 saved without it (an older version, or a stop between the record and the
 operation); a conversation with nothing to remove commits nothing. A
-summarize record removes no item.
+summarize record removes no item. It is requested and admitted in one batch,
+and each of its batches gets the bounded tries of other actor commits. If its
+generation does not start it stops `NotStarted { StartCommitFailure }`, and if
+a removal does not commit it stops `ExecutionFailed`; either way it commits a
+`Failed` Terminal, and the items left go at the next removal (the next open at
+the latest). A stop or Terminal that does not commit is retried by the
+thread's actor as an admission repair, so no later operation waits behind it.
 
 ## Thread Command Contract Matrix
 

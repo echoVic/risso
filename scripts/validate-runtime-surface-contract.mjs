@@ -1292,6 +1292,10 @@ const RETIRABLE_DIRECT_TUI_MUTATION_SITE_MAX_COUNTS = new Map([]);
 const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ["crates/orca-tui/src/rewound_view.rs:show_rewound_conversation:self.returned_queue_notices.clear", 1],
   ["crates/orca-tui/src/rewound_view.rs:carry_over_live_details:tools.insert", 1],
+  [
+    "crates/orca-tui/src/rewound_view.rs:show_reprojected_conversation:self.transcript.pending_deliveries.clear",
+    1,
+  ],
   ["crates/orca-tui/src/console/actions.rs:set_threads_query:threads.search_collapsed.clear", 1],
   ["crates/orca-tui/src/console/actions.rs:open_threads_result:console.threads.query.clear", 1],
   ["crates/orca-tui/src/console/actions.rs:open_threads_result:console.threads.expanded.insert", 1],
@@ -1578,6 +1582,7 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ["crates/orca-tui/src/ui.rs:render_table_as_records:lines.insert", 1],
   ["crates/orca-tui/src/ui.rs:render_textarea_visual_line:attached_zero_width.clear", 1],
   ["crates/orca-tui/src/hosted_session.rs:place_deliveries:seen.insert", 1],
+  ["crates/orca-tui/src/hosted_session.rs:from_messages:saved.workflow_notes.insert", 1],
   ["crates/orca-tui/src/hosted_session.rs:convert_transcript:seen.insert", 1],
   ["crates/orca-tui/src/types.rs:replace_messages:self.transcript.pending_deliveries.clear", 1],
   ["crates/orca-tui/src/types.rs:clear_messages:self.transcript.pending_deliveries.clear", 1],

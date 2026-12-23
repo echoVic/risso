@@ -511,16 +511,15 @@ fn a_workflow_note_inside_an_earlier_reply_keeps_that_reply() {
             .take(20)
             .collect();
         harness.rewinds(&preview, RewindMode::Conversation);
-        let kept = harness.live();
+        let workflow_turn = all
+            .iter()
+            .find(|row| row.starts_with("notice: Workflow"))
+            .unwrap_or_else(|| panic!("the workflow's turn shows: {all:?}"));
+        let expected = before(&all, workflow_turn);
         assert!(
-            first_reply.iter().all(|row| kept.contains(row)),
-            "the first reply stays whole: {kept:?} {first_reply:?}"
+            first_reply.iter().all(|row| expected.contains(row)),
+            "the first reply stays whole: {expected:?} {first_reply:?}"
         );
-        assert!(
-            !kept.iter().any(|row| row.starts_with("notice: Workflow")),
-            "{kept:?}"
-        );
-        let expected = kept.clone();
         assert_three_views(harness, home, &expected);
     });
 }
@@ -557,22 +556,28 @@ fn a_rewind_to_a_steer_keeps_what_its_turn_showed_before_it() {
 
         harness.rewinds("steer words", RewindMode::Conversation);
 
-        let kept = harness.switched_back();
-        assert!(
-            kept.contains(&format!("user: {prompt}")),
-            "the steered turn's prompt stays: {kept:?}"
+        // A switch back does not show the steer itself. What the turn showed
+        // before the model read it stays: its prompt and the reply that was
+        // streaming when the steer came.
+        let reply = all
+            .iter()
+            .position(|row| row.starts_with("assistant: Mock release-marker stream started"))
+            .unwrap_or_else(|| panic!("the reply the steer came during: {all:?}"));
+        let expected = all[..=reply].to_vec();
+        assert_eq!(
+            expected[expected.len() - 2..],
+            [
+                format!("user: {prompt}"),
+                "assistant: Mock release-marker stream started.Mock release-marker stream completed."
+                    .to_string()
+            ],
+            "{all:?}"
         );
         assert!(
-            kept.iter()
-                .any(|row| row.starts_with("assistant:") && row.contains("started")),
-            "what the turn showed before the steer stays: {kept:?}"
+            all.len() > expected.len() + 2,
+            "the steer's reply and the third turn go: {all:?}"
         );
-        assert!(
-            !kept.iter().any(|row| row.contains("third prompt")),
-            "{kept:?}"
-        );
-        assert!(kept.len() < all.len(), "{all:?} {kept:?}");
-        assert_three_views(harness, home, &kept);
+        assert_three_views(harness, home, &expected);
     });
 }
 
@@ -617,14 +622,14 @@ fn opening_a_conversation_rewound_without_the_removal_cuts_it() {
             let (mut kept, after) = split_after_rewind(&path);
             let is_commit = |line: &String| line.starts_with("{\"type\":\"runtime.surface_commit.");
             let commits: Vec<_> = after.iter().filter(|line| is_commit(line)).collect();
-            // The removal's operation: requested, admitted, started, the
+            // The removal's operation: requested and admitted, started, the
             // removal itself, stopped and finalizing, and its terminal; each
             // batch is prepared, then committed.
-            assert_eq!(commits.len(), 12, "{after:?}");
+            assert_eq!(commits.len(), 10, "{after:?}");
             if stop_inside_the_removal {
-                // The operation was requested and started, then the process
+                // The operation was admitted and started, then the process
                 // stopped before any item went.
-                kept.extend(commits[..6].iter().map(|line| (*line).clone()));
+                kept.extend(commits[..4].iter().map(|line| (*line).clone()));
             }
             kept.extend(after.iter().filter(|line| !is_commit(line)).cloned());
             write_lines(&path, &kept);
