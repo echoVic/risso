@@ -2600,7 +2600,11 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let (service, _, mut inbox) = service_with_end_sink(temp.path());
         let overlay = TurnPermissionOverlay::default();
-        let command = "while [ ! -f go ]; do sleep 0.01; done; exit 3";
+        let command = host_shell_command(
+            "while [ ! -f go ]; do sleep 0.01; done; exit 3",
+            "while (!(Test-Path go)) { Start-Sleep -Milliseconds 10 }; exit 3",
+            "for /l %i in (1,1,10000000) do @if exist go exit 3",
+        );
         let started = start(
             &service,
             request(command, temp.path(), &overlay, ShellTerminalMode::pipe()),
