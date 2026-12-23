@@ -433,7 +433,9 @@ deny or `prompt` rule also matches the file the write reaches, relative to the
 workspace: with `.` and `..` taken out and links followed, also for a file or a
 folder that does not exist yet. So `./secret.txt`, an absolute path into the
 workspace and a link to `secret.txt` all match `secret*`, in every mode, and a
-`prompt` rule asks in `full-auto` too. An allow rule still has to match the
+`prompt` rule asks in `full-auto` too. A link that leads out of the workspace is
+matched by the way there from the workspace, such as `../keys/id_rsa`, so
+`**/id_rsa` covers it. An allow rule still has to match the
 path as the call wrote it, so these names never let a write run that would
 otherwise ask.
 
@@ -443,12 +445,13 @@ written as an absolute path, such as `/home/me/project/secret.txt` or
 covers a call that names the file relative to the workspace as well. A rule
 that is not an absolute path is about what the workspace holds: it does not
 match for the name of a folder the workspace itself is in, except for a write
-whose call gives an absolute path, which is matched as written too.
+or a `read_document` call that gives an absolute path, which is matched as
+written too.
 
-A rule for `glob` or `list_files` matches the folder the listing begins in:
-its `path`, joined to the part of the `pattern` before the folder its first
-wildcard is in, so `{"pattern": "vault/*.txt"}` begins in `vault`. A
-rule for what a folder holds, such as `vault/**`, covers a listing of that
+A rule for `glob` or `list_files` matches the folder the listing begins in. For
+`list_files` that is its `path`. For `glob` it is its `path`, joined to the part
+of the `pattern` before the folder its first wildcard is in, so
+`{"pattern": "vault/*.txt"}` begins in `vault`. A rule for what a folder holds, such as `vault/**`, covers a listing of that
 folder and of any folder in it; `vault/*` covers a listing of `vault` itself.
 A listing that begins in a folder above, such as `{"pattern": "**/*.txt"}`, is
 matched against that folder only, and returns names in `vault` too.

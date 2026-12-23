@@ -210,11 +210,11 @@ decision = "deny"
 
 deny 规则对它写明的每个调用都成立，读取也不例外：被 deny 规则覆盖的 `read_file` 或只读 MCP 调用不会执行，无论模型是单独调用、在一批读取里调用、由 `run_script` 脚本调用、在子代理或工作流代理里调用、在 `risso exec` 下调用，还是在从后台继续的轮次里调用。Risso 拒绝它的方式和拒绝被规则拒绝的 `bash` 调用一样：模型会读到匹配的是哪条规则，这一轮随即结束。在终端界面里，这一轮的最后一行会说明是 deny 规则还是 plan 模式拒绝了调用，以及你可以怎么做。被 deny 规则写明的 `request_permissions` 调用也是如此，在本来会直接批准它的 `full-auto` 下也一样。`prompt` 规则不会让读取询问你，也没有哪个模式会在读取前询问。`read_file`、`read_document`、`list_files` 或 `glob` 的规则匹配的是工具实际读取的路径（相对于工作区），两者不同时也匹配调用里写的路径，和写入的文件一样：`./secret.txt` 和指向工作区内的绝对路径都会匹配 `secret*`。`schedule` 和 `memory_write` 自己检查 deny 规则，匹配的是定期任务或记忆的名称：模型会读到匹配的是哪条规则，什么都不保存，这一轮继续进行。
 
-`write_file` 或 `edit` 的规则匹配调用里写的路径。deny 或 `prompt` 规则还会匹配这次写入实际到达的文件（相对于工作区）：去掉 `.` 和 `..`，跟随链接，文件或文件夹尚不存在时也是如此。因此 `./secret.txt`、指向工作区内的绝对路径和指向 `secret.txt` 的链接都会匹配 `secret*`，任何模式下都是如此，`prompt` 规则在 `full-auto` 下也会询问。allow 规则仍须匹配调用里写的路径，所以这些名称不会让原本需要询问的写入直接执行。
+`write_file` 或 `edit` 的规则匹配调用里写的路径。deny 或 `prompt` 规则还会匹配这次写入实际到达的文件（相对于工作区）：去掉 `.` 和 `..`，跟随链接，文件或文件夹尚不存在时也是如此。因此 `./secret.txt`、指向工作区内的绝对路径和指向 `secret.txt` 的链接都会匹配 `secret*`，任何模式下都是如此，`prompt` 规则在 `full-auto` 下也会询问。通向工作区外的链接按从工作区出发的路径匹配，比如 `../keys/id_rsa`，所以 `**/id_rsa` 能覆盖它。allow 规则仍须匹配调用里写的路径，所以这些名称不会让原本需要询问的写入直接执行。
 
-这些文件工具以及 `apply_patch` 的 deny 或 `prompt` 规则如果写成绝对路径，比如 `/home/me/project/secret.txt` 或 `/home/me/project/vault/**`，会匹配工具解析出的绝对路径，所以调用里用相对于工作区的路径指定这个文件时也同样适用。不是绝对路径的规则只针对工作区里的内容：工作区自己所在的上层文件夹叫什么名字，都不会让它匹配；只有写入调用自己写的是绝对路径时例外，因为写入也按调用里写的路径匹配。
+这些文件工具以及 `apply_patch` 的 deny 或 `prompt` 规则如果写成绝对路径，比如 `/home/me/project/secret.txt` 或 `/home/me/project/vault/**`，会匹配工具解析出的绝对路径，所以调用里用相对于工作区的路径指定这个文件时也同样适用。不是绝对路径的规则只针对工作区里的内容：工作区自己所在的上层文件夹叫什么名字，都不会让它匹配；只有写入或 `read_document` 调用自己写的是绝对路径时例外，因为它们也按调用里写的路径匹配。
 
-`glob` 或 `list_files` 的规则匹配列出时开始的文件夹：它的 `path`，再接上 `pattern` 中第一个通配符所在文件夹之前的部分，所以 `{"pattern": "vault/*.txt"}` 从 `vault` 开始。对文件夹内容的规则，比如 `vault/**`，覆盖对这个文件夹及其中任何文件夹的列出；`vault/*` 覆盖对 `vault` 本身的列出。从更上层文件夹开始的列出，比如 `{"pattern": "**/*.txt"}`，只按那个文件夹匹配，也会返回 `vault` 里的文件名。
+`glob` 或 `list_files` 的规则匹配列出时开始的文件夹。对 `list_files`，就是它的 `path`；对 `glob`，是它的 `path` 再接上 `pattern` 中第一个通配符所在文件夹之前的部分，所以 `{"pattern": "vault/*.txt"}` 从 `vault` 开始。对文件夹内容的规则，比如 `vault/**`，覆盖对这个文件夹及其中任何文件夹的列出；`vault/*` 覆盖对 `vault` 本身的列出。从更上层文件夹开始的列出，比如 `{"pattern": "**/*.txt"}`，只按那个文件夹匹配，也会返回 `vault` 里的文件名。
 
 deny 或 `prompt` 规则对同一个工具的每个名字都成立：`list_files` 是 `glob` 的另一个名字，所以为其中任何一个写的规则同时覆盖两者；写成 `workflow`、`workflow_draft` 或 `workflow_draft_action` 的规则覆盖 `Workflow`、`WorkflowDraft` 或 `WorkflowDraftAction`。allow 规则只匹配它写出的名字。
 

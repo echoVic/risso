@@ -308,17 +308,20 @@ impl CompiledGlob {
             // Windows command names and filesystem paths are case-insensitive.
             // Fold ASCII here because permission patterns are command-line
             // syntax, while preserving byte-level glob semantics elsewhere.
-            let pattern = self
-                .pattern
-                .iter()
-                .map(u8::to_ascii_lowercase)
-                .collect::<Vec<_>>();
-            let value = value
-                .as_bytes()
-                .iter()
-                .map(u8::to_ascii_lowercase)
-                .collect::<Vec<_>>();
-            return glob_matches(&pattern, &value, self.target);
+            // In a path `\` is between two folders, as `/` is.
+            let folded = |text: &[u8]| {
+                text.iter()
+                    .map(|byte| match byte {
+                        b'\\' if self.target == GlobTarget::Path => b'/',
+                        byte => byte.to_ascii_lowercase(),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            return glob_matches(
+                &folded(&self.pattern),
+                &folded(value.as_bytes()),
+                self.target,
+            );
         }
         #[cfg(not(windows))]
         {
@@ -852,6 +855,36 @@ mod tests {
             compiled.matching_decision("bash", Some("Cargo test")),
             Some(Decision::Allow)
         );
+    }
+
+    /// On Windows `\` is between two folders as `/` is, in a rule for a path
+    /// and in the path a call gives; `*` crosses neither. In a command line
+    /// it is a character like any other.
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_rules_read_a_backslash_as_a_slash() {
+        let compiled = CompiledPermissionRules::from_rules(PermissionRules {
+            rules: vec![
+                PermissionRule::new("write_file", r"src\**", Decision::Allow),
+                PermissionRule::new("edit", "src/*", Decision::Allow),
+                PermissionRule::new("bash", r"type src\*", Decision::Allow),
+            ],
+        });
+
+        for (tool, target, decision) in [
+            ("write_file", "src/a.rs", Some(Decision::Allow)),
+            ("write_file", r"src\deep\a.rs", Some(Decision::Allow)),
+            ("edit", r"src\a.rs", Some(Decision::Allow)),
+            ("edit", r"src\deep\a.rs", None),
+            ("bash", r"type src\a.rs", Some(Decision::Allow)),
+            ("bash", "type src/a.rs", None),
+        ] {
+            assert_eq!(
+                compiled.matching_decision(tool, Some(target)),
+                decision,
+                "{tool} {target}"
+            );
+        }
     }
 
     #[test]

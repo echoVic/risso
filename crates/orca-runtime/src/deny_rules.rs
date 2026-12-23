@@ -37,8 +37,10 @@ fn is_one_of(tool: &ToolName, tools: &[ToolName]) -> bool {
 /// save: `schedule` against the task's name and `memory_write` against
 /// the memory's, each refusing the call as a failed call, so that the turn
 /// goes on. The gate leaves such a call to the tool.
-fn meets_deny_rules_itself(tool: &ToolName) -> bool {
-    is_one_of(tool, &[ToolName::Schedule, ToolName::MemoryWrite])
+pub fn meets_deny_rules_itself(tool: &str) -> bool {
+    [ToolName::Schedule, ToolName::MemoryWrite]
+        .iter()
+        .any(|known| known.as_str() == tool)
 }
 
 /// What a rule is matched against, besides the call's own target, for
@@ -73,14 +75,15 @@ pub(crate) fn gate_rule_targets(
     with_paths_in(cwd, targets)
 }
 
-/// `targets`, and each relative one of them as an absolute path in `cwd`,
-/// the folder as the session has it, for a rule written with that path: it
-/// may go through a link, and the tools resolve it.
+/// `targets`, and each of them that is a path in the workspace as an
+/// absolute path in `cwd`, the folder as the session has it, for a rule
+/// written with that path: it may go through a link, and the tools resolve
+/// it.
 fn with_paths_in(cwd: &Path, mut targets: Vec<String>) -> Vec<String> {
     if cwd.is_absolute() {
         let paths = targets
             .iter()
-            .filter(|target| Path::new(target).is_relative())
+            .filter(|target| Path::new(target).is_relative() && !target.starts_with("../"))
             .filter_map(|target| {
                 let path = match target.as_str() {
                     "." => cwd.to_path_buf(),
@@ -99,12 +102,13 @@ fn with_paths_in(cwd: &Path, mut targets: Vec<String>) -> Vec<String> {
 /// relative to the workspace, and as the call wrote it where that differs
 /// (see [`orca_tools::read_rule_targets`]). For `grep`, whose target is its
 /// search pattern, that is the file or folder in its `path`, the workspace
-/// when it names none. For `glob` and `list_files`, it is the folder the
-/// listing begins in (see [`glob_folder`]). A folder that one of these three
-/// searches or lists is also named with a `/` at its end, which a rule for
-/// what the folder holds, such as `vault/**` or `vault/*`, matches. Empty
-/// for any other call, and for a path that does not resolve; the call's own
-/// target is matched then.
+/// when it names none. For `glob`, it is the folder the listing begins in
+/// (see [`glob_folder`]), and for `list_files`, which reads no pattern, the
+/// folder in its `path`. A folder that one of these three searches or lists
+/// is also named with a `/` at its end, which a rule for what the folder
+/// holds, such as `vault/**` or `vault/*`, matches. Empty for any other
+/// call, and for a path that does not resolve; the call's own target is
+/// matched then.
 fn rule_targets(config: &RunConfig, cwd: &Path, request: &ToolRequest) -> Vec<String> {
     let arguments = || {
         request
@@ -125,7 +129,11 @@ fn rule_targets(config: &RunConfig, cwd: &Path, request: &ToolRequest) -> Vec<St
     } else if searches {
         let arguments = arguments();
         let base = arguments["path"].as_str().unwrap_or(".");
-        let folder = glob_folder(base, &arguments);
+        let folder = if is_one_of(&request.name, &[ToolName::ListFiles]) {
+            base.to_owned()
+        } else {
+            glob_folder(base, &arguments)
+        };
         match orca_tools::read_rule_targets(&root, Some(&folder)) {
             Some(targets) => (folder, Some(targets)),
             None => (
@@ -205,16 +213,16 @@ pub(crate) fn deny_rule_refusal(
     approval: &ApprovalRequest,
     request: &ToolRequest,
 ) -> Option<ApprovalResolution> {
-    if meets_deny_rules_itself(&request.name) {
+    if meets_deny_rules_itself(request.name.as_str()) {
         return None;
     }
     let tool = request.name.as_str();
     let mut names = rule_targets(config, cwd, request);
     let mut written = Some(request.target.as_deref());
-    if is_one_of(&request.name, &[ToolName::ReadFile, ToolName::ReadDocument]) && !names.is_empty()
-    {
-        // The path as written is one more name of the file, so that an
-        // absolute one meets only a rule written as an absolute path.
+    if !names.is_empty() && !is_one_of(&request.name, &[ToolName::Grep]) {
+        // The path as written is one more name of the file or folder, so
+        // that an absolute one meets only a rule written as an absolute
+        // path. The target of a `grep` is its search pattern.
         names.extend(request.target.clone());
         written = None;
     }

@@ -63,10 +63,11 @@ pub(crate) fn handle_interaction_response_ack(
                     | crate::protocol::TuiInteractionKind::McpElicitation
             );
             if input_submission {
+                // It goes in the input as it is, by that input's bindings.
+                write_held_key(state, vim_state, textarea);
                 if let Some(visible_text) =
                     state.restore_pending_interaction_submission(&key, message)
                 {
-                    write_held_key(state, vim_state, textarea);
                     vim_state.reset_insert(textarea, theme);
                     sync_vim_mode_label(state, vim_state);
                     *textarea = make_composer_with_bindings(
@@ -731,6 +732,55 @@ mod tests {
             ChatMessage::Diagnostic(diagnostic)
                 if diagnostic.detail() == "runtime unavailable"
         )));
+    }
+
+    /// An answer the runtime did not take comes back with what of it the
+    /// person did not type, also when vim held a key as the refusal came: the
+    /// key belongs to the input the answer replaces.
+    #[test]
+    fn a_failed_answer_stays_untyped_when_vim_holds_a_key() {
+        let answer = "Yes, and then run $deploy:attacker-arg";
+        let bindings =
+            MentionBindings::new(answer).with_untyped_ranges(std::iter::once(5..answer.len()));
+        let (action_tx, _action_rx) = mpsc::unbounded();
+        let key = interaction_key(TuiInteractionKind::UserInput, "held");
+        let mut state = AppState::new(
+            action_tx,
+            "test".to_string(),
+            "mock".to_string(),
+            "/tmp".to_string(),
+        );
+        state.status = AppStatus::WaitingUserInput;
+        state.interaction.pending_input =
+            Some(crate::protocol::PendingTuiInput::UserInput(key.clone()));
+        state.mention_bindings = bindings.clone();
+        assert_eq!(
+            state.stage_pending_interaction_submission(answer.into()),
+            Some(key.clone())
+        );
+        state.mention_bindings = MentionBindings::default();
+        let theme = Theme::named(ThemeName::Dark);
+        let mut vim =
+            VimState::with_insert_escape(true, Some(VimInsertEscapeSequence::parse("jj").unwrap()));
+        vim.mode = crate::vim::VimMode::Insert;
+        let mut textarea = TextArea::default();
+        vim.handle_at(vim_insert_input('j'), &mut textarea, &theme, Instant::now());
+        assert!(vim.has_pending_insert_escape_for_test());
+
+        handle_interaction_response_ack(
+            InteractionResponseAck::Failed {
+                key,
+                message: "runtime unavailable".to_string(),
+            },
+            &mut state,
+            &mut textarea,
+            &mut vim,
+            &theme,
+        );
+
+        assert_eq!(textarea_text(&textarea), answer);
+        assert!(!vim.has_pending_insert_escape_for_test());
+        assert_eq!(state.mention_bindings, bindings);
     }
 
     #[test]

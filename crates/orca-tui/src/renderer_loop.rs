@@ -25,6 +25,8 @@ use crate::renderer_input_wake::RendererInputWakeOwner;
 use crate::renderer_interaction_acks::RendererInteractionAckOwner;
 use crate::renderer_runtime::RendererRuntimeEventOwner;
 use crate::renderer_runtime_inbox::RendererRuntimeInboxOwner;
+use crate::slash_command_actions::begins_with_untyped_slash;
+use crate::slash_menu_actions::update_slash_menu;
 use crate::terminal_presentation::TerminalPresentation;
 use crate::theme::Theme;
 use crate::types::{AppState, AppStatus, BlockingLayer};
@@ -234,6 +236,9 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                     // not type moves with it as it would one key at a time,
                     // not with all of a batch's edits read as one.
                     if let Some(input_before) = input_before {
+                        let untyped_slash =
+                            |state: &AppState| begins_with_untyped_slash(&state.mention_bindings);
+                        let was_untyped = untyped_slash(state);
                         state.untyped_memory.after_event(
                             &mut state.mention_bindings,
                             input_before,
@@ -241,6 +246,10 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                             textarea,
                             vim_state,
                         );
+                        // The event read the command menu before this.
+                        if untyped_slash(state) != was_untyped {
+                            update_slash_menu(textarea, state, config);
+                        }
                     }
                     if let Some(offset) = offset
                         && (resize
@@ -1054,6 +1063,66 @@ mod tests {
                 .collect::<Vec<_>>(),
             [kept]
         );
+    }
+
+    /// An MCP prompt that begins like a command opens no command menu, also
+    /// when a key takes out what the person typed before it, or puts it back:
+    /// Enter would run the command. A `/` they type in its place opens it.
+    #[test]
+    fn the_command_menu_is_for_a_slash_the_person_typed() {
+        use crate::composer_textarea::textarea_text;
+        use orca_runtime::mentions::MentionBindings;
+
+        let control = KeyModifiers::CONTROL;
+        let none = KeyModifiers::NONE;
+        for (title, keys, text, opens) in [
+            (
+                "typed before it and taken out",
+                vec![
+                    (KeyCode::Home, none),
+                    (KeyCode::Char('x'), none),
+                    (KeyCode::Backspace, none),
+                ],
+                "/new",
+                false,
+            ),
+            (
+                "cut and put back",
+                vec![
+                    (KeyCode::Char('a'), control),
+                    (KeyCode::Char('k'), control),
+                    (KeyCode::Char('y'), control),
+                ],
+                "/new",
+                false,
+            ),
+            (
+                "cut, and a command typed",
+                vec![
+                    (KeyCode::Char('a'), control),
+                    (KeyCode::Char('k'), control),
+                    (KeyCode::Char('/'), none),
+                ],
+                "/",
+                true,
+            ),
+        ] {
+            let mut fixture = Fixture::new();
+            fixture.textarea.insert_str("/new");
+            fixture.state.mention_bindings = MentionBindings::untyped("/new");
+            for (code, modifiers) in keys {
+                fixture.queue_key(code, modifiers);
+            }
+            fixture.state.last_ctrl_c = Some(Instant::now());
+            fixture.queue_key(KeyCode::Char('c'), control);
+
+            fixture
+                .run(&mut terminal(), |_| Ok(()), |_| {}, |_, _, _| {})
+                .unwrap();
+
+            assert_eq!(textarea_text(&fixture.textarea), text, "{title}");
+            assert_eq!(fixture.state.slash_menu.is_some(), opens, "{title}");
+        }
     }
 
     /// A change in the input that no key of the person's made, such as text

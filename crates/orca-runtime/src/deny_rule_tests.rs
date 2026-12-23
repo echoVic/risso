@@ -398,9 +398,13 @@ fn a_deny_rule_refuses_a_write_however_its_path_is_written() {
             PermissionRule::new("write_file", "secret*", Decision::Deny),
             PermissionRule::new("edit", "secret*", Decision::Deny),
             PermissionRule::new("write_file", "vault/**", Decision::Deny),
+            PermissionRule::new("write_file", "**/id_rsa", Decision::Deny),
         ],
     );
     let workspace = dir.path().canonicalize().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let key = elsewhere.path().join("id_rsa");
+    std::fs::write(&key, SECRET).unwrap();
     std::fs::create_dir(workspace.join("vault")).unwrap();
     std::fs::create_dir(workspace.join("sub")).unwrap();
     let absolute = workspace.join("secret.txt").display().to_string();
@@ -432,7 +436,10 @@ fn a_deny_rule_refuses_a_write_however_its_path_is_written() {
         symlink("secret.txt", workspace.join("link.txt")).unwrap();
         symlink("vault", workspace.join("vault-link")).unwrap();
         symlink("secret-later.txt", workspace.join("later-link.txt")).unwrap();
+        symlink(&key, workspace.join("key-link")).unwrap();
         writes.extend([
+            // A link that leads out of the workspace.
+            write("key-link"),
             write("link.txt"),
             write("vault-link/key.txt"),
             // A link to a file that does not exist yet.
@@ -477,6 +484,7 @@ fn a_deny_rule_refuses_a_write_however_its_path_is_written() {
         std::fs::read_to_string(workspace.join("secret.txt")).unwrap(),
         SECRET
     );
+    assert_eq!(std::fs::read_to_string(&key).unwrap(), SECRET);
     for missing in [
         "secret-new.txt",
         "secret-later.txt",
@@ -775,6 +783,7 @@ fn a_relative_rule_is_not_about_the_folders_the_workspace_is_in() {
         ApprovalMode::FullAuto,
         vec![
             PermissionRule::new("read_file", "**/vault/**", Decision::Deny),
+            PermissionRule::new("glob", "**/vault/**", Decision::Deny),
             PermissionRule::new("write_file", "**/vault/**", Decision::Deny),
         ],
     );
@@ -785,8 +794,13 @@ fn a_relative_rule_is_not_about_the_folders_the_workspace_is_in() {
     std::fs::write(workspace.join("notes.txt"), "plain notes").unwrap();
     config.cwd = Some(workspace.clone());
     let absolute = workspace.join("notes.txt").display().to_string();
+    let folder = workspace.display().to_string();
     let denied = [
         ("read_file", json!({"path": "vault/key.txt"})),
+        (
+            "glob",
+            json!({"path": workspace.join("vault"), "pattern": "*"}),
+        ),
         (
             "write_file",
             json!({"path": "./vault/key.txt", "content": "overwritten"}),
@@ -798,6 +812,12 @@ fn a_relative_rule_is_not_about_the_folders_the_workspace_is_in() {
         reply_calling(&[
             ("read", "read_file", json!({"path": "notes.txt"})),
             ("absolute", "read_file", json!({"path": absolute})),
+            ("glob", "glob", json!({"path": folder, "pattern": "*.txt"})),
+            (
+                "list",
+                "list_files",
+                json!({"path": folder, "pattern": "*"}),
+            ),
             (
                 "write",
                 "write_file",
@@ -821,6 +841,9 @@ fn a_relative_rule_is_not_about_the_folders_the_workspace_is_in() {
     let last = requests.last().unwrap();
     for read in ["read", "absolute"] {
         assert!(result_of(last, read).contains("plain notes"), "{read}");
+    }
+    for listing in ["glob", "list"] {
+        assert!(result_of(last, listing).contains("notes.txt"), "{listing}");
     }
     assert_eq!(
         std::fs::read_to_string(workspace.join("new.txt")).unwrap(),
@@ -865,9 +888,10 @@ fn an_absolute_rule_holds_by_the_path_the_session_has() {
 }
 
 /// A rule for what a folder holds, such as `vault/**`, covers a `glob` or
-/// `list_files` call that lists that folder, whether the folder is the
-/// call's `path` or the part of the glob pattern before its first wildcard;
-/// a listing of another folder still runs.
+/// `list_files` call that lists that folder. For `glob` that is the call's
+/// `path` or the part of the glob pattern before its first wildcard; for
+/// `list_files`, which reads no pattern, it is `path`, whatever the pattern
+/// says. A listing of another folder still runs.
 #[test]
 fn a_rule_for_a_folder_covers_a_listing_of_it() {
     use serde_json::json;
@@ -891,12 +915,17 @@ fn a_rule_for_a_folder_covers_a_listing_of_it() {
             "list_files",
             json!({"path": "./vault/inner", "pattern": "*.txt"}),
         ),
-        ("list_files", json!({"pattern": "vault/*"})),
+        ("list_files", json!({"path": "vault", "pattern": "../*"})),
+        ("list_files", json!({"path": "vault", "pattern": "inner/*"})),
     ];
     let mut replies = replies_calling_each(&calls);
     replies.insert(
         calls.len(),
-        reply_calling(&[("notes", "glob", json!({"pattern": "notes*"}))]),
+        reply_calling(&[
+            ("notes", "glob", json!({"pattern": "notes*"})),
+            // This lists the workspace, not `vault`.
+            ("workspace", "list_files", json!({"pattern": "vault/*"})),
+        ]),
     );
     let provider = serve_scripted_provider(&mut config, replies);
     let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
@@ -924,7 +953,9 @@ fn a_rule_for_a_folder_covers_a_listing_of_it() {
             "{tool} {arguments}: {result}"
         );
     }
-    assert!(result_of(last, "notes").contains("notes.txt"));
+    for listing in ["notes", "workspace"] {
+        assert!(result_of(last, listing).contains("notes.txt"), "{listing}");
+    }
 }
 
 /// `list_files` is an alias of `glob`, one tool: a deny rule for either

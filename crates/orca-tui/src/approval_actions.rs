@@ -34,7 +34,8 @@ pub(crate) fn explains_the_end(row: &ChatMessage) -> bool {
 /// deny rule or the mode when the last refused call was theirs; else the
 /// person, when `answered_no` says they answered one of the turn's approvals
 /// no. The runtime ends each of these as a turn whose approval nobody could
-/// be asked for.
+/// be asked for. A refused call the turn goes on after, of a tool that meets
+/// the deny rules itself, did not end it.
 pub(crate) fn closing_line(
     ending: crate::diagnostics::TuiDiagnostic,
     rows: &[ChatMessage],
@@ -49,8 +50,21 @@ pub(crate) fn closing_line(
         .rev()
         .take_while(|row| !matches!(row, ChatMessage::User(_)))
         .find_map(|row| match row {
-            ChatMessage::ToolCall { status, output, .. } => {
+            ChatMessage::ToolCall {
+                name,
+                status,
+                output,
+                ..
+            } => {
                 let refusal = output.as_deref().and_then(PolicyRefusal::of_reason);
+                // An attached row is named by its title: the tool, then `:`
+                // and the target.
+                let tool = name.split_once(':').map_or(name.as_str(), |(tool, _)| tool);
+                if refusal == Some(PolicyRefusal::Rule)
+                    && orca_runtime::meets_deny_rules_itself(tool)
+                {
+                    return None;
+                }
                 match status.as_str() {
                     "denied" => Some(refusal),
                     // An attached conversation's rows do not tell a refused

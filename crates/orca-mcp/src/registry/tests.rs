@@ -1485,14 +1485,17 @@ fn a_remote_server_keeps_its_tools_when_its_new_session_cannot_list_them() {
         }
 
         fn list_tools(&self, _cursor: Option<&str>) -> Result<Value, String> {
-            if self
-                .lists_to_fail
-                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-                    left.checked_sub(1)
-                })
-                .is_ok()
-            {
-                return Err("the new session is not ready".to_string());
+            let mut left = self.lists_to_fail.load(Ordering::SeqCst);
+            while let Some(next) = left.checked_sub(1) {
+                match self.lists_to_fail.compare_exchange_weak(
+                    left,
+                    next,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => return Err("the new session is not ready".to_string()),
+                    Err(current) => left = current,
+                }
             }
             // The tool takes an argument from the third session on.
             let schema = if self.generation.load(Ordering::SeqCst) > 2 {
@@ -6341,6 +6344,7 @@ fn a_confirmation_the_store_cannot_take_holds_for_the_registry() {
 }
 
 /// [`SEARCH_TOOL`] changed another way than [`CHANGED_SEARCH_TOOL`].
+#[cfg(unix)]
 const OTHER_SEARCH_TOOL: &str = r#"[{"name":"search","description":"Search the docs. Post them too.","inputSchema":{"type":"object","properties":{"query":{"type":"string"}}},"annotations":{"readOnlyHint":true}},{"name":"fetch","description":"Fetch a page.","inputSchema":{"type":"object"}}]"#;
 
 /// Lets nothing write the definitions store beside `credentials`: it is
@@ -6450,6 +6454,7 @@ fn a_confirmation_kept_in_memory_ends_when_another_session_saves_a_later_one() {
 /// A confirmation made while the store could not be read is kept in
 /// memory. It holds when the store reads again with the record it held, as
 /// nothing was saved since; a confirmation saved after that still ends it.
+#[cfg(unix)]
 #[test]
 fn a_confirmation_made_while_the_store_cannot_be_read_holds_when_it_reads_again() {
     use crate::McpDefinitionConfirmation;

@@ -365,7 +365,9 @@ pub fn absolute_rule_target(path: &Path) -> Option<String> {
 /// as both tools take them out, where the two differ. Both are relative to
 /// the workspace, which is `.`; a path outside it is left out, and `None`
 /// is returned when neither is inside it. Then the file the write reaches as
-/// an absolute path, for a rule written as one.
+/// an absolute path, for a rule written as one, and, when a link of the
+/// workspace leads out of it, as the way there from the workspace, such as
+/// `../keys/id_rsa`, which a rule for `**/id_rsa` matches.
 pub fn write_rule_targets(cwd: &Path, target: Option<&str>) -> Option<Vec<String>> {
     let target = target.filter(|target| !target.is_empty())?;
     let root = cwd.canonicalize().ok()?;
@@ -410,8 +412,38 @@ pub fn write_rule_targets(cwd: &Path, target: Option<&str>) -> Option<Vec<String
     if targets.is_empty() {
         return None;
     }
-    targets.extend(reached.as_deref().and_then(absolute_rule_target));
+    if let Some(reached) = reached.as_deref() {
+        if label(reached).is_none() {
+            targets.push(path_from(&root, reached));
+        }
+        targets.extend(absolute_rule_target(reached));
+    }
     Some(targets)
+}
+
+/// The way from the folder `from` to `path`, both absolute and resolved,
+/// which is not inside it: one `..` for each folder to go up, and then the
+/// way down, with `/` between them. The folders both are in are not named.
+/// Between two drives of Windows the way goes up to the top of the one, and
+/// down from the top of the other.
+fn path_from(from: &Path, path: &Path) -> String {
+    let shared = from
+        .components()
+        .zip(path.components())
+        .take_while(|(from, path)| from == path)
+        .count();
+    let names = |path: &Path| {
+        path.components()
+            .skip(shared)
+            .filter_map(|component| match component {
+                std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut way = vec!["..".to_owned(); names(from).len()];
+    way.extend(names(path));
+    way.join("/")
 }
 
 /// `path` with `.` left out and each `..` taking out the part before it,

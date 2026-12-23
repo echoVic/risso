@@ -2615,6 +2615,57 @@ fn the_refusal_that_stopped_the_turn_names_its_end() {
     }
 }
 
+/// A rule's refusal of `memory_write` or `schedule` is a failed call, and the
+/// turn goes on. When a later call ends it because nobody could be asked, as
+/// in an attached conversation, whose rows call both failed, the line does
+/// not name the rule.
+#[test]
+fn a_refusal_the_turn_went_on_after_is_not_what_ended_it() {
+    let call = |name: &str, output: &str| ChatMessage::ToolCall {
+        id: name.to_string(),
+        name: name.to_string(),
+        target: None,
+        status: "failed".to_string(),
+        output: Some(output.to_string()),
+        diff: None,
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    };
+    let ending = || {
+        crate::diagnostics::TuiDiagnostic::from_surface_terminal(
+            &orca_runtime::surface::OperationTerminal::Failed {
+                class: orca_runtime::surface::FailureClass::LegacyApprovalRequired,
+                message: orca_runtime::surface::SafeDiagnosticText::try_new("approval required")
+                    .unwrap(),
+            },
+        )
+        .unwrap()
+    };
+    // An attached row is named by its title, the tool and its target.
+    for (name, tool) in [
+        ("memory_write: deploys", "memory_write"),
+        ("memory_write", "memory_write"),
+        ("schedule", "schedule"),
+        ("schedule: Nightly", "schedule"),
+    ] {
+        let rows = [
+            call(name, &format!("permission deny rule matches {tool} x")),
+            call("bash: pwd", "approval required"),
+        ];
+        let line = crate::approval_actions::closing_line(ending(), &rows, false);
+        assert!(
+            matches!(line, ChatMessage::Diagnostic(_)),
+            "{name}: {line:?}"
+        );
+    }
+    let rows = [call("bash: pwd", "permission deny rule matches bash pwd")];
+    assert!(matches!(
+        crate::approval_actions::closing_line(ending(), &rows, false),
+        ChatMessage::System { .. }
+    ));
+}
+
 #[test]
 fn a_memory_card_is_confirmed_or_refused_like_a_recurring_task() {
     let mut state = state();
