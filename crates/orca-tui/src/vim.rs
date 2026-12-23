@@ -44,6 +44,8 @@ struct VimRegisterValue {
 struct VimRegisterBank {
     unnamed: Option<VimRegisterValue>,
     named: [Option<VimRegisterValue>; 26],
+    /// How many times a register was written.
+    writes: u64,
 }
 
 impl Default for VimRegisterBank {
@@ -51,6 +53,7 @@ impl Default for VimRegisterBank {
         Self {
             unnamed: None,
             named: std::array::from_fn(|_| None),
+            writes: 0,
         }
     }
 }
@@ -66,6 +69,7 @@ impl VimRegisterBank {
     }
 
     fn write(&mut self, selector: VimRegisterSelector, value: VimRegisterValue) {
+        self.writes = self.writes.wrapping_add(1);
         self.unnamed = Some(value.clone());
         if let VimRegisterSelector::Named(index) = selector
             && let Some(slot) = self.named.get_mut(index as usize)
@@ -147,6 +151,27 @@ impl VimState {
             insert_escape,
             pending_insert_escape: None,
         }
+    }
+
+    /// The text each register holds.
+    pub(crate) fn register_texts(&self) -> impl Iterator<Item = &str> {
+        self.registers
+            .unnamed
+            .iter()
+            .chain(self.registers.named.iter().flatten())
+            .map(|value| value.text.as_str())
+    }
+
+    /// How many times a register was written, and what the last write put
+    /// in: each write puts it in the unnamed register too.
+    pub(crate) fn register_writes(&self) -> (u64, Option<&str>) {
+        (
+            self.registers.writes,
+            self.registers
+                .unnamed
+                .as_ref()
+                .map(|value| value.text.as_str()),
+        )
     }
 
     /// Label for the status bar; `None` when vim mode is off.

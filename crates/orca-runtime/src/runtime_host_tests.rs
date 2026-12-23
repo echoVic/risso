@@ -27541,6 +27541,80 @@ fn a_queued_message_that_cannot_be_read_comes_back_and_the_queue_goes_on() {
     host.shutdown().expect("shutdown prompt queue host");
 }
 
+/// A full queue whose every message comes back in one drain: each is given
+/// back in order and none is lost, and a message queued after them starts.
+/// Before, each one given back drained the queue again one call deeper, and
+/// the worker's stack overflowed in a debug build from 128 of them.
+#[test]
+fn a_full_queue_of_messages_that_cannot_be_read_comes_back_whole() {
+    use crate::prompt_queue::PromptQueueAction;
+
+    let cwd = tempfile::tempdir().unwrap();
+    let root = cwd.path().canonicalize().unwrap();
+    let host = RuntimeHost::start().expect("start prompt queue host");
+    let thread = host
+        .start_thread(
+            surface_test_config(root.clone(), HistoryMode::Record),
+            "a full queue comes back",
+        )
+        .expect("start prompt queue thread");
+    // Paused while it fills, so that one drain meets all of it.
+    let queue = thread
+        .prompt_queue(PromptQueueAction::List)
+        .expect("read prompt queue");
+    thread
+        .prompt_queue(PromptQueueAction::Pause {
+            expected_revision: queue.revision,
+        })
+        .expect("pause the queue");
+    // Each names a file that is not there, so none of them can be read.
+    let failing = (0..crate::prompt_queue::PROMPT_QUEUE_CAPACITY)
+        .map(|index| queued_file_mention(&root, &format!("read @gone.txt {index}"), "gone.txt"))
+        .collect::<Vec<_>>();
+    for input in &failing {
+        thread
+            .prompt_queue(PromptQueueAction::Add {
+                input: input.clone(),
+            })
+            .expect("queue a message");
+    }
+    let queue = thread
+        .prompt_queue(PromptQueueAction::List)
+        .expect("read prompt queue");
+    assert_eq!(queue.items.len(), failing.len());
+    thread
+        .prompt_queue(PromptQueueAction::Start {
+            expected_revision: queue.revision,
+        })
+        .expect("start the queue");
+
+    let queue = settled_prompt_queue(&thread);
+    assert!(!queue.paused, "the queue stopped: {queue:?}");
+    let returned = queue
+        .returned
+        .iter()
+        .map(|entry| entry.submission.input.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(returned, failing, "not every message came back, in order");
+    thread
+        .prompt_queue(PromptQueueAction::Add {
+            input: "queued after them".into(),
+        })
+        .expect("queue a message that can start");
+    settled_prompt_queue(&thread);
+    let snapshot = thread.snapshot().expect("thread snapshot");
+    let users = snapshot
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(users, vec!["queued after them"]);
+    host.shutdown().expect("shutdown prompt queue host");
+}
+
 /// A queued message the surface would refuse, its images each within the
 /// inline limit but over it together, comes back to the person with why,
 /// as one whose mentions cannot be read does, and the message queued behind

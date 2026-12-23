@@ -5,7 +5,7 @@ use orca_core::config::RunConfig;
 use orca_runtime::mentions;
 
 use crate::composer_textarea::{
-    DRAFT_CLEARED_HINT, composer_input, make_textarea, make_textarea_with_text,
+    DRAFT_CLEARED_HINT, composer_input, make_composer_with_bindings, make_textarea,
     make_textarea_with_text_at_cursor, textarea_cursor_byte_index, textarea_text,
 };
 use crate::shortcuts::{EditorShortcut, ShortcutAction, ShortcutContext, resolve_shortcut};
@@ -138,8 +138,13 @@ pub(crate) fn recall_previous_history(
         && let Some(cleared) = state.cleared_draft.take()
     {
         // The draft Esc or Ctrl+U just cleared comes back before the history.
-        *textarea = make_textarea_with_text(&cleared.visible_text, vim_state, theme);
         state.mention_bindings = cleared.mention_bindings;
+        *textarea = make_composer_with_bindings(
+            &cleared.visible_text,
+            &mut state.mention_bindings,
+            vim_state,
+            theme,
+        );
         state.pending_pastes = cleared.pending_pastes;
         state.composer_images.restore(cleared.images);
         state.atomic_skill_tokens.clear();
@@ -159,7 +164,12 @@ pub(crate) fn recall_previous_history(
                 state.bindings_before_history = Some(draft_bindings);
             }
             state.mention_bindings = mentions::MentionBindings::new(&history);
-            *textarea = make_textarea_with_text(&history, vim_state, theme);
+            *textarea = make_composer_with_bindings(
+                &history,
+                &mut state.mention_bindings,
+                vim_state,
+                theme,
+            );
         }
     }
 }
@@ -184,7 +194,8 @@ pub(crate) fn recall_next_history(
                 .unwrap_or_else(|| mentions::MentionBindings::new(&history)),
             Some(_) => mentions::MentionBindings::new(&history),
         };
-        *textarea = make_textarea_with_text(&history, vim_state, theme);
+        *textarea =
+            make_composer_with_bindings(&history, &mut state.mention_bindings, vim_state, theme);
     }
 }
 

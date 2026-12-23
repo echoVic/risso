@@ -148,6 +148,7 @@ mod transcript_view;
 mod tui_run_lifecycle;
 pub mod types;
 pub mod ui;
+mod untyped_memory;
 mod user_input_dialog;
 mod viewport_state;
 pub mod vim;

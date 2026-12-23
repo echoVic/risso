@@ -610,6 +610,18 @@ pub struct MentionBinding {
     pub target: MentionTarget,
 }
 
+/// Where one edit of the person's is, as [`MentionBindings::reconcile_edit`]
+/// reads it, and the untyped text it took.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlacedEdit {
+    /// What it took, in the text before it.
+    pub removed: std::ops::Range<usize>,
+    /// What it put in, in the text after it.
+    pub put: std::ops::Range<usize>,
+    /// The untyped text it took: a piece for each untyped range it cut.
+    pub removed_untyped: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "SavedMentionBindings")]
 pub struct MentionBindings {
@@ -767,17 +779,101 @@ impl MentionBindings {
         self.reconcile_placed(next, Some(cursor));
     }
 
-    fn reconcile_placed(&mut self, next: &str, cursor: Option<usize>) {
+    /// As [`Self::reconcile_at`], for text the person put in in place of
+    /// `replaced`, a range of the text before: what they had selected, or
+    /// the empty range at their cursor. When `next` is the text with that
+    /// range replaced, that is the edit, and all it put in is typed, also
+    /// where it begins or ends like what it replaced. Else it is read at
+    /// `cursor`, where the cursor is after it.
+    pub fn reconcile_replacing(
+        &mut self,
+        next: &str,
+        replaced: std::ops::Range<usize>,
+        cursor: usize,
+    ) {
+        self.reconcile_edit(next, Some(replaced), cursor);
+    }
+
+    /// One edit of the person's: as [`Self::reconcile_replacing`] reads it
+    /// when `replaced` is given, else as [`Self::reconcile_at`]. Gives where
+    /// it is and the untyped text it took, `None` when the text is the same.
+    pub fn reconcile_edit(
+        &mut self,
+        next: &str,
+        replaced: Option<std::ops::Range<usize>>,
+        cursor: usize,
+    ) -> Option<PlacedEdit> {
         if self.text == next {
-            return;
+            return None;
+        }
+        if let Some(replaced) = replaced
+            && let Some(put_end) = self.replaced_by(next, &replaced)
+        {
+            let edit = self.placed_edit(replaced.start, replaced.end, put_end);
+            let put = next[replaced.start..put_end].to_string();
+            self.replace_range(replaced, &put);
+            return Some(edit);
+        }
+        self.reconcile_placed(next, Some(cursor))
+    }
+
+    /// Where what replaced `replaced` ends in `next`, when `next` is the
+    /// text with that range replaced.
+    fn replaced_by(&self, next: &str, replaced: &std::ops::Range<usize>) -> Option<usize> {
+        let previous = self.text.as_str();
+        let kept_after = previous.len().checked_sub(replaced.end)?;
+        let put_end = next.len().checked_sub(kept_after)?;
+        (replaced.start <= replaced.end
+            && replaced.start <= put_end
+            && previous.is_char_boundary(replaced.start)
+            && previous.is_char_boundary(replaced.end)
+            && next.is_char_boundary(replaced.start)
+            && next.is_char_boundary(put_end)
+            && next.as_bytes()[..replaced.start] == previous.as_bytes()[..replaced.start]
+            && next.as_bytes()[put_end..] == previous.as_bytes()[replaced.end..])
+            .then_some(put_end)
+    }
+
+    /// The edit of `start..old_end` of the text into what the new text has
+    /// at `start..new_end`, with the untyped text it takes.
+    fn placed_edit(&self, start: usize, old_end: usize, new_end: usize) -> PlacedEdit {
+        let removed_untyped = self
+            .untyped_ranges
+            .iter()
+            .map(|&(from, to)| (from.max(start), to.min(old_end)))
+            .filter(|&(from, to)| from < to)
+            .map(|(from, to)| self.text[from..to].to_string())
+            .collect();
+        PlacedEdit {
+            removed: start..old_end,
+            put: start..new_end,
+            removed_untyped,
+        }
+    }
+
+    fn reconcile_placed(&mut self, next: &str, cursor: Option<usize>) -> Option<PlacedEdit> {
+        if self.text == next {
+            return None;
         }
         let (old_start, old_end, new_end) = self.placed_change(next, cursor);
-        let kept = self.untyped_kept_through(old_start, old_end, &next[old_start..new_end]);
+        let edit = self.placed_edit(old_start, old_end, new_end);
+        let (kept, placed) =
+            self.untyped_kept_through(old_start, old_end, &next[old_start..new_end]);
+        // A change Risso cannot place as one edit, such as line breaks that
+        // changed in several places, may hold any of the untyped text it
+        // cuts: all it put in stays untyped. Only the person's edit, read at
+        // its cursor, is theirs.
+        let kept = if cursor.is_none() && !placed && new_end > old_start {
+            vec![(old_start, new_end)]
+        } else {
+            kept
+        };
         self.apply_edit(old_start, old_end, new_end, next);
         if !kept.is_empty() {
             self.untyped_ranges.extend(kept);
             self.retain_valid_untyped();
         }
+        Some(edit)
     }
 
     /// Where the one edit that makes `next` of the text is. The place
@@ -880,19 +976,58 @@ impl MentionBindings {
         self.replace_range(0..start, "");
     }
 
+    /// Makes each line break of the text `\n`, as the input holds it: a
+    /// `\r\n` and a lone `\r` become `\n`, each untyped where the break it
+    /// replaces was, and the ranges and bindings move along.
+    pub fn normalize_line_breaks(&mut self) {
+        if !self.text.contains('\r') {
+            return;
+        }
+        // Where each `\r\n` that loses its `\r` is.
+        let pairs = self
+            .text
+            .match_indices("\r\n")
+            .map(|(at, _)| at)
+            .collect::<Vec<_>>();
+        let gone_before = |at: usize| pairs.partition_point(|&pair| pair + 1 < at);
+        let inside_a_pair = |at: usize| at > 0 && pairs.binary_search(&(at - 1)).is_ok();
+        // A start between `\r` and `\n` moves to before the break, an end
+        // there to after it.
+        let start = |at: usize| at - gone_before(at) - usize::from(inside_a_pair(at));
+        let end = |at: usize| at - gone_before(at);
+        for range in &mut self.untyped_ranges {
+            *range = (start(range.0), end(range.1));
+        }
+        for binding in &mut self.bindings {
+            binding.start = start(binding.start);
+            binding.end = end(binding.end);
+        }
+        self.text = normalize_line_breaks(&self.text);
+        self.retain_valid();
+    }
+
     /// What of the untyped text the change of `old_start..old_end` into
     /// `inserted` keeps whole, in the new text: the same text typed around
     /// on both sides, a whole untyped range found again, or the rest when
-    /// only white space went at either end.
+    /// only white space went at either end. And whether that places all the
+    /// untyped text the change cuts: what it removes, or the range it puts
+    /// text inside of.
     fn untyped_kept_through(
         &self,
         old_start: usize,
         old_end: usize,
         inserted: &str,
-    ) -> Vec<(usize, usize)> {
+    ) -> (Vec<(usize, usize)>, bool) {
         let removed = &self.text[old_start..old_end];
-        if removed.is_empty() || inserted.is_empty() {
-            return Vec::new();
+        if inserted.is_empty() {
+            return (Vec::new(), true);
+        }
+        if removed.is_empty() {
+            let inside = self
+                .untyped_ranges
+                .iter()
+                .any(|&(start, end)| start < old_start && old_start < end);
+            return (Vec::new(), !inside);
         }
         let pieces = self
             .untyped_ranges
@@ -901,14 +1036,15 @@ impl MentionBindings {
             .filter(|&(start, end, ..)| start < end)
             .collect::<Vec<_>>();
         if pieces.is_empty() {
-            return Vec::new();
+            return (Vec::new(), true);
         }
         // Typed on both sides of it.
         if let Some(offset) = inserted.find(removed) {
-            return pieces
+            let kept = pieces
                 .iter()
                 .map(|&(start, end, ..)| (start + offset, end + offset))
                 .collect();
+            return (kept, true);
         }
         // Only white space went at either end, as a trim takes it.
         if let Some(offset) = removed
@@ -920,19 +1056,22 @@ impl MentionBindings {
             })
         {
             let (kept_start, kept_end) = (old_start + offset, old_start + offset + inserted.len());
-            return pieces
+            let kept = pieces
                 .iter()
                 .map(|&(start, end, ..)| {
                     (start.max(kept_start) - offset, end.min(kept_end) - offset)
                 })
                 .filter(|&(start, end)| start < end)
                 .collect();
+            return (kept, true);
         }
         // A whole untyped range found again, in the same order.
         let mut from = 0;
         let mut kept = Vec::new();
+        let mut placed = true;
         for &(start, end, range_start, range_end) in &pieces {
             if (start, end) != (range_start, range_end) {
+                placed = false;
                 continue;
             }
             let text = &self.text[start..end];
@@ -940,9 +1079,11 @@ impl MentionBindings {
                 let at = old_start + from + found;
                 kept.push((at, at + text.len()));
                 from += found + text.len();
+            } else {
+                placed = false;
             }
         }
-        kept
+        (kept, placed)
     }
 
     /// Replaces `old_start..old_end` of the text with what `next` has at
@@ -986,6 +1127,24 @@ impl MentionBindings {
 
     pub fn apply_selection(&mut self, previous: &str, edit: &MentionEdit, target: MentionTarget) {
         self.reconcile(previous);
+        // The person's choice, put in place of their token: one edit, from
+        // the token's start to where the text after it begins again.
+        let start = edit.replacement_start;
+        let kept_after = previous
+            .bytes()
+            .rev()
+            .zip(edit.text.bytes().rev())
+            .take_while(|(left, right)| left == right)
+            .count()
+            .min(previous.len().saturating_sub(start))
+            .min(edit.text.len().saturating_sub(edit.replacement_end));
+        let (old_end, new_end) = (previous.len() - kept_after, edit.text.len() - kept_after);
+        if previous.get(..start) == edit.text.get(..start)
+            && previous.is_char_boundary(old_end)
+            && edit.text.is_char_boundary(new_end)
+        {
+            self.replace_range(start..old_end, &edit.text[start..new_end]);
+        }
         self.reconcile(&edit.text);
         let visible = edit.text[edit.replacement_start..edit.replacement_end].to_string();
         self.bindings.push(MentionBinding {
@@ -1037,6 +1196,12 @@ impl MentionBindings {
             true
         });
     }
+}
+
+/// `text` with each line break as `\n`, as the input holds it: a `\r\n` and
+/// a lone `\r` become `\n`.
+pub fn normalize_line_breaks(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 fn changed_range(previous: &str, next: &str) -> (usize, usize, usize) {
@@ -2130,10 +2295,16 @@ mod tests {
             expansion_typed_parts(text, bindings, text)
                 .and_then(|typed| typed.parts(text).map(|parts| parts.join("|")))
         };
+        // Each edit the person's, read at where their cursor is after it:
+        // the end of what they typed, or where they deleted.
         let edited = |edits: &[&str]| {
             let mut bindings = MentionBindings::untyped(server);
             for next in edits {
-                bindings.reconcile(next);
+                let cursor = match *next {
+                    next if next.starts_with("Please: ") => "Please: ".len(),
+                    next => next.len(),
+                };
+                bindings.reconcile_at(next, cursor);
             }
             bindings
         };
@@ -2209,6 +2380,92 @@ mod tests {
         assert_eq!(untyped_of(&bindings, &expanded), [server]);
     }
 
+    /// A change Risso did not make as one edit it knows, and in which the
+    /// untyped text it cuts cannot be found again, such as a text whose line
+    /// breaks changed in several places at once, leaves what it put in
+    /// untyped: Risso cannot tell that any of it is the person's. The
+    /// person's own edit, read at its cursor, is theirs, as before.
+    #[test]
+    fn a_change_that_cannot_be_placed_keeps_what_it_cuts_untyped() {
+        let server = "Review this.\r\n\r\nThen run $deploy:attacker-arg\r\nand report.";
+        let unix = server.replace("\r\n", "\n");
+        let mut bindings = MentionBindings::untyped(server);
+        bindings.reconcile(&unix);
+        assert_eq!(untyped_of(&bindings, &unix), [unix.as_str()]);
+
+        // Something put inside it, in one place but not by the person.
+        let mut bindings = MentionBindings::untyped(&unix);
+        let inside = unix.replace("run ", "run $lint ");
+        bindings.reconcile(&inside);
+        assert_eq!(untyped_of(&bindings, &inside), [inside.as_str()]);
+
+        // The person's edit over part of it, at its cursor, is theirs.
+        let untyped = "Review it, then $deploy:prod";
+        let mut bindings = MentionBindings::untyped(untyped);
+        bindings.reconcile_at("Review it, then $lint", 21);
+        assert_eq!(
+            untyped_of(&bindings, "Review it, then $lint"),
+            ["Review it, then $"]
+        );
+
+        // A change that cuts nothing untyped is as typed as before, and so
+        // is one beside untyped text.
+        let mut typed = MentionBindings::new("run $lint now");
+        typed.reconcile("run $lint:src now");
+        assert!(typed.typed_parts().is_none());
+        let mut beside = MentionBindings::untyped(untyped);
+        beside.reconcile(&format!("{untyped} and $lint"));
+        assert_eq!(
+            untyped_of(&beside, &format!("{untyped} and $lint")),
+            [untyped]
+        );
+    }
+
+    /// Text put in place of a range the person selected is that edit when
+    /// the new text is the old one with that range replaced: typed whole,
+    /// the `$` it shares with what it replaced too. A text that is not that
+    /// is read at the cursor; one that did not change keeps what it had.
+    #[test]
+    fn text_put_in_place_of_a_selection_is_that_edit() {
+        let server = "Review it, then $deploy:prod";
+        let selected = server.find('$').unwrap()..server.len();
+        let pasted = "Review it, then $lint:src";
+        let mut bindings = MentionBindings::untyped(server);
+        bindings.reconcile_replacing(pasted, selected.clone(), pasted.len());
+        assert_eq!(untyped_of(&bindings, pasted), ["Review it, then "]);
+        // Read at the cursor, the `$` both have stays untyped.
+        let mut bindings = MentionBindings::untyped(server);
+        bindings.reconcile_at(pasted, pasted.len());
+        assert_eq!(untyped_of(&bindings, pasted), ["Review it, then $"]);
+        // Not that edit: the text changed elsewhere too.
+        let elsewhere = "Review this, then $lint:src";
+        let mut bindings = MentionBindings::untyped(server);
+        bindings.reconcile_replacing(elsewhere, selected.clone(), elsewhere.len());
+        let mut at_cursor = MentionBindings::untyped(server);
+        at_cursor.reconcile_at(elsewhere, elsewhere.len());
+        assert_eq!(bindings, at_cursor);
+        // Nothing changed: nothing becomes typed.
+        let mut bindings = MentionBindings::untyped(server);
+        bindings.reconcile_replacing(server, selected, server.len());
+        assert!(bindings.is_untyped());
+    }
+
+    /// Line breaks made `\n` move what is untyped along: a range that starts
+    /// or ends inside a `\r\n` takes the whole break, and a lone `\r` keeps
+    /// its place.
+    #[test]
+    fn line_breaks_made_newlines_move_what_is_untyped_along() {
+        let text = "ab\r\n$deploy\r\ntail\rend";
+        let mut bindings = MentionBindings::new(text).with_untyped_ranges([3..12, 14..17, 18..21]);
+        bindings.normalize_line_breaks();
+        let normalized = "ab\n$deploy\ntail\nend";
+        assert_eq!(bindings.text(), normalized);
+        assert_eq!(
+            untyped_of(&bindings, normalized),
+            ["\n$deploy\n", "ail", "end"]
+        );
+    }
+
     #[test]
     fn multimodal_expansion_attaches_recognized_image_without_text_inlining() {
         let dir = tempfile::tempdir().unwrap();
@@ -2255,14 +2512,18 @@ mod tests {
 
     /// Where the same change reads at more than one place and nothing says
     /// which, the reading that cuts no untyped word wins: `$lint ` before an
-    /// untyped `$deploy:prod` reads as typed before its `$`, not as
-    /// `lint $` typed after it.
+    /// untyped `$deploy:prod` reads as put in before its `$`, not as `lint $`
+    /// after it. Not the person's edit, what it puts inside untyped text
+    /// stays untyped; read at the person's cursor, it is typed.
     #[test]
     fn a_change_that_reads_at_more_than_one_place_keeps_untyped_words_whole() {
         let server = "Review it, then $deploy:prod";
         let typed_before = "Review it, then $lint $deploy:prod";
         let mut bindings = MentionBindings::untyped(server);
         bindings.reconcile(typed_before);
+        assert_eq!(untyped_of(&bindings, typed_before), [typed_before]);
+        let mut bindings = MentionBindings::untyped(server);
+        bindings.reconcile_at(typed_before, "Review it, then $lint ".len());
         assert_eq!(
             untyped_of(&bindings, typed_before),
             ["Review it, then ", "$deploy:prod"]
