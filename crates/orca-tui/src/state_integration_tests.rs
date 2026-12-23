@@ -9890,3 +9890,38 @@ fn alarm_delivery_replaces_the_fixed_wake_live_in_either_order() {
         matches!(live.transcript.messages.as_slice(), [ChatMessage::User(_), ChatMessage::Delivery(d)] if d == &alarm)
     );
 }
+
+/// A goal's next step starts without a message of the person's, so nothing
+/// but its start parts its reply from the step's before.
+#[test]
+fn a_goal_steps_reply_starts_a_paragraph_of_its_own() {
+    let step = |turn| TuiEvent::TurnStarted {
+        started_at_ms: None,
+        turn,
+        task: None,
+    };
+    let mut live = state();
+    for event in [
+        step(1),
+        TuiEvent::MessageDelta("The first step is done.".into()),
+        TuiEvent::AssistantStreamClosed,
+        step(2),
+        TuiEvent::MessageDelta("Now the second.".into()),
+        TuiEvent::AssistantStreamClosed,
+    ] {
+        live.update(event);
+    }
+    live.finish_assistant_stream();
+    let replies: Vec<_> = live
+        .transcript
+        .messages
+        .iter()
+        .map(|message| match message {
+            ChatMessage::Assistant(text) | ChatMessage::AssistantChunk { text, .. } => {
+                text.trim_end()
+            }
+            other => panic!("not a reply: {other:?}"),
+        })
+        .collect();
+    assert_eq!(replies, ["The first step is done.", "Now the second."]);
+}

@@ -445,7 +445,10 @@ fn a_reply_shows_once_while_a_workflow_runs_in_the_background() {
         }
     }
     assert_eq!(reply, "The answer is forty-two.");
-    assert!(workflow_shown, "the workflow's own state still reaches the screen");
+    assert!(
+        workflow_shown,
+        "the workflow's own state still reaches the screen"
+    );
     thread.shutdown().unwrap();
     host.shutdown().unwrap();
 }
