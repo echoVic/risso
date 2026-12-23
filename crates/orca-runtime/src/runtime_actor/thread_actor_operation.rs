@@ -228,7 +228,7 @@ impl ThreadActor {
             Ok(crate::rewind_view::BacktrackRetry::NotABacktrack) => Some(pending.batch.clone()),
             Ok(crate::rewind_view::BacktrackRetry::End { stop, terminal }) => {
                 pending.terminal = terminal;
-                stop
+                stop.map(|stop| *stop)
             }
             Ok(crate::rewind_view::BacktrackRetry::Missing) => {
                 self.resident_surface.commit.resolve_attempt(

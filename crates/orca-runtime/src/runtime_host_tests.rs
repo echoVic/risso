@@ -1065,7 +1065,7 @@ impl surface::SurfaceCommitLedger for StepFailingLedger {
         batch: &surface::SurfaceCommitBatch,
     ) -> Result<surface::SurfaceBatchReceipt, surface::SurfaceLedgerError> {
         if self.batches.last() != Some(&batch.batch_digest) {
-            self.batches.push(batch.batch_digest.clone());
+            self.batches.push(batch.batch_digest);
         }
         if self.batches.len() == self.step + 1 && !self.tries.is_empty() {
             match self.tries.remove(0) {

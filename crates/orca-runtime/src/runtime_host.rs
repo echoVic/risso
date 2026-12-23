@@ -12252,10 +12252,10 @@ fn bootstrap_recorded_surface(
     )?;
     match unended_backtrack.map(later_backtrack_end) {
         Some(LaterBacktrackEnd::Repair(repair)) => {
-            resident.commit.prepare_admission_repair(repair);
+            resident.commit.prepare_admission_repair(*repair);
         }
         Some(LaterBacktrackEnd::Terminal(terminal)) => {
-            resident.commit.prepare_admission_terminal(terminal);
+            resident.commit.prepare_admission_terminal(*terminal);
         }
         None => {}
     }
@@ -12419,13 +12419,13 @@ fn bind_runtime_surface(
 /// What the thread's actor tries again later for the end of a Backtrack
 /// operation that did not commit: its stop and Terminal, or its Terminal.
 enum LaterBacktrackEnd {
-    Repair(PendingSurfaceAdmissionRepair),
-    Terminal(PendingSurfaceAdmissionTerminal),
+    Repair(Box<PendingSurfaceAdmissionRepair>),
+    Terminal(Box<PendingSurfaceAdmissionTerminal>),
 }
 
 /// Hands the end of a Backtrack operation that did not commit to the
 /// actor's admission repair, as for a turn whose admission failed.
-fn later_backtrack_end(unended: crate::rewind_view::UnendedBacktrack) -> LaterBacktrackEnd {
+fn later_backtrack_end(unended: Box<crate::rewind_view::UnendedBacktrack>) -> LaterBacktrackEnd {
     let crate::rewind_view::UnendedBacktrack {
         fence,
         request_id,
@@ -12434,10 +12434,10 @@ fn later_backtrack_end(unended: crate::rewind_view::UnendedBacktrack) -> LaterBa
         terminal,
         batch,
         stopped,
-    } = unended;
+    } = *unended;
     let retry_at = tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
     if !stopped {
-        return LaterBacktrackEnd::Repair(PendingSurfaceAdmissionRepair {
+        return LaterBacktrackEnd::Repair(Box::new(PendingSurfaceAdmissionRepair {
             fence,
             batch,
             original_request_id: request_id,
@@ -12448,7 +12448,7 @@ fn later_backtrack_end(unended: crate::rewind_view::UnendedBacktrack) -> LaterBa
             legacy_terminal: None,
             goal_recovery_owned: false,
             retry_at,
-        });
+        }));
     }
     let operation_id = fence.operation_id.clone();
     let repair = surface::RetryFinalizationToken::new(
@@ -12458,7 +12458,7 @@ fn later_backtrack_end(unended: crate::rewind_view::UnendedBacktrack) -> LaterBa
         finalize_intent_id.clone(),
         terminal_commit_id.clone(),
         fence.thread_owner_epoch,
-        batch.batch_digest.clone(),
+        batch.batch_digest,
     );
     let value = surface::OperationTerminalAtCursor {
         operation_id: operation_id.clone(),
@@ -12468,9 +12468,9 @@ fn later_backtrack_end(unended: crate::rewind_view::UnendedBacktrack) -> LaterBa
         ),
         cursor: batch.cursor_after.clone(),
         commit_class: batch.commit_class.clone(),
-        batch_digest: batch.batch_digest.clone(),
+        batch_digest: batch.batch_digest,
     };
-    LaterBacktrackEnd::Terminal(PendingSurfaceAdmissionTerminal {
+    LaterBacktrackEnd::Terminal(Box::new(PendingSurfaceAdmissionTerminal {
         pending: PendingSurfaceTerminalCommit {
             batch,
             value,
@@ -12485,7 +12485,7 @@ fn later_backtrack_end(unended: crate::rewind_view::UnendedBacktrack) -> LaterBa
         },
         goal_recovery_owned: false,
         retry_at,
-    })
+    }))
 }
 
 fn hydrate_session_pinned_context_from_surface(
@@ -21198,15 +21198,15 @@ impl ThreadActor {
     /// Tries again later the end of a Backtrack operation that did not
     /// commit, as for a turn whose admission failed, so the operation does
     /// not hold the next turn.
-    fn end_backtrack_later(&mut self, unended: crate::rewind_view::UnendedBacktrack) {
+    fn end_backtrack_later(&mut self, unended: Box<crate::rewind_view::UnendedBacktrack>) {
         match later_backtrack_end(unended) {
             LaterBacktrackEnd::Repair(repair) => {
                 self.resident_surface
                     .commit
-                    .prepare_admission_repair(repair);
+                    .prepare_admission_repair(*repair);
             }
             LaterBacktrackEnd::Terminal(terminal) => {
-                self.cache_surface_admission_terminal_failure(terminal);
+                self.cache_surface_admission_terminal_failure(*terminal);
             }
         }
     }

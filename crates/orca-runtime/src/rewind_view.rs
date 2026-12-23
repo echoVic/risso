@@ -155,7 +155,7 @@ pub(crate) struct CutFailure {
     /// The Backtrack operation's end, when it did not commit in its tries:
     /// whoever can try again later takes it, or the operation stays open
     /// until the conversation opens again.
-    pub(crate) unended: Option<UnendedBacktrack>,
+    pub(crate) unended: Option<Box<UnendedBacktrack>>,
 }
 
 impl std::fmt::Debug for UnendedBacktrack {
@@ -254,12 +254,15 @@ pub(crate) fn cut_items<L: surface::SurfaceCommitLedger>(
     match (outcome, ended) {
         (Ok(()), Ok(())) => Ok(items.len()),
         (Err((_, error)), Ok(())) => Err(error.into()),
-        (outcome, Err((error, unended))) => Err(CutFailure {
-            error: outcome
-                .err()
-                .map_or_else(|| failed("finish", error), |(_, error)| error),
-            unended: Some(unended),
-        }),
+        (outcome, Err(failure)) => {
+            let (error, unended) = *failure;
+            Err(CutFailure {
+                error: outcome
+                    .err()
+                    .map_or_else(|| failed("finish", error), |(_, error)| error),
+                unended: Some(Box::new(unended)),
+            })
+        }
     }
 }
 
@@ -495,7 +498,7 @@ fn finish_backtrack<L: surface::SurfaceCommitLedger>(
     fence: &surface::SurfaceOperationFence,
     request_id: surface::SurfaceRequestId,
     unfinished: Option<Unfinished>,
-) -> Result<(), (surface::SurfaceCommitError, UnendedBacktrack)> {
+) -> Result<(), Box<(surface::SurfaceCommitError, UnendedBacktrack)>> {
     let new_id = || *uuid::Uuid::now_v7().as_bytes();
     let finalize_intent_id =
         surface::SurfaceFinalizeIntentId::try_from_bytes(new_id()).expect("generated UUID is v7");
@@ -539,7 +542,7 @@ fn finish_backtrack<L: surface::SurfaceCommitLedger>(
             &terminal_commit_id,
             reason,
         );
-        return Err((error, unended(stop, false)));
+        return Err(Box::new((error, unended(stop, false))));
     }
     let terminal = match stop_batch(
         coordinator.state().snapshot(),
@@ -561,13 +564,13 @@ fn finish_backtrack<L: surface::SurfaceCommitLedger>(
                     &stop,
                 )
             }) {
-                return Err((
+                return Err(Box::new((
                     error,
                     UnendedBacktrack {
                         terminal,
-                        ..unended(stop, false)
+                        ..unended(*stop, false)
                     },
-                ));
+                )));
             }
             terminal
         }
@@ -611,7 +614,7 @@ fn finish_backtrack<L: surface::SurfaceCommitLedger>(
             &terminal_batch,
         )
     })
-    .map_err(|error| (error, unended(terminal_batch.clone(), true)))
+    .map_err(|error| Box::new((error, unended(terminal_batch.clone(), true))))
 }
 
 fn backtrack_failure() -> surface::SafeDiagnosticText {
@@ -626,7 +629,10 @@ enum BacktrackStop {
     /// The generation stopped already, so: only the terminal is left.
     Stopped(surface::GenerationStopReason),
     /// The generation's stop, with the start of the finalization.
-    Stop(surface::SurfaceCommitBatch, surface::GenerationStopReason),
+    Stop(
+        Box<surface::SurfaceCommitBatch>,
+        surface::GenerationStopReason,
+    ),
 }
 
 /// The stop of the Backtrack operation's generation, built on the surface
@@ -653,13 +659,13 @@ fn stop_batch(
         terminal,
     );
     BacktrackStop::Stop(
-        stop_events(
+        Box::new(stop_events(
             snapshot,
             fence,
             finalize_intent_id,
             terminal_commit_id,
             reason.clone(),
-        ),
+        )),
         reason,
     )
 }
@@ -788,7 +794,7 @@ pub(crate) enum BacktrackRetry {
     /// The end, built on the surface as it is now: the generation's stop,
     /// unless it stopped already, and the terminal that goes with it.
     End {
-        stop: Option<surface::SurfaceCommitBatch>,
+        stop: Option<Box<surface::SurfaceCommitBatch>>,
         terminal: surface::OperationTerminal,
     },
     /// The operation never reached the ledger: there is nothing to end.
@@ -826,7 +832,7 @@ pub(crate) fn retry_backtrack_end<L: surface::SurfaceCommitLedger>(
             })
     }) {
         return Ok(BacktrackRetry::End {
-            stop: Some(stop),
+            stop: Some(Box::new(stop)),
             terminal: terminal_after(&reason, terminal),
         });
     }
