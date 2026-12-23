@@ -237,13 +237,13 @@ impl AppState {
         if self.suppress_background_main_session_output {
             return;
         }
-        // A surface completion can repeat the request when attaching mid-call.
-        if memory_heading.is_some()
-            && self.transcript.messages.iter().rev().any(|message| {
-                matches!(message, ChatMessage::ToolCall { id: row_id, name: row_name, status, .. }
-                if row_id == &id && row_name == &name && status == "running")
-            })
-        {
+        // A surface that attaches while a call runs, or waits to run, says
+        // again what it requested, as a completion of a memory call does:
+        // the call keeps its one row.
+        if self.transcript.messages.iter().rev().any(|message| {
+            matches!(message, ChatMessage::ToolCall { id: row_id, name: row_name, status, .. }
+            if row_id == &id && row_name == &name && status == "running")
+        }) {
             return;
         }
         // A tool call ends the model call that made it; what streams

@@ -784,6 +784,27 @@ impl AppState {
     }
 }
 
+/// What the TUI shows of the request of a call: its row, and a script
+/// tool's script.
+fn tool_request_events(request: &SurfaceToolRequest) -> Vec<TuiEvent> {
+    let mut events = vec![TuiEvent::tool_requested(
+        request.tool_call_id.as_str().to_string(),
+        request.name.as_str().to_string(),
+        tool_row_target(request),
+        Some(request.raw_arguments.as_str()),
+    )];
+    if request.name.as_str() == crate::script_run::SCRIPT_TOOL
+        && let Some(script) =
+            crate::script_run::script_from_arguments(request.raw_arguments.as_str())
+    {
+        events.push(TuiEvent::ToolScript {
+            id: request.tool_call_id.as_str().to_string(),
+            script,
+        });
+    }
+    events
+}
+
 fn tool_row_target(request: &SurfaceToolRequest) -> Option<String> {
     crate::hosted_session::alarm_or_schedule_row_target(
         request.name.as_str(),
@@ -1448,6 +1469,32 @@ impl TuiSurfaceProjection {
         Some((plan, at))
     }
 
+    /// The requests of the calls of the operation `operation_id` that have
+    /// not ended, in order. A surface that attaches after a call was
+    /// requested hears of it only as it ends: these give its row, with
+    /// what the call does, before that.
+    pub(crate) fn requests_of_unfinished_calls(
+        &self,
+        operation_id: &SurfaceOperationId,
+    ) -> Vec<TuiEvent> {
+        let (Some(turn_ids), Some(state)) = (
+            self.operation_turn_ids.get(operation_id),
+            self.reducer_state.as_ref(),
+        ) else {
+            return Vec::new();
+        };
+        state
+            .snapshot()
+            .tools
+            .iter()
+            .filter(|tool| {
+                tool.state != orca_runtime::surface::SurfaceToolViewState::Completed
+                    && turn_ids.contains(&tool.request.turn_id)
+            })
+            .flat_map(|tool| tool_request_events(&tool.request))
+            .collect()
+    }
+
     pub(crate) fn hydrate_after_delivery_watermark(
         &self,
         operation_id: &SurfaceOperationId,
@@ -1744,21 +1791,7 @@ impl TuiSurfaceProjection {
                     }
                 }
                 SurfaceEvent::Tool(ToolPatch::Requested { request }) => {
-                    projected.push(TuiEvent::tool_requested(
-                        request.tool_call_id.as_str().to_string(),
-                        request.name.as_str().to_string(),
-                        tool_row_target(request),
-                        Some(request.raw_arguments.as_str()),
-                    ));
-                    if request.name.as_str() == crate::script_run::SCRIPT_TOOL
-                        && let Some(script) =
-                            crate::script_run::script_from_arguments(request.raw_arguments.as_str())
-                    {
-                        projected.push(TuiEvent::ToolScript {
-                            id: request.tool_call_id.as_str().to_string(),
-                            script,
-                        });
-                    }
+                    projected.extend(tool_request_events(request));
                 }
                 SurfaceEvent::Tool(ToolPatch::ArgumentsProgress {
                     tool_call_id,

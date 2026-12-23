@@ -1328,9 +1328,18 @@ pub(crate) fn foreground_task(
         let _ = event_tx.send(TuiEvent::BackgroundTaskOutputAttached {
             task_id: task_id.to_string(),
         });
+        // The calls requested while the turn was in the background, which
+        // a turn that ended no longer has.
+        let unfinished = if terminal_status.is_none() {
+            projection.requests_of_unfinished_calls(&operation_id)
+        } else {
+            Vec::new()
+        };
         for event in projection
             .hydrate_after_delivery_watermark(&operation_id, &delivery_watermark)
             .map_err(|error| format!("typed TUI foreground hydration failed: {error:?}"))?
+            .into_iter()
+            .chain(unfinished)
         {
             let _ = event_tx.send(event);
         }
@@ -1696,9 +1705,13 @@ pub(crate) fn resolve_background_approval(
         let _ = event_tx.send(TuiEvent::BackgroundTaskOutputAttached {
             task_id: task_id.clone(),
         });
+        // The calls of the reply were requested before this attached: their
+        // rows show what they do before they run.
         for event in projection
             .hydrate_after_delivery_watermark(&operation_id, &delivery_watermark)
             .map_err(|error| format!("typed TUI approval hydration failed: {error:?}"))?
+            .into_iter()
+            .chain(projection.requests_of_unfinished_calls(&operation_id))
         {
             let _ = event_tx.send(event);
         }

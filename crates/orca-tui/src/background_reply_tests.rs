@@ -134,6 +134,42 @@ fn no_call_lacks_its_result(body: &serde_json::Value) {
     assert_eq!(calls, results, "each call has its one result: {body}");
 }
 
+/// The rows of the call `id` in the conversation, as (target, status).
+fn rows_of(state: &AppState, id: &str) -> Vec<(Option<String>, String)> {
+    state
+        .transcript
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            crate::transcript_state::ChatMessage::ToolCall {
+                id: row,
+                target,
+                status,
+                ..
+            } if row == id => Some((target.clone(), status.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the call `id` has one row, which names `command` and says
+/// `status`.
+fn one_row(state: &AppState, id: &str, command: &str, status: &str) -> bool {
+    rows_of(state, id) == [(Some(command.to_string()), status.to_string())]
+}
+
+/// Checks each call of `calls`, as (id, command, status), has exactly one
+/// row, which names its command and says `status`.
+fn one_row_per_call(state: &AppState, calls: &[(&str, &str, &str)]) {
+    for (id, command, status) in calls {
+        assert!(
+            one_row(state, id, command, status),
+            "{id}: {:?}",
+            rows_of(state, id)
+        );
+    }
+}
+
 /// Two calls the mode runs without asking: the reply parks on the first,
 /// the TUI lets it go on, and both run without a card.
 #[test]
@@ -417,6 +453,14 @@ fn a_reply_to_a_turn_brought_back_before_it_came_asks_in_the_conversation() {
     tui.until_event("the turn to end", |event| {
         matches!(event, TuiEvent::SessionCompleted { .. })
     });
+    one_row_per_call(
+        &tui.state,
+        &[
+            ("call-1", "echo first", "completed"),
+            // There is no such file.
+            ("call-2", "a.txt", "failed"),
+        ],
+    );
     tui.quit();
 }
 
@@ -537,6 +581,7 @@ fn a_turn_brought_back_after_it_parked_asks_in_the_conversation() {
     tui.until_event("the turn to end", |event| {
         matches!(event, TuiEvent::SessionCompleted { .. })
     });
+    one_row_per_call(&tui.state, &[("call-1", "echo first", "completed")]);
     tui.quit();
 }
 
@@ -945,6 +990,48 @@ fn allowing_a_parked_call_says_nothing_about_the_background() {
             .iter()
             .any(|line| line.contains("continues in the background")),
         "{said:?}"
+    );
+    tui.quit();
+}
+
+/// A parked reply with two calls is allowed: each call has exactly one
+/// row, which names its command, running before it runs and completed
+/// once it ran, as in a turn that ran in the foreground all along.
+#[test]
+fn an_allowed_reply_shows_each_call_once_with_its_command() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("bash", serde_json::json!({"command": "echo second"})),
+        ],
+        120,
+    );
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+
+    tui.until("the calls to show, running", |state| {
+        one_row(state, "call-1", "echo first", "running")
+            || one_row(state, "call-1", "echo first", "completed")
+                && one_row(state, "call-2", "echo second", "running")
+    });
+    tui.until("the second call to ask", |state| {
+        a_card_in_the_conversation(state).is_some()
+    });
+    assert!(one_row(&tui.state, "call-2", "echo second", "running"));
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    one_row_per_call(
+        &tui.state,
+        &[
+            ("call-1", "echo first", "completed"),
+            ("call-2", "echo second", "completed"),
+        ],
     );
     tui.quit();
 }
