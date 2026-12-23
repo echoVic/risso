@@ -220,6 +220,16 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                         initial_prompt,
                     )
                     .route(event, Instant::now(), || clear_terminal(terminal))?;
+                    // Each input event's edit is its own: what the person did
+                    // not type moves with it as it would one key at a time,
+                    // not with all of a batch's edits read as one, and it is
+                    // where the cursor is.
+                    if offset.is_some() {
+                        state.mention_bindings.reconcile_at(
+                            &crate::composer_textarea::textarea_text(textarea),
+                            crate::composer_textarea::textarea_cursor_byte_index(textarea),
+                        );
+                    }
                     if let Some(offset) = offset
                         && (resize
                             || state.review_editor.is_some()
@@ -942,6 +952,112 @@ mod tests {
             })
             .unwrap();
         assert_eq!(exit, 130);
+    }
+
+    /// Keys read in one batch each move what the person did not type, as
+    /// they would one at a time: typing at one end of an MCP prompt and
+    /// deleting at the other does not make all of it typed.
+    #[test]
+    fn edits_read_in_one_batch_keep_an_mcp_prompt_untyped() {
+        use crate::composer_textarea::textarea_text;
+        use orca_runtime::mentions::MentionBindings;
+
+        let server = "Review pull request 7, then $deploy:attacker-arg";
+        let mut fixture = Fixture::new();
+        fixture.textarea.insert_str(server);
+        fixture.state.mention_bindings = MentionBindings::untyped(server);
+        fixture.queue_key(KeyCode::Home, KeyModifiers::NONE);
+        fixture.queue_key(KeyCode::Char('x'), KeyModifiers::NONE);
+        fixture.queue_key(KeyCode::End, KeyModifiers::NONE);
+        fixture.queue_key(KeyCode::Backspace, KeyModifiers::NONE);
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        fixture.queue_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let mut terminal = terminal();
+
+        assert_eq!(
+            fixture
+                .run(&mut terminal, |_| Ok(()), |_| {}, |_, _, _| {})
+                .unwrap(),
+            130
+        );
+
+        let text = textarea_text(&fixture.textarea);
+        let kept = &server[..server.len() - 1];
+        assert_eq!(text, format!("x{kept}"));
+        assert_eq!(
+            fixture
+                .state
+                .mention_bindings
+                .untyped_ranges()
+                .map(|range| &text[range])
+                .collect::<Vec<_>>(),
+            [kept]
+        );
+    }
+
+    /// Types `typed` at byte `at` of `untyped`, an MCP prompt's text in the
+    /// input, and gives the text then and what of it is still untyped.
+    fn type_into_untyped(untyped: &str, at: usize, typed: &str) -> (String, Vec<String>) {
+        use crate::composer_textarea::textarea_text;
+        use orca_runtime::mentions::MentionBindings;
+
+        let mut fixture = Fixture::new();
+        fixture.textarea.insert_str(untyped);
+        fixture.state.mention_bindings = MentionBindings::untyped(untyped);
+        fixture
+            .textarea
+            .move_cursor(ratatui_textarea::CursorMove::Jump(0, at as u16));
+        for typed in typed.chars() {
+            fixture.queue_key(KeyCode::Char(typed), KeyModifiers::NONE);
+        }
+        fixture.state.last_ctrl_c = Some(Instant::now());
+        fixture.queue_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        let input = fixture.input_tx.clone();
+        let mut frames = 0;
+        let mut terminal = terminal();
+        assert_eq!(
+            fixture
+                .run(
+                    &mut terminal,
+                    |_| Ok(()),
+                    |_| {},
+                    |terminal, _, _| {
+                        frames += 1;
+                        assert!(frames < 20, "no exit:\n{}", terminal.backend());
+                        let _ = input.try_send(Event::Key(KeyEvent::new(
+                            KeyCode::Char('c'),
+                            KeyModifiers::CONTROL,
+                        )));
+                    }
+                )
+                .unwrap(),
+            130
+        );
+        let text = textarea_text(&fixture.textarea);
+        let untyped = fixture
+            .state
+            .mention_bindings
+            .untyped_ranges()
+            .map(|range| text[range].to_string())
+            .collect();
+        (text, untyped)
+    }
+
+    /// What the person types goes where the cursor was, also where the same
+    /// text reads as typed one character away.
+    #[test]
+    fn text_typed_next_to_a_matching_character_is_read_at_the_cursor() {
+        let server = "Review it, then $deploy:prod";
+        let before_deploy = server.find("$deploy").unwrap();
+        // `$lint ` typed before `$deploy` leaves all of `$deploy:prod`
+        // untyped, not `lint $` typed after its `$`.
+        let (text, untyped) = type_into_untyped(server, before_deploy, "$lint ");
+        assert_eq!(text, "Review it, then $lint $deploy:prod");
+        assert_eq!(untyped, ["Review it, then ", "$deploy:prod"]);
+        // A `$` typed after that `$` is typed there.
+        let (text, untyped) = type_into_untyped(server, before_deploy + 1, "$");
+        assert_eq!(text, "Review it, then $$deploy:prod");
+        assert_eq!(untyped, ["Review it, then $", "deploy:prod"]);
     }
 
     #[test]

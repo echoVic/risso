@@ -19,7 +19,7 @@ use std::{
 };
 
 use orca_core::budget::BudgetUsage;
-use orca_core::config::DelegationSnapshot;
+use orca_core::config::{DelegationSnapshot, ReasoningEffort};
 use orca_core::conversation::{
     Conversation, DATE_CONTEXT_FRAGMENT_ID, DATE_CONTEXT_MAX_TOKENS, GOAL_CONTEXT_FRAGMENT_ID,
     GOAL_CONTEXT_MAX_TOKENS, ImageInput, InstructionScope, InternalContextFragment,
@@ -1338,6 +1338,11 @@ pub(crate) struct AgentContinuationRecord {
     pub(crate) subagent_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) frozen_agent: Option<FrozenAgentConfig>,
+    /// The effort frozen with a custom agent. Kept beside its definition,
+    /// which v0.6.5 reads with `deny_unknown_fields`, and out of the
+    /// compatibility hash, so v0.6.5 resumes the agent at its own effort.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
     /// Reference to the shared provider request prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) fork_prefix_ref: Option<Sha256Digest>,
@@ -1383,6 +1388,8 @@ pub(crate) struct ContinuationCompatibility {
     /// Stable child-agent type identity.
     pub(crate) subagent_type: String,
     pub(crate) frozen_agent: Option<FrozenAgentConfig>,
+    /// The effort frozen with a custom agent; `None` for any other.
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
     /// Effective model identity after runtime inheritance is resolved.
     pub(crate) model: Option<String>,
     /// Isolation policy used by the child agent.
@@ -1410,6 +1417,37 @@ pub(crate) fn compute_continuation_compatibility_hash(
     mcp_registry: &McpRegistry,
     external_tools: &[ExternalToolConfig],
     frozen_agent: Option<&FrozenAgentConfig>,
+) -> Result<Sha256Digest, AgentContinuationError> {
+    continuation_compatibility_hash(
+        subagent_type,
+        model,
+        isolation,
+        effective_cwd,
+        worktree,
+        delegation,
+        mcp_registry,
+        external_tools,
+        frozen_agent,
+        None,
+    )
+}
+
+/// The compatibility digest, with `effort_in_definition` inside the frozen
+/// definition when given: the hash a build that froze the effort there
+/// computed. A frozen definition is never written with an effort, so
+/// otherwise none is hashed, as in v0.6.5.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn continuation_compatibility_hash(
+    subagent_type: &SubagentType,
+    model: Option<&str>,
+    isolation: SubagentIsolation,
+    effective_cwd: &str,
+    worktree: Option<&WorktreeBinding>,
+    delegation: &DelegationSnapshot,
+    mcp_registry: &McpRegistry,
+    external_tools: &[ExternalToolConfig],
+    frozen_agent: Option<&FrozenAgentConfig>,
+    effort_in_definition: Option<ReasoningEffort>,
 ) -> Result<Sha256Digest, AgentContinuationError> {
     let mut mcp_tools = mcp_registry.tools();
     mcp_tools.sort_by(|left, right| {
@@ -1457,6 +1495,14 @@ pub(crate) fn compute_continuation_compatibility_hash(
                 message: error.to_string(),
             }
         })?;
+        if let Some(effort) = effort_in_definition {
+            payload["frozen_agent"]["definition"]["reasoning_effort"] =
+                serde_json::to_value(effort).map_err(|error| {
+                    AgentContinuationError::Persistence {
+                        message: error.to_string(),
+                    }
+                })?;
+        }
     }
     canonical_json_bytes(&payload)
         .map(Sha256Digest::digest)
@@ -1507,6 +1553,26 @@ pub(crate) fn compute_resumable_model_compatibility(
     let Some(source) = source else {
         return Ok((canonical_model, canonical_hash));
     };
+    // A build of this branch froze a custom agent's effort inside its
+    // definition and hashed it there; nothing else of it differs.
+    if canonical_hash != source.compatibility.compatibility_hash
+        && source.compatibility.model == canonical_model
+        && let (Some(effort), Some(frozen)) = (source.compatibility.reasoning_effort, frozen_agent)
+        && continuation_compatibility_hash(
+            subagent_type,
+            canonical_model.as_deref(),
+            isolation,
+            effective_cwd,
+            worktree,
+            &canonical_delegation,
+            mcp_registry,
+            external_tools,
+            Some(frozen),
+            Some(effort),
+        )? == source.compatibility.compatibility_hash
+    {
+        return Ok((canonical_model, source.compatibility.compatibility_hash));
+    }
     let source_model = source.compatibility.model.as_deref();
     if source_model.map(orca_core::model::canonical_model_name) != canonical_model.as_deref()
         || source_model == canonical_model.as_deref()
@@ -1667,6 +1733,7 @@ impl From<&AgentContinuationRecord> for PreparedContinuation {
             compatibility: ContinuationCompatibility {
                 subagent_type: record.subagent_type.clone(),
                 frozen_agent: record.frozen_agent.clone(),
+                reasoning_effort: record.reasoning_effort,
                 model: record.model.clone(),
                 isolation: record.isolation,
                 effective_cwd: record.effective_cwd.clone(),
@@ -2635,8 +2702,18 @@ fn read_record(
             found: schema_version,
         });
     }
-    let record: AgentContinuationRecord = serde_json::from_value(value)
+    let mut record: AgentContinuationRecord = serde_json::from_value(value)
         .map_err(|_| corrupt_record("continuation record does not match its schema"))?;
+    // A build that saved a custom agent's effort inside its frozen
+    // definition: it moves beside it, where it is kept now. The hash that
+    // build computed is accepted on resume.
+    if let Some(effort) = record
+        .frozen_agent
+        .as_mut()
+        .and_then(|frozen| frozen.definition.reasoning_effort.take())
+    {
+        record.reasoning_effort.get_or_insert(effort);
+    }
     validate_record(&record, Some(continuation_id), Some(parent_session_id))?;
     Ok(record)
 }
@@ -2993,6 +3070,7 @@ impl ChildAgentCoordinator {
                 && record.current_attempt.prompt_id == input.prompt_id
                 && record.subagent_type == input.compatibility.subagent_type
                 && record.frozen_agent == input.compatibility.frozen_agent
+                && record.reasoning_effort == input.compatibility.reasoning_effort
                 && existing_fork_prefix_ref == fork_prefix_ref
                 && record.model == input.compatibility.model
                 && record.isolation == input.compatibility.isolation
@@ -3028,6 +3106,7 @@ impl ChildAgentCoordinator {
             latest_task_id: input.task_id,
             subagent_type: input.compatibility.subagent_type,
             frozen_agent: input.compatibility.frozen_agent,
+            reasoning_effort: input.compatibility.reasoning_effort,
             fork_prefix_ref,
             model: input.compatibility.model,
             isolation: input.compatibility.isolation,
@@ -3943,6 +4022,7 @@ fn validate_resume_request(
     let compatibility = &input.compatibility;
     if record.subagent_type != compatibility.subagent_type
         || record.frozen_agent != compatibility.frozen_agent
+        || record.reasoning_effort != compatibility.reasoning_effort
         || record.model != compatibility.model
         || record.isolation != compatibility.isolation
         || Path::new(&record.effective_cwd) != Path::new(&compatibility.effective_cwd)
@@ -3981,6 +4061,7 @@ fn validate_prepared_identity(
     if record.current_attempt.prompt_id != prepared.prompt_id
         || record.subagent_type != prepared.compatibility.subagent_type
         || record.frozen_agent != prepared.compatibility.frozen_agent
+        || record.reasoning_effort != prepared.compatibility.reasoning_effort
         || record.model != prepared.compatibility.model
         || record.isolation != prepared.compatibility.isolation
         || record.effective_cwd != prepared.compatibility.effective_cwd
@@ -5009,6 +5090,7 @@ mod tests {
             compatibility: ContinuationCompatibility {
                 subagent_type: "general".into(),
                 frozen_agent: None,
+                reasoning_effort: None,
                 model: Some(orca_core::model::PRO_MODEL.into()),
                 isolation: SubagentIsolation::None,
                 effective_cwd: std::env::temp_dir().display().to_string(),
@@ -5682,6 +5764,7 @@ mod tests {
             compatibility: ContinuationCompatibility {
                 subagent_type: "general".to_string(),
                 frozen_agent: None,
+                reasoning_effort: None,
                 model: Some(orca_core::model::LEGACY_VISION_MODEL.to_string()),
                 isolation: SubagentIsolation::None,
                 effective_cwd: "/workspace".to_string(),
@@ -5774,6 +5857,7 @@ mod tests {
                 compatibility: ContinuationCompatibility {
                     subagent_type: "general".to_string(),
                     frozen_agent: None,
+                    reasoning_effort: None,
                     model: Some("test-model".to_string()),
                     isolation: SubagentIsolation::None,
                     effective_cwd: std::env::temp_dir().display().to_string(),
@@ -5842,6 +5926,7 @@ mod tests {
                 },
                 delegation: DelegationSnapshot::default(),
             }),
+            reasoning_effort: None,
             model: None,
             isolation: SubagentIsolation::None,
             effective_cwd: home.path().display().to_string(),

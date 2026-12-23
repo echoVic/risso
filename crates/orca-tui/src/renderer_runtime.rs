@@ -378,8 +378,8 @@ impl RendererRuntimeEventOwner {
         }
         let text = textarea_text(textarea);
         let cursor = textarea_cursor_byte_index(textarea);
-        state.mention_bindings.reconcile(&text);
-        state.atomic_skill_tokens.reconcile(&text);
+        state.mention_bindings.reconcile_at(&text, cursor);
+        state.atomic_skill_tokens.reconcile_at(&text, cursor);
         state.composer_images.reconcile(&text);
         self.mention_search
             .sync_at_cursor(&text, cursor, mention_enabled, state, now);

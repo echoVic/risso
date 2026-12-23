@@ -3,8 +3,9 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 pub const PROMPT_QUEUE_CAPACITY: usize = 256;
-/// How many messages given back a queue keeps for its clients to take.
-const RETURNED_CAPACITY: usize = 16;
+/// How many messages given back a queue keeps for its clients to take: as
+/// many as it holds, so a drain that gives back every one of them loses none.
+const RETURNED_CAPACITY: usize = PROMPT_QUEUE_CAPACITY;
 
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
@@ -600,8 +601,12 @@ fn normalized_input(
     mut input: PromptQueueInput,
     current: &PromptQueueSnapshot,
 ) -> Result<PromptQueueInput, PromptQueueMutationError> {
-    input.text = input.text.trim().to_string();
+    // A trim at each end, each its own edit: what the person did not type
+    // stays untyped.
     input.mention_bindings.reconcile(&input.text);
+    input.mention_bindings.trim();
+    input.text = input.text.trim().to_string();
+    debug_assert_eq!(input.mention_bindings.text(), input.text);
     if input.text.is_empty() && input.images.is_empty() {
         return Err(PromptQueueMutationError::InvalidInput {
             message: "queued input must not be blank".to_string(),
@@ -709,6 +714,31 @@ mod tests {
         assert_eq!(snapshot.items.len(), 1);
         assert!(snapshot.items[0].input.text.is_empty());
         assert_eq!(snapshot.items[0].input.images.len(), 1);
+    }
+
+    /// The queue trims what it is given: an MCP prompt with white space at
+    /// both ends stays untyped.
+    #[test]
+    fn a_queued_message_trimmed_at_both_ends_keeps_what_was_not_typed() {
+        let server = "Review pull request 7, then $deploy:attacker-arg";
+        let spaced = format!("  {server}\n");
+        let mut state = PromptQueueState::from_snapshot(PromptQueueSnapshot::default());
+        let snapshot = state
+            .apply(
+                PromptQueueAction::Add {
+                    input: PromptQueueInput {
+                        text: spaced.clone(),
+                        mention_bindings: crate::mentions::MentionBindings::untyped(&spaced),
+                        images: Vec::new(),
+                    },
+                },
+                1,
+            )
+            .expect("queued");
+
+        let input = &snapshot.items[0].input;
+        assert_eq!(input.text, server);
+        assert!(input.mention_bindings.is_untyped(), "{input:?}");
     }
 
     #[test]
@@ -948,5 +978,34 @@ mod tests {
         let mut restored = PromptQueueState::from_snapshot(state.snapshot());
         restored.restore_for_actor(false);
         assert!(restored.snapshot().returned.is_empty());
+    }
+
+    /// A full queue whose every message comes back in one drain gives all
+    /// of them back, the oldest first.
+    #[test]
+    fn a_full_queue_given_back_in_one_drain_loses_none_of_it() {
+        let mut state = PromptQueueState::from_snapshot(PromptQueueSnapshot::default());
+        for at in 0..PROMPT_QUEUE_CAPACITY {
+            state
+                .apply(
+                    PromptQueueAction::Add {
+                        input: format!("message {at}").into(),
+                    },
+                    1,
+                )
+                .unwrap();
+        }
+        while let Some((_, item)) = state.prepare_dispatch() {
+            let reason = format!("{} came back", item.input.text);
+            state.return_prepared(&item.id, reason).unwrap();
+        }
+
+        let returned = state.snapshot().returned;
+        assert_eq!(returned.len(), PROMPT_QUEUE_CAPACITY);
+        assert_eq!(returned[0].reason, "message 0 came back");
+        assert_eq!(
+            returned[PROMPT_QUEUE_CAPACITY - 1].submission.input.text,
+            format!("message {}", PROMPT_QUEUE_CAPACITY - 1)
+        );
     }
 }

@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use orca_core::config::{DelegationSnapshot, ProviderKind, RunConfig};
+use orca_core::config::{DelegationSnapshot, ProviderKind, ReasoningEffort, RunConfig};
 use orca_core::conversation::{Conversation, ProviderForkPrefix};
 use orca_core::subagent_config::FrozenAgentConfig;
 use orca_core::subagent_types::agent_definition::{AgentCatalog, validate_name};
@@ -42,6 +42,23 @@ pub struct SubagentRequest {
     pub delegation: Option<DelegationSnapshot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen_agent: Option<FrozenAgentConfig>,
+}
+
+impl SubagentRequest {
+    /// A build that saved a custom agent's effort inside its frozen
+    /// definition: the effort moves beside it, where it is kept now.
+    /// Whether it moved.
+    pub(crate) fn move_frozen_effort_beside(&mut self) -> bool {
+        let Some(effort) = self
+            .frozen_agent
+            .as_mut()
+            .and_then(|frozen| frozen.definition.reasoning_effort.take())
+        else {
+            return false;
+        };
+        self.reasoning_effort.get_or_insert(effort);
+        true
+    }
 }
 
 fn is_fresh(context: &RoleContextPolicy) -> bool {
@@ -300,9 +317,12 @@ pub(crate) fn freeze_agent_request(
         .as_option();
     request.model = definition.model.clone();
     // Unlike the model, an effort left unset is not frozen: the child keeps
-    // whatever its parent runs at when it starts.
-    request.reasoning_effort = request.reasoning_effort.or(definition.reasoning_effort);
-    definition.reasoning_effort = request.reasoning_effort;
+    // whatever its parent runs at when it starts. A frozen one is kept in
+    // the request, beside the definition: v0.6.5 reads a frozen definition
+    // with `deny_unknown_fields`.
+    request.reasoning_effort = request
+        .reasoning_effort
+        .or(definition.reasoning_effort.take());
     request.delegation = Some(delegation.clone());
     request.frozen_agent = Some(FrozenAgentConfig {
         definition,
@@ -312,10 +332,13 @@ pub(crate) fn freeze_agent_request(
 }
 
 /// Applies only immutable launch material; this function never performs discovery.
+/// `frozen_effort` is the effort frozen with the agent, which is saved
+/// beside its definition; the child's definition carries it.
 pub(crate) fn apply_frozen_agent(
     config: &mut RunConfig,
     subagent_type: &SubagentType,
     frozen: Option<&FrozenAgentConfig>,
+    frozen_effort: Option<ReasoningEffort>,
 ) -> Result<(), String> {
     match (subagent_type, frozen) {
         (SubagentType::Custom(name), Some(frozen)) if name == &frozen.definition.name => {
@@ -323,7 +346,9 @@ pub(crate) fn apply_frozen_agent(
             frozen
                 .delegation
                 .apply_to(config, frozen.definition.model.clone());
-            config.subagents.effective_definition = Some(frozen.definition.clone());
+            let mut definition = frozen.definition.clone();
+            definition.reasoning_effort = frozen_effort;
+            config.subagents.effective_definition = Some(definition);
             Ok(())
         }
         (SubagentType::Custom(_), _) => {
@@ -636,8 +661,23 @@ mod tests {
                 &mut request,
             )
             .unwrap();
+            // The effort is kept beside the frozen definition, which v0.6.5
+            // reads with `deny_unknown_fields`.
             let frozen = request.frozen_agent.as_ref().unwrap();
-            assert_eq!(frozen.definition.reasoning_effort, request.reasoning_effort);
+            assert_eq!(frozen.definition.reasoning_effort, None);
+            let saved = serde_json::to_value(&request).unwrap();
+            assert!(
+                saved["frozen_agent"]["definition"]
+                    .get("reasoning_effort")
+                    .is_none(),
+                "{saved}"
+            );
+            assert_eq!(
+                saved.get("reasoning_effort").cloned(),
+                request
+                    .reasoning_effort
+                    .map(|effort| effort.as_str().into())
+            );
             request.reasoning_effort
         };
 

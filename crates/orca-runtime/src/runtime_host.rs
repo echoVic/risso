@@ -13215,7 +13215,8 @@ enum PromptPiece {
 /// `None` when they typed all of it. Pieces join with a line break, and
 /// empty pieces are left out. `record` is the request's: the byte ranges of
 /// the joined text that were typed, which only the text pieces can be; one
-/// that does not fit the text says nothing was.
+/// that does not fit the text says nothing was. An image's label counts as
+/// typed beside typed text, and not in a prompt none of whose text was.
 fn join_prompt_pieces<'a>(
     pieces: impl IntoIterator<Item = (std::borrow::Cow<'a, str>, PromptPiece)>,
     record: Option<&orca_core::conversation::TypedParts>,
@@ -13241,9 +13242,14 @@ fn join_prompt_pieces<'a>(
     });
     let mut typed = Vec::new();
     let mut whole = true;
+    let mut text_typed = false;
     for (span, kind) in spans {
         match (kind, &record) {
-            (PromptPiece::Image, _) | (PromptPiece::Text, None) => typed.push(span),
+            (PromptPiece::Image, _) => typed.push(span),
+            (PromptPiece::Text, None) => {
+                typed.push(span);
+                text_typed = true;
+            }
             (PromptPiece::Text, Some(record)) => {
                 let before = typed.len();
                 typed.extend(
@@ -13252,10 +13258,16 @@ fn join_prompt_pieces<'a>(
                         .map(|range| range.start.max(span.start)..range.end.min(span.end))
                         .filter(|range| range.start < range.end),
                 );
+                text_typed |= typed.len() > before;
                 whole &= typed[before..] == [span];
             }
             (PromptPiece::Embedded, _) => whole = false,
         }
+    }
+    // A prompt the person typed none of the text of, such as an MCP
+    // prompt with an image, they typed nothing of: the labels are Risso's.
+    if !whole && !text_typed {
+        typed.clear();
     }
     (
         text,
@@ -19082,13 +19094,7 @@ impl ThreadActor {
             // The message goes back to the person with why, and the ones
             // behind it go on.
             Err(error) => {
-                let Some(returned) = self.prompt_queue.return_prepared(&item.id, error.clone())
-                else {
-                    return self.reject_prompt_queue_dispatch(error, "mention expansion");
-                };
-                let _ = self.persist_prompt_queue(&returned);
-                self.handle.prompt_queue_updates.send_replace(returned);
-                return self.try_drain_prompt_queue();
+                return self.return_prepared_queue_message(&item.id, error, "mention expansion");
             }
         };
         let crate::mentions::ExpandedPrompt {
@@ -19113,6 +19119,17 @@ impl ThreadActor {
         // After admission the active operation owns the head and is cancelled.
         if self.close_stopped_idle_task_queue() {
             return;
+        }
+        // Images the surface would refuse, such as ones each within its
+        // inline limit but over it together, would pause the queue: the
+        // message goes back to the person with why, as one whose mentions
+        // cannot be read does.
+        if self.task_prompt_queue.is_none()
+            && started.surface_observers.is_some()
+            && self.resident_surface.0.is_some()
+            && let Some(reason) = thread_actor_operation::surface_refused_images(&images)
+        {
+            return self.return_prepared_queue_message(&item.id, reason, "image admission");
         }
         self.reset_alarm_wakes();
         let start = match self.start_runtime_turn_on_surface(
@@ -19165,6 +19182,22 @@ impl ThreadActor {
                 self.reject_prompt_queue_dispatch(error.to_string(), "runtime start reply")
             }
         }
+    }
+
+    /// Gives the prepared queued message back to the person with why, and
+    /// goes on with the ones behind it.
+    fn return_prepared_queue_message(
+        &mut self,
+        id: &crate::prompt_queue::QueuedSubmissionId,
+        reason: String,
+        boundary: &str,
+    ) {
+        let Some(returned) = self.prompt_queue.return_prepared(id, reason.clone()) else {
+            return self.reject_prompt_queue_dispatch(reason, boundary);
+        };
+        let _ = self.persist_prompt_queue(&returned);
+        self.handle.prompt_queue_updates.send_replace(returned);
+        self.try_drain_prompt_queue();
     }
 
     fn reject_prompt_queue_dispatch(&mut self, message: String, boundary: &str) {

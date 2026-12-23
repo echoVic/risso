@@ -4770,6 +4770,240 @@ fn custom_agent_discovery_launch_and_restart_resume_freeze_changed_and_deleted_f
     );
 }
 
+fn frozen_custom_effort_executor<W: io::Write>(
+    config: &RunConfig,
+    request: &ChildAgentRequest,
+    runtime: &mut ChildAgentRuntime<'_, W>,
+    cost: &mut CostTracker,
+) -> io::Result<ChildAgentResult> {
+    let mut result = frozen_custom_child_executor(config, request, runtime, cost)?;
+    result.final_message = Some(format!("effort={}", config.reasoning_effort.as_str()));
+    Ok(result)
+}
+
+fn execute_custom_effort_fixture(
+    config: &RunConfig,
+    cwd: &std::path::Path,
+    registry: &TaskRegistry,
+    arguments: serde_json::Value,
+) -> tool_types::ToolResult {
+    let request = tool_types::ToolRequest {
+        raw_arguments: Some(arguments.to_string()),
+        ..subagent_request("custom-effort")
+    };
+    let mut events = EventFactory::new("custom-effort".into());
+    let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+    let mut cost = CostTracker::new(None);
+    let mut error = None;
+    super::execute_subagent_tool(
+        config,
+        cwd,
+        &mut events,
+        &mut sink,
+        &request,
+        0,
+        &ProjectInstructions::default(),
+        &MemoryBlock::default(),
+        &McpRegistry::default(),
+        &HookRunner::default(),
+        false,
+        &mut cost,
+        &CancelToken::new(),
+        registry,
+        None,
+        None,
+        frozen_custom_effort_executor::<io::Sink>,
+        &mut error,
+        None,
+    )
+    .expect("custom effort call")
+    .0
+}
+
+/// Every saved JSON file under `root` that holds a frozen agent.
+fn files_with_a_frozen_agent(
+    root: &std::path::Path,
+) -> Vec<(std::path::PathBuf, serde_json::Value)> {
+    fn frozen_in(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.contains_key("frozen_agent") || map.values().any(frozen_in)
+            }
+            serde_json::Value::Array(items) => items.iter().any(frozen_in),
+            _ => false,
+        }
+    }
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+                && let Ok(value) =
+                    serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap())
+                && frozen_in(&value)
+            {
+                found.push((path, value));
+            }
+        }
+    }
+    found
+}
+
+/// Each frozen definition in `value`, read as v0.6.5 reads one: with
+/// `deny_unknown_fields`.
+fn read_frozen_definitions_as_v065(value: &serde_json::Value) -> usize {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct EarlierDefinition {
+        name: String,
+        description: String,
+        system_prompt: String,
+        allowed_tools: Vec<String>,
+        model: Option<String>,
+    }
+    match value {
+        serde_json::Value::Object(map) => {
+            let own = map.get("frozen_agent").map_or(0, |frozen| {
+                serde_json::from_value::<EarlierDefinition>(frozen["definition"].clone())
+                    .unwrap_or_else(|error| panic!("v0.6.5 refuses {frozen}: {error}"));
+                1
+            });
+            own + map
+                .values()
+                .map(read_frozen_definitions_as_v065)
+                .sum::<usize>()
+        }
+        serde_json::Value::Array(items) => items.iter().map(read_frozen_definitions_as_v065).sum(),
+        _ => 0,
+    }
+}
+
+/// v0.6.5 reads a frozen agent definition with `deny_unknown_fields`, and
+/// refused a whole conversation over an effort saved inside one. The effort
+/// is saved beside it, with the task and with the continuation, and a
+/// resume still runs at it; a continuation a build of this branch saved
+/// with the effort inside, and hashed with it there, resumes too.
+#[test]
+fn a_custom_agents_effort_is_saved_beside_its_frozen_definition_and_kept_on_resume() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let agents = home.path().join("agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    std::fs::write(
+        agents.join("audit.md"),
+        "---\nname: audit\ndescription: Inspect source\nextends: code_reviewer\ntools: [read_file, grep, bash]\nmodel: deepseek-flash\nreasoning_effort: low\n---\nOriginal immutable instructions.\n",
+    )
+    .unwrap();
+    let mut config = config(SubagentConfig::default());
+    config.subagents.inherited_tools = Some(vec!["read_file".into(), "subagent".into()]);
+    let open = || {
+        TaskRegistry::new_persistent("custom-effort".into(), storage.path().to_path_buf()).unwrap()
+    };
+    let run = |arguments: serde_json::Value| {
+        let registry = open();
+        let result = execute_custom_effort_fixture(&config, cwd.path(), &registry, arguments);
+        assert_eq!(
+            result.status,
+            tool_types::ToolStatus::Completed,
+            "{:?}",
+            result.error
+        );
+        result.output.unwrap_or_default()
+    };
+
+    let first = run(serde_json::json!({"mode": "sync",
+        "description": "inspect", "prompt": "First request", "subagent_type": "audit"
+    }));
+    assert!(first.contains("effort=low"), "{first}");
+
+    let saved = files_with_a_frozen_agent(storage.path());
+    assert!(!saved.is_empty(), "nothing saved a frozen agent");
+    let continuation = saved
+        .iter()
+        .find(|(_, value)| value.get("continuation_id").is_some())
+        .map(|(path, value)| (path.clone(), value.clone()))
+        .expect("a continuation record");
+    for (path, value) in &saved {
+        assert!(
+            read_frozen_definitions_as_v065(value) > 0,
+            "{}",
+            path.display()
+        );
+    }
+    assert_eq!(
+        continuation.1["reasoning_effort"], "low",
+        "{}",
+        continuation.1
+    );
+
+    let selector = continuation.1["continuation_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The frozen effort is the agent's: a later call cannot change it.
+    let resumed = run(serde_json::json!({"mode": "sync",
+        "description": "continue", "prompt": "Continue", "resume_from": selector,
+        "reasoning_effort": "high"
+    }));
+    assert!(resumed.contains("effort=low"), "{resumed}");
+
+    // A build of this branch saved the effort inside the definition and
+    // hashed it there.
+    let (path, mut record) = files_with_a_frozen_agent(storage.path())
+        .into_iter()
+        .find(|(_, value)| value["continuation_id"] == selector.as_str())
+        .unwrap();
+    let payload = |frozen: &serde_json::Value| {
+        let digest = crate::runtime_surface::Sha256Digest::digest(
+            crate::agent_continuation::canonical_json_bytes(&serde_json::json!({
+                "schema_version": 1,
+                "subagent_type": orca_core::subagent_types::SubagentType::from_str(
+                    record["subagent_type"].as_str().unwrap()
+                ),
+                "model": record["model"],
+                "isolation": record["isolation"],
+                "effective_cwd": record["effective_cwd"],
+                "worktree": serde_json::Value::Null,
+                "delegation": frozen["delegation"],
+                "mcp_tools": [],
+                "external_tools": [],
+                "frozen_agent": frozen,
+            }))
+            .unwrap(),
+        );
+        serde_json::to_value(digest).unwrap()
+    };
+    assert_eq!(
+        payload(&record["frozen_agent"]),
+        record["compatibility_hash"]
+    );
+    let mut frozen = record["frozen_agent"].clone();
+    frozen["definition"]["reasoning_effort"] = "low".into();
+    record["compatibility_hash"] = payload(&frozen);
+    record["frozen_agent"] = frozen;
+    record.as_object_mut().unwrap().remove("reasoning_effort");
+    std::fs::write(&path, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+
+    let resumed = run(serde_json::json!({"mode": "sync",
+        "description": "continue", "prompt": "Continue again", "resume_from": selector
+    }));
+    assert!(resumed.contains("effort=low"), "{resumed}");
+    for (path, value) in files_with_a_frozen_agent(storage.path()) {
+        read_frozen_definitions_as_v065(&value);
+        if value["continuation_id"] == selector.as_str() {
+            assert_eq!(value["reasoning_effort"], "low", "{}", path.display());
+        }
+    }
+}
+
 #[test]
 fn custom_agent_unknown_or_untrusted_is_rejected_before_execution() {
     let home = tempfile::tempdir().unwrap();

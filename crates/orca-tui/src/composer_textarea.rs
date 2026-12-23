@@ -308,9 +308,10 @@ pub(crate) fn expand_pending_pastes_with_bindings(
 
     let mut expanded = visible_text.to_string();
     bindings.reconcile(&expanded);
+    // Each paste is its own edit, at the place it is known to be.
     for (start, end, actual) in replacements.into_iter().rev() {
         expanded.replace_range(start..end, actual);
-        bindings.reconcile(&expanded);
+        bindings.replace_range(start..end, actual);
     }
     expanded
 }

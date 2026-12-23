@@ -268,6 +268,8 @@ fn delete_composer_image_attachment(
     let Some((next, next_cursor)) = state.composer_images.remove_for_key(key, &text, cursor) else {
         return false;
     };
+    // The text as it was, then the label's one edit.
+    state.mention_bindings.reconcile(&text);
     state.mention_bindings.reconcile(&next);
     state.atomic_skill_tokens.reconcile(&next);
     *textarea = make_textarea_with_text_at_cursor(&next, next_cursor, vim_state, theme);
@@ -307,10 +309,11 @@ pub(crate) fn delete_atomic_skill_token(
         return false;
     };
 
+    state.mention_bindings.reconcile(&text);
     let mut next = text;
     next.replace_range(range.clone(), "");
     state.atomic_skill_tokens.reconcile(&next);
-    state.mention_bindings.reconcile(&next);
+    state.mention_bindings.replace_range(range.clone(), "");
     state.mention.clear_projection();
     state.reset_history_navigation();
     *textarea = make_textarea_with_text_at_cursor(&next, range.start, vim_state, theme);

@@ -655,6 +655,60 @@ fn a_prompts_record_says_what_of_it_was_typed() {
     }
 }
 
+/// A prompt the person typed none of the text of, such as an MCP prompt
+/// sent with an image, is one they typed nothing of: the labels Risso writes
+/// for its images are not typed either. Esc and `/rewind` give all of it
+/// back, marked as not typed, not the labels alone. A queued message is
+/// sent as the same request.
+#[test]
+fn a_prompt_whose_only_typed_parts_would_be_image_labels_has_nothing_typed() {
+    use orca_core::conversation::{RestoredPrompt, TypedParts, restored_prompt};
+    let server = "Review pull request 7, then $deploy:attacker-arg";
+    let image = surface::SurfaceInputRequestBlock::Image {
+        source: surface::SurfaceImageSource::Url {
+            url: surface::CanonicalUri::try_new("https://example.com/image.png").unwrap(),
+        },
+        detail: surface::SurfaceImageDetail::Low,
+    };
+    let request = surface::SurfaceInputRequest::prompt(
+        server,
+        Some(&TypedParts::none()),
+        [image.clone(), image.clone()],
+    );
+    let resolved = resolve_surface_input(&request).unwrap();
+    let text = format!("{server}\n[Image #1]\n[Image #2]");
+    assert_eq!(resolved.canonical_text.as_str(), text);
+    let typed = surface_input_typed_parts(&resolved);
+    assert_eq!(typed, Some(TypedParts::none()));
+    assert_eq!(
+        restored_prompt(&text, typed.as_ref()),
+        RestoredPrompt {
+            text: text.clone(),
+            untyped: true,
+        }
+    );
+
+    // With some of its text typed, its labels come back with that text.
+    let typed_text = "Also check $lint";
+    let prompt = format!("{server}\n\n{typed_text}");
+    let start = prompt.len() - typed_text.len();
+    let request = surface::SurfaceInputRequest::prompt(
+        &prompt,
+        Some(&TypedParts::one(start..prompt.len())),
+        [image],
+    );
+    let resolved = resolve_surface_input(&request).unwrap();
+    let text = format!("{prompt}\n[Image #1]");
+    let typed = surface_input_typed_parts(&resolved);
+    assert_eq!(
+        restored_prompt(&text, typed.as_ref()),
+        RestoredPrompt {
+            text: format!("{typed_text}\n[Image #1]"),
+            untyped: false,
+        }
+    );
+}
+
 /// A file an ACP client embeds in a prompt is not typed: what it holds
 /// invokes no skill. The text around it was typed.
 #[test]
@@ -27294,6 +27348,60 @@ fn settled_prompt_queue(thread: &RuntimeThreadHandle) -> crate::prompt_queue::Pr
     }
 }
 
+#[test]
+fn a_queued_mention_of_a_text_file_over_the_image_limit_starts_with_the_file_cut_short() {
+    let cwd = tempfile::tempdir().unwrap();
+    let root = cwd.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("big.log"),
+        "log line\n".repeat(6 * 1024 * 1024 / 9),
+    )
+    .unwrap();
+    let host = RuntimeHost::start().expect("start prompt queue host");
+    let thread = host
+        .start_thread(
+            surface_test_config(root.clone(), HistoryMode::Record),
+            "queued large log",
+        )
+        .expect("start prompt queue thread");
+    let running = thread
+        .start_turn(
+            HostedTurnRequest::new("mock_stream_delay_ms 250"),
+            io::sink(),
+        )
+        .expect("start active turn");
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: queued_file_mention(&root, "look at @big.log", "big.log"),
+        })
+        .expect("queue the message");
+    running.wait();
+
+    let queue = settled_prompt_queue(&thread);
+    assert!(
+        !queue.paused && queue.returned.is_empty(),
+        "the queued message did not start: {queue:?}"
+    );
+    let snapshot = thread.snapshot().expect("thread snapshot");
+    let Some(Message::User {
+        content, images, ..
+    }) = snapshot
+        .messages()
+        .iter()
+        .rfind(|message| matches!(message, Message::User { .. }))
+    else {
+        panic!("no queued message ran");
+    };
+    assert!(images.is_empty());
+    assert!(
+        content.starts_with("look at @big.log <file path=\"big.log\"")
+            && content.ends_with("[... truncated ...]</file>"),
+        "{}",
+        &content[..content.len().min(200)]
+    );
+    host.shutdown().expect("shutdown prompt queue host");
+}
+
 const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\nnot really pixels";
 
 #[test]
@@ -27430,6 +27538,79 @@ fn a_queued_message_that_cannot_be_read_comes_back_and_the_queue_goes_on() {
     let saved =
         crate::thread_store::read_prompt_queue_snapshot(&path).expect("read the saved queue");
     assert!(saved.returned.is_empty(), "{saved:?}");
+    host.shutdown().expect("shutdown prompt queue host");
+}
+
+/// A queued message the surface would refuse, its images each within the
+/// inline limit but over it together, comes back to the person with why,
+/// as one whose mentions cannot be read does, and the message queued behind
+/// it runs. Before, the queue paused with the reason only on stderr.
+#[test]
+fn a_queued_message_whose_images_are_over_the_limit_together_comes_back() {
+    use base64::Engine as _;
+
+    let cwd = tempfile::tempdir().unwrap();
+    let root = cwd.path().canonicalize().unwrap();
+    let host = RuntimeHost::start().expect("start prompt queue host");
+    let thread = host
+        .start_thread(
+            surface_test_config(root.clone(), HistoryMode::Record),
+            "queued images",
+        )
+        .expect("start prompt queue thread");
+    // Followed as the terminal UI follows the queue.
+    let (sender, _follows) = mpsc::channel();
+    thread.set_prompt_queue_surface_observer(
+        Arc::new(|_: &orca_core::event_schema::EventEnvelope| Ok(())),
+        sender,
+    );
+    let running = thread
+        .start_turn(
+            HostedTurnRequest::new("mock_stream_delay_ms 250"),
+            io::sink(),
+        )
+        .expect("start active turn");
+    let image = orca_core::conversation::ImageInput {
+        source: orca_core::conversation::ImageSource::Base64 {
+            media_type: "image/png".into(),
+            data: base64::engine::general_purpose::STANDARD.encode(vec![7u8; 3 * 1024 * 1024]),
+        },
+        detail: orca_core::conversation::ImageDetail::High,
+    };
+    let mut heavy = crate::prompt_queue::PromptQueueInput::text("look at these");
+    heavy.images = vec![image.clone(), image];
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: heavy.clone(),
+        })
+        .expect("queue the message with images");
+    thread
+        .prompt_queue(crate::prompt_queue::PromptQueueAction::Add {
+            input: "queued after it".into(),
+        })
+        .expect("queue the next message");
+    running.wait();
+
+    let queue = settled_prompt_queue(&thread);
+    assert!(!queue.paused, "the queue stopped at the message: {queue:?}");
+    let [returned] = queue.returned.as_slice() else {
+        panic!("the message did not come back: {queue:?}");
+    };
+    assert_eq!(returned.submission.input, heavy);
+    assert_eq!(
+        returned.reason,
+        "attached images exceed Risso's 5 MiB inline limit"
+    );
+    let snapshot = thread.snapshot().expect("thread snapshot");
+    let users = snapshot
+        .messages()
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(users, vec!["mock_stream_delay_ms 250", "queued after it"]);
     host.shutdown().expect("shutdown prompt queue host");
 }
 
