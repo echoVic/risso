@@ -11172,11 +11172,19 @@ fn a_queued_message_whose_file_is_gone_comes_back_and_the_next_one_runs() {
         "{}",
         returned.reason
     );
-    tui.until_event("the next message's turn to start", |event| {
-        matches!(event, TuiEvent::RuntimeTurnStarted { .. })
-    });
-    tui.until_event("its turn to end", |event| {
-        matches!(event, TuiEvent::SessionCompleted { .. })
+    // The queue and a turn reach the screen by two ways with no order between
+    // them, so the next message's turn may have started, or even ended, by now.
+    tui.until("the next message's turn to end", |state| {
+        let messages = &state.transcript.messages;
+        let sent = messages
+            .iter()
+            .rposition(|message| matches!(message, ChatMessage::User(text) if text == next));
+        state.status == AppStatus::Idle
+            && sent.is_some_and(|sent| {
+                messages[sent..]
+                    .iter()
+                    .any(|message| matches!(message, ChatMessage::Assistant(_)))
+            })
     });
     let queue = tui
         .control()
