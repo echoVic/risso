@@ -730,6 +730,11 @@ pub enum TuiEvent {
         call_id: Option<String>,
         tool: Option<String>,
     },
+    /// Letting the parked call `call_id` go on, as the mode does, failed:
+    /// the call waits for the person.
+    BackgroundReleaseFailed {
+        call_id: String,
+    },
     MentionSearchDirty {
         generation: orca_file_search::SessionGeneration,
     },

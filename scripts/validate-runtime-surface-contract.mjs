@@ -1352,6 +1352,13 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   ],
   ["crates/orca-tui/src/state_reducer.rs:reset_main_projection:self.asked_parked_calls.clear", 1],
   [
+    "crates/orca-tui/src/state_reducer.rs:reset_main_projection:self.calls_the_mode_could_not_let_go.clear",
+    1,
+  ],
+  // A parked call the mode could not let go on waits for the person; the
+  // TUI's own set, not a runtime mutation.
+  ["crates/orca-tui/src/state_reducer.rs:update:self.calls_the_mode_could_not_let_go.insert", 1],
+  [
     "crates/orca-tui/src/background_approval_actions.rs:continue_allowed_background_approvals:state.continued_background_approvals.insert",
     1,
   ],

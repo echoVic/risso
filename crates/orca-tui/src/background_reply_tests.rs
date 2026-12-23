@@ -1235,3 +1235,77 @@ fn a_card_opened_for_a_call_does_not_hold_the_same_id_in_the_next_conversation()
     });
     tui.quit();
 }
+
+/// The mode lets a call go on just as another terminal denies it: the
+/// person gave no answer, and is told nothing of one, only what became of
+/// the call.
+#[test]
+fn a_call_the_mode_let_go_on_as_another_terminal_denied_it_says_nothing_of_an_answer() {
+    let (_home, _model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let id = "call-denied-elsewhere";
+    let thread = tui.control().runtime_thread().unwrap().typed_surface();
+    crate::surface_client::before_the_answer_is_sent_for_test(id, move || {
+        // Another terminal denies the call, as a TUI answers one.
+        let (other_terminal, _) = crossbeam_channel::unbounded();
+        crate::surface_client::resolve_background_approval(
+            &thread,
+            id,
+            false,
+            None,
+            &crate::operation_controller::TuiSurfaceTaskControl::new(),
+            &other_terminal,
+        )
+        .expect("the other terminal answers");
+    });
+    request.call_with_id(id, "read_file", serde_json::json!({"path": "one.txt"}), 120);
+    tui.until("what became of the call", |state| {
+        notices(state)
+            .iter()
+            .any(|line| line.starts_with("This call was already denied"))
+    });
+    let said = notices(&tui.state);
+    assert!(
+        said.iter()
+            .any(|line| line == "This call was already denied."),
+        "{said:?}"
+    );
+    assert!(!said.iter().any(|line| line.contains("answer")), "{said:?}");
+    tui.quit();
+}
+
+/// The mode lets a call go on, and letting it go fails: the call still
+/// waits, for the person now, who is told so and can answer it, and the
+/// mode does not try again by itself.
+#[test]
+fn a_call_the_mode_failed_to_let_go_on_waits_for_the_person() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let id = "call-not-let-go";
+    crate::surface_client::the_next_answer_fails_for_test(id);
+    request.call_with_id(id, "read_file", serde_json::json!({"path": "one.txt"}), 120);
+    tui.until("the release to fail", |state| {
+        notices(state)
+            .iter()
+            .any(|line| line.contains("failed, as a test asked"))
+    });
+    tui.until("the call to wait for the person", |state| {
+        !state.continued_background_approvals.contains(id)
+            && notices(state).iter().any(|line| {
+                line == "Background session needs approval for read_file before it can continue."
+            })
+    });
+    tui.show_for(std::time::Duration::from_millis(300), |_| {});
+    assert!(parked(&tui.state), "the call still waits");
+    assert!(
+        !tui.state.continued_background_approvals.contains(id),
+        "the mode does not let it go on again"
+    );
+    open_the_parked_card(&mut tui, "read_file");
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &[id]);
+    request.say("Read.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}

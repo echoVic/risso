@@ -1615,6 +1615,22 @@ impl AppState {
                     expanded: false,
                 });
             }
+            TuiEvent::BackgroundReleaseFailed { call_id } => {
+                // Said to go on, and still waiting: now for the person.
+                if self.continued_background_approvals.remove(&call_id) {
+                    self.calls_the_mode_could_not_let_go.insert(call_id.clone());
+                    let tool = self
+                        .workflow_tasks()
+                        .iter()
+                        .filter_map(|task| task.pending_tool_call.as_ref())
+                        .find(|call| call.id == call_id)
+                        .map(|call| call.name.clone());
+                    self.update(TuiEvent::BackgroundApprovalNeeded {
+                        call_id: Some(call_id),
+                        tool,
+                    });
+                }
+            }
             TuiEvent::RecapPending {
                 request_id,
                 attachment,
@@ -2124,6 +2140,7 @@ impl AppState {
         // remembered of the calls parked in this one does not hold for them.
         if self.parked_calls_conversation.as_ref() != Some(&conversation) {
             self.continued_background_approvals.clear();
+            self.calls_the_mode_could_not_let_go.clear();
             self.asked_parked_calls.clear();
             self.parked_calls_conversation = Some(conversation);
         }

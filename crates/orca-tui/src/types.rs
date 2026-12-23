@@ -661,6 +661,10 @@ pub struct AppState {
     /// Kept for the conversation in view only: some providers name the calls
     /// of every conversation the same.
     pub(crate) continued_background_approvals: std::collections::HashSet<String>,
+    /// Parked calls the mode let go on but could not: they wait for the
+    /// person, and the mode does not try again. Kept for the conversation in
+    /// view only, as `continued_background_approvals` is.
+    pub(crate) calls_the_mode_could_not_let_go: std::collections::HashSet<String>,
     /// Whether the settings of the conversation in view have reached the
     /// view since it came into view: until they have, the approval mode
     /// here is the config's or another conversation's, and no parked call
@@ -671,7 +675,7 @@ pub struct AppState {
     /// in the dock if the person closes it. Kept for the conversation in
     /// view only, as `continued_background_approvals` is.
     pub(crate) asked_parked_calls: std::collections::HashSet<String>,
-    /// The main conversation the two sets above were kept for.
+    /// The main conversation the sets above were kept for.
     pub(crate) parked_calls_conversation: Option<String>,
     /// The definition of each changed MCP tool the person accepted last in
     /// `/mcp` this session, by tool: a call parked on it no longer waits for
@@ -1284,6 +1288,7 @@ impl AppState {
             interaction: InteractionState::default(),
             approval_allowlist: std::collections::HashSet::new(),
             continued_background_approvals: std::collections::HashSet::new(),
+            calls_the_mode_could_not_let_go: std::collections::HashSet::new(),
             conversation_settings_in_view: false,
             asked_parked_calls: std::collections::HashSet::new(),
             parked_calls_conversation: None,

@@ -37,7 +37,10 @@ pub(crate) fn continue_allowed_background_approvals(
         .iter()
         .filter(|task| crate::workflow_panel::is_pending_background_approval(task))
         .filter_map(|task| Some((task, task.pending_tool_call.as_ref()?)))
-        .filter(|(_, call)| !state.continued_background_approvals.contains(&call.id))
+        .filter(|(_, call)| {
+            !state.continued_background_approvals.contains(&call.id)
+                && !state.calls_the_mode_could_not_let_go.contains(&call.id)
+        })
         .filter_map(|(task, call)| {
             let request = ApprovalRequest {
                 id: call.id.clone(),

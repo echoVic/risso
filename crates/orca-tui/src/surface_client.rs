@@ -1496,6 +1496,40 @@ pub(crate) fn before_the_answer_is_sent_for_test(
         .push((call_id.to_string(), Box::new(then)));
 }
 
+/// The parked calls whose next answer fails, for tests of what the TUI does
+/// then.
+#[cfg(test)]
+static ANSWERS_THAT_FAIL: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The next answer to the parked call `call_id` fails before it is sent.
+#[cfg(test)]
+pub(crate) fn the_next_answer_fails_for_test(call_id: &str) {
+    ANSWERS_THAT_FAIL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(call_id.to_string());
+}
+
+/// Whether a test made this answer to the parked call `call_id` fail.
+fn the_answer_fails(call_id: &str) -> bool {
+    #[cfg(test)]
+    {
+        let mut failing = ANSWERS_THAT_FAIL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        failing
+            .iter()
+            .position(|id| id == call_id)
+            .map(|index| failing.remove(index))
+            .is_some()
+    }
+    #[cfg(not(test))]
+    {
+        let _ = call_id;
+        false
+    }
+}
+
 /// What tests run once the TUI found the task it brings back to the
 /// foreground and before it does, by the task's id: what its turn may do
 /// in that window.
@@ -1564,6 +1598,11 @@ pub(crate) fn resolve_background_approval(
     controller: &TuiSurfaceTaskControl,
     event_tx: &mpsc::Sender<TuiEvent>,
 ) -> Result<(BackgroundApprovalAnswer, SurfaceProjectionState), String> {
+    if the_answer_fails(approval_id) {
+        return Err(format!(
+            "the answer to '{approval_id}' failed, as a test asked"
+        ));
+    }
     let surface = thread.surface();
     let deadline = Instant::now() + Duration::from_secs(5);
     let (attachment, interaction) = loop {
