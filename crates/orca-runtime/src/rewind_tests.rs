@@ -1733,6 +1733,40 @@ fn esc_after_compact_takes_back_the_message_in_the_compacted_conversation() {
     assert_eq!(loaded_texts(&fixture), Vec::<String>::new());
 }
 
+/// After `/compact`, the person's last message is a copy the compaction
+/// kept, without an id. Esc is refused for a turn that runs in the
+/// background only when that turn saved a message at or after the message
+/// the copy is of, as without the compaction.
+#[test]
+fn esc_after_compact_is_refused_only_for_a_background_turn_it_would_cut() {
+    use crate::rewind_background::{RewindTarget, cuts_saved};
+    use std::collections::HashSet;
+
+    let (fixture, mut session, config) = compactable_session();
+    compact(&mut session, &config);
+    let saved = crate::saved_view::read_saved_messages(&fixture.transcript).expect("saved");
+    let turn_of = |prompt: &str| {
+        saved
+            .iter()
+            .find(|saved| {
+                matches!(&saved.message, Message::User { content, .. } if content.starts_with(prompt))
+            })
+            .and_then(|saved| saved.turn_id.clone())
+            .expect("a turn")
+    };
+    let cuts = |prompt: &str| {
+        cuts_saved(
+            &fixture.transcript,
+            &[HashSet::from([turn_of(prompt)])],
+            RewindTarget::LastSentByPerson,
+            RewindMode::Conversation,
+        )
+        .expect("the saved conversation")
+    };
+    assert!(!cuts("prompt 1 "), "a turn wholly before the message");
+    assert!(cuts("prompt 8 "), "the turn of the message");
+}
+
 /// `/compact` keeps the last message without its id; `/rewind` lists it
 /// once, by the id it was saved with, as the message its numbers count.
 /// After Esc takes it back, `/rewind` no longer lists it and history search
@@ -2184,6 +2218,62 @@ fn a_fork_of_a_compacted_conversation_keeps_its_summary() {
     drop(parent);
     let (loaded, _) = resumed_session(&fixture);
     assert_eq!(held_summary(&loaded), Some(summary), "the parent, loaded");
+}
+
+/// A fork's first turn in plan mode saves the note of the switch before its
+/// prompt. After `/compact`, a reopened fork still finds where its own turns
+/// begin, so what it took over comes before them.
+#[test]
+fn a_reopened_fork_finds_its_first_turn_after_plan_mode_and_compact() {
+    use orca_core::approval_types::ApprovalMode;
+
+    let (fixture, parent, _) = compactable_session();
+    drop(parent);
+    let (mut fork, mut fork_config) = forked_session(&fixture);
+    fork_config.model_runtime.auto_compact_token_limit = Some(20_000);
+    fork_config.model_runtime.soft_compact_token_limit = Some(10_000);
+    let note = crate::agent_common::plan_mode_switch_note(fork.conversation(), ApprovalMode::Plan)
+        .expect("a switch into plan mode");
+    live_turn(
+        &mut fork,
+        vec![
+            Message::pinned_system(note),
+            Message::user("prompt 9".to_string()),
+            reply("reply 9"),
+        ],
+    );
+    let path = fork.writer_path().expect("a saved fork").to_path_buf();
+    let own_turn = crate::saved_view::read_saved_messages(&path)
+        .expect("the saved messages")
+        .last()
+        .and_then(|message| message.turn_id.clone())
+        .expect("the fork's turn");
+    compact(&mut fork, &fork_config);
+    let fork_id = fork.session_id().expect("a saved fork").to_string();
+    drop(fork);
+
+    let transcript = load_session(&fork_id).expect("the fork reopened");
+    let earlier =
+        crate::saved_view::read_conversation_before_turns(&transcript, |turn| *turn == own_turn)
+            .expect("the saved conversation")
+            .expect("what the fork took over");
+    let words = |text: &str| text.split(' ').take(2).collect::<Vec<_>>().join(" ");
+    let drawn = earlier
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::User { content, .. } => Some(words(content)),
+            Message::Assistant {
+                content: Some(content),
+                ..
+            } => Some(words(content)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let took_over = (1..=8)
+        .flat_map(|turn| [format!("prompt {turn}"), format!("reply {turn}")])
+        .collect::<Vec<_>>();
+    assert_eq!(drawn, took_over);
 }
 
 /// The [`short_texts`] of a resume of the saved conversation `session_id`.
@@ -2784,6 +2874,51 @@ fn a_cut_after_a_compaction_keeps_the_plan() {
     }
 }
 
+/// The notes of a switch into and out of plan mode are pinned, but stand
+/// for no summary: Esc of a later turn that made the plan removes it, as a
+/// reload has none.
+#[test]
+fn a_plan_mode_note_stands_for_no_summary() {
+    use orca_core::approval_types::ApprovalMode;
+
+    let mut fixture = Fixture::new();
+    fixture.append_turn("prompt 1", "reply 1");
+    let (mut session, config) = resumed_session(&fixture);
+    for (turn, mode) in [(2, ApprovalMode::Plan), (3, ApprovalMode::AutoEdit)] {
+        let note = crate::agent_common::plan_mode_switch_note(session.conversation(), mode)
+            .expect("a switch of plan mode");
+        live_turn(
+            &mut session,
+            vec![
+                Message::pinned_system(note),
+                Message::user(format!("prompt {turn}")),
+                reply(&format!("reply {turn}")),
+            ],
+        );
+    }
+    let (call, result, plan) = plan_update("plan-4", "Fix it");
+    live_turn(
+        &mut session,
+        vec![
+            Message::user("prompt 4".to_string()),
+            call,
+            result,
+            reply("reply 4"),
+        ],
+    );
+    session.conversation_mut().replace_plan_state(plan);
+
+    let prompt = session.backtrack_last_user(&config).expect("Esc");
+    assert_eq!(prompt.as_deref(), Some("prompt 4"));
+    assert_eq!(
+        plan_context(session.conversation()),
+        None,
+        "the plan went with its turn"
+    );
+    let (loaded, _) = resumed_session(&fixture);
+    assert_eq!(plan_context(loaded.conversation()), None, "a reload");
+}
+
 /// When the conversation in memory does not hold what the file holds before
 /// the cut, a cut rebuilds the conversation from the file, as a load does.
 #[test]
@@ -2989,6 +3124,61 @@ fn restoring_files_after_compact_goes_back_to_the_message_only() {
 
     assert_eq!(workspace_text(&fixture, "file.txt"), "version 3\n");
     assert_eq!(workspace_text(&fixture, "kept.txt"), "kept 1\n");
+}
+
+/// Restoring files to a checkpoint that retention evicted is refused, for
+/// the code and for both, in a dry run too, and nothing in the workspace
+/// changes: its pre-images may be gone, so a restore would undo later work
+/// and skip the rest. The conversation can still be rewound there.
+#[test]
+fn restoring_files_to_an_evicted_checkpoint_is_refused() {
+    let fixture = Fixture::new();
+    fixture.write_workspace_file("file.txt", "version 1\n");
+    let (mut session, config) = resumed_session(&fixture);
+    let first = editing_turn(
+        &mut session,
+        &config,
+        "first prompt",
+        &[("file.txt", "version 2\n")],
+    );
+    editing_turn(
+        &mut session,
+        &config,
+        "second prompt",
+        &[("file.txt", "version 3\n"), ("later.txt", "made later\n")],
+    );
+    crate::rewind::enforce_snapshot_retention_with_limit(
+        session.writer_mut().expect("a saved session"),
+        &fixture.session_id,
+        1,
+    )
+    .expect("retention");
+    let views = crate::rewind::checkpoint_views(&fixture.transcript).expect("the checkpoints");
+    assert!(views[0].snapshot_evicted);
+    let saved = std::fs::read_to_string(&fixture.transcript).expect("the file");
+
+    for mode in [RewindMode::Code, RewindMode::Both] {
+        for dry_run in [true, false] {
+            let error = session
+                .rewind_to_checkpoint(&config, &first, mode, dry_run)
+                .expect_err("refused");
+            let case = format!("{mode:?}, dry run {dry_run}: {error}");
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{case}");
+            assert!(error.to_string().contains("snapshot_evicted"), "{case}");
+        }
+    }
+    assert_eq!(workspace_text(&fixture, "file.txt"), "version 3\n");
+    assert_eq!(workspace_text(&fixture, "later.txt"), "made later\n");
+    assert_eq!(
+        std::fs::read_to_string(&fixture.transcript).expect("the file"),
+        saved,
+        "no rewind is saved"
+    );
+
+    session
+        .rewind_to_checkpoint(&config, &first, RewindMode::Conversation, false)
+        .expect("the conversation is rewound");
+    assert_eq!(workspace_text(&fixture, "file.txt"), "version 3\n");
 }
 
 /// Retention keeps the checkpoints saved last, and their pre-images, also

@@ -632,6 +632,72 @@ fn a_rewind_to_a_message_no_list_ever_held_is_skipped() {
     });
 }
 
+/// After an earlier rewind, v0.6.5 could place a summary before the message
+/// it saved: its counts say where it cut. The messages between are not lost,
+/// whether the message is in the list as it stands, in one from before a
+/// compaction, or in one no list holds now.
+#[test]
+fn a_summary_saved_before_its_message_keeps_the_messages_between() {
+    for kind in ["summarize_up_to", "summarize_from"] {
+        for shape in [
+            "as it stands",
+            "before a compaction",
+            "in a list from before",
+        ] {
+            crate::history::with_redirected_orca_home("rewind-summary-placed-early", |_home| {
+                let mut fixture = Fixture::new();
+                let users = if shape == "as it stands" {
+                    (1..=4)
+                        .map(|turn| {
+                            fixture
+                                .append_turn(&format!("prompt {turn}"), &format!("reply {turn}"))
+                                .0
+                        })
+                        .collect()
+                } else {
+                    four_turns_compacted(&mut fixture)
+                };
+                if shape == "in a list from before" {
+                    fixture.append_rewind(&users[1], 2);
+                    assert_eq!(texts(&fixture.transcript()), turns(1..=1));
+                }
+                // Prompt 3 is the fifth message; the counts cut after the
+                // third, `p1 r1 p2`.
+                let (kept, dropped) = match kind {
+                    "summarize_up_to" => (5, 3),
+                    _ => (3, 0),
+                };
+                fixture
+                    .writer
+                    .append_session_rewind(summarize_rewind_record(
+                        &fixture.session_id,
+                        &users[2],
+                        kind,
+                        kept,
+                        dropped,
+                        "the summary",
+                    ))
+                    .expect("summary");
+                let mut expected = turns(1..=4);
+                if kind == "summarize_up_to" {
+                    expected.drain(..3);
+                    expected.insert(0, "the summary".to_string());
+                } else {
+                    expected.truncate(3);
+                    expected.push("the summary".to_string());
+                }
+                assert_eq!(texts(&fixture.transcript()), expected, "{kind}, {shape}");
+                assert!(
+                    super::skipped_rewind_warnings(&fixture.path)
+                        .expect("warnings")
+                        .is_empty(),
+                    "{kind}, {shape}"
+                );
+            });
+        }
+    }
+}
+
 #[test]
 fn transcripts_without_rewind_records_load_unchanged() {
     crate::history::with_redirected_orca_home("rewind-legacy", |_home| {

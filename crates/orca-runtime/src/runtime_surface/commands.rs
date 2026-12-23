@@ -2267,6 +2267,14 @@ impl RetryFinalizationToken {
     pub(crate) fn operation_id(&self) -> &SurfaceOperationId {
         &self.operation_id
     }
+
+    /// The same token for the terminal's batch as it was built again.
+    pub(crate) fn for_batch(&self, batch_digest: Sha256Digest) -> Self {
+        Self {
+            missing_set_digest: batch_digest,
+            ..self.clone()
+        }
+    }
 }
 
 #[allow(dead_code)]

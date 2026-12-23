@@ -531,7 +531,7 @@ orca rewind --session <id|latest> [--at <message-id>] [--mode both|code|conversa
 ```jsonc
 {"schema_version":1,"session_id":"...","target":{"message_id":"item_...","ordinal":12},
  "mode":"both","dry_run":true,
- "files":{"changed":3,"deleted":1,"unchanged":5,"skipped":[{"path":"a.bin","reason":"blob_missing"}]},
+ "files":{"changed":3,"deleted":1,"unchanged":5,"skipped":[{"path":"a.bin","reason":"blob_unreadable: ..."}]},
  "stats":{"insertions":41,"deletions":7,"omitted":false},
  "warnings":[{"kind":"untracked_change","paths":["docs/x.md"]},
              {"kind":"root_mismatch","recorded":"/a","current":"/b"}],

@@ -1186,6 +1186,27 @@ pub(crate) fn read_transcript_before_message(
     })
 }
 
+/// The saved conversation as it stood before the first of `messages` a list
+/// from before a compaction still holds, that compaction undone. `None` when
+/// none of them is in such a list.
+pub(crate) fn read_transcript_before_compacted(
+    path: &Path,
+    messages: &[String],
+) -> io::Result<Option<SessionTranscript>> {
+    let missing = || io::Error::from(io::ErrorKind::NotFound);
+    let cut = read_transcript_cut(path, None, |fold| {
+        messages
+            .iter()
+            .find_map(|id| fold.locate_before_compactions(id))
+            .ok_or_else(missing)
+    });
+    match cut {
+        Ok(cut) => Ok(Some(cut.transcript)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// As [`read_transcript_before_message`], for the message at `position` of
 /// the conversation as it stands, which may have no saved id: a compaction
 /// keeps its messages without them.
@@ -1285,6 +1306,9 @@ pub(crate) struct PersonMessage {
     /// Its saved id, when it has one: a compaction keeps its messages
     /// without them.
     pub(crate) message_id: Option<String>,
+    /// For a compaction's copy, the id the message it copies was saved
+    /// with, when it has one.
+    pub(crate) copy_of: Option<String>,
     /// Its position in the conversation as it stands.
     pub(crate) position: usize,
 }
@@ -1309,6 +1333,7 @@ pub(crate) fn read_last_message_sent_by_person(
                 .sent_by_person(&written_by_risso)
                 .then(|| PersonMessage {
                     message_id: anchor.clone(),
+                    copy_of: list.copy_of[position].clone(),
                     position,
                 })
         }))
@@ -1607,6 +1632,7 @@ pub(crate) fn read_effective_user_messages(path: &Path) -> io::Result<Vec<Rewind
 
 /// Every `session.snapshot` record in file order. Everything else is ignored;
 /// the audit record never contributes conversation state.
+#[cfg(test)]
 pub(crate) fn read_snapshots(path: &Path) -> io::Result<Vec<FileSnapshotRecord>> {
     let mut snapshots = Vec::new();
     for record in iter_records(path, HydrateImages::NotToolMessages)? {

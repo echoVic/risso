@@ -375,12 +375,10 @@ fn a_fork_takes_over_no_row_for_a_note_its_parent_remembered() {
     assert_eq!(reopened(home.path(), fork_id), INHERITED, "a reopen");
 }
 
-/// A fork, made with `/fork`, of a conversation of two turns, with two
-/// turns of its own; the last reply is as long as `last_reply`.
-fn a_fork_with_two_turns(
+/// A fork, made with `/fork`, of a conversation of two turns.
+fn a_fork_of_two_turns(
     home: &std::path::Path,
     change: impl FnOnce(&mut orca_core::config::RunConfig),
-    last_reply: &str,
 ) -> (HeldModel, Tui) {
     let (model, mut tui) = start_in(home, change);
     turn(&mut tui, &model, "first message", "reply one");
@@ -394,6 +392,17 @@ fn a_fork_with_two_turns(
         matches!(event, TuiEvent::SettingsUpdated { .. })
     });
     assert_ne!(session_id(&tui), parent_id);
+    (model, tui)
+}
+
+/// [`a_fork_of_two_turns`], with two turns of its own; the last reply is as
+/// long as `last_reply`.
+fn a_fork_with_two_turns(
+    home: &std::path::Path,
+    change: impl FnOnce(&mut orca_core::config::RunConfig),
+    last_reply: &str,
+) -> (HeldModel, Tui) {
+    let (model, mut tui) = a_fork_of_two_turns(home, change);
     turn(&mut tui, &model, "third message", "reply three");
     tui.send("fourth message");
     answer(&mut tui, &model, last_reply, 20);
@@ -545,9 +554,59 @@ fn a_fork_keeps_its_rows_after_compact() {
 }
 
 #[test]
-#[ignore = "needs sx-h's fold: after /compact, Esc saves a rewind record (kept_messages 3, \
-            kept_compactions 0) the fold places inside the compacted messages, so the view \
-            keeps the reply of the message Esc took back"]
 fn a_fork_keeps_its_rows_after_compact_and_esc() {
     compact_in(true);
+}
+
+/// A fork with one message of its own, a /compact, then Esc, which takes
+/// that message back: no turn is left on the surface, and the model reads a
+/// summary alone. The view still shows the rows the fork took over, live,
+/// after a switch back and after a reopen, and so it does with a message
+/// sent after that.
+#[test]
+fn a_fork_keeps_its_rows_when_esc_takes_back_its_only_message() {
+    let home = crate::test_support::isolate_orca_home();
+    let (model, mut fork) = a_fork_of_two_turns(home.path(), |config| {
+        config.model_runtime.soft_compact_token_limit = Some(20_000);
+    });
+    fork.send("third message");
+    let long_reply = format!("reply three {}", "and more words ".repeat(6_000));
+    answer(&mut fork, &model, &long_reply, 20);
+    fork.command("/compact");
+    model.next().say("What was said so far.", 1_000);
+    fork.until_event("the compaction to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+
+    let taken_back = esc(&mut fork);
+    assert!(
+        matches!(&taken_back, TuiEvent::Backtracked { prompt, .. } if prompt == "third message"),
+        "{taken_back:?}"
+    );
+    let live = |fork: &Tui| rows_of(&fork.state.transcript.messages);
+    assert_eq!(live(&fork), INHERITED, "the live view after Esc");
+    assert_eq!(read_back(&fork), INHERITED, "a switch back after Esc");
+    let fork_id = session_id(&fork);
+    fork.quit();
+    drop(model);
+    assert_eq!(
+        reopened(home.path(), fork_id.clone()),
+        INHERITED,
+        "a reopen"
+    );
+
+    let (model, mut fork) = start_in(home.path(), |config| {
+        config.history_mode = HistoryMode::Resume(fork_id.clone());
+    });
+    turn(&mut fork, &model, "fourth message", "reply four");
+    let mut later = INHERITED.to_vec();
+    later.extend(["user: fourth message", "assistant: reply four"]);
+    assert_eq!(read_back(&fork), later, "a switch back after one more turn");
+    fork.quit();
+    drop(model);
+    assert_eq!(
+        reopened(home.path(), fork_id),
+        later,
+        "a reopen after one more turn"
+    );
 }

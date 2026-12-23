@@ -1068,25 +1068,25 @@ fn saved_and_projected_rows(
         .iter()
         .filter_map(crate::surface_projection::item_turn_id)
         .collect();
-    let earlier = if shown.is_empty() {
-        // No turn is on the surface: no item stands for a message the view
-        // draws.
-        (snapshot.items.is_empty()
-            || transcript
-                .messages
-                .iter()
-                .any(orca_runtime::saved_view::is_drawn))
-        .then(|| transcript.clone())
-    } else {
-        // The saved messages before the first one in a turn on the surface.
-        // When none is in such a turn, the file does not say where the
-        // surface's rows begin, and they stay as the surface shows them.
+    // The saved messages before the first one in a turn on the surface.
+    // When none is in such a turn, the file does not say where the surface's
+    // rows begin, and they stay as the surface shows them.
+    let mut earlier =
         orca_runtime::saved_view::read_conversation_before_turns(transcript, |turn| {
             shown.contains(turn)
         })
         .ok()
-        .flatten()
-    };
+        .flatten();
+    if earlier.is_none() && shown.is_empty() {
+        // No turn is on the surface: no item stands for a message the view
+        // draws.
+        earlier = (snapshot.items.is_empty()
+            || transcript
+                .messages
+                .iter()
+                .any(orca_runtime::saved_view::is_drawn))
+        .then(|| transcript.clone());
+    }
     let Some(earlier) = earlier else {
         return project_saved_deliveries(snapshot, transcript, &HashSet::new());
     };

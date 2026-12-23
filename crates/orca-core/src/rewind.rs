@@ -123,7 +123,7 @@ pub struct RewindSkip {
 /// A non-fatal condition the user should see before confirming.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RewindWarning {
-    /// `untracked_change`, `root_mismatch`, `blob_missing`, `pending_journal`,
+    /// `untracked_change`, `root_mismatch`, `missing_blob`, `pending_journal`,
     /// `snapshot_evicted`, `untracked_roots`, ...
     pub kind: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

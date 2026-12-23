@@ -238,8 +238,9 @@ pub(crate) fn cut_items<L: surface::SurfaceCommitLedger>(
     let (fence, request_id, admitted) = admit_backtrack(coordinator, &snapshot, host_incarnation);
     let outcome = match admitted {
         // A start that reached the ledger in part may still commit: the
-        // operation is then there, and is ended as not started.
-        Err(error) if coordinator.has_incomplete_batch() => {
+        // operation is then there, and is ended as not started. Another
+        // operation's batch that is still in part refused this one whole.
+        Err(error) if is_backtrack(coordinator, &fence.operation_id) => {
             Err((Unfinished::NotStarted, failed("start", error)))
         }
         Err(error) => return Err(failed("start", error).into()),

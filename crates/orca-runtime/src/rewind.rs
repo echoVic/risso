@@ -49,7 +49,7 @@ use crate::session::InteractiveSession;
 use crate::thread_store::{
     BlobRef, ConversationRewindRecord, FileSnapshotRecord, RewindFilesSummary, SessionRewindRecord,
     SessionWriter, SnapshotChangeStats, SnapshotFileEntry, read_effective_user_messages,
-    read_last_message_sent_by_person, read_session_meta, read_snapshots,
+    read_last_message_sent_by_person, read_session_meta, read_snapshots_and_evictions,
     read_transcript_before_message, saved_as,
 };
 use crate::workspace_observation;
@@ -61,6 +61,11 @@ const REWIND_SCHEMA_VERSION: u32 = 1;
 /// value comes from `[rewind] max_checkpoints` (see [`RewindSettings`]).
 #[cfg(test)]
 pub(crate) const MAX_CHECKPOINTS: usize = 100;
+/// Why restoring files to a checkpoint that retention evicted is refused:
+/// its pre-images may be gone, so a restore would undo later work and skip
+/// the rest.
+pub(crate) const SNAPSHOT_EVICTED: &str = "The files of this checkpoint are no longer kept \
+    (snapshot_evicted). Only the conversation can be rewound to this message.";
 /// Dry-run preview caps: files and unified-diff bytes per file.
 const MAX_PREVIEW_FILES: usize = 20;
 const MAX_PREVIEW_DIFF_BYTES: usize = 64 * 1024;
@@ -1296,7 +1301,9 @@ fn apply_rewind_at(
         (writer.path().to_path_buf(), writer.session_id())
     };
     let users = read_effective_user_messages(&transcript_path)?;
-    let snapshots = read_snapshots(&transcript_path)?;
+    let (snapshots, evicted): (Vec<_>, Vec<_>) = read_snapshots_and_evictions(&transcript_path)?
+        .into_iter()
+        .unzip();
     let target_user = users
         .iter()
         .find(|user| user.message_id == target_message_id);
@@ -1316,6 +1323,12 @@ fn apply_rewind_at(
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("no file checkpoint matches '{target_message_id}'"),
+        ));
+    }
+    if mode.includes_files() && target_index.is_some_and(|index| evicted[index]) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            SNAPSHOT_EVICTED,
         ));
     }
     let target_ordinal = target_snapshot
@@ -1756,16 +1769,18 @@ fn cut_in_memory(session: &mut InteractiveSession, at: usize, loaded: Conversati
 /// `update_plan` call made. When no kept call made one and a summary stands
 /// for messages before the kept ones, a compaction's or one `/rewind`
 /// wrote, the call that made the plan may be among those, so the plan
-/// stays as it is. Otherwise there is none.
+/// stays as it is. Otherwise there is none. Of the pinned system messages
+/// a saved conversation keeps, only a note of a switch of plan mode is not
+/// a summary.
 fn forget_plans_made_in(conversation: &mut Conversation, removed: &[Message]) {
     if plans_made(removed).next().is_none() {
         return;
     }
     let summarized = !conversation.summary.is_empty()
-        || conversation
-            .messages
-            .iter()
-            .any(|message| matches!(message, Message::System { pinned: true, .. }));
+        || conversation.messages.iter().any(|message| {
+            matches!(message, Message::System { content, pinned: true, .. }
+                if !crate::agent_common::is_plan_mode_note(content))
+        });
     match plans_made(&conversation.messages).last() {
         Some(update) => conversation
             .replace_plan_state(orca_tools::update_plan::format_context_message(&update)),

@@ -247,7 +247,7 @@ impl UntypedMemory {
 
     /// The input starts anew, with nothing to undo.
     fn start_anew(&mut self) {
-        self.drafts.clear();
+        self.drafts = VecDeque::new();
         self.held_untyped = false;
     }
 

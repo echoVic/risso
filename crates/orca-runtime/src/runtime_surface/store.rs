@@ -56,9 +56,9 @@ use orca_platform::PlatformError;
 use orca_platform::fs::ExclusiveFileLock;
 use orca_platform::fs::{AtomicWritePolicy, atomic_write};
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use std::collections::HashMap;
 #[cfg(any(test, feature = "test-utils"))]
+use std::collections::HashMap;
+#[cfg(test)]
 use std::collections::HashSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -3277,7 +3277,7 @@ impl SurfaceCommitIndex {
 }
 
 #[cfg(any(test, feature = "test-utils"))]
-static TERMINAL_APPEND_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+static TERMINAL_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
 #[cfg(test)]
 static GOAL_CONTINUATION_APPEND_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 #[cfg(test)]
@@ -3551,11 +3551,17 @@ impl JsonlSurfaceCommitLedger {
 
     #[cfg(any(test, feature = "test-utils"))]
     pub fn inject_terminal_append_failure_once(path: impl Into<PathBuf>) {
+        Self::inject_terminal_append_failures(path, 1);
+    }
+
+    /// Fails the next `count` appends of a batch that ends an operation.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn inject_terminal_append_failures(path: impl Into<PathBuf>, count: usize) {
         TERMINAL_APPEND_FAILURES
-            .get_or_init(|| Mutex::new(HashSet::new()))
+            .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(path.into());
+            .insert(path.into(), count);
     }
 
     #[cfg(test)]
@@ -3879,12 +3885,21 @@ impl JsonlSurfaceCommitLedger {
                 SurfaceEvent::Operation(OperationPatch::Terminal { .. })
             )
         });
-        is_terminal
-            && TERMINAL_APPEND_FAILURES
-                .get_or_init(|| Mutex::new(HashSet::new()))
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&self.path)
+        if !is_terminal {
+            return false;
+        }
+        let mut failures = TERMINAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(left) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        *left -= 1;
+        if *left == 0 {
+            failures.remove(&self.path);
+        }
+        true
     }
 
     #[cfg(test)]

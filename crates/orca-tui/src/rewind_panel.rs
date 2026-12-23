@@ -301,7 +301,7 @@ fn warning_text(warning: &orca_core::rewind::RewindWarning) -> String {
     match warning.kind.as_str() {
         "untracked_change" => "files changed since the snapshot (overwritten)".to_string(),
         "root_mismatch" => "the snapshot is for a different workspace root".to_string(),
-        "blob_missing" => "the snapshot is missing file content".to_string(),
+        "missing_blob" => "the snapshot is missing file content".to_string(),
         "snapshot_evicted" => "the snapshot was evicted by retention".to_string(),
         "pending_journal" => "an earlier rewind was interrupted".to_string(),
         other => format!("{other}"),
@@ -511,5 +511,19 @@ mod tests {
         let frame = frame_string(&mut state, 120, 30);
         assert!(frame.contains("lines 21–"), "{frame}");
         assert!(frame.contains("PgUp/PgDn scroll"), "{frame}");
+    }
+
+    /// Each warning a restore plan gives is put in words.
+    #[test]
+    fn a_missing_file_content_is_said_in_words() {
+        let warning = orca_core::rewind::RewindWarning {
+            kind: "missing_blob".into(),
+            paths: vec!["a.bin".into()],
+            detail: None,
+        };
+        assert_eq!(
+            warning_text(&warning),
+            "the snapshot is missing file content"
+        );
     }
 }

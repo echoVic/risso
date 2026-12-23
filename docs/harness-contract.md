@@ -243,7 +243,7 @@ that client's request path. Payload:
 {"session_id":"...","target_message_id":"item_...","ordinal":12,
  "mode":"both","dry_run":false,
  "files":{"changed":3,"deleted":1,"unchanged":5,
-          "skipped":[{"path":"a.bin","reason":"blob_missing"}]},
+          "skipped":[{"path":"a.bin","reason":"blob_unreadable: ..."}]},
  "conversation":{"kind":"truncate","kept_messages":12},
  "rewind_id":"rw_...","duration_ms":41}
 ```

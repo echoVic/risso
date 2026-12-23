@@ -10666,7 +10666,7 @@ fn golden_rewind_confirm_dialog() {
                 unchanged: 5,
                 skipped: vec![orca_core::rewind::RewindSkip {
                     path: "assets/logo.bin".into(),
-                    reason: "blob_missing".into(),
+                    reason: "blob_unreadable: gone".into(),
                 }],
             },
             stats: orca_core::rewind::RewindStats {

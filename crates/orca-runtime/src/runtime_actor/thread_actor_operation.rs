@@ -405,7 +405,7 @@ impl ThreadActor {
         operation_id: &surface::SurfaceOperationId,
     ) {
         let key = SurfaceCommitRetryKey::AdmissionTerminal(operation_id.clone());
-        let Some(SurfaceCommitEffect::AdmissionTerminal(pending)) =
+        let Some(SurfaceCommitEffect::AdmissionTerminal(mut pending)) =
             self.resident_surface.commit.begin_attempt(&key)
         else {
             return;
@@ -426,6 +426,7 @@ impl ThreadActor {
             )
             .is_err()
         {
+            self.follow_surface(&mut pending.pending);
             self.resident_surface.commit.resolve_attempt(
                 SurfaceCommitEffect::AdmissionTerminal(pending),
                 SurfaceCommitResolution::RetryAt(
@@ -458,6 +459,47 @@ impl ThreadActor {
         if self.resident_surface.commit.pending_terminals_empty() {
             self.operation_recovery.terminal_blocked = None;
         }
+    }
+
+    /// Builds an operation's terminal again on the surface as it is now, when
+    /// another commit came after the one it follows: its batch, of which
+    /// nothing reached the ledger, could never commit.
+    fn follow_surface(&self, terminal: &mut PendingSurfaceTerminalCommit) {
+        let coordinator = &self.resident_surface.coordinator;
+        if coordinator.has_incomplete_batch()
+            || terminal.batch.cursor_before == coordinator.state().snapshot().cursor
+        {
+            return;
+        }
+        let surface::WaitOperationTerminalResult::TerminalCommitFailure {
+            operation_id,
+            commit_id,
+            repair,
+            ..
+        } = &mut terminal.failure
+        else {
+            return;
+        };
+        let patches = terminal
+            .batch
+            .events
+            .as_slice()
+            .iter()
+            .filter_map(|event| match &event.event {
+                surface::SurfaceEvent::Operation(patch) => Some(patch.clone()),
+                _ => None,
+            })
+            .collect();
+        let batch = self.surface_operation_batch_with_commit_id(
+            operation_id,
+            patches,
+            Some(commit_id.clone()),
+        );
+        *repair = repair.for_batch(batch.batch_digest.clone());
+        terminal.value.cursor = batch.cursor_after.clone();
+        terminal.value.commit_class = batch.commit_class.clone();
+        terminal.value.batch_digest = batch.batch_digest.clone();
+        terminal.batch = batch;
     }
 
     pub(super) fn mirror_surface_task_ownership(pending: &PendingSurfaceTaskOwnership) {

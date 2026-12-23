@@ -124,11 +124,20 @@ fn execute(request: &RewindCommandRequest) -> io::Result<RewindReport> {
         return execute_summarize(request, &transcript, &target);
     }
 
-    let snapshots = crate::thread_store::read_snapshots(&path)?;
+    let (snapshots, evicted): (Vec<_>, Vec<_>) =
+        crate::thread_store::read_snapshots_and_evictions(&path)?
+            .into_iter()
+            .unzip();
     // In the order they were written, which is the order of their turns.
     let target_index = snapshots
         .iter()
         .position(|snapshot| snapshot.at_message_id == target);
+    if request.mode.includes_files() && target_index.is_some_and(|index| evicted[index]) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            crate::rewind::SNAPSHOT_EVICTED,
+        ));
+    }
     let target_snapshot = target_index.map(|index| snapshots[index].clone());
 
     let mut report = RewindReport {
@@ -887,6 +896,42 @@ mod tests {
                 .any(|record| matches!(record, SessionRecord::SessionRewind(_))),
             "the durable rewind marker is appended"
         );
+    }
+
+    /// Restoring files to a checkpoint that retention evicted is refused,
+    /// in a dry run too, and changes nothing; the conversation can still be
+    /// rewound there.
+    #[test]
+    fn restoring_files_to_an_evicted_checkpoint_is_refused() {
+        let mut fixture = fixture();
+        let first = append_user_message(&mut fixture, "edit a.txt");
+        record_checkpoint(&mut fixture, &first, "a.txt", b"before\n", b"after\n");
+        let second = append_user_message(&mut fixture, "edit b.txt");
+        record_checkpoint(&mut fixture, &second, "b.txt", b"", b"made later\n");
+        crate::rewind::enforce_snapshot_retention_with_limit(
+            &mut fixture.writer,
+            &fixture.session_id,
+            1,
+        )
+        .expect("retention");
+        let saved = std::fs::read_to_string(&fixture.path).unwrap();
+
+        for mode in [RewindMode::Code, RewindMode::Both] {
+            for dry_run in [true, false] {
+                let error =
+                    execute(&request(&fixture, mode, &first, dry_run)).expect_err("refused");
+                let case = format!("{mode:?}, dry run {dry_run}: {error}");
+                assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{case}");
+                assert!(error.to_string().contains("snapshot_evicted"), "{case}");
+            }
+        }
+        let read = |name: &str| std::fs::read_to_string(fixture.cwd.path().join(name)).unwrap();
+        assert_eq!(read("a.txt"), "after\n");
+        assert_eq!(read("b.txt"), "made later\n");
+        assert_eq!(std::fs::read_to_string(&fixture.path).unwrap(), saved);
+
+        execute(&request(&fixture, RewindMode::Conversation, &first, false))
+            .expect("the conversation is rewound");
     }
 
     #[test]

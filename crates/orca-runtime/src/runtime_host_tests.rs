@@ -1466,6 +1466,153 @@ fn surface_turn_succeeds(attachment: &surface::FreshSurfaceAttachment, prompt: &
     }
 }
 
+/// Runs one turn on the surface as soon as it takes one, and tells whether
+/// it succeeded; an error when it takes none within five seconds.
+fn next_surface_turn(thread: &RuntimeThreadHandle, prompt: &str) -> Result<bool, String> {
+    let started = Instant::now();
+    loop {
+        let attachment = fresh_surface_attachment(&thread.surface());
+        let reserved = attachment.client.reserve_operation(
+            surface_request_id(),
+            surface_user_turn_intent(&attachment.baseline.snapshot, prompt),
+        );
+        let admitted = reserved
+            .map_err(|error| format!("reserve: {error:?}"))
+            .and_then(|reserved| {
+                let reserved = committed_surface_value(reserved);
+                let operation_id = reserved.operation_id.clone();
+                attachment
+                    .client
+                    .admit_reserved(
+                        surface_request_id(),
+                        operation_id.clone(),
+                        reserved.lease.lease_id,
+                    )
+                    .map(|_| operation_id)
+                    .map_err(|error| format!("admit: {error:?}"))
+            });
+        match admitted {
+            Ok(operation_id) => {
+                return match attachment
+                    .client
+                    .wait_operation_terminal(surface_request_id(), operation_id)
+                    .expect("wait turn terminal")
+                {
+                    surface::WaitOperationTerminalResult::Terminal { value } => Ok(matches!(
+                        value.terminal,
+                        surface::OperationTerminal::Succeeded { .. }
+                    )),
+                    _ => Ok(false),
+                };
+            }
+            Err(error) if started.elapsed() > Duration::from_secs(5) => return Err(error),
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+}
+
+/// No try of the end of Esc's Backtrack operation commits, and another
+/// commit, a change of the settings, comes before the actor tries again: the
+/// end is built again on the surface as it is then, and the next turn runs.
+#[test]
+fn a_backtracks_end_follows_a_commit_that_came_before_its_retry() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "a commit before the end",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load runtime transcript")
+        .path;
+    assert_eq!(next_surface_turn(&thread, "first"), Ok(true));
+    assert_eq!(next_surface_turn(&thread, "second"), Ok(true));
+    let settings = fresh_surface_attachment_with_capabilities(
+        &thread.surface(),
+        BTreeSet::from([
+            surface::SurfaceCapability::ReadSnapshot,
+            surface::SurfaceCapability::ManageThreadSettings,
+        ]),
+    );
+    let revision = settings.baseline.snapshot.settings.thread_revision;
+
+    surface::JsonlSurfaceCommitLedger::inject_terminal_append_failures(
+        transcript_path,
+        SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS,
+    );
+    let taken_back = thread.backtrack_last_user().expect("Esc");
+    assert_eq!(
+        taken_back.map(|prompt| prompt.text),
+        Some("second".to_string())
+    );
+    settings
+        .client
+        .update_settings(
+            surface_request_id(),
+            revision,
+            surface::NonEmptyVec::try_new(vec![surface::RuntimeSettingsPatch::SetReasoning {
+                effort: surface::SurfaceReasoningEffort::Low,
+            }])
+            .unwrap(),
+        )
+        .expect("change the settings");
+
+    assert_eq!(next_surface_turn(&thread, "third"), Ok(true));
+    assert_eq!(
+        surface_user_items(&thread),
+        2,
+        "the first and third turns stay"
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
+/// A second Esc while the first one's Backtrack operation is still half
+/// written: it finds the ledger held by that batch and starts no operation
+/// of its own, so there is none to end once the ledger recovers, and the
+/// next turn runs.
+#[test]
+fn a_second_esc_behind_a_half_written_backtrack_holds_no_later_turn() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "two backtracks",
+        )
+        .expect("start recorded runtime thread");
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load runtime transcript")
+        .path;
+    for prompt in ["first", "second", "third"] {
+        assert_eq!(next_surface_turn(&thread, prompt), Ok(true));
+    }
+
+    // Longer than both Escs try; then the ledger recovers by itself.
+    surface::JsonlSurfaceCommitLedger::inject_admission_checkpoint_failures(transcript_path, 14);
+    for expected in ["third", "second"] {
+        assert_eq!(
+            thread
+                .backtrack_last_user()
+                .expect("Esc")
+                .map(|prompt| prompt.text),
+            Some(expected.to_string())
+        );
+    }
+
+    assert_eq!(next_surface_turn(&thread, "fourth"), Ok(true));
+    host.shutdown().expect("shutdown runtime host");
+}
+
 /// The person's messages on the thread's surface.
 fn surface_user_items(thread: &RuntimeThreadHandle) -> usize {
     fresh_surface_attachment(&thread.surface())

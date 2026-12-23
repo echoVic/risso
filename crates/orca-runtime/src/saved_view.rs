@@ -12,8 +12,8 @@ use orca_core::conversation::{Message, UserOrigin, is_internal_image_analysis};
 use orca_core::thread_identity::TurnId;
 
 use crate::thread_store::{
-    HydrateImages, SessionRecord, SessionRecordSnapshot, SessionTranscript,
-    truncate_transcript_at_boundary,
+    HydrateImages, SessionRecord, SessionRecordSnapshot, SessionTranscript, read_rewound_turns,
+    read_transcript_before_compacted, truncate_transcript_at_boundary,
 };
 
 /// A message as the file saved it.
@@ -97,6 +97,11 @@ pub fn is_drawn(message: &Message) -> bool {
 /// A rewind saved later that took back this part took that message too, and
 /// with it its turn's items.
 ///
+/// A turn before those `shown` holds may have shown items once: after a
+/// compaction, `Esc` takes back the last message and its turn, and the model
+/// goes on with a summary of all before it. Then the part is the
+/// conversation from before the compaction, up to that turn.
+///
 /// The part is found by turn and by message id, not by counting rows.
 pub fn read_conversation_before_turns(
     transcript: &SessionTranscript,
@@ -104,31 +109,62 @@ pub fn read_conversation_before_turns(
 ) -> io::Result<Option<SessionTranscript>> {
     let snapshot = SessionRecordSnapshot::open(&transcript.path)?;
     let mut drawn_before = false;
+    let mut first_shown = None;
+    // The first message of each turn not shown that something the view draws
+    // comes before.
+    let mut others: Vec<(TurnId, String)> = Vec::new();
+    let mut compacted = false;
+    let mut rewound_after_compaction = false;
     for record in snapshot.records(HydrateImages::None)? {
-        let SessionRecord::Message {
-            id,
-            turn_id,
-            message,
-        } = record?
-        else {
-            continue;
+        let (id, turn_id, message) = match record? {
+            SessionRecord::Message {
+                id,
+                turn_id,
+                message,
+            } => (id, turn_id, message),
+            SessionRecord::ManualCompactionSnapshot(_) => {
+                compacted = true;
+                continue;
+            }
+            SessionRecord::SessionRewind(_) => {
+                rewound_after_compaction |= compacted;
+                continue;
+            }
+            _ => continue,
         };
-        if !turn_id.as_ref().is_some_and(&shown) {
-            drawn_before |= is_drawn(&Message::from(message));
-            continue;
+        if turn_id.as_ref().is_some_and(&shown) {
+            first_shown = id;
+            break;
         }
-        let Some(id) = id.filter(|_| drawn_before) else {
-            return Ok(None);
-        };
-        // The conversation up to that message, which comes last: the
-        // surface shows it.
-        let mut earlier = truncate_transcript_at_boundary(transcript, id.as_str())?;
-        earlier.messages.pop();
-        let kept = earlier.messages.len();
-        earlier.deliveries.retain(|entry| entry.message < kept);
-        return Ok(Some(earlier));
+        if drawn_before
+            && let (Some(turn), Some(id)) = (turn_id, id)
+            && others.last().is_none_or(|(last, _)| *last != turn)
+        {
+            others.push((turn, id.as_str().to_owned()));
+        }
+        drawn_before |= is_drawn(&Message::from(message));
     }
-    Ok(None)
+    if rewound_after_compaction {
+        let removed = read_rewound_turns(&transcript.path)?.removed;
+        let taken_back = others
+            .into_iter()
+            .filter(|(turn, _)| removed.contains(turn))
+            .map(|(_, id)| id)
+            .collect::<Vec<_>>();
+        if let Some(earlier) = read_transcript_before_compacted(&transcript.path, &taken_back)? {
+            return Ok(Some(earlier));
+        }
+    }
+    let Some(id) = first_shown.filter(|_| drawn_before) else {
+        return Ok(None);
+    };
+    // The conversation up to that message, which comes last: the surface
+    // shows it.
+    let mut earlier = truncate_transcript_at_boundary(transcript, id.as_str())?;
+    earlier.messages.pop();
+    let kept = earlier.messages.len();
+    earlier.deliveries.retain(|entry| entry.message < kept);
+    Ok(Some(earlier))
 }
 
 #[cfg(test)]

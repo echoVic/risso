@@ -313,6 +313,11 @@ pub fn mode_context(approval_mode: ApprovalMode) -> Option<String> {
 const PLAN_MODE_ON: &str = "[Plan mode on]";
 const PLAN_MODE_OFF: &str = "[Plan mode off]";
 
+/// Whether `content` is a note of [`plan_mode_switch_note`].
+pub(crate) fn is_plan_mode_note(content: &str) -> bool {
+    content.starts_with(PLAN_MODE_ON) || content.starts_with(PLAN_MODE_OFF)
+}
+
 /// The note that records a switch into or out of plan mode where it happens
 /// in the conversation. The mode context only carries the Plan Mode
 /// instructions that hold now; the note marks where the turns that ran in the
