@@ -4,12 +4,16 @@
 //! `/rewind`'s two summaries and its cut, `Esc`, a fork, quitting and
 //! resuming) on a saved conversation with the mock provider. After each
 //! step the conversation in memory must equal a load of the file, and each
-//! message `/rewind` lists must be one a rewind can cut.
+//! message `/rewind` lists must be one a rewind can cut. A person's turns
+//! are typed whole, in part (the rest attached), or not at all (an MCP
+//! prompt): `/rewind` and `Esc` must give back what was typed, or all of a
+//! message nobody typed, marked so.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use orca_core::config::{HistoryMode, ProviderKind, RunConfig};
-use orca_core::conversation::{Conversation, Message};
+use orca_core::conversation::{Conversation, Message, RestoredPrompt, TypedParts, restored_prompt};
 use orca_core::rewind::RewindMode;
 
 use crate::controller::{
@@ -79,6 +83,8 @@ struct Model {
     session: InteractiveSession,
     lifecycle: RuntimeSessionLifecycle,
     turns: usize,
+    /// What a person typed of each prompt sent, by its text.
+    typed: HashMap<String, Option<TypedParts>>,
     /// Automatic compactions that shortened the conversation.
     compacted: usize,
     /// The seed and the steps so far, for failure messages.
@@ -107,6 +113,7 @@ impl Model {
             session,
             lifecycle: RuntimeSessionLifecycle::new("rewind-model"),
             turns: 0,
+            typed: HashMap::new(),
             compacted: 0,
             trace: String::new(),
         }
@@ -154,7 +161,18 @@ impl Model {
         match step {
             Step::Turn => {
                 let prompt = self.prompt();
-                self.run(ThreadTurnRequest::new(&prompt).with_options(options));
+                // Typed whole, in part (the words attached), or not at all.
+                let typed = match self.turns % 3 {
+                    0 => Some(TypedParts::none()),
+                    1 => Some(TypedParts::one(0..prompt.find(" words").unwrap_or(0))),
+                    _ => None,
+                };
+                self.typed.insert(prompt.clone(), typed.clone());
+                self.run(
+                    ThreadTurnRequest::new(&prompt)
+                        .with_typed_parts(typed)
+                        .with_options(options),
+                );
             }
             Step::ToolTurn => {
                 self.prompt();
@@ -238,7 +256,25 @@ impl Model {
                 }
             }
             Step::Esc => {
-                self.session.backtrack_last_user(&self.config).expect("Esc");
+                // What the message in memory gives back.
+                let expected = self
+                    .session
+                    .conversation()
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.sent_by_person(crate::runtime_host::written_by_risso))
+                    .and_then(|message| match message {
+                        Message::User { content, typed, .. } => {
+                            Some(restored_prompt(content, typed.as_ref()))
+                        }
+                        _ => None,
+                    });
+                let given = self
+                    .session
+                    .take_back_last_message(&self.config)
+                    .expect("Esc");
+                assert_eq!(given, expected, "Esc after {}", self.trace);
             }
             Step::Fork => {
                 let (fork, config) = self.open(HistoryMode::Fork(self.session_id()));
@@ -277,10 +313,15 @@ impl Model {
                 .unwrap_or_else(|error| {
                     panic!("listed {listed:?} cannot be cut after {trace}: {error}")
                 });
+            let typed = self.typed.get(&listed.prompt).cloned().flatten();
+            let expected = restored_prompt(&listed.prompt, typed.as_ref());
             assert_eq!(
-                outcome.prompt.as_deref(),
-                Some(listed.prompt.as_str()),
-                "a cut at a listed message gives back its prompt, after {trace}"
+                outcome.prompt.map(|text| RestoredPrompt {
+                    text,
+                    untyped: outcome.prompt_untyped,
+                }),
+                Some(expected),
+                "a cut at a listed message gives back what was typed of it, after {trace}"
             );
         }
     }
