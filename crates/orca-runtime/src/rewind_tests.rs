@@ -2429,3 +2429,50 @@ fn a_cut_rebuilds_from_the_file_when_memory_differs() {
     );
     assert_eq!(loaded_texts(&fixture), short_texts(session.conversation()));
 }
+
+/// "Summarize up to" a message summarizes the conversation before it, not
+/// Risso's own instructions: a conversation saves its system prompt first,
+/// and the summary leaves it out. Before, the summarizer got the system
+/// prompt with the rest, and with the mock provider gave no summary.
+#[test]
+fn summarize_up_to_leaves_out_the_saved_system_prompt() {
+    use crate::controller::{ThreadTurnExecutor, ThreadTurnRequest};
+
+    let home = tempfile::tempdir().expect("a Risso home");
+    let _home_guard = redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().expect("a workspace");
+    let mut config = orca_core::config::RunConfig {
+        provider: orca_core::config::ProviderKind::Mock,
+        ..orca_core::config::RunConfig::default()
+    };
+    config.cwd = Some(cwd.path().to_path_buf());
+    config.history_mode = orca_core::config::HistoryMode::Record;
+    let mut session =
+        InteractiveSession::new_with_preloaded(&config, "summarize", None).expect("a session");
+    let mut lifecycle = crate::runtime_lifecycle::RuntimeSessionLifecycle::new("summarize");
+    for prompt in ["first prompt", "second prompt", "third prompt"] {
+        ThreadTurnExecutor::new(&config, &mut session, &mut lifecycle)
+            .run_request(&ThreadTurnRequest::new(prompt), std::io::sink())
+            .expect("the turn ran");
+    }
+    let path = session
+        .writer_path()
+        .expect("a saved session")
+        .to_path_buf();
+    let saved = load_session(session.session_id().expect("an id")).expect("the file");
+    assert!(
+        saved.messages[0].system_prompt_record().is_some(),
+        "the file starts with the saved system prompt"
+    );
+    let third = read_effective_user_messages(&path).expect("the list")[2]
+        .message_id
+        .clone();
+
+    session
+        .rewind_to_checkpoint(&config, &third, RewindMode::SummarizeUpTo, false)
+        .expect("summarize up to the third prompt");
+
+    let texts = texts_and_summaries(session.conversation());
+    assert_eq!(texts[0], "summary", "{texts:?}");
+    assert_eq!(texts[1], "user: third prompt", "{texts:?}");
+}

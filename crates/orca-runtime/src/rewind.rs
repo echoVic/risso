@@ -1117,6 +1117,27 @@ pub(crate) fn summarize_messages(
     })
 }
 
+/// What of `messages` a summary of the conversation is made of: all but
+/// Risso's own instructions, which are the system prompt saved at the head
+/// of a conversation and its updates, the context Risso adds, and the
+/// project instructions it reads in as it goes.
+fn conversation_said(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .enumerate()
+        .filter(|(at, message)| match message {
+            Message::System { content, .. } => {
+                !(message.system_prompt_record().is_some()
+                    || message.is_context_fragment_batch()
+                    || crate::instructions::is_project_instructions(content)
+                    || (*at == 0 && message.is_leading_system()))
+            }
+            _ => true,
+        })
+        .map(|(_, message)| message.clone())
+        .collect()
+}
+
 fn current_system_prompt(session: &InteractiveSession) -> String {
     session
         .conversation()
@@ -1485,10 +1506,16 @@ fn apply_rewind_at(
         } else {
             let system_prompt = current_system_prompt(session);
             let range = match mode {
-                RewindMode::SummarizeFrom => {
-                    summarize_messages(config, &rewind_cwd(config), &split.after_messages)?
-                }
-                _ => summarize_messages(config, &rewind_cwd(config), &split.before.messages)?,
+                RewindMode::SummarizeFrom => summarize_messages(
+                    config,
+                    &rewind_cwd(config),
+                    &conversation_said(&split.after_messages),
+                )?,
+                _ => summarize_messages(
+                    config,
+                    &rewind_cwd(config),
+                    &conversation_said(&split.before.messages),
+                )?,
             };
             match mode {
                 RewindMode::SummarizeFrom => {
