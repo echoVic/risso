@@ -717,6 +717,21 @@ mod tests {
         assert_eq!(std::env::var_os(ORCA_HOME_ENV), Some(home.into_os_string()));
     }
 
+    /// Creating the temporary home takes a while the first time. A test that
+    /// holds its environment lock may name a home of its own meanwhile.
+    #[test]
+    fn adopting_the_temp_home_leaves_a_home_named_meanwhile() {
+        let scope = HomeScope::new();
+        scope.set_env("/a-home-another-test-named");
+
+        assert_eq!(adopt_process_temp_home(), process_temp_home());
+
+        assert_eq!(
+            std::env::var_os(ORCA_HOME_ENV),
+            Some("/a-home-another-test-named".into())
+        );
+    }
+
     #[test]
     fn orca_home_groups_the_process_temp_homes_in_one_directory() {
         let group = std::env::temp_dir().join(TEST_HOME_GROUP);
