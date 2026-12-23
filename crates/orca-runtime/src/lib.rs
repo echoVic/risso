@@ -84,6 +84,7 @@ pub mod recap;
 pub(crate) mod rewind;
 mod rewind_background;
 mod rewind_view;
+pub mod saved_view;
 pub use rewind::is_rewind_enabled;
 #[cfg(test)]
 mod rewind_tests;

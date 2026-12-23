@@ -2,7 +2,11 @@
 //! items of the turns the rewind cut from the surface; the view is then read
 //! from the surface again, the way a switch back to the conversation reads
 //! it, so the live view, a switch back and a conversation reopened later
-//! show the same rows. No view counts messages.
+//! show the same rows. No view matches a row to a saved message by counting:
+//! what the saved conversation adds to the rows, the images sent with a
+//! prompt and the note of a finished workflow, comes from the messages saved
+//! in the row's own turn. (Only a delivery saved before deliveries carried a
+//! surface position is still placed by counting the rows before it.)
 //!
 //! The live view had rows that are not read back from the surface: notices,
 //! errors, goal notices, the prompt of a message given while a turn ran and

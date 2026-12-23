@@ -18,9 +18,11 @@ use crate::types::AppState;
 const IN_THE_BACKGROUND: &str = "still runs in the background";
 
 pub(crate) fn rows(state: &AppState) -> Vec<String> {
-    state
-        .transcript
-        .messages
+    rows_of(&state.transcript.messages)
+}
+
+pub(crate) fn rows_of(messages: &[ChatMessage]) -> Vec<String> {
+    messages
         .iter()
         .filter_map(|row| match row {
             ChatMessage::User(text) => Some(format!("user: {text}")),
@@ -28,6 +30,7 @@ pub(crate) fn rows(state: &AppState) -> Vec<String> {
                 Some(format!("assistant: {}", text.trim()))
             }
             ChatMessage::Error(text) => Some(format!("error: {text}")),
+            ChatMessage::Image(image) => Some(format!("image: {}", image.label)),
             _ => None,
         })
         .collect()
@@ -122,9 +125,17 @@ fn user_messages(body: &serde_json::Value) -> Vec<String> {
 }
 
 pub(crate) fn start() -> (crate::test_support::OrcaHomeGuard, HeldModel, Tui) {
+    start_with(|_| {})
+}
+
+/// [`start`], with `config` changed by `change` first.
+pub(crate) fn start_with(
+    change: impl FnOnce(&mut orca_core::config::RunConfig),
+) -> (crate::test_support::OrcaHomeGuard, HeldModel, Tui) {
     let home = crate::test_support::isolate_orca_home();
     let mut config = config(home.path(), Vec::new());
     config.approval_mode = ApprovalMode::FullAuto;
+    change(&mut config);
     let model = HeldModel::serve(&mut config);
     let tui = Tui::start(config);
     (home, model, tui)
