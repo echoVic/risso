@@ -113,9 +113,25 @@ impl<'a> RuntimeToolDispatchScheduler<'a> {
             })
         };
 
-        if should_run_subagent_batch(self.config, current, self.subagent_depth) {
+        // A batch of subagents runs without the approval gate, so it holds
+        // only calls the policy lets run without asking; any other call,
+        // one a rule denies or the mode asks about, meets the gate alone.
+        let runs_without_asking = |request: &ToolRequest| {
+            !sampling_state.permission_overlay.strict_auto_review()
+                && network
+                    .as_ref()
+                    .is_some_and(|network| self.allows_without_asking(request, network))
+        };
+        if should_run_subagent_batch(self.config, current, self.subagent_depth)
+            && runs_without_asking(current)
+        {
             let window = sampling_state.tool_dispatch_window(tool_requests, |requests, start| {
-                self.limit_window_end(start, collect_subagent_batch(self.config, requests, start))
+                let end = collect_subagent_batch(self.config, requests, start);
+                let end = requests[start..end]
+                    .iter()
+                    .position(|request| !runs_without_asking(request))
+                    .map_or(end, |asks| start + asks);
+                self.limit_window_end(start, end)
             });
             return Some(RuntimeToolDispatch::SubagentBatch(window));
         }
@@ -420,6 +436,30 @@ mod tests {
                 .map(|request| request.id.as_str())
                 .collect(),
         }
+    }
+
+    /// The next dispatch of `requests` under the policy of `config`, as a
+    /// turn asks for it.
+    fn dispatch_under_policy<'a>(
+        scheduler: &RuntimeToolDispatchScheduler<'_>,
+        config: &RunConfig,
+        state: &RuntimeSamplingRequestState,
+        requests: &'a [ToolRequest],
+    ) -> RuntimeToolDispatch<'a> {
+        let policy = crate::tool_execution::policy_for_tool_execution(config);
+        scheduler
+            .next_dispatch(
+                state,
+                requests,
+                Some(NetworkReadScheduling {
+                    policy: &policy,
+                    cwd: Path::new("."),
+                    mcp_registry: &McpRegistry::default(),
+                    sequential_until: &mut 0,
+                    tool_allowed: &|_| true,
+                }),
+            )
+            .expect("dispatch")
     }
 
     #[test]
@@ -980,7 +1020,8 @@ mod tests {
 
     #[test]
     fn subagent_batch_fits_the_remaining_tool_call_allowance() {
-        let config = config();
+        let mut config = config();
+        config.approval_mode = ApprovalMode::FullAuto;
         let mut operation = crate::operation_context::OperationContext::for_tests(
             orca_core::budget::BudgetSpec {
                 max_tool_calls: Some(3),
@@ -1000,13 +1041,17 @@ mod tests {
             subagent_request("last-allowed"),
             subagent_request("must-wait"),
         ];
-        let dispatch = RuntimeToolDispatchScheduler::new(&config, 0)
-            .with_parallel_limit(crate::tool_turn::remaining_tool_call_allowance(Some(
-                &operation,
-            )))
-            .next_dispatch(&RuntimeSamplingRequestState::new(), &requests, None)
-            .expect("dispatch");
+        let scheduler = RuntimeToolDispatchScheduler::new(&config, 0).with_parallel_limit(
+            crate::tool_turn::remaining_tool_call_allowance(Some(&operation)),
+        );
+        let dispatch = dispatch_under_policy(
+            &scheduler,
+            &config,
+            &RuntimeSamplingRequestState::new(),
+            &requests,
+        );
 
+        assert!(matches!(dispatch, RuntimeToolDispatch::SubagentBatch(_)));
         assert_eq!(ids(&dispatch), ["last-allowed"]);
     }
 
@@ -1065,7 +1110,8 @@ mod tests {
 
     #[test]
     fn scheduler_batches_adjacent_sync_subagents_until_first_non_batchable_boundary() {
-        let config = config();
+        let mut config = config();
+        config.approval_mode = ApprovalMode::FullAuto;
         let async_request = ToolRequest {
             id: "agent-async".to_string(),
             raw_arguments: Some(
@@ -1086,12 +1132,57 @@ mod tests {
         ];
         let sampling_state = RuntimeSamplingRequestState::new();
 
-        let dispatch = RuntimeToolDispatchScheduler::new(&config, 0)
-            .next_dispatch(&sampling_state, &requests, None)
-            .expect("dispatch");
+        let scheduler = RuntimeToolDispatchScheduler::new(&config, 0);
+        let dispatch = dispatch_under_policy(&scheduler, &config, &sampling_state, &requests);
 
         assert!(matches!(dispatch, RuntimeToolDispatch::SubagentBatch(_)));
         assert_eq!(ids(&dispatch), vec!["agent-a", "agent-b"]);
+    }
+
+    /// A batch of subagents runs without the approval gate, so it holds only
+    /// calls the policy lets run without asking: a call the mode asks about,
+    /// one a rule denies or asks about, and any call under a strict review
+    /// meet the gate alone.
+    #[test]
+    fn scheduler_batches_only_subagents_the_policy_lets_run_without_asking() {
+        let requests = vec![
+            subagent_request("agent-a"),
+            subagent_request("agent-b"),
+            subagent_request("agent-c"),
+        ];
+        let state = RuntimeSamplingRequestState::new();
+        fn normal(dispatch: &RuntimeToolDispatch<'_>, id: &str) -> bool {
+            matches!(dispatch, RuntimeToolDispatch::Normal(request) if request.id == id)
+        }
+
+        let mut config = config();
+        let scheduler = RuntimeToolDispatchScheduler::new(&config, 0);
+        let dispatch = dispatch_under_policy(&scheduler, &config, &state, &requests);
+        assert!(normal(&dispatch, "agent-a"), "suggest asks about each");
+
+        config.approval_mode = ApprovalMode::FullAuto;
+        for decision in [Decision::Deny, Decision::Prompt] {
+            config.permission_rules.rules =
+                vec![PermissionRule::new("subagent", "inspect agent-b", decision)];
+            let scheduler = RuntimeToolDispatchScheduler::new(&config, 0);
+            let dispatch = dispatch_under_policy(&scheduler, &config, &state, &requests);
+            assert!(matches!(dispatch, RuntimeToolDispatch::SubagentBatch(_)));
+            assert_eq!(ids(&dispatch), ["agent-a"], "{decision:?}");
+            let mut at_b = RuntimeSamplingRequestState::new();
+            at_b.advance_tool_cursor_one(requests.len());
+            let dispatch = dispatch_under_policy(&scheduler, &config, &at_b, &requests);
+            assert!(normal(&dispatch, "agent-b"), "{decision:?}");
+        }
+
+        config.permission_rules.rules = Vec::new();
+        let mut strict = RuntimeSamplingRequestState::new();
+        strict.permission_overlay.merge_strict_auto_review(true);
+        let scheduler = RuntimeToolDispatchScheduler::new(&config, 0);
+        let dispatch = dispatch_under_policy(&scheduler, &config, &strict, &requests);
+        assert!(normal(&dispatch, "agent-a"), "a strict review asks");
+
+        let dispatch = dispatch_under_policy(&scheduler, &config, &state, &requests);
+        assert_eq!(ids(&dispatch), ["agent-a", "agent-b", "agent-c"]);
     }
 
     #[test]

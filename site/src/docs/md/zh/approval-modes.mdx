@@ -15,6 +15,8 @@
 
 模型连续发出 `web_search`、`web_fetch`、`read_document` 等读取请求时，Risso 可以将它们与相邻的本地只读调用一起并行执行，每批最多 `tools.max_read_parallel` 个调用。只有当前审批策略已允许批内所有调用时才会并行。如果其中有调用需要审批，Risso 会逐个处理这一批请求。设置 `--max-tool-calls`、`--max-cost-usd` 等预算时，含网络读取的一批调用必须放得进剩余预算。每个调用按一次工具调用计，费用按 DeepSeek 对它最多可能收取的金额计。放不下时，Risso 把这一批缩短到放得下的调用；只剩一个调用时就单独执行。设置费用上限时，`read_document` 逐个执行，因为它的费用取决于页数。对同一份文档的读取按顺序执行。结果按模型发出请求的顺序记录。
 
+连续的、等待子代理完成的 `subagent` 调用（`"mode": "sync"`）也会并行执行，最多 `subagents.max_running` 个，前提是当前审批策略不询问就允许其中每一个，比如没有规则写明它们时的 `auto-edit` 和 `full-auto`。模式或规则要询问或拒绝的调用会单独走审批，和其他 `subagent` 调用一样。
+
 ## 选择模式
 
 没有配置模式时，新 TUI 会话默认使用 `full-auto`（yolo），直接运行 `risso` 即开启

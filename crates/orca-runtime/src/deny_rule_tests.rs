@@ -760,3 +760,51 @@ fn a_deny_rule_for_glob_or_list_files_holds_for_the_other_name() {
         assert!(!result.contains("notes.txt"), "{result}");
     }
 }
+
+/// A `subagent` call a deny rule covers is denied in every mode, whether
+/// it asks to wait for its child (`"mode": "sync"`) or not: the child never
+/// starts, so the model is asked nothing more than the turns' own requests.
+#[test]
+fn a_deny_rule_refuses_a_subagent_call_however_it_asks_to_run() {
+    use serde_json::json;
+    for mode in [
+        ApprovalMode::Suggest,
+        ApprovalMode::Plan,
+        ApprovalMode::FullAuto,
+    ] {
+        for run in ["sync", "async"] {
+            let (_dir, _home, mut config) = a_workspace_with_a_secret(
+                mode,
+                vec![PermissionRule::whole_tool("subagent", Decision::Deny)],
+            );
+            let calls = [(
+                "subagent",
+                json!({"description": "inspect", "prompt": "Inspect the files", "mode": run}),
+            )];
+            let provider = serve_scripted_provider(&mut config, replies_calling_each(&calls));
+            let mut session =
+                InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+            assert_eq!(
+                self::run(&config, &mut session),
+                RunStatus::ApprovalRequired,
+                "{mode:?} {run}"
+            );
+            assert_eq!(self::run(&config, &mut session), RunStatus::Success);
+            let requests = provider.join().unwrap();
+
+            assert_eq!(
+                requests.len(),
+                2,
+                "{mode:?} {run}: the child asked the model"
+            );
+            let result = result_of(requests.last().unwrap(), "write-0");
+            let reason = if mode == ApprovalMode::Plan {
+                "plan denies agent"
+            } else {
+                "permission deny rule matches subagent"
+            };
+            assert!(result.contains(reason), "{mode:?} {run}: {result}");
+        }
+    }
+}

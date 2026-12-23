@@ -29,6 +29,13 @@ a single call runs on its own. Under a cost cap, `read_document` runs one at a
 time, because its fee depends on the page count. Reads of the same document run
 sequentially. Risso records results in the model's request order.
 
+Consecutive `subagent` calls that wait for their child (`"mode": "sync"`) run
+side by side too, up to `subagents.max_running`, when the active approval policy
+allows each without asking, as `auto-edit` and `full-auto` do without rules
+that name them.
+A call the mode or a rule asks about or denies goes through approval on its
+own, as any other `subagent` call does.
+
 ## Select a mode
 
 New TUI sessions default to `full-auto` (yolo) when no mode is configured;
