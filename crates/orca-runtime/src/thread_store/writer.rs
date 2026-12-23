@@ -909,6 +909,9 @@ pub struct RewindUserMessage {
     pub message_id: String,
     pub ordinal: u32,
     pub prompt: String,
+    /// The conversation was compacted after it: a summary there is refused,
+    /// see [`read_transcript_split_at_message`].
+    pub before_compaction: bool,
 }
 
 /// The effective transcript strictly before a rewind boundary, ready to be fed
@@ -1162,12 +1165,18 @@ pub(crate) struct RewindTranscriptSplit {
     pub ordinal: u32,
 }
 
-/// Split the effective (rewind-folded) transcript at `boundary_message_id`:
-/// `before` holds the messages strictly before it, with the compactions and
-/// summaries recorded before it, and `after_messages` holds it and
-/// everything after. A message from before a compaction splits the
-/// conversation as it stood then. A message that is not part of the
-/// effective history (or was rewound away) yields `NotFound`.
+/// Why a summary at a message from before a compaction is refused.
+const SUMMARY_BEFORE_COMPACTION: &str = "This message is from before the conversation was \
+    compacted. A summary here would lose what came after the compaction. Rewind the \
+    conversation to this message instead, or summarize at a message sent after the compaction.";
+
+/// Split the effective (rewind-folded) transcript at `boundary_message_id`,
+/// for a summary: `before` holds the messages strictly before it, with the
+/// compactions and summaries recorded before it, and `after_messages` holds
+/// it and everything after. A message from before a compaction still in
+/// effect, a copy the compaction kept included, is refused with
+/// `InvalidInput`. A message that is not part of the effective history (or
+/// was rewound away) yields `NotFound`.
 pub(crate) fn read_transcript_split_at_message(
     path: &Path,
     boundary_message_id: &str,
@@ -1177,6 +1186,14 @@ pub(crate) fn read_transcript_split_at_message(
         .conversation
         .locate_any(boundary_message_id)
         .ok_or_else(|| no_saved_message(boundary_message_id))?;
+    // A cut there brings back the conversation from before the compaction,
+    // which has none of the turns sent after it: a summary would lose them.
+    if matches!(place, CutPlace::BeforeCompaction { .. }) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            SUMMARY_BEFORE_COMPACTION,
+        ));
+    }
     let RestoredPrompt {
         text: prompt,
         untyped: prompt_untyped,
@@ -1515,13 +1532,14 @@ pub(crate) fn read_effective_user_messages(path: &Path) -> io::Result<Vec<Rewind
     let fold = fold_saved_conversation(path)?;
     Ok(fold
         .conversation
-        .user_messages_with_ids()
-        .filter(|(_, message)| is_rewindable_user_message(message))
+        .user_messages_listed()
+        .filter(|listed| is_rewindable_user_message(listed.message))
         .enumerate()
-        .map(|(ordinal, (message_id, message))| RewindUserMessage {
-            message_id: message_id.to_owned(),
+        .map(|(ordinal, listed)| RewindUserMessage {
+            message_id: listed.message_id.to_owned(),
             ordinal: count_u32(ordinal),
-            prompt: message.content_str().unwrap_or_default().to_owned(),
+            prompt: listed.message.content_str().unwrap_or_default().to_owned(),
+            before_compaction: listed.before_compaction,
         })
         .collect())
 }

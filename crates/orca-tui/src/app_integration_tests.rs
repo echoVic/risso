@@ -9613,6 +9613,7 @@ fn rewind_checkpoint_view(
         conversation_available: true,
         files_available,
         unavailable_reasons: Vec::new(),
+        before_compaction: false,
     }
 }
 

@@ -98,6 +98,11 @@ pub struct RewindCheckpointView {
     /// Human-readable reasons for unavailable modes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unavailable_reasons: Vec<String>,
+    /// The conversation was compacted after this message, so the summarize
+    /// modes are unavailable: a summary there would lose what came after
+    /// the compaction.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub before_compaction: bool,
 }
 
 /// Aggregate file statistics for a rewind plan or apply.

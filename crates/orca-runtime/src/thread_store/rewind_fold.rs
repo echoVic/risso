@@ -294,6 +294,14 @@ pub(crate) struct RewindCounts {
     pub(crate) summaries: usize,
 }
 
+/// A user message `/rewind` lists: see
+/// [`ConversationFold::user_messages_listed`].
+pub(super) struct ListedMessage<'a, T> {
+    pub(super) message_id: &'a str,
+    pub(super) message: &'a T,
+    pub(super) before_compaction: bool,
+}
+
 /// Where a cut goes in the folded conversation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum CutPlace {
@@ -454,14 +462,31 @@ impl<T: FoldedMessage> ConversationFold<T> {
     /// effect, then those of the list as it stands. A message a compaction
     /// kept is listed once, as the copy, by the id it was saved with.
     pub(super) fn user_messages_with_ids(&self) -> impl Iterator<Item = (&str, &T)> {
+        self.user_messages_listed()
+            .map(|listed| (listed.message_id, listed.message))
+    }
+
+    /// As [`Self::user_messages_with_ids`], with whether each is from
+    /// before a compaction still in effect: one of a list from before it,
+    /// or a copy it kept. A cut at such a message brings back the list
+    /// from before that compaction.
+    pub(super) fn user_messages_listed(&self) -> impl Iterator<Item = ListedMessage<'_, T>> {
+        let lists = self.before_compactions.len();
         self.before_compactions
             .iter()
             .chain(std::iter::once(&self.current))
-            .flat_map(|list| (0..list.messages.len()).map(move |at| (list, at)))
-            .filter_map(|(list, at)| {
+            .enumerate()
+            .flat_map(move |(index, list)| {
+                (0..list.messages.len()).map(move |at| (index < lists, list, at))
+            })
+            .filter_map(|(before, list, at)| {
                 let message = &list.messages[at];
                 match list.listed_id(at) {
-                    Some(id) if message.is_user() => Some((id, message)),
+                    Some(message_id) if message.is_user() => Some(ListedMessage {
+                        message_id,
+                        message,
+                        before_compaction: before || list.anchors[at].is_none(),
+                    }),
                     _ => None,
                 }
             })

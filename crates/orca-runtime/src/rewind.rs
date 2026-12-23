@@ -1040,6 +1040,7 @@ pub(crate) fn checkpoint_views(path: &Path) -> io::Result<Vec<RewindCheckpointVi
                 conversation_available: true,
                 files_available: has_snapshot && !evicted,
                 unavailable_reasons,
+                before_compaction: user.before_compaction,
             }
         })
         .collect())

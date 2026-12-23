@@ -1832,6 +1832,88 @@ fn rewind_to_a_message_from_before_compact_brings_that_conversation_back() {
     );
 }
 
+/// A summary at a message from before `/compact` is refused, with a line
+/// that says why and what to do instead: live, in a dry run and by
+/// `risso rewind`. It would have lost the turns sent after the compaction,
+/// as they are in neither what it keeps nor what it summarizes. The list
+/// does not offer it for such a message, the one `/compact` kept included;
+/// a message sent after the compaction can still be summarized.
+#[test]
+fn a_summary_at_a_message_from_before_compact_is_refused() {
+    let (fixture, mut session, config) = compactable_session();
+    compact(&mut session, &config);
+    for turn in 9..=10 {
+        live_turn(
+            &mut session,
+            vec![
+                Message::user(format!("prompt {turn}")),
+                reply(&format!("reply {turn}")),
+            ],
+        );
+    }
+    let users = fixture.users();
+    assert_eq!(users.len(), 10, "{users:?}");
+    let third = users[2].0.clone();
+    let held = texts_and_summaries(session.conversation());
+    let saved = std::fs::read_to_string(&fixture.transcript).expect("the saved file");
+
+    for mode in [RewindMode::SummarizeUpTo, RewindMode::SummarizeFrom] {
+        for dry_run in [true, false] {
+            match session.rewind_to_checkpoint(&config, &third, mode, dry_run) {
+                Ok(_) => panic!(
+                    "{mode:?} at prompt 3 (dry run: {dry_run}) left {:?}",
+                    texts_and_summaries(session.conversation())
+                ),
+                Err(error) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+                    assert_eq!(error.to_string(), SUMMARY_BEFORE_COMPACTION, "{mode:?}");
+                }
+            }
+        }
+        let code = crate::command::rewind::run(crate::command::rewind::RewindCommandRequest {
+            session: Some(fixture.session_id.clone()),
+            last: false,
+            at: Some(third.clone()),
+            mode,
+            dry_run: false,
+            json: false,
+            force: false,
+            rollback: None,
+            prune: false,
+        });
+        assert_eq!(code, 2, "risso rewind refuses {mode:?} at prompt 3");
+    }
+    assert_eq!(texts_and_summaries(session.conversation()), held);
+    assert_eq!(
+        std::fs::read_to_string(&fixture.transcript).expect("the saved file"),
+        saved,
+        "nothing was saved"
+    );
+
+    let offered = crate::rewind::checkpoint_views(&fixture.transcript)
+        .expect("checkpoints")
+        .into_iter()
+        .map(|view| !view.before_compaction)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        offered,
+        [
+            false, false, false, false, false, false, false, false, true, true
+        ],
+        "summaries are offered at prompts 9 and 10 only"
+    );
+    for mode in [RewindMode::SummarizeUpTo, RewindMode::SummarizeFrom] {
+        session
+            .rewind_to_checkpoint(&config, &users[8].0, mode, true)
+            .expect("a summary at a message sent after the compaction");
+    }
+}
+
+/// What a summary at a message from before a compaction is refused with.
+const SUMMARY_BEFORE_COMPACTION: &str = "This message is from before the conversation was \
+    compacted. A summary here would lose what came after the compaction. Rewind the \
+    conversation to this message instead, or summarize at a message sent after the compaction.";
+
 /// The prompts, replies and summaries of `conversation`, each prompt and
 /// reply cut to its first three words.
 fn texts_and_summaries(conversation: &Conversation) -> Vec<String> {
@@ -1854,23 +1936,34 @@ fn texts_and_summaries(conversation: &Conversation) -> Vec<String> {
 /// After `/rewind` summarizes part of the conversation, `Esc` and
 /// `/rewind` cut it where the live conversation has the message, and a load
 /// gives the same, summary included: for both summaries, step after step,
-/// and after `/compact`.
+/// and after `/compact`, at a message sent after it.
 #[test]
 fn a_cut_after_a_summary_keeps_what_the_live_conversation_keeps() {
     for compacted in [false, true] {
         for mode in [RewindMode::SummarizeUpTo, RewindMode::SummarizeFrom] {
             let case = format!("{mode:?}, after /compact: {compacted}");
-            let (fixture, mut session, config) = if compacted {
+            // The conversation, and its first turn the model still reads:
+            // the summary is made at the third.
+            let (fixture, mut session, config, first) = if compacted {
                 let (fixture, mut session, config) = compactable_session();
                 compact(&mut session, &config);
-                (fixture, session, config)
+                for turn in 9..=12 {
+                    live_turn(
+                        &mut session,
+                        vec![
+                            Message::user(format!("prompt {turn}")),
+                            reply(&format!("reply {turn}")),
+                        ],
+                    );
+                }
+                (fixture, session, config, 8)
             } else {
                 let mut fixture = Fixture::new();
                 for turn in 1..=4 {
                     fixture.append_turn(&format!("prompt {turn}"), &format!("reply {turn}"));
                 }
                 let (session, config) = resumed_session(&fixture);
-                (fixture, session, config)
+                (fixture, session, config, 1)
             };
             let agree = |session: &InteractiveSession, step: &str| {
                 let live = texts_and_summaries(session.conversation());
@@ -1882,26 +1975,28 @@ fn a_cut_after_a_summary_keeps_what_the_live_conversation_keeps() {
                 );
                 live
             };
-            let third = fixture.users()[2].0.clone();
+            let turns = |range: std::ops::RangeInclusive<usize>| {
+                range
+                    .flat_map(|turn| {
+                        [
+                            format!("user: prompt {turn}"),
+                            format!("assistant: reply {turn}"),
+                        ]
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let third = fixture
+                .users()
+                .into_iter()
+                .find(|(_, prompt)| *prompt == format!("prompt {}", first + 2))
+                .expect("the third message")
+                .0;
             session
                 .rewind_to_checkpoint(&config, &third, mode, false)
                 .expect("summary");
             let summarized = agree(&session, "the summary");
-            let last = if compacted { 8 } else { 4 };
-            let tail = (3..=last)
-                .flat_map(|turn| {
-                    [
-                        format!("user: prompt {turn}"),
-                        format!("assistant: reply {turn}"),
-                    ]
-                })
-                .collect::<Vec<_>>();
-            let head = [
-                "user: prompt 1",
-                "assistant: reply 1",
-                "user: prompt 2",
-                "assistant: reply 2",
-            ];
+            let tail = turns(first + 2..=first + 3 + usize::from(compacted));
+            let head = turns(first..=first + 1);
             match mode {
                 RewindMode::SummarizeUpTo => {
                     assert_eq!(summarized[0], "summary", "{case}");
