@@ -128,12 +128,11 @@ fn a_deny_rule_refuses_a_read_however_its_path_is_written() {
 
     the_secret_never_reached_the_model(&requests);
     let last = &requests[4];
-    for index in 0..paths.len() {
+    for (index, path) in paths.iter().enumerate() {
         let result = result_of(last, &format!("read-{index}"));
         assert!(
             result.contains("permission deny rule matches read_file secret.txt"),
-            "{}: {result}",
-            paths[index]
+            "{path}: {result}"
         );
     }
     assert!(result_of(last, "notes").contains("plain notes"));

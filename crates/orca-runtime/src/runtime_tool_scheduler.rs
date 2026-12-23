@@ -192,7 +192,7 @@ impl<'a> RuntimeToolDispatchScheduler<'a> {
                     collect_readonly_batch(self.config.tools.max_read_parallel, requests, start);
                 let end = requests[start..end]
                     .iter()
-                    .position(|request| denied_by_rule(request))
+                    .position(&denied_by_rule)
                     .map_or(end, |denied| start + denied);
                 self.limit_window_end(start, end)
             });

@@ -809,7 +809,7 @@ fn operation_turn_ids(
 
 /// A call that had not ended when its turn did, and how its row ends.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct CallEndedWithItsTurn {
+pub struct CallEndedWithItsTurn {
     pub(crate) id: String,
     /// `denied` for the call a person refused, which ended the turn;
     /// `cancelled` for any other.
