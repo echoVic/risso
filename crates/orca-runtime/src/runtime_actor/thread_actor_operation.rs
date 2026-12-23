@@ -4129,10 +4129,10 @@ impl ThreadActor {
         if self.resident_surface.0.is_none() || self.active.is_some() {
             return Err(UNAVAILABLE);
         }
-        let mut blocks = surface::SurfaceInputRequest::prompt_blocks(prompt, typed);
-        for image in images {
-            blocks.push(surface_image_request_block(image).ok_or(UNAVAILABLE)?);
-        }
+        let images = images
+            .iter()
+            .map(|image| surface_image_request_block(image).ok_or(UNAVAILABLE))
+            .collect::<Result<Vec<_>, _>>()?;
         let settings = &self
             .resident_surface
             .coordinator
@@ -4142,9 +4142,7 @@ impl ThreadActor {
         let intent = surface::OperationRequestIntent {
             correlation: surface::OperationIngressCorrelation::TuiUser,
             kind: surface::OperationKind::UserTurn,
-            input: Some(surface::SurfaceInputRequest {
-                blocks: surface::NonEmptyVec::try_new(blocks).map_err(|_| UNAVAILABLE)?,
-            }),
+            input: Some(surface::SurfaceInputRequest::prompt(prompt, typed, images)),
             replayability: surface::ReplayabilityRequest::CaptureReplayableCapsule,
             settings_preparation: surface::OperationSettingsPreparation::UseCurrent {
                 expected_settings_revision: settings.thread_revision,
@@ -7035,7 +7033,14 @@ impl ThreadActor {
     pub(super) fn settle_prepared_goal_surface_continuation(
         &mut self,
         prepared: PreparedGoalSurfaceContinuation,
-    ) -> Result<(surface::SurfaceGoalGenerationIdentity, String, String), RuntimeHostError> {
+    ) -> Result<
+        (
+            surface::SurfaceGoalGenerationIdentity,
+            crate::runtime_host::GoalContinuationPrompt,
+            String,
+        ),
+        RuntimeHostError,
+    > {
         let PreparedGoalSurfaceContinuation {
             runtime,
             mutations,
@@ -7117,7 +7122,7 @@ impl ThreadActor {
         mut active: ActiveOperation,
         mut result: OperationTaskResult,
         successor: surface::SurfaceGoalGenerationIdentity,
-        continuation_prompt: String,
+        continuation_prompt: crate::runtime_host::GoalContinuationPrompt,
         legacy_task_id: String,
     ) -> Result<(), RuntimeHostError> {
         if let Err(error) = result.writer.finish_generation(false) {
@@ -7144,7 +7149,9 @@ impl ThreadActor {
             successor.goal_outer_turn_id.as_str().to_string(),
         )
         .map_err(|message| RuntimeHostError::GoalControlFailed { message })?;
-        active.request.prompt = continuation_prompt;
+        // The first prompt's record does not fit this one.
+        active.request.prompt = continuation_prompt.text;
+        active.request.typed_parts = Some(continuation_prompt.typed);
         active.request.turn_id = successor.logical_turn_id.clone();
         active.request.task_id = Some(legacy_task_id);
         active.request.continuation = None;
@@ -10190,6 +10197,7 @@ mod jsonl_resume_generation_regression_tests {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         }),
                         replayability: surface::ReplayabilityRequest::CaptureReplayableCapsule,
                         settings_preparation: surface::OperationSettingsPreparation::UseCurrent {
@@ -10436,6 +10444,7 @@ mod jsonl_resume_generation_regression_tests {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         }),
                         replayability: surface::ReplayabilityRequest::CaptureReplayableCapsule,
                         settings_preparation: surface::OperationSettingsPreparation::UseCurrent {

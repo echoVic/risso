@@ -499,7 +499,6 @@ SurfaceInputRequestBlock =
       source: SurfaceImageSource,
       detail: SurfaceImageDetail,
     }
-  | Attached { text: DisplayText }
 
 SurfaceInputBlock =
   Text { text: DisplayText }
@@ -520,31 +519,34 @@ SurfaceInputBlock =
       source: SurfaceImageSource,
       detail: SurfaceImageDetail,
     }
-  | Attached { text: DisplayText }
 
 SurfaceInput {
   blocks: NonEmptyVec<SurfaceInputBlock>,
   canonical_text: DisplayText,
+  typed: Option<TypedParts>,
   bindings_digest: Sha256Digest,
 }
 
 SurfaceInputRequest {
   blocks: NonEmptyVec<SurfaceInputRequestBlock>,
+  typed: Option<TypedParts>,
 }
 ```
 
 `canonical_text` is runtime-produced after decoding and is not a client-owned
 resource expansion. Runtime canonicalization joins non-empty text pieces with
-one newline, except that no separator is put between an `Attached` block and
-a `Text` or `Attached` block beside it.
-`Attached` carries text the client put in a prompt that the person did not
-type: what an `@` mention attached, the text of an MCP prompt the person ran,
-the frame and notes of a recurring run. `EmbeddedText` is not typed either.
-`Text` blocks and image markers are
-what the person typed; the runtime records which byte ranges of the user
-message they are, saves that record with the message, and only those ranges
-may invoke a skill or come back into the composer when the prompt is taken
-back. A message without the record was typed whole. A binding is resolved only after its generation Started
+one newline. A client that put text the person did not type into a prompt
+(what an `@` mention attached, the text of an MCP prompt the person ran, the
+frame and notes of a recurring run) sends the whole prompt as one `Text`
+block, as v0.6.5 sends it, and beside the blocks `typed`: the byte ranges of
+the joined text that the person typed. Without `typed`, `Text` blocks and
+image markers were typed; `EmbeddedText` never is. The runtime copies the
+record to `SurfaceInput.typed` and saves it with the user message; only those
+ranges may invoke a skill or come back into the composer when the prompt is
+taken back. A message without the record was typed whole. v0.6.5 does not
+know `typed`, so the canonical digest of a saved event leaves both records
+out, and v0.6.5, which drops them as it reads the batch, finds the digest it
+was saved with. A binding is resolved only after its generation Started
 barrier. Image blocks preserve their source and detail level; inline bytes are
 digest-checked before admission, while unsupported image formats, audio, blobs,
 malformed typed resources, or unknown content fail before Requested unless a
@@ -3254,7 +3256,10 @@ surface must let only the person answer such a request: no earlier allowance it
 holds (a session "always allow", or an approval mode that runs the call without
 asking) answers for them. The flag is omitted on the wire, in the durable
 continuation capsule and in the ledger when false, so a request without it keeps
-the bytes and digest it had before the flag existed.
+the bytes it had before the flag existed. The canonical digest encoding leaves
+it out always, so a request keeps the digest it had before the flag existed,
+and v0.6.5, which reads a saved request without the flag, finds the digest it
+was saved with.
 
 `mcp_definition_digest` on a `BackgroundApproval` names the changed definition
 as it stood when the call parked, the one the card stands for, and
@@ -3273,8 +3278,9 @@ surface that has no note for the call, or a request recorded before the note
 existed, or raised before the tool's server connected), one given with no card
 shown (a surface's automatic continuation), or one for a definition that changed
 again after the call parked. The resumed call then asks again. Both request
-fields are omitted on the wire, in the canonical digest encoding and in the
-ledger when absent, and so is the answer's field.
+fields are omitted on the wire and in the ledger when absent, and so is the
+answer's field; the canonical digest encoding leaves them out always, as it
+leaves out the flag.
 
 ```text
 SurfaceInteractionSafeProjection =
@@ -4225,6 +4231,9 @@ SurfaceMcpTool {
                             // definition_change describes, so confirming it
                             // confirms that one only; omitted when absent
 }
+// The canonical digest of an McpCatalog patch leaves out definition_change and
+// definition_digest, which v0.6.5 does not know: it reads a saved patch without
+// them and finds the digest the patch was saved with.
 
 SurfaceMcpPrompt {
   server: NonEmptyText,

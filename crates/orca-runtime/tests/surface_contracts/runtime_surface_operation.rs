@@ -361,6 +361,7 @@ fn user_turn_intent(snapshot: &SurfaceSnapshot, text: &str) -> OperationRequestI
                 text: DisplayText::new(text),
             }])
             .unwrap(),
+            typed: None,
         }),
         replayability: ReplayabilityRequest::CaptureReplayableCapsule,
         settings_preparation: OperationSettingsPreparation::UseCurrent {
@@ -510,6 +511,7 @@ fn use_current_settings_requires_exact_revision_before_requested() {
                 text: DisplayText::new("stale settings"),
             }])
             .unwrap(),
+            typed: None,
         }),
         replayability: ReplayabilityRequest::CaptureReplayableCapsule,
         settings_preparation: OperationSettingsPreparation::UseCurrent {
@@ -553,6 +555,7 @@ fn unsupported_thread_overrides_are_rejected_before_requested() {
                 text: DisplayText::new("unsupported settings"),
             }])
             .unwrap(),
+            typed: None,
         }),
         replayability: ReplayabilityRequest::CaptureReplayableCapsule,
         settings_preparation: OperationSettingsPreparation::ApplyThreadOverridesBeforeRequested {
@@ -1274,6 +1277,7 @@ fn tui_legacy_jsonl_mention_is_rejected_before_requested() {
                     },
                 }])
                 .unwrap(),
+                typed: None,
             });
             intent
         },

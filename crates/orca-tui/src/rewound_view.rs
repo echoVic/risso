@@ -211,6 +211,7 @@ mod tests {
                 ..RewindReport::default()
             },
             prompt: None,
+            prompt_untyped: false,
             user_ordinal: 0,
         };
         assert!(cuts_conversation(&outcome(

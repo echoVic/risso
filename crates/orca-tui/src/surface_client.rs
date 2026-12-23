@@ -2059,13 +2059,8 @@ fn supplied_goal_input(
     typed: Option<&orca_core::conversation::TypedParts>,
     images: &[ImageInput],
 ) -> io::Result<GoalRunInput> {
-    let mut blocks = SurfaceInputRequest::prompt_blocks(prompt, typed);
-    blocks.extend(images.iter().map(surface_image_block));
     Ok(GoalRunInput::Supplied {
-        request: SurfaceInputRequest {
-            blocks: NonEmptyVec::try_new(blocks)
-                .map_err(|error| io::Error::other(error.to_string()))?,
-        },
+        request: SurfaceInputRequest::prompt(prompt, typed, images.iter().map(surface_image_block)),
     })
 }
 
@@ -2492,16 +2487,14 @@ fn run_typed_surface(
         let _ = event_tx
             .send(event.at_surface_cursor(controller.view().is_some(), projection.cursor()));
     }
-    let mut input_blocks =
-        SurfaceInputRequest::prompt_blocks(request.prompt(), request.typed_parts());
-    input_blocks.extend(request.images().iter().map(surface_image_block));
     let intent = OperationRequestIntent {
         correlation: OperationIngressCorrelation::TuiUser,
         kind: OperationKind::UserTurn,
-        input: Some(SurfaceInputRequest {
-            blocks: orca_runtime::surface::NonEmptyVec::try_new(input_blocks)
-                .map_err(|error| io::Error::other(error.to_string()))?,
-        }),
+        input: Some(SurfaceInputRequest::prompt(
+            request.prompt(),
+            request.typed_parts(),
+            request.images().iter().map(surface_image_block),
+        )),
         replayability: ReplayabilityRequest::CaptureReplayableCapsule,
         settings_preparation: OperationSettingsPreparation::UseCurrent {
             expected_settings_revision: attachment.baseline.snapshot.settings.thread_revision,

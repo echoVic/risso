@@ -1849,6 +1849,7 @@ impl AppState {
             TuiEvent::Backtracked {
                 prompt,
                 cut_in_view,
+                ..
             } => {
                 // The kept conversation was shown just before, read again
                 // from the surface (`TuiEvent::ConversationRewound`), unless

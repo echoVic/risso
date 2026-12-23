@@ -2224,6 +2224,32 @@ pub enum McpCatalogPatch {
     },
 }
 
+impl McpCatalogPatch {
+    /// The patch as v0.6.5 reads it, for the digest of its batch: without
+    /// what changed in a tool's definition, which v0.6.5 does not know. The
+    /// saved patch keeps it.
+    pub(super) fn for_v1_event(&self) -> std::borrow::Cow<'_, Self> {
+        let Self::Reconciled { snapshot, .. } = self else {
+            return std::borrow::Cow::Borrowed(self);
+        };
+        if snapshot
+            .tools
+            .iter()
+            .all(|tool| tool.definition_change.is_none() && tool.definition_digest.is_none())
+        {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut patch = self.clone();
+        if let Self::Reconciled { snapshot, .. } = &mut patch {
+            for tool in &mut snapshot.tools {
+                tool.definition_change = None;
+                tool.definition_digest = None;
+            }
+        }
+        std::borrow::Cow::Owned(patch)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum SurfacePinnedContextKind {
     Memory,

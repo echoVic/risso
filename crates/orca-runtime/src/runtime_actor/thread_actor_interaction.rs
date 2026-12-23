@@ -3755,6 +3755,7 @@ impl ThreadActor {
                 )),
             }])
             .expect("continuation reference input is non-empty"),
+            typed: None,
         };
         let request_digest = surface_sha256(
             &serde_json::to_vec(&reference).expect("continuation reference is serializable"),
@@ -4275,56 +4276,60 @@ impl ThreadActor {
         });
         // The answer resumes the turn the restart cut off: it keeps what
         // that turn read.
-        let request = if headless {
-            HostedTurnRequest::headless_session(notification)
-        } else {
-            HostedTurnRequest::new(notification)
-        }
-        .with_started_by_person(false)
-        .with_turn_id(turn_id)
-        .with_generation_handlers(move |_, cancel| {
-            HostedGenerationHandlers::default()
-                .with_provider_response_ingress(Arc::new(RuntimeSurfaceProviderResponseIngress {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                }))
-                .with_workflow_lifecycle_ingress(Arc::new(RuntimeSurfaceWorkflowLifecycleIngress {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                }))
-                .with_acp_read_text_file_handler(Arc::new(RuntimeSurfaceReadTextFileHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                }))
-                .with_acp_write_text_file_handler(Arc::new(RuntimeSurfaceWriteTextFileHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                }))
-                .with_acp_terminal_create_handler(Arc::new(RuntimeSurfaceTerminalCreateHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                }))
-                .with_approval_handler(Arc::new(RuntimeSurfaceApprovalHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                    cancel: cancel.clone(),
-                }))
-                .with_permission_handler(Arc::new(RuntimeSurfacePermissionHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                    cancel: cancel.clone(),
-                }))
-                .with_user_input_handler(Arc::new(RuntimeSurfaceUserInputHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                    cancel: cancel.clone(),
-                }))
-                .with_mcp_elicitation_handler(Arc::new(RuntimeSurfaceMcpElicitationHandler {
-                    command_tx: interaction_command_tx.clone(),
-                    fence: interaction_fence.clone(),
-                    cancel,
-                }))
-        });
+        let request = cold_recovery_continuation_request(notification, headless)
+            .with_started_by_person(false)
+            .with_turn_id(turn_id)
+            .with_generation_handlers(move |_, cancel| {
+                HostedGenerationHandlers::default()
+                    .with_provider_response_ingress(Arc::new(
+                        RuntimeSurfaceProviderResponseIngress {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_workflow_lifecycle_ingress(Arc::new(
+                        RuntimeSurfaceWorkflowLifecycleIngress {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_acp_read_text_file_handler(Arc::new(RuntimeSurfaceReadTextFileHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                    }))
+                    .with_acp_write_text_file_handler(Arc::new(
+                        RuntimeSurfaceWriteTextFileHandler {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_acp_terminal_create_handler(Arc::new(
+                        RuntimeSurfaceTerminalCreateHandler {
+                            command_tx: interaction_command_tx.clone(),
+                            fence: interaction_fence.clone(),
+                        },
+                    ))
+                    .with_approval_handler(Arc::new(RuntimeSurfaceApprovalHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel: cancel.clone(),
+                    }))
+                    .with_permission_handler(Arc::new(RuntimeSurfacePermissionHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel: cancel.clone(),
+                    }))
+                    .with_user_input_handler(Arc::new(RuntimeSurfaceUserInputHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel: cancel.clone(),
+                    }))
+                    .with_mcp_elicitation_handler(Arc::new(RuntimeSurfaceMcpElicitationHandler {
+                        command_tx: interaction_command_tx.clone(),
+                        fence: interaction_fence.clone(),
+                        cancel,
+                    }))
+            });
         let (start_tx, start_rx) = mpsc::sync_channel(1);
         self.handle_idle_command(ThreadCommand::StartTurn {
             request: Box::new(request),
@@ -6419,6 +6424,19 @@ impl ThreadActor {
     }
 }
 
+/// The turn a recovered answer starts. Risso wrote its text around the
+/// person's answers to the questions the model asked.
+/// Nothing of it counts as typed: a `$skill:arg` in a question the model
+/// wrote is not invoked.
+fn cold_recovery_continuation_request(notification: String, headless: bool) -> HostedTurnRequest {
+    if headless {
+        HostedTurnRequest::headless_session(notification)
+    } else {
+        HostedTurnRequest::new(notification)
+    }
+    .with_typed_parts(Some(orca_core::conversation::TypedParts::none()))
+}
+
 fn resolve_detached_permission_deny(
     registry: &TaskRegistry,
     key: &str,
@@ -6695,5 +6713,27 @@ mod parked_call_tests {
             &docs(false),
             &parked("bash", surface::SurfaceToolAction::Shell)
         ));
+    }
+}
+
+#[cfg(test)]
+mod cold_recovery_continuation_tests {
+    use super::*;
+    use orca_core::conversation::TypedParts;
+
+    #[test]
+    fn a_recovered_answer_counts_nothing_of_its_prompt_as_typed() {
+        // The prompt quotes the questions the model wrote: a `$skill:arg` in
+        // one of them must not be invoked.
+        let notification = "[answer]\nanswer:\n{\"question\":\"Run $deploy:prod?\"}".to_string();
+        for headless in [false, true] {
+            let request = cold_recovery_continuation_request(notification.clone(), headless);
+            assert_eq!(request.prompt(), notification);
+            assert_eq!(
+                request.typed_parts(),
+                Some(&TypedParts::none()),
+                "the turn a recovered answer starts records that nothing of it was typed (headless {headless})"
+            );
+        }
     }
 }

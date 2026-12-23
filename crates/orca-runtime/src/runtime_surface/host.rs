@@ -645,7 +645,9 @@ impl RuntimeSurfaceThreadHandle {
         crate::mentions::MentionCatalog::discover(roots, &self.runtime.mcp_registry())
     }
 
-    pub fn backtrack_last_user(&self) -> Result<Option<String>, RuntimeHostError> {
+    pub fn backtrack_last_user(
+        &self,
+    ) -> Result<Option<orca_core::conversation::RestoredPrompt>, RuntimeHostError> {
         self.runtime.backtrack_last_user()
     }
 

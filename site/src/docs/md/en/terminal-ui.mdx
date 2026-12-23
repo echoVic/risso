@@ -140,8 +140,10 @@ model does not read them, and `/rewind` no longer lists the message. If the
 rewind cannot be saved, nothing is taken back and Risso says why. Files and
 resources its `@` mentions attached do not come back with it; choose them again
 from the `@` list to attach them. Text you typed that looks like an attachment comes back whole.
-A message an MCP prompt sent leaves the input empty, since you did not type its
-text. A message saved before Risso recorded what you typed comes back whole, as
+A message you typed none of, such as one an MCP prompt sent, comes back whole:
+sent again, a `$id` in it still invokes no skill, while text you add to it
+does. Of an MCP prompt's text you added to before sending, what you added comes
+back. A message saved before Risso recorded what you typed comes back whole, as
 it was saved, with what its `@` mentions attached. `/rewind` puts a message back
 the same way.
 
@@ -167,9 +169,14 @@ A running turn shows an activity line above the input. The queue preview below i
 - `Enter` queues your message. Queued messages run in order once the turn
   finishes, and each appears in the conversation as your next message.
   Interrupting pauses the queue; sending a new message resumes it, and
-  `/queue` lists, pauses, or starts it.
+  `/queue` lists, pauses, or starts it. A queued message is read as one you
+  send is, with the images and files it mentions. One that cannot be read, as
+  when a file it mentions was deleted, comes back to the input with a notice
+  that says why, and the messages behind it go on.
 - `Ctrl+Enter` sends the message now: the running turn reads it after its
   current step. If the turn cannot take it, it jumps to the front of the queue.
+  A message with an attachment or an image, or with text you did not type,
+  such as an MCP prompt's, always goes there.
   This needs a terminal with the kitty keyboard protocol, such as Ghostty,
   kitty, or WezTerm.
 - `Alt+↑` edits the latest queued message, as you typed it, with its
@@ -449,8 +456,11 @@ slash menu or `@` mention popup. When neither is open, `Esc` interrupts the
 turn and the prompt runs on. The text
 goes out as the server wrote it: an `@path` in it is not a mention, and Risso
 reads no file for it. A `$id` in it invokes no skill, nor does one in the
-arguments you gave, which come back inside the server's text; a queued prompt
-you take back with `Alt+↑` and edit invokes none until you empty the input.
+arguments you gave, which come back inside the server's text. That holds when
+the text is back in the input, from the queue with `Alt+↑`, after a turn that
+failed or was stopped, or with `Esc` or `/rewind`: what you type before, after
+or inside it is yours, and the rest still invokes nothing. Text you recall
+with `↑` from your history is yours.
 When the server reports an error, or its answer is empty or more than one
 message can carry (over 1,048,576 characters of
 text, more than 600 images, or images over 5 MiB in all), the conversation

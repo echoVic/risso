@@ -1869,7 +1869,8 @@ fn actor_owned_start_preserves_preloaded_session_usage_and_injected_mcp_registry
     assert_eq!(
         thread
             .backtrack_last_user()
-            .expect("backtrack actor-owned session"),
+            .expect("backtrack actor-owned session")
+            .map(|prompt| prompt.text),
         Some("resumed prompt".to_string())
     );
     assert!(
@@ -6991,6 +6992,7 @@ mod scheduled_runs {
                                 text: DisplayText::new("take two requests"),
                             }])
                             .unwrap(),
+                            typed: None,
                         }),
                         replayability: ReplayabilityRequest::CaptureReplayableCapsule,
                         settings_preparation: OperationSettingsPreparation::UseCurrent {
@@ -9098,7 +9100,8 @@ fn canonical_hosted_pinned_prompt_preserves_previous_user_backtrack_target() {
     assert_eq!(
         thread
             .backtrack_last_user()
-            .expect("backtrack actor-owned session"),
+            .expect("backtrack actor-owned session")
+            .map(|prompt| prompt.text),
         Some("first user turn".to_string())
     );
 

@@ -873,6 +873,9 @@ pub enum TuiEvent {
         /// The conversation has no surface to read again, as with history
         /// off: its only view is cut where the person's last message began.
         cut_in_view: bool,
+        /// The person typed none of `prompt`: it goes back to the composer
+        /// marked so, and sent again, invokes nothing.
+        untyped: bool,
     },
     NothingToBacktrack,
     /// The rewindable checkpoints of the conversation in view, listed when

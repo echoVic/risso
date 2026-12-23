@@ -240,7 +240,9 @@ impl TuiSurfaceActions {
         self.thread.discover_mention_catalog(roots)
     }
 
-    pub(crate) fn backtrack_last_user(&self) -> Result<Option<String>, String> {
+    pub(crate) fn backtrack_last_user(
+        &self,
+    ) -> Result<Option<orca_core::conversation::RestoredPrompt>, String> {
         self.thread
             .backtrack_last_user()
             .map_err(|error| error.to_string())

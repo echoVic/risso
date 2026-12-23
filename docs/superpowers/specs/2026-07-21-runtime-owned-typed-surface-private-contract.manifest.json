@@ -10778,7 +10778,7 @@
   },
   "artifact_bundle": {
     "private_contract_path": "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-private-contract.md",
-    "private_contract_sha256": "aca9f9c1937c957f7d9869e6fd2d2fe52e353a81b28db867c297481f4eecbddf",
+    "private_contract_sha256": "3a1d9b8287ef9b2cddb69ae75d334a64c8b8725290a076965008086758f5ccdf",
     "parent_design_path": "docs/superpowers/specs/2026-07-21-runtime-owned-typed-surface-contract-design.md",
     "parent_design_commit": "89979d6062246ec4a9b98032ee62cc6d45c1e3ba",
     "parent_design_blob": "bf80af4ce1fde3607af3fd75874abddfaf79b450",

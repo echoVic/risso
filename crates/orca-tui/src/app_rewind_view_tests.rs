@@ -276,6 +276,7 @@ fn esc_without_a_surface_cuts_the_live_view_where_the_last_message_began() {
 
         state.update(TuiEvent::Backtracked {
             prompt: "second prompt".to_string(),
+            untyped: false,
             cut_in_view,
         });
 

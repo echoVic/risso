@@ -1360,6 +1360,7 @@ impl ThreadActor {
                             },
                         ])
                         .expect("Goal objective produces one input block"),
+                        typed: None,
                     }
                 }
             };
@@ -1525,6 +1526,7 @@ impl ThreadActor {
                             },
                         ])
                         .expect("Goal objective produces one input block"),
+                        typed: None,
                     }
                 }
             };

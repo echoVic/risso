@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use orca_core::conversation::{
-    Message, SummaryState, TypedParts, is_rewindable_user_prompt, prompt_to_restore,
+    Message, RestoredPrompt, SummaryState, TypedParts, is_rewindable_user_prompt, restored_prompt,
 };
 use orca_core::cost_types::UsageTotals;
 use orca_core::event_schema::{EventEnvelope, EventPublicationStore, EventType};
@@ -921,6 +921,8 @@ pub struct RewindTranscriptCut {
     pub kept_summaries: u32,
     /// Body of the boundary message (the prompt to put back in the composer).
     pub prompt: String,
+    /// The person typed none of `prompt`.
+    pub prompt_untyped: bool,
     /// 0-based index of the boundary among rewindable user messages.
     pub ordinal: u32,
 }
@@ -958,10 +960,13 @@ fn record_is_rewindable_user_message(record: &SessionRecord) -> bool {
 }
 
 /// What goes back in the composer for a saved prompt a `/rewind` targets.
-fn stored_prompt_to_restore(message: &StoredMessage) -> String {
+fn stored_prompt_to_restore(message: &StoredMessage) -> RestoredPrompt {
     match message {
-        StoredMessage::User { content, typed, .. } => prompt_to_restore(content, typed.as_ref()),
-        _ => stored_message_text(message),
+        StoredMessage::User { content, typed, .. } => restored_prompt(content, typed.as_ref()),
+        _ => RestoredPrompt {
+            text: stored_message_text(message),
+            untyped: false,
+        },
     }
 }
 
@@ -1430,9 +1435,12 @@ pub(crate) fn read_transcript_before_message(
             )
         })
         .ok_or_else(|| no_saved_message(boundary_message_id))?;
-    let prompt = match &effective.records[boundary] {
+    let RestoredPrompt {
+        text: prompt,
+        untyped: prompt_untyped,
+    } = match &effective.records[boundary] {
         SessionRecord::Message { message, .. } => stored_prompt_to_restore(message),
-        _ => String::new(),
+        _ => RestoredPrompt::default(),
     };
     let ordinal = effective.records[..boundary]
         .iter()
@@ -1445,6 +1453,7 @@ pub(crate) fn read_transcript_before_message(
         kept_compactions: u32::try_from(transcript.compactions.len()).unwrap_or(u32::MAX),
         kept_summaries: u32::try_from(transcript.summaries.len()).unwrap_or(u32::MAX),
         prompt,
+        prompt_untyped,
         ordinal: u32::try_from(ordinal).unwrap_or(u32::MAX),
         transcript,
     })
@@ -1465,6 +1474,8 @@ pub(crate) struct RewindTranscriptSplit {
     pub kept_after_messages: u32,
     /// Body of the target message.
     pub prompt: String,
+    /// The person typed none of `prompt`.
+    pub prompt_untyped: bool,
     /// 0-based index of the target among rewindable user messages.
     pub ordinal: u32,
 }
@@ -1494,9 +1505,12 @@ pub(crate) fn read_transcript_split_at_message(
         .iter()
         .position(|slot| matches!(slot, MessageSlot::Record { index, .. } if *index == boundary))
         .ok_or_else(|| no_saved_message(boundary_message_id))?;
-    let prompt = match &effective.records[boundary] {
+    let RestoredPrompt {
+        text: prompt,
+        untyped: prompt_untyped,
+    } = match &effective.records[boundary] {
         SessionRecord::Message { message, .. } => stored_prompt_to_restore(message),
-        _ => String::new(),
+        _ => RestoredPrompt::default(),
     };
     let ordinal = effective.message_slots[..position]
         .iter()
@@ -1524,6 +1538,7 @@ pub(crate) fn read_transcript_split_at_message(
         after_messages,
         dropped_messages: u32::try_from(position).unwrap_or(u32::MAX),
         prompt,
+        prompt_untyped,
         ordinal: u32::try_from(ordinal).unwrap_or(u32::MAX),
     })
 }
@@ -3452,6 +3467,7 @@ mod tests {
             }],
             dispatch: None,
             closed: None,
+            returned: Vec::new(),
         };
 
         write_prompt_queue_snapshot(path.path(), &snapshot).expect("persist prompt queue snapshot");

@@ -135,11 +135,17 @@ impl SubmittedTurn {
                 bindings,
                 attachments,
                 ..
-            } => Some(orca_runtime::prompt_queue::PromptQueueInput {
-                text: prompt.clone(),
-                mention_bindings: bindings.clone(),
-                images: ComposerImageState::image_inputs(attachments),
-            }),
+            } => {
+                // As a typed turn sends it: the images go beside the text,
+                // not as their labels in it.
+                let (text, mention_bindings) =
+                    ComposerImageState::submission_text_and_bindings(prompt, attachments, bindings);
+                Some(orca_runtime::prompt_queue::PromptQueueInput {
+                    text,
+                    mention_bindings,
+                    images: ComposerImageState::image_inputs(attachments),
+                })
+            }
             SubmittedTurnKind::WorkflowNotification(_) => None,
         }
     }
@@ -267,4 +273,61 @@ impl SubmittedTurn {
 
 fn workflow_notification_task_label(id: &str) -> String {
     format!("Workflow notification {id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A message queued from the composer with a pasted image holds the
+    /// text without the image's label, as a typed turn sends it: the image
+    /// goes beside it, and the queue and the turn label it once.
+    #[test]
+    fn a_queued_message_holds_its_image_label_once() {
+        use orca_runtime::mentions::{MentionBinding, MentionFileKind, MentionTarget};
+
+        let payload = crate::clipboard_image::ClipboardImagePayload {
+            media_type: "image/png".to_string(),
+            data: b"\x89PNG\r\n\x1a\nfixture".to_vec(),
+            width: 2,
+            height: 1,
+            source_name: None,
+        };
+        let typed = "look at @shot.png ";
+        let mut images = ComposerImageState::default();
+        let request = images.begin_paste().unwrap();
+        let (label, _, _) = images
+            .complete_paste(request, typed, typed.len(), vec![payload])
+            .unwrap();
+        let visible = format!("{typed}{label}");
+        let attachments = images.attachments_for_text(&visible);
+        let bindings = mentions::MentionBindings::from_bindings(
+            &visible,
+            vec![MentionBinding {
+                start: 8,
+                end: 17,
+                visible: "@shot.png".into(),
+                target: MentionTarget::File {
+                    root: std::env::temp_dir(),
+                    path: "shot.png".into(),
+                    kind: MentionFileKind::File,
+                },
+            }],
+        );
+
+        let input = SubmittedTurn::user_with_mentions(visible, bindings, attachments)
+            .queue_input()
+            .unwrap();
+
+        assert_eq!(input.text, "look at @shot.png");
+        assert_eq!(input.images.len(), 1);
+        let [binding] = input.mention_bindings.bindings() else {
+            panic!("the mention is lost: {:?}", input.mention_bindings);
+        };
+        assert_eq!(&input.text[binding.start..binding.end], "@shot.png");
+        assert_eq!(
+            crate::queued_input::runtime_queue_preview_text(&input),
+            "look at @shot.png [Image #1]"
+        );
+    }
 }

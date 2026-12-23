@@ -1343,7 +1343,7 @@ const BASELINE_HARMLESS_SAME_NAME_METHOD_SITES = new Map([
   // The TUI's local map of followed operations, not a runtime mutation.
   ["crates/orca-tui/src/operation_controller.rs:bind_followed_surface:self.lock_hosted().followed_surfaces.insert", 1],
   ["crates/orca-tui/src/hosted_view.rs:deliver_agent_input:slot.insert", 1],
-  ["crates/orca-tui/src/runtime_event_actions.rs:handle_runtime_event:state.returned_queue_entries.insert", 1],
+  ["crates/orca-tui/src/runtime_event_actions.rs:handle_runtime_event:state.returned_queue_entries.insert", 2],
   ["crates/orca-tui/src/state_reducer.rs:reset_child_view:self.returned_queue_notices.clear", 1],
   ["crates/orca-tui/src/state_reducer.rs:reset_main_projection:self.returned_queue_notices.clear", 1],
   [

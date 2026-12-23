@@ -152,7 +152,8 @@ pub(crate) fn handle_hosted_context_action(
                         None => false,
                     };
                     let _ = event_tx.send(TuiEvent::Backtracked {
-                        prompt,
+                        prompt: prompt.text,
+                        untyped: prompt.untyped,
                         cut_in_view,
                     });
                 }
