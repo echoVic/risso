@@ -173,14 +173,37 @@ pub enum RuntimeWake {
     WorkflowResult,
 }
 
-/// Whether `prompt` is one Risso writes to start a turn of its own: a wake,
-/// a goal's next step, an interaction's continuation, a finished workflow's
-/// result. Such a turn keeps what the last one read, live and after a
-/// reload alike. A person who types one only gets more confirmations.
+/// Whether Risso wrote `prompt`: to start a turn of its own (a wake, a
+/// goal's next step, an interaction's continuation, a finished workflow's
+/// result), or as context it pins to the conversation (see
+/// [`pinned_by_risso`]). Such a turn keeps what the last one read, live and
+/// after a reload alike. A person who types one only gets more
+/// confirmations. Messages saved before Risso recorded who wrote them are
+/// told by this text.
 pub(crate) fn written_by_risso(prompt: &str) -> bool {
     runtime_wake_for_prompt(prompt).is_some()
-        || prompt.starts_with("[Goal continuation #")
+        || is_goal_continuation(prompt)
         || prompt.starts_with("[Interaction continuation]\n")
+        || pinned_by_risso(prompt)
+}
+
+/// Whether `prompt` is the one Risso writes for a goal's next step.
+pub(crate) fn is_goal_continuation(prompt: &str) -> bool {
+    prompt.starts_with("[Goal continuation #")
+}
+
+/// The first line of the context `/remember` pins to the conversation.
+pub const REMEMBERED_NOTE_HEADER: &str = "[Pinned remembered note]\n";
+
+/// Whether `text` is context Risso pins to a conversation as a user
+/// message, outside a turn's prompt: a remembered note, the context of a
+/// delegated agent (a recurring task's among it), a skill's instructions,
+/// the request to end a read-only investigation.
+fn pinned_by_risso(text: &str) -> bool {
+    text.starts_with(REMEMBERED_NOTE_HEADER)
+        || crate::agent_continuation::is_delegated_child_context(text)
+        || text.starts_with(orca_core::conversation::SKILL_INVOCATION_PREFIX)
+        || text == crate::investigation_convergence::FINAL_REPORT_PROMPT
 }
 
 /// Why Risso started the turn whose prompt is `text`, when nobody typed it

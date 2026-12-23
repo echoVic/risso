@@ -292,3 +292,85 @@ fn esc_in_a_conversation_saved_without_a_surface_keeps_its_old_rows() {
     drop(model);
     assert_eq!(reopened(home.path(), id), old);
 }
+
+/// `/remember use tabs`: the note is saved and pinned to the conversation,
+/// and the view says so in a notice.
+fn remember(tui: &mut Tui) {
+    tui.command("/remember use tabs");
+    tui.until_event(
+        "the note to be remembered",
+        |event| matches!(event, TuiEvent::Notice(text) if text.starts_with("Remembered in ")),
+    );
+}
+
+/// A note remembered before the first message shows no row of the person's,
+/// live or read again: Risso pinned it, nobody sent it.
+#[test]
+fn a_note_remembered_before_the_first_message_shows_no_row_when_read_again() {
+    let home = crate::test_support::isolate_orca_home();
+    let (model, mut tui) = start_in(home.path(), |_| {});
+    remember(&mut tui);
+    turn(&mut tui, &model, "first message", "reply one");
+    let first = ["user: first message", "assistant: reply one"];
+    assert_eq!(rows_of(&tui.state.transcript.messages), first);
+    assert_eq!(read_back(&tui), first, "a switch back");
+
+    turn(&mut tui, &model, "second message", "reply two");
+    let taken_back = esc(&mut tui);
+    assert!(
+        matches!(&taken_back, TuiEvent::Backtracked { prompt, .. } if prompt == "second message"),
+        "{taken_back:?}"
+    );
+    assert_eq!(rows_of(&tui.state.transcript.messages), first, "after Esc");
+    assert_eq!(read_back(&tui), first, "a switch back after Esc");
+    let id = session_id(&tui);
+    tui.quit();
+    drop(model);
+    assert_eq!(reopened(home.path(), id), first, "a reopen");
+}
+
+/// A fork of a conversation whose first turn came after `/remember` takes
+/// over its turns, not the note as a row of the person's.
+#[test]
+fn a_fork_takes_over_no_row_for_a_note_its_parent_remembered() {
+    let home = crate::test_support::isolate_orca_home();
+    let (model, mut tui) = start_in(home.path(), |_| {});
+    remember(&mut tui);
+    turn(&mut tui, &model, "first message", "reply one");
+    turn(&mut tui, &model, "second message", "reply two");
+    assert_eq!(rows_of(&tui.state.transcript.messages), INHERITED);
+    let parent_id = session_id(&tui);
+    tui.command("/fork");
+    tui.until_event("the fork", |event| {
+        matches!(event, TuiEvent::MentionRuntimeReady(_))
+    });
+    tui.until_event("the fork's settings", |event| {
+        matches!(event, TuiEvent::SettingsUpdated { .. })
+    });
+    assert_ne!(session_id(&tui), parent_id);
+    assert_eq!(
+        rows_of(&tui.state.transcript.messages),
+        INHERITED,
+        "the fork"
+    );
+    turn(&mut tui, &model, "third message", "reply three");
+    let mut both = INHERITED.to_vec();
+    both.extend(["user: third message", "assistant: reply three"]);
+    assert_eq!(rows_of(&tui.state.transcript.messages), both);
+    assert_eq!(read_back(&tui), both, "a switch back");
+    let taken_back = esc(&mut tui);
+    assert!(
+        matches!(&taken_back, TuiEvent::Backtracked { prompt, .. } if prompt == "third message"),
+        "{taken_back:?}"
+    );
+    assert_eq!(
+        rows_of(&tui.state.transcript.messages),
+        INHERITED,
+        "after Esc"
+    );
+    assert_eq!(read_back(&tui), INHERITED, "a switch back after Esc");
+    let fork_id = session_id(&tui);
+    tui.quit();
+    drop(model);
+    assert_eq!(reopened(home.path(), fork_id), INHERITED, "a reopen");
+}

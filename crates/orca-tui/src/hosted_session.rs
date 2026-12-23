@@ -1055,7 +1055,10 @@ fn emit_history_from_snapshot(
 /// before turns were committed to the surface, then the rows of the
 /// surface, with what only the saved conversation holds. Which saved
 /// messages come first is found by turn and message id, so each saved
-/// message and delivery shows once, in the order it was saved.
+/// message and delivery shows once, in the order it was saved. Of those
+/// saved messages, only what the live conversation showed a row for gets
+/// one: context Risso pinned, such as a remembered note or an agent's
+/// context, gets none (see `orca_runtime::saved_view::is_drawn`).
 fn saved_and_projected_rows(
     snapshot: &orca_runtime::surface::SurfaceSnapshot,
     transcript: &history::SessionTranscript,
@@ -1072,7 +1075,7 @@ fn saved_and_projected_rows(
             || transcript
                 .messages
                 .iter()
-                .any(|message| !matches!(message, Message::System { .. })))
+                .any(orca_runtime::saved_view::is_drawn))
         .then(|| transcript.clone())
     } else {
         // The saved messages before the first one in a turn on the surface.
@@ -1092,7 +1095,7 @@ fn saved_and_projected_rows(
         .iter()
         .map(|entry| entry.delivery.id.clone())
         .collect();
-    let mut rows = HistoryReplay::default().convert_transcript(
+    let mut rows = HistoryReplay::default().drawn_only().convert_transcript(
         earlier.messages,
         earlier
             .deliveries
@@ -1137,7 +1140,7 @@ fn project_saved_deliveries(
                 // rows before it so invisible messages do not move the slot.
                 let positions = raw_positions.get_or_insert_with(|| {
                     let mut count = 0;
-                    let mut rows = HistoryReplay::default().convert_transcript(
+                    let mut rows = HistoryReplay::default().drawn_only().convert_transcript(
                         transcript.messages.clone(),
                         transcript
                             .deliveries
@@ -1480,6 +1483,9 @@ pub(crate) struct HistoryReplay {
     /// arguments held one.
     scripts: HashMap<String, Option<String>>,
     workflow_results: SavedWorkflowResults,
+    /// Whether a message the live conversation showed no row for gets none
+    /// (see [`HistoryReplay::drawn_only`]).
+    drawn_only: bool,
 }
 
 /// Reads a saved conversation in order for the finished workflows its
@@ -1621,6 +1627,15 @@ impl HistoryReplay {
         }
     }
 
+    /// No row for a saved message the live conversation showed none for:
+    /// context Risso pinned or wrote outside a turn's prompt (see
+    /// `orca_runtime::saved_view::is_drawn`). Each message is still read in
+    /// order, so the rows after it are what they were.
+    pub(crate) fn drawn_only(mut self) -> Self {
+        self.drawn_only = true;
+        self
+    }
+
     pub(crate) fn convert_all(self, history: Vec<Message>) -> Vec<ChatMessage> {
         self.convert_transcript(history, std::iter::empty())
     }
@@ -1658,11 +1673,13 @@ impl HistoryReplay {
                 if let Some(rows) = by_message.remove(&position) {
                     return rows;
                 }
-                self.convert(message, |id| {
+                let drawn = !self.drawn_only || orca_runtime::saved_view::is_drawn(&message);
+                let rows = self.convert(message, |id| {
                     last_result_positions
                         .get(id)
                         .is_some_and(|result_position| *result_position > position)
-                })
+                });
+                if drawn { rows } else { Vec::new() }
             })
             .collect()
     }
