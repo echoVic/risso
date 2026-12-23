@@ -2775,6 +2775,7 @@ fn foreground_approval_resolution_sends_runtime_interaction_id() {
 
 #[test]
 fn registry_only_background_approval_is_not_presented_as_typed_recoverable() {
+    let _home = crate::test_support::isolate_orca_home();
     let (host, thread, actions) = test_task_surface();
     let registry = thread.task_registry();
     let task = registry.create_main_session("Needs approval".to_string());

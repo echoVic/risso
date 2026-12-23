@@ -437,6 +437,10 @@ pub(crate) mod test_support {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let risso_home = orca_core::home::TestRissoHomeGuard::clear();
+        // A test without this lock names the process's temporary home the
+        // first time it asks for one. Do that now, not while a test that
+        // holds the lock has named its own.
+        let _ = orca_core::home::orca_home();
         ProcessEnvGuard {
             _risso_home: risso_home,
             _lock: lock,
