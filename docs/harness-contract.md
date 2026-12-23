@@ -431,9 +431,9 @@ after its tries ends the operation failed; the next turn goes on, and the items
 go at the next rewind or the next open. If the end of that operation cannot be
 saved either, the runtime tries it again about every 100 ms and refuses a new
 turn with `RuntimeUnavailable` until it is saved; a shutdown tries it a few
-times, then leaves it to the next open, which ends it. After `risso rewind`,
-which runs outside the conversation, the removal happens the next time the
-conversation is opened.
+times, then leaves it to the next open, which ends it. The same holds for the
+removal an open makes. After `risso rewind`, which runs outside the
+conversation, the removal happens the next time the conversation is opened.
 
 In a running conversation, a conversation rewind, a summary and `Esc` change
 nothing while a turn they would change runs or waits in the background, and

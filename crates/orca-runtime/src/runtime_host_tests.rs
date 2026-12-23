@@ -1578,6 +1578,90 @@ fn quitting_while_a_backtrack_cannot_end_returns_promptly() {
     host.shutdown().expect("shutdown runtime host");
 }
 
+#[test]
+fn a_backtrack_that_cannot_end_as_the_conversation_opens_holds_no_later_turn() {
+    let _env = crate::history::lock_test_env();
+    let home = tempfile::tempdir().unwrap();
+    let _home = crate::history::redirect_test_orca_home(home.path());
+    let cwd = tempfile::tempdir().unwrap();
+    let host = RuntimeHost::start().expect("start runtime host");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Record),
+            "a backtrack ended after the open",
+        )
+        .expect("start recorded runtime thread");
+    let thread_id = thread.thread_id().to_string();
+    let transcript_path = SessionStore::new()
+        .load_session(thread.thread_id())
+        .expect("load runtime transcript")
+        .path;
+    let attachment = fresh_surface_attachment(&thread.surface());
+    assert!(surface_turn_succeeds(&attachment, "first"));
+    assert!(surface_turn_succeeds(&attachment, "second"));
+
+    // Esc saves its rewind, but no try of the removal commits: the rows stay
+    // until the conversation opens again.
+    surface::JsonlSurfaceCommitLedger::inject_item_removal_append_failures(
+        transcript_path.clone(),
+        SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS,
+    );
+    assert_eq!(
+        thread
+            .backtrack_last_user()
+            .expect("Esc")
+            .map(|prompt| prompt.text),
+        Some("second".to_string())
+    );
+    surface::JsonlSurfaceCommitLedger::clear_item_removal_append_failures(transcript_path.clone());
+    assert!(matches!(
+        ended_backtrack(
+            &fresh_surface_attachment(&thread.surface())
+                .baseline
+                .snapshot
+        ),
+        Some(surface::OperationTerminal::Failed { .. })
+    ));
+    assert_eq!(surface_user_items(&thread), 2);
+    drop(attachment);
+    drop(thread);
+    host.shutdown().expect("shutdown runtime host");
+
+    // Opening it again cuts the rows, and no try of that cut's end commits.
+    surface::JsonlSurfaceCommitLedger::inject_admission_repair_append_failures(
+        transcript_path.clone(),
+        SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS,
+    );
+    let host = RuntimeHost::start().expect("start runtime host again");
+    let thread = host
+        .start_thread(
+            surface_test_config(cwd.path().to_path_buf(), HistoryMode::Resume(thread_id)),
+            "a backtrack ended after the open",
+        )
+        .expect("open the conversation again");
+    surface::JsonlSurfaceCommitLedger::clear_admission_repair_append_failures(
+        transcript_path.clone(),
+    );
+
+    // The actor ends that operation, and the next turn runs.
+    wait_for_kept_surface_effect(&thread, |snapshot| {
+        matches!(
+            ended_backtrack(snapshot),
+            Some(surface::OperationTerminal::Succeeded { .. })
+        )
+        .then_some(())
+    });
+    assert_eq!(surface_user_items(&thread), 1, "the second turn is cut");
+    let attachment = fresh_surface_attachment(&thread.surface());
+    assert!(surface_turn_succeeds(&attachment, "third"));
+    assert_eq!(
+        surface_user_items(&thread),
+        2,
+        "the first and third turns stay"
+    );
+    host.shutdown().expect("shutdown runtime host");
+}
+
 fn test_absolute_path(name: &str) -> PathBuf {
     std::env::temp_dir().join(name)
 }

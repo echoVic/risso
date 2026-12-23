@@ -5871,7 +5871,9 @@ commits, the thread answers a new operation `RuntimeUnavailable`; the client
 may send it again once the Terminal is on the surface. A thread shutdown
 tries the repair the bounded number of times it gives other recoveries, then
 leaves it, fails with `typed admission repair was retained for cold
-restart`, and the next open ends the operation.
+restart`, and the next open ends the operation. The removal an open makes
+ends the same way: when its stop or Terminal does not commit there, the open
+goes on and hands it to the thread's actor, which retries it as above.
 
 ## Thread Command Contract Matrix
 

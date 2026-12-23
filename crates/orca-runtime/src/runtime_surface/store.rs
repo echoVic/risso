@@ -3359,6 +3359,8 @@ static GENERATION_APPEND_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock:
 #[cfg(test)]
 static ADMISSION_REPAIR_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
 #[cfg(test)]
+static ITEM_REMOVAL_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+#[cfg(test)]
 static MANUAL_COMPACTION_COMPLETION_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
     OnceLock::new();
 #[cfg(test)]
@@ -3817,6 +3819,25 @@ impl JsonlSurfaceCommitLedger {
             .insert(path.into(), count);
     }
 
+    /// Fails the next `count` appends of a batch that removes items.
+    #[cfg(test)]
+    pub(crate) fn inject_item_removal_append_failures(path: impl Into<PathBuf>, count: usize) {
+        ITEM_REMOVAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_item_removal_append_failures(path: impl Into<PathBuf>) {
+        ITEM_REMOVAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&path.into());
+    }
+
     #[cfg(test)]
     pub(crate) fn clear_admission_repair_append_failures(path: impl Into<PathBuf>) {
         ADMISSION_REPAIR_APPEND_FAILURES
@@ -4006,6 +4027,32 @@ impl JsonlSurfaceCommitLedger {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(&self.path)
+    }
+
+    #[cfg(test)]
+    fn take_item_removal_append_failure(&self, batch: &SurfaceCommitBatch) -> bool {
+        let removes_items = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Item(super::ItemPatch::Removed { .. })
+            )
+        });
+        if !removes_items {
+            return false;
+        }
+        let mut failures = ITEM_REMOVAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
     }
 
     #[cfg(test)]
@@ -4695,6 +4742,10 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
         }
         #[cfg(test)]
         if self.take_admission_repair_append_failure(batch) {
+            return Err(SurfaceLedgerError::AppendFailed);
+        }
+        #[cfg(test)]
+        if self.take_item_removal_append_failure(batch) {
             return Err(SurfaceLedgerError::AppendFailed);
         }
         #[cfg(test)]
