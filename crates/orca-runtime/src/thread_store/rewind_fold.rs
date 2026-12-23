@@ -338,6 +338,20 @@ enum RewindKind {
     SummarizeUpTo,
 }
 
+/// Where a record cuts the list as it stands, when the message it names is
+/// at `position`. After an earlier rewind, v0.6.5 could place a summary
+/// before the message it saved: its count of the messages it kept, or
+/// dropped from the front, says where it cut. This version saves the two
+/// the same.
+fn cut_position(kind: RewindKind, record: &SessionRewindRecord, position: usize) -> usize {
+    let count = |value: u32| usize::try_from(value).unwrap_or(usize::MAX);
+    match kind {
+        RewindKind::Truncate => position,
+        RewindKind::SummarizeFrom => position.min(count(record.kept_messages)),
+        RewindKind::SummarizeUpTo => position.min(count(record.dropped_messages)),
+    }
+}
+
 /// The conversation fold: the list as it stands, and the list as it stood
 /// before each compaction snapshot still in effect, for a rewind to a
 /// message from before it.
@@ -655,7 +669,8 @@ impl<T: FoldedMessage> ConversationFold<T> {
             Some(place) => {
                 let (position, after) = self.bring_back(place);
                 gone = after;
-                self.current.counts_before(position)
+                self.current
+                    .counts_before(cut_position(kind, record, position))
             }
             // Or the message of a list from before that the fold no longer
             // has, which v0.6.5 listed.
@@ -664,7 +679,8 @@ impl<T: FoldedMessage> ConversationFold<T> {
                     .locate_retired(id)
                     .ok_or_else(|| format!("its message {id} is not in the conversation"))?;
                 gone = self.bring_back_retired(set, list, position);
-                self.current.counts_before(position)
+                self.current
+                    .counts_before(cut_position(kind, record, position))
             }
             // A record that names no message, as Esc after a compaction,
             // cuts by its counts.
