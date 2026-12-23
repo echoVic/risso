@@ -2063,14 +2063,16 @@ fn resumed_at(
 ) -> (InteractiveSession, orca_core::config::RunConfig) {
     use orca_core::config::HistoryMode;
     let transcript = load_session(session_id).expect("transcript");
-    let mut config = orca_core::config::RunConfig::default();
-    config.cwd = Some(cwd.to_path_buf());
-    config.history_mode = match at {
-        Some(at) => HistoryMode::ResumeAt {
-            selector: session_id.to_string(),
-            resume_at: at.to_string(),
+    let config = orca_core::config::RunConfig {
+        cwd: Some(cwd.to_path_buf()),
+        history_mode: match at {
+            Some(at) => HistoryMode::ResumeAt {
+                selector: session_id.to_string(),
+                resume_at: at.to_string(),
+            },
+            None => HistoryMode::Resume(session_id.to_string()),
         },
-        None => HistoryMode::Resume(session_id.to_string()),
+        ..Default::default()
     };
     let session = InteractiveSession::new_with_preloaded(&config, "resumed", Some(transcript))
         .expect("resumed session");
