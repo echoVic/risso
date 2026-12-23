@@ -728,3 +728,35 @@ fn a_rule_for_a_folder_covers_a_listing_of_it() {
     }
     assert!(result_of(last, "notes").contains("notes.txt"));
 }
+
+/// `list_files` is an alias of `glob`, one tool: a deny rule for either
+/// name refuses a call by the other.
+#[test]
+fn a_deny_rule_for_glob_or_list_files_holds_for_the_other_name() {
+    use serde_json::json;
+    for (rule, call) in [("glob", "list_files"), ("list_files", "glob")] {
+        let (_dir, _home, mut config) = a_workspace_with_a_secret(
+            ApprovalMode::Suggest,
+            vec![PermissionRule::whole_tool(rule, Decision::Deny)],
+        );
+        let calls = [(call, json!({"path": ".", "pattern": "*.txt"}))];
+        let replies = replies_calling_each(&calls);
+        let provider = serve_scripted_provider(&mut config, replies);
+        let mut session = InteractiveSession::new_with_preloaded(&config, "deny", None).unwrap();
+
+        assert_eq!(
+            run(&config, &mut session),
+            RunStatus::ApprovalRequired,
+            "a {rule} rule, a {call} call"
+        );
+        // The next turn tells the model why.
+        assert_eq!(run(&config, &mut session), RunStatus::Success);
+        let requests = provider.join().unwrap();
+        let result = result_of(requests.last().unwrap(), "write-0");
+        assert!(
+            result.contains(&format!("permission deny rule matches {call}")),
+            "a {rule} rule, a {call} call: {result}"
+        );
+        assert!(!result.contains("notes.txt"), "{result}");
+    }
+}

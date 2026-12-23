@@ -214,6 +214,8 @@ deny 规则对它写明的每个调用都成立，读取也不例外：被 deny 
 
 `glob` 或 `list_files` 的规则匹配列出时开始的文件夹：它的 `path`；对 `glob`，再接上 pattern 中第一个通配符所在文件夹之前的部分，所以 `{"pattern": "vault/*.txt"}` 从 `vault` 开始。对文件夹内容的规则，比如 `vault/**`，覆盖对这个文件夹及其中任何文件夹的列出；`vault/*` 覆盖对 `vault` 本身的列出。从更上层文件夹开始的列出，比如 `{"pattern": "**/*.txt"}`，只按那个文件夹匹配，也会返回 `vault` 里的文件名。
 
+deny 或 `prompt` 规则对同一个工具的每个名字都成立：`list_files` 是 `glob` 的另一个名字，所以为其中任何一个写的规则同时覆盖两者；写成 `workflow`、`workflow_draft` 或 `workflow_draft_action` 的规则覆盖 `Workflow`、`WorkflowDraft` 或 `WorkflowDraftAction`。allow 规则只匹配它写出的名字。
+
 `grep` 的规则匹配它的搜索模式，以及 `path` 指定的文件或文件夹（按读取路径的方式解析）；不写 `path` 的 `grep` 指定的是整个工作区。规则匹配的是调用指定的路径，而不是调用读到的每个文件：搜索一个文件夹会读取其中的每个文件，shell 命令也可以读取它没有写出名字的文件。要让一个文件不被读取：为它的路径设置 `read_file`、`read_document` 和 `grep` 的 deny 规则；把它写进工作区的 `.ignore` 文件，这样搜索包含它的文件夹时会跳过它，就像跳过 `.env` 这样的隐藏文件一样；并让命令保持询问（`suggest` 或 `plan` 模式），或者为 `bash` 设置 deny 规则，因为 `bash` 规则只匹配命令行。
 
 不写 `pattern` 的规则通常覆盖这个工具的所有调用，不论目标是什么：任何路径（包括嵌套路径和绝对路径）、任何命令。`computer` 的 allow 规则仍受前文的窗口和可执行命令应用的限制。这与 `pattern = "*"` 不同，后者在路径里不跨目录。写 allow 规则时要当心：`tool = "bash"`、`decision = "allow"` 而不写 `pattern`，会让 Risso 不经询问执行任何命令。

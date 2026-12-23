@@ -439,6 +439,12 @@ folder and of any folder in it; `vault/*` covers a listing of `vault` itself.
 A listing that begins in a folder above, such as `{"pattern": "**/*.txt"}`, is
 matched against that folder only, and returns names in `vault` too.
 
+A deny or `prompt` rule holds for every name of its tool: `list_files` is
+another name for `glob`, so a rule for either covers both, and a rule written
+`workflow`, `workflow_draft` or `workflow_draft_action` covers `Workflow`,
+`WorkflowDraft` or `WorkflowDraftAction`. An allow rule keeps to the name it
+gives.
+
 A rule for `grep` matches its search pattern, and the file or folder its
 `path` names, resolved as a read's path is; a `grep` without a `path` names the
 workspace. A rule matches the path a call names, not every file the call

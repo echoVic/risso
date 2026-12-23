@@ -136,7 +136,7 @@ max_checkpoints = 100     # 每个会话保留的检查点数（最小 1）
 | `bash` | 命令行。 |
 | 文件工具 | 文件路径，相对于工作区：`./notes.txt` 和指向工作区内的绝对路径都按 `notes.txt` 匹配。对 `write_file` 和 `edit`，只有 deny 或 `prompt` 规则会匹配写入实际到达的文件；allow 规则匹配调用里写的路径。写成绝对路径的规则匹配工具解析出的绝对路径。 |
 | `grep` | 搜索模式，以及 `path` 中的文件或文件夹（与文件工具相同）；不写 `path` 时为整个工作区。 |
-| `glob`、`list_files` | 列出开始的文件夹：`path`，对 `glob` 再接上 pattern 中第一个通配符所在文件夹之前的部分。对文件夹内容的规则（如 `vault/**`）也匹配它。 |
+| `glob`、`list_files` | 列出开始的文件夹：`path`，对 `glob` 再接上 pattern 中第一个通配符所在文件夹之前的部分。对文件夹内容的规则（如 `vault/**`）也匹配它。为其中一个名字写的 deny 或 `prompt` 规则同时覆盖另一个。 |
 | `computer` | 应用 bundle id；你的已有窗口为 `bundle#window:<id>`；密码输入的目标以 `#secure` 结尾。 |
 | MCP 工具 | 规范工具名，如 `mcp__github__create_issue`；通常不写 `pattern`。 |
 | `read_mcp_resource` | `server:uri`。 |
