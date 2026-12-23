@@ -744,3 +744,6 @@ fn kept_tool_rows_keep_their_output_and_diff() {
         assert_eq!(tools(&harness.state.transcript.messages), live_tools);
     });
 }
+
+#[path = "app_rewind_compact_tests.rs"]
+mod after_compact;

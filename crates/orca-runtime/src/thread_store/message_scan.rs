@@ -207,13 +207,16 @@ impl<'b> SavedConversationReader<'b> {
                         }
                         if snapshot.rolling_summary.is_some() || !snapshot.summary_state.is_empty()
                         {
-                            next.push_summary_before_messages(ContextSummaryRecord {
-                                summarized_at: snapshot.compacted_at,
-                                before_messages: snapshot.before_messages,
-                                after_messages,
-                                summary: snapshot.rolling_summary.unwrap_or_default(),
-                                summary_state: Some(snapshot.summary_state),
-                            });
+                            next.push_summary_before_messages(
+                                ContextSummaryRecord {
+                                    summarized_at: snapshot.compacted_at,
+                                    before_messages: snapshot.before_messages,
+                                    after_messages,
+                                    summary: snapshot.rolling_summary.unwrap_or_default(),
+                                    summary_state: Some(snapshot.summary_state),
+                                },
+                                Vec::new(),
+                            );
                         }
                         fold.compact(next);
                     }

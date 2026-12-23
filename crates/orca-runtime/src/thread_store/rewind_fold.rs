@@ -70,6 +70,8 @@ pub(super) struct FoldedConversation<T = Message> {
     pub(super) summaries: Vec<ContextSummaryRecord>,
     /// How many messages the list held when each summary was recorded.
     summaries_at: Vec<usize>,
+    /// The messages each summary stands for, where the fold is told.
+    summaries_stand_for: Vec<Vec<T>>,
     pub(super) repeat_tool_streak: Option<RepeatToolStreak>,
     pub(super) nested_instructions: BTreeMap<PathBuf, NestedInstructionVersion>,
     pub(super) written_instruction_sources: Vec<PathBuf>,
@@ -84,6 +86,7 @@ impl<T> Default for FoldedConversation<T> {
             compactions_at: Vec::new(),
             summaries: Vec::new(),
             summaries_at: Vec::new(),
+            summaries_stand_for: Vec::new(),
             repeat_tool_streak: None,
             nested_instructions: BTreeMap::new(),
             written_instruction_sources: Vec::new(),
@@ -105,13 +108,33 @@ impl<T: FoldedMessage> FoldedConversation<T> {
     pub(super) fn push_summary(&mut self, record: ContextSummaryRecord) {
         self.summaries.push(record);
         self.summaries_at.push(self.messages.len());
+        self.summaries_stand_for.push(Vec::new());
     }
 
     /// A summary that stands for what came before every message of the
     /// list, as a compaction snapshot's does: a cut among them keeps it.
-    pub(super) fn push_summary_before_messages(&mut self, record: ContextSummaryRecord) {
+    /// `stands_for` are the messages it replaced.
+    pub(super) fn push_summary_before_messages(
+        &mut self,
+        record: ContextSummaryRecord,
+        stands_for: Vec<T>,
+    ) {
         self.summaries.push(record);
         self.summaries_at.push(0);
+        self.summaries_stand_for.push(stands_for);
+    }
+
+    /// The messages of the list, and those its summaries stand for, which
+    /// go with it.
+    pub(super) fn into_messages(self) -> impl Iterator<Item = T> {
+        self.messages
+            .into_iter()
+            .chain(self.summaries_stand_for.into_iter().flatten())
+    }
+
+    /// What the summaries of the list stand for.
+    pub(super) fn summaries_stand_for(&self) -> impl Iterator<Item = &T> {
+        self.summaries_stand_for.iter().flatten()
     }
 
     /// The counts a cut before `position` keeps: the compactions and
@@ -132,15 +155,21 @@ impl<T: FoldedMessage> FoldedConversation<T> {
         }
     }
 
-    /// Keeps what `counts` count and returns the messages it removes.
-    fn truncate(&mut self, counts: RewindCounts) -> Vec<T> {
+    /// Keeps what `counts` count and returns the messages it removes, then
+    /// what the summaries it removes stood for.
+    fn truncate(&mut self, counts: RewindCounts) -> (Vec<T>, Vec<T>) {
         let removed = self.messages.split_off(counts.messages);
         self.anchors.truncate(counts.messages);
         self.compactions.truncate(counts.compactions);
         self.compactions_at.truncate(counts.compactions);
         self.summaries.truncate(counts.summaries);
         self.summaries_at.truncate(counts.summaries);
-        removed
+        let stood_for = self
+            .summaries_stand_for
+            .drain(counts.summaries.min(self.summaries_stand_for.len())..)
+            .flatten()
+            .collect();
+        (removed, stood_for)
     }
 
     /// Where the user message saved as `message_id` stands in the list.
@@ -309,7 +338,7 @@ impl<T: FoldedMessage> ConversationFold<T> {
         if let Some(list) = lists.next() {
             let after = std::mem::replace(&mut self.current, list);
             for list in lists.chain(std::iter::once(after)) {
-                gone.extend(list.messages);
+                gone.extend(list.into_messages());
             }
         }
         (position, gone)
@@ -330,7 +359,7 @@ impl<T: FoldedMessage> ConversationFold<T> {
     pub(super) fn split_off(&mut self, place: CutPlace) -> (Vec<T>, RewindCounts) {
         let (position, _) = self.bring_back(place);
         let counts = self.current.counts_before(position);
-        let after = self.current.truncate(counts);
+        let (after, _) = self.current.truncate(counts);
         (after, counts)
     }
 
@@ -401,7 +430,9 @@ impl<T: FoldedMessage> ConversationFold<T> {
         let list = &mut self.current;
         match kind {
             RewindKind::Truncate | RewindKind::SummarizeFrom => {
-                gone.extend(list.truncate(counts));
+                let (removed, stood_for) = list.truncate(counts);
+                gone.extend(removed);
+                gone.extend(stood_for);
                 // The summary is in the record, so replaying it rewrites no
                 // earlier record. A truncate keeps an early record's summary
                 // as an unpinned message, which stands for nothing; a
@@ -431,6 +462,7 @@ impl<T: FoldedMessage> ConversationFold<T> {
                 list.compactions_at.clear();
                 list.summaries.clear();
                 list.summaries_at.clear();
+                gone.extend(list.summaries_stand_for.drain(..).flatten());
                 if let Some(summary) = &conversation.summary {
                     // After the saved system prompt, if any, so that it
                     // keeps its place.
