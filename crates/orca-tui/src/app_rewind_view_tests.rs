@@ -745,5 +745,6 @@ fn kept_tool_rows_keep_their_output_and_diff() {
     });
 }
 
+#[cfg(test)]
 #[path = "app_rewind_compact_tests.rs"]
 mod after_compact;

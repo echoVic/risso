@@ -178,5 +178,6 @@ fn the_kept_part_of_a_turn_cut_at_a_steer_stays_after_compact_and_a_reopen() {
     });
 }
 
+#[cfg(test)]
 #[path = "app_rewind_model_tests.rs"]
 mod model;
