@@ -499,10 +499,7 @@ pub(crate) fn handle_runtime_event(
             vim_state,
             theme,
         );
-        textarea.move_cursor(ratatui_textarea::CursorMove::Jump(
-            parent.cursor.0.try_into().unwrap_or(u16::MAX),
-            parent.cursor.1.try_into().unwrap_or(u16::MAX),
-        ));
+        crate::composer_textarea::place_cursor(textarea, parent.cursor.0, parent.cursor.1);
         state.atomic_skill_tokens = parent.skill_tokens;
         state.pending_pastes = parent.pending_pastes;
         state.composer_images = parent.images;

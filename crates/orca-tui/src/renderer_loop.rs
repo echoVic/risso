@@ -28,6 +28,7 @@ use crate::renderer_runtime_inbox::RendererRuntimeInboxOwner;
 use crate::terminal_presentation::TerminalPresentation;
 use crate::theme::Theme;
 use crate::types::{AppState, AppStatus, BlockingLayer};
+use crate::untyped_memory::InputBefore;
 use crate::vim::VimState;
 
 pub(crate) struct RendererLoopOwner<'a, 'text> {
@@ -222,10 +223,8 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                         }
                     };
                     let before = offset.map(|_| input_placement(state));
-                    let text_before =
-                        offset.map(|_| crate::composer_textarea::textarea_text(textarea));
-                    let untyped_before = offset.map(|_| untyped_texts(&state.mention_bindings));
-                    let register_writes = vim_state.register_writes().0;
+                    let input_before = offset
+                        .map(|_| InputBefore::read(&state.mention_bindings, textarea, vim_state));
                     let exit = RendererIterationEventRouter::new(
                         runtime,
                         state,
@@ -243,73 +242,15 @@ impl<'a, 'text> RendererLoopOwner<'a, 'text> {
                     .route(event, Instant::now(), || clear_terminal(terminal))?;
                     // Each input event's edit is its own: what the person did
                     // not type moves with it as it would one key at a time,
-                    // not with all of a batch's edits read as one. It is the
-                    // person's edit, read where the cursor is, when the
-                    // bindings were for the text the event found; any other
-                    // change, such as text Risso put in without bindings for
-                    // it, is not read at the cursor, and what it puts inside
-                    // untyped text stays untyped.
-                    if let Some(text_before) = text_before {
-                        let text = crate::composer_textarea::textarea_text(textarea);
-                        let untyped_before = untyped_before.unwrap_or_default();
-                        if state.mention_bindings.text() == text_before {
-                            let cursor =
-                                crate::composer_textarea::textarea_cursor_byte_index(textarea);
-                            // What the person types or pastes is theirs.
-                            // Anything else an input event puts in, such as
-                            // an undo, a redo, a yank or vim's `p`, brings
-                            // text back, which is no typing: what was
-                            // untyped in the draft comes back untyped.
-                            let typed = replaced.is_some();
-                            if let Some(edit) = state.mention_bindings.reconcile_edit(
-                                &text,
-                                replaced.take(),
-                                cursor,
-                            ) {
-                                state.untyped_memory.remember(&edit);
-                                let untyped = if typed {
-                                    Vec::new()
-                                } else {
-                                    state
-                                        .untyped_memory
-                                        .untyped_in(&text[edit.put.clone()], &untyped_before)
-                                };
-                                if !untyped.is_empty() {
-                                    let at = edit.put.start;
-                                    state.mention_bindings =
-                                        std::mem::take(&mut state.mention_bindings)
-                                            .with_untyped_ranges(
-                                                untyped
-                                                    .into_iter()
-                                                    .map(|range| range.start + at..range.end + at),
-                                            );
-                                }
-                            }
-                        } else {
-                            state.mention_bindings.reconcile(&text);
-                        }
-                        // What a vim register copies of the draft's
-                        // untyped text comes back untyped, in this draft or
-                        // a later one.
-                        if let (writes, Some(copied)) = vim_state.register_writes()
-                            && writes != register_writes
-                        {
-                            state
-                                .untyped_memory
-                                .remember_copied(&untyped_before, copied);
-                        }
-                        // An input that starts anew, as one after a message
-                        // is sent, has nothing to undo or yank: only what a
-                        // vim register holds can come back.
-                        if text.is_empty()
-                            && (!state.untyped_memory.is_empty() || !untyped_before.is_empty())
-                            && textarea.yank_text().is_empty()
-                            && !textarea.clone().undo()
-                        {
-                            state
-                                .untyped_memory
-                                .start_anew(&untyped_before, vim_state.register_texts());
-                        }
+                    // not with all of a batch's edits read as one.
+                    if let Some(input_before) = input_before {
+                        state.untyped_memory.after_event(
+                            &mut state.mention_bindings,
+                            input_before,
+                            replaced,
+                            textarea,
+                            vim_state,
+                        );
                     }
                     if let Some(offset) = offset
                         && (resize
@@ -425,14 +366,6 @@ fn puts_text_in(input: &BatchedInputEvent, vim_state: &VimState) -> bool {
         }
         _ => false,
     }
-}
-
-/// The texts of what of the bindings' text is untyped.
-fn untyped_texts(bindings: &orca_runtime::mentions::MentionBindings) -> Vec<String> {
-    bindings
-        .untyped_ranges()
-        .filter_map(|range| bindings.text().get(range).map(str::to_string))
-        .collect()
 }
 
 #[cfg(test)]
@@ -602,6 +535,37 @@ mod tests {
                 &self.workspace_root,
             )
             .run(terminal, clear_terminal, copy_clipboard, write_pending)
+        }
+
+        /// Runs the loop on `events`, any number of them, and then Ctrl+C
+        /// twice, and gives the input's text after them and what of it is
+        /// untyped.
+        fn press(&mut self, events: &[Event]) -> (String, Vec<String>) {
+            let ctrl_c = Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+            let events = events
+                .iter()
+                .cloned()
+                .chain(std::iter::repeat_n(ctrl_c, 6))
+                .collect::<Vec<_>>();
+            // The input holds 8 events: the rest wait for the loop to read.
+            let input = self.input_tx.clone();
+            std::thread::spawn(move || {
+                for event in events {
+                    if input.send(event).is_err() {
+                        break;
+                    }
+                }
+            });
+            let exit = self.run(&mut terminal(), |_| Ok(()), |_| {}, |_, _, _| {});
+            assert_eq!(exit.unwrap(), 130);
+            let text = crate::composer_textarea::textarea_text(&self.textarea);
+            let untyped = self
+                .state
+                .mention_bindings
+                .untyped_ranges()
+                .map(|range| text[range].to_string())
+                .collect();
+            (text, untyped)
         }
     }
 
@@ -1209,10 +1173,8 @@ mod tests {
         vim: bool,
         events: &[Event],
     ) -> (String, Vec<String>) {
-        use crate::composer_textarea::textarea_text;
         use orca_runtime::mentions::MentionBindings;
 
-        assert!(events.len() < 8, "the input holds 8 events");
         let mut fixture = Fixture::new();
         fixture.vim = VimState::new(vim);
         fixture.textarea.insert_str(untyped);
@@ -1223,43 +1185,7 @@ mod tests {
                 0,
                 untyped[..at].chars().count() as u16,
             ));
-        for event in events {
-            fixture
-                .input_tx
-                .send(event.clone())
-                .expect("input receiver alive");
-        }
-        fixture.state.last_ctrl_c = Some(Instant::now());
-        fixture.queue_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        let input = fixture.input_tx.clone();
-        let mut frames = 0;
-        let mut terminal = terminal();
-        assert_eq!(
-            fixture
-                .run(
-                    &mut terminal,
-                    |_| Ok(()),
-                    |_| {},
-                    |terminal, _, _| {
-                        frames += 1;
-                        assert!(frames < 20, "no exit:\n{}", terminal.backend());
-                        let _ = input.try_send(Event::Key(KeyEvent::new(
-                            KeyCode::Char('c'),
-                            KeyModifiers::CONTROL,
-                        )));
-                    }
-                )
-                .unwrap(),
-            130
-        );
-        let text = textarea_text(&fixture.textarea);
-        let untyped = fixture
-            .state
-            .mention_bindings
-            .untyped_ranges()
-            .map(|range| text[range].to_string())
-            .collect();
-        (text, untyped)
+        fixture.press(events)
     }
 
     fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
@@ -1382,6 +1308,212 @@ mod tests {
             assert_eq!(text, server, "{name}");
             assert_eq!(untyped, ["say "], "{name}");
         }
+    }
+
+    /// Types `$rev` after `untyped`, an MCP prompt's text in the input, and
+    /// picks the skill `review` from the menu with `pick`.
+    fn pick_a_skill_beside(untyped: &str, pick: KeyCode) -> (String, Vec<String>) {
+        use orca_runtime::mentions::{
+            MentionBindings, MentionCandidate, MentionKind, MentionTarget,
+        };
+
+        let mut fixture = Fixture::new();
+        let text = format!("{untyped}$rev");
+        fixture.textarea.insert_str(&text);
+        fixture.state.mention_bindings =
+            MentionBindings::new(&text).with_untyped_ranges(std::iter::once(0..untyped.len()));
+        fixture.state.mention.candidates = vec![MentionCandidate {
+            id: "review".to_string(),
+            kind: MentionKind::Skill,
+            display: "review".to_string(),
+            description: "Skill · Reviews code".to_string(),
+            score: 0,
+            indices: Vec::new(),
+            target: MentionTarget::Skill {
+                id: "review".to_string(),
+                path: fixture.workspace_root.join("SKILL.md"),
+            },
+        }];
+        fixture.press(&[key(pick, KeyModifiers::NONE)])
+    }
+
+    /// A skill the person picks from the `$` menu is theirs, all of its
+    /// name, also when an MCP prompt beside it holds the letters the menu
+    /// put in.
+    #[test]
+    fn a_skill_picked_beside_an_mcp_prompt_is_the_persons() {
+        let server = "Please review this PR and report. ";
+        for pick in [KeyCode::Tab, KeyCode::Enter] {
+            let (text, untyped) = pick_a_skill_beside(server, pick);
+            assert_eq!(text, format!("{server}$review "), "{pick:?}");
+            assert_eq!(untyped, [server], "{pick:?}");
+        }
+    }
+
+    /// The person's own text comes back theirs, whatever an MCP prompt of
+    /// this draft or an earlier one held: by an undo, a redo, a yank or vim's
+    /// `p`. One `e` cut from the prompt is no reason to take the `e`s of
+    /// their `$review` for the server's.
+    #[test]
+    fn the_persons_own_text_comes_back_theirs() {
+        let server = "Please review the tests, then deploy it.";
+        let ctrl = |character| key(KeyCode::Char(character), KeyModifiers::CONTROL);
+        let esc = || key(KeyCode::Esc, KeyModifiers::NONE);
+        let type_in = |text: &str| text.chars().map(char_key).collect::<Vec<_>>();
+        // `x` on an `e` of the prompt, then the draft cleared as sending it
+        // does: the register still holds the `e`.
+        let cut_one_letter = [
+            vec![char_key('0'), char_key('l'), char_key('l'), char_key('x')],
+            vec![char_key('i'), ctrl('u'), esc()],
+        ]
+        .concat();
+        // Pasted, so that no skill menu is open when Esc comes.
+        let own_draft = vec![char_key('i'), Event::Paste("$review it".to_string()), esc()];
+        let clear = vec![char_key('i'), ctrl('u'), esc()];
+        let mut wrong = Vec::new();
+        for (name, vim, events, expected) in [
+            (
+                "vim dd u in the next draft",
+                true,
+                [cut_one_letter.clone(), own_draft.clone(), type_in("ddu")].concat(),
+                "$review it",
+            ),
+            (
+                "vim dd p in the next draft",
+                true,
+                [cut_one_letter.clone(), own_draft.clone(), type_in("ddp")].concat(),
+                "\n$review it",
+            ),
+            (
+                "vim dd u in the draft after it",
+                true,
+                [
+                    cut_one_letter,
+                    own_draft.clone(),
+                    clear,
+                    own_draft,
+                    type_in("ddu"),
+                ]
+                .concat(),
+                "$review it",
+            ),
+            (
+                "Ctrl+W Ctrl+Y in the same draft",
+                false,
+                [
+                    // An `e` of the prompt goes, then the prompt.
+                    vec![
+                        key(KeyCode::Home, KeyModifiers::NONE),
+                        key(KeyCode::Right, KeyModifiers::NONE),
+                        key(KeyCode::Right, KeyModifiers::NONE),
+                        key(KeyCode::Right, KeyModifiers::NONE),
+                        key(KeyCode::Backspace, KeyModifiers::NONE),
+                        ctrl('k'),
+                        ctrl('w'),
+                    ],
+                    type_in("$review"),
+                    vec![ctrl('w'), ctrl('y')],
+                ]
+                .concat(),
+                "$review",
+            ),
+        ] {
+            let (text, untyped) = edit_untyped(server, 0, vim, &events);
+            if text != expected || !untyped.is_empty() {
+                wrong.push((name, text, untyped));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// What vim puts in from a named register keeps who typed it however
+    /// often it is put in, beside an MCP prompt too: the person's own skill
+    /// stays theirs, and the prompt's text untyped, also as the text a
+    /// Ctrl+Y then yanks.
+    #[test]
+    fn a_named_register_keeps_who_typed_it() {
+        let server = "Tell me";
+        let ctrl = |character| key(KeyCode::Char(character), KeyModifiers::CONTROL);
+        let esc = || key(KeyCode::Esc, KeyModifiers::NONE);
+        let keys = |text: &str| text.chars().map(char_key).collect::<Vec<_>>();
+        // The person's `$review`, in register a; the unnamed register then
+        // holds an `m` of the prompt.
+        let own = [
+            keys("A"),
+            vec![Event::Paste("$review".to_string()), esc()],
+            keys("bh"),
+            keys("\"aD"),
+            keys("0x"),
+            keys("$\"ap\"ap"),
+            keys("a"),
+            vec![ctrl('y')],
+        ]
+        .concat();
+        let (text, untyped) = edit_untyped(server, 0, true, &own);
+        assert_eq!(text, "ell me$review$review$review");
+        assert_eq!(untyped, ["ell me"]);
+
+        // The prompt's own words the same way, `yy` first.
+        let servers = [keys("\"ayy0x"), keys("\"apa"), vec![ctrl('y')]].concat();
+        let (text, untyped) = edit_untyped(server, 0, true, &servers);
+        assert_eq!(text, "ell me\nTell me\nTell me");
+        assert_eq!(untyped.concat().replace('\n', ""), "ell meTell meTell me");
+    }
+
+    /// `$lint` the person typed before an MCP prompt, cut and yanked back,
+    /// is theirs to its last letter, also when the prompt begins with it.
+    #[test]
+    fn the_persons_skill_beside_a_prompt_comes_back_whole() {
+        let server = "tell what the tests say";
+        let mut events = "$lint".chars().map(char_key).collect::<Vec<_>>();
+        events.extend(
+            ['w', 'y'].map(|character| key(KeyCode::Char(character), KeyModifiers::CONTROL)),
+        );
+        let (text, untyped) = edit_untyped(server, 0, false, &events);
+        assert_eq!(text, format!("$lint{server}"));
+        assert_eq!(untyped, [server]);
+    }
+
+    /// However many pieces of an MCP prompt the person cuts, what they typed
+    /// themselves comes back theirs, and the prompt's untyped.
+    #[test]
+    fn many_cuts_of_a_prompt_leave_the_persons_text_theirs() {
+        let server = (0..80).map(|word| format!("w{word} ")).collect::<String>();
+        let ctrl = |character| key(KeyCode::Char(character), KeyModifiers::CONTROL);
+        let mut events = vec![ctrl('w'); 80];
+        events.extend("$review".chars().map(char_key));
+        events.extend([ctrl('w'), ctrl('y')]);
+        let (text, untyped) = edit_untyped(&server, server.len(), false, &events);
+        assert_eq!(text, "$review");
+        assert!(untyped.is_empty(), "{untyped:?}");
+        // The last word cut is the prompt's.
+        let events = [vec![ctrl('w'); 80], vec![ctrl('y')]].concat();
+        let (text, untyped) = edit_untyped(&server, server.len(), false, &events);
+        assert_eq!(text, "w0 ");
+        assert_eq!(untyped, ["w0 "]);
+    }
+
+    /// Cutting a word the person typed and putting it back after a `$` they
+    /// typed makes a skill of theirs, though the prompt holds the word too;
+    /// cutting the prompt's own word and doing the same does not.
+    #[test]
+    fn a_moved_word_keeps_who_typed_it() {
+        let server = "review ";
+        let ctrl = |character| key(KeyCode::Char(character), KeyModifiers::CONTROL);
+        let events = [
+            "review".chars().map(char_key).collect(),
+            vec![ctrl('w'), char_key('$'), ctrl('y')],
+        ]
+        .concat();
+        let (text, untyped) = edit_untyped(server, server.len(), false, &events);
+        assert_eq!(text, "review $review");
+        assert_eq!(untyped, ["review "]);
+
+        let server = "now review";
+        let events = [ctrl('w'), char_key('$'), ctrl('y')];
+        let (text, untyped) = edit_untyped(server, server.len(), false, &events);
+        assert_eq!(text, "now $review");
+        assert_eq!(untyped, ["now ", "review"]);
     }
 
     /// Types `typed` at byte `at` of `untyped`, an MCP prompt's text in the

@@ -611,15 +611,13 @@ pub struct MentionBinding {
 }
 
 /// Where one edit of the person's is, as [`MentionBindings::reconcile_edit`]
-/// reads it, and the untyped text it took.
+/// reads it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PlacedEdit {
     /// What it took, in the text before it.
     pub removed: std::ops::Range<usize>,
     /// What it put in, in the text after it.
     pub put: std::ops::Range<usize>,
-    /// The untyped text it took: a piece for each untyped range it cut.
-    pub removed_untyped: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -796,7 +794,7 @@ impl MentionBindings {
 
     /// One edit of the person's: as [`Self::reconcile_replacing`] reads it
     /// when `replaced` is given, else as [`Self::reconcile_at`]. Gives where
-    /// it is and the untyped text it took, `None` when the text is the same.
+    /// it is, `None` when the text is the same.
     pub fn reconcile_edit(
         &mut self,
         next: &str,
@@ -809,8 +807,11 @@ impl MentionBindings {
         if let Some(replaced) = replaced
             && let Some(put_end) = self.replaced_by(next, &replaced)
         {
-            let edit = self.placed_edit(replaced.start, replaced.end, put_end);
-            let put = next[replaced.start..put_end].to_string();
+            let edit = PlacedEdit {
+                removed: replaced.clone(),
+                put: replaced.start..put_end,
+            };
+            let put = next[edit.put.clone()].to_string();
             self.replace_range(replaced, &put);
             return Some(edit);
         }
@@ -834,29 +835,15 @@ impl MentionBindings {
             .then_some(put_end)
     }
 
-    /// The edit of `start..old_end` of the text into what the new text has
-    /// at `start..new_end`, with the untyped text it takes.
-    fn placed_edit(&self, start: usize, old_end: usize, new_end: usize) -> PlacedEdit {
-        let removed_untyped = self
-            .untyped_ranges
-            .iter()
-            .map(|&(from, to)| (from.max(start), to.min(old_end)))
-            .filter(|&(from, to)| from < to)
-            .map(|(from, to)| self.text[from..to].to_string())
-            .collect();
-        PlacedEdit {
-            removed: start..old_end,
-            put: start..new_end,
-            removed_untyped,
-        }
-    }
-
     fn reconcile_placed(&mut self, next: &str, cursor: Option<usize>) -> Option<PlacedEdit> {
         if self.text == next {
             return None;
         }
         let (old_start, old_end, new_end) = self.placed_change(next, cursor);
-        let edit = self.placed_edit(old_start, old_end, new_end);
+        let edit = PlacedEdit {
+            removed: old_start..old_end,
+            put: old_start..new_end,
+        };
         let (kept, placed) =
             self.untyped_kept_through(old_start, old_end, &next[old_start..new_end]);
         // A change Risso cannot place as one edit, such as line breaks that

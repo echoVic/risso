@@ -56,11 +56,26 @@ pub(crate) fn make_textarea_with_text_at_cursor<'a>(
         .map_or(before_cursor, |(_, line)| line)
         .chars()
         .count();
-    textarea.move_cursor(CursorMove::Jump(
-        row.min(u16::MAX as usize) as u16,
-        column.min(u16::MAX as usize) as u16,
-    ));
+    place_cursor(&mut textarea, row, column);
     textarea
+}
+
+/// Puts the cursor at `column` of line `row`. `CursorMove::Jump` holds no
+/// more than a u16 of either: the end of the text and of a line are reached
+/// without it.
+pub(crate) fn place_cursor(textarea: &mut TextArea<'_>, row: usize, column: usize) {
+    let last_row = textarea.lines().len() - 1;
+    let row = row.min(last_row);
+    let at_line_end = column >= textarea.lines()[row].chars().count();
+    let clamped = |at: usize| u16::try_from(at).unwrap_or(u16::MAX);
+    if row == last_row && row > usize::from(u16::MAX) {
+        textarea.move_cursor(CursorMove::Bottom);
+    } else {
+        textarea.move_cursor(CursorMove::Jump(clamped(row), clamped(column)));
+    }
+    if at_line_end {
+        textarea.move_cursor(CursorMove::End);
+    }
 }
 
 /// The input for `text` and the bindings for it, made together: the one way
@@ -549,5 +564,21 @@ mod tests {
             textarea_cursor_byte_index(&textarea),
             "first\n你好吗 @src".len()
         );
+    }
+
+    /// The cursor goes to the end of a text of any length, a line or a
+    /// number of lines past what a `CursorMove::Jump` holds included.
+    #[test]
+    fn the_cursor_goes_to_the_end_of_a_very_long_text() {
+        let vim = VimState::new(false);
+        let theme = Theme::named(ThemeName::Dark);
+        for text in [
+            "x".repeat(70_000),
+            "x\n".repeat(70_000),
+            format!("{}{}", "x\n".repeat(70_000), "y".repeat(70_000)),
+        ] {
+            let textarea = make_textarea_with_text_at_cursor(&text, text.len(), &vim, &theme);
+            assert_eq!(textarea_cursor_byte_index(&textarea), text.len());
+        }
     }
 }

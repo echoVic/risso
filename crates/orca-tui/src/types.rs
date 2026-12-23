@@ -733,8 +733,8 @@ pub struct AppState {
     /// mentions: ↑ on the empty composer brings it back, and sending a
     /// message forgets it.
     pub(crate) cleared_draft: Option<crate::queued_input::QueuedComposerState>,
-    /// The untyped text the person removed from the draft, so that what an
-    /// undo, a redo or a yank brings back of it comes back untyped.
+    /// What of the drafts and of the texts cut or copied the person did not
+    /// type, so that an undo, a redo or a yank brings it back untyped.
     pub(crate) untyped_memory: crate::untyped_memory::UntypedMemory,
     pub(crate) composer_images: ComposerImageState,
     pub(crate) queued_submission: QueuedSubmissionState,
