@@ -784,6 +784,115 @@ impl AppState {
     }
 }
 
+/// The turns of `operation`, in order.
+fn operation_turn_ids(
+    operation: &orca_runtime::surface::OperationRecord,
+) -> Vec<orca_runtime::surface::SurfaceTurnId> {
+    let mut turn_ids = operation
+        .generations
+        .iter()
+        .map(|generation| generation.logical_turn_id.clone())
+        .chain(
+            operation
+                .agent_loop_turns
+                .iter()
+                .map(|turn| turn.turn_id.clone()),
+        )
+        .collect::<Vec<_>>();
+    if let Some(turn_id) = operation.initial_logical_turn_id.clone() {
+        turn_ids.push(turn_id);
+    }
+    turn_ids.sort();
+    turn_ids.dedup();
+    turn_ids
+}
+
+/// A call that had not ended when its turn did, and how its row ends.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CallEndedWithItsTurn {
+    pub(crate) id: String,
+    /// `denied` for the call a person refused, which ended the turn;
+    /// `cancelled` for any other.
+    pub(crate) status: &'static str,
+    pub(crate) output: &'static str,
+}
+
+/// The calls of the ended operations of `snapshot`, of `operation_id`
+/// only when it is given, that never ended themselves, each with its tool
+/// view, in the order they were requested. The runtime commits no end for
+/// the calls of a reply that waits for an answer to its first call when
+/// the turn ends without running them: the person denies that call, here
+/// or in another terminal, or stops the turn.
+fn calls_ended_with_their_turn<'a>(
+    snapshot: &'a orca_runtime::surface::SurfaceSnapshot,
+    operation_id: Option<&SurfaceOperationId>,
+) -> Vec<(
+    &'a orca_runtime::surface::SurfaceToolView,
+    CallEndedWithItsTurn,
+)> {
+    use orca_runtime::surface::{
+        SurfaceInteractionLifecycle, SurfaceInteractionRequest, SurfaceInteractionSafeProjection,
+        SurfaceToolViewState,
+    };
+    let ended = snapshot
+        .foreground_operation
+        .iter()
+        .chain(&snapshot.queued_operations)
+        .chain(&snapshot.operation_history)
+        .filter(|operation| {
+            operation.terminal.is_some()
+                && operation_id.is_none_or(|id| &operation.operation_id == id)
+        })
+        .map(|operation| (operation, operation_turn_ids(operation)))
+        .collect::<Vec<_>>();
+    if ended.is_empty() {
+        return Vec::new();
+    }
+    snapshot
+        .tools
+        .iter()
+        .filter(|tool| tool.state != SurfaceToolViewState::Completed)
+        .filter_map(|tool| {
+            let (operation, _) = ended
+                .iter()
+                .find(|(_, turn_ids)| turn_ids.contains(&tool.request.turn_id))?;
+            let refused = snapshot.interactions.iter().any(|interaction| {
+                interaction.fence.operation_id == operation.operation_id
+                    && matches!(
+                        &interaction.request,
+                        SurfaceInteractionRequest::BackgroundApproval { tool: asked, .. }
+                            if asked.tool_call_id == tool.request.tool_call_id
+                    )
+                    && matches!(
+                        &interaction.lifecycle,
+                        SurfaceInteractionLifecycle::Resolved { receipt }
+                            if matches!(
+                                receipt.safe_projection,
+                                SurfaceInteractionSafeProjection::BackgroundApproval {
+                                    allowed: false
+                                }
+                            )
+                    )
+            });
+            let started =
+                tool.state == SurfaceToolViewState::Running || tool.invocation_started.is_some();
+            let (status, output) = match (refused, started) {
+                (true, _) => ("denied", "The call was denied, so it did not run."),
+                (false, false) => ("cancelled", "The turn ended before this call ran."),
+                (false, true) => ("cancelled", "The turn ended before this call finished."),
+            };
+            Some((
+                tool,
+                CallEndedWithItsTurn {
+                    id: tool.request.tool_call_id.as_str().to_string(),
+                    status,
+                    output,
+                },
+            ))
+        })
+        .collect()
+}
+
 /// What the TUI shows of the request of a call: its row, and a script
 /// tool's script.
 fn tool_request_events(request: &SurfaceToolRequest) -> Vec<TuiEvent> {
@@ -855,7 +964,46 @@ pub(crate) fn positioned_history_from_surface_snapshot(
         start = boundary;
     }
     rows.extend(positioned_rows(snapshot, &snapshot.items[start..]));
-    rows
+    with_calls_ended_with_their_turn(snapshot, rows)
+}
+
+/// `rows`, and after the last row of a turn the rows of its calls that ended
+/// with it, which nothing in the record shows: the live conversation showed
+/// them as they were requested, and ended them with the turn.
+fn with_calls_ended_with_their_turn<'a>(
+    snapshot: &'a orca_runtime::surface::SurfaceSnapshot,
+    rows: Vec<PositionedHistoryRow<'a>>,
+) -> Vec<PositionedHistoryRow<'a>> {
+    let last_row_of_turn = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, row)| row.turn_id.map(|turn_id| (turn_id, index)))
+        .collect::<BTreeMap<_, _>>();
+    let mut ended_after = BTreeMap::<usize, Vec<_>>::new();
+    for (tool, call) in calls_ended_with_their_turn(snapshot, None) {
+        if let Some(index) = last_row_of_turn.get(&tool.request.turn_id) {
+            ended_after.entry(*index).or_default().push(saved_tool_row(
+                &call.id,
+                Some(tool),
+                call.status.to_string(),
+                call.output,
+            ));
+        }
+    }
+    let mut positioned = Vec::with_capacity(rows.len());
+    for (index, row) in rows.into_iter().enumerate() {
+        let (position, turn_id) = (row.position, row.turn_id);
+        positioned.push(row);
+        for message in ended_after.remove(&index).into_iter().flatten() {
+            positioned.push(PositionedHistoryRow {
+                message,
+                position,
+                system_text: None,
+                turn_id,
+            });
+        }
+    }
+    positioned
 }
 
 /// The rows of the snapshot's items alone, without the agents' lines, as a
@@ -1127,64 +1275,79 @@ fn history_message_from_surface_item(
             terminal,
             ..
         } => {
-            let output = (!content.as_str().is_empty()).then(|| content.as_str().to_string());
             // The item holds only the result; the tool's name, target,
             // arguments and diff live on its tool view, which a resumed
             // thread still has.
             let tool = tools
                 .iter()
                 .find(|tool| &tool.request.tool_call_id == tool_call_id);
-            let (diff, kind) = file_change_diff(
-                tool.and_then(|tool| tool.result.as_ref())
-                    .and_then(|result| result.file_change.as_ref()),
-            );
-            let status = tool_result_status(terminal.kind).to_string();
-            let mut target = tool.and_then(|tool| tool_row_target(&tool.request));
-            let mut output = output;
-            // A script's row is arranged from its tool view: the script from
-            // the request, its calls from what the runtime recorded with the
-            // result, what went back from the result.
-            if let Some(tool) =
-                tool.filter(|tool| tool.request.name.as_str() == crate::script_run::SCRIPT_TOOL)
-            {
-                let text = if content.as_str().is_empty() {
-                    tool.result
-                        .as_ref()
-                        .and_then(|result| result.error.as_ref())
-                        .map_or_else(String::new, |error| error.as_str().to_string())
-                } else {
-                    content.as_str().to_string()
-                };
-                let run = crate::script_run::ScriptRun::saved(
-                    crate::script_run::script_from_arguments(tool.request.raw_arguments.as_str()),
-                    tool.streamed_output.as_str(),
-                    crate::script_run::ScriptEnd::from_status(&status, text),
-                );
-                let body = run.body();
-                output = (!body.is_empty()).then_some(body);
-                target = run.summary().map(str::to_string);
-            }
-            Some(crate::transcript_state::ChatMessage::ToolCall {
-                id: tool_call_id.as_str().to_string(),
-                name: tool.map_or_else(
-                    || format!("tool:{}", tool_call_id.as_str()),
-                    |tool| tool.request.name.as_str().to_string(),
-                ),
-                target,
-                memory_heading: tool.and_then(|tool| {
-                    orca_core::memory_display::memory_row(
-                        tool.request.name.as_str(),
-                        tool.request.raw_arguments.as_str(),
-                        status == "completed",
-                    )
-                }),
-                status,
-                output,
-                diff,
-                kind,
-                expanded: false,
-            })
+            Some(saved_tool_row(
+                tool_call_id.as_str(),
+                tool,
+                tool_result_status(terminal.kind).to_string(),
+                content.as_str(),
+            ))
         }
+    }
+}
+
+/// The row of the call `tool_call_id`, with its tool view `tool`, as a
+/// conversation rebuilt from its record shows it: ended `status`, with
+/// `content` gone back to the model.
+fn saved_tool_row(
+    tool_call_id: &str,
+    tool: Option<&orca_runtime::surface::SurfaceToolView>,
+    status: String,
+    content: &str,
+) -> crate::transcript_state::ChatMessage {
+    let (diff, kind) = file_change_diff(
+        tool.and_then(|tool| tool.result.as_ref())
+            .and_then(|result| result.file_change.as_ref()),
+    );
+    let mut target = tool.and_then(|tool| tool_row_target(&tool.request));
+    let mut output = (!content.is_empty()).then(|| content.to_string());
+    // A script's row is arranged from its tool view: the script from
+    // the request, its calls from what the runtime recorded with the
+    // result, what went back from the result.
+    if let Some(tool) =
+        tool.filter(|tool| tool.request.name.as_str() == crate::script_run::SCRIPT_TOOL)
+    {
+        let text = if content.is_empty() {
+            tool.result
+                .as_ref()
+                .and_then(|result| result.error.as_ref())
+                .map_or_else(String::new, |error| error.as_str().to_string())
+        } else {
+            content.to_string()
+        };
+        let run = crate::script_run::ScriptRun::saved(
+            crate::script_run::script_from_arguments(tool.request.raw_arguments.as_str()),
+            tool.streamed_output.as_str(),
+            crate::script_run::ScriptEnd::from_status(&status, text),
+        );
+        let body = run.body();
+        output = (!body.is_empty()).then_some(body);
+        target = run.summary().map(str::to_string);
+    }
+    crate::transcript_state::ChatMessage::ToolCall {
+        id: tool_call_id.to_string(),
+        name: tool.map_or_else(
+            || format!("tool:{tool_call_id}"),
+            |tool| tool.request.name.as_str().to_string(),
+        ),
+        target,
+        memory_heading: tool.and_then(|tool| {
+            orca_core::memory_display::memory_row(
+                tool.request.name.as_str(),
+                tool.request.raw_arguments.as_str(),
+                status == "completed",
+            )
+        }),
+        status,
+        output,
+        diff,
+        kind,
+        expanded: false,
     }
 }
 
@@ -1376,23 +1539,10 @@ impl TuiSurfaceProjection {
             .operation_history
             .iter()
             .map(|operation| {
-                let mut turn_ids = operation
-                    .generations
-                    .iter()
-                    .map(|generation| generation.logical_turn_id.clone())
-                    .chain(
-                        operation
-                            .agent_loop_turns
-                            .iter()
-                            .map(|turn| turn.turn_id.clone()),
-                    )
-                    .collect::<Vec<_>>();
-                if let Some(turn_id) = operation.initial_logical_turn_id.clone() {
-                    turn_ids.push(turn_id);
-                }
-                turn_ids.sort();
-                turn_ids.dedup();
-                (operation.operation_id.clone(), turn_ids)
+                (
+                    operation.operation_id.clone(),
+                    operation_turn_ids(operation),
+                )
             })
             .collect();
         projection.reducer_state = Some(SurfaceReducerState::new(snapshot.clone()));
@@ -1520,6 +1670,19 @@ impl TuiSurfaceProjection {
             })
             .flat_map(|tool| tool_request_events(&tool.request))
             .collect()
+    }
+
+    /// How the calls of the operation `operation_id` that it left
+    /// unfinished as it ended ended with it, once it has ended (see
+    /// [`calls_ended_with_their_turn`]); none while it runs, or when each
+    /// of its calls ended by itself.
+    pub(crate) fn calls_ended_with(&self, operation_id: &SurfaceOperationId) -> Option<TuiEvent> {
+        let snapshot = self.reducer_state.as_ref()?.snapshot();
+        let calls = calls_ended_with_their_turn(snapshot, Some(operation_id))
+            .into_iter()
+            .map(|(_, call)| call)
+            .collect::<Vec<_>>();
+        (!calls.is_empty()).then_some(TuiEvent::CallsEndedWithTheirTurn(calls))
     }
 
     pub(crate) fn hydrate_after_delivery_watermark(

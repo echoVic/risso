@@ -176,6 +176,7 @@ incomplete resources/list result for '<server>': MCP server repeated a list curs
 - suggest 模式下调用前不会询问；plan 模式下可以调用，其余 MCP 工具调用仍会被拒绝。
 - 一个工具是否只读，完全以服务器自己的声明为准。
 - 服务器同时标了 `destructiveHint` 的工具，仍会像其他写操作一样询问。
+- 写明了这个工具的 deny 规则仍会拒绝调用，和其他工具一样。参见[权限规则](#approval-modes/权限规则)。
 - 定义有变化的工具，不论是否只读，在你确认之前每次调用都会先询问。参见[工具定义变化时](#mcp-integration/工具定义变化时)。
 - `title`、`idempotentHint` 或 `openWorldHint` 的类型不对时，当作没有提供。这个工具照样列出，服务器的其他工具也一样。
 

@@ -235,6 +235,8 @@ A server can mark a tool read-only in its `tools/list` response
   declaration.
 - A tool the server also marks `destructiveHint` is still asked about,
   the same as any other write.
+- A deny rule that names the tool still denies the call, as for any other
+  tool. See [Permission rules](#approval-modes/permission-rules).
 - A tool whose definition changed asks first until you confirm it, read-only
   or not. See [When a tool changes](#mcp-integration/when-a-tool-changes).
 - A `title`, `idempotentHint`, or `openWorldHint` of the wrong type is read as

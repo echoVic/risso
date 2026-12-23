@@ -6451,3 +6451,6 @@ fn runtime_tool_router_merges_normal_permission_delta_before_next_call() {
     );
     assert_eq!(normal_handler.calls.load(Ordering::Acquire), 2);
 }
+
+#[path = "deny_rule_tests.rs"]
+mod deny_rule_tests;

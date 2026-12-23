@@ -594,6 +594,10 @@ pub enum TuiEvent {
         diff: Option<String>,
         kind: Option<String>,
     },
+    /// Calls whose turn ended before they did, as the runtime's record has
+    /// them: the row of each that still runs ends as the call did. A call
+    /// with no row gets none.
+    CallsEndedWithTheirTurn(Vec<crate::surface_projection::CallEndedWithItsTurn>),
     PlanUpdated {
         explanation: Option<String>,
         plan: Vec<PlanItem>,

@@ -280,7 +280,7 @@ start a child agent. The card gives the reason, such as
 `This turn read external content (web_fetch https://example.com/notes). Confirm before it becomes a memory.`,
 and shows the memory. **Confirm** makes the change; **Refuse**, or Esc, drops
 it, and the turn goes on. There is no "always allow". A deny rule for
-`memory_write` refuses without asking. Automatic memory does not capture
+`memory_write` refuses without asking, in this turn as in any other. Automatic memory does not capture
 such a turn at all. The next turn you start begins unmarked, except
 for the reports delivered into it. A turn Risso starts on its own, for an
 alarm, finished agents, a finished background workflow or a goal's next
@@ -312,20 +312,25 @@ the conversation says why in one line, such as `Background session does not
 run bash git push origin main: …`, the call's row shows it denied, and the
 turn ends there, as a turn in the foreground does on a denied call. The model
 reads why with your next message. A deny rule also wins over an Allow you give
-on the card, as in the foreground.
+on the card, as in the foreground. A `request_permissions` call plan denies is
+not denied this way, since in the foreground it asks for itself: it waits for
+you, and once you allow it on the card, its own dialog opens.
 
 Once you allow the call, the turn goes on in the conversation, and each call
 of the reply shows one row with what it runs, running and then done. When the
 reply holds several tool calls, the turn waits on the first; the others then
 run or ask in the conversation as in any turn, and none of them runs twice.
 Denying the waiting call ends the turn without running any call of the reply,
-and so does stopping the turn. An allowed call to an MCP tool is checked again
-before it runs when the tool now makes another kind of call than when the call
-started waiting, for example it was read-only and now writes: it then asks
-where such a call asks. A turn you bring back to the foreground before the
-model answers goes on as a turn in the foreground: its calls run or ask in the
-conversation. A turn you bring back while its call waits asks for that call in
-the conversation.
+and so does stopping the turn. Where the conversation shows the reply's calls,
+the waiting call's row then says denied and the others say cancelled, also
+when another terminal denied it and after a resume; a stop ends the rows the
+same way, since it ends the turn as a deny of the waiting call does. An
+allowed call to an MCP tool is checked again before it runs when the tool now
+makes another kind of call than when the call started waiting, for example it
+was read-only and now writes: it then asks where such a call asks. A turn you
+bring back to the foreground before the model answers goes on as a turn in the
+foreground: its calls run or ask in the conversation. A turn you bring back
+while its call waits asks for that call in the conversation.
 
 If another terminal answered the call first, your answer is not used. The
 turn stays where it is when the other answer arrived before yours brought the
@@ -395,6 +400,22 @@ any text, `/` included, so `rm -rf *` also catches `rm -rf /tmp/build`. In a
 path pattern, `*` and `?` stay within one directory and `**` crosses
 directories. On Windows, matching ignores ASCII case. Rules cannot lift plan
 mode's limits.
+
+A deny rule holds for every call it names, reads included: a `read_file` or a
+read-only MCP call a deny rule covers does not run, whether the model makes it
+alone, in a batch of reads, from a `run_script` script, in a subagent or a
+workflow agent, under `risso exec`, or in a turn that goes on from the
+background. Risso denies it as it denies a `bash` call a rule denies: the model
+reads which rule matched, and the turn ends. So is a `request_permissions`
+call a deny rule names, also in `full-auto`, which otherwise grants it. A
+`prompt` rule does not make a read ask, and no mode asks before a read. The
+path a rule for `read_file`, `read_document`, `list_files` or `glob` matches is
+the one the tool reads, relative to the workspace, and the path as the call
+wrote it when the two differ, as for the files a write names: `./secret.txt`
+and an absolute path into the workspace both match `secret*`. `schedule` and
+`memory_write` meet a deny rule themselves, against the recurring task's or the
+memory's name: the model reads which rule matched, nothing is saved, and the
+turn goes on.
 
 Without a `pattern`, a rule normally covers every call of its tool, whatever
 the target: every path, nested or absolute, and every command. For `computer`,

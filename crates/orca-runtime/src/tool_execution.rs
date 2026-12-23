@@ -1625,6 +1625,42 @@ impl ToolExecutionActor {
             ..tool_request.clone()
         };
 
+        // A deny rule holds for a call the mode is not asked about, a read
+        // included: the call is denied as a bash call a rule denies is.
+        if let Some(approval) = approval_request_for_invocation(invocation)
+            && !crate::deny_rules::gate_asks_the_policy(&invocation.effective.name, approval.action)
+            && mcp_definition_change(mcp_registry, invocation).is_none()
+            && let Some(resolution) = crate::deny_rules::deny_rule_refusal(
+                policy,
+                config,
+                cwd,
+                &approval,
+                &invocation.effective,
+            )
+        {
+            let mut event_error = None;
+            if emit_deltas {
+                retain_first_io_error(
+                    &mut event_error,
+                    sink.emit(events.approval_requested(&approval)),
+                );
+                retain_first_io_error(
+                    &mut event_error,
+                    sink.emit(events.approval_resolved(&resolution)),
+                );
+            }
+            let result = tool_types::ToolResult::denied(&invocation.effective, resolution.reason);
+            return finish_approval_gate_terminal(
+                events,
+                sink,
+                &event_request,
+                emit_deltas,
+                provider_response_ingress,
+                event_error,
+                RunStatus::ApprovalRequired,
+                result,
+            );
+        }
         if tool_request.name == tool_types::ToolName::RequestPermissions
             || invocation.effective.name == tool_types::ToolName::Schedule
         {

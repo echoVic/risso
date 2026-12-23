@@ -16,9 +16,11 @@ use crate::types::{AppState, AppStatus};
 /// policy would have run in the foreground without asking (the approval
 /// mode, the configured permission rules, or a tool allowed for this
 /// session) resume by themselves once no turn runs here; so do the ones
-/// the policy denies, which the approval gate then denies, and the turn
-/// ends, as in the foreground; the rest wait for the user, as before. Some calls wait
-/// although the policy would run them ([`parked_call_needs_person`]).
+/// the approval gate denies without asking anyone, and the turn ends, as in
+/// the foreground ([`orca_runtime::parked_call_gate_denial`]); the rest wait
+/// for the user, as before, a call the policy denies but the gate does not
+/// among them. Some calls wait although the policy would run them
+/// ([`parked_call_needs_person`]).
 pub(crate) fn continue_allowed_background_approvals(
     state: &mut AppState,
     config: &RunConfig,
@@ -52,13 +54,21 @@ pub(crate) fn continue_allowed_background_approvals(
             };
             let target = call.target.as_deref();
             let resolution = policy.resolve_for_tool(&request, &call.name, target);
-            let goes_on = match resolution.decision {
-                // A call the policy denies goes on to be denied, as in the
-                // foreground: the approval gate denies it, whatever was
-                // allowed for this session, and its row says why. A card for
-                // it would have nothing to allow.
-                ApprovalDecision::Deny => Some(Some(resolution.reason)),
-                decision
+            let gate_denial = orca_runtime::parked_call_gate_denial(
+                &policy,
+                config,
+                Path::new(&state.workspace_path),
+                call,
+            );
+            let goes_on = match (gate_denial, resolution.decision) {
+                // A call the gate denies goes on to be denied, as in the
+                // foreground, whatever was allowed for this session, and its
+                // row says why. A card for it would have nothing to allow.
+                (Some(why), _) => Some(Some(why)),
+                // The gate would not deny it: `request_permissions` in plan
+                // asks for itself. Nothing may say it does not run.
+                (None, ApprovalDecision::Deny) => None,
+                (None, decision)
                     if (decision == ApprovalDecision::Allow
                         || state.approval_is_allowlisted(&call.name, target))
                         && !parked_call_needs_person(state, config, &policy, &task.id, call) =>

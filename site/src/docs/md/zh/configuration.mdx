@@ -129,12 +129,12 @@ max_checkpoints = 100     # 每个会话保留的检查点数（最小 1）
 ## 权限规则的目标
 
 `[[permissions.rules]]` 写在用户配置中。规则包含 `tool`、可选的目标 `pattern`，
-以及取值为 `allow`、`prompt` 或 `deny` 的 `decision`。多条匹配时取最严格的一条。目标包括：
+以及取值为 `allow`、`prompt` 或 `deny` 的 `decision`。多条匹配时取最严格的一条，deny 规则对读取同样成立。目标包括：
 
 | 工具 | 目标 |
 | --- | --- |
 | `bash` | 命令行。 |
-| 文件工具 | 文件路径。 |
+| 文件工具 | 文件路径，相对于工作区：`./notes.txt` 和指向工作区内的绝对路径都按 `notes.txt` 匹配。 |
 | `computer` | 应用 bundle id；你的已有窗口为 `bundle#window:<id>`；密码输入的目标以 `#secure` 结尾。 |
 | MCP 工具 | 规范工具名，如 `mcp__github__create_issue`；通常不写 `pattern`。 |
 | `read_mcp_resource` | `server:uri`。 |
@@ -292,7 +292,7 @@ max_tool_calls = 100   # 一个脚本最多调用多少次工具
 memory_limit_mb = 64   # 一个脚本最多占用多少内存；最少 8
 ```
 
-脚本只能调用 `read_file`、`glob`、`grep` 和 `git_status`。它不能写文件、不能执行命令、不能联网，所以不需要审批，在 plan 模式下也能用，和直接调用这四个工具一样。脚本的每次调用都会触发 `PreToolUse` hook。
+脚本只能调用 `read_file`、`glob`、`grep` 和 `git_status`。它不能写文件、不能执行命令、不能联网，所以不需要审批，在 plan 模式下也能用，和直接调用这四个工具一样。脚本的每次调用都会触发 `PreToolUse` hook，deny 规则也和对模型自己的调用一样成立：被 deny 规则写明的读取会被拒绝，脚本会得知原因。
 
 - 脚本在 Risso 进程内的 JavaScript 引擎里运行，引擎自身没有文件、网络和进程访问能力；所有读取都经过 Risso 自己的工具。不需要安装任何东西。
 - 脚本同时发起的调用（比如用 `Promise.all`）会并发执行，同时最多 `max_read_parallel` 个。

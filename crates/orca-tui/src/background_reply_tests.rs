@@ -666,8 +666,8 @@ fn deny_git_push(config: &mut orca_core::config::RunConfig) {
 /// denied as in the foreground: no card waits for it and no line says it
 /// runs; its row says it was denied and why, and the turn ends as a
 /// foreground turn does on a call the policy denies. The model hears it
-/// with the next message.
-fn denied_as_in_the_foreground(tui: &mut Tui, model: &HeldModel, why: &str) {
+/// with the next message, whose request this returns.
+fn denied_as_in_the_foreground(tui: &mut Tui, model: &HeldModel, why: &str) -> serde_json::Value {
     tui.until("the turn to end", |state| {
         the_turn_is(state, TaskStatus::Failed)
     });
@@ -694,10 +694,12 @@ fn denied_as_in_the_foreground(tui: &mut Tui, model: &HeldModel, why: &str) {
     each_call_has_one_result(&request.body, &["call-1"]);
     let result = result_of(&request.body, "call-1");
     assert!(result.contains(why), "the model hears why: {result}");
+    let body = request.body.clone();
     request.say("Nothing.", 150);
     tui.until_event("the next turn to end", |event| {
         matches!(event, TuiEvent::SessionCompleted { .. })
     });
+    body
 }
 
 /// A rule denies the parked call, and its tool is allowed for this
@@ -751,6 +753,113 @@ fn allowing_a_parked_call_a_rule_denies_does_not_run_it() {
     answer(&mut tui, ApprovalOption::Once);
 
     denied_as_in_the_foreground(&mut tui, &model, "permission deny rule");
+    tui.quit();
+}
+
+/// What the file a rule denies holds; nothing of it may reach the model.
+const SECRET: &str = "the launch code is 4242";
+
+/// A config whose rule denies reading `secret*`, in a workspace whose
+/// `secret.txt` holds [`SECRET`].
+fn deny_reading_the_secret(config: &mut orca_core::config::RunConfig) {
+    let workspace = config.cwd.clone().expect("the workspace");
+    std::fs::write(workspace.join("secret.txt"), SECRET).unwrap();
+    config
+        .permission_rules
+        .rules
+        .push(orca_core::approval_rules::PermissionRule::new(
+            "read_file",
+            "secret*",
+            orca_core::approval_types::Decision::Deny,
+        ));
+}
+
+/// A parked read of a file a rule denies does not run, however the model
+/// writes its path, as a bash call a rule denies does not: the line says
+/// so, the row says denied, and nothing of the file reaches the model.
+#[test]
+fn a_parked_read_a_rule_denies_does_not_run() {
+    for path in ["secret.txt", "./secret.txt"] {
+        let (_home, model, request, mut tui) =
+            a_first_turn_in_the_background_with(ApprovalMode::Suggest, deny_reading_the_secret);
+
+        request.call("read_file", serde_json::json!({ "path": path }), 120);
+
+        let next = denied_as_in_the_foreground(
+            &mut tui,
+            &model,
+            "permission deny rule matches read_file secret.txt",
+        );
+        assert!(!next.to_string().contains(SECRET), "{path}: {next}");
+        assert!(
+            notices(&tui.state)
+                .iter()
+                .any(|notice| notice.starts_with("Background session does not run read_file")),
+            "{path}: {:?}",
+            notices(&tui.state)
+        );
+        tui.quit();
+    }
+}
+
+/// A `request_permissions` call that asks to write `elsewhere`.
+fn ask_to_write(request: HeldRequest, elsewhere: &std::path::Path) {
+    request.call(
+        "request_permissions",
+        serde_json::json!({
+            "reason": "write elsewhere",
+            "permissions": {"fileSystem": {"write": [elsewhere.display().to_string()]}}
+        }),
+        120,
+    );
+}
+
+/// In full-auto, which grants a `request_permissions` call by itself, a
+/// parked one a rule denies is not granted: the gate denies it, as the
+/// line says.
+#[test]
+fn a_parked_request_for_permissions_a_rule_denies_is_not_granted_in_full_auto() {
+    let (home, model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::FullAuto, |config| {
+            config.permission_rules.rules.push(
+                orca_core::approval_rules::PermissionRule::whole_tool(
+                    "request_permissions",
+                    orca_core::approval_types::Decision::Deny,
+                ),
+            );
+        });
+
+    ask_to_write(request, &home.path().join("elsewhere"));
+
+    denied_as_in_the_foreground(
+        &mut tui,
+        &model,
+        "permission deny rule matches request_permissions",
+    );
+    tui.quit();
+}
+
+/// In plan, a parked `request_permissions` no rule denies waits for the
+/// person, as it did before calls went on by themselves: plan denies a call
+/// of its kind, but the gate leaves the call to ask for itself, so nothing
+/// may say it does not run.
+#[test]
+fn a_parked_request_for_permissions_waits_for_the_person_in_plan() {
+    let (home, _model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Plan);
+
+    ask_to_write(request, &home.path().join("elsewhere"));
+
+    tui.until("the dock to count the call", parked);
+    tui.until("the conversation's settings", |state| {
+        state.conversation_settings_in_view && state.approval_mode == ApprovalMode::Plan
+    });
+    tui.show_for(std::time::Duration::from_secs(2), |_| {});
+    assert!(
+        tui.state.continued_background_approvals.is_empty(),
+        "{:?}",
+        notices(&tui.state)
+    );
+    assert!(parked(&tui.state));
     tui.quit();
 }
 
@@ -1415,4 +1524,189 @@ fn a_turn_brought_back_and_parked_before_a_quit_asks_again_after_a_resume() {
     );
     tui.quit();
     drop(home);
+}
+
+/// The two calls of the reply the tests of how rows end give the model.
+fn two_calls(request: HeldRequest) {
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("bash", serde_json::json!({"command": "echo second"})),
+        ],
+        120,
+    );
+}
+
+/// Brings the turn of `tui` back to the foreground once its call is
+/// parked, and waits for the call to ask in the conversation.
+fn bring_back_the_parked_turn(tui: &mut Tui) {
+    tui.until("the dock to count the call", parked);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back and its call to ask", |state| {
+        back_and_asking(state, "bash")
+    });
+}
+
+/// Checks that each call of `calls`, as (id, command, status), has one row
+/// that says how it ended: once the turn ended, after the next turn, when
+/// nothing of the conversation is kept out of the scrollback, and in the
+/// conversation resumed after a quit, as in the live one.
+fn the_rows_end_as(mut tui: Tui, model: &HeldModel, calls: &[(&str, &str, &str)]) {
+    tui.until("the rows to end", |state| {
+        calls
+            .iter()
+            .all(|(id, command, status)| one_row(state, id, command, status))
+    });
+    tui.send("What now?");
+    let request = model.next();
+    no_call_lacks_its_result(&request.body);
+    request.say("Nothing.", 150);
+    tui.until_event("the next turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    one_row_per_call(&tui.state, calls);
+    assert_eq!(
+        tui.state.flushable_prefix_end(true),
+        tui.state.transcript.messages.len(),
+        "the whole conversation can go to the scrollback: {:?}",
+        tui.state.transcript.messages
+    );
+
+    let session = session_of(&tui);
+    let mut config = tui.run_config().clone();
+    tui.quit();
+    config.history_mode = orca_core::config::HistoryMode::Resume(session);
+    let mut tui = Tui::start(config);
+    tui.until("the conversation to come back", |state| {
+        state.transcript.messages.iter().any(|message| {
+            matches!(message, crate::transcript_state::ChatMessage::Assistant(text) if text.contains("Nothing."))
+        })
+    });
+    one_row_per_call(&tui.state, calls);
+    tui.quit();
+}
+
+/// A turn parks on the first of two calls and is brought back, and the
+/// person denies the call: its row says denied, the other call's row says
+/// cancelled, and both stay so.
+#[test]
+fn denying_a_turn_brought_back_after_it_parked_ends_the_rows_of_both_calls() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    two_calls(request);
+    bring_back_the_parked_turn(&mut tui);
+    answer(&mut tui, ApprovalOption::Deny);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+    the_rows_end_as(
+        tui,
+        &model,
+        &[
+            ("call-1", "echo first", "denied"),
+            ("call-2", "echo second", "cancelled"),
+        ],
+    );
+}
+
+/// A turn parks on the first of two calls and is brought back, and the
+/// person stops it. A stop ends a turn that waits on a card as a deny of
+/// the waiting call does, and the conversation's record has it so: the
+/// rows end as for a deny, here and after a resume.
+#[test]
+fn stopping_a_turn_brought_back_after_it_parked_ends_the_rows_of_both_calls() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    two_calls(request);
+    bring_back_the_parked_turn(&mut tui);
+    tui.state.approval_dialog = None;
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::StopTask {
+            task_id,
+            origin: orca_runtime::surface::StopOrigin::AgentsPanel,
+            target: None,
+        })
+        .unwrap();
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+    the_rows_end_as(
+        tui,
+        &model,
+        &[
+            ("call-1", "echo first", "denied"),
+            ("call-2", "echo second", "cancelled"),
+        ],
+    );
+}
+
+/// A turn parks on the first of two calls and is brought back, and
+/// another terminal denies the call: the rows end here as if the person
+/// had denied it here.
+#[test]
+fn a_turn_brought_back_whose_call_another_terminal_denies_ends_the_rows_of_both_calls() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    two_calls(request);
+    bring_back_the_parked_turn(&mut tui);
+    // Another terminal denies the call, as a TUI answers one.
+    let thread = tui.control().runtime_thread().unwrap().typed_surface();
+    let (other_terminal, _) = crossbeam_channel::unbounded();
+    crate::surface_client::resolve_background_approval(
+        &thread,
+        "call-1",
+        false,
+        None,
+        &crate::operation_controller::TuiSurfaceTaskControl::new(),
+        &other_terminal,
+    )
+    .expect("the other terminal answers");
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+    tui.state.approval_dialog = None;
+    the_rows_end_as(
+        tui,
+        &model,
+        &[
+            ("call-1", "echo first", "denied"),
+            ("call-2", "echo second", "cancelled"),
+        ],
+    );
+}
+
+/// A turn brought back before its model answered parks on the first of
+/// the reply's two calls in the conversation, and the person denies it:
+/// the rows end as for a turn brought back after it parked.
+#[test]
+fn denying_a_reply_to_a_turn_brought_back_before_it_came_ends_the_rows_of_both_calls() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+    });
+    two_calls(request);
+    tui.until("the call to ask", |state| back_and_asking(state, "bash"));
+    answer(&mut tui, ApprovalOption::Deny);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+    the_rows_end_as(
+        tui,
+        &model,
+        &[
+            ("call-1", "echo first", "denied"),
+            ("call-2", "echo second", "cancelled"),
+        ],
+    );
 }

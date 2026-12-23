@@ -551,6 +551,7 @@ pub(crate) fn run_tool_turns<W: io::Write>(
                 tool_requests,
                 Some(NetworkReadScheduling {
                     policy,
+                    cwd,
                     mcp_registry,
                     sequential_until: &mut sequential_read_window_end,
                     tool_allowed: &|request| {
