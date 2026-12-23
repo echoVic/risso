@@ -13,7 +13,7 @@ use orca_core::thread_identity::TurnId;
 
 use crate::thread_store::{
     HydrateImages, SessionRecord, SessionRecordSnapshot, SessionTranscript,
-    read_transcript_before_message,
+    truncate_transcript_at_boundary,
 };
 
 /// A message as the file saved it.
@@ -87,10 +87,15 @@ pub fn is_drawn(message: &Message) -> bool {
 /// first message saved in a turn `shown` holds: what no item of the surface
 /// stands for, such as the turns a fork took over, or those of a
 /// conversation saved before turns were committed to the surface. `None`
-/// when no saved message is in such a turn, when nothing the view draws
-/// (see [`is_drawn`]) comes before that message, or when that message is
-/// not in what the model reads (after /compact the model reads a summary
-/// instead).
+/// when no saved message is in such a turn, or when nothing the view draws
+/// (see [`is_drawn`]) comes before that message.
+///
+/// The part is the conversation as it was saved up to that message, with
+/// the rewinds saved before it. A summary or /compact saved later changes
+/// what the model reads, not what the view shows: the surface keeps the
+/// rows of the turns they summarized, and the view keeps those of this part.
+/// A rewind saved later that took back this part took that message too, and
+/// with it its turn's items.
 ///
 /// The part is found by turn and by message id, not by counting rows.
 pub fn read_conversation_before_turns(
@@ -115,11 +120,13 @@ pub fn read_conversation_before_turns(
         let Some(id) = id.filter(|_| drawn_before) else {
             return Ok(None);
         };
-        return match read_transcript_before_message(&transcript.path, id.as_str()) {
-            Ok(cut) => Ok(Some(cut.transcript)),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        };
+        // The conversation up to that message, which comes last: the
+        // surface shows it.
+        let mut earlier = truncate_transcript_at_boundary(transcript, id.as_str())?;
+        earlier.messages.pop();
+        let kept = earlier.messages.len();
+        earlier.deliveries.retain(|entry| entry.message < kept);
+        return Ok(Some(earlier));
     }
     Ok(None)
 }
