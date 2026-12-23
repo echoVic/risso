@@ -1430,7 +1430,8 @@ mod tests {
                 (first.to_string(), "first\npaste".to_string()),
                 (second.to_string(), "second\npaste".to_string()),
             ],
-            MentionBindings::new(&visible).with_untyped_ranges([start..start + server.len()]),
+            MentionBindings::new(&visible)
+                .with_untyped_ranges(std::iter::once(start..start + server.len())),
         )
         .unwrap();
         assert_eq!(
@@ -1467,7 +1468,7 @@ mod tests {
             visible.clone(),
             Vec::new(),
             MentionBindings::new(&visible)
-                .with_untyped_ranges([before.len()..before.len() + server.len()]),
+                .with_untyped_ranges(std::iter::once(before.len()..before.len() + server.len())),
             attachments,
         )
         .unwrap();

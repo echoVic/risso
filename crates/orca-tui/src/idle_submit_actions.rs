@@ -627,8 +627,9 @@ mod tests {
                     (first.to_string(), "first\npaste".to_string()),
                     (second.to_string(), "second\npaste".to_string()),
                 ],
-                MentionBindings::new(&pasted)
-                    .with_untyped_ranges([first.len() + 1..first.len() + 1 + server.len()]),
+                MentionBindings::new(&pasted).with_untyped_ranges(std::iter::once(
+                    first.len() + 1..first.len() + 1 + server.len(),
+                )),
                 format!("first\npaste {server} second\npaste"),
             ),
         ];

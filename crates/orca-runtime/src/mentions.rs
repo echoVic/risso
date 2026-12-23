@@ -2202,8 +2202,8 @@ mod tests {
 
         // A placeholder on either side, both expanded at once.
         let placeholders = format!("[Pasted text #1] {server} [Pasted text #2]");
-        let mut bindings =
-            MentionBindings::new(&placeholders).with_untyped_ranges([17..17 + server.len()]);
+        let mut bindings = MentionBindings::new(&placeholders)
+            .with_untyped_ranges(std::iter::once(17..17 + server.len()));
         let expanded = format!("first\npaste {server} second\npaste");
         bindings.reconcile(&expanded);
         assert_eq!(untyped_of(&bindings, &expanded), [server]);
@@ -2270,9 +2270,16 @@ mod tests {
 
         // An untyped range the change could read as inside of or before
         // stays whole.
-        let mut bindings = MentionBindings::new("run $x").with_untyped_ranges([4..6]);
+        let mut bindings =
+            MentionBindings::new("run $x").with_untyped_ranges(std::iter::once(4..6));
         bindings.reconcile("run $y $x");
-        assert_eq!(bindings.untyped_ranges().collect::<Vec<_>>(), [7..9]);
+        assert_eq!(
+            bindings
+                .untyped_ranges()
+                .map(|range| (range.start, range.end))
+                .collect::<Vec<_>>(),
+            [(7, 9)]
+        );
 
         // With the cursor, the change is where the cursor says, inside a
         // word too: a `$` typed after the `$` there is typed after it.
@@ -2290,10 +2297,12 @@ mod tests {
             ["Review it, then ", "$deploy:prod"]
         );
         // Deleting with the cursor before what is deleted, and after it.
-        let mut bindings = MentionBindings::new(doubled).with_untyped_ranges([17..29]);
+        let mut bindings =
+            MentionBindings::new(doubled).with_untyped_ranges(std::iter::once(17..29));
         bindings.reconcile_at(server, 16);
         assert_eq!(untyped_of(&bindings, server), ["$deploy:prod"]);
-        let mut bindings = MentionBindings::new(doubled).with_untyped_ranges([17..29]);
+        let mut bindings =
+            MentionBindings::new(doubled).with_untyped_ranges(std::iter::once(17..29));
         bindings.reconcile_at(server, 17);
         assert_eq!(untyped_of(&bindings, server), ["deploy:prod"]);
     }
