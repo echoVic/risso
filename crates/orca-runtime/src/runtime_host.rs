@@ -21012,10 +21012,6 @@ impl ThreadActor {
         }
     }
 
-    /// Takes what a rewind or Esc removed out of the surface's view, before
-    /// the reply lets a client read the surface again: the items of the turns
-    /// the saved rewinds removed (see `crate::rewind_view`). A conversation
-    /// saved nowhere has no surface to cut.
     /// Refuses a rewind that would take back, or cut before, a message of
     /// a turn that still runs in the background: that turn goes on writing
     /// into the conversation.
@@ -21047,6 +21043,10 @@ impl ThreadActor {
         }
     }
 
+    /// Takes what a rewind or Esc removed out of the surface's view, before
+    /// the reply lets a client read the surface again: the items of the turns
+    /// the saved rewinds removed (see `crate::rewind_view`). A conversation
+    /// saved nowhere has no surface to cut.
     fn cut_rewound_surface_items(&mut self) {
         let Some(path) = self
             .state
