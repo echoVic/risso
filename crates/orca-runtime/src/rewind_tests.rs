@@ -2985,3 +2985,49 @@ fn a_summary_up_to_a_message_after_compact_keeps_what_the_compaction_summarized(
     let summary_at = said.find(parts[0].trim()).expect("the summary");
     assert!(summary_at < said.find("prompt 9").expect("prompt 9"));
 }
+
+/// A fork starts a turn only at a person's prompt or at the prompt of a
+/// turn Risso started, as a wake: not at what Risso adds inside a turn, as
+/// the description of an image or a skill invoked with an argument. Before,
+/// each of those started a turn of its own in the fork.
+#[test]
+fn a_fork_starts_turns_only_at_prompts() {
+    use orca_core::conversation::{SKILL_INVOCATION_PREFIX, UserOrigin};
+
+    let digest = "a".repeat(64);
+    let mut fixture = Fixture::new();
+    fixture.writer.enter_turn(TurnId::new());
+    for message in [
+        Message::user("prompt 1 with an image".to_string()),
+        Message::user(format!(
+            "[Image analysis:{digest}]\na chart\n[/Image analysis:{digest}]"
+        ))
+        .with_user_origin(UserOrigin::Risso),
+        reply("reply 1"),
+    ] {
+        fixture.writer.append_message(&message).expect("message");
+    }
+    fixture.writer.enter_turn(TurnId::new());
+    for message in [
+        Message::user("prompt 2 $skill an argument".to_string()),
+        Message::pinned_user(format!(
+            "{SKILL_INVOCATION_PREFIX}{digest} null]\nthe skill, with an argument"
+        ))
+        .with_user_origin(UserOrigin::Risso),
+        reply("reply 2"),
+    ] {
+        fixture.writer.append_message(&message).expect("message");
+    }
+    fixture.append_turn_from(
+        UserOrigin::Risso,
+        crate::runtime_host::ALARM_WAKE_PROMPT,
+        "the alarm fired",
+    );
+    fixture.append_turn("prompt 4", "reply 4");
+
+    let (fork, _config) = forked_session(&fixture);
+    let fork_id = fork.session_id().expect("a saved fork").to_string();
+    let parent_turns = shown_turns(&fixture.session_id);
+    assert_eq!(parent_turns.len(), 4);
+    assert_eq!(shown_turns(&fork_id), parent_turns);
+}

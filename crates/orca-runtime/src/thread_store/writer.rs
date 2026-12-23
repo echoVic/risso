@@ -982,6 +982,30 @@ fn no_saved_message(boundary_message_id: &str) -> io::Error {
 /// headless `orca exec --save-history` persists real prompts as pinned user
 /// turns. Internal image observations and expanded skill invocations are
 /// excluded from submission boundaries.
+/// Whether a copied user message began its turn: a person's prompt, or the
+/// prompt of a turn Risso started, as a wake or a delegated turn. Not a
+/// message a person gave while a turn ran, nor what Risso adds inside a
+/// turn, as the description of an image or a skill invoked with an
+/// argument, nor context it pins, which is saved in the turn it is in.
+fn starts_a_turn(message: &Message) -> bool {
+    let Message::User {
+        content,
+        images,
+        pinned,
+        origin,
+        ..
+    } = message
+    else {
+        return false;
+    };
+    match origin {
+        UserOrigin::Prompt => true,
+        UserOrigin::Steer => false,
+        UserOrigin::Risso => !*pinned && is_rewindable_user_prompt(content, images, *pinned),
+        UserOrigin::Unrecorded => is_rewindable_user_prompt(content, images, *pinned),
+    }
+}
+
 fn is_rewindable_user_message(message: &Message) -> bool {
     matches!(
         message,
@@ -2726,8 +2750,8 @@ impl SessionWriter {
         let mut turn: Option<TurnId> = None;
         for (index, message) in messages.iter().enumerate() {
             match message {
-                Message::User { origin, .. }
-                    if waiting.is_empty() && (turn.is_none() || *origin != UserOrigin::Steer) =>
+                Message::User { .. }
+                    if waiting.is_empty() && (turn.is_none() || starts_a_turn(message)) =>
                 {
                     turn = Some(TurnId::new());
                 }
