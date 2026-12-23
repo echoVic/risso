@@ -5998,12 +5998,11 @@ mod tests {
     fn a_turn_a_rule_or_the_mode_stopped_says_so() {
         use crate::transcript_state::ChatMessage;
         let by_rule = closing_lines_of_a_refused_turn("bash pwd", |config| {
-            config.permission_rules.rules = vec![
-                orca_core::approval_rules::PermissionRule::whole_tool(
+            config.permission_rules.rules =
+                vec![orca_core::approval_rules::PermissionRule::whole_tool(
                     "bash",
                     orca_core::approval_types::Decision::Deny,
-                ),
-            ];
+                )];
         });
         let by_mode = closing_lines_of_a_refused_turn("bash pwd", |config| {
             config.approval_mode = orca_core::approval_types::ApprovalMode::Plan;

@@ -166,6 +166,12 @@
       1
     ],
     [
+      "deny-rule-symlinked-write-fixture",
+      "crates/orca-runtime/src/deny_rule_tests.rs",
+      "unix_std_api",
+      1
+    ],
+    [
       "home-migration-link-and-permission-mode-fixtures",
       "crates/orca-runtime/tests/runtime_contracts/home_migration.rs",
       "unix_std_api",
