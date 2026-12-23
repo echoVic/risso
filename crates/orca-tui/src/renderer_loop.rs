@@ -546,10 +546,20 @@ mod tests {
                 .cloned()
                 .chain(std::iter::repeat_n(ctrl_c, 6))
                 .collect::<Vec<_>>();
-            // The input holds 8 events: the rest wait for the loop to read.
+            // The input holds 8 events. They are there before the loop first
+            // reads: a loop that finds none goes on to search for the menu a
+            // test put up. The rest wait for the loop to read.
             let input = self.input_tx.clone();
+            let mut events = events.into_iter();
+            let unsent = events.find_map(|event| match input.try_send(event) {
+                Err(mpsc::TrySendError::Full(event)) => Some(event),
+                sent => {
+                    sent.expect("input receiver alive");
+                    None
+                }
+            });
             std::thread::spawn(move || {
-                for event in events {
+                for event in unsent.into_iter().chain(events) {
                     if input.send(event).is_err() {
                         break;
                     }
