@@ -390,6 +390,42 @@ fn a_rewind_that_cannot_be_applied_is_skipped() {
 
 /// Compacts the conversation `fixture` saved to `kept`, as `/compact` saves
 /// it.
+/// The summary a conversation inherits from the one it was started from,
+/// as a fork does, stands before its first messages, so a cut among them
+/// keeps it; earlier versions saved it after them, counting them. A
+/// rolling summary follows its compaction, as every other summary record
+/// does, so even with the same counts it stays where it was saved, and a
+/// cut before it removes it.
+#[test]
+fn only_an_inherited_summary_stands_before_the_messages() {
+    crate::history::with_redirected_orca_home("inherited-summary", |_home| {
+        for rolling in [false, true] {
+            let mut fixture = Fixture::new();
+            fixture.append_turn("first", "first reply");
+            let (second, _) = fixture.append_turn("second", "second reply");
+            if rolling {
+                fixture.writer.append_compaction(4, 4).expect("compaction");
+            }
+            let summary = orca_core::conversation::SummaryState {
+                baseline: Some("what came before".to_string()),
+                ..Default::default()
+            };
+            fixture
+                .writer
+                .append_summary_state(4, 4, "what came before", &summary)
+                .expect("summary");
+            fixture.append_rewind(&second, 2);
+            let transcript = fixture.transcript();
+            assert_eq!(texts(&transcript), ["first", "first reply"], "{rolling}");
+            assert_eq!(
+                transcript.summaries.len(),
+                usize::from(!rolling),
+                "a rolling summary: {rolling}"
+            );
+        }
+    });
+}
+
 fn append_compaction(fixture: &mut Fixture, before_messages: usize, kept: &[Message]) {
     let mut compacted = orca_core::conversation::Conversation::new();
     compacted.messages.extend(kept.iter().cloned());

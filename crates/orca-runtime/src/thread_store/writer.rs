@@ -35,7 +35,8 @@ use super::assets::{self, HydrateImages};
 use super::reader::{INDEX_BUDGET, InspectionBudget, SessionRecords, iter_records};
 use super::redact_sensitive_text;
 use super::rewind_fold::{
-    ConversationFold, CutPlace, FoldedConversation, FoldedMessage, RewindCounts, message_key,
+    ConversationFold, CutPlace, FoldedConversation, FoldedMessage, RewindCounts, inherited_summary,
+    message_key,
 };
 #[cfg(not(test))]
 use super::session_index;
@@ -850,11 +851,38 @@ pub(crate) fn read_transcript_until(
     boundary_message_id: &str,
 ) -> io::Result<SessionTranscript> {
     let mut boundary = None;
+    // The summary a fork inherits, which earlier versions saved after the
+    // messages it copied, and the first of them: it stands before them, so
+    // a resume at one of them keeps it.
+    let mut inherited = None;
+    let mut first_message = None;
+    let mut messages = 0;
+    let mut structure = false;
     for (index, record) in iter_records(path, HydrateImages::NotToolMessages)?.enumerate() {
-        if let SessionRecord::Message { id: Some(id), .. } = record?
-            && id.as_str() == boundary_message_id
-        {
-            boundary = Some(index + 1);
+        match record? {
+            SessionRecord::Message { id, .. } => {
+                if id.is_some_and(|id| id.as_str() == boundary_message_id) {
+                    boundary = Some(index + 1);
+                }
+                first_message.get_or_insert(index);
+                messages += 1;
+            }
+            SessionRecord::SemanticEvent { event } => {
+                if conversation_record_from_semantic_event(&event)?.is_some() {
+                    first_message.get_or_insert(index);
+                    messages += 1;
+                }
+            }
+            SessionRecord::ContextSummary(record) => {
+                if inherited_summary(&record, messages, structure) {
+                    inherited = Some((index, record));
+                }
+                structure = true;
+            }
+            SessionRecord::ContextCollapsed(_)
+            | SessionRecord::ManualCompactionSnapshot(_)
+            | SessionRecord::SessionRewind(_) => structure = true,
+            _ => {}
         }
     }
     let count = boundary.ok_or_else(|| {
@@ -863,20 +891,29 @@ pub(crate) fn read_transcript_until(
             format!("no saved message matches '{boundary_message_id}'"),
         )
     })?;
+    let mut inherited = inherited
+        .filter(|(index, _)| *index >= count)
+        .map(|(_, record)| SessionRecord::ContextSummary(record));
     transcript_from_records(
         path,
         iter_records(path, HydrateImages::NotToolMessages)?
             .enumerate()
-            .filter_map(|(index, item)| match item {
-                Ok(record)
-                    if index >= count
-                        && !boundary_section_update(&record).is_some_and(|update| {
-                            update.resume_boundary.as_deref() == Some(boundary_message_id)
-                        }) =>
-                {
-                    None
-                }
-                item => Some(item),
+            .flat_map(move |(index, item)| {
+                let kept = match item {
+                    Ok(record)
+                        if index >= count
+                            && !boundary_section_update(&record).is_some_and(|update| {
+                                update.resume_boundary.as_deref() == Some(boundary_message_id)
+                            }) =>
+                    {
+                        None
+                    }
+                    item => Some(item),
+                };
+                let before = (Some(index) == first_message)
+                    .then(|| inherited.take().map(Ok))
+                    .flatten();
+                before.into_iter().chain(kept)
             }),
     )
 }
@@ -1310,7 +1347,7 @@ pub(crate) fn read_rewound_turns(path: &Path) -> io::Result<RewoundTurns> {
                 }
             }
             SessionRecord::ContextCollapsed(record) => fold.current.push_compaction(record),
-            SessionRecord::ContextSummary(record) => fold.current.push_summary(record),
+            SessionRecord::ContextSummary(record) => fold.push_summary_record(record),
             SessionRecord::ManualCompactionSnapshot(snapshot) => {
                 let after_messages = snapshot.messages.len();
                 let mut next = FoldedConversation::default();
@@ -1653,7 +1690,7 @@ fn fold_transcript(
             }
             SessionRecord::BackgroundTaskProviderResponse { usage: None, .. } => {}
             SessionRecord::ContextCollapsed(record) => fold.current.push_compaction(record),
-            SessionRecord::ContextSummary(record) => fold.current.push_summary(record),
+            SessionRecord::ContextSummary(record) => fold.push_summary_record(record),
             SessionRecord::ManualCompactionSnapshot(record) => {
                 let after_messages = record.messages.len();
                 let list = &fold.current;

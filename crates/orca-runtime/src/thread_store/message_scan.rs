@@ -189,7 +189,7 @@ impl<'b> SavedConversationReader<'b> {
                         fold.current.push_compaction(record);
                     }
                     Some(SessionRecord::ContextSummary(record)) => {
-                        fold.current.push_summary(record);
+                        fold.push_summary_record(record);
                     }
                     Some(SessionRecord::ManualCompactionSnapshot(snapshot)) => {
                         let mut next = FoldedConversation::default();

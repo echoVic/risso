@@ -2045,6 +2045,145 @@ fn forked_session(fixture: &Fixture) -> (InteractiveSession, orca_core::config::
     (session, config)
 }
 
+/// The rolling summary the conversation `session` holds.
+fn held_summary(session: &InteractiveSession) -> Option<String> {
+    session
+        .conversation()
+        .summary
+        .latest_rolling()
+        .map(str::to_owned)
+}
+
+/// The saved conversation `session_id` resumed, or resumed at the message
+/// `at`, with its run config.
+fn resumed_at(
+    session_id: &str,
+    cwd: &Path,
+    at: Option<&str>,
+) -> (InteractiveSession, orca_core::config::RunConfig) {
+    use orca_core::config::HistoryMode;
+    let transcript = load_session(session_id).expect("transcript");
+    let mut config = orca_core::config::RunConfig::default();
+    config.cwd = Some(cwd.to_path_buf());
+    config.history_mode = match at {
+        Some(at) => HistoryMode::ResumeAt {
+            selector: session_id.to_string(),
+            resume_at: at.to_string(),
+        },
+        None => HistoryMode::Resume(session_id.to_string()),
+    };
+    let session = InteractiveSession::new_with_preloaded(&config, "resumed", Some(transcript))
+        .expect("resumed session");
+    (session, config)
+}
+
+/// A fork of the conversation `fixture` saved, as earlier versions saved
+/// it: the inherited summary after the copied messages, with counts that
+/// count them.
+fn fork_saved_earlier(fixture: &Fixture) -> (String, PathBuf) {
+    let (fork, _) = forked_session(fixture);
+    let fork_id = fork.session_id().expect("a saved fork").to_string();
+    let path = fork.writer_path().expect("a saved fork").to_path_buf();
+    drop(fork);
+    let mut records = std::fs::read_to_string(&path)
+        .expect("the fork")
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("a record"))
+        .collect::<Vec<_>>();
+    let at = records
+        .iter()
+        .position(|record| record["type"] == "context.summary")
+        .expect("the inherited summary");
+    let mut summary = records.remove(at);
+    let is_message = |record: &serde_json::Value| record["type"] == "conversation.message";
+    let copied = records.iter().filter(|record| is_message(record)).count();
+    summary["before_messages"] = copied.into();
+    summary["after_messages"] = copied.into();
+    let last = records
+        .iter()
+        .rposition(is_message)
+        .expect("copied messages");
+    records.insert(last + 1, summary);
+    let text = records
+        .iter()
+        .map(|record| format!("{record}\n"))
+        .collect::<String>();
+    std::fs::write(&path, text).expect("the fork saved as before");
+    (fork_id, path)
+}
+
+/// A fork of a compacted conversation keeps the compaction's summary when
+/// `Esc` or `/rewind` takes back a message it copied, live and loaded, as
+/// the conversation it was forked from does; so does a resume at a copied
+/// message. For a fork made now, and for one an earlier version saved.
+#[test]
+fn a_fork_of_a_compacted_conversation_keeps_its_summary() {
+    let (fixture, mut parent, config) = compactable_session();
+    compact(&mut parent, &config);
+    let summary = held_summary(&parent).expect("/compact summarized");
+
+    for earlier in [false, true] {
+        for esc in [true, false] {
+            let case = format!(
+                "{}, {}",
+                if earlier {
+                    "a fork saved earlier"
+                } else {
+                    "a fork made now"
+                },
+                if esc { "Esc" } else { "/rewind" }
+            );
+            let (fork_id, fork_path, mut fork, fork_config) = if earlier {
+                let (fork_id, fork_path) = fork_saved_earlier(&fixture);
+                let (fork, fork_config) = resumed_at(&fork_id, fixture.cwd(), None);
+                (fork_id, fork_path, fork, fork_config)
+            } else {
+                let (fork, fork_config) = forked_session(&fixture);
+                let fork_id = fork.session_id().expect("a saved fork").to_string();
+                let path = fork.writer_path().expect("a saved fork").to_path_buf();
+                (fork_id, path, fork, fork_config)
+            };
+            let copied = read_effective_user_messages(&fork_path).expect("listed");
+            let last = copied.last().expect("a copied message").message_id.clone();
+            assert_eq!(held_summary(&fork), Some(summary.clone()), "{case}: opened");
+            let (at_copied, _) = resumed_at(&fork_id, fixture.cwd(), Some(&last));
+            assert_eq!(
+                held_summary(&at_copied),
+                Some(summary.clone()),
+                "{case}: a resume at a copied message"
+            );
+            drop(at_copied);
+
+            if esc {
+                fork.backtrack_last_user(&fork_config).expect("Esc");
+            } else {
+                fork.rewind_to_checkpoint(&fork_config, &last, RewindMode::Conversation, false)
+                    .expect("rewind");
+            }
+            assert_eq!(held_summary(&fork), Some(summary.clone()), "{case}: live");
+            drop(fork);
+            let (loaded, _) = resumed_at(&fork_id, fixture.cwd(), None);
+            assert_eq!(
+                held_summary(&loaded),
+                Some(summary.clone()),
+                "{case}: loaded"
+            );
+        }
+    }
+
+    parent
+        .backtrack_last_user(&config)
+        .expect("Esc in the parent");
+    assert_eq!(
+        held_summary(&parent),
+        Some(summary.clone()),
+        "the parent, live"
+    );
+    drop(parent);
+    let (loaded, _) = resumed_session(&fixture);
+    assert_eq!(held_summary(&loaded), Some(summary), "the parent, loaded");
+}
+
 /// The [`short_texts`] of a resume of the saved conversation `session_id`.
 fn loaded_texts_of(session_id: &str, cwd: &Path) -> Vec<String> {
     let transcript = load_session(session_id).expect("transcript");

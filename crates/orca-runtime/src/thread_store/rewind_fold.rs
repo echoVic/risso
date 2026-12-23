@@ -138,6 +138,23 @@ fn key_of(parts: impl std::hash::Hash) -> u64 {
     hasher.finish()
 }
 
+/// Whether `record`, after `messages` messages and no compaction or other
+/// summary (`structure`), is the summary a conversation inherits when it
+/// starts from the messages of another, as a fork does: it stands before
+/// those messages, so a cut among them keeps it. A fork writes it before
+/// the messages it copies; earlier versions wrote it after them, with both
+/// counts the number of messages copied. A rolling summary is never like
+/// that: it follows the compaction it summarizes, with the same counts.
+pub(super) fn inherited_summary(
+    record: &ContextSummaryRecord,
+    messages: usize,
+    structure: bool,
+) -> bool {
+    !structure
+        && record.before_messages == record.after_messages
+        && record.after_messages == messages
+}
+
 /// The folded conversation at one point of the fold.
 #[derive(Clone, Debug)]
 pub(super) struct FoldedConversation<T = Message> {
@@ -390,6 +407,19 @@ impl<T: FoldedMessage> ConversationFold<T> {
         }
         let before = std::mem::replace(&mut self.current, next);
         self.before_compactions.push(before);
+    }
+
+    /// A summary record, placed as [`inherited_summary`] says.
+    pub(super) fn push_summary_record(&mut self, record: ContextSummaryRecord) {
+        let list = &mut self.current;
+        let structure = !list.compactions.is_empty()
+            || !list.summaries.is_empty()
+            || !self.before_compactions.is_empty();
+        if inherited_summary(&record, list.messages.len(), structure) {
+            list.push_summary_before_messages(record, Vec::new());
+        } else {
+            list.push_summary(record);
+        }
     }
 
     /// Where a cut at the user message saved as `message_id` goes: in the
