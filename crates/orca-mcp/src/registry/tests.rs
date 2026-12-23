@@ -1461,9 +1461,9 @@ fn a_failed_page_is_read_again_from_the_first_page() {
 }
 
 /// A remote server whose session is renewed during a call, and whose tools
-/// then fail to list once: the registry keeps the tools it had, no call is
-/// sent before they are listed again, and the next call lists them and says
-/// why it was not sent. The call after it goes through.
+/// then fail to list once: the registry keeps the tools it had, and no call
+/// is sent before they are listed again. The next call lists them and,
+/// as the tool did not change, goes through.
 #[test]
 fn a_remote_server_keeps_its_tools_when_its_new_session_cannot_list_them() {
     use std::sync::atomic::AtomicU64;
@@ -1494,8 +1494,14 @@ fn a_remote_server_keeps_its_tools_when_its_new_session_cannot_list_them() {
             {
                 return Err("the new session is not ready".to_string());
             }
+            // The tool takes an argument from the third session on.
+            let schema = if self.generation.load(Ordering::SeqCst) > 2 {
+                serde_json::json!({"type": "object", "properties": {"text": {"type": "string"}}})
+            } else {
+                serde_json::json!({"type": "object"})
+            };
             Ok(serde_json::json!({"tools": [
-                {"name": "echo", "inputSchema": {"type": "object"}}
+                {"name": "echo", "inputSchema": schema}
             ]}))
         }
 
@@ -1592,19 +1598,31 @@ fn a_remote_server_keeps_its_tools_when_its_new_session_cannot_list_them() {
     assert_eq!(schema_names(&registry), ["mcp__remote__echo"]);
 
     let listed = call();
-    assert!(
-        listed
-            .as_ref()
-            .is_err_and(|error| error.contains("changed its tools")),
-        "{listed:?}"
+    assert!(listed.is_ok(), "{listed:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert!(call().is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    // Renewed again, the session cannot list its tools at first, then
+    // lists the tool changed: the call that lists it is not sent.
+    transport.renew_at_next_call.store(true, Ordering::SeqCst);
+    assert!(call().is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    let changed = call();
+    assert_eq!(
+        changed,
+        Err(
+            "MCP server 'remote' changed its tools. Review its current tools and submit the tool call again."
+                .to_string()
+        )
     );
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        1,
-        "called before the list was read"
+        4,
+        "the changed tool was not called"
     );
     assert!(call().is_ok());
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
 }
 
 /// The registry's definition of a tool changes between the gate and the
