@@ -13,6 +13,9 @@ pub(crate) fn submit_pending_workflow_notification(
         return;
     }
     if let Some(notification) = state.pending_workflow_notifications.pop_front() {
+        // The workflow's note was shown when it ended, maybe inside an
+        // earlier reply; the turn that reads its result starts here.
+        state.start_risso_turn_call();
         state.enter_running();
         state.scroll_to_bottom();
         let _ = action_tx.send(UserAction::SubmitWorkflowNotification(notification));
@@ -27,10 +30,10 @@ pub(crate) fn queue_workflow_terminal_notification(
     if !batch_injection_enabled {
         return None;
     }
-    if let TuiEvent::WorkflowNotification { id, prompt, .. } = event {
+    if let TuiEvent::WorkflowNotification { id, notice, .. } = event {
         let queued = pending_notifications.push_unique(PendingWorkflowNotification {
             id: id.clone(),
-            prompt: prompt.clone(),
+            notice: notice.clone(),
         });
         if queued {
             return Some(id.clone());

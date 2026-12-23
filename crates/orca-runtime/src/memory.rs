@@ -240,17 +240,22 @@ fn update_project_memory_context_from_root(
     }
 }
 
+/// Whether a finished turn is read for memory on its own. Not a turn that
+/// read external content: a page could tell the model what to remember, and
+/// nobody would be asked, as `memory_write` asks in such a turn.
 pub(crate) fn automatic_memory_capture_is_eligible(
     config: &RunConfig,
     status: RunStatus,
     transcript_committed: bool,
     completed_root_turn: bool,
+    read_external_content: bool,
 ) -> bool {
     config.auto_memory
         && !matches!(config.history_mode, HistoryMode::Disabled)
         && status == RunStatus::Success
         && transcript_committed
         && completed_root_turn
+        && !read_external_content
 }
 
 pub(crate) fn enqueue_automatic_memory_turn(
@@ -1621,23 +1626,27 @@ mod tests {
             RunStatus::Success,
             true,
             true,
+            false,
         ));
         assert!(!automatic_memory_capture_is_eligible(
             &run,
             RunStatus::VerificationFailed,
             true,
             true,
+            false,
         ));
         assert!(!automatic_memory_capture_is_eligible(
             &run,
             RunStatus::Success,
             false,
             true,
+            false,
         ));
         assert!(!automatic_memory_capture_is_eligible(
             &run,
             RunStatus::Success,
             true,
+            false,
             false,
         ));
 
@@ -1647,14 +1656,24 @@ mod tests {
             RunStatus::Success,
             true,
             true,
+            false,
         ));
         run.history_mode = HistoryMode::Record;
+        // A turn that read external content.
+        assert!(!automatic_memory_capture_is_eligible(
+            &run,
+            RunStatus::Success,
+            true,
+            true,
+            true,
+        ));
         run.auto_memory = false;
         assert!(!automatic_memory_capture_is_eligible(
             &run,
             RunStatus::Success,
             true,
             true,
+            false,
         ));
     }
 
@@ -2146,6 +2165,7 @@ mod tests {
             &crate::extension::ExtensionData::new("memory-test"),
             true,
             true,
+            None,
         );
         assert!(
             written

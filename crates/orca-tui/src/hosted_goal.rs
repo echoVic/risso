@@ -86,6 +86,7 @@ pub(crate) fn run_hosted_goal_run(
         }
         if let Err(error) = actions.resume_goal_and_run_multimodal(
             submitted_turn.prompt().to_string(),
+            submitted_turn.typed_parts().cloned(),
             submitted_turn.images().to_vec(),
             control,
             event_tx,
@@ -94,8 +95,7 @@ pub(crate) fn run_hosted_goal_run(
                 control.cancel_surface_activation_if_idle();
                 if let Err(queue_error) = crate::hosted_submission::queue_busy_submission(
                     thread,
-                    submitted_turn.prompt().to_string(),
-                    submitted_turn.images().to_vec(),
+                    &submitted_turn,
                     event_tx,
                 ) {
                     send_submission_error_with_images(
@@ -130,12 +130,9 @@ pub(crate) fn run_hosted_goal_run(
         }
         Err(_error) if queued_id.is_none() && rejection_prompt.is_some() && thread.is_busy() => {
             control.cancel_surface_activation_if_idle();
-            if let Err(queue_error) = crate::hosted_submission::queue_busy_submission(
-                thread,
-                submitted_turn.prompt().to_string(),
-                submitted_turn.images().to_vec(),
-                event_tx,
-            ) {
+            if let Err(queue_error) =
+                crate::hosted_submission::queue_busy_submission(thread, &submitted_turn, event_tx)
+            {
                 send_submission_error_with_images(
                     event_tx,
                     control.submit_token(),

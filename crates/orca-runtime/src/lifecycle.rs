@@ -48,7 +48,7 @@ use crate::workflow_execution::BackgroundWorkflowRun;
 
 pub(crate) use crate::runtime_approval::RuntimeToolApprovalPolicy;
 pub use crate::runtime_approval::{
-    RuntimeApprovalDecision, RuntimeApprovalHandler, RuntimeConfigApprovalHandler,
+    NeedsPerson, RuntimeApprovalDecision, RuntimeApprovalHandler, RuntimeConfigApprovalHandler,
 };
 pub use crate::runtime_lifecycle::{
     RuntimeAdvancedTurn, RuntimeSessionLifecycle, RuntimeStartedTurn, RuntimeTaskKind,
@@ -799,6 +799,7 @@ impl<'a> RuntimeTaskActor<'a> {
             &[],
             request.name.as_str(),
             request.target.as_deref(),
+            &[],
         );
         match resolution.decision {
             ApprovalDecision::Allow => RuntimeApprovalDecision::Allowed(resolution),

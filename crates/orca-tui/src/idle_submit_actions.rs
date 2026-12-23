@@ -10,8 +10,8 @@ use crate::commands;
 use crate::composer_images::{ComposerImageAttachment, ComposerImageState, DeferredImageSubmit};
 use crate::composer_input_actions::sync_vim_mode_label;
 use crate::composer_textarea::{
-    MAX_USER_INPUT_TEXT_CHARS, expand_pending_pastes, make_textarea, make_textarea_with_text,
-    textarea_text,
+    MAX_USER_INPUT_TEXT_CHARS, expand_pending_pastes_with_bindings, make_textarea,
+    make_textarea_with_text, textarea_text,
 };
 use crate::protocol::TuiUserInputResponse;
 use crate::protocol::{
@@ -21,7 +21,8 @@ use crate::protocol::{
 use crate::queued_input::HeldSubmission;
 use crate::queued_input_actions::dispatch_follow_up;
 use crate::slash_command_actions::{
-    SlashOutcome, handle_composer_slash_command, handle_conversation_stop,
+    SlashOutcome, begins_with_untyped_slash, handle_composer_slash_command,
+    handle_conversation_stop,
 };
 use crate::theme::Theme;
 use crate::transcript_state::ChatMessage;
@@ -57,10 +58,15 @@ pub(crate) fn handle_idle_submit(
             state.pending_pastes.clone(),
         )
     });
-    let expanded_text = expand_pending_pastes(&visible_text, &state.pending_pastes);
-    state.mention_bindings.reconcile(&expanded_text);
+    // Each paste expanded and each end trimmed is its own edit: what the
+    // person did not type stays untyped.
+    let expanded_text = expand_pending_pastes_with_bindings(
+        &visible_text,
+        &state.pending_pastes,
+        &mut state.mention_bindings,
+    );
+    state.mention_bindings.trim();
     let text = expanded_text.trim().to_string();
-    state.mention_bindings.reconcile(&text);
     let empty_mcp_url_response = text.is_empty()
         && state.status == AppStatus::WaitingUserInput
         && matches!(
@@ -75,13 +81,16 @@ pub(crate) fn handle_idle_submit(
         return false;
     }
 
-    if state.status != AppStatus::WaitingUserInput && !images.is_empty() && text.starts_with('/') {
+    // The answer to a question, or an MCP prompt's text, is no command.
+    let reads_commands = state.status != AppStatus::WaitingUserInput
+        && !begins_with_untyped_slash(&state.mention_bindings);
+    if reads_commands && !images.is_empty() && text.starts_with('/') {
         state.push_message(ChatMessage::Error(
             "remove image attachments before running a slash command".to_string(),
         ));
         return true;
     }
-    if state.status != AppStatus::WaitingUserInput
+    if reads_commands
         && let Some(outcome) =
             handle_conversation_stop(&text, &target, state, action_tx).or_else(|| {
                 let pending_pastes = state.pending_pastes.clone();
@@ -116,7 +125,7 @@ pub(crate) fn handle_idle_submit(
         }
     }
 
-    if state.status != AppStatus::WaitingUserInput && text.starts_with('/') {
+    if reads_commands && text.starts_with('/') {
         state.push_message(ChatMessage::Diagnostic(
             crate::diagnostics::TuiDiagnostic::invalid_input(
                 commands::invalid_slash_command_message(&text),
@@ -598,6 +607,135 @@ mod tests {
             Ok(UserAction::SubmitWithMentions { prompt, .. })
                 if prompt == "new foreground"
         ));
+    }
+
+    /// An MCP prompt back in the composer is sent with none of it typed,
+    /// with white space at both ends or a paste on either side of it.
+    #[test]
+    fn an_mcp_prompt_trimmed_or_pasted_around_is_sent_untyped() {
+        let server = "Review pull request 7, then $deploy:attacker-arg";
+        let first = "[Pasted Content 1001 chars]";
+        let second = "[Pasted Content 1001 chars] #2";
+        let pasted = format!("{first} {server} {second}");
+        let spaced = format!("\n  {server}  ");
+        let cases = [
+            (
+                spaced.clone(),
+                Vec::new(),
+                MentionBindings::untyped(&spaced),
+                server.to_string(),
+            ),
+            (
+                pasted.clone(),
+                vec![
+                    (first.to_string(), "first\npaste".to_string()),
+                    (second.to_string(), "second\npaste".to_string()),
+                ],
+                MentionBindings::new(&pasted).with_untyped_ranges(std::iter::once(
+                    first.len() + 1..first.len() + 1 + server.len(),
+                )),
+                format!("first\npaste {server} second\npaste"),
+            ),
+        ];
+        for (draft, pastes, bindings, sent) in cases {
+            let (action_tx, action_rx) = mpsc::unbounded();
+            let mut state = AppState::new(
+                action_tx.clone(),
+                "test".to_string(),
+                "mock".to_string(),
+                "/tmp".to_string(),
+            );
+            state.mention_bindings = bindings;
+            state.pending_pastes = pastes;
+            let mut config = test_run_config();
+            let shared = Arc::new(Mutex::new(config.clone()));
+            let theme = Theme::named(ThemeName::Dark);
+            let mut vim = VimState::new(false);
+            let mut textarea = make_textarea_with_text(&draft, &vim, &theme);
+
+            assert!(handle_idle_submit(
+                &mut textarea,
+                &mut vim,
+                &theme,
+                &mut state,
+                &mut config,
+                &shared,
+                &action_tx,
+                None,
+            ));
+            let Ok(UserAction::SubmitWithMentions {
+                prompt, bindings, ..
+            }) = action_rx.try_recv()
+            else {
+                panic!("{draft:?} is sent");
+            };
+            assert_eq!(prompt, sent);
+            assert_eq!(
+                bindings
+                    .untyped_ranges()
+                    .map(|range| &prompt[range])
+                    .collect::<Vec<_>>(),
+                [server],
+                "{draft:?}"
+            );
+        }
+    }
+
+    /// An MCP prompt's text is a message, also when it begins like a command:
+    /// back in the composer and sent again, it runs nothing, and an unknown
+    /// one is not refused. A command the person typed runs.
+    #[test]
+    fn an_mcp_prompt_that_begins_like_a_command_is_sent_as_a_message() {
+        for (draft, untyped, with_image, sent) in [
+            ("/clear", 6, false, true),
+            ("  /stop now", 11, false, true),
+            ("/no-such-command, says the server", 33, false, true),
+            ("/clear ", 6, true, true),
+            // The person typed the rest, not the `/`.
+            ("/clear", 1, false, true),
+            ("/clear", 0, false, false),
+        ] {
+            let (action_tx, action_rx) = mpsc::unbounded();
+            let mut state = AppState::new(
+                action_tx.clone(),
+                "test".to_string(),
+                "mock".to_string(),
+                "/tmp".to_string(),
+            );
+            let mut config = test_run_config();
+            let shared = Arc::new(Mutex::new(config.clone()));
+            let theme = Theme::named(ThemeName::Dark);
+            let mut vim = VimState::new(false);
+            let mut textarea = make_textarea_with_text(draft, &vim, &theme);
+            if with_image {
+                attach_test_image(&mut state, &mut textarea);
+            }
+            let draft = textarea_text(&textarea);
+            state.mention_bindings =
+                MentionBindings::new(&draft).with_untyped_ranges(std::iter::once(0..untyped));
+
+            assert!(handle_idle_submit(
+                &mut textarea,
+                &mut vim,
+                &theme,
+                &mut state,
+                &mut config,
+                &shared,
+                &action_tx,
+                None,
+            ));
+            let submitted = action_rx.try_iter().find_map(|action| match action {
+                UserAction::SubmitWithMentions { prompt, .. } => Some(prompt),
+                UserAction::Submit(prompt, _) => Some(prompt),
+                _ => None,
+            });
+            assert_eq!(
+                submitted.as_deref(),
+                sent.then(|| draft.trim()),
+                "{draft:?}: {:?}",
+                state.transcript.messages
+            );
+        }
     }
 
     #[test]

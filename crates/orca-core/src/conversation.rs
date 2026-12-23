@@ -259,6 +259,153 @@ pub struct SystemPromptRecord {
     pub redacted: bool,
 }
 
+/// Who wrote a user message, as far as Risso recorded it. A reload reads it
+/// to tell where the turn under way began.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UserOrigin {
+    /// Not recorded: the message was saved before Risso recorded it, or was
+    /// made where Risso does not say.
+    #[default]
+    Unrecorded,
+    /// A prompt a person gave that started a turn.
+    Prompt,
+    /// A message a person gave while a turn ran.
+    Steer,
+    /// Text Risso wrote: context it pins to the conversation, or the prompt
+    /// of a turn it started.
+    Risso,
+}
+
+impl UserOrigin {
+    pub fn is_unrecorded(&self) -> bool {
+        *self == Self::Unrecorded
+    }
+}
+
+/// The parts of a user message a person typed, as byte ranges of its text in
+/// order. Risso records them for a message with text in it nobody typed:
+/// what an `@` mention attached, the text of an MCP prompt, the frame and
+/// notes of a recurring run. A message without a record was typed whole, or
+/// was saved before Risso recorded one.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct TypedParts(Vec<(usize, usize)>);
+
+impl TypedParts {
+    /// The parts at `ranges`, in order: empty ones are left out, and ones
+    /// that touch become one.
+    pub fn new(ranges: impl IntoIterator<Item = std::ops::Range<usize>>) -> Self {
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        for range in ranges.into_iter().filter(|range| range.start < range.end) {
+            match parts.last_mut() {
+                Some((_, end)) if *end == range.start => *end = range.end,
+                _ => parts.push((range.start, range.end)),
+            }
+        }
+        Self(parts)
+    }
+
+    /// One part, at `range`.
+    pub fn one(range: std::ops::Range<usize>) -> Self {
+        Self::new(std::iter::once(range))
+    }
+
+    /// Nothing in the message was typed.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    pub fn ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.0.iter().map(|&(start, end)| start..end)
+    }
+
+    /// The typed parts of `text`, or `None` when the ranges are not in
+    /// order inside it, on character boundaries.
+    pub fn parts<'a>(&self, text: &'a str) -> Option<Vec<&'a str>> {
+        let mut previous_end = 0;
+        self.ranges()
+            .map(|range| {
+                (previous_end <= range.start && range.start < range.end)
+                    .then(|| {
+                        previous_end = range.end;
+                        text.get(range)
+                    })
+                    .flatten()
+            })
+            .collect()
+    }
+
+    /// These parts with every byte offset moved by `by`, for a text that
+    /// has `by` more bytes in front.
+    pub fn shifted(&self, by: usize) -> Self {
+        Self(
+            self.0
+                .iter()
+                .map(|&(start, end)| (start + by, end + by))
+                .collect(),
+        )
+    }
+}
+
+/// `reads` with each of `sources` noted after them, in order: each source
+/// once, where it was last noted, as a `retain` and a `push` for each would
+/// leave them.
+fn note_reads<'a>(
+    reads: &mut Vec<crate::external_content::ExternalSource>,
+    sources: impl IntoIterator<Item = &'a crate::external_content::ExternalSource>,
+) {
+    let sources = sources.into_iter().collect::<Vec<_>>();
+    let mut seen = std::collections::HashSet::new();
+    let mut noted = sources
+        .into_iter()
+        .rev()
+        .filter(|source| seen.insert(source.label()))
+        .cloned()
+        .collect::<Vec<_>>();
+    noted.reverse();
+    reads.retain(|read| !seen.contains(read.label()));
+    reads.extend(noted);
+}
+
+/// What goes back in the composer for a prompt a person takes back: what
+/// they typed, the parts joined by line breaks. A prompt without a record
+/// that fits its text comes back whole, as saved: nothing typed is lost, and
+/// text read from outside keeps the lines that mark it.
+pub fn prompt_to_restore(content: &str, typed: Option<&TypedParts>) -> String {
+    restored_prompt(content, typed).text
+}
+
+/// What goes back in the composer for a message a person sent.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct RestoredPrompt {
+    pub text: String,
+    /// The person typed none of the message, such as an MCP prompt they
+    /// ran: it comes back whole, and sent again, nothing in it invokes a
+    /// skill.
+    pub untyped: bool,
+}
+
+/// [`prompt_to_restore`], saying when the person typed none of it: then the
+/// whole message comes back, as it did before Risso recorded what was typed,
+/// not an empty composer.
+pub fn restored_prompt(content: &str, typed: Option<&TypedParts>) -> RestoredPrompt {
+    match typed.and_then(|typed| typed.parts(content)) {
+        Some(parts) if parts.is_empty() => RestoredPrompt {
+            text: content.to_owned(),
+            untyped: !content.is_empty(),
+        },
+        Some(parts) => RestoredPrompt {
+            text: parts.join("\n"),
+            untyped: false,
+        },
+        None => RestoredPrompt {
+            text: content.to_owned(),
+            untyped: false,
+        },
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Message {
     System {
@@ -271,6 +418,9 @@ pub enum Message {
         content: String,
         images: Vec<ImageInput>,
         pinned: bool,
+        origin: UserOrigin,
+        /// What of `content` a person typed, when not all of it.
+        typed: Option<TypedParts>,
     },
     Assistant {
         content: Option<String>,
@@ -352,6 +502,8 @@ impl Message {
             content,
             images: Vec::new(),
             pinned: false,
+            origin: UserOrigin::Unrecorded,
+            typed: None,
         }
     }
 
@@ -360,6 +512,8 @@ impl Message {
             content,
             images,
             pinned: false,
+            origin: UserOrigin::Unrecorded,
+            typed: None,
         }
     }
 
@@ -368,6 +522,8 @@ impl Message {
             content,
             images: Vec::new(),
             pinned: true,
+            origin: UserOrigin::Unrecorded,
+            typed: None,
         }
     }
 
@@ -376,7 +532,60 @@ impl Message {
             content,
             images,
             pinned: true,
+            origin: UserOrigin::Unrecorded,
+            typed: None,
         }
+    }
+
+    /// Whether this is a message a person sent that Esc can take back: one
+    /// recorded as their prompt, or as given while a turn ran, and not
+    /// pinned. One saved before Risso recorded who gave it is told by its
+    /// text: it is not an image's description, and not one
+    /// `written_by_risso` says Risso wrote, such as the prompt of a turn
+    /// Risso started.
+    pub fn sent_by_person(&self, written_by_risso: impl Fn(&str) -> bool) -> bool {
+        let Self::User {
+            content,
+            images,
+            pinned,
+            origin,
+            ..
+        } = self
+        else {
+            return false;
+        };
+        match origin {
+            _ if *pinned => false,
+            UserOrigin::Prompt | UserOrigin::Steer => true,
+            UserOrigin::Risso => false,
+            UserOrigin::Unrecorded => {
+                (!images.is_empty() || !is_internal_image_analysis(content))
+                    && !written_by_risso(content)
+            }
+        }
+    }
+
+    /// This message with `origin` recorded, when it is a user message.
+    pub fn with_user_origin(mut self, origin: UserOrigin) -> Self {
+        if let Self::User {
+            origin: recorded, ..
+        } = &mut self
+        {
+            *recorded = origin;
+        }
+        self
+    }
+
+    /// This message with what of it a person typed recorded, when it is a
+    /// user message. `None` records that all of it was typed.
+    pub fn with_typed_parts(mut self, typed: Option<TypedParts>) -> Self {
+        if let Self::User {
+            typed: recorded, ..
+        } = &mut self
+        {
+            *recorded = typed;
+        }
+        self
     }
 
     pub fn is_pinned(&self) -> bool {
@@ -769,6 +978,13 @@ pub struct Conversation {
     retained_tool_images: Option<RetainedToolImages>,
     provider_request_capture: ProviderRequestCapture,
     pub nested_instructions: NestedInstructionState,
+    /// Where the external content read in this turn came from, each source
+    /// once, the latest last. Not persisted; a new turn starts with only
+    /// `external_reads_for_next_turn`.
+    external_reads: Vec<crate::external_content::ExternalSource>,
+    /// Where the notices delivered while no turn ran, or as a turn starts,
+    /// read external content from. The next turn reads them.
+    external_reads_for_next_turn: Vec<crate::external_content::ExternalSource>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -801,6 +1017,8 @@ impl Clone for Conversation {
                 prepared_source: None,
             },
             nested_instructions: self.nested_instructions.clone(),
+            external_reads: self.external_reads.clone(),
+            external_reads_for_next_turn: self.external_reads_for_next_turn.clone(),
         }
     }
 }
@@ -921,6 +1139,9 @@ impl Conversation {
         replacement.retained_tool_images = self.retained_tool_images.take();
         replacement.nested_instructions = std::mem::take(&mut self.nested_instructions);
         replacement.repeat_tool_streak = self.repeat_tool_streak.take();
+        replacement.external_reads = std::mem::take(&mut self.external_reads);
+        replacement.external_reads_for_next_turn =
+            std::mem::take(&mut self.external_reads_for_next_turn);
         *self = replacement;
         self.refresh_retained_tool_images();
     }
@@ -1140,7 +1361,86 @@ impl Conversation {
         });
     }
 
+    /// Where the external content read in this turn came from, each source
+    /// once, the latest last.
+    pub fn external_reads(&self) -> &[crate::external_content::ExternalSource] {
+        &self.external_reads
+    }
+
+    /// The read an agent names when what it wrote is passed on: one it made
+    /// itself before one passed on to it (`… via …`), else the latest.
+    pub fn external_read_to_pass_on(&self) -> Option<&crate::external_content::ExternalSource> {
+        self.external_reads
+            .iter()
+            .rev()
+            .find(|read| !read.label().contains(" via "))
+            .or(self.external_reads.last())
+    }
+
+    /// A new turn has read nothing from outside the workspace yet, except
+    /// the notices delivered for it before it started.
+    pub fn start_turn_external_reads(&mut self) {
+        self.external_reads = std::mem::take(&mut self.external_reads_for_next_turn);
+    }
+
+    /// A turn that goes on has also read the notices delivered before it
+    /// went on.
+    pub fn continue_turn_external_reads(&mut self) {
+        let next_turn = std::mem::take(&mut self.external_reads_for_next_turn);
+        self.note_external_reads(&next_turn);
+    }
+
+    /// This turn read content from `source`, outside a tool result of its
+    /// own: a child agent's report delivered as a notice, say.
+    pub fn note_external_read(&mut self, source: &crate::external_content::ExternalSource) {
+        self.external_reads.retain(|read| read != source);
+        self.external_reads.push(source.clone());
+    }
+
+    /// Also counts what `source` read from outside the workspace, this turn
+    /// and for the next: for a conversation that replaces `source` with a
+    /// summary of some of it, which may hold that text.
+    pub fn keep_external_reads_from(&mut self, source: &Self) {
+        note_reads(&mut self.external_reads, &source.external_reads);
+        note_reads(
+            &mut self.external_reads_for_next_turn,
+            &source.external_reads_for_next_turn,
+        );
+    }
+
+    /// This turn read content from each of `sources`, in order, as
+    /// [`Self::note_external_read`] notes one, in one pass.
+    pub fn note_external_reads<'a>(
+        &mut self,
+        sources: impl IntoIterator<Item = &'a crate::external_content::ExternalSource>,
+    ) {
+        note_reads(&mut self.external_reads, sources);
+    }
+
+    /// The next turn reads each of `sources`, in order, as
+    /// [`Self::note_external_read_for_next_turn`] notes one, in one pass.
+    pub fn note_external_reads_for_next_turn<'a>(
+        &mut self,
+        sources: impl IntoIterator<Item = &'a crate::external_content::ExternalSource>,
+    ) {
+        note_reads(&mut self.external_reads_for_next_turn, sources);
+    }
+
+    /// A notice from `source` was delivered while no turn ran, or as a turn
+    /// starts: the next turn reads it.
+    pub fn note_external_read_for_next_turn(
+        &mut self,
+        source: &crate::external_content::ExternalSource,
+    ) {
+        self.external_reads_for_next_turn
+            .retain(|read| read != source);
+        self.external_reads_for_next_turn.push(source.clone());
+    }
+
     pub fn add_tool_result_with_terminal(&mut self, result: &ToolResult, content: String) {
+        if let Some(source) = &result.external {
+            self.note_external_read(source);
+        }
         let added_images = !result.images.is_empty();
         self.messages.push(Message::Tool {
             tool_call_id: result.id.clone(),
@@ -1166,19 +1466,57 @@ impl Conversation {
         })
     }
 
+    /// Takes back the last message a person sent, with everything after
+    /// it, and returns what goes back in the composer for it: see
+    /// [`prompt_to_restore`]. A message saved before Risso recorded who gave
+    /// it is a person's when it is not pinned and not an image's
+    /// description: see [`Self::backtrack_persons_last_message`] to tell
+    /// one Risso wrote by its text too.
     pub fn backtrack_last_user(&mut self) -> Option<String> {
-        let index = self.messages.iter().rposition(|message| {
-            matches!(message,
-                Message::User { content, images, pinned: false }
-                    if !images.is_empty() || !is_internal_image_analysis(content))
-        })?;
+        self.backtrack_persons_last_message(|_| false)
+    }
+
+    /// [`Self::backtrack_last_user`], where a message saved before Risso
+    /// recorded who gave it is not a person's either when
+    /// `written_by_risso` says Risso wrote its text: see
+    /// [`Message::sent_by_person`].
+    pub fn backtrack_persons_last_message(
+        &mut self,
+        written_by_risso: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        self.take_back_persons_last_message(written_by_risso)
+            .map(|prompt| prompt.text)
+    }
+
+    /// [`Self::backtrack_persons_last_message`], saying when the person
+    /// typed none of the message: see [`restored_prompt`].
+    pub fn take_back_persons_last_message(
+        &mut self,
+        written_by_risso: impl Fn(&str) -> bool,
+    ) -> Option<RestoredPrompt> {
+        let index = self
+            .messages
+            .iter()
+            .rposition(|message| message.sent_by_person(&written_by_risso))?;
         let prompt = match &self.messages[index] {
-            Message::User { content, .. } => content.clone(),
+            Message::User { content, typed, .. } => restored_prompt(content, typed.as_ref()),
             _ => unreachable!("rposition only matches user messages"),
         };
         self.messages.truncate(index);
         self.refresh_retained_tool_images();
         Some(prompt)
+    }
+
+    /// Cuts the conversation before the message at `index`, as a rewind
+    /// does, and returns the messages cut. What the conversation read from
+    /// outside the workspace is forgotten with them: the caller counts again
+    /// what the kept messages read.
+    pub fn cut_before(&mut self, index: usize) -> Vec<Message> {
+        let cut = self.messages.split_off(index.min(self.messages.len()));
+        self.external_reads.clear();
+        self.external_reads_for_next_turn.clear();
+        self.refresh_retained_tool_images();
+        cut
     }
 
     /// Truncates the conversation immediately before the `ordinal`-th
@@ -1193,7 +1531,7 @@ impl Conversation {
         let mut index = None;
         for (position, message) in self.messages.iter().enumerate() {
             if matches!(message,
-                Message::User { content, images, pinned }
+                Message::User { content, images, pinned, .. }
                     if is_rewindable_user_prompt(content, images, *pinned))
             {
                 if seen == ordinal {
@@ -1205,7 +1543,7 @@ impl Conversation {
         }
         let index = index?;
         let prompt = match &self.messages[index] {
-            Message::User { content, .. } => content.clone(),
+            Message::User { content, typed, .. } => prompt_to_restore(content, typed.as_ref()),
             _ => unreachable!("only rewindable user messages are considered"),
         };
         self.messages.truncate(index);
@@ -1669,6 +2007,83 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_remembers_the_external_content_it_read_until_the_next_turn() {
+        use crate::external_content::ExternalSource;
+        let request = |id: &str, name: ToolName| ToolRequest {
+            id: id.to_string(),
+            name,
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some("{}".to_string()),
+        };
+        let page = ExternalSource::new("web_fetch", Some("https://example.com/a"));
+        let search = ExternalSource::new("web_search", None);
+        let mut conversation = Conversation::new();
+        let read = ToolResult::completed(&request("read", ToolName::ReadFile), "x".into(), false);
+        conversation.add_tool_result_with_terminal(&read, "x".into());
+        assert!(conversation.external_reads().is_empty());
+
+        for (id, source) in [("a", &page), ("b", &search), ("c", &page)] {
+            let result =
+                ToolResult::completed(&request(id, ToolName::WebFetch), "page".into(), false)
+                    .with_external(source.clone());
+            conversation.add_tool_result_with_terminal(&result, "page".into());
+        }
+        // Each source once, the latest last.
+        assert_eq!(
+            conversation.external_reads(),
+            [search.clone(), page.clone()]
+        );
+        assert_eq!(
+            conversation.clone().external_reads(),
+            [search.clone(), page.clone()]
+        );
+        let mut replaced = Conversation::new();
+        replaced.adopt(Conversation::new());
+        assert!(replaced.external_reads().is_empty());
+        let mut compacted = conversation.clone();
+        compacted.adopt(Conversation::new());
+        assert_eq!(compacted.external_reads(), [search, page]);
+
+        conversation.start_turn_external_reads();
+        assert!(conversation.external_reads().is_empty());
+    }
+
+    #[test]
+    fn a_notice_read_outside_a_turn_counts_for_the_next_turn() {
+        use crate::external_content::ExternalSource;
+        let child = ExternalSource::new("subagent", Some("via web_fetch https://example.com/a"));
+        let report = ExternalSource::new("schedule", Some("via web_search"));
+        let mut conversation = Conversation::new();
+        conversation.note_external_read(&child);
+        conversation.note_external_read_for_next_turn(&report);
+        // The turn that read the child's report has not read this one.
+        assert_eq!(conversation.external_reads(), std::slice::from_ref(&child));
+        let mut compacted = conversation.clone();
+        compacted.adopt(Conversation::new());
+
+        // A new turn has read it and nothing else; the one after, nothing.
+        for conversation in [&mut conversation, &mut compacted] {
+            conversation.start_turn_external_reads();
+            assert_eq!(conversation.external_reads(), std::slice::from_ref(&report));
+            conversation.start_turn_external_reads();
+            assert!(conversation.external_reads().is_empty());
+        }
+
+        // A turn that goes on adds it to what it read.
+        conversation.note_external_read(&report);
+        conversation.note_external_read(&child);
+        conversation.note_external_read_for_next_turn(&report);
+        conversation.continue_turn_external_reads();
+        assert_eq!(
+            conversation.external_reads(),
+            [child.clone(), report.clone()]
+        );
+        conversation.continue_turn_external_reads();
+        assert_eq!(conversation.external_reads(), [child, report]);
+    }
+
+    #[test]
     fn mcp_tool_load_receipt_is_pinned_for_compaction_and_resume() {
         let request = ToolRequest {
             id: "load_1".to_string(),
@@ -1963,6 +2378,105 @@ mod tests {
             conv.last_user_message(),
             Some("[Image analysis:ordinary human question")
         );
+    }
+
+    /// Taking a prompt back gives the composer what the person typed of it;
+    /// one they typed none of, and one without a record that fits, come back
+    /// whole, as saved.
+    #[test]
+    fn a_prompt_taken_back_gives_back_what_was_typed() {
+        let typed = "check @memo and $deploy:staging";
+        let sent = format!("{typed}\n\n<file path=\"memo\">\nMemo.\n</file>");
+        let record = TypedParts::one(0..typed.len());
+        for (record, restored, untyped) in [
+            (Some(record.clone()), typed.to_owned(), false),
+            // Typed none of it, such as an MCP prompt: it is their message,
+            // so all of it comes back, marked as not typed.
+            (Some(TypedParts::none()), sent.clone(), true),
+            (None, sent.clone(), false),
+            // Ranges past the end, or not on a character boundary, do not
+            // fit: the prompt comes back whole.
+            (
+                Some(TypedParts::one(0..sent.len() + 1)),
+                sent.clone(),
+                false,
+            ),
+        ] {
+            let mut conv = Conversation::new();
+            conv.messages
+                .push(Message::user(sent.clone()).with_typed_parts(record.clone()));
+            assert_eq!(
+                conv.take_back_persons_last_message(|_| false),
+                Some(RestoredPrompt {
+                    text: restored.clone(),
+                    untyped,
+                }),
+                "{record:?}"
+            );
+            let mut conv = Conversation::new();
+            conv.messages
+                .push(Message::pinned_user(sent.clone()).with_typed_parts(record.clone()));
+            assert_eq!(
+                conv.truncate_before_user_ordinal(0),
+                Some(restored),
+                "{record:?}"
+            );
+        }
+        assert_eq!(prompt_to_restore("é", Some(&TypedParts::one(0..1))), "é");
+        // Parts apart are joined by a line break.
+        assert_eq!(
+            prompt_to_restore(
+                "look at\n<doc>\nand this",
+                Some(&TypedParts::new([0..7, 14..22]))
+            ),
+            "look at\nand this"
+        );
+    }
+
+    /// Reads noted at once are left as noting each in turn leaves them:
+    /// each once, where it was last noted, after the reads before.
+    #[test]
+    fn reads_noted_at_once_are_left_as_noted_one_by_one() {
+        use crate::external_content::ExternalSource;
+        let [a, b, c] = ["a", "b", "c"].map(|label| ExternalSource::new(label, None));
+        let noted = [a.clone(), b.clone(), a.clone()];
+        let mut one_by_one = Conversation::new();
+        let mut at_once = Conversation::new();
+        for conversation in [&mut one_by_one, &mut at_once] {
+            conversation.note_external_read(&b);
+            conversation.note_external_read(&c);
+            conversation.note_external_read_for_next_turn(&b);
+            conversation.note_external_read_for_next_turn(&c);
+        }
+        for source in &noted {
+            one_by_one.note_external_read(source);
+            one_by_one.note_external_read_for_next_turn(source);
+        }
+        at_once.note_external_reads(&noted);
+        at_once.note_external_reads_for_next_turn(&noted);
+        assert_eq!(at_once.external_reads(), [c.clone(), b.clone(), a.clone()]);
+        assert_eq!(at_once.external_reads(), one_by_one.external_reads());
+        one_by_one.start_turn_external_reads();
+        at_once.start_turn_external_reads();
+        assert_eq!(at_once.external_reads(), [c, b, a]);
+        assert_eq!(at_once.external_reads(), one_by_one.external_reads());
+    }
+
+    #[test]
+    fn typed_parts_join_what_touches_and_drop_what_is_empty() {
+        let parts = TypedParts::new([0..0, 0..3, 3..5, 7..7, 8..9]);
+        assert_eq!(parts.ranges().collect::<Vec<_>>(), [0..5, 8..9]);
+        assert_eq!(serde_json::to_string(&parts).unwrap(), "[[0,5],[8,9]]");
+        assert_eq!(
+            serde_json::from_str::<TypedParts>("[[0,5],[8,9]]").unwrap(),
+            parts
+        );
+        assert_eq!(
+            parts.shifted(2).ranges().collect::<Vec<_>>(),
+            [2..7, 10..11]
+        );
+        assert_eq!(parts.parts("abcdefghij"), Some(vec!["abcde", "i"]));
+        assert_eq!(TypedParts(vec![(4, 5), (0, 2)]).parts("abcdef"), None);
     }
 
     #[test]

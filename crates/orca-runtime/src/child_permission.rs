@@ -594,6 +594,7 @@ mod tests {
                 compatibility: ContinuationCompatibility {
                     subagent_type: "general".to_string(),
                     frozen_agent: None,
+                    reasoning_effort: None,
                     model: Some("test-model".to_string()),
                     isolation: SubagentIsolation::None,
                     effective_cwd: std::env::temp_dir().display().to_string(),

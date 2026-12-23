@@ -386,7 +386,7 @@ pub(crate) fn bootstrap_agent_conversation(
     }
     crate::skill_context::refresh_catalog(&mut conversation, cwd);
     conversation.add_user(prompt.to_string());
-    crate::skill_context::append_mentions(&mut conversation, None, cwd, prompt)
+    crate::skill_context::append_mentions(&mut conversation, None, cwd, prompt, None)
         .expect("appending skill context without a writer cannot fail");
     conversation
 }
@@ -1111,8 +1111,22 @@ impl InteractiveSession {
         self.complete_with_error_durable(status, error)
     }
 
-    pub fn backtrack_last_user(&mut self) -> Option<String> {
-        self.conversation.backtrack_last_user()
+    /// Takes back the last message the person sent, with everything after
+    /// it, and returns what they typed of it, for the composer. A recorded
+    /// conversation saves it: see [`crate::rewind::take_back_last_message`].
+    pub fn backtrack_last_user(&mut self, config: &RunConfig) -> io::Result<Option<String>> {
+        Ok(self
+            .take_back_last_message(config)?
+            .map(|prompt| prompt.text))
+    }
+
+    /// [`Self::backtrack_last_user`], saying when the person typed none of
+    /// the message: then it comes back whole, marked untyped.
+    pub fn take_back_last_message(
+        &mut self,
+        config: &RunConfig,
+    ) -> io::Result<Option<orca_core::conversation::RestoredPrompt>> {
+        crate::rewind::take_back_last_message(self, config)
     }
 
     pub fn set_model(&mut self, model: Option<&str>) {
@@ -1129,18 +1143,23 @@ impl InteractiveSession {
         if parts.recorded && parts.writer.is_none() {
             return Ok(());
         }
+        // Between turns: the next turn reads what is delivered now.
         feed.deliver_reports(
             store,
             parts.conversation,
             parts.writer,
             || surface_seq,
             |_| Ok(()),
+            crate::schedules::delivery::NoticeReader::NextTurn,
         )
     }
 
     pub fn add_pinned_context(&mut self, content: String) {
         self.conversation.add_user_pinned(content);
-        if let Some(message) = self.conversation.messages.last().cloned() {
+        // Risso wrote it: a reload must not take it for a person's prompt.
+        if let Some(message) = self.conversation.messages.pop() {
+            let message = message.with_user_origin(orca_core::conversation::UserOrigin::Risso);
+            self.conversation.messages.push(message.clone());
             self.append_message(&message);
         }
     }
@@ -1215,8 +1234,8 @@ impl InteractiveSession {
         let compaction = orca_provider::context::compact_with_summary_settled(
             config.provider,
             &candidate,
-            &orca_provider::context::ContextConfig::for_model_with_runtime(
-                provider_config.model.as_deref(),
+            &orca_provider::context::ContextConfig::for_selection(
+                &config.model,
                 &config.model_runtime,
                 config.reasoning_effort,
             ),
@@ -1286,31 +1305,27 @@ fn start_writer_with_messages(
 ) -> Option<SessionWriter> {
     match store.start_writer_from_meta(meta) {
         Ok(mut writer) => {
-            for message in &conversation.messages {
-                if let Err(error) = writer.append_legacy_message(message) {
-                    eprintln!("risso: warning: history write failed: {error}");
-                    return None;
-                }
-            }
-            for version in conversation.nested_instructions.versions.values() {
-                if let Err(error) = writer.append_nested_instruction(version) {
-                    eprintln!("risso: warning: history write failed: {error}");
-                    return None;
-                }
-            }
+            // The summary stands for what came before the messages, so it is
+            // saved before them: a cut among them keeps it.
             if !conversation.summary.is_empty() {
                 let inherited_marker = conversation
                     .summary
                     .latest_rolling()
                     .map(|text| text.to_string())
                     .unwrap_or_default();
-                let count = conversation.messages.len();
-                if let Err(error) = writer.append_summary_state(
-                    count,
-                    count,
-                    inherited_marker,
-                    &conversation.summary,
-                ) {
+                if let Err(error) =
+                    writer.append_summary_state(0, 0, inherited_marker, &conversation.summary)
+                {
+                    eprintln!("risso: warning: history write failed: {error}");
+                    return None;
+                }
+            }
+            if let Err(error) = writer.append_copied_messages(&conversation.messages) {
+                eprintln!("risso: warning: history write failed: {error}");
+                return None;
+            }
+            for version in conversation.nested_instructions.versions.values() {
+                if let Err(error) = writer.append_nested_instruction(version) {
                     eprintln!("risso: warning: history write failed: {error}");
                     return None;
                 }
@@ -2177,6 +2192,7 @@ mod tests {
                     system_prompt: "Report source findings.".to_string(),
                     allowed_tools: vec!["computer".to_string(), "read_file".to_string()],
                     model: None,
+                    reasoning_effort: None,
                 },
             );
             let session = InteractiveSession::new_with_preloaded_and_mcp_registry(
@@ -2547,6 +2563,7 @@ mod tests {
                     system_prompt: "Report source findings.".into(),
                     allowed_tools: vec!["read_file".into()],
                     model: None,
+                    reasoning_effort: None,
                 },
             );
             assert!(
@@ -3044,7 +3061,7 @@ mod tests {
             session.append_message(&last);
 
             assert_eq!(
-                session.backtrack_last_user(),
+                session.backtrack_last_user(&cfg).expect("backtrack"),
                 Some("first prompt".to_string())
             );
             assert_eq!(session.conversation().messages.len(), 1);
@@ -3063,6 +3080,8 @@ mod tests {
                     content: "previous".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 })
                 .expect("message");
             writer.complete("success").expect("complete");
@@ -3159,6 +3178,8 @@ mod tests {
                     content: "previous".to_string(),
                     images: Vec::new(),
                     pinned: false,
+                    origin: Default::default(),
+                    typed: None,
                 })
                 .expect("message");
             writer.complete("success").expect("complete");

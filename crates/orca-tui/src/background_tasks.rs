@@ -8,12 +8,29 @@ use crate::protocol::TuiEvent;
 use crate::surface_actions::TuiSurfaceActions;
 
 pub(crate) enum HostedTaskAction {
-    Stop { task_id: String },
-    Foreground { task_id: String },
-    Resume { task_id: String },
-    Retry { task_id: String },
-    FollowUp { task_id: String, prompt: String },
-    ResolveBackgroundApproval { id: String, approved: bool },
+    Stop {
+        task_id: String,
+    },
+    Foreground {
+        task_id: String,
+    },
+    Resume {
+        task_id: String,
+    },
+    Retry {
+        task_id: String,
+    },
+    FollowUp {
+        task_id: String,
+        prompt: String,
+    },
+    ResolveBackgroundApproval {
+        id: String,
+        approved: bool,
+        confirmed_mcp_definition_digest: Option<String>,
+        kept_rule: Option<crate::protocol::KeptApprovalRule>,
+        by_the_mode: bool,
+    },
 }
 
 pub(crate) fn handle_hosted_task_action(
@@ -45,11 +62,20 @@ pub(crate) fn handle_hosted_task_action(
                 event_tx,
             );
         }
-        HostedTaskAction::ResolveBackgroundApproval { id, approved } => {
+        HostedTaskAction::ResolveBackgroundApproval {
+            id,
+            approved,
+            confirmed_mcp_definition_digest,
+            kept_rule,
+            by_the_mode,
+        } => {
             let resolved = submit_background_approval_response_for_tui(
                 actions.as_ref(),
                 &id,
                 approved,
+                confirmed_mcp_definition_digest.as_deref(),
+                kept_rule,
+                by_the_mode,
                 control,
                 event_tx,
             );
@@ -138,10 +164,14 @@ fn foreground_task_for_tui(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn submit_background_approval_response_for_tui(
     actions: Option<&TuiSurfaceActions>,
     approval_id: &str,
     approved: bool,
+    confirmed_mcp_definition_digest: Option<&str>,
+    kept_rule: Option<crate::protocol::KeptApprovalRule>,
+    by_the_mode: bool,
     control: &TuiSurfaceTaskControl,
     event_tx: &mpsc::Sender<TuiEvent>,
 ) -> bool {
@@ -157,23 +187,83 @@ fn submit_background_approval_response_for_tui(
         .filter(|view| view.has_focus())
         .map(|view| view.main_sender());
     let projection_tx = main_sender.as_ref().unwrap_or(event_tx);
-    match actions.resolve_background_approval(approval_id, approved, control, projection_tx) {
-        Ok((task_id, projection)) => {
+    match actions.resolve_background_approval(
+        approval_id,
+        approved,
+        confirmed_mcp_definition_digest,
+        control,
+        projection_tx,
+    ) {
+        Ok((crate::surface_client::BackgroundApprovalAnswer::NotUsed(why), projection)) => {
+            let _ = projection_tx.send(TuiEvent::SurfaceProjectionSynced(Box::new(projection)));
+            let _ = event_tx.send(TuiEvent::Notice(answer_not_used_notice(
+                why,
+                kept_rule,
+                by_the_mode,
+            )));
+            false
+        }
+        Ok((crate::surface_client::BackgroundApprovalAnswer::Answered(task_id), projection)) => {
             let label = task_notice_label(&projection.workflow_tasks, &task_id);
             let _ = projection_tx.send(TuiEvent::SurfaceProjectionSynced(Box::new(projection)));
-            let notice = if approved {
-                format!("Approved; {label} continues in the background.")
-            } else {
-                format!("Denied; {label} stops.")
-            };
-            let _ = event_tx.send(TuiEvent::Notice(notice));
+            // Only a person's deny is said. An allowed call's turn has come
+            // back to the conversation and run there by now, and its rows
+            // show what happens; the line that the mode lets a call go on
+            // said it all.
+            if !approved && !by_the_mode {
+                let _ = event_tx.send(TuiEvent::Notice(format!("Denied; {label} stops.")));
+            }
             true
         }
         Err(error) => {
             let _ = event_tx.send(TuiEvent::Error(error));
+            // The conversation says the call goes on: it waits for the
+            // person instead.
+            if by_the_mode {
+                let _ = event_tx.send(TuiEvent::BackgroundReleaseFailed {
+                    call_id: approval_id.to_string(),
+                });
+            }
             false
         }
     }
+}
+
+/// What the person is told when their answer to a parked call was not
+/// used, for `why`, and of the "always allow" rule they chose with it,
+/// `kept_rule`, which stands all the same. A call the mode let go on had no
+/// answer of theirs: only what became of it is said.
+fn answer_not_used_notice(
+    why: crate::surface_client::CallNoLongerWaits,
+    kept_rule: Option<crate::protocol::KeptApprovalRule>,
+    by_the_mode: bool,
+) -> String {
+    use crate::protocol::KeptApprovalRule;
+    use crate::surface_client::CallNoLongerWaits;
+    let what = match why {
+        CallNoLongerWaits::AnsweredBefore {
+            allowed: Some(true),
+        } => "This call was already allowed",
+        CallNoLongerWaits::AnsweredBefore {
+            allowed: Some(false),
+        } => "This call was already denied",
+        CallNoLongerWaits::AnsweredBefore { allowed: None } => "This call was already answered",
+        CallNoLongerWaits::Cancelled => "This call's request was cancelled",
+        CallNoLongerWaits::Expired => "This call's request expired",
+    };
+    if by_the_mode {
+        return format!("{what}.");
+    }
+    let rule = match kept_rule {
+        Some(KeptApprovalRule::ForTheSession) => {
+            " The \"always allow\" rule you chose still stands for this session."
+        }
+        Some(KeptApprovalRule::InTheConfig) => {
+            " The \"always allow\" rule you chose was still saved to your config."
+        }
+        None => "",
+    };
+    format!("{what}; your answer was not used.{rule}")
 }
 
 pub(crate) fn notify_recovered_background_approvals_for_tui(
@@ -274,6 +364,58 @@ mod tests {
         assert!(task_notice_label(&long, "task-long").chars().count() <= 50);
     }
 
+    /// Each reason an answer to a parked call was not used is told as it
+    /// is, and so is the "always allow" rule chosen with the answer, kept
+    /// all the same.
+    #[test]
+    fn an_answer_not_used_says_why_and_what_became_of_its_rule() {
+        use crate::protocol::KeptApprovalRule;
+        use crate::surface_client::CallNoLongerWaits;
+        assert_eq!(
+            answer_not_used_notice(CallNoLongerWaits::Cancelled, None, false),
+            "This call's request was cancelled; your answer was not used."
+        );
+        assert_eq!(
+            answer_not_used_notice(
+                CallNoLongerWaits::Expired,
+                Some(KeptApprovalRule::InTheConfig),
+                false
+            ),
+            "This call's request expired; your answer was not used. \
+             The \"always allow\" rule you chose was still saved to your config."
+        );
+        assert_eq!(
+            answer_not_used_notice(
+                CallNoLongerWaits::AnsweredBefore {
+                    allowed: Some(true)
+                },
+                Some(KeptApprovalRule::ForTheSession),
+                false
+            ),
+            "This call was already allowed; your answer was not used. \
+             The \"always allow\" rule you chose still stands for this session."
+        );
+        assert_eq!(
+            answer_not_used_notice(
+                CallNoLongerWaits::AnsweredBefore { allowed: None },
+                None,
+                false
+            ),
+            "This call was already answered; your answer was not used."
+        );
+        // The mode let the call go on: the person gave no answer.
+        assert_eq!(
+            answer_not_used_notice(
+                CallNoLongerWaits::AnsweredBefore {
+                    allowed: Some(false)
+                },
+                None,
+                true
+            ),
+            "This call was already denied."
+        );
+    }
+
     #[test]
     fn missing_thread_background_approval_releases_prearmed_activation() {
         let control = TuiSurfaceTaskControl::isolated_for_test();
@@ -288,6 +430,9 @@ mod tests {
             HostedTaskAction::ResolveBackgroundApproval {
                 id: "approval-missing".to_string(),
                 approved: false,
+                confirmed_mcp_definition_digest: None,
+                kept_rule: None,
+                by_the_mode: false,
             },
             None,
             &control,

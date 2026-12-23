@@ -47,10 +47,12 @@ impl<'a> RuntimeTurnKernel<'a> {
         &mut self,
         id: Option<String>,
         patch: Option<[u8; 32]>,
+        kind: Option<crate::surface::SurfaceToolAction>,
     ) {
         let overlay = self.sampling_state.permission_overlay_mut();
         overlay.set_preapproved_tool_call_id(id);
         overlay.preapproved_patch_fingerprint = patch;
+        overlay.preapproved_kind = kind;
     }
 
     #[cfg(test)]

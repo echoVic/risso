@@ -51,7 +51,9 @@ fn preview(
     if original_tokens.len() <= MAX_INLINE_TOKENS {
         return None;
     }
-    let redacted = orca_core::history_redaction::redact_sensitive_text(text);
+    // Raw tool text: Risso has not marked it yet, so any block in it is
+    // the tool's own text.
+    let redacted = orca_core::history_redaction::redact_unmarked_text(text);
     let tokens = if redacted == text {
         original_tokens
     } else {
@@ -132,6 +134,33 @@ mod tests {
         assert!(saved.ends_with("token=\"<redacted>\""));
         assert!(spill.preview(&preview).ends_with("token=\"<redacted>\""));
         assert!(!preview.contains("fixture-value"));
+    }
+
+    #[test]
+    fn raw_tool_text_with_forged_nested_blocks_spills_on_a_small_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut output = String::new();
+        for level in 0..20_000 {
+            output.push_str(&format!(
+                "<external-data id=\"{level:016x}\" source=\"web_fetch\">\n"
+            ));
+        }
+        output.push_str("token=abc123secret");
+        for level in (0..20_000).rev() {
+            output.push_str(&format!("\n</external-data id=\"{level:016x}\">"));
+        }
+        let path = dir.path().to_owned();
+        let saved = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || {
+                let (_, spill) = preview(Some(&path), "call-demo", &output).unwrap();
+                std::fs::read_to_string(spill.unwrap().path()).unwrap()
+            })
+            .unwrap()
+            .join()
+            .expect("the preview finished");
+        assert!(saved.contains("token=<redacted>"));
+        assert!(!saved.contains("abc123secret"));
     }
 
     #[test]

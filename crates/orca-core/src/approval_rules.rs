@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::approval_types::Decision;
 use crate::mcp_types::{canonical_mcp_name, mcp_tool_server};
+use crate::tool_types::ToolName;
 
 /// Reserved Workflow target for inline code. `None` is matched as an empty
 /// string and would newly match an explicit empty permission pattern. This
@@ -91,10 +92,40 @@ impl CompiledPermissionRules {
         }
     }
 
+    /// Whether any of the rules denies.
+    pub fn has_deny_rule(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.decision == Decision::Deny)
+    }
+
     pub fn matching_decision(&self, tool: &str, target: Option<&str>) -> Option<Decision> {
         self.rules
             .iter()
             .filter(|rule| rule.matches(tool, target))
+            .map(|rule| rule.decision)
+            .max()
+    }
+
+    /// The strictest of the deny and prompt rules that match `name`, a name
+    /// Risso found for what a call to `tool` reaches, such as the path a
+    /// read resolves to. It is matched as the file system would find the
+    /// file: without regard to ASCII case on macOS and Windows, and on
+    /// Windows with a `\` as `/` and `\\?\C:\` as `C:\`. A name that is an
+    /// absolute path is matched only by a pattern written as one:
+    /// `**/vault/**` is about the folders in the workspace, not those the
+    /// workspace is in.
+    pub fn strictest_for_name(&self, tool: &str, name: &str) -> Option<Decision> {
+        self.rules
+            .iter()
+            .filter(|rule| {
+                rule.decision != Decision::Allow
+                    && rule.matches_tool(tool)
+                    && rule
+                        .pattern
+                        .as_ref()
+                        .is_none_or(|pattern| pattern.matches_name(name))
+            })
             .map(|rule| rule.decision)
             .max()
     }
@@ -179,11 +210,31 @@ impl CompiledPermissionRule {
     /// A rule's `tool`, in canonical form, matches a call's tool name either
     /// literally, or, for a server-level rule (`mcp__<server>` or
     /// `mcp__<server>__*`), when the call is for a tool on that server.
+    /// A deny or prompt rule also matches the other names of its tool
+    /// ([`one_tool_name`]); an allow rule keeps to the name it gives.
     fn matches_tool(&self, tool: &str) -> bool {
         if self.tool == tool {
             return true;
         }
+        if self.decision != Decision::Allow && one_tool_name(&self.tool) == one_tool_name(tool) {
+            return true;
+        }
         mcp_server_rule_name(&self.tool).is_some_and(|server| mcp_tool_server(tool) == Some(server))
+    }
+}
+
+/// The one name of the tool `tool` names: `glob` for `list_files`, which
+/// the tool registry registers as an alias of `glob`, and for any other
+/// spelling [`ToolName::plain`] reads as a built-in tool, that tool's name,
+/// such as `Workflow` for `workflow`. Any other name is returned as it is.
+fn one_tool_name(tool: &str) -> Cow<'_, str> {
+    if tool == "list_files" {
+        return Cow::Borrowed("glob");
+    }
+    match ToolName::plain(tool) {
+        ToolName::External(_) => Cow::Borrowed(tool),
+        name if name.as_str() == tool => Cow::Borrowed(tool),
+        name => Cow::Owned(name.as_str().to_owned()),
     }
 }
 
@@ -230,23 +281,59 @@ impl CompiledGlob {
         }
     }
 
+    /// As [`Self::matches`], for a name ([`CompiledPermissionRules::strictest_for_name`]).
+    fn matches_name(&self, name: &str) -> bool {
+        let folded = |text: &[u8]| {
+            let text = text
+                .iter()
+                .map(|byte| match byte {
+                    b'\\' if cfg!(windows) => b'/',
+                    byte if cfg!(any(windows, target_os = "macos")) => byte.to_ascii_lowercase(),
+                    byte => *byte,
+                })
+                .collect::<Vec<_>>();
+            // The prefix of a resolved Windows path names no folder.
+            if !cfg!(windows) {
+                text
+            } else if let Some(share) = text.strip_prefix(b"//?/unc/") {
+                [b"//", share].concat()
+            } else if let Some(path) = text.strip_prefix(b"//?/") {
+                path.to_vec()
+            } else {
+                text
+            }
+        };
+        let is_absolute = |path: &[u8]| {
+            path.first() == Some(&b'/')
+                || (cfg!(windows)
+                    && path.len() > 1
+                    && path[0].is_ascii_alphabetic()
+                    && path[1] == b':')
+        };
+        let (pattern, name) = (folded(&self.pattern), folded(name.as_bytes()));
+        (is_absolute(&pattern) || !is_absolute(&name)) && glob_matches(&pattern, &name, self.target)
+    }
+
     fn matches(&self, value: &str) -> bool {
         #[cfg(windows)]
         {
             // Windows command names and filesystem paths are case-insensitive.
             // Fold ASCII here because permission patterns are command-line
             // syntax, while preserving byte-level glob semantics elsewhere.
-            let pattern = self
-                .pattern
-                .iter()
-                .map(u8::to_ascii_lowercase)
-                .collect::<Vec<_>>();
-            let value = value
-                .as_bytes()
-                .iter()
-                .map(u8::to_ascii_lowercase)
-                .collect::<Vec<_>>();
-            return glob_matches(&pattern, &value, self.target);
+            // In a path `\` is between two folders, as `/` is.
+            let folded = |text: &[u8]| {
+                text.iter()
+                    .map(|byte| match byte {
+                        b'\\' if self.target == GlobTarget::Path => b'/',
+                        byte => byte.to_ascii_lowercase(),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            return glob_matches(
+                &folded(&self.pattern),
+                &folded(value.as_bytes()),
+                self.target,
+            );
         }
         #[cfg(not(windows))]
         {
@@ -337,6 +424,81 @@ fn glob_match(
 mod tests {
     use super::*;
     use crate::approval_types::Decision;
+
+    #[test]
+    fn a_deny_or_prompt_rule_holds_for_every_name_of_its_tool() {
+        // `list_files` is an alias of `glob`; `workflow`, `workflow_draft`
+        // and `workflow_draft_action` are other spellings of `Workflow`,
+        // `WorkflowDraft` and `WorkflowDraftAction`.
+        for (rule_tool, call_tool) in [
+            ("glob", "list_files"),
+            ("list_files", "glob"),
+            ("workflow", "Workflow"),
+            ("workflow_draft", "WorkflowDraft"),
+            ("workflow_draft_action", "WorkflowDraftAction"),
+        ] {
+            for decision in [Decision::Deny, Decision::Prompt] {
+                let rules = CompiledPermissionRules::from_rules(PermissionRules {
+                    rules: vec![PermissionRule::whole_tool(rule_tool, decision)],
+                });
+                assert_eq!(
+                    rules.matching_decision(call_tool, Some(".")),
+                    Some(decision),
+                    "{rule_tool} {decision:?} for {call_tool}"
+                );
+            }
+            // An allow rule keeps to the name it gives.
+            let rules = CompiledPermissionRules::from_rules(PermissionRules {
+                rules: vec![PermissionRule::whole_tool(rule_tool, Decision::Allow)],
+            });
+            assert_eq!(rules.matching_decision(call_tool, Some(".")), None);
+        }
+        let rules = CompiledPermissionRules::from_rules(PermissionRules {
+            rules: vec![PermissionRule::whole_tool("glob", Decision::Deny)],
+        });
+        assert_eq!(rules.matching_decision("grep", Some(".")), None);
+    }
+
+    #[test]
+    fn a_name_of_what_a_call_reaches_meets_deny_and_prompt_rules_only() {
+        let decision_for = |pattern: &str, decision, name: &str| {
+            CompiledPermissionRules::from_rules(PermissionRules {
+                rules: vec![PermissionRule::new("write_file", pattern, decision)],
+            })
+            .strictest_for_name("write_file", name)
+        };
+        for decision in [Decision::Deny, Decision::Prompt] {
+            assert_eq!(decision_for(".env*", decision, ".env"), Some(decision));
+            assert_eq!(
+                decision_for("/work/vault/**", decision, "/work/vault/key.txt"),
+                Some(decision)
+            );
+            // A relative pattern is not about the folders above the
+            // workspace, which only an absolute name holds.
+            assert_eq!(
+                decision_for("**/vault/**", decision, "/work/vault/project/main.rs"),
+                None
+            );
+            assert_eq!(
+                decision_for("**/vault/**", decision, "vault/key.txt"),
+                Some(decision)
+            );
+            // The file system finds `.env` by `.ENV` on macOS and Windows.
+            assert_eq!(
+                decision_for(".env*", decision, ".ENV"),
+                cfg!(any(windows, target_os = "macos")).then_some(decision)
+            );
+            assert_eq!(
+                decision_for(r"vault\**", decision, "vault/key.txt"),
+                cfg!(windows).then_some(decision)
+            );
+            assert_eq!(
+                decision_for(r"C:\work\vault\**", decision, "c:/work/vault/key.txt"),
+                cfg!(windows).then_some(decision)
+            );
+        }
+        assert_eq!(decision_for("**", Decision::Allow, "notes.txt"), None);
+    }
 
     #[test]
     fn compiled_permission_rule_matches_tool_and_glob_pattern() {
@@ -705,6 +867,62 @@ mod tests {
             compiled.matching_decision("bash", Some("Cargo test")),
             Some(Decision::Allow)
         );
+    }
+
+    /// A Windows path with the prefix a resolved one has, `\\?\`, names the
+    /// same file as one without it, in a rule and in what a call reaches.
+    #[cfg(windows)]
+    #[test]
+    fn windows_name_rules_do_not_mind_the_prefix_of_a_resolved_path() {
+        for (pattern, name) in [
+            (r"\\?\C:\work\secret.txt", "C:/work/secret.txt"),
+            (r"C:\work\**", r"\\?\c:\work\deep\secret.txt"),
+            (r"\\?\UNC\nas\share\**", "//nas/share/secret.txt"),
+        ] {
+            let rules = CompiledPermissionRules::from_rules(PermissionRules {
+                rules: vec![PermissionRule::new("read_file", pattern, Decision::Deny)],
+            });
+            assert_eq!(
+                rules.strictest_for_name("read_file", name),
+                Some(Decision::Deny),
+                "{pattern} for {name}"
+            );
+            // A relative rule still leaves an absolute name alone.
+            let rules = CompiledPermissionRules::from_rules(PermissionRules {
+                rules: vec![PermissionRule::new("read_file", "**", Decision::Deny)],
+            });
+            assert_eq!(rules.strictest_for_name("read_file", name), None, "{name}");
+        }
+    }
+
+    /// On Windows `\` is between two folders as `/` is, in a rule for a path
+    /// and in the path a call gives; `*` crosses neither. In a command line
+    /// it is a character like any other.
+    #[cfg(windows)]
+    #[test]
+    fn windows_path_rules_read_a_backslash_as_a_slash() {
+        let compiled = CompiledPermissionRules::from_rules(PermissionRules {
+            rules: vec![
+                PermissionRule::new("write_file", r"src\**", Decision::Allow),
+                PermissionRule::new("edit", "src/*", Decision::Allow),
+                PermissionRule::new("bash", r"type src\*", Decision::Allow),
+            ],
+        });
+
+        for (tool, target, decision) in [
+            ("write_file", "src/a.rs", Some(Decision::Allow)),
+            ("write_file", r"src\deep\a.rs", Some(Decision::Allow)),
+            ("edit", r"src\a.rs", Some(Decision::Allow)),
+            ("edit", r"src\deep\a.rs", None),
+            ("bash", r"type src\a.rs", Some(Decision::Allow)),
+            ("bash", "type src/a.rs", None),
+        ] {
+            assert_eq!(
+                compiled.matching_decision(tool, Some(target)),
+                decision,
+                "{tool} {target}"
+            );
+        }
     }
 
     #[test]

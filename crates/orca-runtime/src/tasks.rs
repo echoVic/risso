@@ -1014,6 +1014,9 @@ pub struct TaskRecord {
     pub usage: Option<UsageTotals>,
     /// Successful edit/write_file receipts, retained across task settlement.
     pub(crate) applied_file_writes: u64,
+    /// The last source outside the workspace this task's agent read, such as
+    /// `web_fetch https://example.com/page`, retained across settlement.
+    pub(crate) external_read: Option<String>,
     pub(crate) blocker: Option<orca_core::goal_runtime::BlockerSummary>,
     pub subagent_current_activity: Option<String>,
     pub subagent_activity_history: Vec<SubagentActivityEntry>,
@@ -1210,6 +1213,9 @@ pub struct PendingSubagentResult {
     pub error: Option<String>,
     pub output_truncated: bool,
     pub continuation_id: Option<String>,
+    /// Where the child, or a task below it, read content from outside the
+    /// workspace; its report is then marked as such.
+    pub external_source: Option<orca_core::external_content::ExternalSource>,
     /// Whether `result` is the runtime's own statement that a person stopped
     /// the child (`is_a_persons_stop`), so its notice does not call it the
     /// child's report.
@@ -1244,6 +1250,23 @@ impl PendingSubagentResult {
         }
     }
 
+    /// Names what the child's tree read from outside the workspace, if
+    /// anything, so the report is marked as such. A person's stop carries
+    /// only Risso's own statement, nothing the child wrote.
+    fn with_external_source(mut self, registry: &TaskRegistry) -> Self {
+        if self.stopped_by_person {
+            self.external_source = None;
+            return self;
+        }
+        self.external_source = registry.external_read_in_tree(&self.task_id).map(|read| {
+            orca_core::external_content::ExternalSource::new(
+                "subagent",
+                Some(&format!("via {read}")),
+            )
+        });
+        self
+    }
+
     /// The `<task-notification>` block injected into the parent conversation.
     pub fn model_notification(&self) -> String {
         let role = self.agent_type.as_deref().unwrap_or("subagent");
@@ -1265,6 +1288,12 @@ impl PendingSubagentResult {
             (body, "\n[the child truncated its own output]")
         } else {
             (body, "")
+        };
+        let body = match &self.external_source {
+            Some(source) if !self.stopped_by_person => {
+                orca_core::external_content::mark_repeatably(source, &body)
+            }
+            _ => body,
         };
         let continuation = self
             .continuation_id
@@ -1703,6 +1732,8 @@ struct PersistedTaskRecord {
     usage: Option<UsageTotals>,
     #[serde(default)]
     applied_file_writes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    external_read: Option<String>,
     #[serde(default)]
     blocker: Option<orca_core::goal_runtime::BlockerSummary>,
     #[serde(default)]
@@ -3797,6 +3828,7 @@ impl TaskRegistry {
             workflow_failure_count: 0,
             usage: None,
             applied_file_writes: 0,
+            external_read: None,
             blocker: None,
             subagent_current_activity: None,
             subagent_activity_history: Vec::new(),
@@ -3981,6 +4013,7 @@ impl TaskRegistry {
             workflow_failure_count: 0,
             usage: None,
             applied_file_writes: 0,
+            external_read: None,
             blocker: None,
             subagent_current_activity: None,
             subagent_activity_history: Vec::new(),
@@ -4126,6 +4159,7 @@ impl TaskRegistry {
             workflow_failure_count: 0,
             usage: None,
             applied_file_writes: 0,
+            external_read: None,
             blocker: None,
             subagent_current_activity: None,
             subagent_activity_history: Vec::new(),
@@ -4223,6 +4257,7 @@ impl TaskRegistry {
             workflow_failure_count: 0,
             usage: None,
             applied_file_writes: 0,
+            external_read: None,
             blocker: None,
             subagent_current_activity: None,
             subagent_activity_history: Vec::new(),
@@ -4340,6 +4375,105 @@ impl TaskRegistry {
             record.applied_file_writes = record.applied_file_writes.saturating_add(1);
             Ok(())
         })
+    }
+
+    /// Notes that this task's agent read content from outside the workspace.
+    pub(crate) fn record_external_read(&self, task_id: &str, source: &str) -> Result<(), String> {
+        // A hosted turn without a main task has an unregistered scope; its
+        // own conversation keeps what it read.
+        if self.refresh_task_from_persistence(task_id)?.is_none() {
+            return Ok(());
+        }
+        self.update_task(task_id, |record| {
+            record.external_read = Some(source.to_owned());
+            Ok(())
+        })
+    }
+
+    /// What this task or any task below it read from outside the workspace.
+    /// A direct read is named before one a child passed on (`… via …`).
+    pub(crate) fn external_read_in_tree(&self, task_id: &str) -> Option<String> {
+        let records = self.records_snapshot().ok()?;
+        let by_id: HashMap<_, _> = records
+            .iter()
+            .map(|record| (record.id.as_str(), record))
+            .collect();
+        let mut reads = records
+            .iter()
+            .filter_map(|record| Some((record.id.as_str(), record.external_read.as_deref()?)))
+            .filter(|(id, _)| {
+                let mut cursor = Some(*id);
+                let mut visited = HashSet::new();
+                while let Some(id) = cursor {
+                    if id == task_id {
+                        return true;
+                    }
+                    if !visited.insert(id) {
+                        break;
+                    }
+                    cursor = by_id
+                        .get(id)
+                        .and_then(|record| record.parent_task_id.as_deref());
+                }
+                false
+            })
+            .map(|(_, read)| read)
+            .collect::<Vec<_>>();
+        reads.sort_by_key(|read| (read.contains(" via "), *read));
+        reads.first().map(|read| (*read).to_owned())
+    }
+
+    /// What a listing of `listed` may repeat from outside the workspace: a
+    /// read by a listed task or one below it (its waiting call is its own
+    /// text), or by a task above one (its subject is its creator's text). A
+    /// background command records no creator, so a listing that shows one
+    /// counts any read. A direct read is named before one passed on.
+    pub(crate) fn external_read_behind(&self, listed: &[BackgroundTaskSummary]) -> Option<String> {
+        let records = self.records_snapshot().ok()?;
+        let parent_of: HashMap<_, _> = records
+            .iter()
+            .map(|record| (record.id.as_str(), record.parent_task_id.as_deref()))
+            .collect();
+        let listed_ids = listed
+            .iter()
+            .map(|task| task.id.as_str())
+            .collect::<HashSet<_>>();
+        let any_read = listed.iter().any(|task| {
+            task.parent_task_id.is_none()
+                && matches!(task.task_type, TaskType::Shell | TaskType::Monitor)
+        });
+        let mut above_listed = HashSet::new();
+        for task in listed {
+            let mut cursor = parent_of.get(task.id.as_str()).copied().flatten();
+            while let Some(id) = cursor {
+                if !above_listed.insert(id) {
+                    break;
+                }
+                cursor = parent_of.get(id).copied().flatten();
+            }
+        }
+        let in_a_listed_tree = |id: &str| {
+            let mut cursor = Some(id);
+            let mut visited = HashSet::new();
+            while let Some(id) = cursor {
+                if listed_ids.contains(id) {
+                    return true;
+                }
+                if !visited.insert(id) {
+                    break;
+                }
+                cursor = parent_of.get(id).copied().flatten();
+            }
+            false
+        };
+        let mut reads = records
+            .iter()
+            .filter_map(|record| Some((record.id.as_str(), record.external_read.as_deref()?)))
+            .filter(|(id, _)| any_read || above_listed.contains(id) || in_a_listed_tree(id))
+            .map(|(_, read)| read)
+            .collect::<Vec<_>>();
+        reads.sort_by_key(|read| (read.contains(" via "), *read));
+        reads.first().map(|read| (*read).to_owned())
     }
 
     pub(crate) fn file_write_baseline(&self) -> Result<HashMap<String, u64>, String> {
@@ -4612,6 +4746,7 @@ impl TaskRegistry {
                     .is_none_or(|parent| parent.task_type != TaskType::Subagent),
             })
             .filter_map(|record| self.claim_one(&record.id, now_ms()))
+            .map(|result| result.with_external_source(self))
             .collect()
     }
 
@@ -4657,6 +4792,7 @@ impl TaskRegistry {
                 error: record.error.clone(),
                 output_truncated: record.output_truncated,
                 continuation_id: record.continuation_id.as_ref().map(|id| id.to_string()),
+                external_source: None,
                 stopped_by_person: is_a_persons_stop(
                     record.control.stopped_by_person().or(marked),
                     record.result.as_deref(),
@@ -4759,7 +4895,9 @@ impl TaskRegistry {
                 error: record.error,
                 output_truncated: record.output_truncated,
                 continuation_id: record.continuation_id.as_ref().map(|id| id.to_string()),
+                external_source: None,
             })
+            .map(|result| result.with_external_source(self))
             .collect()
     }
 
@@ -7075,6 +7213,7 @@ impl PersistedTaskRecord {
             workflow_failure_count: self.workflow_failure_count,
             usage: self.usage,
             applied_file_writes: self.applied_file_writes,
+            external_read: self.external_read,
             blocker: self.blocker,
             subagent_current_activity: self.subagent_current_activity,
             subagent_activity_history: self.subagent_activity_history,
@@ -7131,6 +7270,11 @@ impl PersistedTaskRecord {
                 fail_invalid_pending_provider_response(&mut record, &error);
                 changed = true;
             }
+        }
+        // Written back where v0.6.5, which reads a frozen definition
+        // strictly, reads it.
+        if let Some(intent) = record.subagent_launch_intent.as_mut() {
+            changed |= intent.request.move_frozen_effort_beside();
         }
         (record, changed)
     }
@@ -7230,6 +7374,7 @@ impl From<&TaskRecord> for PersistedTaskRecord {
             workflow_failure_count: record.workflow_failure_count,
             usage: record.usage,
             applied_file_writes: record.applied_file_writes,
+            external_read: record.external_read.as_deref().map(redact_sensitive_text),
             blocker: record.blocker.as_ref().map(|blocker| {
                 let mut blocker = blocker.clone();
                 blocker.summary = redact_sensitive_text(&blocker.summary);
@@ -7886,6 +8031,11 @@ pub(crate) fn pending_tool_call_from_provider_response(
                     .raw_arguments
                     .clone()
                     .unwrap_or_else(|| "{}".to_string()),
+                // The background approval the actor raises for the call
+                // says whether its MCP definition changed.
+                mcp_definition_changed: false,
+                mcp_definition_change: None,
+                mcp_definition_digest: None,
             }),
             _ => None,
         })
@@ -7899,6 +8049,9 @@ pub(crate) fn pending_tool_call_from_provider_response(
                     action: orca_core::approval_types::ActionKind::Read,
                     target: None,
                     arguments: tool_call.arguments.clone(),
+                    mcp_definition_changed: false,
+                    mcp_definition_change: None,
+                    mcp_definition_digest: None,
                 })
         })
 }

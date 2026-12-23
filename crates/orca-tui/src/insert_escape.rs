@@ -7,8 +7,10 @@ use ratatui::crossterm::event::{Event, KeyEventKind};
 use std::time::Instant;
 
 use crate::composer_input_actions::{refresh_input_menus, sync_vim_mode_label};
+use crate::composer_textarea::textarea_typing_range;
 use crate::theme::Theme;
 use crate::types::AppState;
+use crate::untyped_memory::InputBefore;
 use crate::vim::{PendingInsertEscapeFlow, VimState};
 use orca_core::config::RunConfig;
 use ratatui_textarea::{Input, TextArea};
@@ -17,6 +19,43 @@ use ratatui_textarea::{Input, TextArea};
 pub(crate) enum PendingInsertEscapeRouting {
     Continue,
     Consumed,
+}
+
+/// Writes the key vim held, if any, as what the person typed. Within an input
+/// event, the renderer loop reads that edit with the event's own; outside
+/// one, nothing else would.
+pub(crate) fn write_held_key(
+    state: &mut AppState,
+    vim_state: &mut VimState,
+    textarea: &mut TextArea<'_>,
+) -> bool {
+    write_held_key_when(state, vim_state, textarea, |vim_state, textarea| {
+        vim_state.flush_pending_insert_escape(textarea)
+    })
+}
+
+fn write_held_key_when(
+    state: &mut AppState,
+    vim_state: &mut VimState,
+    textarea: &mut TextArea<'_>,
+    write: impl FnOnce(&mut VimState, &mut TextArea<'_>) -> bool,
+) -> bool {
+    if vim_state.held_key().is_none() {
+        return false;
+    }
+    let before = InputBefore::read(&state.mention_bindings, textarea, vim_state);
+    let replaced = textarea_typing_range(textarea);
+    if !write(vim_state, textarea) {
+        return false;
+    }
+    state.untyped_memory.after_event(
+        &mut state.mention_bindings,
+        before,
+        Some(replaced),
+        textarea,
+        vim_state,
+    );
+    true
 }
 
 fn refresh_after_insert_escape_flush(
@@ -77,7 +116,9 @@ pub(crate) fn flush_expired_insert_escape(
     state: &mut AppState,
     config: &RunConfig,
 ) -> bool {
-    if !vim_state.flush_expired_insert_escape(now, textarea) {
+    if !write_held_key_when(state, vim_state, textarea, |vim_state, textarea| {
+        vim_state.flush_expired_insert_escape(now, textarea)
+    }) {
         return false;
     }
     refresh_after_insert_escape_flush(state, config, textarea);

@@ -13,7 +13,9 @@
 
 选择能完成任务的最窄模式。Full Access 在 Risso 的工作区沙箱之外执行主机工具；它不能覆盖操作系统权限、工作区信任或显式拒绝。
 
-模型连续发出 `web_search`、`web_fetch`、`read_document` 等读取请求时，Risso 可以将它们与相邻的本地只读调用一起并行执行，每批最多 `tools.max_read_parallel` 个调用。只有当前审批策略已允许批内所有调用时才会并行。如果其中有调用需要审批，Risso 会逐个处理这一批请求。设置 `--max-cost-usd` 等费用上限时，网络读取也会逐个执行。对同一份文档的读取按顺序执行。结果按模型发出请求的顺序记录。
+模型连续发出 `web_search`、`web_fetch`、`read_document` 等读取请求时，Risso 可以将它们与相邻的本地只读调用一起并行执行，每批最多 `tools.max_read_parallel` 个调用。只有当前审批策略已允许批内所有调用时才会并行。如果其中有调用需要审批，Risso 会逐个处理这一批请求。设置 `--max-tool-calls`、`--max-cost-usd` 等预算时，含网络读取的一批调用必须放得进剩余预算。每个调用按一次工具调用计，费用按 DeepSeek 对它最多可能收取的金额计。放不下时，Risso 把这一批缩短到放得下的调用；只剩一个调用时就单独执行。设置费用上限时，`read_document` 逐个执行，因为它的费用取决于页数。对同一份文档的读取按顺序执行。结果按模型发出请求的顺序记录。
+
+连续的、等待子代理完成的 `subagent` 调用（`"mode": "sync"`）也会并行执行，最多 `subagents.max_running` 个，前提是当前审批策略不询问就允许其中每一个，比如没有规则写明它们时的 `auto-edit` 和 `full-auto`。模式或规则要询问或拒绝的调用会单独走审批，和其他 `subagent` 调用一样。
 
 ## 选择模式
 
@@ -94,6 +96,8 @@ CLI 选项优先于环境变量、受信任项目配置、用户配置和内置�
 
 MCP 工具的调用里，选项 `5`、`6` 取代 `2` 的位置：MCP 工具调用的目标就是工具自己的名字，再次允许这一次调用，允许的不会比 `3` 更多。规则保存失败时（比如现有配置解析不了），这次调用仍会执行，本会话也仍然不再询问；界面会说明规则未能保存的原因。规则的形状见[权限规则](#approval-modes/权限规则)。
 
+MCP 工具的定义如果在你上次确认之后变了，在你确认之前，所有模式下（包括 `full-auto`）都会询问，已保存的允许规则也不生效。审批会说明变化了什么，批准即确认新定义。参见[工具定义变化时](#mcp-integration/工具定义变化时)。
+
 `computer` 调用有应用目标时，选项是 `1` Allow once、`2` Allow this app this session、
 `3` Allow all apps this session、`7` Always allow this app (saved)、`5` Always allow
 all apps (saved) 和 `4` Deny。没有解析出应用目标的 computer 审批
@@ -128,9 +132,50 @@ allow 规则预先批准。`full-auto` 中，密码输入使用普通的 `bundle
 
 预览内容比面板长时，用 `PgUp`/`PgDn` 翻页查看。
 
+## 无法撤销的 shell 命令
+
+有些 shell 命令做了就无法撤销。Risso 在运行这类命令前会先问你，`auto-edit` 和 `full-auto` 下也一样，用的是 `suggest` 下同样的审批面板。预览里写明原因，每个原因一行，例如
+`Irreversible: git push --force rewrites the remote branch.`
+
+Risso 会检查命令的每一部分：用 `;`、`&&`、`||` 或管道连起来的每条命令，`sudo`、`env`、`command`、`nohup`、`setsid`、`time` 后面的命令，shell 函数的函数体，以及下面这些脚本（只看一层）：`sh -c '…'`、`bash -c '…'`（包括带 `-o pipefail` 这类选项时）、`su -c '…'`、`find … -exec sh -c '…'` 和 `xargs sh -c '…'`。从 heredoc 或 here-string 读脚本的 shell，比如 `bash <<'EOF'`，也一样检查。`env -C <dir>` 和 `sudo -D <dir>` 会改变命令运行的位置，`env -S '…'` 的字符串按它拆分出的命令检查。以下算作无法撤销：
+
+- `rm`、`rmdir`、`unlink` 的目标在工作区外，或 Risso 无法判断它在哪里：变量、命令替换、`~`、`{a,b}` 这样的花括号列表、工作区外的绝对路径、离开工作区的 `..`、匹配到工作区外或穿过指向文件夹的链接的通配符，以及 `cd` 到还不存在的文件夹之后的相对路径。PowerShell 的 `Remove-Item`（以及 `rm`、`del`、`rd`、`rmdir`、`erase`，包括由管道传入、不带路径的情况）和 cmd 的 `del`、`rd /s`、`rmdir /s`（包括 `rd /s/q` 这种写法）规则相同。
+- `find … -delete`、`find … -exec rm`、`xargs rm`（包括 `xargs -I`、`-J`）和 `shred`。
+- `git reset --hard`、`git checkout -- <paths>`、`git checkout .`、路径存在时的 `git checkout <path>`、`git checkout -f`（或 `--force`）、`git switch -f`（或 `--force`、`--discard-changes`）、不带 `--staged` 的 `git restore`、`git clean -f`、`git stash drop` 和 `git stash clear`。
+- 带 `--force`、`-f`、`--force-with-lease`、`--mirror`、`--delete`、`-d`，或 refspec 以 `+`、`:` 开头的 `git push`。
+- 带 `of=` 的 `dd`、`mkfs`、`diskutil erase…`、Windows 的 `format` 和 PowerShell 的 `Format-Volume`。
+- `gh repo delete`、`gh release delete`、`kubectl delete`、`terraform destroy`、`terraform apply -destroy`（或 `--destroy`）、`aws s3 rm` 和 `aws s3 rb`。
+
+`git rm`、`git reset --soft`、普通的 `git push`、`git checkout <branch>` 和 `cargo clean` 不在其中。删除工作区内的文件也不算：这类命令运行前，Risso 会先保留它要删除的文件的副本，[回退](#terminal-ui/回退)时可以恢复。通配符的匹配和 bash 一样：`*` 不匹配以 `.` 开头的名字，所以 `rm -rf *` 不会动 `.git`。Risso 无法保留副本时会先问你，例如命令要删除超过 1,000 个文件和文件夹、超过 64 MiB、单个超过 16 MiB 的文件、无法读取的文件、socket 这类特殊文件、挂载点，或 `.git` 里的文件。能保留副本的文件仍然会保留，以防你让命令运行。
+
+下面这些文件直接删除，不保留副本，也不会问你：
+
+- 链接。删除链接不会删除它指向的内容，回退也不会恢复链接本身。
+- 构建或工具会重新生成的文件夹里的文件：`target`、`node_modules`、`.venv`、`venv`、`__pycache__`、`.pytest_cache`、`.mypy_cache`、`.ruff_cache`、`.tox`、`.nox`、`.next`、`.nuxt`、`.turbo`、`.parcel-cache`、`.gradle` 和 `.cache`。`dist`、`build` 和 `out` 不在其中，因为里面可能有无法重新生成的文件。
+
+没有开启回退时（`[rewind] enabled = false`，或会话不记录历史），不保留副本，工作区内的删除和以前一样直接运行。
+
+权限规则仍然优先：deny 规则拒绝命令。allow 规则只有写明了那条无法撤销的命令，才会让它直接运行：允许了 `cargo *` 时，`cargo build && git push --force origin main` 仍然会问你，因为这条规则没有写明 push；`git push *` 这样的规则才算。规则里写命令时不要带引号：Risso 把 `rm -rf "my dir"` 当作 `rm -rf my dir` 来匹配，除非这条命令就是整行。在 TUI 里选了 **Allow `bash` this session** 后，本次会话余下的时间都不再询问，无法撤销的命令也一样。
+
+在没人能确认的地方，Risso 只拒绝这一条命令，轮次继续：`risso exec`、定时运行、子代理，以及后台或分离运行的代理。模型会读到被拒绝的是什么、原因和应该怎么做，例如
+`Denied: git push --force rewrites the remote branch, and nobody is here to confirm it. Do not retry it; push without --force, or tell the person what needs a force push.`
+仅这次拒绝不会改变 `risso exec` 的退出码。ACP 客户端和 TUI 一样会被询问；客户端取消审批时，和以前一样按拒绝处理。
+
+## 读取外部内容之后的记忆修改
+
+一轮对话读过工作区以外的文字后，`memory_write` 在新建、更新或删除记忆之前都会先问你，任何模式下都是如此，`full-auto` 也不例外。这类文字包括 `web_search` 或 `web_fetch` 的结果、MCP 的结果、computer use 从屏幕上读到的内容，以及子 agent、workflow 或定期任务的运行交回的结果（只要它或它下面的某个 agent 读过其中任何一种，或者读到的任务笔记是之前某次运行在读过这类文字之后写下的）。没有轮次在进行时、或一轮刚开始时送达的结果，算在它送进的那一轮，也就是接下来开始的那一轮。恢复运行的 workflow 如果沿用某个 agent 之前的回答，就按那个 agent 当时读过的内容算；Risso 没有这方面的记录时，只要那个 agent 能搜索网页或启动子 agent，就算读过。卡片会写明原因，比如 `This turn read external content (web_fetch https://example.com/notes). Confirm before it becomes a memory.`，并显示这条记忆。选 **Confirm** 就做出修改；选 **Refuse** 或按 Esc 就放弃，这一轮都会继续。没有“总是允许”。`memory_write` 的拒绝规则会直接拒绝，不再询问，在这样的一轮里和在其他轮次里一样。自动记忆不会从这样的一轮里提取任何内容。你开始的下一轮重新开始，不带标记，送进这一轮的结果除外。Risso 自己开始的一轮（闹钟到点、子 agent 完成后唤醒、后台 workflow 结束、goal 的下一步）沿用上一轮读过的内容；读过这类文字之后设下的闹钟也带着它，闹钟的备注送达时带标记。Risso 重启之后，接着进行的那一轮仍然算它之前读过的内容。命令的输出（比如 `bash` 里的 `curl`）和工作区里的文件不算。
+
 ## 后台轮次的审批
 
-用 `Ctrl+B` 放到后台的轮次，会停在第一个需要你答复的工具调用上，任务 dock 显示 `needs approval`。在 dock 里按 `Enter`（输入框需为空）或点击那一行，就能打开这个审批。如果按当前模式和权限规则这个工具本来不用问，轮次会自己继续，并在对话里注明。
+用 `Ctrl+B` 放到后台的轮次，会停在模型回复里的第一个工具调用上，任务 dock 显示 `needs approval`。在 dock 里按 `Enter`（输入框需为空）或点击那一行，就能打开这个审批。如果按这个对话的模式和权限规则，这个工具本来不用问，轮次会自己继续，并在对话里用一行注明。如果没能让它自己继续，这个调用会等你答复，对话里会显示 `Background session needs approval for bash before it can continue.`。恢复对话后，或切换到另一个对话时，等待的调用要等那个对话自己的设置加载之后才会自己继续；恢复时在命令行上指定的模式算数，和前台轮次一样。Risso 按对话分别记住等待的调用，所以在每个对话里都用同样编号（比如 `call_0`）的服务商也不会把它们弄混。无法撤销的 shell 命令会等你答复，除非有 allow 规则写明了它，或本次会话允许的工具覆盖它。对定义已变化的 MCP 工具的调用总会等你答复。
+
+如果规则拒绝这个调用（拒绝规则或 plan 模式都可能如此），它不会执行，即使它的工具在本次会话中已被允许也是如此。不会有卡片等着它：对话里用一行说明原因，比如 `Background session does not run bash git push origin main: …`，调用那一行显示为已拒绝，这一轮随即结束，和前台轮次遇到被拒绝的调用时一样。你发下一条消息时，模型会读到原因。你在卡片上选允许，也越不过拒绝规则，和前台一样。plan 模式拒绝的 `request_permissions` 调用不按这种方式拒绝，因为在前台它会自己询问：它会等你处理，你在卡片上允许后，它自己的对话框会打开。
+
+你允许这个调用后，轮次会在对话里继续，回复里的每个调用都只占一行，显示它执行的内容，先是执行中，然后是完成。如果回复里有多个工具调用，轮次停在第一个上；其余的调用随后和普通轮次一样，在对话里执行或询问，每个调用都不会执行两次。拒绝等待的调用会结束这一轮，回复里的调用一个都不执行；停止这一轮也是如此。如果对话里显示了回复里的调用，等待的那个调用那一行随后显示为已拒绝，其余的显示为已中断；另一个终端拒绝了它时、恢复对话之后也是如此。停止这一轮时这些行也这样结束，因为停止会像拒绝等待的调用一样结束这一轮。被允许的 MCP 调用，如果它的工具现在发起的调用和调用开始等待时不是同一类（比如原来只读，现在会写入），执行前会重新检查：在这类调用需要询问的地方，它会询问。在模型回复之前被你调回前台的轮次，会像前台轮次一样继续：它的调用在对话里执行或询问。调用正在等待时被你调回前台的轮次，会在对话里询问这个调用。
+
+如果另一个终端先答复了这个调用，你的答复不会被采用。如果另一个答复在你的答复把轮次带回前台之前到达，轮次留在原处；如果它在那之后、你的答复还在途中时到达，轮次已经回到前台，并按另一个答复在前台继续或结束。Risso 会说明采用的是哪个答复，例如 `This call was already denied; your answer was not used.`，或者说明这个调用的请求已被取消或已过期。你选的“总是允许”选项，其规则仍会保留，提示里也会说明它是在本次会话中有效，还是已保存到你的配置里；没能保存的规则在本次会话中有效。如果是模式让调用继续的，而另一个终端先答复了它，提示只说明采用的是哪个答复，比如 `This call was already denied.`
+
+如果 Risso 无法把这个调用记录为等待你答复，这一轮会以失败结束，而不是一直运行下去，它的任务会显示 `The background turn ended: its tool call could not wait for approval.` 回复太大而无法记录（比如有一千多个工具调用），或者回复里有调用没有工具名，也是如此。模型的这次回复不会留在对话里，恢复这个对话时，它仍能打开。如果 Risso 只是暂时无法记录这个调用，它会再试，随后这个调用照常等待。
 
 ## Plan 模式
 
@@ -161,7 +206,19 @@ pattern = "/etc/**"
 decision = "deny"
 ~~~
 
-`decision` 可以是 `allow`、`prompt` 或 `deny`；多条规则同时匹配时，取最严格的一条。规则按工具名和调用目标匹配：`bash` 的目标是命令行，文件工具的目标是路径。在 `bash` 的 pattern 里，`*` 匹配任意文本（包括 `/`），所以 `rm -rf *` 也能拦住 `rm -rf /tmp/build`。在路径 pattern 里，`*` 和 `?` 不跨目录，`**` 可以跨目录。Windows 上匹配不区分 ASCII 大小写。规则不能放宽 plan 模式的限制。
+`decision` 可以是 `allow`、`prompt` 或 `deny`；多条规则同时匹配时，取最严格的一条。规则按工具名和调用目标匹配：`bash` 的目标是命令行，文件工具的目标是路径。在 `bash` 的 pattern 里，`*` 匹配任意文本（包括 `/`），所以 `rm -rf *` 也能拦住 `rm -rf /tmp/build`。在路径 pattern 里，`*` 和 `?` 不跨目录，`**` 可以跨目录。Windows 上匹配不区分 ASCII 大小写，路径 pattern 里的 `\` 等同于 `/`；在 macOS 上，deny 或 `prompt` 规则匹配调用实际到达的文件或文件夹时不区分 ASCII 大小写，因为 `SECRET.txt` 在那里打开的就是 `secret.txt`。规则不能放宽 plan 模式的限制。
+
+deny 规则对它写明的每个调用都成立，读取也不例外：被 deny 规则覆盖的 `read_file` 或只读 MCP 调用不会执行，无论模型是单独调用、在一批读取里调用、由 `run_script` 脚本调用、在子代理或工作流代理里调用、在 `risso exec` 下调用，还是在从后台继续的轮次里调用。Risso 拒绝它的方式和拒绝被规则拒绝的 `bash` 调用一样：模型会读到匹配的是哪条规则，这一轮随即结束。在终端界面里，这一轮的最后一行会说明是 deny 规则还是 plan 模式拒绝了调用，以及你可以怎么做。被 deny 规则写明的 `request_permissions` 调用也是如此，在本来会直接批准它的 `full-auto` 下也一样。`prompt` 规则不会让读取询问你，也没有哪个模式会在读取前询问。`read_file`、`read_document`、`list_files` 或 `glob` 的规则匹配的是工具实际读取的路径（相对于工作区），两者不同时也匹配调用里写的路径，和写入的文件一样：`./secret.txt` 和指向工作区内的绝对路径都会匹配 `secret*`。`schedule` 和 `memory_write` 自己检查 deny 规则，匹配的是定期任务或记忆的名称：模型会读到匹配的是哪条规则，什么都不保存，这一轮继续进行。
+
+`write_file` 或 `edit` 的规则匹配调用里写的路径。deny 或 `prompt` 规则还会匹配这次写入实际到达的文件（相对于工作区）：去掉 `.` 和 `..`，跟随链接，文件或文件夹尚不存在时也是如此。因此 `./secret.txt`、指向工作区内的绝对路径和指向 `secret.txt` 的链接都会匹配 `secret*`，任何模式下都是如此，`prompt` 规则在 `full-auto` 下也会询问。通向工作区外的链接按从工作区出发的路径匹配，比如 `../keys/id_rsa`，所以 `**/id_rsa` 能覆盖它。allow 规则仍须匹配调用里写的路径，所以这些名称不会让原本需要询问的写入直接执行。
+
+这些文件工具以及 `apply_patch` 的 deny 或 `prompt` 规则如果写成绝对路径，比如 `/home/me/project/secret.txt` 或 `/home/me/project/vault/**`，会匹配工具解析出的绝对路径，所以调用里用相对于工作区的路径指定这个文件时也同样适用。不是绝对路径的规则只针对工作区里的内容：工作区自己所在的上层文件夹叫什么名字，都不会让它匹配；只有写入或 `read_document` 调用自己写的是绝对路径时例外，因为它们也按调用里写的路径匹配。
+
+`glob` 或 `list_files` 的规则匹配列出时开始的文件夹。对 `list_files`，就是它的 `path`；对 `glob`，是它的 `path` 再接上 `pattern` 中第一个通配符所在文件夹之前的部分，所以 `{"pattern": "vault/*.txt"}` 从 `vault` 开始。对文件夹内容的规则，比如 `vault/**`，覆盖对这个文件夹及其中任何文件夹的列出；`vault/*` 覆盖对 `vault` 本身的列出。从更上层文件夹开始的列出，比如 `{"pattern": "**/*.txt"}`，只按那个文件夹匹配，也会返回 `vault` 里的文件名。
+
+deny 或 `prompt` 规则对同一个工具的每个名字都成立：`list_files` 是 `glob` 的另一个名字，所以为其中任何一个写的规则同时覆盖两者；写成 `workflow`、`workflow_draft` 或 `workflow_draft_action` 的规则覆盖 `Workflow`、`WorkflowDraft` 或 `WorkflowDraftAction`。allow 规则只匹配它写出的名字。
+
+`grep` 的规则匹配它的搜索模式，以及 `path` 指定的文件或文件夹（按读取路径的方式解析）；不写 `path` 的 `grep` 指定的是整个工作区。对文件夹内容的规则，比如 `vault/**`，覆盖对这个文件夹及其中任何文件夹的搜索。规则匹配的是调用指定的路径，而不是调用读到的每个文件：搜索一个文件夹会读取其中的每个文件，shell 命令也可以读取它没有写出名字的文件。要让一个文件不被读取：为它的路径设置 `read_file`、`read_document` 和 `grep` 的 deny 规则；把它写进工作区的 `.ignore` 文件，这样搜索包含它的文件夹时会跳过它，就像跳过 `.env` 这样的隐藏文件一样；并让命令保持询问（`suggest` 或 `plan` 模式），或者为 `bash` 设置 deny 规则，因为 `bash` 规则只匹配命令行。你自己用 `@` 写出的文件，比如 `@secret.txt`，即使有规则拒绝对它的 `read_file`，也会附到你的消息里：规则管的是模型的调用，而这个文件是你选的。
 
 不写 `pattern` 的规则通常覆盖这个工具的所有调用，不论目标是什么：任何路径（包括嵌套路径和绝对路径）、任何命令。`computer` 的 allow 规则仍受前文的窗口和可执行命令应用的限制。这与 `pattern = "*"` 不同，后者在路径里不跨目录。写 allow 规则时要当心：`tool = "bash"`、`decision = "allow"` 而不写 `pattern`，会让 Risso 不经询问执行任何命令。
 

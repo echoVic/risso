@@ -41,6 +41,20 @@ Use **Sessions** to browse local history. For
 automation, keep the chosen session ID with the job metadata and pass it back
 through one of the commands above.
 
+## Search by the agent
+
+Unless `agent_memory = false` is set, the agent can search the conversations
+**Sessions** lists with its `history_search` tool, when you refer to earlier
+work. It searches your prompts, its replies and the names of the tools it
+called. It does not search tool results, the current conversation, child
+agents, recurring-task runs or archived sessions. Keywords are separated by
+spaces, Chinese keywords too. By default it searches the current project; it
+can also search all projects. Each result gives the session ID, date and title,
+with a few lines around the match. Text that looks like a secret is shown as
+`<redacted>`. A reply that quoted a page is shown without the lines that mark
+text from outside the workspace. The tool only reads and needs no approval. A conversation started
+with `--no-history` does not search.
+
 ## Storage and retention
 
 Recorded sessions have no total byte or record-count limit for resume. Replay

@@ -9180,10 +9180,13 @@ fn provider_background_suspend_authorized(
         && task.task_type == super::SurfaceTaskType::MainSession
         && task.revision == *expected_revision
         && expected_revision.get().checked_add(1) == Some(next_revision.get())
-        && task.background_fence.as_ref() == Some(background_fence)
+        // A turn brought back to the foreground before the model answered
+        // parks too, and goes on in the conversation.
+        && (task.background_fence.as_ref() == Some(background_fence)
+            || (!task.backgrounded && task.background_fence.is_none()))
         && task_fence.task_id == *task_id
         && task_fence.task_revision == *next_revision
-        && task_fence.background_owner.as_ref() == Some(background_fence)
+        && task_fence.background_owner == task.background_fence
         && interaction.kind == super::SurfaceInteractionKind::BackgroundApproval
         && interaction.fence == background_fence.operation_fence
         && matches!(
@@ -9195,8 +9198,9 @@ fn provider_background_suspend_authorized(
             super::InteractionUnavailableDisposition::AwaitCapableAttachment { .. }
         )
         && interaction_scope == background_fence
-        && tool_requests.len() == 1
-        && tool_requests[0] == tool
+        // A reply may hold several calls: the request names the first, and
+        // the others meet the usual gate when the turn goes on.
+        && tool_requests.first() == Some(&tool)
         && stop_scope == background_fence
         && stop_fence == &background_fence.operation_fence
         && suspended_scope == background_fence
@@ -10150,12 +10154,16 @@ fn actor_provider_background_control_authorized(
                         },
                         super::SurfaceInteractionLifecycle::Resolved { receipt },
                     ) if requested_task.task_id == *task_id
-                        && requested_task.background_owner.as_ref() == Some(background_fence)
-                        && requested_task
-                            .task_revision
-                            .get()
-                            .checked_add(1)
-                            == Some(task.revision.get())
+                        && ((requested_task.background_owner.as_ref() == Some(background_fence)
+                            && requested_task
+                                .task_revision
+                                .get()
+                                .checked_add(1)
+                                == Some(task.revision.get()))
+                            // Parked in the conversation: the task has not
+                            // moved since.
+                            || (requested_task.background_owner.is_none()
+                                && requested_task.task_revision == task.revision))
                         && matches!(
                             &receipt.safe_projection,
                             super::SurfaceInteractionSafeProjection::BackgroundApproval {

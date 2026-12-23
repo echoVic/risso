@@ -6,6 +6,7 @@ mod cli_architecture_contract;
 mod computer_use_driver;
 mod dependency_architecture_contract;
 mod doctor_cli_contract;
+mod exec_irreversible_command_contract;
 mod exec_jsonl;
 mod exec_jsonl_coalescing_contract;
 mod exec_text_tool_call_contract;

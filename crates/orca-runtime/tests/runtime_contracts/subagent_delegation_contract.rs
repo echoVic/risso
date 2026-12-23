@@ -148,6 +148,11 @@ fn the_enforced_ceiling_is_exactly_the_role_catalog_tool_list() {
             descriptor.name
         );
         assert!(
+            descriptor.tools.contains(&"history_search"),
+            "{}",
+            descriptor.name
+        );
+        assert!(
             !descriptor.tools.contains(&"memory_write"),
             "{}",
             descriptor.name

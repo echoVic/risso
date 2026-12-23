@@ -5946,7 +5946,7 @@ struct ApprovalDialogGeometry {
     first_option_row: u16,
 }
 
-pub(crate) fn schedule_preview_lines(diff: &str, width: usize) -> Vec<String> {
+pub(crate) fn confirmation_preview_lines(diff: &str, width: usize) -> Vec<String> {
     crate::terminal_output::printable_output(diff)
         .lines()
         .flat_map(|line| {
@@ -5987,8 +5987,8 @@ pub(crate) fn schedule_preview_lines(diff: &str, width: usize) -> Vec<String> {
 
 fn approval_preview_line_count(dialog: &ApprovalDialog, width: u16) -> usize {
     dialog.diff.as_deref().map_or(0, |diff| {
-        if dialog.is_schedule_card() {
-            schedule_preview_lines(diff, usize::from(width.saturating_sub(6))).len()
+        if dialog.is_confirmation_card() {
+            confirmation_preview_lines(diff, usize::from(width.saturating_sub(6))).len()
         } else {
             diff.lines().count()
         }
@@ -6118,8 +6118,8 @@ fn render_approval_panel(frame: &mut Frame, area: Rect, dialog: &ApprovalDialog,
         let width = inner_width.saturating_sub(2);
         let printable = crate::terminal_output::printable_output(diff);
         let wrapped;
-        let lines: Vec<&str> = if dialog.is_schedule_card() {
-            wrapped = schedule_preview_lines(diff, width);
+        let lines: Vec<&str> = if dialog.is_confirmation_card() {
+            wrapped = confirmation_preview_lines(diff, width);
             wrapped.iter().map(String::as_str).collect()
         } else {
             printable.lines().collect()
@@ -6167,7 +6167,7 @@ fn render_approval_panel(frame: &mut Frame, area: Rect, dialog: &ApprovalDialog,
     let labels: Vec<String> = dialog
         .options
         .iter()
-        .map(|option| match (*option, dialog.is_schedule_card()) {
+        .map(|option| match (*option, dialog.is_confirmation_card()) {
             (ApprovalOption::Once, true) => "Confirm".to_owned(),
             (ApprovalOption::Deny, true) => "Refuse".to_owned(),
             _ => approval_option_label(*option, &dialog.tool, dialog.target.as_deref()),
@@ -6185,7 +6185,7 @@ fn render_approval_panel(frame: &mut Frame, area: Rect, dialog: &ApprovalDialog,
             &option.key().to_string(),
             &labels[index],
             label_width,
-            if dialog.is_schedule_card() {
+            if dialog.is_confirmation_card() {
                 ""
             } else {
                 approval_option_detail(*option, &dialog.tool, dialog.target.as_deref())
@@ -6213,7 +6213,7 @@ fn render_approval_panel(frame: &mut Frame, area: Rect, dialog: &ApprovalDialog,
             ("Enter", "confirm"),
             (
                 "Esc",
-                if dialog.is_schedule_card() {
+                if dialog.is_confirmation_card() {
                     "refuse"
                 } else {
                     "deny"

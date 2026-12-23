@@ -101,6 +101,7 @@ impl AppState {
         }
         self.history_cursor = None;
         self.draft_before_history = None;
+        self.bindings_before_history = None;
     }
 
     pub fn history_previous(&mut self, current_draft: String) -> Option<String> {
@@ -136,6 +137,7 @@ impl AppState {
     pub fn reset_history_navigation(&mut self) {
         self.history_cursor = None;
         self.draft_before_history = None;
+        self.bindings_before_history = None;
     }
 }
 

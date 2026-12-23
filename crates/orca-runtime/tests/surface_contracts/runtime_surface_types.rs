@@ -442,7 +442,10 @@ fn operation_input_and_replayability_values_are_closed() {
         text: DisplayText::new("prompt"),
     }])
     .unwrap();
-    let request = SurfaceInputRequest { blocks };
+    let request = SurfaceInputRequest {
+        blocks,
+        typed: None,
+    };
     let kinds = [
         OperationKind::UserTurn,
         OperationKind::GoalRun {
@@ -559,6 +562,7 @@ fn interaction_kinds_routes_answers_and_lifecycles_are_closed() {
         },
         SurfaceClientInteractionAnswer::BackgroundApproval {
             decision: SurfaceAllowDeny::Deny,
+            confirmed_mcp_definition_digest: None,
         },
     ];
     for answer in answers {

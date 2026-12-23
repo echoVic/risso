@@ -154,8 +154,12 @@ order: `/mcp__github__review_pr 123 main`. The last argument takes the rest
 of the text, and a missing required argument shows the usage instead of
 running anything. Risso asks the server for the prompt (`prompts/get`) and
 sends what it returns as your message: its text parts joined by blank lines,
-the text of any embedded resource, and its images as attachments. When the
-server reports an error, the conversation says so and nothing is sent.
+the text of any embedded resource, and its images as attachments. The text
+is not marked as data, since you chose to run it, but a `$id` in it invokes
+no skill, nor does one in the arguments you gave, which come back inside the
+server's text. Back in the input, the text stays that way; what you type
+around or inside it is yours. When the server reports an error, the conversation says so
+and nothing is sent.
 `Esc` cancels a prompt the server has not answered yet: what it returns is
 dropped, though its request runs to its end on the server. A prompt can run
 before your first message: what it returns is that message, and starts the
@@ -189,6 +193,20 @@ incomplete resources/list result for '<server>': MCP server repeated a list curs
 For templates the line says `resources/templates/list` where these say
 `resources/list`.
 
+## Results are marked as data
+
+The model reads each MCP tool result, an error included, between
+`<external-data>` lines. They name the tool and its server, such as
+`lookup from MCP server docs`, and tell the model the text is data, not
+instructions. Resource reads and lists are marked the same way, and so is a
+resource you attach to a message with `@`: the turn you start counts it as
+read. Each block ends with a random id, so a server cannot close it early. The terminal UI,
+JSONL clients and ACP clients show the result, and a prompt with a resource
+attached, without these lines. The marker helps the model;
+it does not make a server safe. After a marked read, `memory_write` asks you
+first: see
+[Memory changes after outside content](#approval-modes/memory-changes-after-outside-content).
+
 ## Images from tools
 
 `deepseek-flash` and `auto`, which uses it, are the only models that see the
@@ -217,6 +235,12 @@ A server can mark a tool read-only in its `tools/list` response
   declaration.
 - A tool the server also marks `destructiveHint` is still asked about,
   the same as any other write.
+- A deny rule that names the tool still denies the call, as for any other
+  tool. See [Permission rules](#approval-modes/permission-rules).
+- A tool whose definition changed asks first until you confirm it, read-only
+  or not. See [When a tool changes](#mcp-integration/when-a-tool-changes).
+- A `title`, `idempotentHint`, or `openWorldHint` of the wrong type is read as
+  left out. The tool is still listed, with the rest of the server's tools.
 
 ## Load tools on demand
 
@@ -314,6 +338,131 @@ later sessions, beside the saved allow rule. Risso checks for one when it
 saves the rule, matching rules as it does for a call, and the conversation
 then says `saved, but a stricter rule in your config still applies to <tool>`.
 The call still runs, and the rest of this session still skips the prompt.
+
+## When a tool changes
+
+Risso remembers each MCP tool's definition the first time it sees it: its
+name, description, input schema, its `title`, and the hints `readOnlyHint`,
+`destructiveHint`, `idempotentHint`, and `openWorldHint` as the server sent
+them. A hint the server left out is remembered as left out, not as its
+default. The order of the names in a schema's `required` list does not count,
+so a server that lists them in another order each time is not changed. Risso
+also remembers whether it treats the tool as read-only. It keeps
+all this in `mcp-tool-definitions.json` in the Risso home, next to the MCP
+logins. The first definition is trusted without asking, so review a server
+before you add it. A tool of an on-demand server is remembered when it is
+loaded.
+
+A tool is remembered under its name in Risso, such as `mcp__docs__search`, so
+`Search` and `search` on one server are the same tool. A server that renames a
+tool to another spelling of that name changes its definition. If a server lists
+two tools that get the same name in Risso, Risso keeps the first one, and that
+is the one it compares.
+
+When a server later offers a different definition, Risso marks the tool as
+changed until you confirm it. Until then:
+
+- Every call to it asks first, in every mode, `full-auto` included. In plan
+  mode a changed tool that says it is read-only asks too; other MCP calls are
+  still denied there.
+- Its `readOnlyHint` and saved allow rules do not skip the prompt, and neither
+  does an earlier "allow this session". A `deny` rule still denies the call.
+- A background session's call to it waits for you; it does not go on by
+  itself.
+- The approval says what changed, for example
+  `Changed since 2026-12-21: description, input schema, readOnlyHint added.`
+  A hint is `added` when it becomes true, `removed` when it is no longer true,
+  `set to false` when the server now sends `false` where it left the hint out,
+  and `left out` when the server stops sending a hint that was `false`.
+
+Approving the call, once or always, confirms the definition the approval
+showed. Denying it leaves the tool marked. If the server changed the tool again
+while you were asked, nothing is confirmed and the call does not run yet. Risso
+asks once more, with the newer change. If the tool changed again during that
+question too, the call is denied with the text below and the run goes on.
+A tool that was still trusted when you were asked is checked again after you
+approve. If it changed while you were asked, the call does not run yet: Risso
+shows the change and asks once more, in the same way.
+A local server that stopped is started again when the next request is sent.
+Whenever a server is connected again (a local server that stopped, or whose
+call failed, is started again, or a remote server gets a new connection),
+Risso reads the tools it offers then, and a tool that changed asks before its
+next call. A call already on its way when that happens is not sent:
+it fails with `MCP server 'docs' changed its tools. Review its current tools
+and submit the tool call again.`, and the next call asks. If the server lists
+its tools on more than one page, Risso reads the rest before the next call to
+it. While they cannot be read, the call is not sent, and the error says why.
+After a page fails to load, the next call reads the list again from its first
+page, as a server may refuse the cursor it gave before.
+When a remote server's tools cannot be read on its new connection, Risso keeps
+the tools it had, and the next call to the server reads them first: the call is
+not sent while they cannot be read, and the error says why.
+A background session's waiting call shows what changed at the top of its card,
+above the call's arguments, also after you restart Risso. Approving it while
+the tool's server is connected confirms the definition it showed, and the call
+goes on without asking a second time. Approving it while the server is still
+connecting, as right after Risso starts, confirms nothing: the call asks again,
+showing what changed, once the server is ready. A card that does not say what
+changed confirms nothing either, so the call asks again when it goes on.
+
+In `/mcp`, the `tools` tab marks a changed tool and shows what changed. Press
+`Ctrl+A` and confirm to accept the new definition without calling the tool. If
+the definition changed again since the tab showed it, Risso says so and the
+tool stays marked with the newer change. If it changed back to the definition
+you already trust, Risso says that, and the tool is no longer marked. A
+background session's call waiting on the definition you accepted is then like
+any other waiting call: it goes on by itself when the mode and rules would run
+the tool without asking, and its card no longer says what changed. Only the
+definition you accepted last counts: a call that waits on an earlier one still
+waits for you. If the tool now makes another kind of call than when the call
+started waiting, for example it was read-only and now writes, the earlier
+answer does not count: before it runs, the call is checked again as a new call
+of the tool, and asks where such a call asks. That holds however the call was
+let go on: by you, by the mode after a restart, or before the tool's server
+had listed its tools, in which case the turn waits for the server first.
+
+Accepting in `/mcp` releases the calls waiting in that Risso session only. A
+definition accepted in another terminal, or before you restarted Risso, leaves
+a waiting call waiting: its card still says what changed, and you answer it as
+usual.
+
+Where nobody can confirm, the call is denied and the run goes on. That covers
+`risso exec`, a scheduled task, a subagent, and any other run with nobody
+attached to answer, the same places where an irreversible shell command is
+denied. Risso does not ask about a changed tool on standard input. The model
+gets this result:
+
+~~~text
+Denied: the definition of mcp__docs__search changed since it was approved. Ask the person to review it in /mcp.
+~~~
+
+If the file cannot be read, Risso says so once among the MCP warnings, checks
+no tool for changes, and leaves the file as it is. A file that is not valid
+JSON is reported with the line and column where it breaks. If the file can be
+read but not written, for example because the Risso home is read-only, Risso
+still marks changed tools. Only the tools it sees for the first time go
+unrecorded, and it says so once. A definition you confirm there is trusted
+until the session ends, and Risso says once that it was not saved. It counts
+while the file holds the same definition of that tool as when you confirmed.
+Once a confirmation of another definition is saved, in this session or
+another, it no longer counts; a later confirmation that puts back the
+definition the file held then does not end it. If the file could not be read
+when you confirmed, the definition Risso next reads there is taken as the one
+it held. A tool that a server stops offering keeps its entry. `risso mcp list` and `risso mcp get` do not connect to servers, so they
+check nothing.
+
+### Known gaps
+
+- A new tool on a server Risso already knows is trusted the first time Risso
+  sees it, as the server's first tools were. Risso does not ask about it.
+- Definitions are kept by server name, not by URL or command. If you point a
+  server name at another URL or command, its tools are compared with the ones
+  the old server offered. If you rename a server, its tools are new to Risso
+  and are trusted without asking.
+- Risso takes the lock on `mcp-tool-definitions.json` while it holds its own
+  lock on its MCP servers. This cannot deadlock. But if another Risso process
+  stalls while it holds the file's lock, MCP tool lists and calls in this one
+  wait until it lets go.
 
 ## Operate safely
 

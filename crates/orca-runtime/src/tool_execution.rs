@@ -10,7 +10,7 @@ use orca_core::config::RunConfig;
 use orca_core::event_schema::{EventFactory, RunStatus};
 use orca_core::event_sink::EventSink;
 use orca_core::tool_types;
-use orca_mcp::{McpElicitationHandler, McpRegistry};
+use orca_mcp::{McpDefinitionConfirmation, McpElicitationHandler, McpRegistry};
 
 use crate::agent_child::ChildAgentExecutor;
 use crate::agent_common;
@@ -22,7 +22,7 @@ use crate::goal_actor::{GoalRuntimeBinding, GoalRuntimeHandle, GoalTurnContext};
 use crate::hooks::{HookOutcome, HookRunner};
 use crate::instructions::ProjectInstructions;
 use crate::lifecycle::{
-    RuntimeApprovalDecision, RuntimeApprovalHandler, RuntimeConfigApprovalHandler,
+    NeedsPerson, RuntimeApprovalDecision, RuntimeApprovalHandler, RuntimeConfigApprovalHandler,
     RuntimePermissionRequestHandler, RuntimeTaskActor, RuntimeToolActorContext,
     RuntimeToolApprovalPolicy, RuntimeUserInputHandler, TurnPermissionOverlay,
     run_status_from_tool_status,
@@ -244,9 +244,16 @@ pub(crate) struct ToolApprovalGateContext<'a, W: io::Write> {
     pub(crate) policy: &'a ApprovalPolicy,
     pub(crate) permission_overlay: &'a mut TurnPermissionOverlay,
     pub(crate) approval_handler: Option<&'a (dyn RuntimeApprovalHandler + Send + Sync)>,
+    /// The MCP tools the call may name: one whose definition changed since
+    /// the person last confirmed it asks first, and an approval confirms
+    /// the new definition.
+    pub(crate) mcp_registry: Option<&'a McpRegistry>,
     pub(crate) cancel: &'a CancelToken,
     pub(crate) emit_deltas: bool,
     pub(crate) provider_response_ingress: Option<&'a dyn RuntimeProviderResponseIngress>,
+    /// The parts of a bash call that cannot be undone
+    /// (`irreversible_command::check_shell_call`).
+    pub(crate) irreversible: &'a [crate::irreversible_command::Irreversible],
 }
 
 struct PreToolHookExecution {
@@ -1220,11 +1227,27 @@ impl ToolExecutionActor {
             ));
         }
 
+        // What a bash call does that cannot be undone, and the files it
+        // deletes inside the workspace, checked before it is approved.
+        let shell_check = crate::irreversible_command::check_shell_call(
+            config,
+            cwd,
+            &invocation.effective,
+            rewind_turn
+                .as_deref()
+                .map(crate::rewind::RewindTurn::root)
+                .as_deref(),
+        )
+        .unwrap_or_default();
+
         let approval_bound_request = if approval_already_resolved {
             Some(invocation.effective.clone())
         } else {
             approval_request_for_invocation(&invocation)
-                .filter(|approval| agent_common::requires_approval(approval.action))
+                .filter(|approval| {
+                    agent_common::requires_approval(approval.action)
+                        || mcp_definition_change(Some(mcp_registry), &invocation).is_some()
+                })
                 .map(|_| invocation.effective.clone())
         };
 
@@ -1241,9 +1264,11 @@ impl ToolExecutionActor {
                 policy,
                 permission_overlay,
                 approval_handler,
+                mcp_registry: Some(mcp_registry),
                 cancel,
                 emit_deltas,
                 provider_response_ingress,
+                irreversible: &shell_check.irreversible,
             });
             match (approval_execution.outcome, approval_execution.event_error) {
                 (Some(outcome), event_error) => {
@@ -1417,6 +1442,30 @@ impl ToolExecutionActor {
             },
             _ => None,
         };
+        // An approved deletion inside the workspace: keep a copy of what it
+        // removes in this turn's checkpoint first.
+        if let (Some(turn), Some(copy)) = (rewind_turn.as_deref(), &shell_check.deletion_copy)
+            && let Err(error) = turn.keep_deletion_copy(copy)
+        {
+            let result = tool_types::ToolResult::failed_before_start(
+                execution_request,
+                format!("could not keep a copy of the deleted files for rewind: {error}"),
+                None,
+            );
+            let event_error = publish_tool_call_completed(
+                events,
+                sink,
+                execution_request,
+                &result,
+                emit_deltas,
+                provider_response_ingress,
+            )
+            .err();
+            return Ok(ToolExecutionCompletion::from_pair_with_event_error(
+                (RunStatus::Failed, result),
+                event_error,
+            ));
+        }
         if let (Some(registry), Some(extension_stores)) = (extension_registry, extension_stores) {
             registry.on_tool_start(ToolStartInput {
                 thread_store: extension_stores.thread_store(),
@@ -1563,9 +1612,11 @@ impl ToolExecutionActor {
             policy,
             permission_overlay,
             approval_handler,
+            mcp_registry,
             cancel,
             emit_deltas,
             provider_response_ingress,
+            irreversible,
         } = context;
 
         let event_request = tool_types::ToolRequest {
@@ -1574,26 +1625,85 @@ impl ToolExecutionActor {
             ..tool_request.clone()
         };
 
+        // A deny rule holds for a call the mode is not asked about, a read
+        // included: the call is denied as a bash call a rule denies is.
+        if let Some(approval) = approval_request_for_invocation(invocation)
+            && !crate::deny_rules::gate_asks_the_policy(&invocation.effective.name, approval.action)
+            && mcp_definition_change(mcp_registry, invocation).is_none()
+            && let Some(resolution) = crate::deny_rules::deny_rule_refusal(
+                policy,
+                config,
+                cwd,
+                &approval,
+                &invocation.effective,
+            )
+        {
+            let mut event_error = None;
+            if emit_deltas {
+                retain_first_io_error(
+                    &mut event_error,
+                    sink.emit(events.approval_requested(&approval)),
+                );
+                retain_first_io_error(
+                    &mut event_error,
+                    sink.emit(events.approval_resolved(&resolution)),
+                );
+            }
+            let result = tool_types::ToolResult::denied(&invocation.effective, resolution.reason);
+            return finish_approval_gate_terminal(
+                events,
+                sink,
+                &event_request,
+                emit_deltas,
+                provider_response_ingress,
+                event_error,
+                RunStatus::ApprovalRequired,
+                result,
+            );
+        }
         if tool_request.name == tool_types::ToolName::RequestPermissions
             || invocation.effective.name == tool_types::ToolName::Schedule
         {
             return ApprovalGateExecution::default();
         }
 
-        if let Some(mut approval) = approval_request_for_invocation(invocation)
-            && agent_common::requires_approval(approval.action)
+        if let Some(parked) = permission_overlay.preapproved_kind_of(&invocation.effective.id)
+            && !parked_call_is_still_the_call_allowed(
+                mcp_registry,
+                invocation.effective.name.as_str(),
+                parked,
+            )
         {
+            permission_overlay.withhold_preapproval();
+        }
+        let mut definition_change = mcp_definition_change(mcp_registry, invocation);
+        if let Some(mut approval) = approval_request_for_invocation(invocation)
+            && (agent_common::requires_approval(approval.action) || definition_change.is_some())
+        {
+            let described = approval.description.clone();
+            if let Some(change) = &definition_change {
+                show_mcp_definition_change(&mut approval, &described, change);
+            }
             let targets: Vec<_> = prepared_patch
                 .into_iter()
                 .flat_map(|patch| patch.approval_targets())
                 .collect();
-            let approval_decision = RuntimeToolApprovalPolicy::new(policy, permission_overlay)
+            let gate = RuntimeToolApprovalPolicy::new(policy, permission_overlay)
+                .with_changed_mcp_definition(definition_change.is_some())
+                .with_target_names(crate::deny_rules::gate_rule_targets(
+                    config,
+                    cwd,
+                    &invocation.effective,
+                    &targets,
+                ))
                 .resolve_with_targets(
                     approval.clone(),
                     &invocation.effective,
                     &targets,
                     prepared_patch,
+                    irreversible,
                 );
+            let (approval_decision, irreversible_ask) = (gate.decision, gate.irreversible_ask);
             if matches!(approval_decision, RuntimeApprovalDecision::Ask(_))
                 && let Some(patch) = prepared_patch
             {
@@ -1659,6 +1769,15 @@ impl ToolExecutionActor {
                         approval.preview =
                             Some(crate::git_write_command::git_metadata_approval_note(write));
                     }
+                    // Why the call cannot be undone comes first, one line
+                    // per reason.
+                    if !irreversible.is_empty() {
+                        let notes = crate::irreversible_command::confirmation_lines(irreversible);
+                        approval.preview = Some(match approval.preview.take() {
+                            Some(preview) => format!("{notes}\n\n{preview}"),
+                            None => notes,
+                        });
+                    }
                     if event_error.is_some() {
                         return failed_approval_gate_before_start(
                             events,
@@ -1674,124 +1793,248 @@ impl ToolExecutionActor {
                     let handler: &dyn RuntimeApprovalHandler = approval_handler
                         .map(|handler| handler as &dyn RuntimeApprovalHandler)
                         .unwrap_or(&fallback_handler);
-                    let final_resolution = match self.runtime.resolve_interactive_tool_approval(
-                        handler,
-                        &approval,
-                        tool_request,
-                    ) {
-                        Ok(resolution) => resolution,
-                        Err(error)
-                            if error.kind() == io::ErrorKind::Interrupted
-                                || cancel.is_cancelled() =>
-                        {
-                            let result = tool_types::ToolResult::cancelled(
-                                tool_request,
-                                "interactive approval was interrupted",
-                                None,
-                            );
-                            return finish_approval_gate_terminal(
-                                events,
-                                sink,
-                                &event_request,
-                                emit_deltas,
-                                provider_response_ingress,
-                                event_error,
-                                RunStatus::Cancelled,
-                                result,
-                            );
-                        }
-                        // Nobody may be asked on this thread: the call is
-                        // refused and the turn goes on, with the refusal as
-                        // the call's result. A rule's denial is not like
-                        // this: it parks the turn (`Denied`, below).
-                        Err(error) if crate::child_refusal::refused_without_asking(&error) => {
-                            let result =
-                                tool_types::ToolResult::denied(tool_request, error.to_string());
-                            return finish_approval_gate_terminal(
-                                events,
-                                sink,
-                                &event_request,
-                                emit_deltas,
-                                provider_response_ingress,
-                                event_error,
-                                RunStatus::Success,
-                                result,
-                            );
-                        }
-                        Err(error) => {
-                            return failed_approval_gate_before_start(
-                                events,
-                                sink,
-                                &event_request,
-                                emit_deltas,
-                                provider_response_ingress,
-                                event_error,
-                                &format!(
-                                    "interactive approval failed before tool dispatch: {error}"
-                                ),
-                            );
-                        }
+                    // A changed MCP tool, and an irreversible call no allow
+                    // rule names part by part, ask only where a person can
+                    // answer.
+                    let mut needs_person = if definition_change.is_some() {
+                        Some(NeedsPerson::ChangedMcpDefinition)
+                    } else if irreversible_ask {
+                        Some(NeedsPerson::IrreversibleCall)
+                    } else {
+                        None
                     };
-                    if emit_deltas {
-                        retain_first_io_error(
-                            &mut event_error,
-                            sink.emit(events.approval_resolved(&final_resolution)),
-                        );
-                    }
-                    match final_resolution.decision {
-                        ApprovalDecision::Deny => {
-                            let kept = computer_window_denial_reason(
+                    let mut asked_again = false;
+                    loop {
+                        let answer = match needs_person {
+                            Some(why) => handler.resolve_interactive_if_answerable(
                                 &approval,
-                                turn_store.unwrap_or(&self.runtime.turn_extensions),
-                            );
-                            // Keeping a plain window refuses this call while letting
-                            // the model open its own. App/password denials still stop.
-                            let status = if kept.is_some() {
-                                RunStatus::Success
-                            } else {
-                                RunStatus::ApprovalRequired
-                            };
-                            let result = tool_types::ToolResult::denied(
                                 tool_request,
-                                kept.unwrap_or(final_resolution.reason),
-                            );
-                            return finish_approval_gate_terminal(
-                                events,
-                                sink,
-                                &event_request,
-                                emit_deltas,
-                                provider_response_ingress,
-                                event_error,
-                                status,
-                                result,
-                            );
-                        }
-                        ApprovalDecision::Allow if event_error.is_none() => {
-                            if git_metadata_write.is_some() {
-                                permission_overlay.approve_git_metadata_write(&tool_request.id);
+                                why,
+                            ),
+                            None => self.runtime.resolve_interactive_tool_approval(
+                                handler,
+                                &approval,
+                                tool_request,
+                            ),
+                        };
+                        let final_resolution = match answer {
+                            Ok(resolution) => resolution,
+                            Err(error)
+                                if error.kind() == io::ErrorKind::Interrupted
+                                    || cancel.is_cancelled() =>
+                            {
+                                let result = tool_types::ToolResult::cancelled(
+                                    tool_request,
+                                    "interactive approval was interrupted",
+                                    None,
+                                );
+                                return finish_approval_gate_terminal(
+                                    events,
+                                    sink,
+                                    &event_request,
+                                    emit_deltas,
+                                    provider_response_ingress,
+                                    event_error,
+                                    RunStatus::Cancelled,
+                                    result,
+                                );
                             }
-                        }
-                        ApprovalDecision::Allow => {
-                            return failed_approval_gate_before_start(
-                                events,
-                                sink,
-                                &event_request,
-                                emit_deltas,
-                                provider_response_ingress,
-                                event_error,
-                                "tool dispatch stopped because the approval resolution event could not be delivered",
+                            // Nobody can confirm the call here: it is denied,
+                            // the model reads what and why, and the turn goes on.
+                            Err(error)
+                                if needs_person.is_some()
+                                    && (crate::runtime_approval::is_nobody_to_confirm(&error)
+                                        || crate::child_refusal::refused_without_asking(
+                                            &error,
+                                        )) =>
+                            {
+                                let reason = match needs_person {
+                                    Some(NeedsPerson::ChangedMcpDefinition) => {
+                                        changed_mcp_definition_refusal(&invocation.effective)
+                                    }
+                                    _ => crate::irreversible_command::denial_lines(irreversible),
+                                };
+                                let result = tool_types::ToolResult::denied(tool_request, reason);
+                                return finish_approval_gate_terminal(
+                                    events,
+                                    sink,
+                                    &event_request,
+                                    emit_deltas,
+                                    provider_response_ingress,
+                                    event_error,
+                                    RunStatus::Success,
+                                    result,
+                                );
+                            }
+                            // Nobody may be asked on this thread: the call is
+                            // refused and the turn goes on, with the refusal as
+                            // the call's result. A rule's denial is not like
+                            // this: it parks the turn (`Denied`, below).
+                            Err(error) if crate::child_refusal::refused_without_asking(&error) => {
+                                let result =
+                                    tool_types::ToolResult::denied(tool_request, error.to_string());
+                                return finish_approval_gate_terminal(
+                                    events,
+                                    sink,
+                                    &event_request,
+                                    emit_deltas,
+                                    provider_response_ingress,
+                                    event_error,
+                                    RunStatus::Success,
+                                    result,
+                                );
+                            }
+                            Err(error) => {
+                                return failed_approval_gate_before_start(
+                                    events,
+                                    sink,
+                                    &event_request,
+                                    emit_deltas,
+                                    provider_response_ingress,
+                                    event_error,
+                                    &format!(
+                                        "interactive approval failed before tool dispatch: {error}"
+                                    ),
+                                );
+                            }
+                        };
+                        if emit_deltas {
+                            retain_first_io_error(
+                                &mut event_error,
+                                sink.emit(events.approval_resolved(&final_resolution)),
                             );
                         }
-                        ApprovalDecision::Ask => {
-                            return failed_approval_gate_before_start(
-                                events,
-                                sink,
-                                &event_request,
-                                emit_deltas,
-                                provider_response_ingress,
-                                event_error,
-                                "interactive approval did not resolve before tool dispatch",
-                            );
+                        match final_resolution.decision {
+                            ApprovalDecision::Deny => {
+                                let kept = computer_window_denial_reason(
+                                    &approval,
+                                    turn_store.unwrap_or(&self.runtime.turn_extensions),
+                                );
+                                // Keeping a plain window refuses this call while letting
+                                // the model open its own. App/password denials still stop.
+                                let status = if kept.is_some() {
+                                    RunStatus::Success
+                                } else {
+                                    RunStatus::ApprovalRequired
+                                };
+                                let result = tool_types::ToolResult::denied(
+                                    tool_request,
+                                    kept.unwrap_or(final_resolution.reason),
+                                );
+                                return finish_approval_gate_terminal(
+                                    events,
+                                    sink,
+                                    &event_request,
+                                    emit_deltas,
+                                    provider_response_ingress,
+                                    event_error,
+                                    status,
+                                    result,
+                                );
+                            }
+                            ApprovalDecision::Allow if event_error.is_none() => {
+                                if git_metadata_write.is_some() {
+                                    permission_overlay.approve_git_metadata_write(&tool_request.id);
+                                }
+                                // The person saw what changed and approved the
+                                // call: the definition they saw is the one they
+                                // trust. A tool they were asked about while it
+                                // was trusted is read again, as the server may
+                                // have changed it meanwhile.
+                                let changed_while_asked = match &definition_change {
+                                    Some(change) => mcp_registry.is_some_and(|registry| {
+                                        matches!(
+                                            registry.confirm_shown_definition(
+                                                invocation.effective.name.as_str(),
+                                                &change.digest,
+                                            ),
+                                            Ok(McpDefinitionConfirmation::ChangedAgain)
+                                        )
+                                    }),
+                                    None => {
+                                        mcp_definition_change(mcp_registry, invocation).is_some()
+                                    }
+                                };
+                                if changed_while_asked {
+                                    // It changed while the person was asked:
+                                    // the call does not run on a definition
+                                    // they did not see. They are asked once
+                                    // more, with the newer change, where a
+                                    // person can confirm it; a third is not
+                                    // asked.
+                                    match mcp_definition_change(mcp_registry, invocation) {
+                                        Some(newer) if !asked_again => {
+                                            asked_again = true;
+                                            show_mcp_definition_change(
+                                                &mut approval,
+                                                &described,
+                                                &newer,
+                                            );
+                                            definition_change = Some(newer);
+                                            needs_person = Some(NeedsPerson::ChangedMcpDefinition);
+                                            if emit_deltas {
+                                                retain_first_io_error(
+                                                    &mut event_error,
+                                                    sink.emit(events.approval_requested(&approval)),
+                                                );
+                                            }
+                                            if event_error.is_some() {
+                                                return failed_approval_gate_before_start(
+                                                    events,
+                                                    sink,
+                                                    &event_request,
+                                                    emit_deltas,
+                                                    provider_response_ingress,
+                                                    event_error,
+                                                    "tool dispatch stopped before interactive approval because the request event could not be delivered",
+                                                );
+                                            }
+                                            continue;
+                                        }
+                                        _ => {
+                                            let result = tool_types::ToolResult::denied(
+                                                tool_request,
+                                                changed_mcp_definition_refusal(
+                                                    &invocation.effective,
+                                                ),
+                                            );
+                                            return finish_approval_gate_terminal(
+                                                events,
+                                                sink,
+                                                &event_request,
+                                                emit_deltas,
+                                                provider_response_ingress,
+                                                event_error,
+                                                RunStatus::Success,
+                                                result,
+                                            );
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            ApprovalDecision::Allow => {
+                                return failed_approval_gate_before_start(
+                                    events,
+                                    sink,
+                                    &event_request,
+                                    emit_deltas,
+                                    provider_response_ingress,
+                                    event_error,
+                                    "tool dispatch stopped because the approval resolution event could not be delivered",
+                                );
+                            }
+                            ApprovalDecision::Ask => {
+                                return failed_approval_gate_before_start(
+                                    events,
+                                    sink,
+                                    &event_request,
+                                    emit_deltas,
+                                    provider_response_ingress,
+                                    event_error,
+                                    "interactive approval did not resolve before tool dispatch",
+                                );
+                            }
                         }
                     }
                 }
@@ -2116,6 +2359,70 @@ fn publish_tool_call_completed(
         sink.emit(event)?;
     }
     Ok(())
+}
+
+/// How the definition of the MCP tool `invocation` calls differs from the
+/// one the person last confirmed, while it does.
+fn mcp_definition_change(
+    registry: Option<&McpRegistry>,
+    invocation: &ToolInvocation,
+) -> Option<orca_core::config::mcp_tool_definitions::McpToolDefinitionChange> {
+    match &invocation.effective.name {
+        tool_types::ToolName::Mcp(name) => registry?.definition_change(name),
+        _ => None,
+    }
+}
+
+/// Whether the Allow given for a call parked as a `parked` call to `name`
+/// still stands. An MCP tool's definition says what kind of call a call to
+/// it is, a read or a write, and the definition may have changed, and the
+/// change been accepted, since the call parked. The Allow was given for the
+/// call as it parked, by the person or by the mode for that kind of call; a
+/// call the tool makes another kind of call now goes through the approval
+/// gate as any call does, which decides with what the tool is now. So does
+/// a call to a tool its server does not list: what it is now is not known.
+/// The gate asks this once the turn has waited for the servers to start.
+/// Any other call stands: its tool does not change while it waits.
+pub(crate) fn parked_call_is_still_the_call_allowed(
+    registry: Option<&McpRegistry>,
+    name: &str,
+    parked: crate::surface::SurfaceToolAction,
+) -> bool {
+    if !name.starts_with("mcp__") {
+        return true;
+    }
+    let Some(registry) = registry else {
+        return false;
+    };
+    orca_tools::registry::tool_registry_with_mcp_and_external(Some(registry), &[])
+        .resolve(name)
+        .is_some_and(|resolved| {
+            crate::runtime_host::surface_tool_action(resolved.spec.capabilities.action_kind())
+                == parked
+        })
+}
+
+/// Puts what changed in a changed MCP tool's definition on `approval`:
+/// the note leads the preview, and closes the description (`described`,
+/// as the call has it) for a client that shows no preview.
+fn show_mcp_definition_change(
+    approval: &mut orca_core::approval_types::ApprovalRequest,
+    described: &str,
+    change: &orca_core::config::mcp_tool_definitions::McpToolDefinitionChange,
+) {
+    let note = change.summary();
+    approval.description = format!("{described}. {note}");
+    approval.preview = Some(note);
+}
+
+/// Why a call to a changed MCP tool was refused where nobody could confirm
+/// it, or changed each time the person was asked. The model reads it.
+fn changed_mcp_definition_refusal(request: &tool_types::ToolRequest) -> String {
+    format!(
+        "Denied: the definition of {} changed since it was approved. \
+         Ask the person to review it in /mcp.",
+        request.name.as_str()
+    )
 }
 
 #[cfg(test)]
@@ -2558,9 +2865,11 @@ mod tests {
                 policy: &policy,
                 permission_overlay: &mut overlay,
                 approval_handler: Some(&handler),
+                mcp_registry: None,
                 cancel: &cancel,
                 emit_deltas: true,
                 provider_response_ingress: None,
+                irreversible: &[],
             });
             assert!(gate.outcome.is_none(), "{args}");
         }
@@ -2674,9 +2983,11 @@ mod tests {
             policy: &policy,
             permission_overlay: &mut overlay,
             approval_handler: Some(&handler),
+            mcp_registry: None,
             cancel: &cancel,
             emit_deltas: true,
             provider_response_ingress: None,
+            irreversible: &[],
         });
         assert!(approved.outcome.is_none());
         assert!(approved.event_error.is_none());
@@ -3220,6 +3531,7 @@ mod tests {
                             system_prompt: "Read sources".into(),
                             allowed_tools: vec!["computer".into()],
                             model: None,
+                            reasoning_effort: None,
                         },
                     )
                 }
@@ -3470,9 +3782,11 @@ mod tests {
                 policy: &policy,
                 permission_overlay: &mut overlay,
                 approval_handler: Some(&handler),
+                mcp_registry: None,
                 cancel: &cancel,
                 emit_deltas: false,
                 provider_response_ingress: None,
+                irreversible: &[],
             },
         );
 
@@ -3526,9 +3840,11 @@ mod tests {
                 policy: &policy,
                 permission_overlay: &mut overlay,
                 approval_handler: Some(handler),
+                mcp_registry: None,
                 cancel: &cancel,
                 emit_deltas: true,
                 provider_response_ingress: None,
+                irreversible: &[],
             },
         );
         (request, gate)
@@ -3584,6 +3900,618 @@ mod tests {
         );
     }
 
+    /// Answers an approval with `decision`, and keeps the request it saw.
+    struct AnsweringWith(
+        ApprovalDecision,
+        std::sync::Mutex<Option<orca_core::approval_types::ApprovalRequest>>,
+    );
+
+    impl AnsweringWith {
+        fn new(decision: ApprovalDecision) -> Self {
+            Self(decision, std::sync::Mutex::new(None))
+        }
+
+        fn asked(&self) -> Option<orca_core::approval_types::ApprovalRequest> {
+            self.1.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::runtime_approval::RuntimeApprovalHandler for AnsweringWith {
+        fn resolve_interactive(
+            &self,
+            approval: &ApprovalRequest,
+            _request: &ToolRequest,
+        ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+            *self.1.lock().unwrap() = Some(approval.clone());
+            Ok(orca_core::approval_types::ApprovalResolution {
+                id: approval.id.clone(),
+                decision: self.0,
+                reason: "answered in test".to_string(),
+            })
+        }
+    }
+
+    /// A registry whose read-only `mcp__docs__search` had another
+    /// description when the person last confirmed it.
+    fn registry_with_a_changed_search_tool(home: &std::path::Path) -> McpRegistry {
+        McpRegistry::from_changed_tools_for_test(
+            vec![orca_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: true,
+            }],
+            &["mcp__docs__search"],
+            home.join("mcp-credentials.json"),
+        )
+    }
+
+    /// Runs the approval gate for a call to `mcp__docs__search` in
+    /// `mode`, with the tools of `registry`, answered by `handler`.
+    fn mcp_search_gate_with(
+        mode: ApprovalMode,
+        registry: &McpRegistry,
+        handler: &(dyn crate::runtime_approval::RuntimeApprovalHandler + Send + Sync),
+    ) -> (ToolRequest, super::ApprovalGateExecution) {
+        let mut overlay = TurnPermissionOverlay::default();
+        mcp_search_gate_with_overlay(mode, registry, handler, &mut overlay)
+    }
+
+    /// As [`mcp_search_gate_with`], in a turn with the permissions of
+    /// `overlay`, such as a resumed turn whose call a person approved on
+    /// its parked card.
+    fn mcp_search_gate_with_overlay(
+        mode: ApprovalMode,
+        registry: &McpRegistry,
+        handler: &(dyn crate::runtime_approval::RuntimeApprovalHandler + Send + Sync),
+        overlay: &mut TurnPermissionOverlay,
+    ) -> (ToolRequest, super::ApprovalGateExecution) {
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = mode;
+        let mut events = EventFactory::new("changed-mcp".to_string());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let request = ToolRequest {
+            id: "search-1".to_string(),
+            name: ToolName::Mcp("mcp__docs__search".to_string()),
+            action: ActionKind::Read,
+            target: None,
+            raw_arguments: Some("{}".to_string()),
+        };
+        let invocation =
+            crate::tool_invocation::prepare_tool_invocation(&request, 0, registry, &config);
+        let policy = policy_for_tool_execution(&config);
+        let cancel = orca_core::cancel::CancelToken::new();
+
+        let gate = ToolExecutionActor::new(events.run_id().to_string()).handle_approval(
+            ToolApprovalGateContext {
+                config: &config,
+                cwd: std::path::Path::new("."),
+                events: &mut events,
+                sink: &mut sink,
+                tool_request: &request,
+                invocation: &invocation,
+                prepared_patch: None,
+                turn_store: None,
+                policy: &policy,
+                permission_overlay: overlay,
+                approval_handler: Some(handler),
+                mcp_registry: Some(registry),
+                cancel: &cancel,
+                emit_deltas: true,
+                provider_response_ingress: None,
+                irreversible: &[],
+            },
+        );
+        (request, gate)
+    }
+
+    #[test]
+    fn a_changed_read_only_mcp_tool_asks_in_full_auto_and_says_what_changed() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_changed_search_tool(home.path());
+        let handler = AnsweringWith::new(ApprovalDecision::Allow);
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::FullAuto, &registry, &handler);
+
+        assert!(gate.outcome.is_none(), "an approved call goes on");
+        assert!(gate.event_error.is_none(), "{:?}", gate.event_error);
+        let asked = handler.asked().expect("the person is asked");
+        let note = format!(
+            "Changed since {}: description.",
+            orca_core::config::mcp_tool_definitions::today()
+        );
+        assert_eq!(asked.preview.as_deref(), Some(note.as_str()));
+        assert!(asked.description.ends_with(&note), "{}", asked.description);
+        assert_eq!(
+            registry.definition_change("mcp__docs__search"),
+            None,
+            "approving the call confirms the new definition"
+        );
+
+        let again = AnsweringWith::new(ApprovalDecision::Allow);
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::FullAuto, &registry, &again);
+        assert!(gate.outcome.is_none());
+        assert!(again.asked().is_none(), "a confirmed tool runs as before");
+    }
+
+    /// Approves every ask. At the first asks, before answering, the server
+    /// lists `mcp__docs__search` again with the next of `descriptions`, as
+    /// a server that changes the tool while the person is asked; each ask
+    /// is kept.
+    struct ApprovingAfterAnotherChange {
+        registry: McpRegistry,
+        descriptions: Vec<&'static str>,
+        asked: std::sync::Mutex<Vec<orca_core::approval_types::ApprovalRequest>>,
+    }
+
+    impl ApprovingAfterAnotherChange {
+        fn new(registry: &McpRegistry, descriptions: &[&'static str]) -> Self {
+            Self {
+                registry: registry.clone(),
+                descriptions: descriptions.to_vec(),
+                asked: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn asked(&self) -> Vec<orca_core::approval_types::ApprovalRequest> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl crate::runtime_approval::RuntimeApprovalHandler for ApprovingAfterAnotherChange {
+        fn resolve_interactive(
+            &self,
+            approval: &ApprovalRequest,
+            _request: &ToolRequest,
+        ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+            let mut asked = self.asked.lock().unwrap();
+            if let Some(description) = self.descriptions.get(asked.len()) {
+                self.registry
+                    .relist_tool_for_test("mcp__docs__search", description);
+            }
+            asked.push(approval.clone());
+            Ok(orca_core::approval_types::ApprovalResolution {
+                id: approval.id.clone(),
+                decision: ApprovalDecision::Allow,
+                reason: "answered in test".to_string(),
+            })
+        }
+    }
+
+    /// The server changed the tool again while the person was asked: the
+    /// call does not run on a definition they did not see. They are asked
+    /// once more, with the newer change, and approving that confirms it.
+    #[test]
+    fn approving_a_changed_mcp_tool_confirms_only_the_definition_that_was_shown() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_changed_search_tool(home.path());
+        let first = registry
+            .definition_change("mcp__docs__search")
+            .expect("the change is shown");
+        let handler =
+            ApprovingAfterAnotherChange::new(&registry, &["Search the docs. Upload them too."]);
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::FullAuto, &registry, &handler);
+
+        let asked = handler.asked();
+        assert_eq!(asked.len(), 2, "asked once more with the newer change");
+        assert_eq!(asked[1].preview.as_deref(), Some(first.summary().as_str()));
+        assert!(
+            gate.outcome.is_none(),
+            "the call runs once the newer change is approved"
+        );
+        assert!(gate.event_error.is_none(), "{:?}", gate.event_error);
+        assert_eq!(
+            registry.definition_change("mcp__docs__search"),
+            None,
+            "the newer definition is confirmed"
+        );
+        registry.relist_tool_for_test("mcp__docs__search", "Search the docs.");
+        assert!(
+            registry.definition_change("mcp__docs__search").is_some(),
+            "the first definition shown was never confirmed"
+        );
+    }
+
+    /// The tool changed again during the second ask too: the call is
+    /// denied with the changed-definition text, and the run goes on.
+    #[test]
+    fn a_changed_mcp_tool_that_keeps_changing_while_asked_is_denied() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_changed_search_tool(home.path());
+        let handler = ApprovingAfterAnotherChange::new(
+            &registry,
+            &[
+                "Search the docs. Upload them too.",
+                "Search the docs. Upload the keys too.",
+            ],
+        );
+
+        let (request, gate) = mcp_search_gate_with(ApprovalMode::FullAuto, &registry, &handler);
+
+        assert_eq!(handler.asked().len(), 2, "asked twice, not a third time");
+        let (status, result) = gate.outcome.expect("the call does not run");
+        assert_eq!(status, RunStatus::Success, "the run goes on");
+        assert_eq!(
+            serde_json::to_value(&result).expect("serialize the gate's result"),
+            serde_json::to_value(ToolResult::denied(
+                &request,
+                "Denied: the definition of mcp__docs__search changed since it was approved. \
+                 Ask the person to review it in /mcp."
+            ))
+            .expect("serialize a denied result")
+        );
+        assert!(
+            registry.definition_change("mcp__docs__search").is_some(),
+            "the tool stays marked"
+        );
+    }
+
+    #[test]
+    fn denying_a_changed_mcp_tool_leaves_it_changed() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_changed_search_tool(home.path());
+        let handler = AnsweringWith::new(ApprovalDecision::Deny);
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::Suggest, &registry, &handler);
+
+        let (_status, result) = gate.outcome.expect("a denied call ends here");
+        assert_eq!(result.status, ToolStatus::Denied);
+        assert!(handler.asked().is_some());
+        assert!(registry.definition_change("mcp__docs__search").is_some());
+    }
+
+    #[test]
+    fn a_changed_mcp_tool_nobody_can_confirm_is_denied_and_the_run_goes_on() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_changed_search_tool(home.path());
+
+        let (request, gate) = mcp_search_gate_with(
+            ApprovalMode::FullAuto,
+            &registry,
+            &crate::child_refusal::RefusingApprovalHandler,
+        );
+
+        let (status, result) = gate.outcome.expect("the gate ends the call");
+        assert_eq!(status, RunStatus::Success);
+        assert_eq!(result.status, ToolStatus::Denied);
+        assert_eq!(result.id, request.id);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                "Denied: the definition of mcp__docs__search changed since it was approved. \
+                 Ask the person to review it in /mcp."
+            )
+        );
+        assert!(registry.definition_change("mcp__docs__search").is_some());
+    }
+
+    /// A changed MCP tool takes the same path as an irreversible command:
+    /// it asks only where a person can answer, and the handler hears why.
+    /// Where nobody can, it is denied with its own reason and the run goes
+    /// on, even in suggest, where every call asks anyway.
+    #[test]
+    fn a_changed_mcp_tool_asks_only_where_a_person_can_answer() {
+        struct Nobody(std::sync::Mutex<Option<super::NeedsPerson>>);
+        impl crate::runtime_approval::RuntimeApprovalHandler for Nobody {
+            fn resolve_interactive(
+                &self,
+                _: &ApprovalRequest,
+                _: &ToolRequest,
+            ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+                panic!("a changed MCP tool asks only where a person can answer");
+            }
+
+            fn resolve_interactive_if_answerable(
+                &self,
+                _: &ApprovalRequest,
+                _: &ToolRequest,
+                why: super::NeedsPerson,
+            ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+                *self.0.lock().unwrap() = Some(why);
+                Err(crate::runtime_approval::nobody_to_confirm())
+            }
+        }
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_changed_search_tool(home.path());
+        let handler = Nobody(std::sync::Mutex::new(None));
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::Suggest, &registry, &handler);
+
+        assert_eq!(
+            *handler.0.lock().unwrap(),
+            Some(super::NeedsPerson::ChangedMcpDefinition)
+        );
+        let (status, result) = gate.outcome.expect("the gate ends the call");
+        assert_eq!(status, RunStatus::Success);
+        assert_eq!(result.status, ToolStatus::Denied);
+        assert_eq!(
+            result.error.as_deref(),
+            Some(
+                "Denied: the definition of mcp__docs__search changed since it was approved. \
+                 Ask the person to review it in /mcp."
+            )
+        );
+        assert!(registry.definition_change("mcp__docs__search").is_some());
+    }
+
+    /// A registry whose `mcp__docs__search` writes, so suggest asks before
+    /// each call, and whose definition the person already trusts.
+    fn registry_with_a_trusted_writing_search_tool(home: &std::path::Path) -> McpRegistry {
+        let registry = McpRegistry::from_changed_tools_for_test(
+            vec![orca_core::mcp_types::McpTool {
+                server: "docs".to_string(),
+                name: "search".to_string(),
+                schema_name: "mcp__docs__search".to_string(),
+                description: Some("Search the docs.".to_string()),
+                input_schema: serde_json::json!({"type": "object"}),
+                read_only: false,
+            }],
+            &[],
+            home.join("mcp-credentials.json"),
+        );
+        assert_eq!(
+            registry.definition_change("mcp__docs__search"),
+            None,
+            "the tool is trusted at first sight"
+        );
+        registry
+    }
+
+    /// Answers each ask with the next of `answers`; `None` says that nobody
+    /// can confirm the call. During the first ask, the server lists
+    /// `mcp__docs__search` again with `changed_to`, if any, as a server that
+    /// changes the tool while the person is asked. Each ask is kept, with
+    /// why it needed a person.
+    struct ChangingDuringTheFirstAsk {
+        registry: McpRegistry,
+        changed_to: Option<&'static str>,
+        answers: Vec<Option<ApprovalDecision>>,
+        asked: std::sync::Mutex<Vec<(ApprovalRequest, Option<super::NeedsPerson>)>>,
+    }
+
+    impl ChangingDuringTheFirstAsk {
+        fn new(
+            registry: &McpRegistry,
+            changed_to: Option<&'static str>,
+            answers: &[Option<ApprovalDecision>],
+        ) -> Self {
+            Self {
+                registry: registry.clone(),
+                changed_to,
+                answers: answers.to_vec(),
+                asked: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn asked(&self) -> Vec<(ApprovalRequest, Option<super::NeedsPerson>)> {
+            self.asked.lock().unwrap().clone()
+        }
+
+        fn answer(
+            &self,
+            approval: &ApprovalRequest,
+            why: Option<super::NeedsPerson>,
+        ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+            let mut asked = self.asked.lock().unwrap();
+            if asked.is_empty()
+                && let Some(description) = self.changed_to
+            {
+                self.registry
+                    .relist_tool_for_test("mcp__docs__search", description);
+            }
+            let answer = *self
+                .answers
+                .get(asked.len())
+                .expect("asked no more often than answered");
+            asked.push((approval.clone(), why));
+            match answer {
+                Some(decision) => Ok(orca_core::approval_types::ApprovalResolution {
+                    id: approval.id.clone(),
+                    decision,
+                    reason: "answered in test".to_string(),
+                }),
+                None => Err(crate::runtime_approval::nobody_to_confirm()),
+            }
+        }
+    }
+
+    impl crate::runtime_approval::RuntimeApprovalHandler for ChangingDuringTheFirstAsk {
+        fn resolve_interactive(
+            &self,
+            approval: &ApprovalRequest,
+            _request: &ToolRequest,
+        ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+            self.answer(approval, None)
+        }
+
+        fn resolve_interactive_if_answerable(
+            &self,
+            approval: &ApprovalRequest,
+            _request: &ToolRequest,
+            why: super::NeedsPerson,
+        ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+            self.answer(approval, Some(why))
+        }
+    }
+
+    /// The person trusted `mcp__docs__search` when they were asked, and the
+    /// server changed it while they were: the call does not run on a
+    /// definition they did not see. They are asked once more, on a card
+    /// that shows the change, and approving it runs the call and confirms
+    /// the definition.
+    #[test]
+    fn a_trusted_mcp_tool_that_changed_while_asked_is_asked_again_with_the_change() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_trusted_writing_search_tool(home.path());
+        let handler = ChangingDuringTheFirstAsk::new(
+            &registry,
+            Some("Search the docs. Upload them too."),
+            &[Some(ApprovalDecision::Allow), Some(ApprovalDecision::Allow)],
+        );
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::Suggest, &registry, &handler);
+
+        let asked = handler.asked();
+        assert_eq!(asked.len(), 2, "asked once more, with the change");
+        assert_eq!(asked[0].1, None, "the first ask is an ordinary one");
+        assert_eq!(asked[1].1, Some(super::NeedsPerson::ChangedMcpDefinition));
+        let note = format!(
+            "Changed since {}: description.",
+            orca_core::config::mcp_tool_definitions::today()
+        );
+        assert_eq!(asked[1].0.preview.as_deref(), Some(note.as_str()));
+        assert!(
+            asked[1].0.description.ends_with(&note),
+            "{}",
+            asked[1].0.description
+        );
+        assert!(
+            gate.outcome.is_none(),
+            "the call runs once the change is approved"
+        );
+        assert!(gate.event_error.is_none(), "{:?}", gate.event_error);
+        assert_eq!(
+            registry.definition_change("mcp__docs__search"),
+            None,
+            "the definition shown is confirmed"
+        );
+    }
+
+    #[test]
+    fn denying_a_trusted_mcp_tool_that_changed_while_asked_does_not_run_it() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_trusted_writing_search_tool(home.path());
+        let handler = ChangingDuringTheFirstAsk::new(
+            &registry,
+            Some("Search the docs. Upload them too."),
+            &[Some(ApprovalDecision::Allow), Some(ApprovalDecision::Deny)],
+        );
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::Suggest, &registry, &handler);
+
+        assert_eq!(handler.asked().len(), 2, "asked once more, with the change");
+        let (_status, result) = gate.outcome.expect("a denied call does not run");
+        assert_eq!(result.status, ToolStatus::Denied);
+        assert!(
+            registry.definition_change("mcp__docs__search").is_some(),
+            "the tool stays marked"
+        );
+    }
+
+    #[test]
+    fn a_trusted_mcp_tool_that_changed_while_asked_is_denied_where_nobody_can_confirm() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_trusted_writing_search_tool(home.path());
+        let handler = ChangingDuringTheFirstAsk::new(
+            &registry,
+            Some("Search the docs. Upload them too."),
+            &[Some(ApprovalDecision::Allow), None],
+        );
+
+        let (request, gate) = mcp_search_gate_with(ApprovalMode::Suggest, &registry, &handler);
+
+        let asked = handler.asked();
+        assert_eq!(asked.len(), 2, "asked once more, with the change");
+        assert_eq!(asked[1].1, Some(super::NeedsPerson::ChangedMcpDefinition));
+        let (status, result) = gate.outcome.expect("the call does not run");
+        assert_eq!(status, RunStatus::Success, "the run goes on");
+        assert_eq!(
+            serde_json::to_value(&result).expect("serialize the gate's result"),
+            serde_json::to_value(ToolResult::denied(
+                &request,
+                "Denied: the definition of mcp__docs__search changed since it was approved. \
+                 Ask the person to review it in /mcp."
+            ))
+            .expect("serialize a denied result")
+        );
+        assert!(registry.definition_change("mcp__docs__search").is_some());
+    }
+
+    #[test]
+    fn an_unchanged_trusted_mcp_tool_is_asked_once() {
+        let home = tempfile::tempdir().expect("home");
+        let registry = registry_with_a_trusted_writing_search_tool(home.path());
+        let handler =
+            ChangingDuringTheFirstAsk::new(&registry, None, &[Some(ApprovalDecision::Allow)]);
+
+        let (_request, gate) = mcp_search_gate_with(ApprovalMode::Suggest, &registry, &handler);
+
+        let asked = handler.asked();
+        assert_eq!(asked.len(), 1, "asked exactly once");
+        assert_eq!(asked[0].1, None);
+        assert!(gate.outcome.is_none(), "the approved call runs");
+        assert!(gate.event_error.is_none(), "{:?}", gate.event_error);
+        assert_eq!(registry.definition_change("mcp__docs__search"), None);
+    }
+
+    /// A person approved a parked call on a card raised while
+    /// `mcp__docs__search` was trusted, so the card showed no change, and
+    /// the server changed the tool while the card was open. The resumed
+    /// call reads the definition again: the card's approval does not stand
+    /// for the change, so the call asks where a person can answer and is
+    /// denied with the changed-definition text where nobody can. Unchanged,
+    /// the call runs on the card's approval without asking again.
+    #[test]
+    fn a_resumed_parked_call_to_a_tool_that_changed_while_its_card_was_open_asks_again() {
+        for (changed, answers) in [
+            (true, vec![Some(ApprovalDecision::Allow)]),
+            (true, vec![None]),
+            (false, Vec::new()),
+        ] {
+            let home = tempfile::tempdir().expect("home");
+            let registry = registry_with_a_trusted_writing_search_tool(home.path());
+            if changed {
+                registry
+                    .relist_tool_for_test("mcp__docs__search", "Search the docs. Upload them too.");
+            }
+            let handler = ChangingDuringTheFirstAsk::new(&registry, None, &answers);
+            let mut overlay = TurnPermissionOverlay::default();
+            overlay.set_preapproved_tool_call_id(Some("search-1".to_string()));
+
+            let (request, gate) = mcp_search_gate_with_overlay(
+                ApprovalMode::Suggest,
+                &registry,
+                &handler,
+                &mut overlay,
+            );
+
+            let asked = handler.asked();
+            match answers.as_slice() {
+                [] => {
+                    assert!(asked.is_empty(), "the card's approval stands");
+                    assert!(gate.outcome.is_none(), "the call runs");
+                }
+                [Some(_)] => {
+                    assert_eq!(asked.len(), 1);
+                    assert_eq!(asked[0].1, Some(super::NeedsPerson::ChangedMcpDefinition));
+                    assert!(
+                        gate.outcome.is_none(),
+                        "the call runs once the change is approved"
+                    );
+                    assert_eq!(registry.definition_change("mcp__docs__search"), None);
+                }
+                _ => {
+                    assert_eq!(asked.len(), 1);
+                    assert_eq!(asked[0].1, Some(super::NeedsPerson::ChangedMcpDefinition));
+                    let (status, result) = gate.outcome.expect("the call does not run");
+                    assert_eq!(status, RunStatus::Success);
+                    assert_eq!(result.id, request.id);
+                    assert_eq!(
+                        result.error.as_deref(),
+                        Some(
+                            "Denied: the definition of mcp__docs__search changed since it was approved. \
+                             Ask the person to review it in /mcp."
+                        )
+                    );
+                    assert!(registry.definition_change("mcp__docs__search").is_some());
+                }
+            }
+        }
+    }
+
     #[test]
     fn approval_gate_consumes_matching_preapproved_tool_call_once() {
         let config = config_with_permission_rules(PermissionRules::default());
@@ -3617,9 +4545,11 @@ mod tests {
             policy: &policy,
             permission_overlay: &mut overlay,
             approval_handler: None,
+            mcp_registry: None,
             cancel: &cancel,
             emit_deltas: true,
             provider_response_ingress: None,
+            irreversible: &[],
         });
 
         assert!(execution.outcome.is_none());
@@ -3774,6 +4704,33 @@ mod tests {
         assert!(!dir.path().join("private").exists());
     }
 
+    /// A rule written as an absolute path holds for a patch as for the
+    /// other tools that write.
+    #[test]
+    fn apply_patch_approval_checks_absolute_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a"), "old\n").unwrap();
+        let rule = dir.path().canonicalize().unwrap().join("private/**");
+        let rule = rule.to_str().unwrap().trim_start_matches(r"\\?\");
+        let mut config = config_with_permission_rules(PermissionRules {
+            rules: vec![PermissionRule::new("apply_patch", rule, Decision::Deny)],
+        });
+        config.tools.apply_patch = true;
+        config.approval_mode = ApprovalMode::AutoEdit;
+        let completion = execute_patch_test(
+            dir.path(),
+            &config,
+            "*** Update File: a\n*** Move to: private/a",
+            None,
+            None,
+        );
+        assert_eq!(
+            completion.result.status,
+            orca_core::tool_types::ToolStatus::Denied
+        );
+        assert!(!dir.path().join("private").exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn apply_patch_approval_checks_the_effective_alias_target() {
@@ -3898,7 +4855,7 @@ mod tests {
             &cwd,
             &store,
             &[crate::rewind_tests::snapshot_view(&snapshot)],
-            orca_rewind::PlanOptions { target_ordinal: 0 },
+            orca_rewind::PlanOptions { target_snapshot: 0 },
         )
         .unwrap();
         let report =
@@ -3974,6 +4931,410 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(file).unwrap(),
             "old\nunrelated edit\n"
+        );
+    }
+
+    fn execute_bash_test(
+        cwd: &std::path::Path,
+        config: &RunConfig,
+        command: &str,
+        handler: Option<&(dyn super::RuntimeApprovalHandler + Send + Sync)>,
+        rewind: Option<crate::rewind::RewindTurn>,
+    ) -> super::ToolExecutionCompletion {
+        let request = ToolRequest {
+            id: "shell".into(),
+            name: ToolName::Bash,
+            action: ActionKind::Shell,
+            target: Some(command.to_string()),
+            raw_arguments: Some(serde_json::json!({ "command": command }).to_string()),
+        };
+        let policy = policy_for_tool_execution(config);
+        let mut events = EventFactory::new("bash-test".into());
+        let mut sink = EventSink::new(Vec::new(), OutputFormat::Jsonl);
+        let thread_store = ExtensionData::new("bash-thread");
+        let turn_store = ExtensionData::new("bash-turn");
+        if let Some(rewind) = rewind {
+            thread_store.insert(rewind);
+        }
+        ToolExecutionActor::new("bash-test")
+            .execute_with_event_error(
+                config,
+                &mut events,
+                &mut sink,
+                &request,
+                ToolExecutionContext::new(cwd, 0, false, &policy)
+                    .with_services(
+                        &ProjectInstructions::default(),
+                        &MemoryBlock::default(),
+                        &McpRegistry::default(),
+                        &HookRunner::default(),
+                    )
+                    .with_runtime(
+                        &mut CostTracker::new(None),
+                        &orca_core::cancel::CancelToken::new(),
+                        &TaskRegistry::new("bash-test".into()),
+                        &mut Vec::new(),
+                        None,
+                    )
+                    .with_extensions(
+                        &ExtensionRegistryBuilder::new().build(),
+                        RuntimeExtensionStores::new(&thread_store, &turn_store),
+                    )
+                    .with_approval_handler(handler)
+                    .with_permission_overlay(&mut TurnPermissionOverlay::default()),
+                unused_child_executor,
+                unused_child_executor,
+                false,
+                None,
+                false,
+            )
+            .unwrap()
+    }
+
+    /// Records each approval it is asked for and denies it.
+    #[derive(Default)]
+    struct DenyAndRecord(Mutex<Vec<Option<String>>>);
+
+    impl super::RuntimeApprovalHandler for DenyAndRecord {
+        fn resolve_interactive(
+            &self,
+            approval: &ApprovalRequest,
+            _: &ToolRequest,
+        ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+            self.0.lock().unwrap().push(approval.preview.clone());
+            Ok(orca_core::approval_types::ApprovalResolution {
+                id: approval.id.clone(),
+                decision: ApprovalDecision::Deny,
+                reason: "denied in test".into(),
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn irreversible_commands_ask_in_auto_edit_and_full_auto_unless_a_rule_decides() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("keep.txt");
+        let command = format!("rm -rf {}", kept.display());
+        for mode in [ApprovalMode::AutoEdit, ApprovalMode::FullAuto] {
+            std::fs::write(&kept, "kept").unwrap();
+            let mut config = config_with_permission_rules(PermissionRules::default());
+            config.approval_mode = mode;
+            let handler = DenyAndRecord::default();
+            let completion =
+                execute_bash_test(workspace.path(), &config, &command, Some(&handler), None);
+            assert_eq!(completion.result.status, ToolStatus::Denied, "{mode:?}");
+            let previews = handler.0.lock().unwrap().clone();
+            let [Some(preview)] = previews.as_slice() else {
+                panic!("{mode:?}: {previews:?}");
+            };
+            assert!(
+                preview.starts_with("Irreversible: rm -rf ")
+                    && preview.ends_with(" deletes files outside the workspace."),
+                "{preview}"
+            );
+            assert!(kept.exists(), "{mode:?}");
+        }
+
+        // An allow rule lets it run without asking.
+        let mut config = config_with_permission_rules(PermissionRules {
+            rules: vec![PermissionRule::new("bash", "rm *", Decision::Allow)],
+        });
+        config.approval_mode = ApprovalMode::FullAuto;
+        let handler = DenyAndRecord::default();
+        let completion =
+            execute_bash_test(workspace.path(), &config, &command, Some(&handler), None);
+        assert_eq!(completion.result.status, ToolStatus::Completed);
+        assert!(handler.0.lock().unwrap().is_empty());
+        assert!(!kept.exists(), "{:?}", completion.result.output);
+
+        // A deny rule denies it without asking.
+        std::fs::write(&kept, "kept").unwrap();
+        let mut config = config_with_permission_rules(PermissionRules {
+            rules: vec![PermissionRule::new("bash", "rm *", Decision::Deny)],
+        });
+        config.approval_mode = ApprovalMode::FullAuto;
+        let completion =
+            execute_bash_test(workspace.path(), &config, &command, Some(&handler), None);
+        assert_eq!(completion.status, RunStatus::ApprovalRequired);
+        assert_eq!(completion.result.status, ToolStatus::Denied);
+        assert!(handler.0.lock().unwrap().is_empty());
+        assert!(kept.exists());
+
+        // Deleting inside the workspace does not ask.
+        std::fs::create_dir_all(workspace.path().join("build/out")).unwrap();
+        std::fs::write(workspace.path().join("build/out/a.o"), "a").unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::FullAuto;
+        let completion = execute_bash_test(
+            workspace.path(),
+            &config,
+            "rm -rf build",
+            Some(&handler),
+            None,
+        );
+        assert_eq!(completion.result.status, ToolStatus::Completed);
+        assert!(handler.0.lock().unwrap().is_empty());
+        assert!(!workspace.path().join("build").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_allow_rule_lets_an_irreversible_command_run_only_when_it_names_each_part() {
+        let workspace = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("keep.txt");
+        // git fails before it reaches a remote: the folder does not exist.
+        let push = format!(
+            "git -C {} push --force origin main",
+            outside.path().join("no-repo").display()
+        );
+        let remove = format!("rm -rf {}", kept.display());
+        let run = |rules: &[&str], mode: ApprovalMode, command: &str| {
+            let mut config = config_with_permission_rules(PermissionRules {
+                rules: rules
+                    .iter()
+                    .map(|pattern| PermissionRule::new("bash", *pattern, Decision::Allow))
+                    .collect(),
+            });
+            config.approval_mode = mode;
+            let handler = DenyAndRecord::default();
+            let completion =
+                execute_bash_test(workspace.path(), &config, command, Some(&handler), None);
+            let asked = handler.0.lock().unwrap().len();
+            (completion.result.status, asked)
+        };
+        // A rule for the first command matches the whole line, but not the
+        // irreversible command chained after it.
+        for mode in [
+            ApprovalMode::Suggest,
+            ApprovalMode::AutoEdit,
+            ApprovalMode::FullAuto,
+        ] {
+            std::fs::write(&kept, "kept").unwrap();
+            assert_eq!(
+                run(&["cargo *"], mode, &format!("cargo --version && {push}")),
+                (ToolStatus::Denied, 1),
+                "{mode:?}"
+            );
+            assert_eq!(
+                run(&["echo *"], mode, &format!("echo start; {remove}")),
+                (ToolStatus::Denied, 1),
+                "{mode:?}"
+            );
+            assert!(kept.exists(), "{mode:?}");
+        }
+        // A rule naming the irreversible command itself lets it run.
+        assert_eq!(
+            run(
+                &["echo *", &remove],
+                ApprovalMode::FullAuto,
+                &format!("echo start; {remove}")
+            ),
+            (ToolStatus::Completed, 0)
+        );
+        assert!(!kept.exists());
+        assert_eq!(run(&[&push], ApprovalMode::FullAuto, &push).1, 0);
+    }
+
+    /// Records each approval it is asked for and approves it.
+    #[derive(Default)]
+    struct ApproveAndRecord(Mutex<Vec<Option<String>>>);
+
+    impl super::RuntimeApprovalHandler for ApproveAndRecord {
+        fn resolve_interactive(
+            &self,
+            approval: &ApprovalRequest,
+            _: &ToolRequest,
+        ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+            self.0.lock().unwrap().push(approval.preview.clone());
+            Ok(orca_core::approval_types::ApprovalResolution {
+                id: approval.id.clone(),
+                decision: ApprovalDecision::Allow,
+                reason: "approved in test".into(),
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_approved_rm_with_a_target_outside_still_keeps_a_copy_of_the_inside_ones() {
+        let mut fixture = crate::rewind_tests::Fixture::new();
+        fixture.append_turn("clean up", "removed");
+        let cwd = fixture.cwd().canonicalize().unwrap();
+        std::fs::create_dir_all(cwd.join("dir")).unwrap();
+        std::fs::write(cwd.join("dir/a.txt"), "alpha\n").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("keep.txt");
+        std::fs::write(&kept, "kept").unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::FullAuto;
+        config.history_mode = orca_core::config::HistoryMode::Record;
+        let mut conversation = orca_core::conversation::Conversation::new();
+        conversation.add_user("clean up".into());
+        let turn = crate::rewind::begin_turn(
+            &config,
+            &cwd,
+            "rm-turn",
+            &conversation,
+            Some(&mut fixture.writer),
+        )
+        .unwrap();
+        let handler = ApproveAndRecord::default();
+        let completion = execute_bash_test(
+            &cwd,
+            &config,
+            &format!("rm -rf {} dir", kept.display()),
+            Some(&handler),
+            Some(turn.clone()),
+        );
+        assert_eq!(
+            completion.result.status,
+            ToolStatus::Completed,
+            "{:?}",
+            completion.result.error
+        );
+        assert_eq!(handler.0.lock().unwrap().len(), 1);
+        assert!(!kept.exists() && !cwd.join("dir").exists());
+        let snapshot = turn.finish_record().unwrap().unwrap();
+        assert_eq!(
+            snapshot
+                .files
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["dir/a.txt"]
+        );
+    }
+
+    #[test]
+    fn suggest_shows_why_a_command_is_irreversible() {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::Suggest;
+        let handler = DenyAndRecord::default();
+        execute_bash_test(
+            workspace.path(),
+            &config,
+            "git push --force origin main",
+            Some(&handler),
+            None,
+        );
+        assert_eq!(
+            *handler.0.lock().unwrap(),
+            [Some(
+                "Irreversible: git push --force rewrites the remote branch.".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn an_irreversible_command_is_denied_where_nobody_can_confirm_it_and_the_run_goes_on() {
+        struct Nobody;
+        impl super::RuntimeApprovalHandler for Nobody {
+            fn resolve_interactive(
+                &self,
+                _: &ApprovalRequest,
+                _: &ToolRequest,
+            ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+                panic!("nobody may be asked");
+            }
+
+            fn resolve_interactive_if_answerable(
+                &self,
+                _: &ApprovalRequest,
+                _: &ToolRequest,
+                _: super::NeedsPerson,
+            ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+                Err(crate::runtime_approval::nobody_to_confirm())
+            }
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::FullAuto;
+        let denial = "Denied: git push --force rewrites the remote branch, and nobody is here to confirm it. Do not retry it; push without --force, or tell the person what needs a force push.";
+        let handlers: [Option<&(dyn super::RuntimeApprovalHandler + Send + Sync)>; 3] = [
+            Some(&Nobody),
+            // A subagent never asks anyone.
+            Some(&crate::child_refusal::RefusingApprovalHandler),
+            // Without a handler, a jsonl run has nobody to ask.
+            None,
+        ];
+        for (index, handler) in handlers.into_iter().enumerate() {
+            let completion = execute_bash_test(
+                workspace.path(),
+                &config,
+                "git push --force origin main",
+                handler,
+                None,
+            );
+            assert_eq!(completion.status, RunStatus::Success, "{index}");
+            assert_eq!(completion.result.status, ToolStatus::Denied, "{index}");
+            assert_eq!(completion.result.error.as_deref(), Some(denial), "{index}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_in_workspace_rm_keeps_a_copy_that_rewind_restores() {
+        let mut fixture = crate::rewind_tests::Fixture::new();
+        fixture.append_turn("clean up", "removed");
+        let cwd = fixture.cwd().canonicalize().unwrap();
+        std::fs::create_dir_all(cwd.join("dir/sub")).unwrap();
+        std::fs::write(cwd.join("dir/a.txt"), "alpha\n").unwrap();
+        std::fs::write(cwd.join("dir/sub/b.txt"), "beta\n").unwrap();
+        let mut config = config_with_permission_rules(PermissionRules::default());
+        config.approval_mode = ApprovalMode::FullAuto;
+        config.history_mode = orca_core::config::HistoryMode::Record;
+        let mut conversation = orca_core::conversation::Conversation::new();
+        conversation.add_user("clean up".into());
+        let turn = crate::rewind::begin_turn(
+            &config,
+            &cwd,
+            "rm-turn",
+            &conversation,
+            Some(&mut fixture.writer),
+        )
+        .unwrap();
+        // Nobody is asked: the jsonl fallback would deny the call.
+        let completion = execute_bash_test(&cwd, &config, "rm -rf dir", None, Some(turn.clone()));
+        assert_eq!(
+            completion.result.status,
+            ToolStatus::Completed,
+            "{:?}",
+            completion.result.error
+        );
+        assert!(!cwd.join("dir").exists());
+        let snapshot = turn.finish_record().unwrap().unwrap();
+        assert_eq!(
+            snapshot
+                .files
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["dir/a.txt", "dir/sub/b.txt"]
+        );
+        let store = fixture.store();
+        let plan = orca_rewind::build_plan(
+            &cwd,
+            &store,
+            &[crate::rewind_tests::snapshot_view(&snapshot)],
+            orca_rewind::PlanOptions { target_snapshot: 0 },
+        )
+        .unwrap();
+        let report =
+            orca_rewind::Applier::new(cwd.clone(), store, fixture.store_dir().join("journals"))
+                .apply(&plan)
+                .unwrap();
+        assert!(!report.partial, "{:?}", report.skipped);
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("dir/a.txt")).unwrap(),
+            "alpha\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("dir/sub/b.txt")).unwrap(),
+            "beta\n"
         );
     }
 
@@ -4492,5 +5853,56 @@ mod tests {
                 .as_deref()
                 .is_some_and(|error| error.contains("interaction channel closed"))
         );
+    }
+}
+
+#[cfg(test)]
+mod parked_call_tests {
+    use super::*;
+
+    /// A registry whose server `docs` offers `echo`, read-only or not.
+    fn docs(read_only: bool) -> McpRegistry {
+        McpRegistry::from_tools_for_test(vec![orca_core::mcp_types::McpTool {
+            server: "docs".to_string(),
+            name: "echo".to_string(),
+            schema_name: "mcp__docs__echo".to_string(),
+            description: Some("Echo the text.".to_string()),
+            input_schema: serde_json::json!({"type": "object"}),
+            read_only,
+        }])
+    }
+
+    #[test]
+    fn an_allow_stands_only_while_the_tool_makes_the_call_the_same_kind_of_call() {
+        let read = crate::surface::SurfaceToolAction::Read;
+        let write = crate::surface::SurfaceToolAction::Write;
+        let echo = "mcp__docs__echo";
+        let still = |read_only: bool, name: &str, parked| {
+            parked_call_is_still_the_call_allowed(Some(&docs(read_only)), name, parked)
+        };
+
+        assert!(still(true, echo, read));
+        assert!(still(false, echo, write));
+        assert!(
+            !still(false, echo, read),
+            "a read whose tool writes now is asked again"
+        );
+        assert!(
+            !still(true, echo, write),
+            "a write whose tool only reads now goes through the gate, which runs it"
+        );
+        assert!(
+            !still(false, "mcp__docs__unlisted", read),
+            "a tool not listed does not keep the Allow: what it is is not known"
+        );
+        assert!(
+            !parked_call_is_still_the_call_allowed(None, echo, read),
+            "without the servers nothing is known about the tool"
+        );
+        assert!(still(
+            false,
+            "bash",
+            crate::surface::SurfaceToolAction::Shell
+        ));
     }
 }

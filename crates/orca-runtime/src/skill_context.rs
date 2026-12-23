@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use orca_core::config::folder_trust::is_trusted;
 use orca_core::conversation::{
     Conversation, InstructionScope, Message, SKILL_CONTEXT_MAX_TOKENS, SKILL_INVOCATION_PREFIX,
-    SKILLS_CONTEXT_FRAGMENT_ID,
+    SKILLS_CONTEXT_FRAGMENT_ID, TypedParts,
 };
 use orca_provider::context::{DefaultTokenCounter, TokenCounter, truncate_text_to_token_limit};
 use orca_tools::skills::{self, Skill, SkillSource};
@@ -106,13 +106,30 @@ fn escape_description(description: &str) -> String {
     escaped
 }
 
+/// Invokes the skills `prompt` names. `typed` is what of the prompt a
+/// person typed, when not all of it.
 pub(crate) fn append_mentions(
     conversation: &mut Conversation,
     mut writer: Option<&mut SessionWriter>,
     cwd: &Path,
     prompt: &str,
+    typed: Option<&TypedParts>,
 ) -> io::Result<()> {
-    let mentions = skills::mentioned_skill_mentions(prompt);
+    // Only what was typed may invoke a skill: not what an @-mention pulled
+    // in or an MCP prompt holds, and not text marked as read from outside,
+    // where a page or an MCP server could name a skill and its argument.
+    // A record that does not fit the prompt leaves nothing typed.
+    let typed = match typed {
+        Some(typed) => typed.parts(prompt).unwrap_or_default(),
+        None => vec![prompt],
+    };
+    let mentions = skills::mentioned_skill_mentions(
+        &typed
+            .iter()
+            .map(|part| orca_core::external_content::outside_marked_blocks(part))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
     if mentions.is_empty() {
         return Ok(());
     }
@@ -138,7 +155,11 @@ pub(crate) fn append_mentions(
             let budget =
                 SKILL_CONTEXT_MAX_TOKENS.saturating_sub(DefaultTokenCounter.count_text(&header));
             let body = truncate_text_to_token_limit(&expanded, budget, &DefaultTokenCounter);
-            messages.push(Message::pinned_user(format!("{header}{body}")));
+            // Risso wrote it: a reload must not take it for a person's prompt.
+            messages.push(
+                Message::pinned_user(format!("{header}{body}"))
+                    .with_user_origin(orca_core::conversation::UserOrigin::Risso),
+            );
         }
         for message in messages {
             if let Some(writer) = writer.as_deref_mut() {

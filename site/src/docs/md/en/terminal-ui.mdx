@@ -131,7 +131,46 @@ shortcut drops out first, followed by tokens and cost, context, then model.
 | `Esc` | Clear the draft. `↑` brings it back until you send another message. |
 
 With an empty input, `Esc` takes back your last message: the conversation
-rewinds to before it and the message returns to the input so you can edit it.
+rewinds to before it and the message returns to the input as you typed it, so
+you can edit it. Turns Risso started after it, for an alarm, finished agents or
+a goal's next step, go with it. A saved conversation keeps this rewind, as it
+keeps one made with `/rewind`: after a resume, or a switch to another
+conversation and back, the message and what came after it are not shown, the
+model does not read them, and `/rewind` no longer lists the message. What came
+before it stays on screen, also the turns a fork took over, after a summary or
+`/compact` too. Messages you queued stay queued. If the rewind cannot be saved,
+nothing is taken back and Risso says why. While a turn it would take back runs
+or waits in the background (`Ctrl+B`), nothing is taken back either, and Risso
+says `a turn it would take back still runs in the background. Wait for it to
+end, or stop it.` A saved workflow you run from the terminal UI does not hold
+`Esc` back while it runs in the background: no message of the conversation is
+its own, and its result still comes as a turn of its own. Files and resources
+the message's `@` mentions attached do not come back with it; choose them again
+from the `@` list to attach them. Text you typed that looks like an attachment comes back whole.
+A message you typed none of, such as one an MCP prompt sent, comes back whole:
+sent again, a `$id` in it still invokes no skill, while text you add to it
+does. Of an MCP prompt's text you added to before sending, what you added comes
+back. A message saved before Risso recorded what you typed comes back whole, as
+it was saved, with what its `@` mentions attached. `/rewind` puts a message back
+the same way.
+
+After `/compact`, `Esc` takes back your last message from the compacted
+conversation, the one the model reads. When none of your messages is left
+there, it takes nothing back: it never brings back what `/compact` removed.
+`/rewind` lists each message `/compact` kept only once, and stops listing it
+when `Esc` takes it back. The screen agrees: a turn `/compact` kept or
+summarized stays, and a message `Esc` or `/rewind` takes back goes with its
+turn's replies and tool calls, also when `/compact` summarized part of that
+turn. In a fork, the rule row numbers a message the fork copied as `/rewind`
+lists it. A fork of a compacted conversation keeps the compaction's summary
+when `Esc` or `/rewind` cuts the messages it copied, as its parent does.
+
+`Esc` and `/rewind` cut the conversation the model reads where they cut the
+saved one, so the messages they keep stay as the model read them: text that
+looks like a secret, which a saved conversation stores as `<redacted>`, and the
+images tools returned stay. A plan made in a turn they take back goes with it.
+After `/rewind` to a message from before `/compact`, the conversation is
+rebuilt from the saved one, where such text reads `<redacted>`.
 
 ## While Risso works
 
@@ -155,12 +194,19 @@ A running turn shows an activity line above the input. The queue preview below i
 - `Enter` queues your message. Queued messages run in order once the turn
   finishes, and each appears in the conversation as your next message.
   Interrupting pauses the queue; sending a new message resumes it, and
-  `/queue` lists, pauses, or starts it.
+  `/queue` lists, pauses, or starts it. A queued message is read as one you
+  send is, with the images and files it mentions. One that cannot be read or
+  sent, as when a file it mentions was deleted or its images are over 5 MiB
+  together, comes back to the input with a notice that says why, and the
+  messages behind it go on.
 - `Ctrl+Enter` sends the message now: the running turn reads it after its
   current step. If the turn cannot take it, it jumps to the front of the queue.
+  A message with an attachment or an image, or with text you did not type,
+  such as an MCP prompt's, always goes there.
   This needs a terminal with the kitty keyboard protocol, such as Ghostty,
   kitty, or WezTerm.
-- `Alt+↑` edits the latest queued message.
+- `Alt+↑` edits the latest queued message, as you typed it, with its
+  attachments.
 - `Ctrl+B` with an empty input moves the turn to the background, where it keeps
   running while you start something else. A turn with subagents running inside
   the TUI stays in the foreground.
@@ -396,6 +442,7 @@ conversation. See [Side conversations](#side-conversations).
 | `Ctrl+Y` | Copy the sign-in link while a login is in progress. |
 | `Ctrl+E` / `Ctrl+G` | Enable or disable a saved server, or switch between on-demand and eager tool loading. |
 | `Ctrl+D` | Confirm removal of a saved server. |
+| `Ctrl+A` | On the `tools` tab, accept the new definition of a changed tool after confirming. See [When a tool changes](#mcp-integration/when-a-tool-changes). |
 
 Adding, enabling, disabling, changing tool loading, and removing a server update the user configuration. Saved changes take effect the next time Risso attaches a runtime to a new, resumed, forked, or side conversation. Configured servers connect in the background as soon as Risso is ready, including before the first message. An attached daemon session displays its catalog. Manage its connections from the machine running the daemon.
 
@@ -433,9 +480,20 @@ its end. This `Esc` comes before the ones that clear a draft or take back a
 message, and the draft stays. During a turn, `Esc` first closes an open
 slash menu or `@` mention popup. When neither is open, `Esc` interrupts the
 turn and the prompt runs on. The text
-goes out as the server wrote it: an `@path` in it is not a mention, and Risso
-reads no file for it. When the server reports an error, or its answer is
-empty or more than one message can carry (over 1,048,576 characters of
+goes out as the server wrote it, each line break as a newline: an `@path` in
+it is not a mention, and Risso reads no file for it. A `$id` in it invokes no
+skill, nor does one in the arguments you gave, which come back inside the
+server's text. That holds when the text is back in the input, from the queue
+with `Alt+↑`, after a turn that failed or was stopped, or with `Esc` or
+`/rewind`: what you type before, after or inside it is yours, and the rest
+still invokes nothing. What you paste or type over a selection of it is yours,
+all of it. Text that vim's undo (`u`) or redo (`Ctrl+R`), a yank (`Ctrl+Y`)
+or vim's `p` brings back is not typing: what of it was the prompt's text, or
+a piece of it, still invokes nothing, also when a vim register brings it into
+a later draft. Text you type again key by key, or paste, is yours. Text you
+recall with `↑` from your history is yours.
+When the server reports an error, or its answer is empty or more than one
+message can carry (over 1,048,576 characters of
 text, more than 600 images, or images over 5 MiB in all), the conversation
 says why and nothing is sent.
 
@@ -475,9 +533,13 @@ context and leaves the conversation's visible history in place. See
 
 ## Rewind
 
-`/rewind` (alias `/checkpoint`) lists checkpoints with their prompts, file counts, and dry-run diffs. Press `Enter` to choose whether to restore files, rewind the conversation, do both, or summarize one side of the conversation. File restores show a centered confirmation with the planned changes and skipped files. `Tab` toggles its diff and `PgUp` / `PgDn` scroll the confirmation body. During a turn, `/rewind` shows “Rewind is available when the turn finishes.” Leave it open to load the checkpoints as soon as the turn ends.
+`/rewind` (alias `/checkpoint`) lists checkpoints with their prompts, file counts, and dry-run diffs. Press `Enter` to choose whether to restore files, rewind the conversation, do both, or summarize one side of the conversation. File restores show a centered confirmation with the planned changes and skipped files. `Tab` toggles its diff and `PgUp` / `PgDn` scroll the confirmation body. During a turn, `/rewind` shows “Rewind is available when the turn finishes.” Leave it open to load the checkpoints as soon as the turn ends. A conversation rewind or summary that would change a turn still running or waiting in the background changes nothing, and says so, as `Esc` does.
 
-An empty list says “No checkpoints yet. They appear after Risso edits files.” When file history is disabled, it says “Rewind is off in this session's settings.” A message without a file checkpoint can still offer conversation actions. Checkpoints cover edits made through `edit`, `write_file`, and `apply_patch`. The command-line equivalent is `risso rewind`.
+The list also shows messages from before a compaction, by `/compact` or an automatic one. Rewinding the conversation to one of them brings back the conversation as it was before the compaction, cut at that message, and a resume gives the same. You cannot summarize at such a message, as the summary would lose the turns sent after the compaction: the menu says why and suggests rewinding the conversation to it instead. A summary up to a message sent after the compaction replaces everything before it: the compaction's summary, which the summarizer reads first, and the messages from before the compaction, which are no longer listed. A summary is of the conversation: it leaves out Risso's own instructions, such as its system prompt and the project instructions it read.
+
+An empty list says “No checkpoints yet. They appear after Risso edits files.” When file history is disabled, it says “Rewind is off in this session's settings.” A message without a file checkpoint can still offer conversation actions. Checkpoints cover edits made through `edit`, `write_file`, and `apply_patch`, and files a shell command deletes inside the workspace. Edits a turn makes after it goes on in the background (`Ctrl+B`) are in no checkpoint. The command-line equivalent is `risso rewind`.
+
+Before a shell command such as `rm -rf build` runs, Risso keeps a copy of every file it will delete, folders file by file, in the turn's checkpoint. Rewind restores those files with their content and creates their folders again; empty folders are not restored. A command that would delete more than 1,000 files and folders, more than 64 MiB in all, a file over 16 MiB, a file Risso cannot read, a special file such as a socket, a mount point, or files in `.git` gets no full copy: Risso asks before it runs (see [Irreversible shell commands](#approval-modes/irreversible-shell-commands)), and keeps a copy of the files it can. Links, and files in folders a build makes again (`target`, `node_modules`, `.venv`, `__pycache__`, `.cache` and others), are deleted without a copy, so rewind does not bring them back.
 
 ## Work location
 

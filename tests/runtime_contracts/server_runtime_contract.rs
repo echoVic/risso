@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::Write;
 
 use orca_core::approval_rules::{PermissionRule, PermissionRules};
@@ -777,7 +778,12 @@ fn server_thread_runtime_resumes_and_forks_persisted_threads() {
         assert!(
             inherited_turn_ids
                 .iter()
-                .all(|turn_id| turn_id.starts_with("turn-"))
+                .all(|turn_id| turn_id.starts_with("turn_"))
+        );
+        assert_eq!(
+            inherited_turn_ids.iter().collect::<HashSet<_>>().len(),
+            inherited_turn_ids.len(),
+            "each inherited turn has an id of its own"
         );
 
         let mut fork_output = Vec::new();

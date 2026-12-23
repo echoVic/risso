@@ -2560,6 +2560,7 @@ fn run_thread_submit_async<W: Write + Send + 'static>(
             ServerEvent::error(format!("unknown thread: {thread_id}")),
         );
     };
+    let mut typed = None;
     if let Some(bindings) = bindings {
         match crate::mentions::expand_mentions(
             &prompt,
@@ -2568,7 +2569,10 @@ fn run_thread_submit_async<W: Write + Send + 'static>(
             &submission.runtime_workspace_roots,
             &submission.mcp_registry,
         ) {
-            Ok(expanded) => prompt = expanded,
+            Ok(expanded) => {
+                typed = crate::mentions::expansion_typed_parts(&prompt, &bindings, &expanded);
+                prompt = expanded;
+            }
             Err(error) => {
                 return write_locked_event(&writer, &id, ServerEvent::error(error));
             }
@@ -2578,6 +2582,7 @@ fn run_thread_submit_async<W: Write + Send + 'static>(
         &run_config,
         &thread_id,
         &prompt,
+        typed.as_ref(),
         permissions,
         &id,
         surface_adapter::JsonlInteractionTransport::new(
@@ -2742,6 +2747,7 @@ fn run_stateless_submit_async<W: Write + Send + 'static>(
         } => (prompt, Some(bindings), permissions),
         _ => return Ok(()),
     };
+    let mut typed = None;
     if let Some(bindings) = bindings {
         let cwd = server_cwd(&run_config)?;
         let roots = run_config
@@ -2754,14 +2760,16 @@ fn run_stateless_submit_async<W: Write + Send + 'static>(
             run_config.mcp_credentials_path.clone(),
         );
         mcp_registry.wait_for_startup(&|| false);
-        prompt =
+        let expanded =
             match crate::mentions::expand_mentions(&prompt, &bindings, &cwd, &roots, &mcp_registry)
             {
-                Ok(prompt) => prompt,
+                Ok(expanded) => expanded,
                 Err(error) => {
                     return write_locked_event(&writer, &id, ServerEvent::error(error));
                 }
             };
+        typed = crate::mentions::expansion_typed_parts(&prompt, &bindings, &expanded);
+        prompt = expanded;
     }
     run_config.output_format = OutputFormat::Jsonl;
     run_config.history_mode = HistoryMode::Disabled;
@@ -2770,6 +2778,7 @@ fn run_stateless_submit_async<W: Write + Send + 'static>(
     let prepared = match state.threads.prepare_stateless_turn_with_interactions(
         &run_config,
         &prompt,
+        typed.as_ref(),
         permissions,
         &id,
         surface_adapter::JsonlInteractionTransport::new(

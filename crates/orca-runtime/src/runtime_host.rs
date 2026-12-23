@@ -55,7 +55,7 @@ use crate::goal_verifier::{
 };
 use crate::hooks::HookContext;
 use crate::lifecycle::{
-    RuntimeApprovalHandler, RuntimePermissionRequestHandler, RuntimeTaskKind,
+    NeedsPerson, RuntimeApprovalHandler, RuntimePermissionRequestHandler, RuntimeTaskKind,
     RuntimeUserInputHandler, ThreadSteerHandle,
 };
 use crate::provider_stream::{
@@ -78,7 +78,8 @@ use crate::runtime_actor::commit::{
 };
 use crate::runtime_actor::generation_context::{
     GenerationContextController, build_background_provider_response_events, published_reply_prefix,
-    records_request_action_and_target, rename_tool_calls_held_by_earlier_responses,
+    records_mcp_request_but_for_its_action, records_request_action_and_target,
+    rename_tool_calls_held_by_earlier_responses,
 };
 use crate::runtime_actor::goal::{
     ActiveGoalControl, GoalBlockingCompletion, GoalOperationController, GoalSurfaceWorkerResult,
@@ -167,12 +168,52 @@ pub const ALARM_WAKE_PROMPT: &str = "[At least one alarm you set is due; each no
 pub enum RuntimeWake {
     ChildResults,
     Alarm,
+    /// A background workflow the terminal UI started finished, and the UI
+    /// started a turn for its result.
+    WorkflowResult,
 }
 
+/// Whether Risso wrote `prompt`: to start a turn of its own (a wake, a
+/// goal's next step, an interaction's continuation, a finished workflow's
+/// result), or as context it pins to the conversation (see
+/// [`pinned_by_risso`]). Such a turn keeps what the last one read, live and
+/// after a reload alike. A person who types one only gets more
+/// confirmations. Messages saved before Risso recorded who wrote them are
+/// told by this text.
+pub(crate) fn written_by_risso(prompt: &str) -> bool {
+    runtime_wake_for_prompt(prompt).is_some()
+        || is_goal_continuation(prompt)
+        || prompt.starts_with("[Interaction continuation]\n")
+        || pinned_by_risso(prompt)
+}
+
+/// Whether `prompt` is the one Risso writes for a goal's next step.
+pub(crate) fn is_goal_continuation(prompt: &str) -> bool {
+    prompt.starts_with("[Goal continuation #")
+}
+
+/// The first line of the context `/remember` pins to the conversation.
+pub const REMEMBERED_NOTE_HEADER: &str = "[Pinned remembered note]\n";
+
+/// Whether `text` is context Risso pins to a conversation as a user
+/// message, outside a turn's prompt: a remembered note, the context of a
+/// delegated agent (a recurring task's among it), a skill's instructions,
+/// the request to end a read-only investigation.
+fn pinned_by_risso(text: &str) -> bool {
+    text.starts_with(REMEMBERED_NOTE_HEADER)
+        || crate::agent_continuation::is_delegated_child_context(text)
+        || text.starts_with(orca_core::conversation::SKILL_INVOCATION_PREFIX)
+        || text == crate::investigation_convergence::FINAL_REPORT_PROMPT
+}
+
+/// Why Risso started the turn whose prompt is `text`, when nobody typed it
+/// and it stands for something that happened: agents or a workflow that
+/// finished, an alarm that fell due.
 pub fn runtime_wake_for_prompt(text: &str) -> Option<RuntimeWake> {
     match text {
         CHILD_RESULTS_WAKE_PROMPT => Some(RuntimeWake::ChildResults),
         ALARM_WAKE_PROMPT => Some(RuntimeWake::Alarm),
+        crate::workflow_notice::WORKFLOW_RESULT_PROMPT => Some(RuntimeWake::WorkflowResult),
         _ => None,
     }
 }
@@ -195,7 +236,11 @@ const SUBAGENT_ACTIVITY_DEDUPE_CAPACITY: usize = 4096;
 // window to elapse before turning repeated poll failures into durable health.
 const SUBAGENT_RELAY_FAILURE_POLL_LIMIT: u8 = 120;
 const SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL: Duration = Duration::from_millis(100);
-const SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS: usize = 3;
+pub(crate) const SURFACE_SEMANTIC_COMMIT_RETRY_ATTEMPTS: usize = 3;
+/// Why a turn in the background whose call the runtime refused to park, to
+/// wait for approval, ended as failed.
+const TURN_THAT_CANNOT_PARK: &str =
+    "The background turn ended: its tool call could not wait for approval.";
 
 fn surface_subagent_continuation(
     projection: crate::tasks::TaskContinuationProjection,
@@ -542,6 +587,7 @@ impl ThreadOperationOutcome {
 pub struct HostedTurnRequest {
     turn_id: TurnId,
     prompt: String,
+    typed_parts: Option<orca_core::conversation::TypedParts>,
     images: Vec<ImageInput>,
     options: ControllerRunOptions,
     operation_kind: HostedOperationKind,
@@ -562,6 +608,10 @@ pub struct HostedTurnRequest {
     mcp_elicitation_handler: Option<Arc<dyn McpElicitationHandler + Send + Sync>>,
     event_observer: Option<Arc<dyn EventObserver>>,
     continuation: Option<RuntimeTurnContinuation>,
+    /// For a background continuation: the kind of call its parked call was
+    /// committed as, which the Allow given for it stands for
+    /// ([`Self::with_preapproved_kind`]).
+    preapproved_kind: Option<surface::SurfaceToolAction>,
     resumes_existing_turn: bool,
     task_id: Option<String>,
     main_session_task_id: Option<String>,
@@ -571,6 +621,7 @@ pub struct HostedTurnRequest {
     coalesce_jsonl_deltas: bool,
     surface_goal_owned: bool,
     surface_goal_turn: Option<crate::goal_actor::GoalTurnContext>,
+    started_by_person: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -710,6 +761,7 @@ impl HostedTurnRequest {
         Self {
             turn_id: TurnId::new(),
             prompt: prompt.into(),
+            typed_parts: None,
             images: Vec::new(),
             options: ControllerRunOptions::default(),
             operation_kind: HostedOperationKind::Turn,
@@ -728,6 +780,7 @@ impl HostedTurnRequest {
             mcp_elicitation_handler: None,
             event_observer: None,
             continuation: None,
+            preapproved_kind: None,
             resumes_existing_turn: false,
             task_id: None,
             main_session_task_id: None,
@@ -737,7 +790,15 @@ impl HostedTurnRequest {
             coalesce_jsonl_deltas: false,
             surface_goal_owned: false,
             surface_goal_turn: None,
+            started_by_person: true,
         }
+    }
+
+    /// Whether a person started the turn, rather than Risso (an alarm, a
+    /// wake for finished agents, a turn an answer resumes after a restart).
+    pub(crate) fn with_started_by_person(mut self, started: bool) -> Self {
+        self.started_by_person = started;
+        self
     }
 
     pub fn headless_session(prompt: impl Into<String>) -> Self {
@@ -760,6 +821,18 @@ impl HostedTurnRequest {
 
     pub fn prompt(&self) -> &str {
         &self.prompt
+    }
+
+    /// What of the prompt a person typed, when not all of it: only that may
+    /// invoke a skill, and only that goes back in the composer when the
+    /// prompt is taken back.
+    pub fn with_typed_parts(mut self, typed: Option<orca_core::conversation::TypedParts>) -> Self {
+        self.typed_parts = typed;
+        self
+    }
+
+    pub fn typed_parts(&self) -> Option<&orca_core::conversation::TypedParts> {
+        self.typed_parts.as_ref()
     }
 
     pub fn with_images(mut self, images: Vec<ImageInput>) -> Self {
@@ -819,6 +892,15 @@ impl HostedTurnRequest {
 
     pub fn allows_goal_tools(&self) -> bool {
         self.allow_goal_tools
+    }
+
+    /// A background continuation whose parked call was committed as a
+    /// `kind` call: the Allow given for it stands at the approval gate only
+    /// while the call's tool still makes it that kind of call, which the
+    /// gate checks once the turn has waited for the MCP servers to start.
+    pub fn with_preapproved_kind(mut self, kind: surface::SurfaceToolAction) -> Self {
+        self.preapproved_kind = Some(kind);
+        self
     }
 
     pub fn with_goal_usage_tracking(mut self, track_goal_usage: bool) -> Self {
@@ -964,7 +1046,9 @@ impl HostedTurnRequest {
             .get(task_id)
             .and_then(|task| task.usage)
             .unwrap_or_default();
-        self.continuation = Some(continuation.into_runtime_turn_continuation());
+        let mut continuation = continuation.into_runtime_turn_continuation();
+        continuation.preapproved_kind = self.preapproved_kind;
+        self.continuation = Some(continuation);
         self.resumes_existing_turn = true;
         self.task_id = Some(task_id.clone());
         self.main_session_task_id = Some(task_id.clone());
@@ -987,12 +1071,14 @@ impl HostedTurnRequest {
             ThreadTurnToolMode::Standard
         };
         let mut request = ThreadTurnRequest::new(self.prompt.clone())
+            .with_typed_parts(self.typed_parts.clone())
             .with_jsonl_delta_coalescing(self.coalesce_jsonl_deltas)
             .with_images(self.images.clone())
             .with_turn_id(self.turn_id.clone())
             .with_prompt_placement(prompt_placement)
             .with_tool_mode(tool_mode)
             .with_goal_turn_origin(self.goal_turn_origin)
+            .with_started_by_person(self.started_by_person)
             .with_options(self.options)
             .with_deferred_cancel_terminal(true)
             .with_completion_evidence(
@@ -1776,12 +1862,35 @@ impl RuntimeApprovalHandler for RuntimeSurfaceApprovalHandler {
         approval: &orca_core::approval_types::ApprovalRequest,
         request: &orca_core::tool_types::ToolRequest,
     ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+        self.request_tool_approval(approval, request, None)
+    }
+
+    fn resolve_interactive_if_answerable(
+        &self,
+        approval: &orca_core::approval_types::ApprovalRequest,
+        request: &orca_core::tool_types::ToolRequest,
+        why: NeedsPerson,
+    ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
+        self.request_tool_approval(approval, request, Some(why))
+    }
+}
+
+impl RuntimeSurfaceApprovalHandler {
+    fn request_tool_approval(
+        &self,
+        approval: &orca_core::approval_types::ApprovalRequest,
+        request: &orca_core::tool_types::ToolRequest,
+        needs_person: Option<NeedsPerson>,
+    ) -> io::Result<orca_core::approval_types::ApprovalResolution> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.command_tx
             .try_send(ThreadCommand::SurfaceRequestToolApproval {
                 fence: self.fence.clone(),
                 approval: approval.clone(),
                 request: request.clone(),
+                only_if_answerable: needs_person.is_some(),
+                mcp_definition_changed: needs_person
+                    .is_some_and(NeedsPerson::mcp_definition_changed),
                 reply: reply_tx,
             })
             .map_err(|error| match error {
@@ -3180,13 +3289,17 @@ fn surface_history_messages(
             Message::System { content, .. } => {
                 Ok(crate::runtime_surface::SurfaceHistoryMessage::System {
                     role: crate::runtime_surface::SurfaceHistorySystemRole::System,
-                    content: crate::runtime_surface::DisplayText::new(content.clone()),
+                    content: crate::runtime_surface::DisplayText::new(
+                        orca_core::external_content::unmark(content).into_owned(),
+                    ),
                 })
             }
             Message::User { content, .. } => {
                 Ok(crate::runtime_surface::SurfaceHistoryMessage::User {
                     role: crate::runtime_surface::SurfaceHistoryUserRole::User,
-                    content: crate::runtime_surface::DisplayText::new(content.clone()),
+                    content: crate::runtime_surface::DisplayText::new(
+                        orca_core::external_content::unmark(content).into_owned(),
+                    ),
                 })
             }
             Message::Assistant {
@@ -3241,10 +3354,13 @@ fn surface_history_messages(
                     .map_err(|error| RuntimeHostError::ThreadStartFailed {
                         message: format!("invalid persisted tool call id: {error:?}"),
                     })?;
+                // The model reads external text marked as data; people see it as it came.
                 Ok(crate::runtime_surface::SurfaceHistoryMessage::Tool {
                     role: crate::runtime_surface::SurfaceHistoryToolRole::Tool,
                     tool_call_id: id,
-                    content: crate::runtime_surface::DisplayText::new(content.clone()),
+                    content: crate::runtime_surface::DisplayText::new(
+                        orca_core::external_content::unmark(content).into_owned(),
+                    ),
                 })
             }
         })
@@ -3625,6 +3741,7 @@ impl HeadlessSurfaceSession {
                     },
                 ])
                 .expect("headless prompt has one input block"),
+                typed: None,
             }),
             replayability: surface::ReplayabilityRequest::CaptureReplayableCapsule,
             settings_preparation: surface::OperationSettingsPreparation::UseCurrent {
@@ -3783,6 +3900,8 @@ fn headless_interaction_capabilities() -> BTreeSet<surface::SurfaceInteractionKi
 /// from `HostedTurnRequest`.
 pub(crate) struct DelegatedTurnStart {
     pub(crate) prompt: String,
+    /// What of `prompt` a person typed, when not all of it.
+    pub(crate) typed: Option<orca_core::conversation::TypedParts>,
     pub(crate) headless_root: bool,
     pub(crate) observer: Arc<dyn EventObserver>,
     pub(crate) approval: Option<Arc<dyn RuntimeApprovalHandler + Send + Sync>>,
@@ -4214,10 +4333,12 @@ impl RuntimeThreadHandle {
             },
             headless_root: request.headless_root,
             unattended: false,
+            started_by_person: false,
         };
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.try_send(ThreadCommand::StartDelegatedTurnOnSurface {
             prompt: request.prompt,
+            typed: request.typed,
             started,
             writer: Box::new(writer),
             reply: reply_tx,
@@ -4374,6 +4495,28 @@ impl RuntimeThreadHandle {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.try_send(ThreadCommand::ReadSnapshot { reply: reply_tx })?;
         receive_reply(reply_rx, "runtime thread")?
+    }
+
+    /// Hands the thread a background workflow's result. The next turn's
+    /// opening, or the running turn's next boundary, delivers it as a
+    /// notice, marked when the workflow's agents read outside content.
+    /// False when the thread takes no such results: it is a child thread,
+    /// or it has ended.
+    pub fn deliver_workflow_result(
+        &self,
+        notice: crate::workflow_notice::WorkflowResultNotice,
+    ) -> bool {
+        use crate::workflow_notice::WorkflowResultNotices;
+        let Some(notices) = self
+            .thread_extensions
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .and_then(|extensions| extensions.get::<WorkflowResultNotices>())
+        else {
+            return false;
+        };
+        notices.push(notice);
+        true
     }
 
     /// The thread's terminal service, if a command has started one and the
@@ -4769,7 +4912,11 @@ impl RuntimeThreadHandle {
         receive_reply(reply_rx, "runtime thread")?
     }
 
-    pub fn backtrack_last_user(&self) -> Result<Option<String>, RuntimeHostError> {
+    /// Takes back the last message the person sent: what they typed of it,
+    /// or all of it, marked untyped, when they typed none of it.
+    pub fn backtrack_last_user(
+        &self,
+    ) -> Result<Option<orca_core::conversation::RestoredPrompt>, RuntimeHostError> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.try_send(ThreadCommand::BacktrackLastUser { reply: reply_tx })?;
         receive_reply(reply_rx, "runtime thread")?
@@ -5880,6 +6027,14 @@ enum ThreadCommand {
         fence: surface::SurfaceOperationFence,
         approval: orca_core::approval_types::ApprovalRequest,
         request: orca_core::tool_types::ToolRequest,
+        /// Fail with "nobody to confirm", recording nothing, when no attached
+        /// surface can answer.
+        only_if_answerable: bool,
+        /// The call is to an MCP tool whose definition changed since the
+        /// person last confirmed it. The approval says so to the surface
+        /// that answers it, so no earlier allowance there answers for the
+        /// person.
+        mcp_definition_changed: bool,
         reply: SyncSender<io::Result<orca_core::approval_types::ApprovalResolution>>,
     },
     SurfaceRequestPermission {
@@ -6100,6 +6255,7 @@ enum ThreadCommand {
     /// `Err` means nothing started and the caller may start it raw.
     StartDelegatedTurnOnSurface {
         prompt: String,
+        typed: Option<orca_core::conversation::TypedParts>,
         started: RuntimeStartedTurn,
         writer: Box<dyn HostedOperationWriter>,
         reply: SyncSender<Result<OperationHandle, RuntimeHostError>>,
@@ -6186,7 +6342,8 @@ enum ThreadCommand {
         reply: SyncSender<Result<(), RuntimeHostError>>,
     },
     BacktrackLastUser {
-        reply: SyncSender<Result<Option<String>, RuntimeHostError>>,
+        reply:
+            SyncSender<Result<Option<orca_core::conversation::RestoredPrompt>, RuntimeHostError>>,
     },
     ListRewindCheckpoints {
         reply: SyncSender<Result<Vec<orca_core::rewind::RewindCheckpointView>, RuntimeHostError>>,
@@ -8998,12 +9155,20 @@ fn reconcile_durable_provider_outcomes_on_start(
                     .expect("generated UUID is v7");
             let revision = surface::InteractionRevision::try_new(1).expect("one is valid");
             let route_epoch = surface::ResponseRouteEpoch::try_new(1).expect("one is valid");
+            let change = mcp_registry.definition_change(tool.name.as_str());
             let request = surface::SurfaceInteractionRequest::BackgroundApproval {
                 task: surface::SurfaceTaskFence {
                     task_id: task.task_id.clone(),
                     task_revision: next_task_revision,
-                    background_owner: Some(background_fence.clone()),
+                    background_owner: task.background_fence.clone(),
                 },
+                mcp_definition_changed: change.is_some(),
+                mcp_definition_digest: change
+                    .as_ref()
+                    .and_then(|change| surface::NonEmptyText::try_new(change.digest.clone()).ok()),
+                mcp_definition_change: change
+                    .as_ref()
+                    .map(|change| surface::DisplayText::new(change.summary())),
                 tool,
                 authority,
             };
@@ -9076,33 +9241,65 @@ fn reconcile_durable_provider_outcomes_on_start(
                 ),
             ]);
             let suspension_batch = runtime_surface_event_batch(&snapshot, suspension_events, None);
-            coordinator
-                .commit_provider_background_suspend_batch(background_fence, &suspension_batch)
-                .map_err(|error| RuntimeHostError::ThreadStartFailed {
-                    message: format!(
-                        "failed to recover durable background approval suspension: {error:?}"
-                    ),
-                })?;
-            mirror_recovered_typed_provider_outcome(
-                &task_registry,
-                task.task_id.as_str(),
-                &outcome,
-                false,
-            );
-            task_registry
-                .clear_typed_provider_outcome(task.task_id.as_str())
-                .map_err(|error| RuntimeHostError::ThreadStartFailed {
-                    message: format!(
-                        "failed to clear recovered background approval outcome for {}: {error}",
-                        task.task_id.as_str()
-                    ),
-                })?;
-            continue;
+            let parked = if let Some(refused) =
+                crate::background_turn::parking_refused_for_test(task_registry.session_id())
+            {
+                Err(refused)
+            } else {
+                coordinator.commit_provider_background_suspend_batch(
+                    background_fence.clone(),
+                    &suspension_batch,
+                )
+            };
+            match parked {
+                Ok(_) => {
+                    mirror_recovered_typed_provider_outcome(
+                        &task_registry,
+                        task.task_id.as_str(),
+                        &outcome,
+                        false,
+                    );
+                    task_registry
+                        .clear_typed_provider_outcome(task.task_id.as_str())
+                        .map_err(|error| RuntimeHostError::ThreadStartFailed {
+                            message: format!(
+                                "failed to clear recovered background approval outcome for {}: {error}",
+                                task.task_id.as_str()
+                            ),
+                        })?;
+                    continue;
+                }
+                // A rule refuses to park the call, or the batch is too
+                // large or invalid, and would be on every resume: the turn
+                // ends as failed instead, without the reply, and the
+                // conversation opens.
+                Err(
+                    surface::SurfaceCommitError::StalePublisherPermit
+                    | surface::SurfaceCommitError::OversizedBatch
+                    | surface::SurfaceCommitError::InvalidBatch(_),
+                ) => {
+                    outcome.status = TaskStatus::Failed;
+                    outcome.error = Some(TURN_THAT_CANNOT_PARK.to_string());
+                    outcome.response = None;
+                }
+                Err(error) => {
+                    return Err(RuntimeHostError::ThreadStartFailed {
+                        message: format!(
+                            "failed to recover durable background approval suspension: {error:?}"
+                        ),
+                    });
+                }
+            }
         }
         let usage = surface_usage_totals(outcome.usage.unwrap_or_default());
-        let failure_message =
-            surface::SafeDiagnosticText::try_new("background provider failed before projection")
-                .expect("fixed diagnostic is bounded");
+        let failure_message = surface::SafeDiagnosticText::try_new(
+            if outcome.error.as_deref() == Some(TURN_THAT_CANNOT_PARK) {
+                TURN_THAT_CANNOT_PARK
+            } else {
+                "background provider failed before projection"
+            },
+        )
+        .expect("fixed diagnostic is bounded");
         let approval_message =
             surface::SafeDiagnosticText::try_new("background provider requires approval")
                 .expect("fixed diagnostic is bounded");
@@ -12012,6 +12209,26 @@ fn bootstrap_recorded_surface(
     reconcile_legacy_terminal_main_session_tasks_on_start(thread, &mut coordinator)?;
     recover_background_approval_routes_on_start(&mut coordinator)?;
     reconcile_goal_surface_outbox_on_start(thread, &mut coordinator)?;
+    // A crash between a rewind's record and its surface batch, or a file an
+    // older version rewound, still shows what the rewind removed. Opening the
+    // conversation does not depend on it: the rows stay if this fails.
+    let mut unended_backtrack = None;
+    if bootstrap_state.holds_rewind
+        && let Err(error) = crate::rewind_view::cut_rewound_items(
+            &mut coordinator,
+            &materialized_path,
+            &host_incarnation,
+        )
+    {
+        tracing::warn!(
+            error = %error.error,
+            unended = error.unended.is_some(),
+            "a reopened conversation keeps rewound messages in view"
+        );
+        // An end that did not commit goes to the thread's actor once it
+        // runs, as after Esc, so the operation does not hold the next turn.
+        unended_backtrack = error.unended;
+    }
     reconcile_main_session_task_mirrors_on_start(thread, coordinator.state().snapshot());
     hydrate_session_pinned_context_from_surface(
         thread,
@@ -12044,7 +12261,7 @@ fn bootstrap_recorded_surface(
     interactions.extend(recovered_permission_interactions);
     interactions.extend(recovered_continuation_interactions);
     let coordinator = coordinator.map_ledger(surface::RuntimeSurfaceCommitLedger::Recorded);
-    bind_runtime_surface(
+    let (handle, mut resident) = bind_runtime_surface(
         coordinator,
         host_incarnation,
         command_tx,
@@ -12055,7 +12272,17 @@ fn bootstrap_recorded_surface(
         cold_recovery_owners,
         cold_recovery_permission_owners,
         continuation_turn_owners,
-    )
+    )?;
+    match unended_backtrack.map(later_backtrack_end) {
+        Some(LaterBacktrackEnd::Repair(repair)) => {
+            resident.commit.prepare_admission_repair(*repair);
+        }
+        Some(LaterBacktrackEnd::Terminal(terminal)) => {
+            resident.commit.prepare_admission_terminal(*terminal);
+        }
+        None => {}
+    }
+    Ok((handle, resident))
 }
 
 fn bootstrap_ephemeral_surface(
@@ -12212,6 +12439,78 @@ fn bind_runtime_surface(
     ))
 }
 
+/// What the thread's actor tries again later for the end of a Backtrack
+/// operation that did not commit: its stop and Terminal, or its Terminal.
+enum LaterBacktrackEnd {
+    Repair(Box<PendingSurfaceAdmissionRepair>),
+    Terminal(Box<PendingSurfaceAdmissionTerminal>),
+}
+
+/// Hands the end of a Backtrack operation that did not commit to the
+/// actor's admission repair, as for a turn whose admission failed.
+fn later_backtrack_end(unended: Box<crate::rewind_view::UnendedBacktrack>) -> LaterBacktrackEnd {
+    let crate::rewind_view::UnendedBacktrack {
+        fence,
+        request_id,
+        finalize_intent_id,
+        terminal_commit_id,
+        terminal,
+        batch,
+        stopped,
+    } = *unended;
+    let retry_at = tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL;
+    if !stopped {
+        return LaterBacktrackEnd::Repair(Box::new(PendingSurfaceAdmissionRepair {
+            fence,
+            batch,
+            original_request_id: request_id,
+            finalize_intent_id,
+            terminal_commit_id,
+            terminal,
+            legacy_completion: None,
+            legacy_terminal: None,
+            goal_recovery_owned: false,
+            retry_at,
+        }));
+    }
+    let operation_id = fence.operation_id.clone();
+    let repair = surface::RetryFinalizationToken::new(
+        request_id,
+        fence.thread_id,
+        operation_id.clone(),
+        finalize_intent_id.clone(),
+        terminal_commit_id.clone(),
+        fence.thread_owner_epoch,
+        batch.batch_digest,
+    );
+    let value = surface::OperationTerminalAtCursor {
+        operation_id: operation_id.clone(),
+        terminal,
+        completion_proof: surface::SurfaceOperationCompletionProof::unverified(
+            "a backtrack runs no tools and has no verifier",
+        ),
+        cursor: batch.cursor_after.clone(),
+        commit_class: batch.commit_class.clone(),
+        batch_digest: batch.batch_digest,
+    };
+    LaterBacktrackEnd::Terminal(Box::new(PendingSurfaceAdmissionTerminal {
+        pending: PendingSurfaceTerminalCommit {
+            batch,
+            value,
+            failure: surface::WaitOperationTerminalResult::TerminalCommitFailure {
+                operation_id,
+                finalize_intent_id,
+                commit_id: terminal_commit_id,
+                repair,
+            },
+            legacy_completion: None,
+            legacy_terminal: None,
+        },
+        goal_recovery_owned: false,
+        retry_at,
+    }))
+}
+
 fn hydrate_session_pinned_context_from_surface(
     thread: &mut RuntimeThread,
     entries: &[surface::SurfacePinnedContextEntry],
@@ -12250,9 +12549,8 @@ fn hydrate_session_pinned_context_from_surface(
 /// The context meter's ceiling: the line where automatic compaction starts,
 /// so "ctx 100%" means compaction is due rather than that requests will fail.
 fn surface_context_limit_tokens(config: &RunConfig) -> u64 {
-    let model = config.model.as_option();
-    orca_provider::context::ContextConfig::for_model_with_runtime(
-        model.as_deref(),
+    orca_provider::context::ContextConfig::for_selection(
+        &config.model,
         &config.model_runtime,
         config.reasoning_effort,
     )
@@ -13008,26 +13306,121 @@ fn recovered_surface_terminals(
     Ok(terminals)
 }
 
-fn surface_request_text(request: &surface::SurfaceInputRequest) -> String {
-    let mut text = Vec::new();
-    let mut image_number = 0usize;
-    for block in request.blocks.as_slice() {
-        match block {
-            surface::SurfaceInputRequestBlock::Text { text: block }
-            | surface::SurfaceInputRequestBlock::EmbeddedText { text: block, .. } => {
-                if !block.as_str().is_empty() {
-                    text.push(block.as_str().to_string());
-                }
+/// What a piece of a prompt's text, from one input block, is.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum PromptPiece {
+    /// The text of a `Text` block: typed, where the request's record says
+    /// so, or all of it without one.
+    Text,
+    /// The label of an image the person attached.
+    Image,
+    /// A file an ACP client embedded: never typed.
+    Embedded,
+}
+
+/// A prompt's text from its pieces, in order, and what of it a person typed:
+/// `None` when they typed all of it. Pieces join with a line break, and
+/// empty pieces are left out. `record` is the request's: the byte ranges of
+/// the joined text that were typed, which only the text pieces can be; one
+/// that does not fit the text says nothing was. An image's label counts as
+/// typed beside typed text, and not in a prompt none of whose text was.
+fn join_prompt_pieces<'a>(
+    pieces: impl IntoIterator<Item = (std::borrow::Cow<'a, str>, PromptPiece)>,
+    record: Option<&orca_core::conversation::TypedParts>,
+) -> (String, Option<orca_core::conversation::TypedParts>) {
+    let mut text = String::new();
+    let mut spans = Vec::new();
+    for (piece, kind) in pieces {
+        if piece.is_empty() {
+            continue;
+        }
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        let start = text.len();
+        text.push_str(&piece);
+        spans.push((start..text.len(), kind));
+    }
+    let record = record.map(|record| {
+        record
+            .parts(&text)
+            .map(|_| record.ranges().collect::<Vec<_>>())
+            .unwrap_or_default()
+    });
+    let mut typed = Vec::new();
+    let mut whole = true;
+    let mut text_typed = false;
+    for (span, kind) in spans {
+        match (kind, &record) {
+            (PromptPiece::Image, _) => typed.push(span),
+            (PromptPiece::Text, None) => {
+                typed.push(span);
+                text_typed = true;
             }
-            surface::SurfaceInputRequestBlock::Image { .. } => {
-                image_number += 1;
-                text.push(format!("[Image #{image_number}]"));
+            (PromptPiece::Text, Some(record)) => {
+                let before = typed.len();
+                typed.extend(
+                    record
+                        .iter()
+                        .map(|range| range.start.max(span.start)..range.end.min(span.end))
+                        .filter(|range| range.start < range.end),
+                );
+                text_typed |= typed.len() > before;
+                whole &= typed[before..] == [span];
             }
-            surface::SurfaceInputRequestBlock::Binding { .. }
-            | surface::SurfaceInputRequestBlock::ResourceLink { .. } => {}
+            (PromptPiece::Embedded, _) => whole = false,
         }
     }
-    text.join("\n")
+    // A prompt the person typed none of the text of, such as an MCP
+    // prompt with an image, they typed nothing of: the labels are Risso's.
+    if !whole && !text_typed {
+        typed.clear();
+    }
+    (
+        text,
+        (!whole).then(|| orca_core::conversation::TypedParts::new(typed)),
+    )
+}
+
+/// A request's text and what of it a person typed, when not all of it.
+fn surface_request_prompt(
+    request: &surface::SurfaceInputRequest,
+) -> (String, Option<orca_core::conversation::TypedParts>) {
+    let mut image_number = 0usize;
+    join_prompt_pieces(
+        request.blocks.as_slice().iter().filter_map(|block| {
+            Some(match block {
+                surface::SurfaceInputRequestBlock::Text { text } => {
+                    (text.as_str().into(), PromptPiece::Text)
+                }
+                surface::SurfaceInputRequestBlock::EmbeddedText { text, .. } => {
+                    (text.as_str().into(), PromptPiece::Embedded)
+                }
+                surface::SurfaceInputRequestBlock::Image { .. } => {
+                    image_number += 1;
+                    (
+                        format!("[Image #{image_number}]").into(),
+                        PromptPiece::Image,
+                    )
+                }
+                surface::SurfaceInputRequestBlock::Binding { .. }
+                | surface::SurfaceInputRequestBlock::ResourceLink { .. } => return None,
+            })
+        }),
+        request.typed.as_ref(),
+    )
+}
+
+fn surface_request_text(request: &surface::SurfaceInputRequest) -> String {
+    surface_request_prompt(request).0
+}
+
+/// What of a resolved input's canonical text a person typed, when not all
+/// of it.
+pub(crate) fn surface_input_typed_parts(
+    input: &surface::SurfaceInput,
+) -> Option<orca_core::conversation::TypedParts> {
+    input.typed.clone()
 }
 
 fn surface_request_images(request: &surface::SurfaceInputRequest) -> Option<Vec<ImageInput>> {
@@ -13213,9 +13606,11 @@ fn resolve_surface_input(request: &surface::SurfaceInputRequest) -> Option<surfa
         })
         .collect::<Option<Vec<_>>>()?;
     surface_request_images(request)?;
+    let (canonical_text, typed) = surface_request_prompt(request);
     Some(surface::SurfaceInput {
         blocks: surface::NonEmptyVec::try_new(blocks).ok()?,
-        canonical_text: surface::DisplayText::new(surface_request_text(request)),
+        canonical_text: surface::DisplayText::new(canonical_text),
+        typed,
         bindings_digest: surface_sha256(
             &serde_json::to_vec(request).expect("surface input request is serializable"),
         ),
@@ -13232,12 +13627,17 @@ fn surface_input_for_persisted_presentation(
         }])
         .expect("persisted presentation input remains non-empty"),
         canonical_text,
+        typed: None,
         bindings_digest: input.bindings_digest.clone(),
     }
 }
 
+/// What people see of a prompt: the text the model read, without the lines
+/// that mark text as read from outside.
 fn surface_input_presentation_text(input: &surface::SurfaceInput) -> surface::DisplayText {
-    surface_persisted_display_text(input.canonical_text.as_str())
+    surface_persisted_display_text(&orca_core::external_content::unmark(
+        input.canonical_text.as_str(),
+    ))
 }
 
 pub(crate) fn surface_persisted_display_text(text: &str) -> surface::DisplayText {
@@ -13483,6 +13883,8 @@ struct RuntimeStartedTurn {
     /// raw start took from `HostedTurnRequest::with_headless_root`.
     headless_root: bool,
     unattended: bool,
+    /// False for a turn Risso starts on its own: a wake, a delegated turn.
+    started_by_person: bool,
 }
 
 impl RuntimeStartedTurn {
@@ -13501,6 +13903,9 @@ impl RuntimeStartedTurn {
     fn apply(self, mut request: HostedTurnRequest) -> HostedTurnRequest {
         if let Some(turn_id) = self.turn_id {
             request = request.with_turn_id(turn_id);
+        }
+        if !self.started_by_person {
+            request = request.with_started_by_person(false);
         }
         if self.headless_root {
             request = request.with_headless_root(true);
@@ -13591,7 +13996,7 @@ struct PreparedGoalSurfaceContinuation {
     decision_digest: surface::Sha256Digest,
     predecessor_fence: surface::SurfaceOperationFence,
     successor: surface::SurfaceGoalGenerationIdentity,
-    continuation_prompt: String,
+    continuation_prompt: GoalContinuationPrompt,
     legacy_task_id: String,
     started_commit_id: surface::SurfaceCommitId,
     started_events: Vec<surface::OperationPatch>,
@@ -15451,6 +15856,7 @@ fn interaction_answer_authority(
             surface::SurfaceInteractionRequest::BackgroundApproval { authority, .. },
             surface::SurfaceClientInteractionAnswer::BackgroundApproval {
                 decision: surface::SurfaceAllowDeny::Allow,
+                ..
             },
         ) => surface::ApplicableAuthorityFingerprint::persisted(authority.clone()),
         _ => surface::ApplicableAuthorityFingerprint::not_applicable(),
@@ -15517,7 +15923,7 @@ fn interaction_safe_projection(
                 ),
             }
         }
-        surface::SurfaceClientInteractionAnswer::BackgroundApproval { decision } => {
+        surface::SurfaceClientInteractionAnswer::BackgroundApproval { decision, .. } => {
             surface::SurfaceInteractionSafeProjection::BackgroundApproval {
                 allowed: *decision == surface::SurfaceAllowDeny::Allow,
             }
@@ -17229,9 +17635,10 @@ fn prepare_goal_surface_continuation_worker(
     });
     let continuation_request = surface::SurfaceInputRequest {
         blocks: surface::NonEmptyVec::try_new(vec![surface::SurfaceInputRequestBlock::Text {
-            text: surface::DisplayText::new(continuation_prompt.as_str()),
+            text: surface::DisplayText::new(continuation_prompt.text.as_str()),
         }])
         .expect("Goal continuation produces one input block"),
+        typed: Some(continuation_prompt.typed.clone()),
     };
     let continuation_input = resolve_surface_input(&continuation_request).ok_or_else(|| {
         RuntimeHostError::ThreadStartFailed {
@@ -18076,6 +18483,15 @@ impl RecoveredToolInvocationCommitter for RuntimeOwnedRecoveredToolCommitter<'_>
     }
 }
 
+/// What one step of draining the prompt queue did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueuedPromptDrain {
+    /// A message went back to the person: the next one may try.
+    GaveBack,
+    /// A message started, or none may start now.
+    Done,
+}
+
 impl ThreadActor {
     fn new(
         thread: RuntimeThread,
@@ -18089,6 +18505,11 @@ impl ThreadActor {
     ) -> Self {
         let prompt_queue_path = thread.session().surface_commit_path();
         handle.thread_extensions = Some(Arc::downgrade(&thread.thread_extensions_handle()));
+        if handle.parent_thread_id.is_none() {
+            thread
+                .thread_extensions()
+                .insert(crate::workflow_notice::WorkflowResultNotices::default());
+        }
         if config.alarms.interactive && handle.parent_thread_id.is_none() {
             let store = AlarmStore::restore(prompt_queue_path.as_deref());
             thread.thread_extensions().insert(Arc::clone(&store));
@@ -18207,6 +18628,17 @@ impl ThreadActor {
         let Some(path) = self.prompt_queue_path.as_deref() else {
             return Ok(());
         };
+        // Messages given back are for the clients of this actor only.
+        let unreturned;
+        let snapshot = if snapshot.returned.is_empty() {
+            snapshot
+        } else {
+            unreturned = crate::prompt_queue::PromptQueueSnapshot {
+                returned: Vec::new(),
+                ..snapshot.clone()
+            };
+            &unreturned
+        };
         crate::thread_store::write_prompt_queue_snapshot(path, snapshot).map_err(|error| {
             crate::prompt_queue::PromptQueueMutationError::PersistenceFailed {
                 message: error.to_string(),
@@ -18276,6 +18708,8 @@ impl ThreadActor {
             gate.unapplied_steers.extend(active.steer_handle.drain());
             return;
         }
+        // A steer is text a person typed, with no mention bound: the TUI
+        // queues anything else with its record instead of steering it.
         for text in active.steer_handle.drain().into_iter().rev() {
             let Ok(added) =
                 self.apply_prompt_queue_action(crate::prompt_queue::PromptQueueAction::Add {
@@ -18514,10 +18948,11 @@ impl ThreadActor {
         Ok(store.view())
     }
 
-    fn start_idle_wake(&mut self, prompt: &str, started: RuntimeStartedTurn, failure: &str) {
+    fn start_idle_wake(&mut self, prompt: &str, mut started: RuntimeStartedTurn, failure: &str) {
+        started.started_by_person = false;
         let follows_surface =
             started.surface_observers.is_some() && self.resident_surface.0.is_some();
-        match self.start_runtime_turn_on_surface(prompt, &[], started.clone()) {
+        match self.start_runtime_turn_on_surface(prompt, None, &[], started.clone()) {
             Ok(_) => return,
             Err(error) if follows_surface => {
                 eprintln!("risso: {failure}: {error:?}");
@@ -18564,6 +18999,7 @@ impl ThreadActor {
                 .clone(),
             headless_root: false,
             unattended: false,
+            started_by_person: true,
         }
     }
 
@@ -18661,23 +19097,31 @@ impl ThreadActor {
     }
 
     fn try_drain_prompt_queue(&mut self) {
+        // Each message given back lets the next one try, in a loop: a full
+        // queue of them is no deeper on the stack than one.
+        while self.drain_one_queued_prompt() == QueuedPromptDrain::GaveBack {}
+    }
+
+    /// Starts the next queued message, or gives it back to the person with
+    /// why when it cannot start, or does nothing when nothing may start now.
+    fn drain_one_queued_prompt(&mut self) -> QueuedPromptDrain {
         use crate::prompt_queue::QueueCloseReason;
 
         let queue = self.prompt_queue.snapshot();
         if self.active.is_some() || self.goal_controller.is_blocking() || queue.closed.is_some() {
-            return;
+            return QueuedPromptDrain::Done;
         }
         if self.close_stopped_idle_task_queue() {
-            return;
+            return QueuedPromptDrain::Done;
         }
         if let Some(gate) = self.task_prompt_queue.as_ref() {
             if gate.last_operation.is_none() {
                 // The launcher owns the first admission, including its raw fallback.
-                return;
+                return QueuedPromptDrain::Done;
             }
             if let Some(error) = self.operation_recovery.terminal_blocked.clone() {
                 self.fail_task_prompt_queue(error);
-                return;
+                return QueuedPromptDrain::Done;
             }
         } else if queue.paused
             || !self
@@ -18685,16 +19129,16 @@ impl ThreadActor {
                 .prompt_queue_dispatch_ready
                 .load(Ordering::Acquire)
         {
-            return;
+            return QueuedPromptDrain::Done;
         }
         if !self.reconcile_prompt_queue_dispatch() {
             self.fail_task_prompt_queue(
                 "could not reconcile the agent's prompt queue dispatch".into(),
             );
-            return;
+            return QueuedPromptDrain::Done;
         }
         if self.surface_holds_the_thread() {
-            return;
+            return QueuedPromptDrain::Done;
         }
         if self.task_prompt_queue.is_some() && self.prompt_queue.snapshot().items.is_empty() {
             #[cfg(test)]
@@ -18709,22 +19153,22 @@ impl ThreadActor {
                 }
             }
             self.close_task_prompt_queue(QueueCloseReason::Finished, None);
-            return;
+            return QueuedPromptDrain::Done;
         }
         if queue.paused {
             self.fail_task_prompt_queue("the agent's prompt queue was paused".into());
-            return;
+            return QueuedPromptDrain::Done;
         }
         let before = self.prompt_queue.clone();
         let Some((prepared, item)) = self.prompt_queue.prepare_dispatch() else {
-            return;
+            return QueuedPromptDrain::Done;
         };
         if let Err(error) = self.persist_prompt_queue(&prepared) {
             self.prompt_queue = before;
             if self.task_prompt_queue.is_some() {
                 self.fail_task_prompt_queue(error.to_string());
             }
-            return;
+            return QueuedPromptDrain::Done;
         }
         self.handle
             .prompt_queue_updates
@@ -18741,7 +19185,7 @@ impl ThreadActor {
             }
         }
         if self.close_stopped_idle_task_queue() {
-            return;
+            return QueuedPromptDrain::Done;
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let cwd = self
@@ -18755,26 +19199,35 @@ impl ThreadActor {
             .clone()
             .filter(|roots| !roots.is_empty())
             .unwrap_or_else(|| vec![cwd.clone()]);
-        let prompt = match crate::mentions::expand_mentions(
+        // As a typed turn reads them: an image a mention names goes to the
+        // model as an image, ahead of the ones attached beside the text.
+        let expanded = match crate::mentions::expand_mentions_for_model(
             &item.input.text,
             &item.input.mention_bindings,
             &cwd,
             &workspace_roots,
             &self.handle.mcp_registry,
         ) {
-            Ok(prompt) => prompt,
-            Err(error) => {
+            Ok(expanded) => expanded,
+            Err(error) if self.task_prompt_queue.is_some() => {
                 let rolled_back = self.prompt_queue.rollback_dispatch();
                 let _ = self.persist_prompt_queue(&rolled_back);
-                if self.task_prompt_queue.is_some() {
-                    self.fail_task_prompt_queue(error.to_string());
-                } else {
-                    self.pause_prompt_queue_for_boundary();
-                    eprintln!("risso: queued prompt mention expansion failed: {error}");
-                }
-                return;
+                self.fail_task_prompt_queue(error);
+                return QueuedPromptDrain::Done;
+            }
+            // The message goes back to the person with why, and the ones
+            // behind it go on.
+            Err(error) => {
+                return self.return_prepared_queue_message(&item.id, error, "mention expansion");
             }
         };
+        let crate::mentions::ExpandedPrompt {
+            text: prompt,
+            images: mut mentioned_images,
+            typed,
+        } = expanded;
+        mentioned_images.extend(item.input.images);
+        let images = mentioned_images;
         let mut started = self.runtime_started_turn(Some(item.client_user_message_id.turn_id()));
         if let Some(gate) = &self.task_prompt_queue {
             started.unattended = true;
@@ -18789,12 +19242,24 @@ impl ThreadActor {
         // A stop observed before admission leaves the prepared entry intact.
         // After admission the active operation owns the head and is cancelled.
         if self.close_stopped_idle_task_queue() {
-            return;
+            return QueuedPromptDrain::Done;
+        }
+        // Images the surface would refuse, such as ones each within its
+        // inline limit but over it together, would pause the queue: the
+        // message goes back to the person with why, as one whose mentions
+        // cannot be read does.
+        if self.task_prompt_queue.is_none()
+            && started.surface_observers.is_some()
+            && self.resident_surface.0.is_some()
+            && let Some(reason) = thread_actor_operation::surface_refused_images(&images)
+        {
+            return self.return_prepared_queue_message(&item.id, reason, "image admission");
         }
         self.reset_alarm_wakes();
         let start = match self.start_runtime_turn_on_surface(
             &prompt,
-            &item.input.images,
+            typed.as_ref(),
+            &images,
             started.clone(),
         ) {
             Ok(operation_id) => Ok(Ok(operation_id)),
@@ -18810,8 +19275,11 @@ impl ThreadActor {
             // The surface could not take the turn: it runs unrecorded there,
             // as on a thread that has none.
             Err(_) => {
-                let request =
-                    started.apply(HostedTurnRequest::new(prompt).with_images(item.input.images));
+                let request = started.apply(
+                    HostedTurnRequest::new(prompt)
+                        .with_typed_parts(typed)
+                        .with_images(images),
+                );
                 self.handle_idle_command(ThreadCommand::StartTurn {
                     request: Box::new(request),
                     writer: Box::new(PassthroughHostedOperationWriter::new(io::sink())),
@@ -18838,6 +19306,25 @@ impl ThreadActor {
                 self.reject_prompt_queue_dispatch(error.to_string(), "runtime start reply")
             }
         }
+        QueuedPromptDrain::Done
+    }
+
+    /// Gives the prepared queued message back to the person with why: the
+    /// ones behind it may go on. One that cannot be given back pauses the
+    /// queue, as a failed start does.
+    fn return_prepared_queue_message(
+        &mut self,
+        id: &crate::prompt_queue::QueuedSubmissionId,
+        reason: String,
+        boundary: &str,
+    ) -> QueuedPromptDrain {
+        let Some(returned) = self.prompt_queue.return_prepared(id, reason.clone()) else {
+            self.reject_prompt_queue_dispatch(reason, boundary);
+            return QueuedPromptDrain::Done;
+        };
+        let _ = self.persist_prompt_queue(&returned);
+        self.handle.prompt_queue_updates.send_replace(returned);
+        QueuedPromptDrain::GaveBack
     }
 
     fn reject_prompt_queue_dispatch(&mut self, message: String, boundary: &str) {
@@ -19564,12 +20051,21 @@ impl ThreadActor {
                                 .is_some_and(|resident| {
                                     !resident.capability.transitions_empty()
                                 });
+                            let has_admission_recovery = |actor: &Self| {
+                                actor
+                                    .resident_surface
+                                    .0
+                                    .as_ref()
+                                    .is_some_and(|resident| resident.commit.has_admission_recovery())
+                            };
+                            let bounded_admission_recovery = has_admission_recovery(&self);
                             let bounded_surface_recovery = bounded_goal_recovery
                                 || bounded_workflow_recovery
                                 || bounded_provider_transfer_recovery
                                 || bounded_background_control_recovery
                                 || bounded_task_ownership_recovery
-                                || bounded_capability_transition_recovery;
+                                || bounded_capability_transition_recovery
+                                || bounded_admission_recovery;
                             let goal_recovery_operation_id =
                                 self.pending_goal_completion_recovery_operation_id();
                             let cold_goal_handoff = bounded_goal_recovery
@@ -19610,12 +20106,18 @@ impl ThreadActor {
                                 .is_some_and(|resident| {
                                     !resident.capability.transitions_empty()
                                 });
+                            // The end of an operation whose admission failed
+                            // (a Backtrack's, say) that keeps failing stays
+                            // for the next open, as the others do.
+                            let admission_recovery_still_pending =
+                                bounded_admission_recovery && has_admission_recovery(&self);
                             if goal_recovery_still_pending
                                 || workflow_recovery_still_pending
                                 || provider_transfer_still_pending
                                 || background_control_still_pending
                                 || task_ownership_still_pending
                                 || capability_transition_still_pending
+                                || admission_recovery_still_pending
                             {
                                 if let Some(operation_id) = goal_recovery_operation_id {
                                     for waiter in self
@@ -19662,7 +20164,18 @@ impl ThreadActor {
                                 let background_control_operation_ids = self
                                     .background_controller
                                     .pending_control_operation_ids();
-                                for operation_id in background_control_operation_ids {
+                                let admission_recovery_operation_ids =
+                                    if admission_recovery_still_pending {
+                                        self.resident_surface
+                                            .commit
+                                            .admission_recovery_operation_ids()
+                                    } else {
+                                        Vec::new()
+                                    };
+                                for operation_id in background_control_operation_ids
+                                    .into_iter()
+                                    .chain(admission_recovery_operation_ids)
+                                {
                                     for waiter in self
                                         .resident_surface
                                         .commit
@@ -19688,6 +20201,9 @@ impl ThreadActor {
                                             .to_string()
                                     } else if workflow_recovery_still_pending {
                                         "typed workflow completion recovery was retained for cold restart"
+                                            .to_string()
+                                    } else if admission_recovery_still_pending {
+                                        "typed admission repair was retained for cold restart"
                                             .to_string()
                                     } else {
                                         "typed Goal completion recovery was retained for cold restart"
@@ -20652,6 +21168,92 @@ impl ThreadActor {
         }
     }
 
+    /// Refuses a rewind that would take back, or cut before, a message of
+    /// a turn that still runs in the background: that turn goes on writing
+    /// into the conversation.
+    fn keep_background_turns(
+        &self,
+        target: crate::rewind_background::RewindTarget<'_>,
+        mode: orca_core::rewind::RewindMode,
+    ) -> Result<(), RuntimeHostError> {
+        let Some(resident) = self.resident_surface.0.as_ref() else {
+            let a_turn_runs_in_the_background = self
+                .background_controller
+                .tasks()
+                .any(|task| task.provider().is_some());
+            if crate::rewind_background::cuts_without_a_surface(a_turn_runs_in_the_background, mode)
+            {
+                return Err(RuntimeHostError::RewindFailed {
+                    message: crate::rewind_background::A_TURN_STILL_RUNS.to_string(),
+                });
+            }
+            return Ok(());
+        };
+        let saved = self
+            .state
+            .as_ref()
+            .and_then(|state| state.thread.session().writer_path());
+        match crate::rewind_background::cuts_a_background_turn(
+            resident.coordinator.state().snapshot(),
+            saved,
+            target,
+            mode,
+        ) {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(RuntimeHostError::RewindFailed {
+                message: crate::rewind_background::A_TURN_STILL_RUNS.to_string(),
+            }),
+            Err(error) => Err(RuntimeHostError::RewindFailed {
+                message: error.to_string(),
+            }),
+        }
+    }
+
+    /// Takes what a rewind or Esc removed out of the surface's view, before
+    /// the reply lets a client read the surface again: the items of the turns
+    /// the saved rewinds removed (see `crate::rewind_view`). A conversation
+    /// saved nowhere has no surface to cut.
+    fn cut_rewound_surface_items(&mut self) {
+        let Some(path) = self
+            .state
+            .as_ref()
+            .and_then(|state| state.thread.session().surface_commit_path())
+        else {
+            return;
+        };
+        let Some(resident) = self.resident_surface.0.as_mut() else {
+            return;
+        };
+        let host_incarnation = resident.hub.authority().host_incarnation().clone();
+        let Err(failure) = crate::rewind_view::cut_rewound_items(
+            &mut resident.coordinator,
+            &path,
+            &host_incarnation,
+        ) else {
+            return;
+        };
+        tracing::warn!(error = %failure.error, "a rewind left removed messages in view");
+        if let Some(unended) = failure.unended {
+            self.end_backtrack_later(unended);
+        }
+    }
+
+    /// Tries again later the end of a Backtrack operation that did not
+    /// commit, as for a turn whose admission failed, so the operation does
+    /// not hold the next turn.
+    fn end_backtrack_later(&mut self, unended: Box<crate::rewind_view::UnendedBacktrack>) {
+        match later_backtrack_end(unended) {
+            LaterBacktrackEnd::Repair(repair) => {
+                self.resident_surface
+                    .commit
+                    .prepare_admission_repair(*repair);
+            }
+            LaterBacktrackEnd::Terminal(terminal) => {
+                self.cache_surface_admission_terminal_failure(*terminal);
+            }
+        }
+    }
+
     /// Publish a stream-only runtime event produced by an idle command.
     ///
     /// Turn events reach clients through the request's `EventObserver`/sink,
@@ -21603,11 +22205,13 @@ impl ThreadActor {
             }
             ThreadCommand::StartDelegatedTurnOnSurface {
                 prompt,
+                typed,
                 started,
                 writer,
                 reply,
             } => {
-                let result = self.start_delegated_turn_on_surface(&prompt, started, writer);
+                let result =
+                    self.start_delegated_turn_on_surface(&prompt, typed.as_ref(), started, writer);
                 let _ = reply.send(result);
             }
             ThreadCommand::LaunchWorkflow { request, reply } => {
@@ -21787,11 +22391,29 @@ impl ThreadActor {
                 let _ = reply.send(result);
             }
             ThreadCommand::BacktrackLastUser { reply } => {
+                let config = &self.config;
                 let result = self
-                    .state
-                    .as_mut()
-                    .ok_or(RuntimeHostError::ThreadUnavailable)
-                    .map(|state| state.thread.session_mut().backtrack_last_user());
+                    .keep_background_turns(
+                        crate::rewind_background::RewindTarget::LastSentByPerson,
+                        orca_core::rewind::RewindMode::Conversation,
+                    )
+                    .and_then(|()| {
+                        self.state
+                            .as_mut()
+                            .ok_or(RuntimeHostError::ThreadUnavailable)
+                    })
+                    .and_then(|state| {
+                        state
+                            .thread
+                            .session_mut()
+                            .take_back_last_message(config)
+                            .map_err(|error| RuntimeHostError::RewindFailed {
+                                message: error.to_string(),
+                            })
+                    });
+                if let Ok(Some(_)) = &result {
+                    self.cut_rewound_surface_items();
+                }
                 let _ = reply.send(result);
             }
             ThreadCommand::ListRewindCheckpoints { reply } => {
@@ -21819,9 +22441,15 @@ impl ThreadActor {
                 let config = &self.config;
                 let started_at = Instant::now();
                 let result = self
-                    .state
-                    .as_mut()
-                    .ok_or(RuntimeHostError::ThreadUnavailable)
+                    .keep_background_turns(
+                        crate::rewind_background::RewindTarget::Message(&target_message_id),
+                        mode,
+                    )
+                    .and_then(|()| {
+                        self.state
+                            .as_mut()
+                            .ok_or(RuntimeHostError::ThreadUnavailable)
+                    })
                     .and_then(|state| {
                         state
                             .thread
@@ -21855,6 +22483,7 @@ impl ThreadActor {
                     None
                 };
                 if let Some(event) = event {
+                    self.cut_rewound_surface_items();
                     self.publish_idle_stream_event(event);
                 }
                 let _ = reply.send(result);
@@ -22464,9 +23093,19 @@ impl ThreadActor {
                 fence,
                 approval,
                 request,
+                only_if_answerable,
+                mcp_definition_changed,
                 reply,
             } => {
-                self.request_surface_tool_approval(active, fence, approval, request, reply);
+                self.request_surface_tool_approval(
+                    active,
+                    fence,
+                    approval,
+                    request,
+                    only_if_answerable,
+                    mcp_definition_changed,
+                    reply,
+                );
             }
             ThreadCommand::SurfaceRequestPermission {
                 fence,
@@ -24798,7 +25437,10 @@ impl ThreadActor {
                     .as_u64()
                     .saturating_add(1);
                 envelope.continuation = usize::try_from(continuation).unwrap_or(usize::MAX);
-                active.request.prompt = goal_continuation_envelope_prompt(&envelope);
+                // The first prompt's record does not fit this one.
+                let prompt = goal_continuation_envelope_prompt(&envelope);
+                active.request.prompt = prompt.text;
+                active.request.typed_parts = Some(prompt.typed);
                 active.request.turn_id = TurnId::new();
                 active.request.continuation = None;
                 active.request.goal_turn_origin =
@@ -24987,13 +25629,13 @@ impl ThreadActor {
 
     fn persist_pending_steer_inputs(&self, state: &mut ThreadActorState, active: &ActiveOperation) {
         for input in active.steer_handle.drain() {
-            let message = Message::user(input);
-            state
-                .thread
-                .session_mut()
-                .conversation_mut()
-                .messages
-                .push(message.clone());
+            let conversation = state.thread.session_mut().conversation_mut();
+            crate::runtime_steer::note_steered_resources(conversation, &input);
+            // Saved as a steer, as a message the turn reads is: a reload must
+            // not take it for a person's new prompt.
+            let message =
+                Message::user(input).with_user_origin(orca_core::conversation::UserOrigin::Steer);
+            conversation.messages.push(message.clone());
             state.thread.session_mut().append_message(&message);
         }
     }
@@ -26028,7 +26670,31 @@ fn goal_continuation_trigger_name(trigger: GoalContinuationTrigger) -> &'static 
     }
 }
 
-fn goal_continuation_envelope_prompt(envelope: &GoalContinuationEnvelope) -> String {
+/// The prompt of a goal's next step, and what of it counts as typed.
+pub(crate) struct GoalContinuationPrompt {
+    pub(crate) text: String,
+    /// The goal's objective as it stands in the text. The rest is Risso's,
+    /// with up to 4,000 characters of the model's last answer in it, so a
+    /// `$skill:arg` quoted there is not invoked.
+    pub(crate) typed: orca_core::conversation::TypedParts,
+}
+
+fn goal_continuation_envelope_prompt(
+    envelope: &GoalContinuationEnvelope,
+) -> GoalContinuationPrompt {
+    let prompt = goal_continuation_envelope_text(envelope);
+    let start = format!(
+        "[Goal continuation #{}]\nContinue working on this persistent goal.\n\n<objective>\n",
+        envelope.continuation
+    )
+    .len();
+    GoalContinuationPrompt {
+        text: prompt,
+        typed: orca_core::conversation::TypedParts::one(start..start + envelope.objective.len()),
+    }
+}
+
+fn goal_continuation_envelope_text(envelope: &GoalContinuationEnvelope) -> String {
     let token_budget = envelope
         .token_budget
         .map(|budget| budget.to_string())

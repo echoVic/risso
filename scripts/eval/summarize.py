@@ -68,6 +68,13 @@ def agent_metadata(trial_dir: Path) -> dict:
         return {}
 
 
+def counter(value: object) -> int | None:
+    """A usage counter as the adapter records it; anything else is unknown."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
 def read_trial(result_path: Path) -> dict:
     result = json.loads(result_path.read_text(encoding="utf-8"))
     trial_dir = result_path.parent
@@ -88,6 +95,10 @@ def read_trial(result_path: Path) -> dict:
         "agent_terminal": terminal.get("status"),
         "trajectory_bytes": metadata.get("trajectory_bytes"),
         "turns": usage.get("turns"),
+        "input_tokens": counter(usage.get("input_tokens")),
+        "output_tokens": counter(usage.get("output_tokens")),
+        "cache_tokens": counter(usage.get("cache_tokens")),
+        "cost_usd_micros": counter(usage.get("cost_usd_micros")),
         "agent_seconds": seconds_between(
             (result.get("agent_execution") or {}).get("started_at"),
             (result.get("agent_execution") or {}).get("finished_at"),
@@ -107,6 +118,14 @@ def summarize(trials: list[dict]) -> dict:
             exceptions[trial["exception"]] = exceptions.get(trial["exception"], 0) + 1
     zeroed = [t for t in trials if t["reward"] == 0.0]
     passed = sum(1 for reward in rewards if reward == 1.0)
+
+    def spent(*fields: str) -> int | None:
+        counts = [t[field] for t in trials for field in fields if t.get(field) is not None]
+        return sum(counts) if counts else None
+
+    # What every trial spent, failed ones included, per task that was solved.
+    tokens = spent("input_tokens", "output_tokens")
+    cost_micros = spent("cost_usd_micros")
     return {
         "trials": len(trials),
         "scored": len(rewards),
@@ -120,6 +139,10 @@ def summarize(trials: list[dict]) -> dict:
         "mean_reward": round(sum(rewards) / len(trials), 4) if trials else None,
         "mean_reward_scored_only": round(sum(rewards) / len(rewards), 4) if rewards else None,
         "pass_rate_of_all_trials": round(passed / len(trials), 4) if trials else None,
+        "tokens_per_solved_task": round(tokens / passed) if tokens is not None and passed else None,
+        "cost_per_solved_task": (
+            round(cost_micros / passed / 1_000_000, 6) if cost_micros is not None and passed else None
+        ),
         "exceptions": dict(sorted(exceptions.items(), key=lambda item: -item[1])),
     }
 
@@ -144,7 +167,10 @@ def protocol(args: argparse.Namespace, trials_raw: list[dict], run_dir: Path) ->
         "note": (
             "mean_reward uses every scheduled trial as the denominator (Harbor's own "
             "definition; a trial without a reward counts as 0); mean_reward_scored_only "
-            "averages only the trials that produced a verifier reward."
+            "averages only the trials that produced a verifier reward. "
+            "tokens_per_solved_task (input plus output tokens) and cost_per_solved_task "
+            "(USD) divide what every trial spent by the passed trials; both are null when "
+            "no trial passed or no trial recorded usage."
         ),
     }
 

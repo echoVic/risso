@@ -451,7 +451,9 @@ fn surface_task_transcript_item(
     let item = match item {
         crate::agent_continuation::ChildTranscriptItem::User { content } => {
             surface::TaskTranscriptItem::User {
-                content: surface_persisted_display_text(&content),
+                content: surface_persisted_display_text(&orca_core::external_content::unmark(
+                    &content,
+                )),
             }
         }
         crate::agent_continuation::ChildTranscriptItem::Assistant { content } => {
@@ -471,7 +473,8 @@ fn surface_task_transcript_item(
             status,
         } => surface::TaskTranscriptItem::ToolResult {
             id: surface::SurfaceHistoryId::try_new(id).map_err(|_| ())?,
-            content: surface_persisted_display_text(&content),
+            // The child read external text marked as data; people see it as it came.
+            content: surface_persisted_display_text(&orca_core::external_content::unmark(&content)),
             status: match status {
                 // A tool call that returned while its side effect is still
                 // running is presented like any other returned call; the
@@ -3736,19 +3739,17 @@ impl ThreadActor {
                 )
             })?;
         let raw_arguments = request.raw_arguments.clone().unwrap_or_default();
+        let registry = orca_tools::registry::tool_registry_for_session(
+            Some(&self.handle.mcp_registry),
+            &config.external_tools,
+            config.tools.apply_patch,
+            config.alarms,
+        );
         if tool.source_response_id.is_none()
             || tool.turn_id != generation.logical_turn_id
             || tool.name.as_str() != request.name.as_str()
-            || !records_request_action_and_target(
-                &tool,
-                request,
-                &orca_tools::registry::tool_registry_for_session(
-                    Some(&self.handle.mcp_registry),
-                    &config.external_tools,
-                    config.tools.apply_patch,
-                    config.alarms,
-                ),
-            )
+            || !(records_request_action_and_target(&tool, request, &registry)
+                || records_mcp_request_but_for_its_action(&tool, request, &registry))
             || tool.raw_arguments.as_str() != raw_arguments
             || tool.arguments_digest != surface_sha256(raw_arguments.as_bytes())
         {
@@ -7088,5 +7089,47 @@ mod task_transcript_query_tests {
             reader.read_page(0),
             Err(RelayError::Quarantined(_))
         ));
+    }
+
+    #[test]
+    fn a_child_transcript_shows_external_text_without_the_marker_the_model_reads() {
+        let source = orca_core::external_content::ExternalSource::new("web_search", None);
+        let item = surface_task_transcript_item(
+            crate::agent_continuation::ChildTranscriptItem::ToolResult {
+                id: "search".to_string(),
+                content: orca_core::external_content::mark(&source, "results"),
+                status: orca_core::tool_types::ToolStatus::Completed,
+            },
+        )
+        .expect("transcript item");
+
+        let surface::TaskTranscriptItem::ToolResult { content, .. } = item else {
+            panic!("a tool result stays a tool result");
+        };
+        assert_eq!(content.as_str(), "results");
+    }
+
+    /// A message in a child's transcript that holds an MCP resource it was
+    /// given marked shows the resource's text without the marker lines.
+    #[test]
+    fn a_child_transcript_shows_a_message_without_its_marker_lines() {
+        let source = orca_core::external_content::ExternalSource::new(
+            "read_mcp_resource",
+            Some("memo://notes from MCP server docs"),
+        );
+        let marked = format!(
+            "check @memo\n\n{}",
+            orca_core::external_content::mark(&source, "Memo.")
+        );
+        let item =
+            surface_task_transcript_item(crate::agent_continuation::ChildTranscriptItem::User {
+                content: marked,
+            })
+            .expect("transcript item");
+
+        let surface::TaskTranscriptItem::User { content } = item else {
+            panic!("a message stays a message");
+        };
+        assert_eq!(content.as_str(), "check @memo\n\nMemo.");
     }
 }

@@ -22,7 +22,8 @@ pub(crate) fn rewind_mode_label(mode: RewindMode) -> &'static str {
 
 /// Why `mode` cannot be chosen for `view`, when it cannot: the runtime's
 /// unavailable reasons. Summarize modes are conversation-scoped, so they are
-/// unavailable only when the target's conversation is.
+/// unavailable when the target's conversation is, and at a message from
+/// before a compaction.
 pub(crate) fn rewind_mode_unavailable_reason(
     view: &RewindCheckpointView,
     mode: RewindMode,
@@ -39,6 +40,13 @@ pub(crate) fn rewind_mode_unavailable_reason(
     }
     if mode.includes_conversation() && !view.conversation_available {
         reasons.push("the conversation it belongs to is no longer available".to_string());
+    }
+    if mode.is_summarize() && view.before_compaction {
+        reasons.push(
+            "it is from before the conversation was compacted; rewind the conversation to it \
+             instead, or summarize at a message sent after the compaction"
+                .to_string(),
+        );
     }
     if !reasons.is_empty() {
         // The runtime's own reasons explain the flags; keep both, deduped.
@@ -121,6 +129,7 @@ mod tests {
             conversation_available: true,
             files_available,
             unavailable_reasons: Vec::new(),
+            before_compaction: false,
         }
     }
 
@@ -164,5 +173,32 @@ mod tests {
             rewind_mode_unavailable_reason(&no_snapshot, RewindMode::SummarizeFrom),
             None
         );
+    }
+
+    /// A summary at a message from before a compaction would lose what came
+    /// after it, so the menu does not offer one there and says why; the
+    /// other modes stay.
+    #[test]
+    fn summarize_modes_are_unavailable_for_a_message_from_before_a_compaction() {
+        let mut view = checkpoint(0, true);
+        view.before_compaction = true;
+        for mode in [RewindMode::SummarizeFrom, RewindMode::SummarizeUpTo] {
+            assert_eq!(
+                rewind_mode_unavailable_reason(&view, mode).as_deref(),
+                Some(
+                    "it is from before the conversation was compacted; rewind the \
+                     conversation to it instead, or summarize at a message sent after the \
+                     compaction"
+                ),
+                "{mode:?}"
+            );
+        }
+        for mode in [RewindMode::Both, RewindMode::Conversation, RewindMode::Code] {
+            assert_eq!(
+                rewind_mode_unavailable_reason(&view, mode),
+                None,
+                "{mode:?}"
+            );
+        }
     }
 }

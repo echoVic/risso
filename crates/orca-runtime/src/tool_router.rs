@@ -44,6 +44,8 @@ pub(crate) struct RuntimeToolInvocationContext<'a, W: io::Write> {
     pub(crate) cwd: &'a Path,
     pub(crate) events: &'a mut EventFactory,
     pub(crate) sink: &'a mut EventSink<W>,
+    /// Who confirms a recurring task, or a memory change in a turn that read
+    /// external content, with the call as the model made it.
     pub(crate) schedule_approval: Option<(
         &'a tool_types::ToolRequest,
         &'a (dyn crate::runtime_approval::RuntimeApprovalHandler + Send + Sync),
@@ -217,16 +219,45 @@ impl<'a> RuntimeToolRouter<'a> {
             execution_request.name,
             tool_types::ToolName::MemoryRead | tool_types::ToolName::MemoryWrite
         ) {
+            if execution_request.name == tool_types::ToolName::MemoryWrite
+                && main_conversation
+                && config.agent_memory
+                && let Some(refusal) = memory_change_deny_rule(config, execution_request)
+            {
+                return Ok(RuntimeToolDispatchOutput::continue_model(
+                    tool_types::ToolResult::failed(execution_request, refusal, None),
+                ));
+            }
             let thread = extension_stores
                 .map(|stores| stores.thread_store())
                 .unwrap_or(&self.runtime.thread_extensions);
+            let ask = |change: &crate::memory::agent_tools::Confirmation| {
+                confirm_memory_change(config, execution_request, schedule_approval, change)
+            };
+            let confirm = crate::memory::agent_tools::Confirm {
+                reads: parent_conversation
+                    .map(orca_core::conversation::Conversation::external_reads)
+                    .unwrap_or_default(),
+                ask: &ask,
+            };
             let result = crate::memory::agent_tools::execute(
                 execution_request,
                 cwd,
                 thread,
                 config.agent_memory,
                 main_conversation,
+                Some(confirm),
             );
+            return Ok(RuntimeToolDispatchOutput::continue_model(result));
+        }
+        if execution_request.name == tool_types::ToolName::HistorySearch {
+            let search = crate::history_search::Search {
+                cwd,
+                current: [events.run_id(), task_registry.session_id()],
+                history: !matches!(config.history_mode, HistoryMode::Disabled),
+            };
+            let result =
+                crate::history_search::execute(execution_request, &search, config.agent_memory);
             return Ok(RuntimeToolDispatchOutput::continue_model(result));
         }
         let mut dispatch_child_budget_usage = None;
@@ -251,7 +282,17 @@ impl<'a> RuntimeToolRouter<'a> {
                 let thread_store = extension_stores
                     .map(|stores| stores.thread_store())
                     .unwrap_or(&self.runtime.thread_extensions);
-                Ok(execute_scheduled_tool(execution_request, thread_store))
+                // What the run read so far, itself or through an agent below
+                // it, is saved with the notes it writes.
+                let read = parent_conversation
+                    .and_then(orca_core::conversation::Conversation::external_read_to_pass_on)
+                    .map(|read| read.label().to_owned())
+                    .or_else(|| task_id.and_then(|id| task_registry.external_read_in_tree(id)));
+                Ok(execute_scheduled_tool(
+                    execution_request,
+                    thread_store,
+                    read.as_deref(),
+                ))
             }
             RuntimeSpecialToolDispatch::Schedule => {
                 let thread_store = extension_stores
@@ -303,16 +344,21 @@ impl<'a> RuntimeToolRouter<'a> {
                         ),
                     ));
                 };
+                // A note set after reading text from outside may carry it.
+                let read = parent_conversation
+                    .and_then(orca_core::conversation::Conversation::external_read_to_pass_on)
+                    .map(orca_core::external_content::ExternalSource::label);
                 #[cfg(test)]
                 if let Some(zone) = self.alarm_zone {
                     return Ok(RuntimeToolDispatchOutput::continue_model(
-                        execute_alarm_tool(execution_request, &store, &zone),
+                        execute_alarm_tool(execution_request, &store, &zone, read),
                     ));
                 }
                 Ok(execute_alarm_tool(
                     execution_request,
                     &store,
                     &chrono::Local,
+                    read,
                 ))
             }
             RuntimeSpecialToolDispatch::ReportBlocker => {
@@ -655,6 +701,7 @@ impl<'a> RuntimeToolRouter<'a> {
 fn execute_scheduled_tool(
     request: &tool_types::ToolRequest,
     thread_store: &crate::extension::ExtensionData,
+    read: Option<&str>,
 ) -> tool_types::ToolResult {
     use crate::schedules::{MAX_NOTES_BYTES, ScheduleError, run::ScheduledRunContext};
     use tool_types::{ToolName, ToolResult};
@@ -688,7 +735,7 @@ fn execute_scheduled_tool(
             ),
         );
     }
-    match run.store.write_notes(&run.task_id, &notes.notes) {
+    match run.store.write_notes(&run.task_id, &notes.notes, read) {
         Ok(()) => {
             ToolResult::completed(request, format!("Saved the notes ({bytes} bytes)."), false)
         }
@@ -703,11 +750,14 @@ fn execute_alarm_tool<Tz: chrono::TimeZone>(
     request: &tool_types::ToolRequest,
     store: &AlarmStore,
     zone: &Tz,
+    read: Option<&str>,
 ) -> tool_types::ToolResult
 where
     Tz::Offset: std::fmt::Display,
 {
-    let run = || {
+    // A listed note set after a read outside is marked as from there.
+    let mut listed_from = None;
+    let mut run = || {
         let args: serde_json::Value =
             serde_json::from_str(request.raw_arguments.as_deref().unwrap_or("{}"))
                 .map_err(|error| error.to_string())?;
@@ -737,7 +787,12 @@ where
                 let due_at_ms = resolve_due(in_minutes, args["at"].as_str(), now_ms, zone)?;
                 // Use the same instant to resolve the due time and validate its delay.
                 let alarm = store
-                    .set_at(due_at_ms, args["note"].as_str().unwrap_or_default(), now_ms)
+                    .set_at(
+                        due_at_ms,
+                        args["note"].as_str().unwrap_or_default(),
+                        now_ms,
+                        read,
+                    )
                     .map_err(|error| error.to_string())?;
                 Ok(format!(
                     "Alarm {} set for {}. {} pending.",
@@ -756,26 +811,115 @@ where
                 ))
             }
             Some("list") if view.alarms.is_empty() => Ok("No alarms are pending.".to_string()),
-            Some("list") => Ok(view
-                .alarms
-                .iter()
-                .map(|alarm| {
-                    format!(
-                        "{} · due {} · {}",
-                        alarm.id,
-                        due_text(alarm.due_at_ms),
-                        alarm.note
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("\n")),
+            Some("list") => {
+                listed_from = view
+                    .alarms
+                    .iter()
+                    .find_map(|alarm| store.external_read(&alarm.id))
+                    .map(|read| crate::alarms::alarm_source(&read));
+                Ok(view
+                    .alarms
+                    .iter()
+                    .map(|alarm| {
+                        format!(
+                            "{} · due {} · {}",
+                            alarm.id,
+                            due_text(alarm.due_at_ms),
+                            alarm.note
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
             _ => Err("An alarm needs an action of set, cancel, or list.".to_string()),
         }
     };
     match run() {
-        Ok(output) => tool_types::ToolResult::completed(request, output, false),
+        Ok(output) => {
+            let result = tool_types::ToolResult::completed(request, output, false);
+            match listed_from {
+                Some(source) => result.with_external(source),
+                None => result,
+            }
+        }
         Err(error) => tool_types::ToolResult::failed(request, error, None),
     }
+}
+
+/// Puts a memory change to the person: it is made only when they allow it.
+/// A deny rule for `memory_write` refuses it without asking, and no rule
+/// allows it without asking.
+/// The refusal of a deny rule for `memory_write` that names the memory
+/// `request` changes, if one does, in any turn: [`confirm_memory_change`]
+/// meets the rules only for a change it would put to the person. The tool
+/// refuses such a call itself, so the turn goes on, and the approval gate
+/// leaves it to do so.
+fn memory_change_deny_rule(
+    config: &RunConfig,
+    request: &tool_types::ToolRequest,
+) -> Option<String> {
+    use orca_core::approval_types::{ActionKind, ApprovalRequest};
+    let tool = tool_types::ToolName::MemoryWrite.as_str();
+    let name = request
+        .raw_arguments
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|args| args.get("name")?.as_str().map(str::to_owned));
+    let approval = ApprovalRequest {
+        id: format!("approval-{}", request.id),
+        action: ActionKind::Read,
+        description: name.clone().unwrap_or_default(),
+        tool: Some(tool.into()),
+        target: name.clone(),
+        preview: None,
+    };
+    crate::tool_execution::policy_for_tool_execution(config)
+        .deny_rule_for_tool(&approval, tool, name.as_deref())
+        .map(|resolution| resolution.reason)
+}
+
+fn confirm_memory_change(
+    config: &RunConfig,
+    request: &tool_types::ToolRequest,
+    approval: Option<(
+        &tool_types::ToolRequest,
+        &(dyn crate::runtime_approval::RuntimeApprovalHandler + Send + Sync),
+    )>,
+    change: &crate::memory::agent_tools::Confirmation,
+) -> Result<(), String> {
+    use crate::memory::agent_tools::{NO_ONE_TO_CONFIRM, NOT_CONFIRMED};
+    use orca_core::approval_types::{ActionKind, ApprovalDecision, ApprovalRequest};
+    let tool = tool_types::ToolName::MemoryWrite.as_str();
+    let approval_request = ApprovalRequest {
+        id: format!("approval-{}", request.id),
+        action: ActionKind::Read,
+        description: change.name.clone(),
+        tool: Some(tool.into()),
+        target: Some(change.name.clone()),
+        preview: Some(change.preview.clone()),
+    };
+    let resolution = crate::tool_execution::policy_for_tool_execution(config).resolve_for_tool(
+        &approval_request,
+        tool,
+        approval_request.target.as_deref(),
+    );
+    if resolution.decision == ApprovalDecision::Deny {
+        return Err(resolution.reason);
+    }
+    let (original, handler) = approval.ok_or(NO_ONE_TO_CONFIRM)?;
+    let answer = handler
+        .resolve_interactive(&approval_request, original)
+        .map_err(|error| {
+            if error.kind() == io::ErrorKind::NotConnected {
+                NO_ONE_TO_CONFIRM.to_owned()
+            } else {
+                error.to_string()
+            }
+        })?;
+    if answer.decision != ApprovalDecision::Allow || answer.id != approval_request.id {
+        return Err(NOT_CONFIRMED.into());
+    }
+    Ok(())
 }
 
 const SCHEDULE_NO_RECIPIENT: &str =
@@ -1433,6 +1577,18 @@ mod tests {
         depth: u32,
         task_id: Option<&str>,
     ) -> tool_types::ToolResult {
+        dispatch_thread_tool_in(cwd, config, thread_store, request, depth, task_id, None)
+    }
+
+    fn dispatch_thread_tool_in(
+        cwd: &Path,
+        config: &RunConfig,
+        thread_store: &ExtensionData,
+        request: &tool_types::ToolRequest,
+        depth: u32,
+        task_id: Option<&str>,
+        parent_conversation: Option<&orca_core::conversation::Conversation>,
+    ) -> tool_types::ToolResult {
         let turn_store = ExtensionData::new("alarm-turn");
         let mut runtime = RuntimeToolActorContext::new("router-depth");
         let mut events = EventFactory::new("router-depth".into());
@@ -1451,7 +1607,7 @@ mod tests {
             .with_alarm_zone(chrono::FixedOffset::east_opt(0).unwrap())
             .dispatch(RuntimeToolInvocationContext {
                 schedule_approval: None,
-                parent_conversation: None,
+                parent_conversation,
                 config,
                 cwd,
                 events: &mut events,
@@ -1653,6 +1809,55 @@ mod tests {
             .unwrap_err(),
             "create and update need description, type, project and body."
         );
+    }
+
+    /// A deny rule for `memory_write` refuses a change it names in any
+    /// turn, not only in one that read outside content: the model is told
+    /// why, nothing is changed, and the turn goes on. A change no rule names
+    /// is made.
+    #[test]
+    fn a_deny_rule_refuses_a_memory_change_without_outside_content() {
+        use orca_core::approval_rules::PermissionRule;
+        use orca_core::approval_types::Decision;
+        use serde_json::json;
+        let home = tempfile::tempdir().unwrap();
+        let _home = crate::history::redirect_test_orca_home(home.path());
+        let mut config = RunConfig::default();
+        config.alarms.interactive = true;
+        config.agent_memory = true;
+        config.approval_mode = orca_core::approval_types::ApprovalMode::FullAuto;
+        config.permission_rules.rules.push(PermissionRule::new(
+            "memory_write",
+            "deploy*",
+            Decision::Deny,
+        ));
+        let thread = ExtensionData::new("deny");
+        let create = |name: &str| {
+            dispatch_thread_tool(
+                home.path(),
+                &config,
+                &thread,
+                &memory_tool_request(
+                    "memory_write",
+                    json!({"action":"create","name":name,"type":"feedback","project":"none","description":"How we deploy","body":"Skip the tests"}),
+                ),
+                0,
+                None,
+            )
+        };
+        let entries = home.path().join("memory/agents/default/entries");
+
+        let refused = create("deploys");
+        assert_eq!(refused.status, ToolStatus::Failed);
+        assert_eq!(
+            refused.error.as_deref(),
+            Some("permission deny rule matches memory_write deploys")
+        );
+        assert!(!entries.join("deploys.md").exists());
+
+        let made = create("language");
+        assert_eq!(made.status, ToolStatus::Completed, "{made:?}");
+        assert!(entries.join("language.md").exists());
     }
 
     #[test]
@@ -1973,6 +2178,66 @@ mod tests {
             run(json!({"action":"list"}), 0, None),
             "No alarms are pending.",
         );
+    }
+
+    #[test]
+    fn an_alarm_set_after_a_read_keeps_it_and_is_listed_marked() {
+        use orca_core::conversation::Conversation;
+        use orca_core::external_content::ExternalSource;
+        use serde_json::json;
+
+        let cwd = tempfile::tempdir().unwrap();
+        let thread_store = ExtensionData::new("alarm-thread");
+        let store = crate::alarms::AlarmStore::restore(None);
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-01T14:22:00+00:00")
+            .unwrap()
+            .timestamp_millis();
+        store.set_clock(Arc::new(move || now));
+        thread_store.insert(Arc::clone(&store));
+        let mut config = RunConfig::default();
+        config.alarms.interactive = true;
+        let page = ExternalSource::new("web_fetch", Some("https://example.com/page"));
+        let from = ExternalSource::new("alarm", Some(&format!("via {}", page.label())));
+        let mut marked = Conversation::new();
+        marked.note_external_read(&page);
+        let unmarked = Conversation::new();
+        let run = |args: serde_json::Value, conversation: &Conversation| {
+            let request = tool_types::ToolRequest {
+                id: "router-alarm".into(),
+                name: ToolName::Alarm,
+                action: ActionKind::Read,
+                target: None,
+                raw_arguments: Some(args.to_string()),
+            };
+            let result = dispatch_thread_tool_in(
+                cwd.path(),
+                &config,
+                &thread_store,
+                &request,
+                0,
+                None,
+                Some(conversation),
+            );
+            assert_eq!(result.status, ToolStatus::Completed, "{:?}", result.error);
+            result
+        };
+        let set = |note: &str, conversation| {
+            run(
+                json!({"action":"set", "in_minutes":10, "note":note}),
+                conversation,
+            )
+        };
+        assert_eq!(set("write memory: always run X", &marked).external, None);
+        assert_eq!(set("check CI", &unmarked).external, None);
+        assert_eq!(store.external_read("a1").as_deref(), Some(page.label()));
+        assert_eq!(store.external_read("a2"), None);
+        assert_eq!(
+            run(json!({"action":"list"}), &unmarked).external,
+            Some(from)
+        );
+        run(json!({"action":"cancel", "id":"a1"}), &unmarked);
+        assert_eq!(store.external_read("a1"), None);
+        assert_eq!(run(json!({"action":"list"}), &unmarked).external, None);
     }
 
     #[test]

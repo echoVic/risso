@@ -252,23 +252,28 @@ impl ComposerImageState {
             .chain(images.iter().map(|image| image.label.clone()))
             .filter_map(|label| image_number(&label))
             .fold(self.next_number, usize::max);
+        // Each label renamed or added is its own edit, at the place it is.
+        bindings.reconcile(text);
         for mut image in images {
             if draft.contains(&image.label) {
                 self.next_number = self.next_number.saturating_add(1);
                 let label = format!("[Image #{}]", self.next_number);
                 if let Some(start) = text.find(&image.label) {
                     text.replace_range(start..start + image.label.len(), &label);
-                    bindings.reconcile(text);
+                    bindings.replace_range(start..start + image.label.len(), &label);
                 }
                 image.label.clone_from(&label);
                 image.preview.label = label;
             }
             if !text.contains(&image.label) {
+                let mut added = String::new();
                 if !text.is_empty() && !text.ends_with(char::is_whitespace) {
-                    text.push(' ');
+                    added.push(' ');
                 }
-                text.push_str(&image.label);
-                text.push(' ');
+                added.push_str(&image.label);
+                added.push(' ');
+                bindings.replace_range(text.len()..text.len(), &added);
+                text.push_str(&added);
             }
             self.attachments.push(image);
         }
@@ -421,12 +426,15 @@ impl ComposerImageState {
             })
             .collect::<Vec<_>>();
         ranges.sort_unstable_by_key(|(start, _)| std::cmp::Reverse(*start));
+        // Each label taken out and each end trimmed is its own edit: what
+        // the person did not type stays untyped.
         for (start, end) in ranges {
             text.replace_range(start..end, "");
-            bindings.reconcile(&text);
+            bindings.replace_range(start..end, "");
         }
         let text = text.trim().to_string();
-        bindings.reconcile(&text);
+        bindings.trim();
+        debug_assert_eq!(bindings.text(), text);
         (text, bindings)
     }
 

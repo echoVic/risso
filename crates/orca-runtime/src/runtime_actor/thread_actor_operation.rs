@@ -202,28 +202,62 @@ impl ThreadActor {
         operation_id: &surface::SurfaceOperationId,
     ) {
         let key = SurfaceCommitRetryKey::AdmissionRepair(operation_id.clone());
-        let Some(SurfaceCommitEffect::AdmissionRepair(pending)) =
+        let Some(SurfaceCommitEffect::AdmissionRepair(mut pending)) =
             self.resident_surface.commit.begin_attempt(&key)
         else {
             return;
         };
-        if self
-            .resident_surface
-            .coordinator
-            .commit_live_generation_stop_disposition_batch(
-                pending.fence.clone(),
-                operation_id.clone(),
-                pending.finalize_intent_id.clone(),
-                &pending.batch,
-            )
-            .is_err()
-        {
-            self.resident_surface.commit.resolve_attempt(
+        let retry_later = |actor: &mut Self, pending| {
+            actor.resident_surface.commit.resolve_attempt(
                 SurfaceCommitEffect::AdmissionRepair(pending),
                 SurfaceCommitResolution::RetryAt(
                     tokio::time::Instant::now() + SURFACE_CAPABILITY_LOSS_RETRY_INTERVAL,
                 ),
             );
+        };
+        // A Backtrack's end first completes the batch a failed step left in
+        // part on the ledger, then stops on the surface as it is then, with
+        // the terminal that goes with that stop.
+        let stop = match crate::rewind_view::retry_backtrack_end(
+            &mut self.resident_surface.coordinator,
+            &pending.fence,
+            &pending.finalize_intent_id,
+            &pending.terminal_commit_id,
+            &pending.terminal,
+        ) {
+            Ok(crate::rewind_view::BacktrackRetry::NotABacktrack) => Some(pending.batch.clone()),
+            Ok(crate::rewind_view::BacktrackRetry::End { stop, terminal }) => {
+                pending.terminal = terminal;
+                stop.map(|stop| *stop)
+            }
+            Ok(crate::rewind_view::BacktrackRetry::Missing) => {
+                self.resident_surface.commit.resolve_attempt(
+                    SurfaceCommitEffect::AdmissionRepair(pending),
+                    SurfaceCommitResolution::Committed,
+                );
+                if self.resident_surface.commit.pending_terminals_empty() {
+                    self.operation_recovery.terminal_blocked = None;
+                }
+                return;
+            }
+            Err(_) => {
+                retry_later(self, pending);
+                return;
+            }
+        };
+        if let Some(stop) = stop
+            && self
+                .resident_surface
+                .coordinator
+                .commit_live_generation_stop_disposition_batch(
+                    pending.fence.clone(),
+                    operation_id.clone(),
+                    pending.finalize_intent_id.clone(),
+                    &stop,
+                )
+                .is_err()
+        {
+            retry_later(self, pending);
             return;
         }
         let terminal_batch = self.surface_operation_batch_with_commit_id(
@@ -371,7 +405,7 @@ impl ThreadActor {
         operation_id: &surface::SurfaceOperationId,
     ) {
         let key = SurfaceCommitRetryKey::AdmissionTerminal(operation_id.clone());
-        let Some(SurfaceCommitEffect::AdmissionTerminal(pending)) =
+        let Some(SurfaceCommitEffect::AdmissionTerminal(mut pending)) =
             self.resident_surface.commit.begin_attempt(&key)
         else {
             return;
@@ -392,6 +426,7 @@ impl ThreadActor {
             )
             .is_err()
         {
+            self.follow_surface(&mut pending.pending);
             self.resident_surface.commit.resolve_attempt(
                 SurfaceCommitEffect::AdmissionTerminal(pending),
                 SurfaceCommitResolution::RetryAt(
@@ -424,6 +459,47 @@ impl ThreadActor {
         if self.resident_surface.commit.pending_terminals_empty() {
             self.operation_recovery.terminal_blocked = None;
         }
+    }
+
+    /// Builds an operation's terminal again on the surface as it is now, when
+    /// another commit came after the one it follows: its batch, of which
+    /// nothing reached the ledger, could never commit.
+    fn follow_surface(&self, terminal: &mut PendingSurfaceTerminalCommit) {
+        let coordinator = &self.resident_surface.coordinator;
+        if coordinator.has_incomplete_batch()
+            || terminal.batch.cursor_before == coordinator.state().snapshot().cursor
+        {
+            return;
+        }
+        let surface::WaitOperationTerminalResult::TerminalCommitFailure {
+            operation_id,
+            commit_id,
+            repair,
+            ..
+        } = &mut terminal.failure
+        else {
+            return;
+        };
+        let patches = terminal
+            .batch
+            .events
+            .as_slice()
+            .iter()
+            .filter_map(|event| match &event.event {
+                surface::SurfaceEvent::Operation(patch) => Some(patch.clone()),
+                _ => None,
+            })
+            .collect();
+        let batch = self.surface_operation_batch_with_commit_id(
+            operation_id,
+            patches,
+            Some(commit_id.clone()),
+        );
+        *repair = repair.for_batch(batch.batch_digest.clone());
+        terminal.value.cursor = batch.cursor_after.clone();
+        terminal.value.commit_class = batch.commit_class.clone();
+        terminal.value.batch_digest = batch.batch_digest.clone();
+        terminal.batch = batch;
     }
 
     pub(super) fn mirror_surface_task_ownership(pending: &PendingSurfaceTaskOwnership) {
@@ -4062,13 +4138,15 @@ impl ThreadActor {
     ///
     /// On refusal a surface-observed queue rolls back and pauses rather
     /// than running the input a second time outside the surface.
+    /// `typed` is what of `prompt` a person typed, when not all of it.
     pub(super) fn start_runtime_turn_on_surface(
         &mut self,
         prompt: &str,
+        typed: Option<&orca_core::conversation::TypedParts>,
         images: &[orca_core::conversation::ImageInput],
         runtime_started: RuntimeStartedTurn,
     ) -> Result<OperationId, surface::SurfaceClientCommandError> {
-        self.start_runtime_turn_on_surface_with_output(prompt, images, runtime_started, None)
+        self.start_runtime_turn_on_surface_with_output(prompt, typed, images, runtime_started, None)
     }
 
     /// A delegated child turn, started as an operation of the child's
@@ -4077,6 +4155,7 @@ impl ThreadActor {
     pub(super) fn start_delegated_turn_on_surface(
         &mut self,
         prompt: &str,
+        typed: Option<&orca_core::conversation::TypedParts>,
         runtime_started: RuntimeStartedTurn,
         writer: Box<dyn HostedOperationWriter>,
     ) -> Result<OperationHandle, RuntimeHostError> {
@@ -4090,7 +4169,13 @@ impl ThreadActor {
             });
         }
         let operation_id = self
-            .start_runtime_turn_on_surface_with_output(prompt, &[], runtime_started, Some(writer))
+            .start_runtime_turn_on_surface_with_output(
+                prompt,
+                typed,
+                &[],
+                runtime_started,
+                Some(writer),
+            )
             .map_err(|error| RuntimeHostError::ThreadStartFailed {
                 message: format!("the child's surface did not admit the turn: {error:?}"),
             })?;
@@ -4110,6 +4195,7 @@ impl ThreadActor {
     fn start_runtime_turn_on_surface_with_output(
         &mut self,
         prompt: &str,
+        typed: Option<&orca_core::conversation::TypedParts>,
         images: &[orca_core::conversation::ImageInput],
         runtime_started: RuntimeStartedTurn,
         output_writer: Option<Box<dyn HostedOperationWriter>>,
@@ -4119,12 +4205,10 @@ impl ThreadActor {
         if self.resident_surface.0.is_none() || self.active.is_some() {
             return Err(UNAVAILABLE);
         }
-        let mut blocks = vec![surface::SurfaceInputRequestBlock::Text {
-            text: surface::DisplayText::new(prompt),
-        }];
-        for image in images {
-            blocks.push(surface_image_request_block(image).ok_or(UNAVAILABLE)?);
-        }
+        let images = images
+            .iter()
+            .map(|image| surface_image_request_block(image).ok_or(UNAVAILABLE))
+            .collect::<Result<Vec<_>, _>>()?;
         let settings = &self
             .resident_surface
             .coordinator
@@ -4134,9 +4218,7 @@ impl ThreadActor {
         let intent = surface::OperationRequestIntent {
             correlation: surface::OperationIngressCorrelation::TuiUser,
             kind: surface::OperationKind::UserTurn,
-            input: Some(surface::SurfaceInputRequest {
-                blocks: surface::NonEmptyVec::try_new(blocks).map_err(|_| UNAVAILABLE)?,
-            }),
+            input: Some(surface::SurfaceInputRequest::prompt(prompt, typed, images)),
             replayability: surface::ReplayabilityRequest::CaptureReplayableCapsule,
             settings_preparation: surface::OperationSettingsPreparation::UseCurrent {
                 expected_settings_revision: settings.thread_revision,
@@ -5006,6 +5088,10 @@ impl ThreadActor {
             .join(" ");
         #[cfg(not(test))]
         let provider_input = resolved_input.canonical_text.as_str().to_string();
+        // What of the prompt a person typed, from its blocks; a test that
+        // reshapes the prompt above keeps none.
+        let typed_parts = surface_input_typed_parts(&resolved_input)
+            .filter(|_| provider_input == resolved_input.canonical_text.as_str());
         let images = resolved_input
             .blocks
             .as_slice()
@@ -5026,6 +5112,7 @@ impl ThreadActor {
             } else {
                 HostedTurnRequest::new(provider_input)
             }
+            .with_typed_parts(typed_parts)
             .with_images(images)
             .with_backtrack_target(backtrack_target)
             .with_task_description(resolved_input.canonical_text.as_str())
@@ -7022,7 +7109,14 @@ impl ThreadActor {
     pub(super) fn settle_prepared_goal_surface_continuation(
         &mut self,
         prepared: PreparedGoalSurfaceContinuation,
-    ) -> Result<(surface::SurfaceGoalGenerationIdentity, String, String), RuntimeHostError> {
+    ) -> Result<
+        (
+            surface::SurfaceGoalGenerationIdentity,
+            crate::runtime_host::GoalContinuationPrompt,
+            String,
+        ),
+        RuntimeHostError,
+    > {
         let PreparedGoalSurfaceContinuation {
             runtime,
             mutations,
@@ -7104,7 +7198,7 @@ impl ThreadActor {
         mut active: ActiveOperation,
         mut result: OperationTaskResult,
         successor: surface::SurfaceGoalGenerationIdentity,
-        continuation_prompt: String,
+        continuation_prompt: crate::runtime_host::GoalContinuationPrompt,
         legacy_task_id: String,
     ) -> Result<(), RuntimeHostError> {
         if let Err(error) = result.writer.finish_generation(false) {
@@ -7131,7 +7225,9 @@ impl ThreadActor {
             successor.goal_outer_turn_id.as_str().to_string(),
         )
         .map_err(|message| RuntimeHostError::GoalControlFailed { message })?;
-        active.request.prompt = continuation_prompt;
+        // The first prompt's record does not fit this one.
+        active.request.prompt = continuation_prompt.text;
+        active.request.typed_parts = Some(continuation_prompt.typed);
         active.request.turn_id = successor.logical_turn_id.clone();
         active.request.task_id = Some(legacy_task_id);
         active.request.continuation = None;
@@ -7877,6 +7973,7 @@ impl ThreadActor {
         let interaction_command_tx = self.handle.command_tx.clone();
         let interaction_fence = fence.clone();
         let mut hosted_request = HostedTurnRequest::new(resolved_input.canonical_text.as_str())
+            .with_typed_parts(surface_input_typed_parts(&resolved_input))
             .with_backtrack_target(matches!(
                 &operation.intent.origin,
                 surface::OperationOrigin::TuiUser
@@ -10176,6 +10273,7 @@ mod jsonl_resume_generation_regression_tests {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         }),
                         replayability: surface::ReplayabilityRequest::CaptureReplayableCapsule,
                         settings_preparation: surface::OperationSettingsPreparation::UseCurrent {
@@ -10422,6 +10520,7 @@ mod jsonl_resume_generation_regression_tests {
                                 },
                             ])
                             .unwrap(),
+                            typed: None,
                         }),
                         replayability: surface::ReplayabilityRequest::CaptureReplayableCapsule,
                         settings_preparation: surface::OperationSettingsPreparation::UseCurrent {
@@ -10672,6 +10771,37 @@ mod jsonl_resume_generation_regression_tests {
 
 /// An image of a queued message as the input block a surface operation is
 /// requested with. `None` for one that could not have been attached.
+/// Why the surface would refuse a turn's `images`, when it would: all of
+/// them over its inline limit, each within it, or one it cannot take.
+pub(super) fn surface_refused_images(
+    images: &[orca_core::conversation::ImageInput],
+) -> Option<String> {
+    let request = images
+        .iter()
+        .map(surface_image_request_block)
+        .collect::<Option<Vec<_>>>()
+        .map(|blocks| surface::SurfaceInputRequest::prompt("", None, blocks));
+    if request.as_ref().and_then(surface_request_images).is_some() {
+        return None;
+    }
+    let inline_bytes = images
+        .iter()
+        .filter_map(|image| match &image.source {
+            orca_core::conversation::ImageSource::Base64 { data, .. } => {
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data.as_bytes())
+                    .ok()
+                    .map(|bytes| bytes.len())
+            }
+            _ => None,
+        })
+        .sum::<usize>();
+    Some(if inline_bytes > 5 * 1024 * 1024 {
+        "attached images exceed Risso's 5 MiB inline limit".to_string()
+    } else {
+        "an attached image could not be sent".to_string()
+    })
+}
+
 fn surface_image_request_block(
     image: &orca_core::conversation::ImageInput,
 ) -> Option<surface::SurfaceInputRequestBlock> {

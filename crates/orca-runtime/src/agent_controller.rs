@@ -240,7 +240,12 @@ pub(crate) struct AgentLaunchRequest {
     pub(crate) task_registry: crate::tasks::TaskRegistry,
     pub(crate) description: String,
     pub(crate) prompt: String,
+    /// What of `prompt` a person typed, when not all of it: of a recurring
+    /// run's prompt, only the task's own.
+    pub(crate) typed: Option<orca_core::conversation::TypedParts>,
     pub(crate) model: Option<String>,
+    /// `None` keeps the effort in `config`.
+    pub(crate) reasoning_effort: Option<orca_core::config::ReasoningEffort>,
     pub(crate) subagent_type: SubagentType,
     pub(crate) mode: AgentRunMode,
     pub(crate) config: RunConfig,
@@ -368,6 +373,9 @@ impl AgentController {
                 }
             };
         }
+        if let Some(effort) = request.reasoning_effort {
+            child_config.reasoning_effort = effort;
+        }
 
         let child = match self.host.start_agent_thread(
             &self.parent_thread_id,
@@ -482,6 +490,7 @@ impl AgentController {
                 request.cancel.clone(),
                 crate::runtime_host::DelegatedTurnStart {
                     prompt: String::new(),
+                    typed: None,
                     headless_root: child_config.tools.headless_exec,
                     observer: publisher.clone(),
                     approval: request.approval_handler.clone(),
@@ -518,6 +527,7 @@ impl AgentController {
                 .start_delegated_turn_on_surface(
                     crate::runtime_host::DelegatedTurnStart {
                         prompt: request.prompt.clone(),
+                        typed: request.typed.clone(),
                         headless_root: child_config.tools.headless_exec,
                         observer: publisher.clone(),
                         approval: request.approval_handler.clone(),
@@ -535,6 +545,7 @@ impl AgentController {
             // view can follow.
             None => {
                 let mut turn = HostedTurnRequest::new(request.prompt)
+                    .with_typed_parts(request.typed)
                     .with_headless_root(child_config.tools.headless_exec)
                     .with_event_observer(publisher.clone());
                 if let Some(handler) = request.approval_handler {

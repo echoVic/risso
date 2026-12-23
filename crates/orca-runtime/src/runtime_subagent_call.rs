@@ -853,16 +853,18 @@ impl RuntimeSubagentBatch {
         // creating its own, so capacity accounting and the model's view of the
         // task describe the same task.
         invocation.submitted_task_id = Some(task_id.clone());
+        let (registry, child_task_id) = (self.registry.clone(), task_id.clone());
         let join = match thread::Builder::new()
             .name(format!("orca-subagent-{}", tool_request.id))
             .spawn(move || {
                 // Disconnect the parent watcher when the worker exits.
                 let _parent_watcher_stop = parent_watcher_stop;
-                let output =
+                let mut output =
                     run_subagent_worker(invocation, lifecycle, started_task, worker_cancel);
                 if let Some(cancel) = threaded_cancel {
                     cancel.cancel();
                 }
+                mark_what_the_child_read(&registry, &child_task_id, &mut output.result);
                 output
             }) {
             Ok(join) => join,
@@ -1120,6 +1122,23 @@ impl Drop for RuntimeSubagentBatch {
                 "the submitting turn ended before this task could start".to_string(),
             );
         }
+    }
+}
+
+/// Marks a child's result as external when the child, or a task below it,
+/// read content from outside the workspace.
+pub(crate) fn mark_what_the_child_read(
+    registry: &TaskRegistry,
+    task_id: &str,
+    result: &mut ToolResult,
+) {
+    if result.external.is_none()
+        && let Some(read) = registry.external_read_in_tree(task_id)
+    {
+        result.external = Some(orca_core::external_content::ExternalSource::new(
+            result.name.as_str(),
+            Some(&format!("via {read}")),
+        ));
     }
 }
 
@@ -1426,7 +1445,10 @@ fn run_threaded_agent_worker(
         task_registry: task_registry.clone(),
         description: description.clone(),
         prompt: request.prompt,
+        // The model wrote the prompt: a skill it names is not invoked.
+        typed: Some(orca_core::conversation::TypedParts::none()),
         model: request.model,
+        reasoning_effort: request.reasoning_effort,
         subagent_type: request.subagent_type,
         mode,
         config: config.clone(),
@@ -1855,6 +1877,7 @@ fn run_subagent_worker(
         mut prompt,
         subagent_type: requested_subagent_type,
         model: requested_model,
+        reasoning_effort,
         mut context,
         mut fork_prefix_ref,
         captured_fork_prefix,
@@ -1970,12 +1993,24 @@ fn run_subagent_worker(
         .unwrap_or(requested_isolation);
     let mut child_config = config.clone();
     delegation.apply_to(&mut child_config, model.clone());
+    // A custom agent's effort is frozen with it, beside its definition: a
+    // resume takes the continuation's, a launch the one `freeze_agent_request`
+    // chose.
+    let frozen_effort = match source.as_ref() {
+        Some(source) => source.compatibility.reasoning_effort,
+        None => frozen_agent.as_ref().and(reasoning_effort),
+    };
     let frozen_agent = match source.as_ref() {
         Some(source) => crate::subagent::restore_frozen_agent(&config, source),
         None => Ok(frozen_agent),
     };
     let frozen_agent = match frozen_agent.and_then(|frozen| {
-        crate::subagent::apply_frozen_agent(&mut child_config, &subagent_type, frozen.as_ref())?;
+        crate::subagent::apply_frozen_agent(
+            &mut child_config,
+            &subagent_type,
+            frozen.as_ref(),
+            frozen_effort,
+        )?;
         Ok(frozen)
     }) {
         Ok(frozen) => frozen,
@@ -2047,6 +2082,7 @@ fn run_subagent_worker(
     let compatibility = ContinuationCompatibility {
         subagent_type: serialized_subagent_type(&subagent_type)
             .unwrap_or_else(|| "general".to_string()),
+        reasoning_effort: frozen_agent.as_ref().and(frozen_effort),
         frozen_agent,
         model: compatibility_model,
         isolation,
@@ -2158,6 +2194,7 @@ fn run_subagent_worker(
             prompt,
             subagent_type,
             effective_model,
+            reasoning_effort,
             schema,
             source.is_some(),
             prepared,
@@ -2223,6 +2260,7 @@ fn execute_acquired_sync_subagent(
     prompt: String,
     subagent_type: SubagentType,
     effective_model: Option<String>,
+    reasoning_effort: Option<orca_core::config::ReasoningEffort>,
     schema: Option<Value>,
     is_resume: bool,
     prepared: PreparedContinuation,
@@ -2333,6 +2371,7 @@ fn execute_acquired_sync_subagent(
         prompt,
         subagent_type,
         model: effective_model,
+        reasoning_effort,
         depth: child_depth,
         emit_deltas: true,
         headless_root: child_config.tools.headless_exec,
@@ -3563,6 +3602,7 @@ mod tests {
             prompt: "p".to_string(),
             subagent_type: SubagentType::Explorer,
             model: None,
+            reasoning_effort: None,
             context: orca_core::subagent_types::RoleContextPolicy::Fresh,
             fork_prefix_ref: None,
             captured_fork_prefix: None,
@@ -4050,6 +4090,7 @@ mod tests {
                 compatibility: ContinuationCompatibility {
                     subagent_type: "general".to_string(),
                     frozen_agent: None,
+                    reasoning_effort: None,
                     model: None,
                     isolation: SubagentIsolation::None,
                     effective_cwd: std::env::temp_dir().display().to_string(),
@@ -4105,6 +4146,7 @@ mod tests {
                 compatibility: ContinuationCompatibility {
                     subagent_type: "general".to_string(),
                     frozen_agent: None,
+                    reasoning_effort: None,
                     model: Some(orca_core::model::LEGACY_FLASH_MODEL.to_string()),
                     isolation: SubagentIsolation::None,
                     effective_cwd: std::env::temp_dir().display().to_string(),

@@ -423,6 +423,30 @@ impl Applier {
         Ok((parent, name))
     }
 
+    /// Creates the folders above `path` that are missing, as when the files
+    /// of a deleted folder are restored. No link is followed on the way; a
+    /// rollback leaves the folders in place.
+    fn create_missing_parents(&self, path: &str) -> io::Result<()> {
+        let mut parts = relative_components(path)?;
+        parts.pop();
+        let mut parent = VerifiedDirectory::open(&self.root)?;
+        for part in parts {
+            parent = match parent.child(part) {
+                Ok(child) => child,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    match parent.create_directory(part) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(error) => return Err(error),
+                    }
+                    parent.child(part)?
+                }
+                Err(error) => return Err(error),
+            };
+        }
+        Ok(())
+    }
+
     fn apply_write(
         &self,
         pending: &PendingWrite<'_>,
@@ -436,6 +460,7 @@ impl Applier {
             PreviousState::Saved { mode, .. } => *mode,
             _ => None,
         });
+        self.create_missing_parents(&pending.planned.path)?;
         atomic_publish(&pending.abs, &pending.bytes, mode)?;
         journal.append(&JournalEntry::Applied {
             path: pending.planned.path.clone(),
@@ -741,6 +766,22 @@ mod tests {
         assert!(applier.rollback(&report.op_id).is_err());
     }
 
+    #[test]
+    fn restores_a_file_whose_directories_were_deleted() {
+        let fixture = fixture();
+        fixture.write("kept/other.txt", b"other");
+        let mut plan = RestorePlan::default();
+        write_op(&mut plan, fixture.blob(b"alpha"), "gone/deeper/a.txt", None);
+        write_op(&mut plan, fixture.blob(b"beta"), "kept/new/b.txt", None);
+
+        let report = fixture.applier().apply(&plan).expect("apply");
+        assert!(!report.partial, "{:?}", report.skipped);
+        assert_eq!(report.applied, 2);
+        assert_eq!(fixture.read("gone/deeper/a.txt"), b"alpha");
+        assert_eq!(fixture.read("kept/new/b.txt"), b"beta");
+        assert_eq!(fixture.read("kept/other.txt"), b"other");
+    }
+
     #[cfg(unix)]
     #[test]
     fn restores_the_captured_mode() {
@@ -764,6 +805,13 @@ mod tests {
         assert_eq!(mode, 0o640);
     }
 
+    /// A path whose write fails: its file name is longer than any file
+    /// system allows. Its folder is missing, so looking the path up before
+    /// the write finds nothing instead of failing.
+    fn unwritable_name() -> String {
+        format!("missing_dir/{}.txt", "n".repeat(300))
+    }
+
     #[test]
     fn partial_apply_keeps_journal_and_rolls_back() {
         let fixture = fixture();
@@ -775,8 +823,7 @@ mod tests {
             "a.txt",
             Some(fixture.sha(b"old")),
         );
-        // The parent directory does not exist, so this write fails with ENOENT.
-        write_op(&mut plan, fixture.blob(b"never"), "missing_dir/b.txt", None);
+        write_op(&mut plan, fixture.blob(b"never"), &unwritable_name(), None);
 
         let applier = fixture.applier();
         let report = applier.apply(&plan).expect("apply returns partial report");
@@ -817,7 +864,7 @@ mod tests {
         let fixture = fixture();
         let mut plan = RestorePlan::default();
         write_op(&mut plan, fixture.blob(b"created"), "new.txt", None);
-        write_op(&mut plan, fixture.blob(b"never"), "missing_dir/b.txt", None);
+        write_op(&mut plan, fixture.blob(b"never"), &unwritable_name(), None);
 
         let applier = fixture.applier();
         let report = applier.apply(&plan).expect("partial apply");
@@ -1082,7 +1129,7 @@ mod tests {
             &fixture.root,
             &fixture.store,
             &[snapshot],
-            PlanOptions { target_ordinal: 1 },
+            PlanOptions { target_snapshot: 0 },
         )
         .expect("plan");
         assert_eq!(plan.writes.len(), 2, "a.txt and c.txt are rewritten");

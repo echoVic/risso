@@ -523,16 +523,30 @@ SurfaceInputBlock =
 SurfaceInput {
   blocks: NonEmptyVec<SurfaceInputBlock>,
   canonical_text: DisplayText,
+  typed: Option<TypedParts>,
   bindings_digest: Sha256Digest,
 }
 
 SurfaceInputRequest {
   blocks: NonEmptyVec<SurfaceInputRequestBlock>,
+  typed: Option<TypedParts>,
 }
 ```
 
 `canonical_text` is runtime-produced after decoding and is not a client-owned
-resource expansion. A binding is resolved only after its generation Started
+resource expansion. Runtime canonicalization joins non-empty text pieces with
+one newline. A client that put text the person did not type into a prompt
+(what an `@` mention attached, the text of an MCP prompt the person ran, the
+frame and notes of a recurring run) sends the whole prompt as one `Text`
+block, as v0.6.5 sends it, and beside the blocks `typed`: the byte ranges of
+the joined text that the person typed. Without `typed`, `Text` blocks and
+image markers were typed; `EmbeddedText` never is. The runtime copies the
+record to `SurfaceInput.typed` and saves it with the user message; only those
+ranges may invoke a skill or come back into the composer when the prompt is
+taken back. A message without the record was typed whole. v0.6.5 does not
+know `typed`, so the canonical digest of a saved event leaves both records
+out, and v0.6.5, which drops them as it reads the batch, finds the digest it
+was saved with. A binding is resolved only after its generation Started
 barrier. Image blocks preserve their source and detail level; inline bytes are
 digest-checked before admission, while unsupported image formats, audio, blobs,
 malformed typed resources, or unknown content fail before Requested unless a
@@ -2341,7 +2355,9 @@ wins and every later resolution patch is illegal except exact rematerialization.
 `Removed` requires an existing id and records a
 closed mutation reason. Backtrack and compaction emit one ordered `Removed`
 patch per removed identity in the same coordinator batch; they do not assign a
-replacement item vector directly.
+replacement item vector directly. A Backtrack that removes more identities
+than `SURFACE_COMMIT_BATCH_EVENT_LIMIT` emits them in consecutive batches of
+its one generation, in item order.
 
 Pending presentation is derived by runtime and is part of every generation
 input-creation batch: initial Admitted or later Goal GenerationReserved.
@@ -3050,6 +3066,9 @@ SurfaceInteractionRequest =
     description: DisplayText,
     preview: Option<DisplayText>,
     authority: AuthorityFingerprint,
+    mcp_definition_changed: bool, // the call is to an MCP tool whose definition
+                                  // changed since the person last confirmed it;
+                                  // omitted on the wire when false
   }
   | PermissionRequest {
       tool_call_id: SurfaceToolCallId,
@@ -3071,6 +3090,13 @@ SurfaceInteractionRequest =
       task: SurfaceTaskFence,
       tool: SurfaceToolRequest,
       authority: AuthorityFingerprint,
+      mcp_definition_changed: bool, // as for ToolApproval; omitted when false
+      mcp_definition_digest: Option<NonEmptyText>, // with the flag, the changed
+                                  // definition when the call parked; omitted
+                                  // when absent
+      mcp_definition_change: Option<DisplayText>, // with the digest, what
+                                  // changed, as the card shows it; omitted
+                                  // when absent
     }
 
 SurfaceMcpElicitationRequest =
@@ -3145,6 +3171,10 @@ SurfaceClientInteractionAnswer =
     }
   | BackgroundApproval {
       decision: Allow | Deny,
+      confirmed_mcp_definition_digest: Option<NonEmptyText>, // on an Allow,
+                                  // the request's mcp_definition_digest when
+                                  // the card showed its mcp_definition_change;
+                                  // omitted when absent
     }
 
 BrokerInteractionAnswerPolicy =
@@ -3217,6 +3247,40 @@ URL schemas remain lossless closed data rather than a digest-only public
 placeholder. A
 `BackgroundApproval` resolution is accepted only against the task fence already
 bound to the persisted request; the response cannot nominate or replace it.
+
+`mcp_definition_changed` on a `ToolApproval` or `BackgroundApproval` says the
+call is to an MCP tool whose definition changed since the person last confirmed
+it. Runtime sets it from its MCP registry when it raises the request, so it is
+current even when the surface's MCP catalog has not yet heard of the change. A
+surface must let only the person answer such a request: no earlier allowance it
+holds (a session "always allow", or an approval mode that runs the call without
+asking) answers for them. The flag is omitted on the wire, in the durable
+continuation capsule and in the ledger when false, so a request without it keeps
+the bytes it had before the flag existed. The canonical digest encoding leaves
+it out always, so a request keeps the digest it had before the flag existed,
+and v0.6.5, which reads a saved request without the flag, finds the digest it
+was saved with.
+
+`mcp_definition_digest` on a `BackgroundApproval` names the changed definition
+as it stood when the call parked, the one the card stands for, and
+`mcp_definition_change` says what changed, such as `Changed since 2026-12-21:
+description.`. A surface shows that note at the top of the card, as it shows the
+note that leads a changed tool's `ToolApproval` preview. The request is the one
+whose `task` fence names the parked task: runtime does not set the task's
+`pending_interaction_id` for it. When the person allows a card that showed the
+note, the surface gives the digest back in the answer's
+`confirmed_mcp_definition_digest`, and runtime confirms that definition in its
+MCP registry, if the request carried both fields, the answer names the same
+digest and the tool still has that definition, before the call resumes: the
+resumed call then runs without a second card. Any other Allow approves the call
+without confirming anything: one from a card that did not show the note (a
+surface that has no note for the call, or a request recorded before the note
+existed, or raised before the tool's server connected), one given with no card
+shown (a surface's automatic continuation), or one for a definition that changed
+again after the call parked. The resumed call then asks again. Both request
+fields are omitted on the wire and in the ledger when absent, and so is the
+answer's field; the canonical digest encoding leaves them out always, as it
+leaves out the flag.
 
 ```text
 SurfaceInteractionSafeProjection =
@@ -4161,7 +4225,15 @@ SurfaceMcpTool {
   description: Option<DisplayText>,
   input_schema: SurfaceSchema,
   read_only: bool,          // omitted on the wire when false
+  definition_change: Option<DisplayText>, // what changed since the person last
+                            // confirmed the tool; omitted on the wire when absent
+  definition_digest: Option<NonEmptyText>, // names the definition
+                            // definition_change describes, so confirming it
+                            // confirms that one only; omitted when absent
 }
+// The canonical digest of an McpCatalog patch leaves out definition_change and
+// definition_digest, which v0.6.5 does not know: it reads a saved patch without
+// them and finds the digest the patch was saved with.
 
 SurfaceMcpPrompt {
   server: NonEmptyText,
@@ -5771,6 +5843,37 @@ state, emit generation-scoped Item/Context facts, and commit one Terminal. This
 preserves the approved Item scope rule without using a stale historical
 generation. Restored composer input is read from the typed post-terminal
 snapshot; there is no client-created second terminal.
+
+A conversation rewind or Esc that the thread store saves (a `session.rewind`
+truncate record) is followed by a removal-only `Backtrack` operation with
+target `MostRecent`. The rewind record is the conversation change, so this
+operation starts after it: it runs no tools, changes no context, emits only
+`Removed { reason: Backtracked }` for the items of the turns the saved
+rewinds removed, and commits one Terminal. Items are joined to turns by the
+turn id saved with each user message; a turn no saved message names keeps
+its items. Opening a recorded conversation runs the same removal for rewinds
+saved without it (an older version, or a stop between the record and the
+operation); a conversation with nothing to remove commits nothing. A
+summarize record removes no item. It is requested and admitted in one batch,
+and each of its batches gets the bounded tries of other actor commits. If its
+generation does not start it stops `NotStarted { StartCommitFailure }`, and if
+a removal does not commit it stops `ExecutionFailed`; either way it commits a
+`Failed` Terminal, and the items left go at the next removal (the next open at
+the latest). A batch that reaches the ledger in part, or is not
+checkpointed, holds every later commit until it is complete, so it is
+completed before the stop, and the stop and Terminal are built on the
+surface as it is then: a generation whose start committed late stops
+`ExecutionFailed` with a `Failed { RuntimeInvariant }` Terminal. A stop or
+Terminal that does not commit in its tries, or a batch that cannot be
+completed before them, is retried by the thread's actor as an admission
+repair about every 100 ms, completing that batch first. Until the Terminal
+commits, the thread answers a new operation `RuntimeUnavailable`; the client
+may send it again once the Terminal is on the surface. A thread shutdown
+tries the repair the bounded number of times it gives other recoveries, then
+leaves it, fails with `typed admission repair was retained for cold
+restart`, and the next open ends the operation. The removal an open makes
+ends the same way: when its stop or Terminal does not commit there, the open
+goes on and hands it to the thread's actor, which retries it as above.
 
 ## Thread Command Contract Matrix
 

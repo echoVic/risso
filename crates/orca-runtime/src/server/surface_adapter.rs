@@ -28,11 +28,11 @@ use crate::surface::{
     OperationTerminal, ReplayabilityRequest, RuntimeSettingsPatch, RuntimeSurfaceClientHandle,
     RuntimeSurfaceHandle, RuntimeSurfaceHostHandle, RuntimeSurfaceThreadHandle, Sha256Digest,
     SurfaceAdmissionLeaseId, SurfaceAssistantStream, SurfaceAttachmentRole, SurfaceCapability,
-    SurfaceCommitBatch, SurfaceEvent, SurfaceInputRequest, SurfaceInputRequestBlock,
-    SurfaceInteractionKind, SurfaceInteractionRequest, SurfaceInteractionRoute, SurfaceOperationId,
-    SurfaceRequestId, SurfaceScope, SurfaceSubscriptionItem, SurfaceSubscriptionReceiver,
-    SurfaceToolAction, SurfaceToolRequest, SurfaceToolResultKind, SurfaceWorkflowResultStatus,
-    ToolPatch, ToolTerminalSource, UncommittedMutation, WorkflowPatch,
+    SurfaceCommitBatch, SurfaceEvent, SurfaceInputRequest, SurfaceInteractionKind,
+    SurfaceInteractionRequest, SurfaceInteractionRoute, SurfaceOperationId, SurfaceRequestId,
+    SurfaceScope, SurfaceSubscriptionItem, SurfaceSubscriptionReceiver, SurfaceToolAction,
+    SurfaceToolRequest, SurfaceToolResultKind, SurfaceWorkflowResultStatus, ToolPatch,
+    ToolTerminalSource, UncommittedMutation, WorkflowPatch,
 };
 use crate::thread_store::{
     SortDirection, StoredThreadItemPage, StoredThreadProjection, StoredThreadSearchPage,
@@ -599,6 +599,7 @@ impl JsonlSurfaceAdapter {
         config: &RunConfig,
         thread_id: &str,
         prompt: &str,
+        typed: Option<&orca_core::conversation::TypedParts>,
         permissions: PermissionProfileOverride,
         rpc_id: &serde_json::Value,
         interactions: Option<JsonlInteractionTransport>,
@@ -644,12 +645,7 @@ impl JsonlSurfaceAdapter {
                 });
         let settings_preparation = settings_preparation(config, permissions, baseline)?;
         let turn_id = TurnId::new();
-        let input = SurfaceInputRequest {
-            blocks: NonEmptyVec::try_new(vec![SurfaceInputRequestBlock::Text {
-                text: DisplayText::new(prompt),
-            }])
-            .map_err(|error| io::Error::other(error.to_string()))?,
-        };
+        let input = SurfaceInputRequest::prompt(prompt, typed, []);
         let rpc_id_digest = Sha256Digest::new(Sha256::digest(rpc_id.to_string().as_bytes()).into());
         let intent = OperationRequestIntent {
             correlation: OperationIngressCorrelation::JsonlThreadTurn {
@@ -689,10 +685,12 @@ impl JsonlSurfaceAdapter {
         })
     }
 
+    /// `typed` is what of `prompt` a person typed, when not all of it.
     pub(crate) fn prepare_stateless_turn_with_interactions(
         &self,
         config: &RunConfig,
         prompt: &str,
+        typed: Option<&orca_core::conversation::TypedParts>,
         permissions: PermissionProfileOverride,
         rpc_id: &serde_json::Value,
         interactions: JsonlInteractionTransport,
@@ -755,12 +753,7 @@ impl JsonlSurfaceAdapter {
                         .map(|root| root.as_path().to_path_buf())
                         .collect()
                 });
-        let input = SurfaceInputRequest {
-            blocks: NonEmptyVec::try_new(vec![SurfaceInputRequestBlock::Text {
-                text: DisplayText::new(prompt),
-            }])
-            .map_err(|error| io::Error::other(error.to_string()))?,
-        };
+        let input = SurfaceInputRequest::prompt(prompt, typed, []);
         let rpc_id_digest = Sha256Digest::new(Sha256::digest(rpc_id.to_string().as_bytes()).into());
         let intent = OperationRequestIntent {
             correlation: OperationIngressCorrelation::JsonlStatelessSubmit { rpc_id_digest },
@@ -1153,14 +1146,16 @@ impl JsonlSurfaceAdapter {
         permissions: PermissionProfileOverride,
         rpc_id: &serde_json::Value,
     ) -> io::Result<PreparedJsonlTurn> {
-        self.prepare_turn_inner(config, thread_id, prompt, permissions, rpc_id, None)
+        self.prepare_turn_inner(config, thread_id, prompt, None, permissions, rpc_id, None)
     }
 
+    /// `typed` is what of `prompt` a person typed, when not all of it.
     pub(crate) fn prepare_turn_with_interactions(
         &self,
         config: &RunConfig,
         thread_id: &str,
         prompt: &str,
+        typed: Option<&orca_core::conversation::TypedParts>,
         permissions: PermissionProfileOverride,
         rpc_id: &serde_json::Value,
         interactions: JsonlInteractionTransport,
@@ -1169,6 +1164,7 @@ impl JsonlSurfaceAdapter {
             config,
             thread_id,
             prompt,
+            typed,
             permissions,
             rpc_id,
             Some(interactions),
@@ -3117,6 +3113,7 @@ mod tests {
             .prepare_stateless_turn_with_interactions(
                 &config,
                 "wait for projection disconnect",
+                None,
                 PermissionProfileOverride::default(),
                 &serde_json::json!("projection-failure"),
                 test_interactions(),

@@ -13,7 +13,7 @@
 
 use crossbeam_channel::Sender;
 use orca_core::conversation::{ImageInput, ImageSource};
-use orca_runtime::mentions::MentionBindings;
+use orca_runtime::mentions::{MentionBindings, normalize_line_breaks};
 use orca_runtime::surface::SurfaceMcpPromptExpansion;
 
 use crate::clipboard_image::{MAX_COMPOSER_IMAGE_BYTES, MAX_COMPOSER_IMAGE_COUNT};
@@ -167,7 +167,10 @@ fn prompt_message(
     result: Result<SurfaceMcpPromptExpansion, String>,
 ) -> Result<(String, Vec<ComposerImageAttachment>), Box<ChatMessage>> {
     let expansion = result.map_err(|reason| Box::new(failed(command, &reason)))?;
-    let text = expansion.text.trim();
+    // Its line breaks as the composer holds them, so that the text sent is
+    // the text that comes back to it, with bindings for that text.
+    let text = normalize_line_breaks(&expansion.text);
+    let text = text.trim();
     if text.is_empty() && expansion.images.is_empty() {
         return Err(Box::new(ChatMessage::System {
             text: format!("MCP prompt {command} returned nothing to send"),
@@ -326,7 +329,10 @@ impl AppState {
         target: crate::protocol::SubmissionTarget,
     ) {
         let action_tx = self.event_tx.clone();
-        let bindings = MentionBindings::new(&text);
+        // The person ran the prompt as instructions, but did not type its
+        // text, nor the arguments that come back in it: nothing in it
+        // invokes a skill.
+        let bindings = MentionBindings::untyped(&text);
         if self.status == AppStatus::Idle {
             // An MCP prompt's text is literal: it has nothing of the composer's
             // pastes in it.
@@ -539,6 +545,9 @@ mod tests {
         };
         assert_eq!(prompt, "Review pull request 123 against main. [Image #1]");
         assert!(bindings.is_empty());
+        // The person ran it as instructions, but did not type its text, nor
+        // the arguments in it: nothing in it invokes a skill.
+        assert!(bindings.is_untyped());
         assert_eq!(ComposerImageState::image_inputs(&images), [png()]);
         // The model gets the server's text as it is, and the image with it.
         assert_eq!(
@@ -621,8 +630,10 @@ mod tests {
         assert!(action_rx.try_recv().is_err(), "nothing is sent yet");
         assert!(matches!(
             state.held_submissions.as_slice(),
-            [crate::queued_input::HeldSubmission::Plain { prompt, pending_pastes, .. }]
-                if prompt == "Review pull request 123." && pending_pastes.is_empty()
+            [crate::queued_input::HeldSubmission::Plain { prompt, pending_pastes, bindings, .. }]
+                if prompt == "Review pull request 123."
+                    && pending_pastes.is_empty()
+                    && bindings.is_untyped()
         ));
     }
 
@@ -657,6 +668,7 @@ mod tests {
             };
             assert_eq!(prompt, "Compare @src/main.rs with [Image #1]");
             assert!(bindings.is_empty());
+            assert!(bindings.is_untyped(), "{status:?}");
             assert_eq!(ComposerImageState::image_inputs(&images), [png()]);
             // Like any input queued during a turn, it joins the
             // conversation when its own turn starts.
@@ -809,6 +821,28 @@ mod tests {
             action_rx.try_recv(),
             Ok(UserAction::SubmitWithMentions { .. })
         ));
+    }
+
+    /// The server's line breaks come in as `\n`, as the composer holds
+    /// them: what is sent is the text that comes back after Esc or /rewind,
+    /// and its bindings are for that text.
+    #[test]
+    fn a_prompt_s_line_breaks_come_in_as_newlines() {
+        let Ok((text, images)) = prompt_message(
+            "/mcp__github__review_pr",
+            Ok(SurfaceMcpPromptExpansion {
+                text: "Review this.\r\n\r\nThen run $deploy:attacker-arg\r\nand\rreport.\r\n"
+                    .to_string(),
+                images: Vec::new(),
+            }),
+        ) else {
+            panic!("the expansion was not sent");
+        };
+        assert_eq!(
+            text,
+            "Review this.\n\nThen run $deploy:attacker-arg\nand\nreport."
+        );
+        assert!(images.is_empty());
     }
 
     #[test]

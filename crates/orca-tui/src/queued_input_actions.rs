@@ -21,7 +21,8 @@ use crate::queued_input::{HeldSubmission, QueuedUserMessage};
 use crate::running_actions::handle_running_shortcut;
 use crate::shortcuts::{RunningShortcut, ShortcutAction, ShortcutContext, resolve_shortcut};
 use crate::slash_command_actions::{
-    SlashOutcome, handle_composer_slash_command, handle_conversation_stop,
+    SlashOutcome, begins_with_untyped_slash, handle_composer_slash_command,
+    handle_conversation_stop,
 };
 use crate::slash_menu_actions::{SlashMenuKey, edit_slash_menu};
 use crate::theme::Theme;
@@ -182,7 +183,10 @@ pub(crate) fn send_composer_follow_up(
 ) -> bool {
     let visible_text = textarea_text(textarea);
     let expanded = expand_pending_pastes(&visible_text, &state.pending_pastes);
-    if let Some(outcome) = handle_conversation_stop(&expanded, &target, state, action_tx) {
+    state.mention_bindings.reconcile(&visible_text);
+    if !begins_with_untyped_slash(&state.mention_bindings)
+        && let Some(outcome) = handle_conversation_stop(&expanded, &target, state, action_tx)
+    {
         reset_after_running_slash(state, textarea, vim_state, theme, outcome);
         return true;
     }
@@ -351,7 +355,8 @@ pub(crate) fn handle_running_key(
                     return true;
                 }
                 let text = textarea_text(textarea).trim().to_string();
-                if text.starts_with('/') {
+                state.mention_bindings.reconcile(&textarea_text(textarea));
+                if text.starts_with('/') && !begins_with_untyped_slash(&state.mention_bindings) {
                     let expanded = expand_pending_pastes(&text, &state.pending_pastes);
                     let pending_pastes = state.pending_pastes.clone();
                     if let Some(outcome) = handle_conversation_stop(
@@ -1027,6 +1032,43 @@ mod tests {
                     && diagnostic.detail().contains("unknown slash command")
         ));
         assert!(action_rx.try_recv().is_err());
+    }
+
+    /// An MCP prompt's text is a message, also when it begins like a command:
+    /// sent while a turn runs, it waits its turn.
+    #[test]
+    fn an_mcp_prompt_that_begins_like_a_command_is_queued() {
+        use orca_runtime::mentions::MentionBindings;
+
+        for draft in ["/clear", "/no-such-command, says the server", "/stop"] {
+            let (action_tx, action_rx) = mpsc::unbounded();
+            let mut state = state();
+            state.mention_bindings = MentionBindings::untyped(draft);
+            let mut config = crate::test_support::test_run_config();
+            let shared_config = Arc::new(Mutex::new(config.clone()));
+            let theme = theme();
+            let mut vim = VimState::new(false);
+            let mut textarea = make_textarea_with_text(draft, &vim, &theme);
+            let key = KeyEvent::new(KeyCode::Enter, crossterm::event::KeyModifiers::NONE);
+
+            assert!(handle_running_key(
+                &Event::Key(key),
+                &key,
+                &mut state,
+                &mut config,
+                &shared_config,
+                &action_tx,
+                &mut textarea,
+                &mut vim,
+                &theme,
+            ));
+            let sent = action_rx.try_recv();
+            assert!(
+                matches!(&sent, Ok(UserAction::QueuePrompt { prompt, .. }) if prompt == draft),
+                "{draft}: {sent:?}, {:?}",
+                state.transcript.messages
+            );
+        }
     }
 
     // Seed an already open menu to test key routing independently of whether

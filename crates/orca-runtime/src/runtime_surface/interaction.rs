@@ -654,6 +654,10 @@ pub enum SurfaceInteractionRequest {
         description: DisplayText,
         preview: Option<DisplayText>,
         authority: AuthorityFingerprint,
+        /// The call is to an MCP tool whose definition changed since the
+        /// person last confirmed it: only a person may answer it, so no
+        /// earlier allowance answers for them.
+        mcp_definition_changed: bool,
     },
     PermissionRequest {
         tool_call_id: SurfaceToolCallId,
@@ -679,7 +683,25 @@ pub enum SurfaceInteractionRequest {
         task: SurfaceTaskFence,
         tool: SurfaceToolRequest,
         authority: AuthorityFingerprint,
+        /// As for `ToolApproval`: the parked call is to an MCP tool whose
+        /// definition changed, so it waits for a person.
+        mcp_definition_changed: bool,
+        /// With `mcp_definition_changed`, the digest of the changed
+        /// definition when the call parked: approving the card confirms
+        /// that definition, so the call resumes without asking again,
+        /// unless it changed since.
+        mcp_definition_digest: Option<NonEmptyText>,
+        /// With the digest, what changed, as the card shows it, such as
+        /// `Changed since 2026-12-21: description.`. Approving confirms the
+        /// definition only when the card carried both.
+        mcp_definition_change: Option<DisplayText>,
     },
+}
+
+/// Leaves a `false` flag off the wire, so a request without it keeps the
+/// bytes, and the digest, it had before the flag existed.
+pub(crate) fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 impl SurfaceInteractionRequest {
@@ -1117,6 +1139,8 @@ pub(crate) enum DurableInteractionContinuationRequest {
         description: DisplayText,
         preview: Option<DisplayText>,
         authority: AuthorityFingerprint,
+        #[serde(default, skip_serializing_if = "is_false")]
+        mcp_definition_changed: bool,
     },
     PermissionRequest {
         tool_call_id: SurfaceToolCallId,
@@ -1749,11 +1773,13 @@ impl DurableInteractionContinuationRequest {
                 description,
                 preview,
                 authority,
+                mcp_definition_changed,
             } => SurfaceInteractionRequest::ToolApproval {
                 tool: tool.clone(),
                 description: description.clone(),
                 preview: preview.clone(),
                 authority: authority.clone(),
+                mcp_definition_changed: *mcp_definition_changed,
             },
             Self::PermissionRequest {
                 tool_call_id,
@@ -1805,11 +1831,13 @@ impl TryFrom<SurfaceInteractionRequest> for DurableInteractionContinuationReques
                 description,
                 preview,
                 authority,
+                mcp_definition_changed,
             } => Ok(Self::ToolApproval {
                 tool,
                 description,
                 preview,
                 authority,
+                mcp_definition_changed,
             }),
             SurfaceInteractionRequest::PermissionRequest {
                 tool_call_id,
@@ -1924,6 +1952,13 @@ pub enum SurfaceClientInteractionAnswer {
     },
     BackgroundApproval {
         decision: SurfaceAllowDeny,
+        /// On an Allow, the request's `mcp_definition_digest` when the card
+        /// the person answered showed its `mcp_definition_change`: the
+        /// changed definition they saw, and so confirm. Without it, or
+        /// naming another definition, the call resumes and asks again.
+        /// Omitted when absent.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmed_mcp_definition_digest: Option<NonEmptyText>,
     },
 }
 
@@ -2585,6 +2620,9 @@ pub enum InteractionPatch {
     },
 }
 
+// What an approval says about a changed MCP tool is left out: v0.6.5 does
+// not know it, reads a saved card without it and must find the digest the
+// batch was saved with. The card keeps it, and reads it back.
 #[derive(Serialize)]
 enum CanonicalInteractionRequestV1<'a> {
     ToolApproval {
@@ -2629,6 +2667,7 @@ fn canonical_interaction_request_v1(
             description,
             preview,
             authority,
+            mcp_definition_changed: _,
         } => CanonicalInteractionRequestV1::ToolApproval {
             tool,
             description,
@@ -2673,6 +2712,9 @@ fn canonical_interaction_request_v1(
             task,
             tool,
             authority,
+            mcp_definition_changed: _,
+            mcp_definition_digest: _,
+            mcp_definition_change: _,
         } => CanonicalInteractionRequestV1::BackgroundApproval {
             task: canonical_task_fence_v1(task),
             tool,
@@ -3314,5 +3356,96 @@ mod tests {
             arguments_digest: Sha256Digest::new([0; 32]),
         };
         assert!(!context.validates_tool(&tool));
+    }
+
+    /// A parked card's definition digest and change note are left off the
+    /// digest encoding, so a card raised before they existed keeps its bytes
+    /// and digest, and v0.6.5, which reads a card without them, finds the
+    /// digest a card with them was saved with.
+    #[test]
+    fn a_parked_card_without_a_changed_definition_keeps_its_digest_encoding() {
+        let SurfaceInteractionRequest::ToolApproval {
+            tool, authority, ..
+        } = crate::runtime_host::test_support::computer_approval_view("fixture").request
+        else {
+            unreachable!("the fixture is a tool approval");
+        };
+        let parked = |change: Option<(&str, &str)>| SurfaceInteractionRequest::BackgroundApproval {
+            task: SurfaceTaskFence {
+                task_id: crate::runtime_surface::SurfaceTaskId::try_new("task-1").unwrap(),
+                task_revision: crate::runtime_surface::TaskRevision::try_new(1).unwrap(),
+                background_owner: None,
+            },
+            tool: tool.clone(),
+            authority: authority.clone(),
+            mcp_definition_changed: change.is_some(),
+            mcp_definition_digest: change.map(|(digest, _)| NonEmptyText::try_new(digest).unwrap()),
+            mcp_definition_change: change.map(|(_, note)| DisplayText::new(note)),
+        };
+        let encode = |request: &SurfaceInteractionRequest| {
+            serde_json::to_value(canonical_interaction_request_v1(request)).unwrap()
+        };
+
+        let plain = encode(&parked(None));
+        let card = plain["BackgroundApproval"].as_object().unwrap();
+        assert_eq!(
+            card.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["task", "tool", "authority"]
+        );
+        let changed = encode(&parked(Some((
+            "digest-of-the-change",
+            "Changed since 2026-12-21: description.",
+        ))));
+        assert_eq!(changed, plain);
+    }
+
+    /// The changed-tool flag is left off the capsule encoding when false, so
+    /// a request raised before the flag existed keeps its bytes; when true it
+    /// is kept, and it reads back. The digest encoding never has it, as
+    /// v0.6.5 reads a saved card.
+    #[test]
+    fn the_changed_mcp_definition_flag_is_left_out_when_false() {
+        let plain = crate::runtime_host::test_support::computer_approval_view("fixture").request;
+        let mut flagged = plain.clone();
+        let SurfaceInteractionRequest::ToolApproval {
+            mcp_definition_changed,
+            ..
+        } = &mut flagged
+        else {
+            unreachable!("the fixture is a tool approval");
+        };
+        *mcp_definition_changed = true;
+        let encodings: [fn(&SurfaceInteractionRequest) -> serde_json::Value; 2] = [
+            |request| serde_json::to_value(canonical_interaction_request_v1(request)).unwrap(),
+            |request| {
+                serde_json::to_value(
+                    DurableInteractionContinuationRequest::try_from(request.clone()).unwrap(),
+                )
+                .unwrap()
+            },
+        ];
+        let [digest, capsule] = encodings;
+        assert_eq!(digest(&flagged), digest(&plain));
+        assert_eq!(
+            digest(&plain)["ToolApproval"].get("mcp_definition_changed"),
+            None
+        );
+        assert_eq!(
+            capsule(&plain)["ToolApproval"].get("mcp_definition_changed"),
+            None
+        );
+        assert_eq!(
+            capsule(&flagged)["ToolApproval"]["mcp_definition_changed"],
+            serde_json::Value::Bool(true)
+        );
+        for request in [plain, flagged] {
+            let encoded = serde_json::to_vec(
+                &DurableInteractionContinuationRequest::try_from(request.clone()).unwrap(),
+            )
+            .unwrap();
+            let decoded: DurableInteractionContinuationRequest =
+                serde_json::from_slice(&encoded).unwrap();
+            assert!(decoded.to_surface_request() == request);
+        }
     }
 }

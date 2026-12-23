@@ -533,6 +533,7 @@ pub(crate) fn run_async_subagent_worker_with_executor(context: AsyncSubagentWork
         prompt: request.prompt,
         subagent_type: request.subagent_type,
         model: request.model,
+        reasoning_effort: request.reasoning_effort,
         depth: child_depth,
         emit_deltas: true,
         headless_root: config.tools.headless_exec,
@@ -903,6 +904,7 @@ fn restore_worker_agent(
         config,
         &request.subagent_type,
         prepared.compatibility.frozen_agent.as_ref(),
+        prepared.compatibility.reasoning_effort,
     )
 }
 
@@ -1203,6 +1205,11 @@ fn launch_admitted_async_subagent(
     let mcp_registry =
         orca_mcp::initialize_registry(&config.mcp_servers, config.mcp_credentials_path.clone());
     mcp_registry.wait_for_startup(&|| false);
+    // A custom agent's effort is frozen with it, beside its definition: a
+    // resume takes the continuation's, a launch the one the freeze chose.
+    let source_effort = source
+        .as_ref()
+        .map(|source| source.compatibility.reasoning_effort);
     let freeze_result = if let Some(source) = &source {
         subagent::restore_frozen_agent(config, source).map(|frozen| {
             request.frozen_agent = frozen;
@@ -1221,6 +1228,10 @@ fn launch_admitted_async_subagent(
     if let Some(frozen) = &request.frozen_agent {
         request.delegation = Some(frozen.delegation.clone());
     }
+    let frozen_effort = request
+        .frozen_agent
+        .as_ref()
+        .and(source_effort.unwrap_or(request.reasoning_effort));
     let delegation = request
         .delegation
         .clone()
@@ -1231,6 +1242,7 @@ fn launch_admitted_async_subagent(
         &mut child_config,
         &request.subagent_type,
         request.frozen_agent.as_ref(),
+        frozen_effort,
     ) {
         let _ = task_registry.fail(&agent_id, error.clone());
         return async_launch_output(
@@ -1289,6 +1301,7 @@ fn launch_admitted_async_subagent(
         subagent_type: serialized_subagent_type(&request.subagent_type)
             .unwrap_or_else(|| "general".to_string()),
         frozen_agent: request.frozen_agent.clone(),
+        reasoning_effort: frozen_effort,
         model: compatibility_model,
         isolation: request.isolation,
         effective_cwd,
@@ -2118,6 +2131,7 @@ mod tests {
                     compatibility: ContinuationCompatibility {
                         subagent_type: "general".into(),
                         frozen_agent: None,
+                        reasoning_effort: None,
                         model: Some(prefix.model.clone()),
                         isolation: SubagentIsolation::None,
                         effective_cwd: cwd.path().display().to_string(),
@@ -2363,6 +2377,7 @@ mod tests {
                 compatibility: ContinuationCompatibility {
                     subagent_type: "audit".into(),
                     frozen_agent: Some(frozen),
+                    reasoning_effort: None,
                     model: request.model.clone(),
                     isolation: SubagentIsolation::None,
                     effective_cwd,
@@ -2523,6 +2538,7 @@ mod tests {
                 compatibility: ContinuationCompatibility {
                     subagent_type: request.subagent_type.identifier().to_string(),
                     frozen_agent: request.frozen_agent.clone(),
+                    reasoning_effort: None,
                     model: request.model.clone(),
                     isolation: SubagentIsolation::None,
                     effective_cwd,

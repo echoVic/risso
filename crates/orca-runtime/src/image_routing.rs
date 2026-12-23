@@ -5,6 +5,7 @@ use orca_core::conversation::{
     Conversation, IMAGE_ANALYSIS_MESSAGE_PREFIX, ImageInput, ImageSource, Message,
     is_internal_image_analysis,
 };
+use orca_core::external_content::{ExternalSource, mark, marked_sources};
 use orca_core::model::{ImageRouteDecision, VISION_MODEL, accepts_tool_images};
 use orca_core::provider_types::{ProviderResponse, Usage};
 use orca_core::tool_images::{TOOL_IMAGE_UNAVAILABLE_NOTE, drop_tool_images};
@@ -16,6 +17,9 @@ const MAX_IMAGE_ANALYSIS_CHARS: usize = 32_000;
 pub(crate) struct PreparedImageConversation {
     pub(crate) conversation: Conversation,
     pub(crate) persisted_analyses: Vec<Message>,
+    /// The sources of the tool images described here whose results came
+    /// from outside: each description is marked with its image's source.
+    pub(crate) external_reads: Vec<ExternalSource>,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) usage: Option<Usage>,
 }
@@ -33,6 +37,9 @@ struct PendingImageAnalysis {
     outline: Option<String>,
     images: Vec<ImageInput>,
     provenance: Option<serde_json::Value>,
+    /// Where the tool result that returned the images came from, when it
+    /// came from outside: the description is marked with it.
+    external_source: Option<ExternalSource>,
 }
 
 /// Whether any message carries an image, either one the user attached or one a
@@ -103,6 +110,7 @@ pub(crate) fn prepare_image_conversation_with_usage(
             return Ok(PreparedImageConversation {
                 conversation: direct,
                 persisted_analyses: Vec::new(),
+                external_reads: Vec::new(),
                 usage: None,
             });
         }
@@ -117,12 +125,14 @@ pub(crate) fn prepare_image_conversation_with_usage(
         return Ok(PreparedImageConversation {
             conversation: prepared,
             persisted_analyses: Vec::new(),
+            external_reads: Vec::new(),
             usage: None,
         });
     }
     let pending = pending_analyses(conversation, &observations);
     let appended_start = prepared.messages.len();
     let mut usage = None;
+    let mut external_reads = Vec::<ExternalSource>::new();
     for analysis in pending {
         if cancel.is_cancelled() {
             return Err(ImageRoutingError {
@@ -163,13 +173,23 @@ pub(crate) fn prepare_image_conversation_with_usage(
                 message: "image analysis returned no description".to_string(),
                 usage,
             })?;
-        let description = description
+        let mut description = description
             .chars()
             .take(MAX_IMAGE_ANALYSIS_CHARS)
             .collect::<String>();
+        // What the screen or a page showed is still text from outside once
+        // it is described: the description is marked as its result was, and
+        // the turn counts it as read.
+        if let Some(source) = &analysis.external_source {
+            description = mark(source, &description);
+            if !external_reads.contains(source) {
+                external_reads.push(source.clone());
+            }
+        }
         // JSON contains quoted instructions as data. The user role and prefix
         // preserve the existing compaction grouping without system authority.
-        let message = Message::user(render_analysis_message(&analysis, &description));
+        let message = Message::user(render_analysis_message(&analysis, &description))
+            .with_user_origin(orca_core::conversation::UserOrigin::Risso);
         prepared.messages.push(message);
     }
     refresh_snapshot_status(&mut prepared, &observations, query);
@@ -180,6 +200,7 @@ pub(crate) fn prepare_image_conversation_with_usage(
     Ok(PreparedImageConversation {
         conversation: prepared,
         persisted_analyses,
+        external_reads,
         usage,
     })
 }
@@ -400,6 +421,7 @@ fn pending_analyses(
                 outline,
                 images: images.to_vec(),
                 provenance: None,
+                external_source: None,
             });
         }
     }
@@ -421,6 +443,11 @@ fn pending_analyses(
                 outline: outline.clone(),
                 images: images.to_vec(),
                 provenance: Some(provenance.clone()),
+                // The tool's result is marked as it was added, so its first
+                // block names where the images came from.
+                external_source: conversation.messages[observation.message_index]
+                    .content_str()
+                    .and_then(|content| marked_sources(content).into_iter().next()),
             });
         }
     }
@@ -876,6 +903,56 @@ mod tests {
             &CancelToken::new(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn a_tool_image_from_outside_gets_a_marked_description_that_counts_as_read() {
+        use orca_core::external_content::{mark, unmark};
+        let screen = ExternalSource::new("computer", Some("com.apple.TextEdit"));
+        let mut conversation = Conversation::new();
+        conversation.add_user_with_images("what is this?".to_string(), vec![image()]);
+        add_screenshot(
+            &mut conversation,
+            "call-screen",
+            &mark(&screen, "screenshot taken"),
+            image(),
+        );
+        add_screenshot(&mut conversation, "call-local", "rendered chart", image());
+        let prepared = prepare_mock(&conversation);
+        assert_eq!(prepared.external_reads, [screen]);
+        let descriptions = prepared
+            .persisted_analyses
+            .iter()
+            .map(|message| {
+                let record: serde_json::Value = serde_json::from_str(
+                    message.content_str().unwrap().split_once('\n').unwrap().1,
+                )
+                .unwrap();
+                (
+                    record["provenance"]["tool_call_id"]
+                        .as_str()
+                        .map(str::to_string),
+                    record["description"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(descriptions.len(), 3, "{descriptions:?}");
+        for (call, description) in &descriptions {
+            if call.as_deref() == Some("call-screen") {
+                assert!(
+                    description.starts_with("<external-data id=\"")
+                        && description.contains("\" source=\"computer com.apple.TextEdit\">\n"),
+                    "{description}"
+                );
+                assert!(!unmark(description).contains("external-data"));
+            } else {
+                assert!(!description.contains("external-data"), "{description}");
+            }
+        }
+        // The marked record is still an image analysis Risso recognises.
+        for message in &prepared.persisted_analyses {
+            assert!(is_internal_image_analysis(message.content_str().unwrap()));
+        }
     }
 
     #[test]

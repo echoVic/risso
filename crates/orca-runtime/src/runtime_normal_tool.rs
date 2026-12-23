@@ -103,9 +103,13 @@ pub(crate) fn execute_runtime_normal_tool(
             };
         }
         ToolName::Bash => return execute_bash(invocation, context),
-        ToolName::TaskReadOutput => return read_task_output(invocation),
+        ToolName::TaskReadOutput => {
+            return with_what_the_children_read(invocation, read_task_output(invocation));
+        }
         ToolName::TaskSendInput => return send_task_input(invocation, context),
-        ToolName::TaskWait => return wait_for_tasks(invocation, context),
+        ToolName::TaskWait => {
+            return with_what_the_children_read(invocation, wait_for_tasks(invocation, context));
+        }
         _ => {}
     }
 
@@ -511,6 +515,34 @@ fn deny_blocked_network_request(
 ) {
     let _ = service.resolve_network_permission(session_id, RuntimeNetworkBlockDecision::Deny);
     let _ = service.stop_task(task_id);
+}
+
+/// A child agent's result read through a task tool is marked as external
+/// when the child, or a task below it, read content from outside the
+/// workspace. A command's output is not.
+fn with_what_the_children_read(
+    invocation: &RuntimeNormalToolInvocation,
+    mut result: ToolResult,
+) -> ToolResult {
+    let Some(registry) = invocation.task_registry.as_ref() else {
+        return result;
+    };
+    let arguments = invocation
+        .request
+        .raw_arguments
+        .as_deref()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .unwrap_or_default();
+    let ids = arguments["task_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain(std::iter::once(&arguments["task_id"]))
+        .filter_map(serde_json::Value::as_str);
+    for id in ids {
+        crate::runtime_subagent_call::mark_what_the_child_read(registry, id, &mut result);
+    }
+    result
 }
 
 /// Reads already-produced output using a caller-owned cursor.

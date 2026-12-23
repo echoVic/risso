@@ -442,6 +442,7 @@ mod tests {
                 tool: "read".into(),
                 target: None,
                 preview: None,
+                mcp_definition_changed: false,
             });
         child.esc();
         assert!(matches!(
@@ -923,6 +924,9 @@ mod tests {
                     action: orca_core::approval_types::ActionKind::Write,
                     target: Some("README.md".to_string()),
                     arguments: "{\"path\":\"README.md\"}".to_string(),
+                    mcp_definition_changed: false,
+                    mcp_definition_change: None,
+                    mcp_definition_digest: None,
                 }),
             name: None,
             workflow_run_id: None,
@@ -1364,6 +1368,7 @@ mod tests {
             tool: "bash".to_string(),
             target: None,
             preview: None,
+            mcp_definition_changed: false,
         });
         assert!(
             state.conversation_target().task_id().is_some(),
@@ -1532,6 +1537,7 @@ mod tests {
             tool: "bash".to_string(),
             target: None,
             preview: None,
+            mcp_definition_changed: false,
         });
         assert_eq!(state.status, AppStatus::WaitingApproval, "test setup");
         let mut config = test_run_config();

@@ -408,7 +408,7 @@ fn resolve_target(
     })
 }
 
-fn workspace_label(root: &Path, path: &Path) -> Result<String, String> {
+pub(crate) fn workspace_label(root: &Path, path: &Path) -> Result<String, String> {
     path.strip_prefix(root)
         .ok()
         .and_then(Path::to_str)

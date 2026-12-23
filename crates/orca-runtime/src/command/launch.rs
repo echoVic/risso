@@ -185,13 +185,14 @@ pub fn run_subagent_worker(request: SubagentWorkerLaunchRequest) -> i32 {
 }
 
 fn run_subagent_worker_with_reader(request: SubagentWorkerLaunchRequest, reader: impl Read) -> i32 {
-    let subagent_request: SubagentRequest = match serde_json::from_str(&request.request_json) {
+    let mut subagent_request: SubagentRequest = match serde_json::from_str(&request.request_json) {
         Ok(request) => request,
         Err(error) => {
             eprintln!("risso: invalid subagent worker request JSON: {error}");
             return 1;
         }
     };
+    subagent_request.move_frozen_effort_beside();
     let api_key =
         match resolve_worker_api_key_from_reader(request.api_key, request.api_key_stdin, reader) {
             Ok(api_key) => api_key,

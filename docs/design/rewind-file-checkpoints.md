@@ -218,7 +218,7 @@ $ORCA_HOME/rewind/
  "snapshot_id":"snap_019f...","session_id":"...",
  "at_message_id":"item_019f...",          // 该 turn 的用户消息 item id（ConversationItemId）
  "turn_id":"turn_...",
- "ordinal":12,                            // 该 turn 在会话中的用户消息序号（0 起、单调；不是快照计数）
+ "ordinal":12,                            // 该 turn 的用户消息在 `/rewind` 列表中的序号（0 起；Esc、`/rewind`、compaction 之后会重新从前面的号开始，所以不唯一；只用于展示，恢复与保留按记录的写入顺序）
  "root":"/Users/x/repo",                  // 规范化后的工作区根
  "workspace_fingerprint":"dev:16777234,ino:98765",  // WorkspaceIdentity 风格，防同路径替换
  "complete":true,
@@ -262,7 +262,7 @@ $ORCA_HOME/rewind/
 ### 6.4 去重、GC 与保留
 
 - **去重**：blob 按内容 hash；`put` 已存在则跳过（复用 no-clobber 语义）。
-- **保留**：每 session 保留最近 `max_checkpoints` 条 `session.snapshot` 记录（按 turn `ordinal` 排序取最后 N 条）。更早的记录仍留在 JSONL（历史审计），但标记为「已淘汰」：用一条 `session.snapshot_retention {evicted_through_ordinal:N}` 水位记录表达；restore 遇到淘汰快照返回 `snapshot_evicted`，TUI 行显示 `⚠ 不可还原`，但「只回退对话」仍可用。
+- **保留**：每 session 保留最后写入的 `max_checkpoints` 条 `session.snapshot` 记录（按写入顺序取最后 N 条；`ordinal` 会重复，不能用来排序）。更早的记录仍留在 JSONL（历史审计），但标记为「已淘汰」：用一条 `session.snapshot_retention {evicted_snapshots:K, evicted_through_ordinal:N}` 记录表达，前 K 条（按写入顺序）已淘汰；`evicted_through_ordinal` 仍写（保留下来的最小 `ordinal` 减一），只给旧版本读。没有 `evicted_snapshots` 的旧记录，淘汰写在它之前、`ordinal <= evicted_through_ordinal` 的快照。只读最新的一条记录：旧版本的记录淘汰的若不是写入顺序的前若干条，本版本之后写的记录只按前 K 条算，其余的重新算作未淘汰（它们的 blob 可能已被清理，恢复时按 `blob_missing` 跳过）；restore 遇到淘汰快照返回 `snapshot_evicted`，TUI 行显示 `⚠ 不可还原`，但「只回退对话」仍可用。
 - **GC**：mark-sweep。扫描 transcript 中未淘汰快照记录引用的 hash 集合，删除 `objects/` 下不在集合中的 blob；执行时机 = session 打开时低频、`/storage`、显式 `orca storage prune`。默认只清理「最后使用时间超过 7 天」的孤儿，避免刚写完还没 append 记录的窗口。
 - 与 `orca storage`（`src/cli.rs:73`、`StorageArgs`）集成：`orca storage` 报告 rewind 占用；`orca storage prune --rewind` 立即 GC；删除 session/archive 时同步清理 `rewind/sessions/<id>`。
 - 恢复失败回滚用的 `pre/` 目录随 journal 一起在成功后删除；失败则保留并在下次启动提示「可回滚」。
@@ -320,9 +320,9 @@ $ORCA_HOME/rewind/
 ### 8.1 目标与状态定义
 
 - **target** = 某条用户消息的 `ConversationItemId`（`item_...`）。语义：**该消息提交时的文件状态**（即该 turn 开始前）。
-- 有效上下文内的消息才可选：被 `session.rewind` 回退掉、或被 compaction 覆盖掉的旧消息，选择器不展示（或展示但禁用，见 §10），避免「选到却无法回退」。
+- 可选的消息：当前对话里有 id 的用户消息，以及仍然有效的每次 compaction 之前那份对话里的用户消息（回退到后者会恢复 compaction 之前的对话，见 §9.5）。被 `session.rewind` 回退掉的消息不展示，避免「选到却无法回退」。
 - 文件状态对某路径 P 的求法（撤销日志反推）：
-  1. 取 `ordinal >= target_ordinal` 的所有快照记录中**最早**触碰 P 的那条，其 `pre` 即 P 在目标时刻的状态。
+  1. 取 target 消息自己的快照（`at_message_id` 为 target 的那条）及其后写入的快照中，按写入顺序**最早**触碰 P 的那条，其 `pre` 即 P 在目标时刻的状态。`ordinal` 在 Esc、`/rewind`、compaction 之后会重新从前面的号开始，不能用来选快照。
   2. 全无触碰 → P 不动。
   - 因此**不需要全量 manifest**；也天然支持「文件在目标时刻不存在」（tombstone）与「之后新建」（删除）。
 
@@ -338,7 +338,7 @@ $ORCA_HOME/rewind/
 | `Cancel` | 不动 | 不动 | 不动 | Never mind |
 
 - UI 文案按 CC 的中文习惯：只恢复代码 / 只回退对话 / 两者都恢复 / 总结到此处 / 总结从此处 / 取消。
-- 不可用模式要灰显并给出原因（无快照 → 只回退对话可用；快照被淘汰 → 同上；root 不匹配/缺失 → 只有对话；目标已被压缩 → 全部禁用并提示）。
+- 不可用模式要灰显并给出原因（无快照 → 只回退对话可用；快照被淘汰 → 同上；root 不匹配/缺失 → 只有对话；目标来自仍有效的 compaction 之前 → 两种总结禁用并提示，见 §9.5）。
 - `SummarizeUpTo` 在 CC 快照中是 dead code（§2.5）。我们实现它，但灰度顺序放在最后（§15），因为它是唯一「保留未来消息」的语义，最容易被误用。
 
 ### 8.3 文件恢复计划算法
@@ -349,7 +349,7 @@ plan(target):
   reject_if target not in effective context
   reject_if any snapshot in plan has root != session.root   // 不做路径映射
   paths = ordered_map<rel_path, (pre_image, source_snapshot)>
-  for snap in snapshots where snap.ordinal >= target_ordinal (按 ordinal 升序):
+  for snap in snapshots[target_snapshot..] (target 消息自己的快照起，按写入顺序):
       for (path, entry) in snap.files:
           if path not in paths:
               paths[path] = (entry.pre, snap)
@@ -392,7 +392,13 @@ plan(target):
 ```
 
 - **为什么把摘要文本内联进记录**：Orca 的 transcript 是线性的，fold 无法可靠地「回填更早位置」；把 summary 直接放进 rewind 记录让载入折叠自洽、与 `ManualCompactionSnapshot`（`writer.rs:754-768`）同构，也不需要重写历史。
-- **为什么存 kept counts**：Orca 没有 parentUuid；按「截止记录位置的计数」截断是 O(1) 且与 compaction 重置兼容。`at_message_id` 仅用于 UI/校验（若计数与 id 对不上，fail closed 并报 `rewind_record_inconsistent`）。
+- **一条规则定位截断**（`thread_store/rewind_fold.rs`）：截断只在载入折叠出的消息列表里做，不在原始记录里做；记录里的计数是这份列表的计数。所以载入一条记录之后得到的，就是写记录时内存里的对话。
+  - `at_message_id` 指向当前列表里的一条用户消息：在这条消息处截断，计数不需要。
+  - 指向某次 compaction 之前那份列表里的用户消息：恢复那份列表，再在这条消息处截断（同 live 的 `/rewind`）。v0.6.5 及更早版本把这种回退写成了 compaction 之前那份列表的计数，载入时或者报 `kept_messages` 超出，或者静默得到错误的消息；按这条规则这些文件都能打开，并得到正确的对话。
+  - 指向一份已被替换的列表里的消息（更早的回退恢复了 compaction 之前的对话，或「总结到此处」把它换成了摘要；更早版本写出的文件里会有这样的记录）：折叠保留这些被替换的列表，从最新的找起，恢复那份列表，再在这条消息处截断。
+  - 指向的消息不在任何列表里：跳过，并给出警告（同下）。写了 id 的记录绝不按计数截断。
+  - `at_message_id` 为空（例如 Esc 撤回 compaction 保留下来的消息：snapshot 里的消息没有 id）：只按计数截断。
+  - 不能应用的记录（未知 kind，指向的消息不在任何列表里，或 `at_message_id` 为空且计数超出列表）：跳过，并给出警告（stderr 与日志，每个文件只说一次）。对话按这条记录之前的状态载入，之后的记录照常折叠。
 - 载入折叠（`transcript_from_records` 增加一个 `Rewind` 分支）：
   - `truncate`：`messages.truncate(kept_messages)`；`compactions.truncate(kept_compactions)`；`summaries.truncate(kept_summaries)`。
   - `summarize_from`：同上截断到目标之前（kept 计数已按 `[0..target)` 计算），再把 `summary` 构造为一条 summary 系统消息追加到末尾；`summary_state` 同步重建。
@@ -465,8 +471,16 @@ plan(target):
 ### 9.5 与 compaction / summary
 
 - 自动 compaction 仍按原策略运行；`session.snapshot` 与 compaction 无关。
-- 手动/自动 compaction 在 transcript 里会重置消息列表（`ManualCompactionSnapshot`，`writer.rs:754-768`）；`session.rewind` 的 kept counts 在 fold 顺序中应用，二者兼容。
-- 若 target 消息已被 compaction 覆盖（不在 `messages` 视图里），拒绝并提示（同 CC）。
+- 手动/自动 compaction 在 transcript 里会重置消息列表（`ManualCompactionSnapshot`）；折叠保留 compaction 之前的那份列表，供回退到其中的消息时使用（§8.4）。
+- 若 target 消息来自 compaction 之前（不在当前 `messages` 视图里）：恢复 compaction 之前的对话，并在该消息处截断。这与 live `/rewind` 的行为一致，载入也得到同样的结果。
+- 这样的消息（包括 compaction 保留下来的副本）不能做两种总结：总结会恢复 compaction 之前的对话，丢掉 compaction 之后发的轮次。live、dry run 和 `risso rewind` 都以 `InvalidInput` 拒绝并说明原因；`/rewind` 的列表用 `before_compaction` 标出这些消息，菜单不提供两种总结并给出原因。
+- Esc 只在模型当前读到的对话里撤回：compaction 之后就是压缩后的对话。其中还有本人最后发的消息就在那里截断；一条都没有就什么也不撤回。Esc 不会把 compaction 移除的内容带回来。
+- compaction snapshot 里的消息没有 id，也不带 turn id。折叠时把它们从后往前按内容（角色、文本、回复的工具调用、工具结果对应的调用）对应回 compaction 之前那份列表里的原消息；loader、history_search、`/rewind` 的列表、写 rewind 的一方和界面都用同一个折叠（`thread_store/rewind_fold.rs`）。`/rewind` 用原消息保存时的 id 列出副本，不再列出 compaction 之前那份列表里的原消息，序号就是它在列表里的位置；回退到这个 id 仍会恢复 compaction 之前的对话，并在该消息处截断。Esc 撤回副本后，列表和 history_search 里都不再有它。
+- snapshot 的摘要代表它没有保留的消息，以及之前的摘要所代表的消息。界面（`read_rewound_turns`）里，snapshot 保留或摘要代表的轮次算作保留；之后的截断移除 snapshot 里的某条消息时，就移除那一轮的条目。一轮在第一条被移除的消息之后，只要对话本身还持有它的消息就整轮保留（拿不准时保留：`Removed` 补丁是持久的）；只被摘要代表的消息不会保留截断之后的条目，例如 compaction 保留了工具轮的提示词和最后的回复、摘要代表中间的调用和结果时，Esc 会移除整轮。在一轮中间（某条 steer 处）截断，再 compaction、再打开，留下的前半轮仍然显示。
+- 分叉复制的消息带 id 和 turn id（§8.4），所以分叉里 Esc 和 `/rewind` 截掉继承来的消息时，也会给出那一轮。分叉只在本人的提示词处，或 Risso 开始一轮的提示词（唤醒、目标的下一步、委派、恢复）处开始新的一轮；图片描述、skill 的指令、轮次中给出的消息不开始新的一轮。
+- 分叉把继承的摘要写在复制的消息之前（`context.summary`，两个计数都是 0），所以截掉复制的消息时摘要仍在。更早版本把它写在消息之后、两个计数都等于复制的消息数；折叠把这样的记录（文件里第一条摘要、之前没有 compaction 或别的摘要）同样放到消息之前，`--resume-at` 某条复制的消息时也保留它。滚动摘要总是跟在它的 compaction 之后，不会是这个样子。
+- `summarize_up_to` 把目标之前的一切换成摘要，也包括 compaction 的摘要和 compaction 之前的那些列表：之后不能再回退到其中的消息。摘要器先读到 compaction 的摘要（baseline 和各个 delta），再读目标之前的消息，所以新摘要替换它时保留了它说的内容；live 和 `risso rewind` 相同。
+- 两种总结都只总结对话本身：交给摘要器之前去掉 Risso 自己的指令，即保存在对话开头的系统提示词及其更新、context fragment 和读入的项目指令。
 - 部分总结复用摘要器，但要保证不与自动 compaction 并发：`/rewind` 要求 idle，天然互斥。
 
 ### 9.6 与 hooks
@@ -517,7 +531,7 @@ orca rewind --session <id|latest> [--at <message-id>] [--mode both|code|conversa
 ```jsonc
 {"schema_version":1,"session_id":"...","target":{"message_id":"item_...","ordinal":12},
  "mode":"both","dry_run":true,
- "files":{"changed":3,"deleted":1,"unchanged":5,"skipped":[{"path":"a.bin","reason":"blob_missing"}]},
+ "files":{"changed":3,"deleted":1,"unchanged":5,"skipped":[{"path":"a.bin","reason":"blob_unreadable: ..."}]},
  "stats":{"insertions":41,"deletions":7,"omitted":false},
  "warnings":[{"kind":"untracked_change","paths":["docs/x.md"]},
              {"kind":"root_mismatch","recorded":"/a","current":"/b"}],
@@ -693,8 +707,8 @@ orca rewind --session <id|latest> [--at <message-id>] [--mode both|code|conversa
 ### 已落地（phase 1 + phase 2）
 
 - `crates/orca-rewind`：CAS blob 存储（sha256、zstd/raw、mode 保留、去重、GC）、撤销日志 planner（tombstone、untracked 检测、行级 stats、路径安全/排除目录）、两阶段 journal applier（原子写、备份、partial 报告、rollback）、`plan_diff_previews`（TUI 确认页的 unified diff），62 个单测。
-- transcript：`session.snapshot` / `session.rewind` / `session.snapshot_retention` 记录；durable append；载入 fold 支持 `truncate`、`summarize_from`（截断 + 末尾 pinned summary）、`summarize_up_to`（drain + 清空 compaction/summary + system prompt 后插入 summary），未知 kind fail closed；`read_snapshots` / `read_effective_user_messages` / `read_transcript_before_message` / `read_transcript_split_at_message` / `read_snapshot_retention`。
-- runtime 捕获：turn 开始建 `RewindTurn`（thread extension，覆盖交互 `BacktrackableUser` 与 headless `PinnedUser`）；写工具 dispatch 前记前像；turn 末 post 摘要 + 有界观察 untracked + `line_diff_stats` change_stats + append snapshot；按 ordinal 保留最近 100 个检查点并追加 retention 水位。
+- transcript：`session.snapshot` / `session.rewind` / `session.snapshot_retention` 记录；durable append；载入 fold 支持 `truncate`、`summarize_from`（截断 + 末尾 pinned summary）、`summarize_up_to`（drain + 清空 compaction/summary + system prompt 后插入 summary），不能应用的记录跳过并警告（§8.4）；`read_snapshots` / `read_effective_user_messages` / `read_transcript_before_message` / `read_transcript_split_at_message` / `read_snapshot_retention`。
+- runtime 捕获：turn 开始建 `RewindTurn`（thread extension，覆盖交互 `BacktrackableUser` 与 headless `PinnedUser`）；写工具 dispatch 前记前像；turn 末 post 摘要 + 有界观察 untracked + `line_diff_stats` change_stats + append snapshot；按写入顺序保留最后 100 个检查点并追加 retention 记录（`evicted_snapshots`）。
 - runtime 协调器：`InteractiveSession::{rewind_checkpoints, rewind_to_checkpoint}`；文件恢复（plan → CAS 校验 → journal apply）与对话回退（truncate / summarize_from / summarize_up_to）；summarize 用 `orca_provider::summarize_range`（新增强制范围摘要 API，不受上下文压力门槛限制），dry-run 不调用模型；失败不写记录、不动内存；pending journal 检测与拒绝。
 - host/CLI：`RuntimeThreadHandle` / `RuntimeSurfaceThreadHandle::{list_rewind_checkpoints, rewind_checkpoint}`、`ThreadCommand` 两条空闲命令；`orca rewind` 支持 `--at/--mode(both|code|conversation|summarize-from|summarize-up-to)/--dry-run/--json/--force/--rollback OP_ID/--prune`（CLI summarize 也调用真实摘要器）。
 - TUI `/rewind`（别名 `/checkpoint`）的检查点列表、动作表单和文件恢复确认见 §10。PTY 测试覆盖列表打开、空状态与 `Esc` 关闭。

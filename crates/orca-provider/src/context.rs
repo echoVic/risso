@@ -426,6 +426,19 @@ impl ContextConfig {
         config
     }
 
+    /// The context settings for the model `selection` sends the main
+    /// conversation to (`deepseek-flash` for `auto`): that model's
+    /// `[models."<name>"]` values, then `runtime`'s, then the built-in
+    /// defaults.
+    pub fn for_selection(
+        selection: &orca_core::model::ModelSelection,
+        runtime: &ModelRuntimeConfig,
+        effort: ReasoningEffort,
+    ) -> Self {
+        let model = selection.routed_model();
+        Self::for_model_with_runtime(Some(model), &selection.runtime_for(model, runtime), effort)
+    }
+
     /// Reply tokens one request can reserve once its prompt measures
     /// `prompt_tokens`: the reply reservation, trimmed to the room the window
     /// has left. `None` when not even a minimal reply fits; the request has
@@ -2363,6 +2376,8 @@ pub fn render_summary_delta(collapsed: &[Message]) -> RenderedSummaryDelta {
                 content,
                 images,
                 pinned,
+                origin,
+                typed,
             } => {
                 let mut summary_content = content.clone();
                 if !images.is_empty() {
@@ -2379,6 +2394,8 @@ pub fn render_summary_delta(collapsed: &[Message]) -> RenderedSummaryDelta {
                     content: rendered,
                     images: Vec::new(),
                     pinned: *pinned,
+                    origin: *origin,
+                    typed: if compacted { None } else { typed.clone() },
                 }
             }
             Message::Assistant {
@@ -3771,6 +3788,59 @@ mod tests {
         assert_eq!(config.max_tokens, 128_000);
         assert_eq!(config.effective_limit(), 96_000);
         assert_eq!(config.soft_limit(), 64_000);
+    }
+
+    #[test]
+    fn context_config_follows_the_model_the_selection_routes_to() {
+        use orca_core::model::{ModelDefinition, ModelSelection};
+        let models = std::collections::BTreeMap::from([
+            (
+                "small-model".to_string(),
+                ModelDefinition {
+                    context_window: Some(128_000),
+                    max_output_tokens: Some(20_000),
+                    ..ModelDefinition::default()
+                },
+            ),
+            (
+                orca_core::model::FLASH_MODEL.to_string(),
+                ModelDefinition {
+                    context_window: Some(500_000),
+                    ..ModelDefinition::default()
+                },
+            ),
+        ]);
+        let small = ModelSelection::parse_with_models(Some("small-model".to_string()), models)
+            .expect("selection");
+        let global = ModelRuntimeConfig {
+            context_window: Some(200_000),
+            ..ModelRuntimeConfig::default()
+        };
+        let config = |selection: &ModelSelection, runtime: &ModelRuntimeConfig| {
+            ContextConfig::for_selection(selection, runtime, ReasoningEffort::Max)
+        };
+
+        let on_small = config(&small, &global);
+        assert_eq!(on_small.max_tokens, 128_000);
+        assert_eq!(on_small.reserved_for_response, 20_000);
+        // 0.9 x 128_000 - 20_000.
+        assert_eq!(on_small.effective_limit(), 95_200);
+
+        // Switching models moves the window: a model without its own value
+        // takes the global one, then the built-in default.
+        let other = small
+            .with_value(Some("vendor/other".to_string()))
+            .expect("other model");
+        assert_eq!(config(&other, &global).max_tokens, 200_000);
+        assert_eq!(
+            config(&other, &ModelRuntimeConfig::default()).max_tokens,
+            1_000_000
+        );
+        // `auto` runs on deepseek-flash, so it takes flash's window.
+        for auto in [None, Some(orca_core::model::AUTO_MODEL.to_string())] {
+            let auto = small.with_value(auto).expect("auto");
+            assert_eq!(config(&auto, &global).max_tokens, 500_000);
+        }
     }
 
     #[test]

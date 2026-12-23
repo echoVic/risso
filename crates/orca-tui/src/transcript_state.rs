@@ -63,6 +63,35 @@ impl ChatMessage {
     pub(crate) fn is_alarm_wake_note(&self) -> bool {
         matches!(self, Self::System { text, .. } if text == crate::state_reducer::ALARM_WAKE_NOTE)
     }
+
+    /// Whether the row is the note a conversation read back shows in place
+    /// of the prompt of a turn Risso started on its own: when background
+    /// agents finished, an alarm was due, or a background workflow finished.
+    #[cfg(test)]
+    pub(crate) fn is_risso_turn_note(&self) -> bool {
+        matches!(self, Self::System { text, .. }
+            if text == crate::state_reducer::CHILD_RESULTS_WAKE_NOTE
+                || text == crate::state_reducer::ALARM_WAKE_NOTE
+                || crate::state_reducer::is_workflow_result_note(text))
+    }
+}
+
+/// Rows read back from a conversation as the view shows them. An alarm's
+/// note next to the alarm it announces is left out, as the live view leaves
+/// it out.
+pub(crate) fn shown_history(rows: impl IntoIterator<Item = ChatMessage>) -> Vec<ChatMessage> {
+    let mut source = rows.into_iter().peekable();
+    let mut shown = Vec::new();
+    let mut previous_was_alarm = false;
+    while let Some(row) = source.next() {
+        let left_out = row.is_alarm_wake_note()
+            && (previous_was_alarm || source.peek().is_some_and(ChatMessage::is_alarm_delivery));
+        previous_was_alarm = row.is_alarm_delivery();
+        if !left_out {
+            shown.push(row);
+        }
+    }
+    shown
 }
 
 #[derive(Default)]

@@ -10,6 +10,7 @@ use orca_core::config::{
 };
 use orca_core::conversation::{
     ImageInput, Message, NestedInstructionSource, NestedInstructionVersion, RawToolCall,
+    TypedParts, UserOrigin,
 };
 use orca_core::cost_types::UsageTotals;
 use orca_core::event_schema::EventEnvelope;
@@ -495,8 +496,9 @@ pub struct RewindFilesSummary {
 }
 
 /// One `session.rewind` record: the durable conversation cut applied when a
-/// transcript is folded. The kept counts are authoritative; `at_message_id`
-/// is used by the UI and for consistency checks.
+/// transcript is folded. The user message `at_message_id` names places the
+/// cut; a record that names none cuts by its counts, which count the folded
+/// conversation. See `thread_store::rewind_fold`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SessionRewindRecord {
     #[serde(default = "default_rewind_schema_version")]
@@ -518,15 +520,21 @@ pub struct SessionRewindRecord {
     pub recorded_at: DateTime<Utc>,
 }
 
-/// Retention watermark written by the rewind store: snapshots with
-/// `ordinal <= evicted_through_ordinal` are no longer restorable (they stay in
-/// the log as audit evidence). Audit-only for the transcript fold.
+/// Retention watermark written by the rewind store: the first
+/// `evicted_snapshots` snapshots, in the order they were written, are no
+/// longer restorable (they stay in the log as audit evidence). A record of
+/// an earlier version has no `evicted_snapshots`: it evicted the snapshots
+/// written before it with `ordinal <= evicted_through_ordinal`. The latest
+/// record wins. Audit-only for the transcript fold.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SnapshotRetentionRecord {
     #[serde(default = "default_rewind_schema_version")]
     pub schema_version: u32,
     pub session_id: String,
+    /// What versions before `evicted_snapshots` read.
     pub evicted_through_ordinal: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evicted_snapshots: Option<u32>,
     pub recorded_at: DateTime<Utc>,
 }
 
@@ -599,6 +607,12 @@ pub(crate) enum StoredMessage {
         images: Vec<ImageInput>,
         #[serde(default)]
         pinned: bool,
+        #[serde(default, skip_serializing_if = "UserOrigin::is_unrecorded")]
+        origin: UserOrigin,
+        /// What of `content` a person typed, when not all of it; a file
+        /// written before Risso recorded it has none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        typed: Option<TypedParts>,
     },
     Assistant {
         content: Option<String>,
@@ -786,6 +800,26 @@ where
     Ok(serde_json::from_value(raw).ok())
 }
 
+/// A record of the typed parts this build cannot read loads as none: the
+/// message comes back whole.
+fn deserialize_typed_parts<'de, D>(deserializer: D) -> Result<Option<TypedParts>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).ok())
+}
+
+/// An origin this build does not know, written by a newer one, reads as
+/// not recorded, so the message still loads.
+fn deserialize_user_origin<'de, D>(deserializer: D) -> Result<UserOrigin, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case", tag = "role")]
 enum StoredMessageWire {
@@ -806,6 +840,10 @@ enum StoredMessageWire {
         images: Vec<ImageInput>,
         #[serde(default)]
         pinned: bool,
+        #[serde(default, deserialize_with = "deserialize_user_origin")]
+        origin: UserOrigin,
+        #[serde(default, deserialize_with = "deserialize_typed_parts")]
+        typed: Option<TypedParts>,
     },
     Assistant {
         content: Option<String>,
@@ -851,10 +889,14 @@ impl<'de> Deserialize<'de> for StoredMessage {
                 content,
                 images,
                 pinned,
+                origin,
+                typed,
             } => Ok(Self::User {
                 content,
                 images,
                 pinned,
+                origin,
+                typed,
             }),
             StoredMessageWire::Assistant {
                 content,
@@ -908,10 +950,14 @@ impl From<&Message> for StoredMessage {
                 content,
                 images,
                 pinned,
+                origin,
+                typed,
             } => Self::User {
                 content: content.clone(),
                 images: images.clone(),
                 pinned: *pinned,
+                origin: *origin,
+                typed: typed.clone(),
             },
             Message::Assistant {
                 content,
@@ -967,10 +1013,14 @@ impl From<StoredMessage> for Message {
                 content,
                 images,
                 pinned,
+                origin,
+                typed,
             } => Self::User {
                 content,
                 images,
                 pinned,
+                origin,
+                typed,
             },
             StoredMessage::Assistant {
                 content,
@@ -1289,5 +1339,59 @@ mod tests {
             serde_json::to_value(&metadata).unwrap()["agent_scope"]["root_thread_id"],
             "root-thread"
         );
+    }
+
+    #[test]
+    fn a_user_message_keeps_who_wrote_it_and_older_or_newer_files_still_load() {
+        use super::{Message, StoredMessage, UserOrigin};
+        let origin_of = |value: serde_json::Value| match Message::from(
+            serde_json::from_value::<StoredMessage>(value).unwrap(),
+        ) {
+            Message::User {
+                content, origin, ..
+            } => (content, origin),
+            other => panic!("a user message: {other:?}"),
+        };
+        for origin in [UserOrigin::Prompt, UserOrigin::Steer, UserOrigin::Risso] {
+            let message = Message::user("hello".into()).with_user_origin(origin);
+            let saved = serde_json::to_value(StoredMessage::from(&message)).unwrap();
+            assert_eq!(origin_of(saved), ("hello".into(), origin));
+        }
+        // Not recorded: saved as before, and a file without it loads.
+        let saved = serde_json::to_value(StoredMessage::from(&Message::user("hi".into()))).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({"role": "user", "content": "hi", "pinned": false})
+        );
+        assert_eq!(origin_of(saved), ("hi".into(), UserOrigin::Unrecorded));
+        // An origin a newer build wrote reads as not recorded.
+        let newer = serde_json::json!({"role": "user", "content": "hi", "origin": "someday"});
+        assert_eq!(origin_of(newer), ("hi".into(), UserOrigin::Unrecorded));
+    }
+
+    #[test]
+    fn a_user_message_keeps_what_was_typed_of_it_and_older_files_still_load() {
+        use super::{Message, StoredMessage, TypedParts};
+        let typed_of = |value: serde_json::Value| match Message::from(
+            serde_json::from_value::<StoredMessage>(value).unwrap(),
+        ) {
+            Message::User { typed, .. } => typed,
+            other => panic!("a user message: {other:?}"),
+        };
+        let typed = TypedParts::one(0..5);
+        let message = Message::user("hello\n\n<file>".into()).with_typed_parts(Some(typed.clone()));
+        let saved = serde_json::to_value(StoredMessage::from(&message)).unwrap();
+        assert_eq!(saved["typed"], serde_json::json!([[0, 5]]));
+        assert_eq!(typed_of(saved), Some(typed));
+        // Typed whole: saved as before, and a file without it loads.
+        let saved = serde_json::to_value(StoredMessage::from(&Message::user("hi".into()))).unwrap();
+        assert_eq!(
+            saved,
+            serde_json::json!({"role": "user", "content": "hi", "pinned": false})
+        );
+        assert_eq!(typed_of(saved), None);
+        // A record this build cannot read loads as none.
+        let newer = serde_json::json!({"role": "user", "content": "hi", "typed": {"from": 0}});
+        assert_eq!(typed_of(newer), None);
     }
 }

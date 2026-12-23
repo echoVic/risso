@@ -1,6 +1,6 @@
 use std::io;
 
-use orca_core::conversation::{Conversation, Message};
+use orca_core::conversation::{Conversation, Message, UserOrigin};
 
 use crate::lifecycle::RuntimeTurnContext;
 use crate::thread_store::SessionWriter;
@@ -25,10 +25,11 @@ impl RuntimeSteerStep {
 
         let mut injected = 0;
         while steer_handle.consume_next(|text| {
-            let message = Message::user(text.to_owned());
+            let message = Message::user(text.to_owned()).with_user_origin(UserOrigin::Steer);
             if let Some(writer) = input.history_writer.as_deref_mut() {
                 writer.append_message(&message)?;
             }
+            note_steered_resources(input.conversation, text);
             input.conversation.messages.push(message);
             input.conversation.note_provider_turn_steer();
             Ok(())
@@ -37,6 +38,13 @@ impl RuntimeSteerStep {
         }
         Ok(injected)
     }
+}
+
+/// Counts an MCP resource marked in a message a person gave while a turn ran
+/// as read by that turn, as a reload counts it: a queued prompt, stored with
+/// its mentions expanded, can be sent as such a message.
+pub(crate) fn note_steered_resources(conversation: &mut Conversation, text: &str) {
+    conversation.note_external_reads(&crate::mentions::mentioned_resource_reads(text));
 }
 
 #[cfg(test)]

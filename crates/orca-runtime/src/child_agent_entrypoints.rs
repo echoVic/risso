@@ -99,6 +99,9 @@ where
             request.allowed_tools = Some(allowed);
             request.tool_policy_label = Some(format!("custom agent '{name}'"));
             request.model = definition.model.clone();
+            // A frozen effort is part of the agent; an agent frozen without
+            // one takes the call's, as a built-in child does.
+            request.reasoning_effort = definition.reasoning_effort.or(request.reasoning_effort);
         }
         builtin => {
             // A built-in role carries an explicit ceiling from the role catalog,
@@ -132,7 +135,7 @@ where
     if !child_config.agent_memory
         && let Some(allowed) = request.allowed_tools.as_mut()
     {
-        allowed.retain(|tool| tool != "memory_read");
+        allowed.retain(|tool| tool != "memory_read" && tool != "history_search");
     }
     if request.headless_root && !matches!(request.subagent_type, SubagentType::Custom(_)) {
         request
@@ -143,6 +146,9 @@ where
     child_config.model = child_config
         .model
         .with_subagent_override(request.model.clone());
+    if let Some(effort) = request.reasoning_effort {
+        child_config.reasoning_effort = effort;
+    }
     if let Some(prefix) = &request.fork_prefix {
         if let Err(error) = crate::subagent::validate_fork_prefix(&child_config, prefix) {
             return (
@@ -280,6 +286,7 @@ mod tests {
                         let tools = setup.provider_config.tools_override.unwrap();
                         let offers = |name: &str| tools.iter().any(|tool| tool.name == name);
                         assert_eq!(offers("memory_read"), expect_read, "{case}");
+                        assert_eq!(offers("history_search"), expect_read, "{case}");
                         assert!(!offers("memory_write"), "{case}");
                         assert_eq!(
                             offers("workflow_list_tasks"),
@@ -293,6 +300,16 @@ mod tests {
                                 .unwrap()
                                 .iter()
                                 .any(|tool| tool == "memory_read"),
+                            expect_read,
+                            "{case}"
+                        );
+                        assert_eq!(
+                            request
+                                .allowed_tools
+                                .as_ref()
+                                .unwrap()
+                                .iter()
+                                .any(|tool| tool == "history_search"),
                             expect_read,
                             "{case}"
                         );

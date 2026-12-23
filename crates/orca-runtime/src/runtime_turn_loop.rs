@@ -11,7 +11,7 @@ use orca_provider::{ProviderConfig, context};
 
 use crate::agent_child::ChildAgentExecutor;
 use crate::agent_continuation::{conversation_has_open_tool_calls, try_last_settled_tool_boundary};
-use crate::alarms::{AlarmStore, alarm_notice};
+use crate::alarms::{AlarmStore, alarm_notice_from, alarm_source};
 use crate::child_agent_types::ChildAgentCheckpointObservation;
 use crate::lifecycle::{
     AgentLoopOutcome, RuntimeTaskActor, RuntimeTurnContext, RuntimeTurnDeps, RuntimeTurnLoopState,
@@ -24,7 +24,8 @@ use crate::runtime_turn_iteration::{
 };
 use crate::schedules::ScheduleStore;
 use crate::schedules::delivery::{
-    DeliveryFeed, DeliveryKind, PresentedDelivery, alarm_label, append_presented_delivery,
+    DeliveryFeed, DeliveryKind, NoticeReader, PresentedDelivery, alarm_label,
+    append_presented_delivery,
 };
 use crate::terminal_service::TerminalService;
 use crate::tool_invocation::AgentToolPolicyContext;
@@ -311,6 +312,7 @@ impl RuntimeTurnLoopStep {
             .thread_store()
             .get::<Arc<crate::schedules::run::ScheduledRunContext>>();
 
+        let mut recorded_read = None;
         loop {
             if scheduled_run
                 .as_ref()
@@ -320,6 +322,7 @@ impl RuntimeTurnLoopStep {
             }
             park_pending_task_wait(&mut input)?;
             deliver_loop_notices(&mut input, true)?;
+            record_external_read_so_far(&input, &mut recorded_read);
             if let Some(task_id) = input.request.turn_context.task_id.as_deref() {
                 let registry = input.loop_state.runtime.task_registry;
                 let messages = registry.pending_child_messages(task_id);
@@ -555,6 +558,9 @@ fn deliver_loop_notices<W: io::Write>(
     let surface = root_boundary
         .then(|| store.get::<crate::surface::SurfaceHub>())
         .flatten();
+    let workflow_results = root_boundary
+        .then(|| store.get::<crate::workflow_notice::WorkflowResultNotices>())
+        .flatten();
     let service = include_shell.then(|| terminal_service(input)).flatten();
     let usage = input.operation.controller.usage();
     let (conversation, writer, observer) = input
@@ -565,12 +571,14 @@ fn deliver_loop_notices<W: io::Write>(
         writer,
         registry,
         parent,
+        NoticeReader::ThisTurn,
         BoundaryNoticeSources {
             alarms: alarms.as_deref().map(Arc::as_ref),
             schedules: schedules.as_deref().map(Arc::as_ref),
             feed: feed.as_deref().map(Arc::as_ref),
             terminal: service.as_deref(),
             surface: surface.as_deref(),
+            workflow_results: workflow_results.as_deref(),
         },
         |conversation| checkpoint_child(conversation, observer, usage),
     )
@@ -583,6 +591,42 @@ pub(crate) struct BoundaryNoticeSources<'a> {
     pub feed: Option<&'a DeliveryFeed>,
     pub terminal: Option<&'a TerminalService>,
     pub surface: Option<&'a crate::surface::SurfaceHub>,
+    pub workflow_results: Option<&'a crate::workflow_notice::WorkflowResultNotices>,
+}
+
+/// Records on the turn's task what it has read from outside so far, as each
+/// step's results arrive, so what others see of it while it runs (its
+/// activity through `task_read_output`, say) is marked. The loop's end
+/// records it again.
+fn record_external_read_so_far<W: io::Write>(
+    input: &RuntimeTurnLoopInput<'_, '_, W>,
+    recorded: &mut Option<String>,
+) {
+    let Some(task_id) = input.request.turn_context.task_id.as_deref() else {
+        return;
+    };
+    let Some(read) = input
+        .prepared_conversation
+        .checkpoint_parts()
+        .0
+        .external_read_to_pass_on()
+    else {
+        return;
+    };
+    if recorded.as_deref() == Some(read.label()) {
+        return;
+    }
+    match input
+        .loop_state
+        .runtime
+        .task_registry
+        .record_external_read(task_id, read.label())
+    {
+        Ok(()) => *recorded = Some(read.label().to_owned()),
+        Err(error) => {
+            tracing::warn!(%task_id, %error, "could not record the turn's external read");
+        }
+    }
 }
 
 /// Append and acknowledge notices at a settled tool boundary, child results first.
@@ -591,12 +635,14 @@ pub(crate) fn deliver_boundary_notices(
     mut writer: Option<&mut crate::thread_store::SessionWriter>,
     registry: &crate::tasks::TaskRegistry,
     parent: Option<&str>,
+    reader: NoticeReader,
     BoundaryNoticeSources {
         alarms,
         schedules,
         feed,
         terminal,
         surface,
+        workflow_results,
     }: BoundaryNoticeSources<'_>,
     mut checkpoint: impl FnMut(&Conversation) -> io::Result<()>,
 ) -> io::Result<bool> {
@@ -623,6 +669,9 @@ pub(crate) fn deliver_boundary_notices(
     let delivered_children = children.len() != 0;
     while let Some(child) = children.next() {
         let ack = crate::tasks::DeliveryAck::from(&child);
+        if let Some(source) = &child.external_source {
+            reader.note(conversation, source);
+        }
         if let Err(error) = append(
             child.model_notification(),
             conversation,
@@ -639,10 +688,37 @@ pub(crate) fn deliver_boundary_notices(
         }
         registry.ack_subagent_result(&ack);
     }
+    // A background workflow's result, like a child's: marked when its agents
+    // read outside content, and read by the turn it reaches.
+    if let Some(store) = workflow_results {
+        let mut notices = store.take().into_iter();
+        while let Some(notice) = notices.next() {
+            let source = notice.source(registry);
+            if let Some(source) = &source {
+                reader.note(conversation, source);
+            }
+            if let Err(error) = append(
+                notice.model_notice(source.as_ref()),
+                conversation,
+                writer.as_deref_mut(),
+            )
+            .and_then(|()| checkpoint(conversation))
+            {
+                store.restore(std::iter::once(notice).chain(notices).collect());
+                return Err(error);
+            }
+        }
+    }
     if let Some(store) = alarms {
         for alarm in store.deliverable() {
             let at_ms = store.now_ms();
-            let content = alarm_notice(&alarm, at_ms, &chrono::Local);
+            let source = store
+                .external_read(&alarm.id)
+                .map(|read| alarm_source(&read));
+            if let Some(source) = &source {
+                reader.note(conversation, source);
+            }
+            let content = alarm_notice_from(&alarm, source.as_ref(), at_ms, &chrono::Local);
             let delivery = PresentedDelivery {
                 id: format!("alarm-{}-{}", alarm.id, alarm.set_at_ms),
                 kind: DeliveryKind::Alarm,
@@ -671,6 +747,7 @@ pub(crate) fn deliver_boundary_notices(
             writer.as_deref_mut(),
             surface_seq,
             &mut checkpoint,
+            reader,
         )
     {
         tracing::warn!(%error, "recurring task delivery could not be saved");
@@ -1089,6 +1166,7 @@ mod tests {
             Some(&mut writer),
             &registry,
             None,
+            NoticeReader::ThisTurn,
             BoundaryNoticeSources {
                 alarms: Some(&store),
                 ..Default::default()
@@ -1440,6 +1518,7 @@ mod tests {
                 orca_core::thread_identity::TurnId::new(),
             ),
             preapproved_tool_call_id: Some("tool-1".to_string()),
+            preapproved_kind: None,
         };
         let mut input = RuntimeTurnLoopInput {
             actor: &mut actor,

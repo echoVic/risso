@@ -11,6 +11,8 @@ mod approval_dialog_actions;
 mod approval_mode_actions;
 mod attachment_routing;
 mod background_approval_actions;
+#[cfg(all(test, unix))]
+mod background_reply_tests;
 mod background_tasks;
 #[allow(
     dead_code,
@@ -96,7 +98,14 @@ mod renderer_loop;
 mod renderer_runtime;
 mod renderer_runtime_inbox;
 mod rewind_actions;
+#[cfg(test)]
+mod rewind_background_tests;
 mod rewind_panel;
+#[cfg(test)]
+mod rewind_queue_tests;
+#[cfg(test)]
+mod rewound_rows_tests;
+mod rewound_view;
 mod running_actions;
 mod runtime_event_actions;
 mod script_prompt;
@@ -139,6 +148,7 @@ mod transcript_view;
 mod tui_run_lifecycle;
 pub mod types;
 pub mod ui;
+mod untyped_memory;
 mod user_input_dialog;
 mod viewport_state;
 pub mod vim;
@@ -147,6 +157,8 @@ mod welcome_art;
 mod workflow_notifications;
 mod workflow_panel;
 mod workflow_panel_actions;
+#[cfg(test)]
+mod workflow_result_notice_tests;
 mod workspace_config;
 mod workspace_status;
 mod worktrees;
@@ -168,6 +180,20 @@ pub(crate) mod test_support {
         ThemeName, ToolConfig, WorkflowConfig,
     };
     use orca_core::model::ModelSelection;
+
+    /// A finished background workflow's result, as the terminal UI hands it on.
+    pub(crate) fn workflow_result(
+        summary: &str,
+    ) -> orca_runtime::workflow_notice::WorkflowResultNotice {
+        orca_runtime::workflow_notice::WorkflowResultNotice {
+            task_id: "workflow-task".to_string(),
+            tool_use_id: "workflow-call".to_string(),
+            run_id: "workflow-run".to_string(),
+            name: "workflow".to_string(),
+            status: "completed".to_string(),
+            summary: summary.to_string(),
+        }
+    }
 
     pub(crate) fn delivery(
         id: &str,
@@ -412,6 +438,10 @@ pub(crate) mod test_support {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let risso_home = orca_core::home::TestRissoHomeGuard::clear();
+        // A test without this lock names the process's temporary home the
+        // first time it asks for one. Do that now, not while a test that
+        // holds the lock has named its own.
+        let _ = orca_core::home::orca_home();
         ProcessEnvGuard {
             _risso_home: risso_home,
             _lock: lock,

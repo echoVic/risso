@@ -84,6 +84,51 @@ done
     }
 }
 
+/// A stdio MCP server named `name`, run by `/bin/sh` from a script in
+/// `dir`, that offers the tools `<dir>/tools.json` lists when it is asked,
+/// which starts as `tools`, and answers every call with "done". It adds its
+/// process id to `<dir>/pids` as it starts, and while `<dir>/hold` exists it
+/// answers nothing yet, as a server still starting.
+#[cfg(unix)]
+pub(crate) fn tools_mcp_server(name: &str, dir: &Path, tools: &str) -> McpServerConfig {
+    std::fs::write(dir.join("tools.json"), tools).expect("write the MCP tools");
+    let script = dir.join("tools-server.sh");
+    std::fs::write(
+        &script,
+        r#"state_dir="$1"
+printf '%s\n' "$$" >> "$state_dir/pids"
+while [ -f "$state_dir/hold" ]; do sleep 0.05; done
+while IFS= read -r line; do
+  id=${line#*'"id":'}
+  id=${id%%,*}
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"tools","version":"1"}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":%s}}\n' "$id" "$(cat "$state_dir/tools.json")"
+      ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"done"}]}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+    )
+    .expect("write the MCP fixture");
+    McpServerConfig {
+        name: name.to_string(),
+        command: Some("/bin/sh".to_string()),
+        args: vec![
+            script.to_string_lossy().into_owned(),
+            dir.to_string_lossy().into_owned(),
+        ],
+        startup_timeout_ms: Some(15_000),
+        tool_timeout_ms: Some(15_000),
+        ..McpServerConfig::default()
+    }
+}
+
 /// A stdio MCP server named `name` that reads `initialize` and exits
 /// without answering it.
 #[cfg(unix)]
@@ -186,6 +231,166 @@ pub(crate) fn config(home: &Path, servers: Vec<McpServerConfig>) -> RunConfig {
     config
 }
 
+/// A model on this machine, as `orca` reaches a provider's: it holds each
+/// request until the test answers it, as a slow model does, and every
+/// answer says how many tokens the model read, as a provider's does.
+pub(crate) struct HeldModel {
+    requests: std::sync::mpsc::Receiver<HeldRequest>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl HeldModel {
+    /// Points `config` at a new model on this machine.
+    pub(crate) fn serve(config: &mut RunConfig) -> Self {
+        use std::sync::atomic::Ordering;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        config.provider = orca_core::config::ProviderKind::DeepSeek;
+        config.api_key = Some("test-only".into());
+        config.base_url = Some(format!("http://{}", listener.local_addr().unwrap()));
+        let (sender, requests) = std::sync::mpsc::channel();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stopped = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !stopped.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((socket, _)) => {
+                        socket.set_nonblocking(false).unwrap();
+                        socket.set_read_timeout(Some(WAIT)).unwrap();
+                        let body = read_http_body(&socket);
+                        if sender.send(HeldRequest { body, socket }).is_err() {
+                            break;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept a model request: {error}"),
+                }
+            }
+        });
+        Self { requests, stop }
+    }
+
+    /// The next request `orca` sends the model, held until it is answered.
+    pub(crate) fn next(&self) -> HeldRequest {
+        self.requests.recv_timeout(WAIT).expect("a model request")
+    }
+}
+
+impl Drop for HeldModel {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// One request to a [`HeldModel`], held until the test answers it.
+pub(crate) struct HeldRequest {
+    pub(crate) body: serde_json::Value,
+    socket: std::net::TcpStream,
+}
+
+impl HeldRequest {
+    /// Answers with `text`, having read `prompt_tokens` tokens.
+    pub(crate) fn say(self, text: &str, prompt_tokens: u64) {
+        self.answer(serde_json::json!({"content": text}), "stop", prompt_tokens);
+    }
+
+    /// Answers with a call of tool `name` with `arguments`, having read
+    /// `prompt_tokens` tokens.
+    pub(crate) fn call(self, name: &str, arguments: serde_json::Value, prompt_tokens: u64) {
+        self.calls(&[(name, arguments)], prompt_tokens);
+    }
+
+    /// Answers with the calls `calls`, as (tool, arguments), in one reply,
+    /// with the ids `call-1`, `call-2` and so on, having read
+    /// `prompt_tokens` tokens.
+    pub(crate) fn calls(self, calls: &[(&str, serde_json::Value)], prompt_tokens: u64) {
+        let calls = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (name, arguments))| {
+                serde_json::json!({
+                    "index": index, "id": format!("call-{}", index + 1), "type": "function",
+                    "function": {"name": name, "arguments": arguments.to_string()}
+                })
+            })
+            .collect::<Vec<_>>();
+        self.answer(
+            serde_json::json!({"tool_calls": calls}),
+            "tool_calls",
+            prompt_tokens,
+        );
+    }
+
+    /// Answers with a call of tool `name` with `arguments`, of the id `id`,
+    /// having read `prompt_tokens` tokens.
+    pub(crate) fn call_with_id(
+        self,
+        id: &str,
+        name: &str,
+        arguments: serde_json::Value,
+        prompt_tokens: u64,
+    ) {
+        let call = serde_json::json!({
+            "index": 0, "id": id, "type": "function",
+            "function": {"name": name, "arguments": arguments.to_string()}
+        });
+        self.answer(
+            serde_json::json!({"tool_calls": [call]}),
+            "tool_calls",
+            prompt_tokens,
+        );
+    }
+
+    fn answer(mut self, delta: serde_json::Value, finish: &str, prompt_tokens: u64) {
+        use std::io::Write;
+
+        let chunk = serde_json::json!({
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+            "usage": {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": 7,
+                "total_tokens": prompt_tokens + 7,
+            },
+        });
+        let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        // The test may answer after `orca` gave up on the request.
+        let _ = write!(
+            self.socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+    }
+}
+
+fn read_http_body(socket: &std::net::TcpStream) -> serde_json::Value {
+    use std::io::{BufRead, Read};
+
+    let mut reader = std::io::BufReader::new(socket);
+    let mut length = 0;
+    loop {
+        let mut line = String::new();
+        assert_ne!(
+            reader.read_line(&mut line).unwrap(),
+            0,
+            "request ended early"
+        );
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':')
+            && key.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    serde_json::from_slice(&body).unwrap()
+}
+
 /// `orca` with `config`, before its first message: the controller
 /// and its runtime as `orca` runs them, and the renderer's state,
 /// shown each event as `orca` shows it.
@@ -260,6 +465,11 @@ impl Tui {
         }
     }
 
+    /// The config `orca` started with.
+    pub(crate) fn run_config(&self) -> &RunConfig {
+        &self.config
+    }
+
     pub(crate) fn control(&self) -> TuiSurfaceTaskControl {
         self.runtime
             .as_ref()
@@ -328,7 +538,8 @@ impl Tui {
     }
 
     /// Shows the renderer `event` as `orca` does: the word that the turn a
-    /// held message waits for is active, or will not be, ends the hold.
+    /// held message waits for is active, or will not be, ends the hold; and
+    /// after each event, parked calls the session's policy runs continue.
     fn show(&mut self, event: TuiEvent) {
         let action_tx = self.state.event_tx.clone();
         match event {
@@ -348,6 +559,11 @@ impl Tui {
             }
             event => self.state.update(event),
         }
+        crate::background_approval_actions::continue_allowed_background_approvals(
+            &mut self.state,
+            &self.config,
+            &action_tx,
+        );
     }
 
     /// Runs the slash command `command`, as the composer does.

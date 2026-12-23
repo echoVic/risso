@@ -104,6 +104,7 @@ pub enum ToolName {
     Alarm,
     MemoryRead,
     MemoryWrite,
+    HistorySearch,
     Schedule,
     ScheduleNotesWrite,
     ScheduleNothingToReport,
@@ -166,6 +167,7 @@ impl ToolName {
             "computer" => Self::Computer,
             "memory_read" => Self::MemoryRead,
             "memory_write" => Self::MemoryWrite,
+            "history_search" => Self::HistorySearch,
             "task_read_output" => Self::TaskReadOutput,
             "subagent_message" => Self::SubagentMessage,
             "task_send_input" => Self::TaskSendInput,
@@ -236,6 +238,7 @@ impl ToolName {
             Self::Computer => "computer",
             Self::MemoryRead => "memory_read",
             Self::MemoryWrite => "memory_write",
+            Self::HistorySearch => "history_search",
             Self::Alarm => "alarm",
             Self::Schedule => "schedule",
             Self::ScheduleNotesWrite => "schedule_notes_write",
@@ -297,6 +300,7 @@ impl ToolName {
             Self::Computer => "computer",
             Self::MemoryRead => "memory_read",
             Self::MemoryWrite => "memory_write",
+            Self::HistorySearch => "history_search",
             Self::Alarm => "alarm",
             Self::Schedule => "schedule",
             Self::ScheduleNotesWrite => "schedule_notes_write",
@@ -364,6 +368,7 @@ impl ToolName {
             "computer" => Self::Computer,
             "memory_read" => Self::MemoryRead,
             "memory_write" => Self::MemoryWrite,
+            "history_search" => Self::HistorySearch,
             "task_read_output" => Self::TaskReadOutput,
             "subagent_message" => Self::SubagentMessage,
             "task_send_input" => Self::TaskSendInput,
@@ -431,6 +436,7 @@ impl ToolName {
                 | Self::ReadSkill
                 | Self::MemoryRead
                 | Self::MemoryWrite
+                | Self::HistorySearch
                 | Self::Alarm
                 | Self::Schedule
                 | Self::ScheduleNotesWrite
@@ -1006,6 +1012,16 @@ pub struct ToolResult {
     /// Shell notices this result makes redundant after it joins the conversation.
     #[serde(skip)]
     pub observed_shell_completions: Vec<String>,
+    /// Where the result's text came from, when it came from outside the
+    /// workspace. The text the model reads is marked as such; what people and
+    /// clients see is not.
+    #[serde(skip)]
+    pub external: Option<crate::external_content::ExternalSource>,
+    /// The bytes of the output, or of the error, that came from outside
+    /// when Risso wrote the rest (a warning before them, a note after them).
+    /// Without it, all of the text is marked.
+    #[serde(skip)]
+    pub external_span: Option<std::ops::Range<usize>>,
 }
 
 impl Deref for ToolResult {
@@ -1087,6 +1103,8 @@ impl ToolResult {
             streamed_output: None,
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
+            external: None,
+            external_span: None,
         }
     }
 
@@ -1111,6 +1129,8 @@ impl ToolResult {
             streamed_output: None,
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
+            external: None,
+            external_span: None,
         }
     }
 
@@ -1150,6 +1170,8 @@ impl ToolResult {
             streamed_output: None,
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
+            external: None,
+            external_span: None,
         }
     }
 
@@ -1207,6 +1229,8 @@ impl ToolResult {
             streamed_output: None,
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
+            external: None,
+            external_span: None,
         }
     }
 
@@ -1231,6 +1255,8 @@ impl ToolResult {
             streamed_output: None,
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
+            external: None,
+            external_span: None,
         }
     }
 
@@ -1255,6 +1281,8 @@ impl ToolResult {
             streamed_output: None,
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
+            external: None,
+            external_span: None,
         }
     }
 
@@ -1292,6 +1320,8 @@ impl ToolResult {
             streamed_output: None,
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
+            external: None,
+            external_span: None,
         }
     }
 
@@ -1340,6 +1370,8 @@ impl ToolResult {
             streamed_output: None,
             service_usage: ToolServiceUsage::default(),
             observed_shell_completions: Vec::new(),
+            external: None,
+            external_span: None,
         }
     }
 
@@ -1355,6 +1387,23 @@ impl ToolResult {
 
     pub fn with_service_usage(mut self, usage: ToolServiceUsage) -> Self {
         self.service_usage = usage;
+        self
+    }
+
+    pub fn with_external(mut self, source: crate::external_content::ExternalSource) -> Self {
+        self.external = Some(source);
+        self
+    }
+
+    /// Only `span` of the output, or of the error, came from `source`;
+    /// Risso wrote the text around it, which stays outside the mark.
+    pub fn with_external_span(
+        mut self,
+        source: crate::external_content::ExternalSource,
+        span: std::ops::Range<usize>,
+    ) -> Self {
+        self.external = Some(source);
+        self.external_span = Some(span);
         self
     }
 
@@ -1577,6 +1626,19 @@ mod tests {
             serde_json::from_str::<ToolName>("\"read_file\"").unwrap(),
             name
         );
+    }
+
+    #[test]
+    fn history_search_is_a_read_only_builtin_name() {
+        for name in [
+            ToolName::plain("history_search"),
+            ToolName::from_str("history_search").expect("known tool"),
+        ] {
+            assert_eq!(name.as_str(), "history_search");
+            assert_eq!(name.local_name(), "history_search");
+            assert!(!matches!(name, ToolName::Mcp(_) | ToolName::External(_)));
+            assert!(name.is_read_only());
+        }
     }
 
     #[test]

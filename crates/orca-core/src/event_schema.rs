@@ -1649,7 +1649,7 @@ mod tests {
                 unchanged: 5,
                 skipped: vec![RewindSkip {
                     path: "a.bin".to_string(),
-                    reason: "blob_missing".to_string(),
+                    reason: "blob_unreadable: No such file or directory (os error 2)".to_string(),
                 }],
             },
             stats: RewindStats {
@@ -1685,7 +1685,7 @@ mod tests {
                     "changed": 3,
                     "deleted": 1,
                     "unchanged": 5,
-                    "skipped": [{"path": "a.bin", "reason": "blob_missing"}]
+                    "skipped": [{"path": "a.bin", "reason": "blob_unreadable: No such file or directory (os error 2)"}]
                 },
                 "conversation": {"kind": "truncate", "kept_messages": 12},
                 "rewind_id": "rw_1",

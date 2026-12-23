@@ -12,7 +12,7 @@
                │ File plan                                                          │
                │ 3 to restore · 1 to delete · 5 unchanged                           │
                │ +41 −7                                                             │
-               │ Skip  assets/logo.bin (blob_missing)                               │
+               │ Skip  assets/logo.bin (blob_unreadable: gone)                      │
                │ Warnings                                                           │
                │ files changed since the snapshot (overwritten): docs/x.md          │
                │ Conversation: truncate · keeps 12 messages                         │

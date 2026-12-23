@@ -17,7 +17,9 @@ use crate::store::{BlobRef, PreImage, RewindStore};
 /// One turn's file snapshot, as projected from a `session.snapshot` record.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct SnapshotView {
-    /// Zero-based index of the turn's user message in the conversation.
+    /// Zero-based index of the turn's user message in the conversation when
+    /// the turn started. It starts again after Esc, a rewind or `/compact`,
+    /// so it does not order snapshots: their order of writing does.
     pub ordinal: u32,
     /// `ConversationItemId` (`item_...`) of the turn's user message.
     pub at_message_id: String,
@@ -82,9 +84,11 @@ pub fn line_diff_stats(old: &[u8], new: &[u8]) -> Option<LineDiffStats> {
 /// Planner knobs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PlanOptions {
-    /// Ordinal of the target user message; the plan restores files to the
-    /// state they had when that message was submitted.
-    pub target_ordinal: u32,
+    /// Index in the snapshots, which come in the order they were written,
+    /// of the target user message's snapshot. The plan restores files to
+    /// the state they had when that message was submitted, from that
+    /// snapshot and the ones written after it.
+    pub target_snapshot: usize,
 }
 
 /// A complete, side-effect-free restore plan.
@@ -145,22 +149,19 @@ pub struct PlanWarning {
     pub paths: Vec<String>,
 }
 
-/// Build the restore plan for `options.target_ordinal`.
+/// Build the restore plan for `options.target_snapshot`.
 ///
-/// Every path first touched at or after the target turn is reverted to its
-/// pre-image from that earliest touch; paths never touched are not planned.
-/// The disk is only read, never written.
+/// `snapshots` come in the order they were written. Every path touched by
+/// the target snapshot or one written after it is reverted to its
+/// pre-image from the earliest of them; other paths are not planned. The
+/// disk is only read, never written.
 pub fn build_plan(
     root: &Path,
     store: &RewindStore,
     snapshots: &[SnapshotView],
     options: PlanOptions,
 ) -> io::Result<RestorePlan> {
-    let mut ordered: Vec<&SnapshotView> = snapshots
-        .iter()
-        .filter(|snapshot| snapshot.ordinal >= options.target_ordinal)
-        .collect();
-    ordered.sort_by_key(|snapshot| snapshot.ordinal);
+    let ordered: Vec<&SnapshotView> = snapshots.iter().skip(options.target_snapshot).collect();
 
     // The first snapshot touching a path supplies the target state (its `pre`);
     // the last snapshot touching it supplies the expected current state.
@@ -397,14 +398,19 @@ mod tests {
             fs::write(path, bytes).expect("write workspace file");
         }
 
+        /// The plan for the first snapshot whose ordinal is `target`, or
+        /// after it: these tests write snapshots in the order of their
+        /// ordinals.
         fn plan(&self, snapshots: &[SnapshotView], target: u32) -> RestorePlan {
+            let target_snapshot = snapshots
+                .iter()
+                .position(|snapshot| snapshot.ordinal >= target)
+                .unwrap_or(snapshots.len());
             build_plan(
                 &self.root,
                 &self.store,
                 snapshots,
-                PlanOptions {
-                    target_ordinal: target,
-                },
+                PlanOptions { target_snapshot },
             )
             .expect("plan")
         }
@@ -644,6 +650,59 @@ mod tests {
         assert!(plan.writes.is_empty());
         assert!(plan.deletes.is_empty());
         assert_eq!(plan.unchanged, 0);
+    }
+
+    /// A snapshot's ordinal starts again after Esc or `/compact`: the plan
+    /// takes the target and the snapshots written after it, in that order,
+    /// whatever their ordinals.
+    #[test]
+    fn uses_the_target_and_the_snapshots_written_after_it() {
+        let fixture = fixture();
+        fixture.write("a.txt", b"version 4");
+        fixture.write("kept.txt", b"kept 1");
+        let pre = |text: &[u8]| PreImage::Blob(fixture.blob(text));
+        let snapshots = [
+            snapshot(
+                0,
+                [(
+                    "a.txt",
+                    pre(b"version 0"),
+                    Some(sha(&fixture, b"version 1")),
+                )],
+            ),
+            snapshot(
+                1,
+                [("kept.txt", pre(b"kept 0"), Some(sha(&fixture, b"kept 1")))],
+            ),
+            snapshot(
+                2,
+                [(
+                    "a.txt",
+                    pre(b"version 1"),
+                    Some(sha(&fixture, b"version 3")),
+                )],
+            ),
+            snapshot(
+                1,
+                [(
+                    "a.txt",
+                    pre(b"version 3"),
+                    Some(sha(&fixture, b"version 4")),
+                )],
+            ),
+        ];
+
+        let plan = build_plan(
+            &fixture.root,
+            &fixture.store,
+            &snapshots,
+            PlanOptions { target_snapshot: 3 },
+        )
+        .expect("plan");
+
+        assert_eq!(plan.writes.len(), 1, "{:?}", plan.writes);
+        assert_eq!(plan.writes[0].path, "a.txt");
+        assert_eq!(plan.writes[0].target.sha256, sha(&fixture, b"version 3"));
     }
 
     #[test]

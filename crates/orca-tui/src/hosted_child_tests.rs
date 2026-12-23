@@ -6101,3 +6101,149 @@ fn running_agent_can_use_the_slash_menu_and_stop_from_it() {
     drop(visit);
     held.parent.shutdown();
 }
+
+/// A prompt that attached an MCP resource shows the resource's text after a
+/// resume, from the surface or from the saved history, without the lines
+/// that mark it as read from outside; the saved session keeps them for the
+/// model.
+#[test]
+fn a_resumed_prompt_shows_an_attached_resource_without_its_marker_lines() {
+    use crate::transcript_state::ChatMessage;
+    use orca_core::conversation::Message;
+    use orca_core::external_content::{ExternalSource, mark};
+
+    let main = ChildThread::start();
+    let source = ExternalSource::new(
+        "read_mcp_resource",
+        Some("memo://one from MCP server notes"),
+    );
+    let resource = |text: &str| {
+        format!(
+            "summarize @memo\n\n<mcp_resource server=\"notes\" uri=\"memo://one\">\n{text}\n</mcp_resource>"
+        )
+    };
+    let sent = resource(&mark(&source, "Memo text."));
+    let shown = resource("Memo text.");
+    let (sender, _events) = crossbeam_channel::unbounded();
+    run_child_turn(&main.thread, main.config.clone(), &sent, &sender);
+    let resumed = resume_parent(main);
+
+    let snapshot = super::read_parent_snapshot(&resumed.thread).unwrap();
+    let from_surface = crate::surface_projection::history_messages_from_surface_snapshot(&snapshot);
+    let saved =
+        orca_runtime::thread_store::load_session(resumed.thread.session_id().unwrap()).unwrap();
+    let from_saved =
+        crate::hosted_session::HistoryReplay::default().convert_all(saved.messages.clone());
+    for messages in [&from_surface, &from_saved] {
+        let users = messages
+            .iter()
+            .filter_map(|message| match message {
+                ChatMessage::User(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(users, [shown.as_str()], "{messages:?}");
+    }
+    assert!(
+        saved.messages.iter().any(|message| matches!(
+            message,
+            Message::User { content, .. } if *content == sent
+        )),
+        "the saved session keeps the marked prompt"
+    );
+    resumed.shutdown();
+}
+
+/// The rows of an agent's conversation as a view of it reads them again:
+/// from its surface and its saved file.
+fn read_child_back(child: &super::RuntimeThreadHandle) -> Vec<String> {
+    let (_, conversation) = crate::hosted_session::read_hosted_projection_batch(
+        child,
+        crate::hosted_session::HistoryTarget::Conversation,
+    )
+    .expect("the agent's conversation read again");
+    crate::rewind_background_tests::rows_of(&conversation.messages)
+}
+
+/// The context Risso pins for an agent before its first turn is no row of
+/// the person's: the agent's conversation opens on its brief.
+#[test]
+fn an_agents_conversation_shows_no_row_for_the_context_risso_pinned() {
+    let mut test = HeldAgent::start("hold", false, false);
+    let row = test.agents(1).pop().unwrap();
+    let child = test.child(&row);
+    let mut visit = AgentVisit::new(&test.parent);
+    visit.open(&row);
+    let view = |visit: &AgentVisit| {
+        crate::rewind_background_tests::rows_of(&visit.state.transcript.messages)
+    };
+    // The agent's turn runs: its brief is all that can be said yet, once the
+    // turn saved it.
+    let brief = format!("user: mock_stage3 hold {}", test.child_marker.display());
+    for (rows, read) in [
+        (view(&visit), "the agent's view"),
+        (read_child_back(&child), "read again"),
+    ] {
+        assert!(
+            rows.is_empty() || rows == [brief.clone()],
+            "{read}: {rows:?}"
+        );
+    }
+
+    std::fs::write(&*test.child_marker, b"").unwrap();
+    wait_for_surface(&child, |snapshot| {
+        (snapshot.foreground_operation.is_none()
+            && snapshot
+                .operation_history
+                .last()
+                .is_some_and(|operation| operation.terminal.is_some()))
+        .then_some(())
+    });
+    // The agent's brief and its answer.
+    let ended = vec![brief, "assistant: stage3 reply hold".to_string()];
+    assert_eq!(read_child_back(&child), ended, "read again once it ended");
+    test.finish_main();
+    drop(visit);
+    test.parent.shutdown();
+}
+
+/// A scheduled run's view shows no row for the context Risso pinned for it,
+/// a recurring task's among it.
+#[test]
+fn a_scheduled_runs_view_shows_no_row_for_the_context_risso_pinned() {
+    let (parent, release) = held_schedule_parent();
+    let store = parent.thread.schedules().unwrap();
+    let task = crate::surfaces::schedule::tests::create_task(&store, "Commit digest", 10);
+    let run = start_held_run(&parent, &task);
+    let thread_id = run.thread_id.clone().unwrap();
+    let mut visit = AgentVisit::new(&parent);
+    visit.open(&crate::surface_projection::scheduled_run_summary(&run));
+    release.send(()).unwrap();
+    wait_for_schedule(|| store.view().live.is_empty());
+    wait_for_schedule(|| {
+        visit.apply();
+        crate::test_support::frame_string(&mut visit.state, 120, 40)
+            .contains("Mock completed after tool execution.")
+    });
+    let shown = crate::rewind_background_tests::rows_of(&visit.state.transcript.messages);
+    // The run's prompt, which Risso wrote and the run shows, and its answer.
+    assert!(
+        matches!(
+            shown.as_slice(),
+            [prompt, answer]
+                if prompt.starts_with(
+                    "user: <scheduled-run task=\"s1\" name=\"Commit digest\">\n"
+                ) && prompt.ends_with("<task>\nCheck the repository\n</task>")
+                    && answer == "assistant: Mock completed after tool execution."
+        ),
+        "the run's view: {shown:?}"
+    );
+    let child = parent
+        .host
+        .handle()
+        .resolve_live_thread(&thread_id)
+        .unwrap();
+    assert_eq!(read_child_back(&child), shown, "read again");
+    drop(visit);
+    parent.shutdown();
+}

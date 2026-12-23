@@ -712,6 +712,7 @@ pub struct ApiUsage {
     total_tokens: Option<u64>,
     prompt_cache_hit_tokens: Option<u64>,
     prompt_cache_miss_tokens: Option<u64>,
+    prompt_tokens_details: Option<crate::streaming::PromptTokensDetails>,
 }
 
 impl From<ApiUsage> for Usage {
@@ -728,7 +729,10 @@ impl From<ApiUsage> for Usage {
         Self {
             input_tokens,
             output_tokens,
-            cache_tokens: usage.prompt_cache_hit_tokens.unwrap_or(0),
+            cache_tokens: crate::streaming::prompt_cache_hit_tokens(
+                usage.prompt_cache_hit_tokens,
+                usage.prompt_tokens_details.as_ref(),
+            ),
         }
     }
 }
@@ -5531,5 +5535,45 @@ done
         assert_eq!(strict_tools[0]["function"]["name"], "tool_000");
         assert_eq!(strict_tools[127]["function"]["name"], "tool_127");
         assert_eq!(strict_tools[0]["function"]["strict"], true);
+    }
+
+    fn non_streaming_usage(body: &str) -> Usage {
+        let response: ChatResponse = serde_json::from_str(body).expect("chat response");
+        response.usage.map(Usage::from).expect("usage")
+    }
+
+    #[test]
+    fn non_streaming_usage_reads_openai_cached_tokens() {
+        let usage = non_streaming_usage(
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":64}}}"#,
+        );
+        assert_eq!(usage.input_tokens, 100);
+        assert_eq!(usage.output_tokens, 5);
+        assert_eq!(usage.cache_tokens, 64);
+    }
+
+    #[test]
+    fn non_streaming_usage_prefers_deepseek_cache_hit_tokens() {
+        let deepseek = non_streaming_usage(
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_cache_hit_tokens":40}}"#,
+        );
+        assert_eq!(deepseek.cache_tokens, 40);
+        let both = non_streaming_usage(
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_cache_hit_tokens":40,"prompt_tokens_details":{"cached_tokens":64}}}"#,
+        );
+        assert_eq!(both.cache_tokens, 40);
+    }
+
+    #[test]
+    fn non_streaming_usage_without_cache_fields_reports_zero_cache_tokens() {
+        for body in [
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5}}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":null}}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{}}}"#,
+        ] {
+            let usage = non_streaming_usage(body);
+            assert_eq!(usage.input_tokens, 100, "{body}");
+            assert_eq!(usage.cache_tokens, 0, "{body}");
+        }
     }
 }

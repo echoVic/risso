@@ -11,14 +11,19 @@ use crate::composer_textarea::{
     composer_input, make_textarea, make_textarea_with_text, textarea_text,
 };
 use crate::protocol::UserAction;
-use crate::slash_command_actions::{SlashOutcome, handle_conversation_stop, handle_slash_command};
+use crate::slash_command_actions::{
+    SlashOutcome, begins_with_untyped_slash, handle_conversation_stop, handle_slash_command,
+};
 use crate::theme::Theme;
 use crate::types::{AppState, SlashMenu, SlashMenuItem};
 use crate::vim::VimState;
 
 pub(crate) fn update_slash_menu(textarea: &TextArea, state: &mut AppState, config: &RunConfig) {
     let text = textarea_text(textarea);
-    if textarea.lines().len() == 1 && text.starts_with('/') {
+    if textarea.lines().len() == 1
+        && text.starts_with('/')
+        && !begins_with_untyped_slash(&state.mention_bindings)
+    {
         let filter = &text;
         let cwd = config
             .cwd
@@ -385,6 +390,26 @@ mod tests {
         );
         assert_eq!(state.command_surface.unwrap().form.unwrap().focus, 2);
         assert!(actions.try_recv().is_err());
+    }
+
+    /// An MCP prompt's text is a message, also when it begins like a command:
+    /// no menu offers the commands it could begin.
+    #[test]
+    fn an_mcp_prompt_that_begins_like_a_command_opens_no_menu() {
+        use orca_runtime::mentions::MentionBindings;
+
+        let (mut state, config, _action_rx) = menu_state(vec![]);
+        let theme = Theme::named(ThemeName::Dark);
+        let vim = VimState::new(false);
+        let textarea = make_textarea_with_text("/mod", &vim, &theme);
+        for (bindings, opens) in [
+            (MentionBindings::untyped("/mod"), false),
+            (MentionBindings::new("/mod"), true),
+        ] {
+            state.mention_bindings = bindings;
+            update_slash_menu(&textarea, &mut state, &config);
+            assert_eq!(state.slash_menu.is_some(), opens);
+        }
     }
 
     #[test]

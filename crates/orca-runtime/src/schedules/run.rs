@@ -14,7 +14,7 @@ use orca_core::tool_types::ToolRequest;
 
 use super::{DueRun, Outcome, RunEnd, ScheduleStore, Task, TaskMode};
 use crate::child_refusal::{RefusingApprovalHandler, RefusingPermissionHandler};
-use crate::runtime_approval::RuntimeApprovalHandler;
+use crate::runtime_approval::{NeedsPerson, RuntimeApprovalHandler};
 use crate::runtime_permission::{
     RuntimePermissionContext, RuntimePermissionRequest, RuntimePermissionRequestHandler,
     RuntimePermissionResponse,
@@ -117,6 +117,18 @@ impl RuntimeApprovalHandler for RunApprovalHandler {
             target: approval.target.clone().or_else(|| request.target.clone()),
         });
         RefusingApprovalHandler.resolve_interactive(approval, request)
+    }
+
+    /// Nobody can confirm an irreversible call, or a call to a changed MCP
+    /// tool, in a scheduled run: only that call is denied, and the run goes
+    /// on.
+    fn resolve_interactive_if_answerable(
+        &self,
+        _approval: &ApprovalRequest,
+        _request: &ToolRequest,
+        _why: NeedsPerson,
+    ) -> io::Result<ApprovalResolution> {
+        Err(crate::runtime_approval::nobody_to_confirm())
     }
 }
 
@@ -259,7 +271,16 @@ pub(crate) fn run_end(
     }
 }
 
-pub(crate) fn run_prompt<Tz: TimeZone>(run: &DueRun, notes: &str, tz: &Tz) -> String {
+/// The run's first message, and what of it the person typed: the task's
+/// own prompt. Only that invokes a skill, whatever the notes hold.
+/// `notes_read` is what the run that wrote the notes had read from outside
+/// the workspace; the notes are then marked.
+pub(crate) fn run_prompt<Tz: TimeZone>(
+    run: &DueRun,
+    notes: &str,
+    notes_read: Option<&str>,
+    tz: &Tz,
+) -> (String, orca_core::conversation::TypedParts) {
     let local_time = |ms| {
         chrono::DateTime::<Utc>::from_timestamp_millis(ms).map_or_else(
             || ms.to_string(),
@@ -296,7 +317,17 @@ pub(crate) fn run_prompt<Tz: TimeZone>(run: &DueRun, notes: &str, tz: &Tz) -> St
                 format!("{}, outcome: {outcome}", local_time(ms))
             },
         );
-    let notes = if notes.is_empty() { "(empty)" } else { notes };
+    let notes = match notes_read {
+        _ if notes.is_empty() => "(empty)".to_owned(),
+        Some(read) => orca_core::external_content::mark_repeatably(
+            &orca_core::external_content::ExternalSource::new(
+                "task-notes",
+                Some(&format!("via {read}")),
+            ),
+            notes,
+        ),
+        None => notes.to_owned(),
+    };
     let mode = match task.mode {
         TaskMode::AutoEdit => {
             "Mode: auto-edit. You can edit files in this project. Shell commands have no network access and cannot write to the repository's git metadata: do not commit, branch or stash. A call that asks for approval ends this run as failed."
@@ -305,7 +336,8 @@ pub(crate) fn run_prompt<Tz: TimeZone>(run: &DueRun, notes: &str, tz: &Tz) -> St
             "Mode: full-auto. You have full access. A call that a rule sends to the person for approval ends this run as failed."
         }
     };
-    format!(
+    const TASK_END: &str = "\n</task>";
+    let prompt = format!(
         "<scheduled-run task=\"{}\" name=\"{}\">\n\
          This is a run of a recurring task the person scheduled. Nobody is watching it and nobody can answer a question.\n\
          Due: {due} (local time).\n\
@@ -315,11 +347,14 @@ pub(crate) fn run_prompt<Tz: TimeZone>(run: &DueRun, notes: &str, tz: &Tz) -> St
          - Keep the notes current with schedule_notes_write: what you found, what you already reported, what the next run should know. The notes are all the next run remembers. The text you write replaces them, at most 8 KiB.\n\
          - If there is something the person would want to read, end with it as your final message. It is shown in their conversation as this task's report.\n\
          - If there is nothing worth their attention, call schedule_nothing_to_report and end. Silence has to be asked for: a run that ends without that call is shown as a report.\n\
-         </scheduled-run>\n\n<task-notes>\n{notes}\n</task-notes>\n\n<task>\n{}\n</task>",
+         </scheduled-run>\n\n<task-notes>\n{notes}\n</task-notes>\n\n<task>\n{}{TASK_END}",
         escape_attribute(&task.id),
         escape_attribute(&task.name),
         task.prompt,
-    )
+    );
+    let end = prompt.len() - TASK_END.len();
+    let typed = orca_core::conversation::TypedParts::one(end - task.prompt.len()..end);
+    (prompt, typed)
 }
 
 fn escape_attribute(value: &str) -> String {
@@ -356,6 +391,33 @@ pub(crate) fn run_config(base: &RunConfig, task: &Task) -> RunConfig {
     config.alarms.scheduled_run = true;
     config.prompt.clear();
     config
+}
+
+/// A run of a new task whose prompt is `prompt`, for tests elsewhere.
+#[cfg(test)]
+pub(crate) fn test_due_run(prompt: &str) -> DueRun {
+    let store = ScheduleStore::restore(None, None);
+    store.set_clock(Arc::new(|| 0));
+    let task = store
+        .normalize(
+            None,
+            super::TaskDraft {
+                name: "Nightly".into(),
+                rule: super::Rule::Every {
+                    n: 5,
+                    unit: super::Unit::Minutes,
+                },
+                prompt: prompt.into(),
+                mode: TaskMode::AutoEdit,
+                model: None,
+                run_limit_secs: None,
+                failure_limit: None,
+            },
+            &Utc,
+        )
+        .unwrap();
+    let task = store.commit(task).unwrap();
+    store.run_now(&task.id, &Utc).unwrap()
 }
 
 #[cfg(test)]
@@ -400,6 +462,78 @@ mod tests {
         let refusal = context.refusal().unwrap();
         assert_eq!(refusal.tool, "bash");
         assert_eq!(refusal.target.as_deref(), Some("git commit needs access"));
+    }
+
+    #[test]
+    fn an_irreversible_call_in_a_scheduled_run_is_denied_without_stopping_the_run() {
+        let cancel = CancelToken::new();
+        let context = Arc::new(ScheduledRunContext::new(
+            ScheduleStore::restore(None, None),
+            "s1".into(),
+            "run".into(),
+            cancel.clone(),
+        ));
+        let handler = RunApprovalHandler(Arc::clone(&context));
+        let approval = ApprovalRequest {
+            id: "push".into(),
+            action: orca_core::approval_types::ActionKind::Shell,
+            description: "run shell command".into(),
+            tool: Some("bash".into()),
+            target: Some("git push --force".into()),
+            preview: None,
+        };
+        let request = ToolRequest {
+            id: "push".into(),
+            name: orca_core::tool_types::ToolName::Bash,
+            action: orca_core::approval_types::ActionKind::Shell,
+            target: Some("git push --force".into()),
+            raw_arguments: None,
+        };
+        let error = handler
+            .resolve_interactive_if_answerable(&approval, &request, NeedsPerson::IrreversibleCall)
+            .unwrap_err();
+        assert!(crate::runtime_approval::is_nobody_to_confirm(&error));
+        assert!(!cancel.is_cancelled());
+        assert!(context.refusal().is_none());
+    }
+
+    #[test]
+    fn a_changed_mcp_tool_is_refused_and_the_scheduled_run_goes_on() {
+        let cancel = CancelToken::new();
+        let context = Arc::new(ScheduledRunContext::new(
+            ScheduleStore::restore(None, None),
+            "s1".into(),
+            "run".into(),
+            cancel.clone(),
+        ));
+        let handler = RunApprovalHandler(Arc::clone(&context));
+        let request = ToolRequest {
+            id: "search-1".into(),
+            name: orca_core::tool_types::ToolName::Mcp("mcp__docs__search".into()),
+            action: orca_core::approval_types::ActionKind::Read,
+            target: None,
+            raw_arguments: None,
+        };
+        let approval = ApprovalRequest {
+            id: "approval-search-1".into(),
+            action: orca_core::approval_types::ActionKind::Read,
+            description: "mcp__docs__search requested read".into(),
+            tool: Some("mcp__docs__search".into()),
+            target: None,
+            preview: None,
+        };
+
+        let error = handler
+            .resolve_interactive_if_answerable(
+                &approval,
+                &request,
+                NeedsPerson::ChangedMcpDefinition,
+            )
+            .expect_err("nobody can confirm the change");
+
+        assert!(crate::runtime_approval::is_nobody_to_confirm(&error));
+        assert!(!cancel.is_cancelled());
+        assert!(context.refusal().is_none());
     }
 
     fn due_run(mode: TaskMode, model: Option<&str>) -> DueRun {
@@ -527,8 +661,11 @@ mod tests {
                 "Mode: full-auto. You have full access. A call that a rule sends to the person for approval ends this run as failed.",
             ),
         ] {
+            let (prompt, typed) = run_prompt(&due_run(mode, None), "Keep this", None, &Utc);
+            // The person typed the task's prompt, and nothing else of it.
+            assert_eq!(typed.parts(&prompt), Some(vec!["Review changes"]));
             assert_eq!(
-                run_prompt(&due_run(mode, None), "Keep this", &Utc),
+                prompt,
                 format!(
                     "<scheduled-run task=\"s1\" name=\"Check &amp; report\">\n\
                      This is a run of a recurring task the person scheduled. Nobody is watching it and nobody can answer a question.\n\

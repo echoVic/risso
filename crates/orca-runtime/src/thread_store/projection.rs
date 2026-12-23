@@ -5,6 +5,7 @@ use orca_core::conversation::{
     Message, RawToolCall, assistant_message_has_payload, normalize_tool_boundaries,
     repaired_missing_tool_result,
 };
+use orca_core::external_content::unmark;
 use orca_core::thread_item_projection::ProjectedToolTerminalMetadata;
 use orca_core::tool_types::ToolTerminal;
 use serde_json::{Value, json};
@@ -35,12 +36,12 @@ pub(crate) fn is_surface_coordinator_record(record: &SessionRecord) -> bool {
 
 pub(crate) fn message_to_thread_json(message: &Message) -> Value {
     match message {
-        Message::System { content, .. } => {
-            persisted_message_thread_item(ProjectedPersistedMessageThreadItem::system(content))
-        }
-        Message::User { content, .. } => {
-            persisted_message_thread_item(ProjectedPersistedMessageThreadItem::user(content))
-        }
+        Message::System { content, .. } => persisted_message_thread_item(
+            ProjectedPersistedMessageThreadItem::system(unmark(content)),
+        ),
+        Message::User { content, .. } => persisted_message_thread_item(
+            ProjectedPersistedMessageThreadItem::user(unmark(content)),
+        ),
         Message::Assistant {
             content,
             reasoning_content,
@@ -57,19 +58,19 @@ pub(crate) fn message_to_thread_json(message: &Message) -> Value {
             ..
         } => persisted_message_thread_item(ProjectedPersistedMessageThreadItem::tool(
             tool_call_id,
-            content,
+            unmark(content),
         )),
     }
 }
 
 pub(crate) fn stored_message_to_thread_json(message: &StoredMessage) -> Value {
     match message {
-        StoredMessage::System { content, .. } => {
-            persisted_message_thread_item(ProjectedPersistedMessageThreadItem::system(content))
-        }
-        StoredMessage::User { content, .. } => {
-            persisted_message_thread_item(ProjectedPersistedMessageThreadItem::user(content))
-        }
+        StoredMessage::System { content, .. } => persisted_message_thread_item(
+            ProjectedPersistedMessageThreadItem::system(unmark(content)),
+        ),
+        StoredMessage::User { content, .. } => persisted_message_thread_item(
+            ProjectedPersistedMessageThreadItem::user(unmark(content)),
+        ),
         StoredMessage::Assistant {
             content,
             reasoning_content,
@@ -86,7 +87,7 @@ pub(crate) fn stored_message_to_thread_json(message: &StoredMessage) -> Value {
             ..
         } => persisted_message_thread_item(ProjectedPersistedMessageThreadItem::tool(
             tool_call_id,
-            content,
+            unmark(content),
         )),
     }
 }
@@ -246,6 +247,108 @@ mod tests {
                 && item["type"] == "fileChange"
                 && item["status"] == "completed"
         }));
+    }
+
+    #[test]
+    fn thread_reads_show_external_text_without_the_marker_the_model_reads() {
+        let source = orca_core::external_content::ExternalSource::new(
+            "web_fetch",
+            Some("http://127.0.0.1/page"),
+        );
+        let marked = orca_core::external_content::mark(&source, "page text");
+        let messages = vec![
+            Message::Assistant {
+                content: None,
+                reasoning_content: None,
+                tool_calls: vec![RawToolCall {
+                    id: "fetch".to_string(),
+                    function_name: "web_fetch".to_string(),
+                    arguments: r#"{"url":"http://127.0.0.1/page"}"#.to_string(),
+                }],
+                cut_short: None,
+                pinned: false,
+            },
+            Message::Tool {
+                tool_call_id: "fetch".to_string(),
+                content: marked.clone(),
+                images: Vec::new(),
+                terminal: None,
+                pinned: false,
+            },
+        ];
+        let records = messages
+            .iter()
+            .map(|message| StoredConversationRecord::legacy(StoredMessage::from(message)))
+            .collect::<Vec<_>>();
+
+        let shown = [
+            serde_json::to_string(
+                &conversation_records_to_thread_turns(
+                    "thread",
+                    &records,
+                    usize::MAX,
+                    TurnItemsView::Full,
+                )
+                .expect("project records")[0]
+                    .items,
+            ),
+            serde_json::to_string(
+                &messages_to_thread_turns("thread", &messages, usize::MAX, TurnItemsView::Full)[0]
+                    .items,
+            ),
+            serde_json::to_string(&message_to_thread_json(&messages[1])),
+            serde_json::to_string(&stored_message_to_thread_json(&records[1].message)),
+        ];
+
+        for shown in shown {
+            let shown = shown.expect("serialize projection");
+            assert!(shown.contains("page text"), "{shown}");
+            assert!(!shown.contains("external-data"), "{shown}");
+        }
+    }
+
+    #[test]
+    fn thread_reads_show_a_childs_marked_report_without_the_marker() {
+        let source =
+            orca_core::external_content::ExternalSource::new("subagent", Some("via web_search"));
+        let notice = Message::system(format!(
+            "<task-notification>Child agent a finished:\n{}\nCheck it.</task-notification>",
+            orca_core::external_content::mark_repeatably(&source, "the report")
+        ));
+        let stored = StoredMessage::from(&notice);
+        for shown in [
+            message_to_thread_json(&notice),
+            stored_message_to_thread_json(&stored),
+        ] {
+            assert_eq!(
+                shown["content"],
+                "<task-notification>Child agent a finished:\nthe report\nCheck it.</task-notification>",
+                "{shown}"
+            );
+        }
+    }
+
+    #[test]
+    fn thread_reads_show_a_mentioned_resource_without_the_marker() {
+        let source = orca_core::external_content::ExternalSource::new(
+            "read_mcp_resource",
+            Some("memo://one from MCP server notes"),
+        );
+        let prompt = Message::user(format!(
+            "use @memo\n\n<mcp_resource server=\"notes\" uri=\"memo://one\">\n{}\n</mcp_resource>",
+            orca_core::external_content::mark(&source, "the memo")
+        ));
+        let stored = StoredMessage::from(&prompt);
+        for shown in [
+            message_to_thread_json(&prompt),
+            stored_message_to_thread_json(&stored),
+        ] {
+            assert_eq!(
+                shown["content"],
+                "use @memo\n\n<mcp_resource server=\"notes\" uri=\"memo://one\">\nthe memo\n</mcp_resource>",
+                "{shown}"
+            );
+        }
     }
 }
 
@@ -734,10 +837,11 @@ fn tool_result_to_thread_item(
     content: &str,
     terminal: Option<&ToolTerminal>,
 ) -> Value {
+    // The model reads external text marked as data; clients see it as it came.
     let mut item = json!({
         "type": "tool_result",
         "toolCallId": tool_call_id,
-        "content": content,
+        "content": unmark(content),
     });
     if let Some(terminal) = terminal {
         item["status"] = Value::from(terminal.status.as_str());

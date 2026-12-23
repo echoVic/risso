@@ -11,6 +11,8 @@ use std::path::{Component, Path, PathBuf};
 use orca_core::config::RunConfig;
 use orca_core::tool_types::{ToolName, ToolRequest};
 
+use crate::shell_words::{assignment_name, simple_commands, strip_redirections};
+
 /// The `.git` a bash request would write, when one approval can let it.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct GitMetadataWrite {
@@ -188,81 +190,6 @@ pub(crate) fn classify_git_command(command: &str, cwd: &Path) -> GitCommandClass
     class
 }
 
-/// Splits `command` into simple commands of unquoted words. `Err` marks a
-/// shape this parser does not follow.
-fn simple_commands(command: &str) -> Result<Vec<Vec<String>>, ()> {
-    let mut commands = Vec::new();
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut in_word = false;
-    let mut chars = command.chars().peekable();
-    while let Some(character) = chars.next() {
-        match character {
-            '\\' => {
-                let escaped = chars.next().ok_or(())?;
-                if escaped != '\n' {
-                    word.push(escaped);
-                    in_word = true;
-                }
-            }
-            '\'' => {
-                in_word = true;
-                loop {
-                    match chars.next().ok_or(())? {
-                        '\'' => break,
-                        quoted => word.push(quoted),
-                    }
-                }
-            }
-            '"' => {
-                in_word = true;
-                loop {
-                    match chars.next().ok_or(())? {
-                        '"' => break,
-                        '`' => return Err(()),
-                        '$' if chars.peek() == Some(&'(') => return Err(()),
-                        '\\' => word.push(chars.next().ok_or(())?),
-                        quoted => word.push(quoted),
-                    }
-                }
-            }
-            '`' => return Err(()),
-            '$' if chars.peek() == Some(&'(') => return Err(()),
-            '<' if chars.peek() == Some(&'<') => return Err(()),
-            // `2>&1` and `<&0` duplicate a descriptor; the `&` is not a separator.
-            '&' if word.ends_with('>') || word.ends_with('<') => word.push('&'),
-            ';' | '\n' | '(' | ')' | '|' | '&' => {
-                if matches!(character, '|' | '&') && matches!(chars.peek(), Some('|' | '&')) {
-                    chars.next();
-                }
-                end_word(&mut words, &mut word, &mut in_word);
-                end_command(&mut commands, &mut words);
-            }
-            space if space.is_whitespace() => end_word(&mut words, &mut word, &mut in_word),
-            other => {
-                word.push(other);
-                in_word = true;
-            }
-        }
-    }
-    end_word(&mut words, &mut word, &mut in_word);
-    end_command(&mut commands, &mut words);
-    Ok(commands)
-}
-
-fn end_word(words: &mut Vec<String>, word: &mut String, in_word: &mut bool) {
-    if *in_word {
-        words.push(std::mem::take(word));
-        *in_word = false;
-    }
-}
-
-fn end_command(commands: &mut Vec<Vec<String>>, words: &mut Vec<String>) {
-    if !words.is_empty() {
-        commands.push(std::mem::take(words));
-    }
-}
-
 fn classify_simple(words: &[String], cwd: &Path) -> GitCommandClass {
     let words = strip_redirections(words);
     let mut index = 0;
@@ -293,41 +220,6 @@ fn classify_simple(words: &[String], cwd: &Path) -> GitCommandClass {
         path if path.ends_with("/git") => classify_git(arguments, cwd),
         _ => GitCommandClass::ReadOnly,
     }
-}
-
-/// Drops redirections (`> file`, `2>&1`, `<in`), which are not arguments.
-fn strip_redirections(words: &[String]) -> Vec<String> {
-    let mut kept = Vec::new();
-    let mut skip_target = false;
-    for word in words {
-        if std::mem::take(&mut skip_target) {
-            continue;
-        }
-        match redirection(word) {
-            Some(needs_target) => skip_target = needs_target,
-            None => kept.push(word.clone()),
-        }
-    }
-    kept
-}
-
-/// `Some(true)` for a redirection whose target is the next word.
-fn redirection(word: &str) -> Option<bool> {
-    let rest = word.trim_start_matches(|character: char| character.is_ascii_digit());
-    let rest = rest.strip_prefix('&').unwrap_or(rest);
-    [">>", ">|", ">&", "<&", "<>", ">", "<"]
-        .iter()
-        .find_map(|operator| rest.strip_prefix(*operator))
-        .map(str::is_empty)
-}
-
-fn assignment_name(word: &str) -> Option<&str> {
-    let (name, _) = word.split_once('=')?;
-    let mut characters = name.chars();
-    let first = characters.next()?;
-    ((first == '_' || first.is_ascii_alphabetic())
-        && characters.all(|character| character == '_' || character.is_ascii_alphanumeric()))
-    .then_some(name)
 }
 
 /// Skips `command`, `time`, `nohup`, `nice`, and `env` in front of a program.

@@ -676,9 +676,12 @@ impl ClientHandler for TuiClient {
                         if let Some(diagnostic) =
                             crate::diagnostics::TuiDiagnostic::from_surface_terminal(terminal)
                         {
-                            projection
-                                .messages
-                                .push(ChatMessage::Diagnostic(diagnostic));
+                            let line = crate::approval_actions::closing_line(
+                                diagnostic,
+                                &projection.messages,
+                                false,
+                            );
+                            projection.messages.push(line);
                             projection.dirty = true;
                             projection.terminal_diagnostic_seen = true;
                         }
@@ -2151,6 +2154,67 @@ mod tests {
         assert_eq!(diagnostics[0].code(), "provider.failed");
         assert!(diagnostics[0].detail().contains("503 Service Unavailable"));
         assert!(diagnostics[0].action().is_some());
+    }
+
+    /// A call a deny rule refused ends the turn with what the person can do
+    /// about it, as in a conversation of the TUI's own.
+    #[tokio::test]
+    async fn a_turn_a_deny_rule_stopped_says_so() {
+        let (client, events, _) = client();
+        let mut renderer = Renderer::new();
+        client
+            .session_notification(phase("ready", true))
+            .await
+            .unwrap();
+        client
+            .session_notification(note(
+                SessionUpdate::ToolCall(
+                    agent_client_protocol::schema::v1::ToolCall::new("call-1", "bash")
+                        .status(ToolCallStatus::Failed)
+                        .content(vec![ToolCallContent::from(ContentBlock::from(
+                            "permission deny rule matches bash pwd".to_string(),
+                        ))]),
+                ),
+                json!({"version": 1}),
+            ))
+            .await
+            .unwrap();
+        let terminal = orca_runtime::surface::OperationTerminal::Failed {
+            class: orca_runtime::surface::FailureClass::LegacyApprovalRequired,
+            message: orca_runtime::surface::SafeDiagnosticText::try_new("approval required")
+                .unwrap(),
+        };
+        client
+            .session_notification(note(
+                SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new()),
+                json!({
+                    "version": 1,
+                    "phase": "terminal",
+                    "active": false,
+                    "terminal": terminal,
+                    "stopReason": null,
+                }),
+            ))
+            .await
+            .unwrap();
+
+        renderer.drain(&events);
+
+        let messages = &renderer.state.transcript.messages;
+        assert!(
+            matches!(
+                messages.last(),
+                Some(ChatMessage::System { text, .. })
+                    if text.starts_with("Stopped: a deny rule refused a call.")
+            ),
+            "{messages:?}"
+        );
+        assert!(
+            !messages
+                .iter()
+                .any(|message| matches!(message, ChatMessage::Diagnostic(_))),
+            "{messages:?}"
+        );
     }
 
     #[test]

@@ -129,6 +129,17 @@ fn mcp_prompt_server_connecting(
     Some(SlashOutcome::Continue)
 }
 
+/// Whether the `/` the text of `bindings` begins with is one the person did
+/// not type. An MCP prompt's text is a message, also when it begins like a
+/// command: it runs none.
+pub(crate) fn begins_with_untyped_slash(
+    bindings: &orca_runtime::mentions::MentionBindings,
+) -> bool {
+    let text = bindings.text();
+    let at = text.len() - text.trim_start().len();
+    text[at..].starts_with('/') && bindings.untyped_ranges().any(|range| range.contains(&at))
+}
+
 pub(crate) fn handle_conversation_stop(
     text: &str,
     target: &SubmissionTarget,

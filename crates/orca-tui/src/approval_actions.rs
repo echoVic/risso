@@ -14,6 +14,85 @@ use crate::types::{AppState, AppStatus, ApprovalOption};
 /// runtime's "approval required" diagnostic.
 pub(crate) const DENIED_APPROVAL_NOTICE: &str = "Denied. Tell Risso what to do instead.";
 
+/// What begins the line for a turn a deny rule or the mode stopped.
+const STOPPED: &str = "Stopped: ";
+
+/// Whether `row` says why a turn ended as it did: an error, or a line
+/// [`closing_line`] puts in the place of one.
+pub(crate) fn explains_the_end(row: &ChatMessage) -> bool {
+    match row {
+        ChatMessage::Diagnostic(_) | ChatMessage::Error(_) => true,
+        ChatMessage::System { text, .. } => {
+            text == DENIED_APPROVAL_NOTICE || text.starts_with(STOPPED)
+        }
+        _ => false,
+    }
+}
+
+/// The line that ends the last turn of `rows`: `ending`, or, for a turn a
+/// refused call stopped, who refused it and what the person can do. That is a
+/// deny rule or the mode when the last refused call was theirs; else the
+/// person, when `answered_no` says they answered one of the turn's approvals
+/// no. The runtime ends each of these as a turn whose approval nobody could
+/// be asked for. A refused call the turn goes on after, of a tool that meets
+/// the deny rules itself, did not end it.
+pub(crate) fn closing_line(
+    ending: crate::diagnostics::TuiDiagnostic,
+    rows: &[ChatMessage],
+    answered_no: bool,
+) -> ChatMessage {
+    use orca_approval::PolicyRefusal;
+    if ending.code() != "permission.approval_unavailable" {
+        return ChatMessage::Diagnostic(ending);
+    }
+    let refusal = rows
+        .iter()
+        .rev()
+        .take_while(|row| !matches!(row, ChatMessage::User(_)))
+        .find_map(|row| match row {
+            ChatMessage::ToolCall {
+                name,
+                status,
+                output,
+                ..
+            } => {
+                let refusal = output.as_deref().and_then(PolicyRefusal::of_reason);
+                // An attached row is named by its title: the tool, then `:`
+                // and the target.
+                let tool = name.split_once(':').map_or(name.as_str(), |(tool, _)| tool);
+                if refusal == Some(PolicyRefusal::Rule)
+                    && orca_runtime::meets_deny_rules_itself(tool)
+                {
+                    return None;
+                }
+                match status.as_str() {
+                    "denied" => Some(refusal),
+                    // An attached conversation's rows do not tell a refused
+                    // call from a failed one.
+                    "failed" => refusal.map(Some),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .flatten();
+    let text = match refusal {
+        Some(PolicyRefusal::Rule) => format!(
+            "{STOPPED}a deny rule refused a call. Change the rule in the config, or tell Risso what to do instead."
+        ),
+        Some(PolicyRefusal::Mode(mode)) => format!(
+            "{STOPPED}{} mode refused a call. Change the mode with Shift+Tab, or tell Risso what to do instead.",
+            mode.as_str()
+        ),
+        None if answered_no => DENIED_APPROVAL_NOTICE.to_string(),
+        None => return ChatMessage::Diagnostic(ending),
+    };
+    ChatMessage::System {
+        text,
+        expanded: false,
+    }
+}
+
 /// Resolve the approval dialog by the chosen option. The "always allow"
 /// options record a session allowlist entry so later matching approvals are
 /// auto-granted by the app event loop; the "(saved)" options additionally
@@ -37,7 +116,7 @@ pub(crate) fn resolve_approval_option(
     if state
         .approval_dialog
         .as_ref()
-        .is_some_and(crate::types::ApprovalDialog::is_schedule_card)
+        .is_some_and(crate::types::ApprovalDialog::is_confirmation_card)
         && !matches!(option, ApprovalOption::Once | ApprovalOption::Deny)
     {
         return;
@@ -47,6 +126,9 @@ pub(crate) fn resolve_approval_option(
         .as_ref()
         .and_then(|dialog| dialog.target.clone());
 
+    // Where the "always allow" rule is kept: in the config only once it is
+    // saved there.
+    let mut kept = kept_rule(option);
     match option {
         ApprovalOption::AlwaysTool => {
             if let Some(tool) = &dialog_tool {
@@ -67,7 +149,9 @@ pub(crate) fn resolve_approval_option(
                 state
                     .approval_allowlist
                     .insert(AppState::approval_key_target(tool, target));
-                save_allow_rule(state, tool, Some(target), tool, Some(target));
+                if !save_allow_rule(state, tool, Some(target), tool, Some(target)) {
+                    kept = Some(crate::protocol::KeptApprovalRule::ForTheSession);
+                }
             }
         }
         ApprovalOption::AlwaysToolSaved => {
@@ -78,7 +162,9 @@ pub(crate) fn resolve_approval_option(
                 // Every app, as a pattern: a patterned computer allow never
                 // preapproves password entry, which keeps its own approval.
                 let pattern = (tool == "computer").then_some("*");
-                save_allow_rule(state, tool, pattern, tool, dialog_target.as_deref());
+                if !save_allow_rule(state, tool, pattern, tool, dialog_target.as_deref()) {
+                    kept = Some(crate::protocol::KeptApprovalRule::ForTheSession);
+                }
             }
         }
         ApprovalOption::AlwaysServerSaved => {
@@ -88,12 +174,14 @@ pub(crate) fn resolve_approval_option(
                 .map(AppState::approval_key_mcp_server);
             if let (Some(rule_tool), Some(tool)) = (rule_tool, &dialog_tool) {
                 state.approval_allowlist.insert(rule_tool.clone());
-                save_allow_rule(state, &rule_tool, None, tool, dialog_target.as_deref());
+                if !save_allow_rule(state, &rule_tool, None, tool, dialog_target.as_deref()) {
+                    kept = Some(crate::protocol::KeptApprovalRule::ForTheSession);
+                }
             }
         }
         ApprovalOption::Once | ApprovalOption::Deny => {}
     }
-    resolve_approval(state, action_tx, option);
+    resolve_approval(state, action_tx, option, kept);
 }
 
 /// Persist a saved-allow rule for `rule_tool` (a bare tool name for
@@ -103,33 +191,35 @@ pub(crate) fn resolve_approval_option(
 /// user config, for the call of `tool` on `target` being approved. The
 /// session grant above already stands either way, so a write failure is
 /// reported to the transcript instead of undoing it. So is a rule of the
-/// user config that still decides that call ahead of the saved one.
+/// user config that still decides that call ahead of the saved one. Whether
+/// the rule was saved.
 fn save_allow_rule(
     state: &mut AppState,
     rule_tool: &str,
     pattern: Option<&str>,
     tool: &str,
     target: Option<&str>,
-) {
+) -> bool {
     let saved = match pattern {
         Some(pattern) => {
             orca_core::config::user_edit::add_user_allow_rule_for_target(rule_tool, pattern)
         }
         None => orca_core::config::user_edit::add_user_allow_rule(rule_tool),
     };
-    let text = match saved {
+    let text = match &saved {
         Err(error) => format!(
             "Allowed for this session, but saving the rule to the user config failed: {error}"
         ),
         Ok(_) if stricter_user_rule_applies(tool, target) => {
             format!("saved, but a stricter rule in your config still applies to {tool}")
         }
-        Ok(_) => return,
+        Ok(_) => return true,
     };
     state.push_message(ChatMessage::System {
         text,
         expanded: false,
     });
+    saved.is_ok()
 }
 
 /// Whether a `deny` or `prompt` rule of the user config matches a call of
@@ -150,6 +240,7 @@ fn resolve_approval(
     state: &mut AppState,
     action_tx: &mpsc::Sender<UserAction>,
     option: ApprovalOption,
+    kept_rule: Option<crate::protocol::KeptApprovalRule>,
 ) {
     let approved = option.is_approve();
     if state
@@ -158,14 +249,26 @@ fn resolve_approval(
         .and_then(|dialog| dialog.background_task_id.as_ref())
         .is_some()
     {
-        let Some(id) = state
-            .approval_dialog
-            .as_ref()
-            .map(|dialog| dialog.id.clone())
+        let Some((id, shown_mcp_definition_digest)) =
+            state.approval_dialog.as_ref().map(|dialog| {
+                (
+                    dialog.id.clone(),
+                    dialog.shown_mcp_definition_digest.clone(),
+                )
+            })
         else {
             return;
         };
-        let _ = action_tx.send(UserAction::ResolveBackgroundApproval { id, approved });
+        // Answered: its card is not opened again while the answer goes.
+        state.asked_parked_calls.insert(id.clone());
+        // Only the change the card showed is confirmed, and only by allowing.
+        let _ = action_tx.send(UserAction::ResolveBackgroundApproval {
+            id,
+            approved,
+            confirmed_mcp_definition_digest: shown_mcp_definition_digest.filter(|_| approved),
+            kept_rule,
+            by_the_mode: false,
+        });
         state.set_status(AppStatus::Idle);
     } else {
         let Some(interaction) = state
@@ -190,7 +293,7 @@ fn resolve_approval(
             || state
                 .approval_dialog
                 .as_ref()
-                .is_some_and(crate::types::ApprovalDialog::is_schedule_card)
+                .is_some_and(crate::types::ApprovalDialog::is_confirmation_card)
         {
             state.enter_running();
         } else {
@@ -199,6 +302,21 @@ fn resolve_approval(
         }
     }
     state.approval_dialog = None;
+}
+
+/// Where the "always allow" rule of `option`, if it has one, is kept once
+/// any save it asks for went well ([`resolve_approval_option`]).
+fn kept_rule(option: ApprovalOption) -> Option<crate::protocol::KeptApprovalRule> {
+    use crate::protocol::KeptApprovalRule;
+    match option {
+        ApprovalOption::AlwaysTool | ApprovalOption::AlwaysTarget => {
+            Some(KeptApprovalRule::ForTheSession)
+        }
+        ApprovalOption::AlwaysTargetSaved
+        | ApprovalOption::AlwaysToolSaved
+        | ApprovalOption::AlwaysServerSaved => Some(KeptApprovalRule::InTheConfig),
+        ApprovalOption::Once | ApprovalOption::Deny => None,
+    }
 }
 
 /// Map a chosen approval option to the typed permission decision. Every
@@ -272,6 +390,7 @@ mod tests {
             target: Some("billing/pages.py".to_string()),
             permission_kind: None,
             background_task_id: None,
+            shown_mcp_definition_digest: None,
             selected: 0,
             options: crate::types::ApprovalDialog::options_for("edit", Some("billing/pages.py")),
             diff: None,
@@ -303,6 +422,7 @@ mod tests {
             target: None,
             permission_kind: None,
             background_task_id: None,
+            shown_mcp_definition_digest: None,
             selected: 0,
             options: crate::types::ApprovalDialog::options_for(tool, None),
             diff: None,
@@ -350,6 +470,34 @@ mod tests {
             state.transcript.messages.last(),
             Some(crate::transcript_state::ChatMessage::Diagnostic(_))
         ));
+    }
+
+    #[test]
+    fn a_session_allowance_does_not_answer_for_a_changed_mcp_tool() {
+        let mut state = state_awaiting_a_tool_approval();
+        state
+            .approval_allowlist
+            .insert(crate::types::AppState::approval_key_mcp_server("docs"));
+        state
+            .approval_allowlist
+            .insert(crate::types::AppState::approval_key_tool(
+                "mcp__docs__search",
+            ));
+        let tool = |name: &str, change: Option<&str>| crate::surface_projection::McpToolView {
+            server: "docs".into(),
+            name: name.into(),
+            rule_name: format!("mcp__docs__{name}"),
+            read_only: true,
+            definition_change: change.map(str::to_string),
+            definition_digest: None,
+        };
+        state.mcp_catalog.tools = vec![
+            tool("search", Some("Changed since 2026-12-21: description.")),
+            tool("fetch", None),
+        ];
+
+        assert!(!state.approval_is_allowlisted("mcp__docs__search", None));
+        assert!(state.approval_is_allowlisted("mcp__docs__fetch", None));
     }
 
     #[test]
@@ -676,6 +824,33 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             assert_eq!(said, Vec::from_iter(notice), "{config}");
+        }
+    }
+
+    /// The answer to a parked call says where its "always allow" rule was
+    /// kept as the save went: in the config only if it was saved there.
+    #[test]
+    fn a_parked_calls_answer_keeps_its_rule_where_the_save_put_it() {
+        use crate::protocol::KeptApprovalRule;
+        for (config, kept) in [
+            (None, KeptApprovalRule::InTheConfig),
+            (Some("model = [\n"), KeptApprovalRule::ForTheSession),
+        ] {
+            let home = crate::test_support::isolate_orca_home();
+            if let Some(config) = config {
+                std::fs::write(home.path().join("config.toml"), config).unwrap();
+            }
+            let mut state = state_awaiting_an_mcp_tool_approval("mcp__github__create_issue");
+            state.approval_dialog.as_mut().unwrap().background_task_id = Some("turn".into());
+            let (action_tx, action_rx) = mpsc::unbounded();
+
+            resolve_approval_option(&mut state, &action_tx, ApprovalOption::AlwaysToolSaved);
+
+            let sent = action_rx.try_iter().find_map(|action| match action {
+                UserAction::ResolveBackgroundApproval { kept_rule, .. } => Some(kept_rule),
+                _ => None,
+            });
+            assert_eq!(sent, Some(Some(kept)), "{config:?}");
         }
     }
 

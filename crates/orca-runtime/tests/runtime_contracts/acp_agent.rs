@@ -1098,6 +1098,99 @@ fn acp_typed_load_replays_surface_history_after_restart() {
     second_host.shutdown().expect("shutdown second host");
 }
 
+/// A prompt that attached an MCP resource reaches the client, when the
+/// session is loaded again, without the lines that mark the resource's text
+/// as read from outside.
+#[test]
+fn acp_load_shows_an_attached_resource_without_its_marker_lines() {
+    use orca_core::external_content::{ExternalSource, mark};
+
+    let _home = OrcaHomeGuard::new();
+    let base_cwd = tempfile::tempdir().unwrap();
+    let session_cwd = tempfile::tempdir().unwrap();
+    let source = ExternalSource::new(
+        "read_mcp_resource",
+        Some("memo://one from MCP server notes"),
+    );
+    let resource = |text: &str| {
+        format!(
+            "read @memo\n\n<mcp_resource server=\"notes\" uri=\"memo://one\">\n{text}\n</mcp_resource>"
+        )
+    };
+    let sent = resource(&mark(&source, "Memo text."));
+    let shown = resource("Memo text.");
+    let user_texts = |updates: &[SessionUpdate]| {
+        updates
+            .iter()
+            .filter_map(|update| match update {
+                SessionUpdate::UserMessageChunk(chunk) => match &chunk.content {
+                    ContentBlock::Text(text) => Some(text.text.clone()),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let first_executor = Arc::new(AcpTestExecutor::new(vec![
+        TestBehavior::EmitMessageAndComplete {
+            message: "read it".to_string(),
+        },
+    ]));
+    let first_host = RuntimeHost::start_with_executor(first_executor).expect("start first host");
+    let (first_note_tx, _first_note_rx) = mpsc::channel::<SessionNotification>(256);
+    let first_agent = OrcaAcpAgent::new(
+        first_host.surface_handle(),
+        test_config(base_cwd.path().to_path_buf()),
+        first_note_tx,
+    );
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let local = tokio::task::LocalSet::new();
+    let session_id = local.block_on(&rt, async {
+        initialize_agent(&first_agent).await;
+        let session = first_agent
+            .new_session(NewSessionRequest::new(session_cwd.path().to_path_buf()))
+            .await
+            .expect("new_session");
+        first_agent
+            .prompt(PromptRequest::new(
+                session.session_id.clone(),
+                vec![ContentBlock::from(sent)],
+            ))
+            .await
+            .expect("prompt");
+        session.session_id
+    });
+    first_host.shutdown().expect("shutdown first host");
+
+    let second_host = RuntimeHost::start_with_executor(Arc::new(AcpTestExecutor::new(vec![])))
+        .expect("start second host");
+    let (second_note_tx, mut second_note_rx) = mpsc::channel::<SessionNotification>(256);
+    let second_agent = OrcaAcpAgent::new(
+        second_host.surface_handle(),
+        test_config(base_cwd.path().to_path_buf()),
+        second_note_tx,
+    );
+    local.block_on(&rt, async {
+        initialize_agent(&second_agent).await;
+        second_agent
+            .load_session(LoadSessionRequest::new(
+                session_id,
+                session_cwd.path().to_path_buf(),
+            ))
+            .await
+            .expect("load_session");
+    });
+    assert_eq!(
+        user_texts(&drain_notifications(&mut second_note_rx)),
+        [shown]
+    );
+    second_host.shutdown().expect("shutdown second host");
+}
+
 /// A loaded session replays a response's reasoning before its message, the
 /// order they streamed in, though the surface keeps the message first.
 #[test]

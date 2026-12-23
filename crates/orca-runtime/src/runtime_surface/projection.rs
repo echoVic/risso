@@ -2120,6 +2120,16 @@ pub struct SurfaceMcpTool {
     /// The server declared the tool read-only and not destructive.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// What changed in the tool's definition since the person last
+    /// confirmed it, such as `Changed since 2026-12-21: description.`, while
+    /// they have not confirmed the new one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_change: Option<DisplayText>,
+    /// Which definition `definition_change` describes: confirming the
+    /// change names it, so that a definition that changed again since the
+    /// person was shown it is not confirmed in its place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_digest: Option<NonEmptyText>,
 }
 
 /// A prompt an MCP server offers, which a client can have the thread expand
@@ -2212,6 +2222,32 @@ pub enum McpCatalogPatch {
         server: NonEmptyText,
         status: SurfaceMcpServerStatus,
     },
+}
+
+impl McpCatalogPatch {
+    /// The patch as v0.6.5 reads it, for the digest of its batch: without
+    /// what changed in a tool's definition, which v0.6.5 does not know. The
+    /// saved patch keeps it.
+    pub(super) fn for_v1_event(&self) -> std::borrow::Cow<'_, Self> {
+        let Self::Reconciled { snapshot, .. } = self else {
+            return std::borrow::Cow::Borrowed(self);
+        };
+        if snapshot
+            .tools
+            .iter()
+            .all(|tool| tool.definition_change.is_none() && tool.definition_digest.is_none())
+        {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut patch = self.clone();
+        if let Self::Reconciled { snapshot, .. } = &mut patch {
+            for tool in &mut snapshot.tools {
+                tool.definition_change = None;
+                tool.definition_digest = None;
+            }
+        }
+        std::borrow::Cow::Owned(patch)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

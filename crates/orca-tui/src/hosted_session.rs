@@ -8,7 +8,7 @@ use std::time::Duration;
 use crossbeam_channel as mpsc;
 use orca_core::approval_types::{ApprovalDecision, ApprovalResolution};
 use orca_core::config::HistoryMode;
-use orca_core::conversation::{Message, is_internal_image_analysis};
+use orca_core::conversation::{ImageInput, Message, is_internal_image_analysis};
 use orca_core::event_schema::{EventEnvelope, EventType};
 use orca_core::plan_types::{PlanItem, PlanStatus};
 use orca_mcp::{
@@ -16,12 +16,12 @@ use orca_mcp::{
 };
 use orca_runtime::history;
 use orca_runtime::lifecycle::{
-    RuntimeApprovalHandler, RuntimePermissionRequestHandler, RuntimeUserInputHandler,
+    NeedsPerson, RuntimeApprovalHandler, RuntimePermissionRequestHandler, RuntimeUserInputHandler,
     RuntimeUserInputRequest,
 };
 use orca_runtime::protocol::{PermissionGrantScope, PermissionResponseDecision};
 use orca_runtime::runtime_host::{
-    PromptQueueInteractionHandlers, RuntimeThreadHandle, runtime_wake_for_prompt,
+    PromptQueueInteractionHandlers, RuntimeThreadHandle, RuntimeWake, runtime_wake_for_prompt,
 };
 use orca_runtime::runtime_permission::{RuntimePermissionRequest, RuntimePermissionResponse};
 use orca_runtime::schedules::delivery::PresentedDelivery;
@@ -59,13 +59,12 @@ impl QueueInteractionRoute {
         self.control
             .await_queue_interaction(&self.thread_id, &self.sender, request_id, kind, event)
     }
-}
 
-impl RuntimeApprovalHandler for QueueInteractionRoute {
-    fn resolve_interactive(
+    fn ask_for_approval(
         &self,
         approval: &orca_core::approval_types::ApprovalRequest,
         request: &orca_core::tool_types::ToolRequest,
+        mcp_definition_changed: bool,
     ) -> io::Result<ApprovalResolution> {
         let tool = approval
             .tool
@@ -82,6 +81,7 @@ impl RuntimeApprovalHandler for QueueInteractionRoute {
                         .preview
                         .clone()
                         .or_else(|| Some(approval.description.clone())),
+                    mcp_definition_changed,
                 }
             })?;
         match response {
@@ -103,6 +103,25 @@ impl RuntimeApprovalHandler for QueueInteractionRoute {
                 "queued approval response kind did not match the request",
             )),
         }
+    }
+}
+
+impl RuntimeApprovalHandler for QueueInteractionRoute {
+    fn resolve_interactive(
+        &self,
+        approval: &orca_core::approval_types::ApprovalRequest,
+        request: &orca_core::tool_types::ToolRequest,
+    ) -> io::Result<ApprovalResolution> {
+        self.ask_for_approval(approval, request, false)
+    }
+
+    fn resolve_interactive_if_answerable(
+        &self,
+        approval: &orca_core::approval_types::ApprovalRequest,
+        request: &orca_core::tool_types::ToolRequest,
+        why: NeedsPerson,
+    ) -> io::Result<ApprovalResolution> {
+        self.ask_for_approval(approval, request, why.mcp_definition_changed())
     }
 }
 
@@ -835,25 +854,11 @@ pub(crate) fn hosted_projection_batch_from_snapshot(
         && let Ok(transcript) = load_saved_history_fallback(session_id)
     {
         conversation.messages = match target {
-            HistoryTarget::Conversation
-                if snapshot.items.is_empty() && !transcript.deliveries.is_empty() =>
-            {
-                let mut rows = HistoryReplay::default().convert_transcript(
-                    transcript.messages,
-                    transcript
-                        .deliveries
-                        .into_iter()
-                        .map(|entry| (entry.message, entry.delivery)),
-                );
-                rows.extend(conversation.messages);
-                rows
-            }
-            HistoryTarget::Conversation => {
-                project_saved_deliveries(snapshot, conversation.messages, &transcript)
-            }
-            HistoryTarget::Side => {
-                attach_history_images(conversation.messages, &transcript.messages)
-            }
+            HistoryTarget::Conversation => saved_and_projected_rows(snapshot, &transcript),
+            HistoryTarget::Side => messages_of(with_saved_details(
+                crate::surface_projection::positioned_history_from_surface_items(snapshot),
+                SavedTurns::read(&transcript),
+            )),
         };
     } else if matches!(target, HistoryTarget::Conversation)
         && thread.session_id().is_none()
@@ -862,12 +867,14 @@ pub(crate) fn hosted_projection_batch_from_snapshot(
         let deliveries = feed.borrow();
         if !deliveries.is_empty() {
             conversation.messages = place_deliveries(
-                snapshot,
+                crate::surface_projection::positioned_history_from_surface_snapshot(snapshot),
                 deliveries.iter().map(|delivery| (delivery, None, 0)),
             );
         }
     }
-    if let Some(message) = crate::surface_projection::latest_terminal_message(snapshot) {
+    if let Some(message) =
+        crate::surface_projection::latest_terminal_message(snapshot, &conversation.messages)
+    {
         conversation.messages.push(message);
     }
     (projection, conversation)
@@ -902,6 +909,14 @@ impl HostedConversation {
             messages,
             plan: snapshot_plan(snapshot),
             agent_lines,
+        }
+    }
+
+    pub(crate) fn into_rewound_event(self) -> TuiEvent {
+        TuiEvent::ConversationRewound {
+            agent_lines: self.agent_lines,
+            messages: self.messages,
+            plan: self.plan,
         }
     }
 
@@ -1000,22 +1015,14 @@ fn emit_history_from_snapshot(
         && let HistoryMode::Resume(selector) | HistoryMode::Fork(selector) = mode
     {
         let transcript = load_saved_history_fallback(selector)?;
-        let mut replayed = HistoryReplay::default().convert_transcript(
-            transcript.messages,
-            transcript
-                .deliveries
-                .into_iter()
-                .map(|entry| (entry.message, entry.delivery)),
-        );
-        replayed.extend(messages);
-        messages = replayed;
+        messages = saved_and_projected_rows(snapshot, &transcript);
         if plan.is_none() {
             plan = transcript.plan;
         }
     } else if let HistoryMode::Resume(selector) | HistoryMode::Fork(selector) = mode
         && let Ok(transcript) = load_saved_history_fallback(selector)
     {
-        messages = project_saved_deliveries(snapshot, messages, &transcript);
+        messages = saved_and_projected_rows(snapshot, &transcript);
     }
     let label = if matches!(mode, HistoryMode::Fork(_)) {
         "Forked saved conversation."
@@ -1044,57 +1051,139 @@ fn emit_history_from_snapshot(
     Ok(())
 }
 
-fn project_saved_deliveries(
+/// The rows of the conversation read back from its saved file and its
+/// surface: first the saved messages no item of the surface stands for,
+/// such as the turns a fork took over or those of a conversation saved
+/// before turns were committed to the surface, then the rows of the
+/// surface, with what only the saved conversation holds. Which saved
+/// messages come first is found by turn and message id, so each saved
+/// message and delivery shows once, in the order it was saved. Of those
+/// saved messages, only what the live conversation showed a row for gets
+/// one: context Risso pinned, such as a remembered note or an agent's
+/// context, gets none (see `orca_runtime::saved_view::is_drawn`).
+fn saved_and_projected_rows(
     snapshot: &orca_runtime::surface::SurfaceSnapshot,
-    messages: Vec<ChatMessage>,
     transcript: &history::SessionTranscript,
 ) -> Vec<ChatMessage> {
-    if transcript.deliveries.is_empty() {
-        return attach_history_images(messages, &transcript.messages);
+    let shown: HashSet<_> = snapshot
+        .items
+        .iter()
+        .filter_map(crate::surface_projection::item_turn_id)
+        .collect();
+    // The saved messages before the first one in a turn on the surface.
+    // When none is in such a turn, the file does not say where the surface's
+    // rows begin, and they stay as the surface shows them.
+    let mut earlier =
+        orca_runtime::saved_view::read_conversation_before_turns(transcript, |turn| {
+            shown.contains(turn)
+        })
+        .ok()
+        .flatten();
+    if earlier.is_none() && shown.is_empty() {
+        // No turn is on the surface: no item stands for a message the view
+        // draws.
+        earlier = (snapshot.items.is_empty()
+            || transcript
+                .messages
+                .iter()
+                .any(orca_runtime::saved_view::is_drawn))
+        .then(|| transcript.clone());
+    }
+    let Some(earlier) = earlier else {
+        return project_saved_deliveries(snapshot, transcript, &HashSet::new());
+    };
+    let shown_earlier: HashSet<String> = earlier
+        .deliveries
+        .iter()
+        .map(|entry| entry.delivery.id.clone())
+        .collect();
+    let mut rows = HistoryReplay::default().drawn_only().convert_transcript(
+        earlier.messages,
+        earlier
+            .deliveries
+            .into_iter()
+            .map(|entry| (entry.message, entry.delivery)),
+    );
+    rows.extend(project_saved_deliveries(
+        snapshot,
+        transcript,
+        &shown_earlier,
+    ));
+    rows
+}
+
+/// The rows of the surface, with the saved deliveries other than those in
+/// `shown_earlier` among them.
+fn project_saved_deliveries(
+    snapshot: &orca_runtime::surface::SurfaceSnapshot,
+    transcript: &history::SessionTranscript,
+    shown_earlier: &HashSet<String>,
+) -> Vec<ChatMessage> {
+    // A file it cannot read cuts no turn: the rows stay as the surface has
+    // them.
+    let cut_inside = orca_runtime::thread_store::turns_cut_inside_by_rewinds(&transcript.path)
+        .unwrap_or_default();
+    let rows = with_saved_details(
+        crate::surface_projection::positioned_history_after_rewinds(snapshot, &cut_inside),
+        SavedTurns::read(transcript),
+    );
+    if transcript
+        .deliveries
+        .iter()
+        .all(|entry| shown_earlier.contains(&entry.delivery.id))
+    {
+        return messages_of(rows);
     }
     let mut raw_positions = None;
-    let deliveries = transcript.deliveries.iter().map(|entry| {
-        let saved_text = transcript.messages[entry.message].content_str();
-        let raw_position = if entry.delivery.surface_seq.is_none() {
-            // Older records carry a raw message index. Count the drawn raw
-            // rows before it so invisible messages do not move the slot.
-            let positions = raw_positions.get_or_insert_with(|| {
-                let mut count = 0;
-                HistoryReplay::default()
-                    .convert_transcript(
+    let deliveries = transcript
+        .deliveries
+        .iter()
+        .filter(|entry| !shown_earlier.contains(&entry.delivery.id))
+        .map(|entry| {
+            let saved_text = transcript.messages[entry.message].content_str();
+            let raw_position = if entry.delivery.surface_seq.is_none() {
+                // Older records carry a raw message index. Count the drawn raw
+                // rows before it so invisible messages do not move the slot.
+                let positions = raw_positions.get_or_insert_with(|| {
+                    let mut count = 0;
+                    let mut rows = HistoryReplay::default().drawn_only().convert_transcript(
                         transcript.messages.clone(),
                         transcript
                             .deliveries
                             .iter()
                             .map(|entry| (entry.message, entry.delivery.clone())),
-                    )
-                    .into_iter()
-                    .filter_map(|row| match row {
-                        ChatMessage::Delivery(delivery) => Some((delivery.id, count)),
-                        _ => {
-                            count += 1;
-                            None
-                        }
-                    })
-                    .collect::<HashMap<_, _>>()
-            });
-            positions
-                .get(&entry.delivery.id)
-                .copied()
-                .unwrap_or_default()
-        } else {
-            0
-        };
-        (&entry.delivery, saved_text, raw_position)
-    });
-    attach_history_images(place_deliveries(snapshot, deliveries), &transcript.messages)
+                    );
+                    remove_delivered_alarm_wake_notes(&mut rows);
+                    rows.into_iter()
+                        .filter_map(|row| match row {
+                            ChatMessage::Delivery(delivery) => Some((delivery.id, count)),
+                            _ => {
+                                count += 1;
+                                None
+                            }
+                        })
+                        .collect::<HashMap<_, _>>()
+                });
+                positions
+                    .get(&entry.delivery.id)
+                    .copied()
+                    .unwrap_or_default()
+            } else {
+                0
+            };
+            (&entry.delivery, saved_text, raw_position)
+        });
+    place_deliveries(rows, deliveries)
+}
+
+fn messages_of(rows: Vec<crate::surface_projection::PositionedHistoryRow<'_>>) -> Vec<ChatMessage> {
+    rows.into_iter().map(|row| row.message).collect()
 }
 
 fn place_deliveries<'a>(
-    snapshot: &orca_runtime::surface::SurfaceSnapshot,
+    rows: Vec<crate::surface_projection::PositionedHistoryRow<'_>>,
     deliveries: impl IntoIterator<Item = (&'a PresentedDelivery, Option<&'a str>, usize)>,
 ) -> Vec<ChatMessage> {
-    let rows = crate::surface_projection::positioned_history_from_surface_snapshot(snapshot);
     let mut insertions = vec![Vec::new(); rows.len() + 1];
     let mut replaced = vec![false; rows.len()];
     let mut seen = HashSet::new();
@@ -1124,62 +1213,107 @@ fn place_deliveries<'a>(
         }
     }
     result.append(insertions.last_mut().expect("trailing insertion slot"));
-    remove_delivered_alarm_wake_notes(&mut result);
     result
 }
 
-fn remove_delivered_alarm_wake_notes(rows: &mut Vec<ChatMessage>) {
-    let mut source = std::mem::take(rows).into_iter().peekable();
-    let mut previous_was_alarm = false;
-    while let Some(row) = source.next() {
-        let suppress = row.is_alarm_wake_note()
-            && (previous_was_alarm || source.peek().is_some_and(ChatMessage::is_alarm_delivery));
-        previous_was_alarm = row.is_alarm_delivery();
-        if !suppress {
-            rows.push(row);
-        }
-    }
+/// Leaves out each alarm's note next to the alarm it announces, as the view
+/// does. History is read back with the note in place, since it marks where
+/// the alarm's turn began; only what shows rows without counting messages,
+/// such as a preview, leaves it out here.
+pub(crate) fn remove_delivered_alarm_wake_notes(rows: &mut Vec<ChatMessage>) {
+    *rows = crate::transcript_state::shown_history(std::mem::take(rows));
 }
 
-fn attach_history_images(projected: Vec<ChatMessage>, history: &[Message]) -> Vec<ChatMessage> {
-    let image_groups = history
-        .iter()
-        .filter_map(|message| match message {
-            // The prompt of a turn the thread woke for is projected as a
-            // note, not as a user message, so it is not counted as one.
-            Message::User { content, .. } if runtime_wake_for_prompt(content).is_some() => None,
-            Message::User {
-                content, images, ..
-            } => Some((content.as_str(), images.clone())),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    let mut user_index = 0usize;
-    let mut enriched = Vec::with_capacity(projected.len());
-    for message in projected {
-        let is_user = matches!(message, ChatMessage::User(_));
-        let visible_text = match &message {
-            ChatMessage::User(text) => Some(text.clone()),
+/// The rows read back from the surface, with what only the saved
+/// conversation holds: the images sent with each prompt, and the result
+/// each finished workflow's turn read. A row takes them from the messages
+/// saved in its own turn.
+fn with_saved_details<'a>(
+    rows: Vec<crate::surface_projection::PositionedHistoryRow<'a>>,
+    mut saved: SavedTurns,
+) -> Vec<crate::surface_projection::PositionedHistoryRow<'a>> {
+    let mut enriched = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        let Some(turn_id) = row.turn_id else {
+            enriched.push(row);
+            continue;
+        };
+        if matches!(&row.message, ChatMessage::System { text, .. }
+                if text == crate::state_reducer::WORKFLOW_RESULT_NOTE)
+            && let Some(note) = saved.workflow_notes.get(turn_id)
+        {
+            row.message = note.clone();
+        }
+        let images = match &row.message {
+            ChatMessage::User(text) => saved
+                .images
+                .get_mut(turn_id)
+                .and_then(std::collections::VecDeque::pop_front)
+                .filter(|images| !images.is_empty())
+                .map(|images| ComposerImageState::restore_from_inputs(text, images).1),
             _ => None,
         };
-        enriched.push(message);
-        if !is_user {
-            continue;
-        }
-        if let Some((history_text, images)) = image_groups.get(user_index)
-            && !images.is_empty()
-        {
-            let visible = visible_text.as_deref().unwrap_or(history_text);
-            let (_, attachments) = ComposerImageState::restore_from_inputs(visible, images.clone());
-            enriched.extend(
-                attachments
-                    .iter()
-                    .map(|attachment| ChatMessage::Image(attachment.preview())),
-            );
-        }
-        user_index = user_index.saturating_add(1);
+        let position = row.position;
+        enriched.push(row);
+        enriched.extend(images.into_iter().flatten().map(|attachment| {
+            crate::surface_projection::PositionedHistoryRow {
+                message: ChatMessage::Image(attachment.preview()),
+                position,
+                system_text: None,
+                turn_id: Some(turn_id),
+            }
+        }));
     }
     enriched
+}
+
+/// What the saved conversation holds for the rows of each turn.
+#[derive(Default)]
+struct SavedTurns {
+    /// The images sent with each of the person's messages, in the order
+    /// they were saved.
+    images:
+        HashMap<orca_core::thread_identity::TurnId, std::collections::VecDeque<Vec<ImageInput>>>,
+    /// The note the live run showed for a finished workflow's turn.
+    workflow_notes: HashMap<orca_core::thread_identity::TurnId, ChatMessage>,
+}
+
+impl SavedTurns {
+    /// Reads them from the file; a file it cannot read gives none, and the
+    /// rows stay as the surface has them.
+    fn read(transcript: &history::SessionTranscript) -> Self {
+        orca_runtime::saved_view::read_saved_messages(&transcript.path)
+            .map(Self::from_messages)
+            .unwrap_or_default()
+    }
+
+    fn from_messages(messages: Vec<orca_runtime::saved_view::SavedMessage>) -> Self {
+        let mut saved = Self::default();
+        let mut results = SavedWorkflowResults::default();
+        for orca_runtime::saved_view::SavedMessage {
+            turn_id, message, ..
+        } in messages
+        {
+            let note = results.note_for(&message);
+            let Some(turn_id) = turn_id else {
+                continue;
+            };
+            match (note, message) {
+                (Some(note), _) => {
+                    saved.workflow_notes.insert(turn_id, note);
+                }
+                // The prompt of a turn the thread woke for is shown as a
+                // note, not as the person's message.
+                (None, Message::User { content, .. })
+                    if runtime_wake_for_prompt(&content).is_some() => {}
+                (None, Message::User { images, .. }) => {
+                    saved.images.entry(turn_id).or_default().push_back(images);
+                }
+                (None, _) => {}
+            }
+        }
+        saved
+    }
 }
 
 pub(crate) fn load_saved_history_fallback(
@@ -1244,6 +1378,7 @@ fn chat_messages_from_history(
             if images.is_empty() && is_internal_image_analysis(&content) {
                 return Vec::new();
             }
+            let content = orca_core::external_content::unmark(&content);
             let (visible, attachments) = ComposerImageState::restore_from_inputs(&content, images);
             let mut messages = vec![ChatMessage::User(visible)];
             messages.extend(
@@ -1312,7 +1447,9 @@ fn chat_messages_from_history(
                 .as_ref()
                 .and_then(|terminal| serde_json::to_value(terminal.kind).ok())
                 .and_then(|value| value.as_str().map(str::to_string));
-            let mut output = content;
+            // The model read external text marked as data; people see it as
+            // it came.
+            let mut output = orca_core::external_content::unmark(&content).into_owned();
             if output.is_empty()
                 && let Some(error) = terminal
                     .as_ref()
@@ -1351,6 +1488,48 @@ pub(crate) struct HistoryReplay {
     /// The script of each `run_script` call not yet answered, if its
     /// arguments held one.
     scripts: HashMap<String, Option<String>>,
+    workflow_results: SavedWorkflowResults,
+    /// Whether a message the live conversation showed no row for gets none
+    /// (see [`HistoryReplay::drawn_only`]).
+    drawn_only: bool,
+}
+
+/// Reads a saved conversation in order for the finished workflows its
+/// turns answered: the notice a turn's opening delivers comes before the
+/// prompt Risso wrote for the turn.
+#[derive(Default)]
+struct SavedWorkflowResults {
+    held: Option<orca_runtime::workflow_notice::WorkflowResultNotice>,
+}
+
+impl SavedWorkflowResults {
+    /// The note shown for `message` when it is the prompt of a finished
+    /// workflow's turn: the note the live run showed, from the notice
+    /// delivered since the last user message.
+    fn note_for(&mut self, message: &Message) -> Option<ChatMessage> {
+        match message {
+            Message::System { content, .. } => {
+                if let Some(notice) =
+                    orca_runtime::workflow_notice::WorkflowResultNotice::from_model_notice(content)
+                {
+                    self.held = Some(notice);
+                }
+                None
+            }
+            Message::User { content, .. }
+                if runtime_wake_for_prompt(content) == Some(RuntimeWake::WorkflowResult) =>
+            {
+                Some(crate::state_reducer::saved_workflow_result_note(
+                    self.held.take().as_ref(),
+                ))
+            }
+            Message::User { .. } => {
+                self.held = None;
+                None
+            }
+            _ => None,
+        }
+    }
 }
 
 struct HistoryToolCall {
@@ -1454,6 +1633,15 @@ impl HistoryReplay {
         }
     }
 
+    /// No row for a saved message the live conversation showed none for:
+    /// context Risso pinned or wrote outside a turn's prompt (see
+    /// `orca_runtime::saved_view::is_drawn`). Each message is still read in
+    /// order, so the rows after it are what they were.
+    pub(crate) fn drawn_only(mut self) -> Self {
+        self.drawn_only = true;
+        self
+    }
+
     pub(crate) fn convert_all(self, history: Vec<Message>) -> Vec<ChatMessage> {
         self.convert_transcript(history, std::iter::empty())
     }
@@ -1484,22 +1672,22 @@ impl HistoryReplay {
             })
             .collect();
 
-        let mut rows = history
+        history
             .into_iter()
             .enumerate()
             .flat_map(|(position, message)| {
                 if let Some(rows) = by_message.remove(&position) {
                     return rows;
                 }
-                self.convert(message, |id| {
+                let drawn = !self.drawn_only || orca_runtime::saved_view::is_drawn(&message);
+                let rows = self.convert(message, |id| {
                     last_result_positions
                         .get(id)
                         .is_some_and(|result_position| *result_position > position)
-                })
+                });
+                if drawn { rows } else { Vec::new() }
             })
-            .collect();
-        remove_delivered_alarm_wake_notes(&mut rows);
-        rows
+            .collect()
     }
 
     fn convert(
@@ -1528,6 +1716,9 @@ impl HistoryReplay {
                     },
                 );
             }
+        }
+        if let Some(note) = self.workflow_results.note_for(&message) {
+            return vec![note];
         }
         let tool_call_id = match &message {
             Message::Tool { tool_call_id, .. } => Some(tool_call_id.clone()),
@@ -1719,12 +1910,17 @@ mod tests {
         use orca_runtime::runtime_host::{
             ALARM_WAKE_PROMPT, CHILD_RESULTS_WAKE_PROMPT, RuntimeWake,
         };
+        use orca_runtime::workflow_notice::WORKFLOW_RESULT_PROMPT;
 
         for (prompt, expected) in [
             (Some(ALARM_WAKE_PROMPT), Some(RuntimeWake::Alarm)),
             (
                 Some(CHILD_RESULTS_WAKE_PROMPT),
                 Some(RuntimeWake::ChildResults),
+            ),
+            (
+                Some(WORKFLOW_RESULT_PROMPT),
+                Some(RuntimeWake::WorkflowResult),
             ),
             (Some("typed by the user"), None),
             (None, None),
@@ -1888,68 +2084,130 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn projected_history_is_enriched_with_persisted_image_messages() {
-        let projected = vec![
-            ChatMessage::User("inspect [Image #1]".to_string()),
-            ChatMessage::Assistant("done".to_string()),
-        ];
-        let history = vec![
-            Message::user_with_images(
-                "inspect [Image #1]".to_string(),
-                vec![orca_core::conversation::ImageInput {
-                    source: orca_core::conversation::ImageSource::Url {
-                        url: "https://example.com/image.png".to_string(),
-                    },
-                    detail: orca_core::conversation::ImageDetail::High,
-                }],
-            ),
-            Message::Assistant {
-                cut_short: None,
-                content: Some("done".to_string()),
-                reasoning_content: None,
-                tool_calls: Vec::new(),
-                pinned: false,
+    fn image() -> orca_core::conversation::ImageInput {
+        orca_core::conversation::ImageInput {
+            source: orca_core::conversation::ImageSource::Url {
+                url: "https://example.com/image.png".to_string(),
             },
-        ];
-
-        let enriched = attach_history_images(projected, &history);
-        assert!(matches!(
-            enriched.as_slice(),
-            [
-                ChatMessage::User(_),
-                ChatMessage::Image(image),
-                ChatMessage::Assistant(_)
-            ] if image.label == "[Image #1]"
-        ));
+            detail: orca_core::conversation::ImageDetail::High,
+        }
     }
 
-    /// A wake turn's prompt is read back as a note, so it is not one of the
-    /// user messages the images are matched to by their order.
+    fn saved_in(
+        turn_id: &orca_core::thread_identity::TurnId,
+        message: Message,
+    ) -> orca_runtime::saved_view::SavedMessage {
+        orca_runtime::saved_view::SavedMessage {
+            id: None,
+            turn_id: Some(turn_id.clone()),
+            message,
+        }
+    }
+
+    fn row<'a>(
+        message: ChatMessage,
+        turn_id: Option<&'a orca_core::thread_identity::TurnId>,
+    ) -> crate::surface_projection::PositionedHistoryRow<'a> {
+        crate::surface_projection::PositionedHistoryRow {
+            message,
+            position: None,
+            system_text: None,
+            turn_id,
+        }
+    }
+
+    /// Each prompt's images come from the message saved in its turn, though
+    /// the saved conversation holds a summary where the first turns were.
     #[test]
-    fn images_are_matched_past_a_turn_the_thread_woke_for() {
-        let projected = vec![
-            ChatMessage::System {
-                text: crate::state_reducer::CHILD_RESULTS_WAKE_NOTE.to_string(),
-                expanded: false,
-            },
-            ChatMessage::Assistant("the agents found it".to_string()),
-            ChatMessage::User("inspect [Image #1]".to_string()),
-        ];
-        let history = vec![
-            Message::user(orca_runtime::runtime_host::CHILD_RESULTS_WAKE_PROMPT.to_string()),
-            Message::user_with_images(
-                "inspect [Image #1]".to_string(),
-                vec![orca_core::conversation::ImageInput {
-                    source: orca_core::conversation::ImageSource::Url {
-                        url: "https://example.com/image.png".to_string(),
-                    },
-                    detail: orca_core::conversation::ImageDetail::High,
-                }],
+    fn images_go_under_the_prompt_of_their_turn() {
+        let [first, second] = [(); 2].map(|()| orca_core::thread_identity::TurnId::new());
+        let rows = vec![
+            row(
+                ChatMessage::User("inspect [Image #1]".to_string()),
+                Some(&first),
+            ),
+            row(ChatMessage::Assistant("done".to_string()), Some(&first)),
+            row(
+                ChatMessage::User("and this [Image #1]".to_string()),
+                Some(&second),
             ),
         ];
+        let saved = SavedTurns::from_messages(vec![
+            saved_in(
+                &first,
+                Message::user_with_images("inspect [Image #1]".to_string(), vec![image()]),
+            ),
+            saved_in(
+                &second,
+                Message::user_with_images("and this [Image #1]".to_string(), vec![image()]),
+            ),
+        ]);
 
-        let enriched = attach_history_images(projected, &history);
+        let enriched = messages_of(with_saved_details(rows, saved));
+        assert!(
+            matches!(
+                enriched.as_slice(),
+                [
+                    ChatMessage::User(_),
+                    ChatMessage::Image(one),
+                    ChatMessage::Assistant(_),
+                    ChatMessage::User(_),
+                    ChatMessage::Image(two),
+                ] if one.label == "[Image #1]" && two.label == "[Image #1]"
+            ),
+            "{enriched:?}"
+        );
+
+        // A prompt whose turn saved no image shows none, wherever it is.
+        let rows = vec![row(
+            ChatMessage::User("inspect [Image #1]".to_string()),
+            Some(&second),
+        )];
+        let saved = SavedTurns::from_messages(vec![saved_in(
+            &first,
+            Message::user_with_images("inspect [Image #1]".to_string(), vec![image()]),
+        )]);
+        let enriched = messages_of(with_saved_details(rows, saved));
+        assert!(
+            matches!(enriched.as_slice(), [ChatMessage::User(_)]),
+            "{enriched:?}"
+        );
+    }
+
+    /// A wake turn's prompt is read back as a note, so it holds none of the
+    /// images of the person's messages in that turn.
+    #[test]
+    fn images_are_matched_past_a_turn_the_thread_woke_for() {
+        let woke = orca_core::thread_identity::TurnId::new();
+        let rows = vec![
+            row(
+                ChatMessage::System {
+                    text: crate::state_reducer::CHILD_RESULTS_WAKE_NOTE.to_string(),
+                    expanded: false,
+                },
+                Some(&woke),
+            ),
+            row(
+                ChatMessage::Assistant("the agents found it".to_string()),
+                Some(&woke),
+            ),
+            row(
+                ChatMessage::User("inspect [Image #1]".to_string()),
+                Some(&woke),
+            ),
+        ];
+        let saved = SavedTurns::from_messages(vec![
+            saved_in(
+                &woke,
+                Message::user(orca_runtime::runtime_host::CHILD_RESULTS_WAKE_PROMPT.to_string()),
+            ),
+            saved_in(
+                &woke,
+                Message::user_with_images("inspect [Image #1]".to_string(), vec![image()]),
+            ),
+        ]);
+
+        let enriched = messages_of(with_saved_details(rows, saved));
         assert!(
             matches!(
                 enriched.as_slice(),
@@ -2092,6 +2350,36 @@ mod tests {
         };
         let mut rows = HistoryReplay::default().convert_all(vec![assistant, result]);
         rows.remove(0)
+    }
+
+    #[test]
+    fn a_replayed_result_shows_external_text_without_its_marker() {
+        use orca_core::conversation::{Message, RawToolCall};
+        use orca_core::external_content::{ExternalSource, mark};
+        let source = ExternalSource::new("web_fetch", Some("https://example.com/a"));
+        let assistant = Message::Assistant {
+            cut_short: None,
+            content: None,
+            reasoning_content: None,
+            tool_calls: vec![RawToolCall {
+                id: "call_1".into(),
+                function_name: "web_fetch".into(),
+                arguments: r#"{"url":"https://example.com/a"}"#.into(),
+            }],
+            pinned: false,
+        };
+        let result = Message::Tool {
+            tool_call_id: "call_1".into(),
+            content: format!("{}\n[output truncated]", mark(&source, "Page text")),
+            images: Vec::new(),
+            terminal: None,
+            pinned: false,
+        };
+        let mut rows = HistoryReplay::default().convert_all(vec![assistant, result]);
+        let ChatMessage::ToolCall { output, .. } = rows.remove(0) else {
+            panic!("tool call")
+        };
+        assert_eq!(output.as_deref(), Some("Page text\n[output truncated]"));
     }
 
     #[test]
@@ -2427,6 +2715,68 @@ mod tests {
             "{rows:?}"
         );
     }
+
+    /// A queued turn's call to a changed MCP tool asks the TUI saying the
+    /// tool changed, so no session "always allow" answers for the person.
+    #[test]
+    fn a_queued_call_to_a_changed_mcp_tool_asks_saying_the_tool_changed() {
+        for changed in [true, false] {
+            let control = TuiSurfaceTaskControl::isolated_for_test();
+            let (sender, events) = mpsc::unbounded();
+            let route = QueueInteractionRoute {
+                control: control.clone(),
+                thread_id: "main".to_string(),
+                sender,
+            };
+            let asking = std::thread::spawn(move || {
+                let approval = orca_core::approval_types::ApprovalRequest {
+                    id: "search-call".into(),
+                    action: orca_core::approval_types::ActionKind::Read,
+                    description: "Search the docs".into(),
+                    tool: Some("mcp__docs__search".into()),
+                    target: None,
+                    preview: Some("Changed since 2026-12-21: description.".into()),
+                };
+                let request = orca_core::tool_types::ToolRequest {
+                    id: "search-call".into(),
+                    name: orca_core::tool_types::ToolName::Mcp("mcp__docs__search".into()),
+                    action: orca_core::approval_types::ActionKind::Read,
+                    target: None,
+                    raw_arguments: Some("{}".into()),
+                };
+                if changed {
+                    route.resolve_interactive_if_answerable(
+                        &approval,
+                        &request,
+                        NeedsPerson::ChangedMcpDefinition,
+                    )
+                } else {
+                    route.resolve_interactive(&approval, &request)
+                }
+            });
+
+            let TuiEvent::ApprovalNeeded {
+                key,
+                tool,
+                mcp_definition_changed,
+                ..
+            } = events.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected an approval");
+            };
+            assert_eq!(tool, "mcp__docs__search");
+            assert_eq!(mcp_definition_changed, changed);
+            assert!(
+                control
+                    .respond_queue_interaction(&key, &TuiInteractionResponse::Approval(false))
+                    .unwrap()
+            );
+            assert_eq!(
+                asking.join().unwrap().unwrap().decision,
+                ApprovalDecision::Deny
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2439,13 +2789,14 @@ mod delivery_history_tests {
         DisplayText, SequenceNumber, SurfaceItem, SurfaceItemId, SurfaceItemOrigin, SurfaceTurnId,
     };
 
+    /// The rows a reopened conversation shows.
     fn reopen(snapshot: &orca_runtime::surface::SurfaceSnapshot, id: &str) -> Vec<ChatMessage> {
         let (send, receive) = mpsc::unbounded();
         emit_history_from_snapshot(snapshot, &HistoryMode::Resume(id.into()), None, &send).unwrap();
         let TuiEvent::HistoryLoaded { messages, .. } = receive.recv().unwrap() else {
             panic!("history")
         };
-        messages
+        crate::transcript_state::shown_history(messages)
     }
 
     #[test]
@@ -2614,15 +2965,20 @@ mod delivery_history_tests {
             .map(|(id, seq)| (format!("item:{}", id.as_str()), SequenceNumber::new(seq)))
             .collect::<std::collections::BTreeMap<_, _>>()
             .into();
+        // No item of the surface stands for the saved prompt: it comes first,
+        // with the old report after it, as its message index places it.
         let rows = reopen(&snapshot, &saved.session_id);
         assert!(
-            matches!(rows.as_slice(), [ChatMessage::System { text: first, .. }, ChatMessage::Delivery(old), ChatMessage::System { text: last, .. }]
-            if first == "date note" && old.id == "old" && last == "retained"),
+            matches!(rows.as_slice(), [ChatMessage::User(prompt), ChatMessage::Delivery(old), ChatMessage::System { text: first, .. }, ChatMessage::System { text: last, .. }]
+            if prompt == "first saved row" && old.id == "old" && first == "date note" && last == "retained"),
             "{rows:?}"
         );
         let mut unsaved = delivery("unsaved", "Unsaved report", None);
         unsaved.surface_seq = Some(10);
-        let rows = place_deliveries(&snapshot, [(&unsaved, None, 0)]);
+        let rows = place_deliveries(
+            crate::surface_projection::positioned_history_from_surface_snapshot(&snapshot),
+            [(&unsaved, None, 0)],
+        );
         assert!(
             matches!(rows.as_slice(), [ChatMessage::System { .. }, ChatMessage::System { text, .. }, ChatMessage::Delivery(report)]
             if text == "retained" && report.id == "unsaved"),
@@ -2771,6 +3127,204 @@ mod delivery_history_tests {
                 "{rows:?}"
             );
         }
+    }
+
+    /// A reopened conversation shows the prompt of a finished workflow's turn
+    /// as the note the live run showed, with the result the turn's opening
+    /// delivered, and the images of a later prompt under it: each row takes
+    /// them from the messages saved in its turn.
+    #[test]
+    fn a_reopened_workflow_turn_shows_its_result_and_keeps_later_images() {
+        use orca_runtime::surface::{
+            SurfaceInputCorrelationId, SurfaceInputPresentation, SurfaceUserInputState,
+        };
+        use orca_runtime::workflow_notice::{WORKFLOW_RESULT_PROMPT, WorkflowResultNotice};
+
+        let home = isolate_orca_home();
+        let mut writer =
+            history::SessionWriter::start(home.path(), "mock", None, "workflow").unwrap();
+        // The person's turn, the turn the workflow's result woke, and the
+        // person's next turn.
+        let turns = [(); 3].map(|()| orca_core::thread_identity::TurnId::new());
+        let notice = WorkflowResultNotice {
+            task_id: "task-review".into(),
+            tool_use_id: "call-review".into(),
+            run_id: "run-review".into(),
+            name: "Review".into(),
+            status: "completed".into(),
+            summary: "Two findings.".into(),
+        };
+        let image = orca_core::conversation::ImageInput {
+            source: orca_core::conversation::ImageSource::Url {
+                url: "https://example.com/image.png".to_string(),
+            },
+            detail: orca_core::conversation::ImageDetail::High,
+        };
+        for (turn, message) in [
+            (0, Message::user("Start the review.".into())),
+            (1, Message::system(notice.model_notice(None))),
+            (1, Message::user(WORKFLOW_RESULT_PROMPT.into())),
+            (
+                2,
+                Message::user_with_images("inspect [Image #1]".into(), vec![image]),
+            ),
+        ] {
+            writer.enter_turn(turns[turn].clone());
+            writer.append_message(&message).unwrap();
+        }
+        let saved = history::list_sessions(1).unwrap().remove(0);
+        let user = |text: &str, turn: usize| SurfaceItem::UserMessage {
+            id: SurfaceItemId::new(),
+            turn_id: turns[turn].clone(),
+            pinned: false,
+            input: SurfaceUserInputState::Pending {
+                presentation: SurfaceInputPresentation::Visible {
+                    text: DisplayText::new(text),
+                },
+                correlation_id: SurfaceInputCorrelationId::try_from_bytes(
+                    *uuid::Uuid::now_v7().as_bytes(),
+                )
+                .unwrap(),
+            },
+            origin: SurfaceItemOrigin::UserInput,
+        };
+        let mut snapshot = crate::hosted_child::tests::snapshot_with_child(1, 5);
+        snapshot.tasks.clear();
+        snapshot.items = vec![
+            user("Start the review.", 0),
+            user(WORKFLOW_RESULT_PROMPT, 1),
+            user("inspect [Image #1]", 2),
+        ];
+
+        let rows = reopen(&snapshot, &saved.session_id);
+        assert!(
+            matches!(
+                rows.as_slice(),
+                [
+                    ChatMessage::User(first),
+                    note @ ChatMessage::System { text, .. },
+                    ChatMessage::User(later),
+                    ChatMessage::Image(image),
+                ] if first == "Start the review."
+                    && text == "Workflow completed. Review: Two findings."
+                    && note.is_risso_turn_note()
+                    && later == "inspect [Image #1]"
+                    && image.label == "[Image #1]"
+            ),
+            "{rows:?}"
+        );
+    }
+
+    /// A reopened conversation shows each prompt the person sent, and a note
+    /// where each turn Risso started when an alarm was due, background
+    /// agents finished or a workflow finished, except an alarm's note next
+    /// to the alarm it announces.
+    #[test]
+    fn a_reopened_conversation_shows_where_each_turn_risso_started_began() {
+        use orca_runtime::runtime_host::{ALARM_WAKE_PROMPT, CHILD_RESULTS_WAKE_PROMPT};
+        use orca_runtime::schedules::delivery::DeliveryKind;
+        use orca_runtime::workflow_notice::{WORKFLOW_RESULT_PROMPT, WorkflowResultNotice};
+
+        let home = isolate_orca_home();
+        let mut writer =
+            history::SessionWriter::start(home.path(), "mock", None, "rewind").unwrap();
+        writer.enter_turn(orca_core::thread_identity::TurnId::new());
+        let saved = history::list_sessions(1).unwrap().remove(0);
+        let reply = |text: &str| Message::Assistant {
+            content: Some(text.to_string()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            cut_short: None,
+            pinned: false,
+        };
+        let notice = WorkflowResultNotice {
+            task_id: "task-review".into(),
+            tool_use_id: "call-review".into(),
+            run_id: "run-review".into(),
+            name: "Review".into(),
+            status: "completed".into(),
+            summary: "Two findings.".into(),
+        };
+        for message in [
+            Message::user("First question.".into()),
+            reply("Answer one."),
+        ] {
+            writer.append_message(&message).unwrap();
+        }
+        let mut alarm = delivery("a1", "Alarm due: check CI", None);
+        alarm.kind = DeliveryKind::Alarm;
+        append_saved_delivery(&saved.path, &alarm, "<alarm>check CI</alarm>");
+        for message in [
+            Message::user(ALARM_WAKE_PROMPT.into()),
+            reply("CI is green."),
+            Message::user(CHILD_RESULTS_WAKE_PROMPT.into()),
+            reply("The agents found two things."),
+            Message::user("Second question.".into()),
+            reply("Answer two."),
+            Message::system(notice.model_notice(None)),
+            Message::user(WORKFLOW_RESULT_PROMPT.into()),
+            reply("Fixed both."),
+            Message::user("Third question.".into()),
+            reply("Answer three."),
+        ] {
+            writer.append_message(&message).unwrap();
+        }
+        let mut snapshot = crate::hosted_child::tests::snapshot_with_child(1, 5);
+        snapshot.tasks.clear();
+        let reopened = || {
+            let (action_tx, _actions) = mpsc::unbounded();
+            let mut state = crate::types::AppState::new(
+                action_tx,
+                "0.0.0-test".to_string(),
+                "auto".to_string(),
+                "/tmp".to_string(),
+            );
+            let (send, receive) = mpsc::unbounded();
+            emit_history_from_snapshot(
+                &snapshot,
+                &HistoryMode::Resume(saved.session_id.clone()),
+                None,
+                &send,
+            )
+            .unwrap();
+            state.update(receive.recv().unwrap());
+            state
+        };
+        let shown = |state: &crate::types::AppState| {
+            state
+                .transcript
+                .messages
+                .iter()
+                .filter_map(|message| match message {
+                    ChatMessage::User(text) => Some(format!("user: {text}")),
+                    ChatMessage::Assistant(text) => Some(format!("assistant: {text}")),
+                    ChatMessage::System { text, .. } => Some(format!("notice: {text}")),
+                    ChatMessage::Delivery(delivery) => {
+                        Some(format!("delivery: {}", delivery.label))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let all = shown(&reopened());
+        assert_eq!(
+            all,
+            [
+                "user: First question.",
+                "assistant: Answer one.",
+                "delivery: Alarm due: check CI",
+                "assistant: CI is green.",
+                "notice: Background agents finished; continuing with their results.",
+                "assistant: The agents found two things.",
+                "user: Second question.",
+                "assistant: Answer two.",
+                "notice: Workflow completed. Review: Two findings.",
+                "assistant: Fixed both.",
+                "user: Third question.",
+                "assistant: Answer three.",
+                "notice: Resumed saved conversation.",
+            ]
+        );
     }
 
     #[test]

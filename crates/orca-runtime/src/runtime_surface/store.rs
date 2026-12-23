@@ -56,9 +56,9 @@ use orca_platform::PlatformError;
 use orca_platform::fs::ExclusiveFileLock;
 use orca_platform::fs::{AtomicWritePolicy, atomic_write};
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
-use std::collections::HashMap;
 #[cfg(any(test, feature = "test-utils"))]
+use std::collections::HashMap;
+#[cfg(test)]
 use std::collections::HashSet;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -1268,6 +1268,8 @@ enum StoredInteractionRequestV1 {
         description: DisplayText,
         preview: Option<DisplayText>,
         authority: StoredAuthorityFingerprintV1,
+        #[serde(default, skip_serializing_if = "super::interaction::is_false")]
+        mcp_definition_changed: bool,
     },
     PermissionRequest {
         tool_call_id: SurfaceToolCallId,
@@ -1293,6 +1295,12 @@ enum StoredInteractionRequestV1 {
         task: StoredTaskFenceV1,
         tool: SurfaceToolRequest,
         authority: StoredAuthorityFingerprintV1,
+        #[serde(default, skip_serializing_if = "super::interaction::is_false")]
+        mcp_definition_changed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_definition_digest: Option<NonEmptyText>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mcp_definition_change: Option<DisplayText>,
     },
 }
 
@@ -1304,11 +1312,13 @@ impl StoredInteractionRequestV1 {
                 description,
                 preview,
                 authority,
+                mcp_definition_changed,
             } => Self::ToolApproval {
                 tool: tool.clone(),
                 description: description.clone(),
                 preview: preview.clone(),
                 authority: StoredAuthorityFingerprintV1::from_live(authority),
+                mcp_definition_changed: *mcp_definition_changed,
             },
             SurfaceInteractionRequest::PermissionRequest {
                 tool_call_id,
@@ -1350,10 +1360,16 @@ impl StoredInteractionRequestV1 {
                 task,
                 tool,
                 authority,
+                mcp_definition_changed,
+                mcp_definition_digest,
+                mcp_definition_change,
             } => Self::BackgroundApproval {
                 task: StoredTaskFenceV1::from_live(task)?,
                 tool: tool.clone(),
                 authority: StoredAuthorityFingerprintV1::from_live(authority),
+                mcp_definition_changed: *mcp_definition_changed,
+                mcp_definition_digest: mcp_definition_digest.clone(),
+                mcp_definition_change: mcp_definition_change.clone(),
             },
         })
     }
@@ -1365,11 +1381,13 @@ impl StoredInteractionRequestV1 {
                 description,
                 preview,
                 authority,
+                mcp_definition_changed,
             } => SurfaceInteractionRequest::ToolApproval {
                 tool,
                 description,
                 preview,
                 authority: authority.into_live(),
+                mcp_definition_changed,
             },
             Self::PermissionRequest {
                 tool_call_id,
@@ -1409,10 +1427,16 @@ impl StoredInteractionRequestV1 {
                 task,
                 tool,
                 authority,
+                mcp_definition_changed,
+                mcp_definition_digest,
+                mcp_definition_change,
             } => SurfaceInteractionRequest::BackgroundApproval {
                 task: task.into_live(),
                 tool,
                 authority: authority.into_live(),
+                mcp_definition_changed,
+                mcp_definition_digest,
+                mcp_definition_change,
             },
         }
     }
@@ -3253,7 +3277,7 @@ impl SurfaceCommitIndex {
 }
 
 #[cfg(any(test, feature = "test-utils"))]
-static TERMINAL_APPEND_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+static TERMINAL_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
 #[cfg(test)]
 static GOAL_CONTINUATION_APPEND_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 #[cfg(test)]
@@ -3334,6 +3358,8 @@ static ACTIVE_TASK_ADOPTION_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usi
 static GENERATION_APPEND_FAILURES: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
 #[cfg(test)]
 static ADMISSION_REPAIR_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+#[cfg(test)]
+static ITEM_REMOVAL_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
 #[cfg(test)]
 static MANUAL_COMPACTION_COMPLETION_APPEND_FAILURES: OnceLock<Mutex<HashMap<PathBuf, usize>>> =
     OnceLock::new();
@@ -3525,11 +3551,17 @@ impl JsonlSurfaceCommitLedger {
 
     #[cfg(any(test, feature = "test-utils"))]
     pub fn inject_terminal_append_failure_once(path: impl Into<PathBuf>) {
+        Self::inject_terminal_append_failures(path, 1);
+    }
+
+    /// Fails the next `count` appends of a batch that ends an operation.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn inject_terminal_append_failures(path: impl Into<PathBuf>, count: usize) {
         TERMINAL_APPEND_FAILURES
-            .get_or_init(|| Mutex::new(HashSet::new()))
+            .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(path.into());
+            .insert(path.into(), count);
     }
 
     #[cfg(test)]
@@ -3793,6 +3825,25 @@ impl JsonlSurfaceCommitLedger {
             .insert(path.into(), count);
     }
 
+    /// Fails the next `count` appends of a batch that removes items.
+    #[cfg(test)]
+    pub(crate) fn inject_item_removal_append_failures(path: impl Into<PathBuf>, count: usize) {
+        ITEM_REMOVAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(path.into(), count);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_item_removal_append_failures(path: impl Into<PathBuf>) {
+        ITEM_REMOVAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&path.into());
+    }
+
     #[cfg(test)]
     pub(crate) fn clear_admission_repair_append_failures(path: impl Into<PathBuf>) {
         ADMISSION_REPAIR_APPEND_FAILURES
@@ -3834,12 +3885,21 @@ impl JsonlSurfaceCommitLedger {
                 SurfaceEvent::Operation(OperationPatch::Terminal { .. })
             )
         });
-        is_terminal
-            && TERMINAL_APPEND_FAILURES
-                .get_or_init(|| Mutex::new(HashSet::new()))
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .remove(&self.path)
+        if !is_terminal {
+            return false;
+        }
+        let mut failures = TERMINAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(left) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        *left -= 1;
+        if *left == 0 {
+            failures.remove(&self.path);
+        }
+        true
     }
 
     #[cfg(test)]
@@ -3982,6 +4042,32 @@ impl JsonlSurfaceCommitLedger {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .remove(&self.path)
+    }
+
+    #[cfg(test)]
+    fn take_item_removal_append_failure(&self, batch: &SurfaceCommitBatch) -> bool {
+        let removes_items = batch.events.as_slice().iter().any(|event| {
+            matches!(
+                &event.event,
+                SurfaceEvent::Item(super::ItemPatch::Removed { .. })
+            )
+        });
+        if !removes_items {
+            return false;
+        }
+        let mut failures = ITEM_REMOVAL_APPEND_FAILURES
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(count) = failures.get_mut(&self.path) else {
+            return false;
+        };
+        if *count <= 1 {
+            failures.remove(&self.path);
+        } else {
+            *count -= 1;
+        }
+        true
     }
 
     #[cfg(test)]
@@ -4674,6 +4760,10 @@ impl SurfaceCommitLedger for JsonlSurfaceCommitLedger {
             return Err(SurfaceLedgerError::AppendFailed);
         }
         #[cfg(test)]
+        if self.take_item_removal_append_failure(batch) {
+            return Err(SurfaceLedgerError::AppendFailed);
+        }
+        #[cfg(test)]
         if self.take_manual_compaction_completion_append_failure(batch) {
             return Err(SurfaceLedgerError::AppendFailed);
         }
@@ -5224,4 +5314,95 @@ fn lease_paths_match(lock_path: &Path, epoch_path: &Path) -> bool {
         && epoch_path
             .extension()
             .is_some_and(|extension| extension == "epoch")
+}
+
+#[cfg(test)]
+mod interaction_request_tests {
+    use super::*;
+
+    /// The ledger leaves the changed-tool flag out when false, so a request
+    /// recorded before the flag existed reads back the same, and keeps it
+    /// when true.
+    #[test]
+    fn a_recorded_request_keeps_the_changed_mcp_definition_flag_only_when_set() {
+        let plain = crate::runtime_host::test_support::computer_approval_view("fixture").request;
+        let mut flagged = plain.clone();
+        let SurfaceInteractionRequest::ToolApproval {
+            mcp_definition_changed,
+            ..
+        } = &mut flagged
+        else {
+            unreachable!("the fixture is a tool approval");
+        };
+        *mcp_definition_changed = true;
+        for (request, changed) in [(plain, false), (flagged, true)] {
+            let stored =
+                serde_json::to_value(StoredInteractionRequestV1::from_live(&request).unwrap())
+                    .unwrap();
+            assert_eq!(
+                stored["ToolApproval"]
+                    .get("mcp_definition_changed")
+                    .is_some(),
+                changed
+            );
+            let read: StoredInteractionRequestV1 = serde_json::from_value(stored).unwrap();
+            assert!(read.into_live() == request);
+        }
+    }
+
+    /// A parked card names the changed definition it showed and what
+    /// changed, so that its approval confirms that one after a restart too;
+    /// a card without them is recorded as before.
+    #[test]
+    fn a_recorded_background_approval_keeps_the_definition_it_showed() {
+        let SurfaceInteractionRequest::ToolApproval {
+            tool, authority, ..
+        } = crate::runtime_host::test_support::computer_approval_view("fixture").request
+        else {
+            unreachable!("the fixture is a tool approval");
+        };
+        let parked = |digest: Option<&str>| SurfaceInteractionRequest::BackgroundApproval {
+            task: SurfaceTaskFence {
+                task_id: crate::runtime_surface::SurfaceTaskId::try_new("task-1").unwrap(),
+                task_revision: crate::runtime_surface::TaskRevision::try_new(1).unwrap(),
+                background_owner: None,
+            },
+            tool: tool.clone(),
+            authority: authority.clone(),
+            mcp_definition_changed: digest.is_some(),
+            mcp_definition_digest: digest.map(|digest| NonEmptyText::try_new(digest).unwrap()),
+            mcp_definition_change: digest
+                .map(|_| DisplayText::new("Changed since 2026-12-21: description.")),
+        };
+        for request in [parked(None), parked(Some("digest-of-the-change"))] {
+            let stored =
+                serde_json::to_value(StoredInteractionRequestV1::from_live(&request).unwrap())
+                    .unwrap();
+            let SurfaceInteractionRequest::BackgroundApproval {
+                mcp_definition_digest,
+                mcp_definition_change,
+                ..
+            } = &request
+            else {
+                unreachable!("a parked card");
+            };
+            assert_eq!(
+                stored["BackgroundApproval"].get("mcp_definition_digest"),
+                mcp_definition_digest
+                    .as_ref()
+                    .map(|digest| serde_json::json!(digest.as_str()))
+                    .as_ref()
+            );
+            assert_eq!(
+                stored["BackgroundApproval"].get("mcp_definition_change"),
+                mcp_definition_change
+                    .as_ref()
+                    .map(|note| serde_json::json!(note.as_str()))
+                    .as_ref(),
+                "what the card showed is recorded, and left out when absent"
+            );
+            let read: StoredInteractionRequestV1 = serde_json::from_value(stored).unwrap();
+            assert!(read.into_live() == request);
+        }
+    }
 }

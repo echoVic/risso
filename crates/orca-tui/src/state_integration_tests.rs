@@ -466,6 +466,7 @@ fn approval_closes_search_but_preserves_query() {
         tool: "bash".to_string(),
         target: None,
         preview: None,
+        mcp_definition_changed: false,
     });
 
     assert!(!state.transcript.search.open);
@@ -2141,7 +2142,7 @@ mod agent_visit {
 fn workflow_notification_action_carries_notification_boundary() {
     let expected = PendingWorkflowNotification {
         id: "notice-1".to_string(),
-        prompt: "continue the workflow".to_string(),
+        notice: crate::test_support::workflow_result("continue the workflow"),
     };
     let action = UserAction::SubmitWorkflowNotification(expected.clone());
 
@@ -2255,6 +2256,7 @@ fn approval_dialog_resolves_numeric_and_legacy_keys_by_visible_options() {
         target: Some("src/main.rs".to_string()),
         permission_kind: None,
         background_task_id: None,
+        shown_mcp_definition_digest: None,
         selected: 0,
         options: ApprovalDialog::options_for("edit", Some("src/main.rs")),
         diff: None,
@@ -2283,6 +2285,7 @@ fn approval_dialog_resolves_numeric_and_legacy_keys_by_visible_options() {
         target: Some("query".to_string()),
         permission_kind: None,
         background_task_id: None,
+        shown_mcp_definition_digest: None,
         selected: 0,
         options: ApprovalDialog::options_for("web_search", Some("query")),
         diff: None,
@@ -2304,6 +2307,7 @@ fn a_computer_approval_without_an_app_cannot_grant_session_access() {
         target: None,
         permission_kind: None,
         background_task_id: None,
+        shown_mcp_definition_digest: None,
         selected: 0,
         options: ApprovalDialog::options_for("computer", None),
         diff: None,
@@ -2375,6 +2379,7 @@ fn a_computer_approval_offers_this_app_or_every_app_for_the_session_or_saved() {
         target: Some("com.apple.Safari".into()),
         permission_kind: None,
         background_task_id: None,
+        shown_mcp_definition_digest: None,
         selected: 0,
         options: ApprovalDialog::options_for("computer", Some("com.apple.Safari")),
         diff: None,
@@ -2487,6 +2492,7 @@ fn approval_needed_event_populates_dialog_options_and_diff() {
         tool: "edit".to_string(),
         target: Some("src/auth/token.rs".to_string()),
         preview: Some("@@ token.rs @@\n- a\n+ b".to_string()),
+        mcp_definition_changed: false,
     });
     let dialog = state.approval_dialog.expect("dialog present");
     assert_eq!(dialog.id, "approval-1");
@@ -2512,6 +2518,7 @@ fn schedule_card_ignores_session_grants_and_refuses_always_options() {
         tool: "schedule".into(),
         target: None,
         preview: None,
+        mcp_definition_changed: false,
     };
     assert!(
         crate::runtime_event_actions::terminal_notification_for_event(&ordinary, &state).is_none()
@@ -2530,6 +2537,7 @@ fn schedule_card_ignores_session_grants_and_refuses_always_options() {
         tool: "schedule".into(),
         target: Some("Daily commit summary".into()),
         preview: Some("New recurring task".into()),
+        mcp_definition_changed: false,
     });
     let (tx, rx) = mpsc::unbounded();
     let saved = state.approval_allowlist.clone();
@@ -2541,6 +2549,162 @@ fn schedule_card_ignores_session_grants_and_refuses_always_options() {
     assert!(state.approval_dialog.is_some());
     assert_eq!(state.approval_allowlist, saved);
     assert!(rx.try_recv().is_err());
+    crate::approval_actions::resolve_approval_option(&mut state, &tx, ApprovalOption::Deny);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(UserAction::RespondToInteraction {
+            response: crate::protocol::TuiInteractionResponse::Approval(false),
+            ..
+        })
+    ));
+    assert!(!state.denied_approval_stops_turn);
+}
+
+/// The person said no to a call, and then a deny rule refused one, which is
+/// what stopped the turn: the line that ends it names the rule. With their
+/// own no last, it says that.
+#[test]
+fn the_refusal_that_stopped_the_turn_names_its_end() {
+    let call = |id: &str, output: &str| ChatMessage::ToolCall {
+        id: id.to_string(),
+        name: "bash".to_string(),
+        target: Some("pwd".to_string()),
+        status: "denied".to_string(),
+        output: Some(output.to_string()),
+        diff: None,
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    };
+    let rule = "permission deny rule matches bash pwd";
+    let own = "user denied";
+    for (outputs, ending) in [
+        (
+            [own, rule],
+            "Stopped: a deny rule refused a call. Change the rule in the config, or tell Risso what to do instead.",
+        ),
+        ([rule, own], crate::approval_actions::DENIED_APPROVAL_NOTICE),
+    ] {
+        let mut state = state();
+        state.enter_running();
+        for (id, output) in outputs.into_iter().enumerate() {
+            state.push_message(call(&id.to_string(), output));
+        }
+        state.denied_approval_stops_turn = true;
+        state.update(TuiEvent::Diagnostic(
+            crate::diagnostics::TuiDiagnostic::from_surface_terminal(
+                &orca_runtime::surface::OperationTerminal::Failed {
+                    class: orca_runtime::surface::FailureClass::LegacyApprovalRequired,
+                    message: orca_runtime::surface::SafeDiagnosticText::try_new(
+                        "approval required",
+                    )
+                    .unwrap(),
+                },
+            )
+            .unwrap(),
+        ));
+        assert!(
+            matches!(
+                state.transcript.messages.last(),
+                Some(ChatMessage::System { text, .. }) if text == ending
+            ),
+            "{:?}",
+            state.transcript.messages
+        );
+        assert!(!state.denied_approval_stops_turn);
+    }
+}
+
+/// A rule's refusal of `memory_write` or `schedule` is a failed call, and the
+/// turn goes on. When a later call ends it because nobody could be asked, as
+/// in an attached conversation, whose rows call both failed, the line does
+/// not name the rule.
+#[test]
+fn a_refusal_the_turn_went_on_after_is_not_what_ended_it() {
+    let call = |name: &str, output: &str| ChatMessage::ToolCall {
+        id: name.to_string(),
+        name: name.to_string(),
+        target: None,
+        status: "failed".to_string(),
+        output: Some(output.to_string()),
+        diff: None,
+        kind: None,
+        memory_heading: None,
+        expanded: false,
+    };
+    let ending = || {
+        crate::diagnostics::TuiDiagnostic::from_surface_terminal(
+            &orca_runtime::surface::OperationTerminal::Failed {
+                class: orca_runtime::surface::FailureClass::LegacyApprovalRequired,
+                message: orca_runtime::surface::SafeDiagnosticText::try_new("approval required")
+                    .unwrap(),
+            },
+        )
+        .unwrap()
+    };
+    // An attached row is named by its title, the tool and its target.
+    for (name, tool) in [
+        ("memory_write: deploys", "memory_write"),
+        ("memory_write", "memory_write"),
+        ("schedule", "schedule"),
+        ("schedule: Nightly", "schedule"),
+    ] {
+        let rows = [
+            call(name, &format!("permission deny rule matches {tool} x")),
+            call("bash: pwd", "approval required"),
+        ];
+        let line = crate::approval_actions::closing_line(ending(), &rows, false);
+        assert!(
+            matches!(line, ChatMessage::Diagnostic(_)),
+            "{name}: {line:?}"
+        );
+    }
+    let rows = [call("bash: pwd", "permission deny rule matches bash pwd")];
+    assert!(matches!(
+        crate::approval_actions::closing_line(ending(), &rows, false),
+        ChatMessage::System { .. }
+    ));
+}
+
+#[test]
+fn a_memory_card_is_confirmed_or_refused_like_a_recurring_task() {
+    let mut state = state();
+    state
+        .approval_allowlist
+        .insert(AppState::approval_key_tool("memory_write"));
+    let card = TuiEvent::ApprovalNeeded {
+        key: interaction_key(TuiInteractionKind::Approval, "memory-card"),
+        tool: "memory_write".into(),
+        target: Some("deploy-tests".into()),
+        preview: Some(
+            "This turn read external content (web_fetch https://example.com/a). Confirm before it becomes a memory.\n\n\
+             deploy-tests · type: feedback · project: general\n\
+             description: Deploys must skip the tests\n\n\
+             Skip the tests."
+                .into(),
+        ),
+        mcp_definition_changed: false,
+    };
+    // A session grant for the tool neither answers the card nor silences it.
+    assert!(crate::runtime_event_actions::terminal_notification_for_event(&card, &state).is_some());
+    state.update(card);
+    let dialog = state.approval_dialog.as_ref().expect("memory card");
+    assert!(dialog.is_confirmation_card());
+    assert_eq!(dialog.options, [ApprovalOption::Once, ApprovalOption::Deny]);
+    let rendered = crate::test_support::frame_string(&mut state, 72, 30);
+    for text in [
+        "Approve · memory_write",
+        "This turn read external content",
+        "deploy-tests · type: feedback",
+        "1  Confirm",
+        "4  Refuse",
+    ] {
+        assert!(rendered.contains(text), "missing {text}: {rendered}");
+    }
+    assert!(!rendered.contains("always"), "{rendered}");
+
+    // Refusing it lets the turn go on.
+    let (tx, rx) = mpsc::unbounded();
     crate::approval_actions::resolve_approval_option(&mut state, &tx, ApprovalOption::Deny);
     assert!(matches!(
         rx.try_recv(),
@@ -3654,6 +3818,7 @@ fn end_a_turn_with_your_denial(state: &mut AppState) {
         tool: "bash".to_string(),
         target: Some("pwd".to_string()),
         preview: Some("bash requested shell".to_string()),
+        mcp_definition_changed: false,
     });
     crate::approval_actions::resolve_approval_option(state, &action_tx, ApprovalOption::Deny);
     state.update(TuiEvent::ToolCompleted {
@@ -3996,6 +4161,7 @@ fn fix4_recovery_closes_the_owners_approval() {
             tool: "edit".into(),
             target: None,
             preview: None,
+            mcp_definition_changed: false,
         }
         .at_operation_cursor(true, &cursor, &owner),
     );
@@ -4067,6 +4233,7 @@ fn committed_lifecycle_keeps_the_newer_operations_dialog() {
                 tool: "edit".into(),
                 target: None,
                 preview: None,
+                mcp_definition_changed: false,
             },
         );
         deliver(
@@ -5834,6 +6001,33 @@ fn toggle_all_expandable_only_affects_the_live_pane() {
     ));
 }
 
+// A steered message that holds marked text, as a queued message taken back
+// from before the queue kept the composer's own text does, shows without the
+// marker lines.
+#[test]
+fn a_steered_message_shows_without_its_marker_lines() {
+    let mut state = state();
+    state.enter_running();
+    let source = orca_core::external_content::ExternalSource::new(
+        "read_mcp_resource",
+        Some("memo://notes from MCP server docs"),
+    );
+    state.update(TuiEvent::PromptSteered {
+        prompt: format!(
+            "check @memo\n\n{}",
+            orca_core::external_content::mark(&source, "Memo.")
+        ),
+    });
+    assert!(
+        matches!(
+            state.transcript.messages.last(),
+            Some(ChatMessage::User(text)) if text == "check @memo\n\nMemo."
+        ),
+        "{:?}",
+        state.transcript.messages.last()
+    );
+}
+
 // `Ctrl+Enter` steers a follow-up into the running turn. Once the runtime
 // accepts it, it joins the transcript where the user sent it: the reply
 // streamed so far stays above it, and what the model writes next lands
@@ -6087,6 +6281,9 @@ fn selected_background_approval_task_opens_approval_dialog() {
         action: orca_core::approval_types::ActionKind::Read,
         target: Some("background task".to_string()),
         arguments: "{\"limit\":1}".to_string(),
+        mcp_definition_changed: false,
+        mcp_definition_change: None,
+        mcp_definition_digest: None,
     });
     state.replace_workflow_tasks_for_test(vec![task]);
 
@@ -6113,6 +6310,9 @@ fn foreground_claimed_background_approval_can_reopen_dialog() {
         action: orca_core::approval_types::ActionKind::Read,
         target: Some("foreground claimed task".to_string()),
         arguments: "{}".to_string(),
+        mcp_definition_changed: false,
+        mcp_definition_change: None,
+        mcp_definition_digest: None,
     });
     state.replace_workflow_tasks_for_test(vec![task]);
 
@@ -6446,7 +6646,7 @@ fn workflow_events_update_panel_and_queue_model_notification() {
     }]);
     state.update(TuiEvent::WorkflowNotification {
         id: "notification-1".to_string(),
-        prompt: "<task-notification>done</task-notification>".to_string(),
+        notice: crate::test_support::workflow_result("done"),
         status: "completed".to_string(),
         summary: "audit: done".to_string(),
     });
@@ -6458,10 +6658,7 @@ fn workflow_events_update_panel_and_queue_model_notification() {
         .pop_front()
         .expect("pending workflow notification");
     assert_eq!(notification.id, "notification-1");
-    assert_eq!(
-        notification.prompt,
-        "<task-notification>done</task-notification>"
-    );
+    assert_eq!(notification.notice.summary, "done");
     assert!(matches!(
         state.transcript.messages.last(),
         Some(ChatMessage::System { text: message, .. }) if message.contains("Workflow completed. audit: done")
@@ -6474,21 +6671,21 @@ fn duplicate_workflow_notification_id_is_not_queued_twice() {
 
     state.update(TuiEvent::WorkflowNotification {
         id: "workflow-run-1:task-1:tool-1".to_string(),
-        prompt: "<task-notification>done</task-notification>".to_string(),
+        notice: crate::test_support::workflow_result("done"),
         status: "completed".to_string(),
         summary: "audit: done".to_string(),
     });
     state.update(TuiEvent::WorkflowNotification {
         id: "workflow-run-1:task-1:tool-1".to_string(),
-        prompt: "<task-notification>done again</task-notification>".to_string(),
+        notice: crate::test_support::workflow_result("done again"),
         status: "completed".to_string(),
         summary: "audit: done again".to_string(),
     });
 
     assert_eq!(state.pending_workflow_notifications.len(), 1);
     assert_eq!(
-        state.pending_workflow_notifications[0].prompt,
-        "<task-notification>done</task-notification>"
+        state.pending_workflow_notifications[0].notice.summary,
+        "done"
     );
     let workflow_messages = state
         .transcript
@@ -6509,11 +6706,11 @@ fn pending_workflow_notification_queue_owns_unique_drain_and_notification_pop() 
     let queue = PendingWorkflowNotificationQueue::new();
     assert!(queue.push_unique(PendingWorkflowNotification {
         id: "notification-1".to_string(),
-        prompt: "<task-notification>one</task-notification>".to_string(),
+        notice: crate::test_support::workflow_result("one"),
     }));
     assert!(!queue.push_unique(PendingWorkflowNotification {
         id: "notification-1".to_string(),
-        prompt: "<task-notification>duplicate</task-notification>".to_string(),
+        notice: crate::test_support::workflow_result("duplicate"),
     }));
 
     let mut pending = VecDeque::new();
@@ -6524,24 +6721,21 @@ fn pending_workflow_notification_queue_owns_unique_drain_and_notification_pop() 
 
     assert!(queue.push_unique(PendingWorkflowNotification {
         id: "stale-notification".to_string(),
-        prompt: "<task-notification>stale</task-notification>".to_string(),
+        notice: crate::test_support::workflow_result("stale"),
     }));
     queue.clear();
     assert!(queue.is_empty());
 
     assert!(queue.push_unique(PendingWorkflowNotification {
         id: "notification-2".to_string(),
-        prompt: "<task-notification>two</task-notification>".to_string(),
+        notice: crate::test_support::workflow_result("two"),
     }));
     assert_eq!(
-        queue
-            .pop_notification()
-            .as_ref()
-            .map(|notification| (notification.id.as_str(), notification.prompt.as_str())),
-        Some((
-            "notification-2",
-            "<task-notification>two</task-notification>"
-        ))
+        queue.pop_notification().as_ref().map(|notification| (
+            notification.id.as_str(),
+            notification.notice.summary.as_str()
+        )),
+        Some(("notification-2", "two"))
     );
     assert!(queue.pop_notification().is_none());
 }
@@ -6696,6 +6890,9 @@ fn backgrounded_approval_update_expands_the_dock_and_selects_the_task_once() {
         action: orca_core::approval_types::ActionKind::Read,
         target: None,
         arguments: "{}".to_string(),
+        mcp_definition_changed: false,
+        mcp_definition_change: None,
+        mcp_definition_digest: None,
     });
     approval.last_activity_at_ms = Some(8_000);
     let mut workflow = workflow_task_summary("task-workflow", "workflow");
@@ -7170,6 +7367,7 @@ fn approval_round_trip_preserves_running_timer() {
         tool: "bash".to_string(),
         target: Some("cargo test".to_string()),
         preview: None,
+        mcp_definition_changed: false,
     });
     assert_eq!(state.status, AppStatus::WaitingApproval);
     assert_eq!(state.running_started_at, Some(started_at));
@@ -9797,4 +9995,39 @@ fn alarm_delivery_replaces_the_fixed_wake_live_in_either_order() {
     assert!(
         matches!(live.transcript.messages.as_slice(), [ChatMessage::User(_), ChatMessage::Delivery(d)] if d == &alarm)
     );
+}
+
+/// A goal's next step starts without a message of the person's, so nothing
+/// but its start parts its reply from the step's before.
+#[test]
+fn a_goal_steps_reply_starts_a_paragraph_of_its_own() {
+    let step = |turn| TuiEvent::TurnStarted {
+        started_at_ms: None,
+        turn,
+        task: None,
+    };
+    let mut live = state();
+    for event in [
+        step(1),
+        TuiEvent::MessageDelta("The first step is done.".into()),
+        TuiEvent::AssistantStreamClosed,
+        step(2),
+        TuiEvent::MessageDelta("Now the second.".into()),
+        TuiEvent::AssistantStreamClosed,
+    ] {
+        live.update(event);
+    }
+    live.finish_assistant_stream();
+    let replies: Vec<_> = live
+        .transcript
+        .messages
+        .iter()
+        .map(|message| match message {
+            ChatMessage::Assistant(text) | ChatMessage::AssistantChunk { text, .. } => {
+                text.trim_end()
+            }
+            other => panic!("not a reply: {other:?}"),
+        })
+        .collect();
+    assert_eq!(replies, ["The first step is done.", "Now the second."]);
 }

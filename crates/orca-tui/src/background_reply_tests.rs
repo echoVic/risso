@@ -1,0 +1,1959 @@
+//! A turn in the background whose model replies with several tool calls,
+//! end to end through the runtime and the terminal UI: the reply parks on
+//! its first call, and once that call is answered every other call of the
+//! reply meets the usual approval gate.
+
+use orca_core::approval_types::ApprovalMode;
+use orca_core::task_types::{TaskStatus, TaskType};
+
+use crate::protocol::{TuiEvent, UserAction};
+use crate::test_support::OrcaHomeGuard;
+use crate::test_support::hosted_tui::{HeldModel, HeldRequest, Tui, config};
+use crate::types::{AppState, ApprovalDialog, ApprovalOption};
+
+/// `orca` in `mode` with a model that answers when the test says. The
+/// first message of the new conversation moves to the background before
+/// the model answers. Returns the home, the model, its request, held,
+/// and the TUI last.
+fn a_first_turn_in_the_background(
+    mode: ApprovalMode,
+) -> (OrcaHomeGuard, HeldModel, HeldRequest, Tui) {
+    a_first_turn_in_the_background_with(mode, |_| {})
+}
+
+/// [`a_first_turn_in_the_background`], with the config `configure` sets.
+fn a_first_turn_in_the_background_with(
+    mode: ApprovalMode,
+    configure: impl FnOnce(&mut orca_core::config::RunConfig),
+) -> (OrcaHomeGuard, HeldModel, HeldRequest, Tui) {
+    let home = crate::test_support::isolate_orca_home();
+    let mut config = config(home.path(), Vec::new());
+    config.approval_mode = mode;
+    configure(&mut config);
+    let model = HeldModel::serve(&mut config);
+    let mut tui = Tui::start(config);
+    tui.send("Look at the files.");
+    let request = model.next();
+    move_the_turn_to_the_background(&mut tui);
+    (home, model, request, tui)
+}
+
+/// Moves the turn `tui` is running to the background, as Ctrl+B does.
+fn move_the_turn_to_the_background(tui: &mut Tui) {
+    let action_tx = tui.state.event_tx.clone();
+    crate::running_actions::handle_running_shortcut(
+        crate::shortcuts::RunningShortcut::BackgroundCurrentTurn,
+        &mut tui.state,
+        &action_tx,
+    );
+    tui.until("the turn to move to the background", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .any(|task| task.task_type == TaskType::MainSession && task.is_backgrounded)
+    });
+}
+
+/// Whether a call of the conversation's turn waits in the dock.
+fn parked(state: &AppState) -> bool {
+    state
+        .workflow_tasks()
+        .iter()
+        .any(crate::workflow_panel::is_pending_background_approval)
+}
+
+/// Whether the conversation's turn has ended `status`.
+fn the_turn_is(state: &AppState, status: TaskStatus) -> bool {
+    state
+        .workflow_tasks()
+        .iter()
+        .any(|task| task.task_type == TaskType::MainSession && task.status == status)
+}
+
+/// The card of a call that asks in the conversation, if one is open.
+fn a_card_in_the_conversation(state: &AppState) -> Option<&ApprovalDialog> {
+    state
+        .approval_dialog
+        .as_ref()
+        .filter(|card| card.interaction.is_some() && card.background_task_id.is_none())
+}
+
+/// Answers the card `tui` has open with `option`.
+fn answer(tui: &mut Tui, option: ApprovalOption) {
+    let action_tx = tui.state.event_tx.clone();
+    crate::approval_actions::resolve_approval_option(&mut tui.state, &action_tx, option);
+}
+
+/// Opens the card of the call waiting in the dock and checks it names
+/// `tool`.
+fn open_the_parked_card(tui: &mut Tui, tool: &str) {
+    tui.until("the dock to count the call", parked);
+    assert!(tui.state.open_pending_background_approval_dialog());
+    assert_eq!(
+        tui.state
+            .approval_dialog
+            .as_ref()
+            .map(|card| card.tool.as_str()),
+        Some(tool)
+    );
+}
+
+/// The ids of the tool calls the request `body` holds, in order, and the
+/// ids its tool results answer, in order.
+fn calls_and_results(body: &serde_json::Value) -> (Vec<String>, Vec<String>) {
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+    for message in body["messages"].as_array().into_iter().flatten() {
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            calls.push(call["id"].as_str().unwrap_or_default().to_string());
+        }
+        if message["role"] == "tool" {
+            results.push(
+                message["tool_call_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            );
+        }
+    }
+    (calls, results)
+}
+
+/// Checks the request `body` holds the calls `ids` and exactly one result
+/// for each, as a provider requires.
+fn each_call_has_one_result(body: &serde_json::Value, ids: &[&str]) {
+    let (calls, results) = calls_and_results(body);
+    assert_eq!(calls, ids, "the calls the model hears of: {body}");
+    assert_eq!(results, ids, "the results the model hears: {body}");
+}
+
+/// Checks the request `body` holds no call of a reply without its
+/// result, as a provider requires.
+fn no_call_lacks_its_result(body: &serde_json::Value) {
+    let (calls, results) = calls_and_results(body);
+    assert_eq!(calls, results, "each call has its one result: {body}");
+}
+
+/// The rows of the call `id` in the conversation, as (target, status).
+fn rows_of(state: &AppState, id: &str) -> Vec<(Option<String>, String)> {
+    state
+        .transcript
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            crate::transcript_state::ChatMessage::ToolCall {
+                id: row,
+                target,
+                status,
+                ..
+            } if row == id => Some((target.clone(), status.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether the call `id` has one row, which names `command` and says
+/// `status`.
+fn one_row(state: &AppState, id: &str, command: &str, status: &str) -> bool {
+    rows_of(state, id) == [(Some(command.to_string()), status.to_string())]
+}
+
+/// Checks each call of `calls`, as (id, command, status), has exactly one
+/// row, which names its command and says `status`.
+fn one_row_per_call(state: &AppState, calls: &[(&str, &str, &str)]) {
+    for (id, command, status) in calls {
+        assert!(
+            one_row(state, id, command, status),
+            "{id}: {:?}",
+            rows_of(state, id)
+        );
+    }
+}
+
+/// Two calls the mode runs without asking: the reply parks on the first,
+/// the TUI lets it go on, and both run without a card.
+#[test]
+fn a_reply_with_two_calls_the_mode_runs_runs_both() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+
+    request.calls(
+        &[
+            ("read_file", serde_json::json!({"path": "one.txt"})),
+            ("read_file", serde_json::json!({"path": "two.txt"})),
+        ],
+        120,
+    );
+
+    tui.until("the TUI to let the reply go on", |state| {
+        !state.continued_background_approvals.is_empty()
+    });
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    assert!(tui.state.approval_dialog.is_none());
+    request.say("Both read.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.quit();
+}
+
+/// The first call needs nobody, the second does: the person is still
+/// asked for the second, in the conversation.
+#[test]
+fn a_later_call_that_needs_the_person_asks_after_the_first_goes_on() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+
+    request.calls(
+        &[
+            ("read_file", serde_json::json!({"path": "one.txt"})),
+            ("bash", serde_json::json!({"command": "echo second"})),
+        ],
+        120,
+    );
+
+    tui.until("the second call to ask", |state| {
+        a_card_in_the_conversation(state).is_some()
+    });
+    let card = a_card_in_the_conversation(&tui.state).unwrap();
+    assert_eq!(card.tool, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.quit();
+}
+
+/// Allowing the parked first call approves that call only: the second
+/// asks, in the conversation, and once allowed both have run.
+#[test]
+fn allowing_the_parked_call_leaves_the_next_call_to_ask() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("bash", serde_json::json!({"command": "echo second"})),
+        ],
+        120,
+    );
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+
+    tui.until("the second call to ask", |state| {
+        a_card_in_the_conversation(state).is_some()
+    });
+    let card = a_card_in_the_conversation(&tui.state).unwrap();
+    assert_eq!(card.tool, "bash");
+    assert!(
+        card.target
+            .as_deref()
+            .is_some_and(|target| target.contains("echo second")),
+        "the card asks for the second call: {:?}",
+        card.target
+    );
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.quit();
+}
+
+/// Three calls, two of them reads that run as one batch: the parked
+/// first call is allowed, and the reads run without asking.
+#[test]
+fn a_reply_with_a_batch_of_reads_after_the_parked_call_runs_them_all() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("read_file", serde_json::json!({"path": "one.txt"})),
+            ("read_file", serde_json::json!({"path": "two.txt"})),
+        ],
+        120,
+    );
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2", "call-3"]);
+    assert!(a_card_in_the_conversation(&tui.state).is_none());
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.quit();
+}
+
+/// Denying the parked first call ends the turn without running any call
+/// of the reply, and the conversation the model hears next is valid: no
+/// call lacks its result.
+#[test]
+fn denying_the_parked_call_ends_the_turn_and_runs_no_call() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("bash", serde_json::json!({"command": "echo second"})),
+        ],
+        120,
+    );
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Deny);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+    assert!(a_card_in_the_conversation(&tui.state).is_none());
+
+    tui.send("What now?");
+    let request = model.next();
+    no_call_lacks_its_result(&request.body);
+    request.say("Nothing.", 150);
+    tui.until_event("the next turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// Stopping a turn parked on the first of two calls ends it, and the
+/// conversation the model hears next is whole.
+#[test]
+fn stopping_a_turn_parked_on_one_of_two_calls_ends_it() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("bash", serde_json::json!({"command": "echo second"})),
+        ],
+        120,
+    );
+    tui.until("the dock to count the call", parked);
+    let task_id = tui
+        .state
+        .workflow_tasks()
+        .iter()
+        .find(|task| task.task_type == TaskType::MainSession)
+        .map(|task| task.id.clone())
+        .expect("the turn in the background");
+    tui.state
+        .event_tx
+        .send(UserAction::StopTask {
+            task_id,
+            origin: orca_runtime::surface::StopOrigin::AgentsPanel,
+            target: None,
+        })
+        .unwrap();
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+
+    tui.send("What now?");
+    let request = model.next();
+    no_call_lacks_its_result(&request.body);
+    request.say("Nothing.", 150);
+    tui.until_event("the next turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// A turn parked on the first of two calls survives a quit: after the
+/// conversation is resumed, the card opens, and allowing it leaves the
+/// second call to ask.
+#[test]
+fn a_reply_with_two_calls_parked_before_a_quit_goes_on_after_a_resume() {
+    let (home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("bash", serde_json::json!({"command": "echo second"})),
+        ],
+        120,
+    );
+    tui.until("the dock to count the call", parked);
+    let session = tui
+        .control()
+        .runtime_thread()
+        .and_then(|thread| thread.session_id().map(str::to_string))
+        .expect("the conversation is saved");
+    let mut config = tui.run_config().clone();
+    tui.quit();
+
+    config.history_mode = orca_core::config::HistoryMode::Resume(session);
+    let mut tui = Tui::start(config);
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+    tui.until("the second call to ask", |state| {
+        a_card_in_the_conversation(state).is_some()
+    });
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.quit();
+    drop(home);
+}
+
+/// The id of the conversation's turn in the dock.
+fn the_turn_id(state: &AppState) -> String {
+    state
+        .workflow_tasks()
+        .iter()
+        .find(|task| task.task_type == TaskType::MainSession)
+        .map(|task| task.id.clone())
+        .expect("the conversation's turn")
+}
+
+/// A turn brought back to the foreground before the model answers goes on
+/// as a foreground turn: its call asks in the conversation, and runs once
+/// allowed.
+#[test]
+fn a_reply_to_a_turn_brought_back_before_it_came_asks_in_the_conversation() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+    });
+
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("read_file", serde_json::json!({"path": "a.txt"})),
+        ],
+        120,
+    );
+    tui.until("the call to ask", |state| {
+        state
+            .approval_dialog
+            .as_ref()
+            .is_some_and(|card| card.tool == "bash")
+    });
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    request.say("Done.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    one_row_per_call(
+        &tui.state,
+        &[
+            ("call-1", "echo first", "completed"),
+            // There is no such file.
+            ("call-2", "a.txt", "failed"),
+        ],
+    );
+    tui.quit();
+}
+
+/// A turn brought back before its model answered, and parked on the
+/// reply's call, ends on a stop, and the conversation goes on.
+#[test]
+fn stopping_a_turn_brought_back_and_parked_ends_it() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask {
+            task_id: task_id.clone(),
+        })
+        .unwrap();
+    tui.until("the turn to come back", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+    });
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the dock to count the call", parked);
+    tui.state.approval_dialog = None;
+    tui.state
+        .event_tx
+        .send(UserAction::StopTask {
+            task_id,
+            origin: orca_runtime::surface::StopOrigin::AgentsPanel,
+            target: None,
+        })
+        .unwrap();
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+
+    tui.send("What now?");
+    let request = model.next();
+    no_call_lacks_its_result(&request.body);
+    request.say("Nothing.", 150);
+    tui.until_event("the next turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// A turn brought back before its model answered, whose reply holds calls
+/// the mode runs, runs them without a card.
+#[test]
+fn a_reply_to_a_turn_brought_back_that_the_mode_runs_runs_without_a_card() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+    });
+    request.calls(
+        &[
+            ("read_file", serde_json::json!({"path": "a.txt"})),
+            ("read_file", serde_json::json!({"path": "b.txt"})),
+        ],
+        120,
+    );
+    tui.until("the TUI to let the call go on", |state| {
+        !state.continued_background_approvals.is_empty()
+    });
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    assert!(tui.state.approval_dialog.is_none());
+    request.say("Done.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// Whether the conversation's turn is back in the foreground and the card
+/// of its call to `tool` is open.
+fn back_and_asking(state: &AppState, tool: &str) -> bool {
+    state
+        .workflow_tasks()
+        .iter()
+        .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+        && state
+            .approval_dialog
+            .as_ref()
+            .is_some_and(|card| card.tool == tool)
+}
+
+/// The person brings a turn back with `f` while another turn runs in the
+/// foreground: the action waits for that turn, and meanwhile the first
+/// turn parks. Brought back once it parked, the turn's call asks in the
+/// conversation, and the answer reaches it.
+#[test]
+fn a_turn_brought_back_after_it_parked_asks_in_the_conversation() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the dock to count the call", parked);
+
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back and its call to ask", |state| {
+        back_and_asking(state, "bash")
+    });
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1"]);
+    request.say("Done.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    one_row_per_call(&tui.state, &[("call-1", "echo first", "completed")]);
+    tui.quit();
+}
+
+/// The turn parks after the TUI looked at it and before it brings it
+/// back: the TUI looks again and brings it back, and the call asks in the
+/// conversation, with no error.
+#[test]
+fn a_turn_that_parks_while_it_is_brought_back_asks_in_the_conversation() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    let thread = tui.control().runtime_thread().unwrap().typed_surface();
+    crate::surface_client::before_the_task_comes_back_for_test(&task_id, move || {
+        request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !crate::surface_client::read_snapshot(&thread)
+            .unwrap()
+            .interactions
+            .iter()
+            .any(|interaction| {
+                matches!(
+                    interaction.request,
+                    orca_runtime::surface::SurfaceInteractionRequest::BackgroundApproval { .. }
+                ) && matches!(
+                    interaction.lifecycle,
+                    orca_runtime::surface::SurfaceInteractionLifecycle::Requested
+                )
+            })
+        {
+            assert!(std::time::Instant::now() < deadline, "the turn parks");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back and its call to ask", |state| {
+        back_and_asking(state, "bash")
+    });
+    assert!(
+        notices(&tui.state)
+            .iter()
+            .all(|notice| !notice.contains("did not commit")),
+        "no error: {:?}",
+        notices(&tui.state)
+    );
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1"]);
+    request.say("Done.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// The result the request `body` gives the model for the call `id`.
+fn result_of(body: &serde_json::Value, id: &str) -> String {
+    body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == id)
+        .map(|message| message["content"].to_string())
+        .unwrap_or_default()
+}
+
+/// A config that denies `git push` with a rule.
+fn deny_git_push(config: &mut orca_core::config::RunConfig) {
+    config
+        .permission_rules
+        .rules
+        .push(orca_core::approval_rules::PermissionRule::new(
+            "bash",
+            "git push*",
+            orca_core::approval_types::Decision::Deny,
+        ));
+}
+
+/// Checks the parked call `call-1`, which the policy denies for `why`, is
+/// denied as in the foreground: no card waits for it and no line says it
+/// runs; its row says it was denied and why, and the turn ends as a
+/// foreground turn does on a call the policy denies. The model hears it
+/// with the next message, whose request this returns.
+fn denied_as_in_the_foreground(tui: &mut Tui, model: &HeldModel, why: &str) -> serde_json::Value {
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Failed)
+    });
+    assert!(tui.state.approval_dialog.is_none(), "no card waits for it");
+    assert!(
+        notices(&tui.state)
+            .iter()
+            .all(|notice| !notice.contains("runs it without asking")),
+        "{:?}",
+        notices(&tui.state)
+    );
+    assert!(
+        tui.state.transcript.messages.iter().any(|message| matches!(
+            message,
+            crate::transcript_state::ChatMessage::ToolCall { id, status, output: Some(output), .. }
+                if id == "call-1" && status == "denied" && output.contains(why)
+        )),
+        "the call's row says it was denied: {:?}",
+        tui.state.transcript.messages
+    );
+
+    tui.send("What now?");
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1"]);
+    let result = result_of(&request.body, "call-1");
+    assert!(result.contains(why), "the model hears why: {result}");
+    let body = request.body.clone();
+    request.say("Nothing.", 150);
+    tui.until_event("the next turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    body
+}
+
+/// A rule denies the parked call, and its tool is allowed for this
+/// session: the rule wins, as in the foreground, and the call does not
+/// run.
+#[test]
+fn a_call_a_rule_denies_does_not_run_although_its_tool_is_allowed_for_the_session() {
+    let (_home, model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::Suggest, deny_git_push);
+    tui.state.approval_allowlist.insert("bash".to_string());
+
+    request.call(
+        "bash",
+        serde_json::json!({"command": "git push origin main"}),
+        120,
+    );
+
+    denied_as_in_the_foreground(&mut tui, &model, "permission deny rule");
+    tui.quit();
+}
+
+/// In plan, a parked call that would write does not run, as in the
+/// foreground, also with its tool allowed for this session.
+#[test]
+fn a_call_plan_denies_does_not_run_although_its_tool_is_allowed_for_the_session() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Plan);
+    tui.state.approval_allowlist.insert("bash".to_string());
+
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+
+    denied_as_in_the_foreground(&mut tui, &model, "plan denies");
+    tui.quit();
+}
+
+/// A person allows, on its card, a parked call a rule denies, as one may
+/// before the conversation's settings reach the view: the rule wins, as
+/// in the foreground, and the call does not run.
+#[test]
+fn allowing_a_parked_call_a_rule_denies_does_not_run_it() {
+    let (_home, model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::Suggest, deny_git_push);
+    // Until the settings are in view, nothing goes on by itself.
+    tui.state.conversation_settings_in_view = false;
+
+    request.call(
+        "bash",
+        serde_json::json!({"command": "git push origin main"}),
+        120,
+    );
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+
+    denied_as_in_the_foreground(&mut tui, &model, "permission deny rule");
+    tui.quit();
+}
+
+/// What the file a rule denies holds; nothing of it may reach the model.
+const SECRET: &str = "the launch code is 4242";
+
+/// A config whose rule denies reading `secret*`, in a workspace whose
+/// `secret.txt` holds [`SECRET`].
+fn deny_reading_the_secret(config: &mut orca_core::config::RunConfig) {
+    let workspace = config.cwd.clone().expect("the workspace");
+    std::fs::write(workspace.join("secret.txt"), SECRET).unwrap();
+    config
+        .permission_rules
+        .rules
+        .push(orca_core::approval_rules::PermissionRule::new(
+            "read_file",
+            "secret*",
+            orca_core::approval_types::Decision::Deny,
+        ));
+}
+
+/// A parked read of a file a rule denies does not run, however the model
+/// writes its path, as a bash call a rule denies does not: the line says
+/// so, the row says denied, and nothing of the file reaches the model.
+#[test]
+fn a_parked_read_a_rule_denies_does_not_run() {
+    for path in ["secret.txt", "./secret.txt"] {
+        let (_home, model, request, mut tui) =
+            a_first_turn_in_the_background_with(ApprovalMode::Suggest, deny_reading_the_secret);
+
+        request.call("read_file", serde_json::json!({ "path": path }), 120);
+
+        let next = denied_as_in_the_foreground(
+            &mut tui,
+            &model,
+            "permission deny rule matches read_file secret.txt",
+        );
+        assert!(!next.to_string().contains(SECRET), "{path}: {next}");
+        assert!(
+            notices(&tui.state)
+                .iter()
+                .any(|notice| notice.starts_with("Background session does not run read_file")),
+            "{path}: {:?}",
+            notices(&tui.state)
+        );
+        tui.quit();
+    }
+}
+
+/// A parked write of a file a rule denies does not run however the model
+/// writes its path, and a parked write a prompt rule names once its path
+/// is resolved waits for the person, in full-auto too: the gate would ask,
+/// so nothing may let it go on by itself.
+#[test]
+fn a_parked_write_meets_the_rules_for_the_file_it_writes() {
+    let rules = |config: &mut orca_core::config::RunConfig| {
+        let workspace = config.cwd.clone().expect("the workspace");
+        std::fs::write(workspace.join("secret.txt"), SECRET).unwrap();
+        std::fs::write(workspace.join("todo.txt"), "plain todo").unwrap();
+        for (pattern, decision) in [
+            ("secret*", orca_core::approval_types::Decision::Deny),
+            ("todo.txt", orca_core::approval_types::Decision::Prompt),
+        ] {
+            config
+                .permission_rules
+                .rules
+                .push(orca_core::approval_rules::PermissionRule::new(
+                    "write_file",
+                    pattern,
+                    decision,
+                ));
+        }
+    };
+    let (home, model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::FullAuto, rules);
+    request.call(
+        "write_file",
+        serde_json::json!({"path": "./secret.txt", "content": "overwritten"}),
+        120,
+    );
+    denied_as_in_the_foreground(
+        &mut tui,
+        &model,
+        "permission deny rule matches write_file secret.txt",
+    );
+    let workspace = tui.state.workspace_path.clone();
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(&workspace).join("secret.txt")).unwrap(),
+        SECRET
+    );
+    tui.quit();
+    drop(home);
+
+    let (_home, _model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::FullAuto, rules);
+    request.call(
+        "write_file",
+        serde_json::json!({"path": "./todo.txt", "content": "new todo"}),
+        120,
+    );
+    tui.until("the dock to count the call", parked);
+    tui.until("the conversation's settings", |state| {
+        state.conversation_settings_in_view && state.approval_mode == ApprovalMode::FullAuto
+    });
+    tui.show_for(std::time::Duration::from_secs(2), |_| {});
+    assert!(
+        tui.state.continued_background_approvals.is_empty(),
+        "{:?}",
+        notices(&tui.state)
+    );
+    assert!(parked(&tui.state));
+    let workspace = tui.state.workspace_path.clone();
+    assert_eq!(
+        std::fs::read_to_string(std::path::Path::new(&workspace).join("todo.txt")).unwrap(),
+        "plain todo"
+    );
+    tui.quit();
+}
+
+/// A `request_permissions` call that asks to write `elsewhere`.
+fn ask_to_write(request: HeldRequest, elsewhere: &std::path::Path) {
+    request.call(
+        "request_permissions",
+        serde_json::json!({
+            "reason": "write elsewhere",
+            "permissions": {"fileSystem": {"write": [elsewhere.display().to_string()]}}
+        }),
+        120,
+    );
+}
+
+/// In full-auto, which grants a `request_permissions` call by itself, a
+/// parked one a rule denies is not granted: the gate denies it, as the
+/// line says.
+#[test]
+fn a_parked_request_for_permissions_a_rule_denies_is_not_granted_in_full_auto() {
+    let (home, model, request, mut tui) =
+        a_first_turn_in_the_background_with(ApprovalMode::FullAuto, |config| {
+            config.permission_rules.rules.push(
+                orca_core::approval_rules::PermissionRule::whole_tool(
+                    "request_permissions",
+                    orca_core::approval_types::Decision::Deny,
+                ),
+            );
+        });
+
+    ask_to_write(request, &home.path().join("elsewhere"));
+
+    denied_as_in_the_foreground(
+        &mut tui,
+        &model,
+        "permission deny rule matches request_permissions",
+    );
+    tui.quit();
+}
+
+/// In plan, a parked `request_permissions` no rule denies waits for the
+/// person, as it did before calls went on by themselves: plan denies a call
+/// of its kind, but the gate leaves the call to ask for itself, so nothing
+/// may say it does not run.
+#[test]
+fn a_parked_request_for_permissions_waits_for_the_person_in_plan() {
+    let (home, _model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Plan);
+
+    ask_to_write(request, &home.path().join("elsewhere"));
+
+    tui.until("the dock to count the call", parked);
+    tui.until("the conversation's settings", |state| {
+        state.conversation_settings_in_view && state.approval_mode == ApprovalMode::Plan
+    });
+    tui.show_for(std::time::Duration::from_secs(2), |_| {});
+    assert!(
+        tui.state.continued_background_approvals.is_empty(),
+        "{:?}",
+        notices(&tui.state)
+    );
+    assert!(parked(&tui.state));
+    tui.quit();
+}
+
+/// A conversation in `mode` whose turn in the background parked on a
+/// bash call, quit and resumed with `config_mode` in the config and
+/// `command_line_mode` given on the command line. Returns the home, the
+/// model and the resumed TUI.
+fn a_parked_bash_call_resumed_with(
+    mode: ApprovalMode,
+    config_mode: ApprovalMode,
+    command_line_mode: Option<ApprovalMode>,
+) -> (OrcaHomeGuard, HeldModel, Tui) {
+    let (home, model, request, mut tui) = a_first_turn_in_the_background(mode);
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the dock to count the call", parked);
+    let session = tui
+        .control()
+        .runtime_thread()
+        .and_then(|thread| thread.session_id().map(str::to_string))
+        .expect("the conversation is saved");
+    let mut config = tui.run_config().clone();
+    tui.quit();
+
+    config.history_mode = orca_core::config::HistoryMode::Resume(session);
+    config.approval_mode = command_line_mode.unwrap_or(config_mode);
+    config.startup_approval_mode = command_line_mode;
+    let mut tui = Tui::start(config);
+    tui.until("the dock to count the call", parked);
+    (home, model, tui)
+}
+
+/// A call parked in a conversation in `suggest` still waits for the person
+/// after a resume whose config says `full-auto`: the conversation's own
+/// mode decides, not the config's.
+#[test]
+fn a_call_parked_in_suggest_waits_after_a_resume_with_full_auto_in_the_config() {
+    let (_home, _model, mut tui) =
+        a_parked_bash_call_resumed_with(ApprovalMode::Suggest, ApprovalMode::FullAuto, None);
+    tui.until("the conversation's settings", |state| {
+        state.approval_mode == ApprovalMode::Suggest
+    });
+    tui.show_for(std::time::Duration::from_secs(2), |_| {});
+    assert!(
+        tui.state.continued_background_approvals.is_empty(),
+        "the call went on under the config's mode"
+    );
+    assert!(parked(&tui.state));
+    tui.quit();
+}
+
+/// A mode given on the command line at a resume wins over the
+/// conversation's, as for its turns in the foreground: a call parked in
+/// `suggest` goes on under `full-auto`.
+#[test]
+fn a_call_parked_in_suggest_goes_on_after_a_resume_with_full_auto_on_the_command_line() {
+    let (_home, model, mut tui) = a_parked_bash_call_resumed_with(
+        ApprovalMode::Suggest,
+        ApprovalMode::Suggest,
+        Some(ApprovalMode::FullAuto),
+    );
+    tui.until("the call to go on", |state| {
+        !state.continued_background_approvals.is_empty()
+    });
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1"]);
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.quit();
+}
+
+/// The session of the conversation `tui` shows.
+fn session_of(tui: &Tui) -> String {
+    tui.control()
+        .runtime_thread()
+        .and_then(|thread| thread.session_id().map(str::to_string))
+        .expect("the conversation is saved")
+}
+
+/// The lines the conversation `state` shows from `orca` itself.
+fn notices(state: &AppState) -> Vec<String> {
+    state
+        .transcript
+        .messages
+        .iter()
+        .filter_map(|message| match message {
+            crate::transcript_state::ChatMessage::System { text, .. } => Some(text.clone()),
+            crate::transcript_state::ChatMessage::Diagnostic(diagnostic) => {
+                Some(format!("{}: {}", diagnostic.title(), diagnostic.detail()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A turn whose call cannot wait for approval, because the runtime refuses
+/// to record it as waiting, as a rule that never changes its mind would:
+/// the turn ends as failed and its task says so in one line, instead of running for
+/// good. `orca` quits at once, and the conversation opens again, valid for
+/// the model.
+#[test]
+fn a_turn_whose_call_cannot_wait_ends_as_failed_and_the_conversation_opens() {
+    a_turn_that_cannot_park(
+        orca_runtime::background_turn::refuse_parking_for_test,
+        |request| request.call("bash", serde_json::json!({"command": "echo first"}), 120),
+    );
+}
+
+/// A reply too large to be recorded with its calls waiting can never
+/// park: its turn ends as failed, as a turn whose call is refused does.
+#[test]
+fn a_reply_too_large_to_park_ends_its_turn_as_failed_and_the_conversation_opens() {
+    a_turn_that_cannot_park(
+        |_| {},
+        |request| {
+            let calls = (1..=1_100)
+                .map(|file| {
+                    (
+                        "read_file",
+                        serde_json::json!({"path": format!("{file}.txt")}),
+                    )
+                })
+                .collect::<Vec<_>>();
+            request.calls(&calls, 120);
+        },
+    );
+}
+
+/// A reply whose call has no name cannot be recorded, and never will be:
+/// its turn ends as failed, as a turn whose call is refused does.
+#[test]
+fn a_reply_with_a_call_of_no_name_ends_its_turn_as_failed_and_the_conversation_opens() {
+    a_turn_that_cannot_park(
+        |_| {},
+        |request| request.call("", serde_json::json!({"command": "echo first"}), 120),
+    );
+}
+
+/// A reply the surface takes for an invalid one when its call parks, and
+/// always will: its turn ends as failed, as a turn whose call is refused
+/// does.
+#[test]
+fn a_turn_whose_parked_reply_is_invalid_ends_as_failed_and_the_conversation_opens() {
+    a_turn_that_cannot_park(
+        |session| {
+            orca_runtime::background_turn::refuse_parking_as_for_test(
+                session,
+                orca_runtime::background_turn::ParkingRefusalForTest::Invalid,
+                None,
+            );
+        },
+        |request| request.call("bash", serde_json::json!({"command": "echo first"}), 120),
+    );
+}
+
+/// The thread's owner, lost for a moment while a call parks, is waited
+/// for: the call parks once it is back, and runs once allowed.
+#[test]
+fn a_call_parks_once_the_owner_lost_for_a_moment_is_back() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    orca_runtime::background_turn::refuse_parking_as_for_test(
+        &session_of(&tui),
+        orca_runtime::background_turn::ParkingRefusalForTest::OwnerLost,
+        Some(3),
+    );
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the call to park", parked);
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    no_call_lacks_its_result(&request.body);
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.quit();
+}
+
+/// A turn in the background, whose reply `answer` gives and whose call
+/// cannot park after `refuse` is given the session: the turn ends as failed
+/// and its task says so in one line, instead of running for good, and
+/// without the reply, which could not be recorded either. `orca` quits at
+/// once, and the conversation opens again, valid for the model.
+fn a_turn_that_cannot_park(refuse: impl FnOnce(&str), answer: impl FnOnce(HeldRequest)) {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let session = session_of(&tui);
+    refuse(&session);
+    answer(request);
+    tui.until("the turn to end as failed", |state| {
+        the_turn_is(state, TaskStatus::Failed)
+    });
+    tui.show_for(std::time::Duration::from_millis(500), |_| {});
+    let errors: Vec<_> = tui
+        .state
+        .workflow_tasks()
+        .iter()
+        .filter(|task| task.task_type == TaskType::MainSession)
+        .map(|task| task.error.clone())
+        .collect();
+    assert_eq!(
+        errors,
+        [Some(
+            "The background turn ended: its tool call could not wait for approval.".to_string()
+        )]
+    );
+    let thread = tui.control().runtime_thread().unwrap().typed_surface();
+    let snapshot = crate::surface_client::read_snapshot(&thread).expect("thread snapshot");
+    assert!(
+        snapshot.tools.is_empty(),
+        "the reply is left out: {:?}",
+        snapshot
+            .tools
+            .iter()
+            .map(|tool| tool.request.name.as_str())
+            .collect::<Vec<_>>()
+    );
+    let said = notices(&tui.state);
+    assert!(
+        !said
+            .iter()
+            .any(|line| line.contains("SurfaceOperationId") || line.contains("deferred")),
+        "{said:?}"
+    );
+
+    let mut config = tui.run_config().clone();
+    let quitting = std::time::Instant::now();
+    tui.quit();
+    assert!(
+        quitting.elapsed() < std::time::Duration::from_secs(5),
+        "quitting took {:?}",
+        quitting.elapsed()
+    );
+
+    config.history_mode = orca_core::config::HistoryMode::Resume(session);
+    let mut tui = Tui::start(config);
+    tui.until("the conversation to open", |state| {
+        state.status == crate::types::AppStatus::Idle && state.conversation_settings_in_view
+    });
+    tui.send("Go on.");
+    let next = model.next();
+    no_call_lacks_its_result(&next.body);
+    next.say("Done.", 10);
+    tui.until("the turn to end", |state| {
+        state.status == crate::types::AppStatus::Idle
+    });
+    tui.quit();
+}
+
+/// A call parks, and the conversation goes on in the foreground, reading
+/// more of it: allowing the call later keeps the newest count of the
+/// context, not the older one its parked reply read.
+#[test]
+fn allowing_a_call_parked_before_a_later_turn_keeps_the_newest_context_count() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.call("bash", serde_json::json!({"command": "echo parked"}), 120);
+    tui.until("the call to park", parked);
+    tui.send("Meanwhile, hello.");
+    model.next().say("Hello.", 900);
+    tui.until("the later turn to count the context", |state| {
+        state.status == crate::types::AppStatus::Idle && state.context_used_tokens() == 900
+    });
+
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+    let next = model.next();
+    tui.show_for(std::time::Duration::from_millis(300), |_| {});
+    assert_eq!(
+        tui.state.context_used_tokens(),
+        900,
+        "the parked reply set the count back"
+    );
+    next.say("Done.", 950);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.until("the count of the last reply", |state| {
+        state.context_used_tokens() == 950
+    });
+    tui.quit();
+}
+
+/// A call the mode lets go on says so in one line: no second line says it
+/// was approved, as for a call a person allows.
+#[test]
+fn a_call_the_mode_lets_go_on_says_so_once() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.call("read_file", serde_json::json!({"path": "one.txt"}), 120);
+    tui.until("the TUI to let the reply go on", |state| {
+        !state.continued_background_approvals.is_empty()
+    });
+    model.next().say("Read.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.show_for(std::time::Duration::from_millis(300), |_| {});
+    let said = notices(&tui.state);
+    assert_eq!(
+        said.iter()
+            .filter(|line| line.starts_with("Background session continues with read_file"))
+            .count(),
+        1,
+        "{said:?}"
+    );
+    assert!(
+        !said.iter().any(|line| line.starts_with("Approved;")),
+        "{said:?}"
+    );
+    tui.quit();
+}
+
+/// A person allows a parked call: the turn comes back to the conversation
+/// and runs there, after the answer and before any line could follow it,
+/// and its rows show what happens. No line says it continues in the
+/// background.
+#[test]
+fn allowing_a_parked_call_says_nothing_about_the_background() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+    model.next().say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    tui.show_for(std::time::Duration::from_millis(300), |_| {});
+    let said = notices(&tui.state);
+    assert!(
+        !said
+            .iter()
+            .any(|line| line.contains("continues in the background")),
+        "{said:?}"
+    );
+    tui.quit();
+}
+
+/// A parked reply with two calls is allowed: each call has exactly one
+/// row, which names its command, running before it runs and completed
+/// once it ran, as in a turn that ran in the foreground all along.
+#[test]
+fn an_allowed_reply_shows_each_call_once_with_its_command() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("bash", serde_json::json!({"command": "echo second"})),
+        ],
+        120,
+    );
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+
+    tui.until("the calls to show, running", |state| {
+        one_row(state, "call-1", "echo first", "running")
+            || one_row(state, "call-1", "echo first", "completed")
+                && one_row(state, "call-2", "echo second", "running")
+    });
+    tui.until("the second call to ask", |state| {
+        a_card_in_the_conversation(state).is_some()
+    });
+    assert!(one_row(&tui.state, "call-2", "echo second", "running"));
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    one_row_per_call(
+        &tui.state,
+        &[
+            ("call-1", "echo first", "completed"),
+            ("call-2", "echo second", "completed"),
+        ],
+    );
+    tui.quit();
+}
+
+/// Starts a new conversation in `tui` with `/new`, sends a message whose
+/// turn moves to the background before `model` answers, and returns the
+/// model's request, held.
+fn a_turn_in_the_background_of_a_new_conversation(tui: &mut Tui, model: &HeldModel) -> HeldRequest {
+    tui.command("/new");
+    tui.until_event("the new conversation", |event| {
+        matches!(event, TuiEvent::NewSessionStarted)
+    });
+    tui.until("the new conversation's settings", |state| {
+        state.conversation_settings_in_view
+    });
+    tui.send("Look again.");
+    let request = model.next();
+    move_the_turn_to_the_background(tui);
+    request
+}
+
+/// The model names its calls `call-1`, `call-2` and so on in every
+/// conversation, as some providers do. A call the mode let go on in an
+/// earlier conversation does not stand for the call of the same id in the
+/// next one: that call goes on too, and says so.
+#[test]
+fn a_call_the_mode_let_go_on_does_not_hold_the_same_id_in_the_next_conversation() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.call("read_file", serde_json::json!({"path": "one.txt"}), 120);
+    tui.until("the TUI to let the reply go on", |state| {
+        state.continued_background_approvals.contains("call-1")
+    });
+    model.next().say("Read.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+
+    let request = a_turn_in_the_background_of_a_new_conversation(&mut tui, &model);
+    request.call("read_file", serde_json::json!({"path": "two.txt"}), 120);
+    tui.until("the TUI to let the reply go on", |state| {
+        state.continued_background_approvals.contains("call-1")
+    });
+
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1"]);
+    assert!(
+        notices(&tui.state)
+            .iter()
+            .any(|line| line.starts_with("Background session continues with read_file two.txt")),
+        "{:?}",
+        notices(&tui.state)
+    );
+    request.say("Read.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// A call whose card opened by itself in an earlier conversation does not
+/// keep the card of the call of the same id in the next one from opening.
+#[test]
+fn a_card_opened_for_a_call_does_not_hold_the_same_id_in_the_next_conversation() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let bring_back = |tui: &mut Tui| {
+        let task_id = the_turn_id(&tui.state);
+        tui.state
+            .event_tx
+            .send(UserAction::ForegroundTask { task_id })
+            .unwrap();
+        tui.until("the turn to come back", |state| {
+            state
+                .workflow_tasks()
+                .iter()
+                .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+        });
+    };
+    bring_back(&mut tui);
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the call to ask", |state| {
+        state
+            .approval_dialog
+            .as_ref()
+            .is_some_and(|card| card.tool == "bash")
+    });
+    answer(&mut tui, ApprovalOption::Once);
+    model.next().say("Done.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+
+    let request = a_turn_in_the_background_of_a_new_conversation(&mut tui, &model);
+    bring_back(&mut tui);
+    request.call("bash", serde_json::json!({"command": "echo again"}), 120);
+    tui.until("the call to ask", |state| {
+        state.approval_dialog.as_ref().is_some_and(|card| {
+            card.tool == "bash"
+                && card
+                    .target
+                    .as_deref()
+                    .is_some_and(|target| target.contains("echo again"))
+        })
+    });
+    answer(&mut tui, ApprovalOption::Once);
+    model.next().say("Done.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// The mode lets a call go on just as another terminal denies it: the
+/// person gave no answer, and is told nothing of one, only what became of
+/// the call.
+#[test]
+fn a_call_the_mode_let_go_on_as_another_terminal_denied_it_says_nothing_of_an_answer() {
+    let (_home, _model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let id = "call-denied-elsewhere";
+    let thread = tui.control().runtime_thread().unwrap().typed_surface();
+    crate::surface_client::before_the_answer_is_sent_for_test(id, move || {
+        // Another terminal denies the call, as a TUI answers one.
+        let (other_terminal, _) = crossbeam_channel::unbounded();
+        crate::surface_client::resolve_background_approval(
+            &thread,
+            id,
+            false,
+            None,
+            &crate::operation_controller::TuiSurfaceTaskControl::new(),
+            &other_terminal,
+        )
+        .expect("the other terminal answers");
+    });
+    request.call_with_id(id, "read_file", serde_json::json!({"path": "one.txt"}), 120);
+    tui.until("what became of the call", |state| {
+        notices(state)
+            .iter()
+            .any(|line| line.starts_with("This call was already denied"))
+    });
+    let said = notices(&tui.state);
+    assert!(
+        said.iter()
+            .any(|line| line == "This call was already denied."),
+        "{said:?}"
+    );
+    assert!(!said.iter().any(|line| line.contains("answer")), "{said:?}");
+    tui.quit();
+}
+
+/// The mode lets a call go on, and letting it go fails: the call still
+/// waits, for the person now, who is told so and can answer it, and the
+/// mode does not try again by itself.
+#[test]
+fn a_call_the_mode_failed_to_let_go_on_waits_for_the_person() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let id = "call-not-let-go";
+    crate::surface_client::the_next_answer_fails_for_test(id);
+    request.call_with_id(id, "read_file", serde_json::json!({"path": "one.txt"}), 120);
+    tui.until("the release to fail", |state| {
+        notices(state)
+            .iter()
+            .any(|line| line.contains("failed, as a test asked"))
+    });
+    tui.until("the call to wait for the person", |state| {
+        !state.continued_background_approvals.contains(id)
+            && notices(state).iter().any(|line| {
+                line == "Background session needs approval for read_file before it can continue."
+            })
+    });
+    tui.show_for(std::time::Duration::from_millis(300), |_| {});
+    assert!(parked(&tui.state), "the call still waits");
+    assert!(
+        !tui.state.continued_background_approvals.contains(id),
+        "the mode does not let it go on again"
+    );
+    open_the_parked_card(&mut tui, "read_file");
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &[id]);
+    request.say("Read.", 150);
+    tui.until_event("the turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    tui.quit();
+}
+
+/// Another terminal denies a parked call just as the person allows it
+/// here, before the turn could come back to the foreground: the answer here
+/// is not used, the person is told so as when the other answer came first,
+/// and the turn stops.
+#[test]
+fn allowing_a_call_denied_elsewhere_as_its_turn_comes_back_says_the_answer_was_not_used() {
+    let (_home, _model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    request.call("bash", serde_json::json!({"command": "echo first"}), 120);
+    tui.until("the call to park", parked);
+    let task_id = the_turn_id(&tui.state);
+    let thread = tui.control().runtime_thread().unwrap().typed_surface();
+    crate::surface_client::before_the_task_comes_back_for_test(&task_id, move || {
+        // Another terminal denies the call, as a TUI answers one.
+        let (other_terminal, _) = crossbeam_channel::unbounded();
+        crate::surface_client::resolve_background_approval(
+            &thread,
+            "call-1",
+            false,
+            None,
+            &crate::operation_controller::TuiSurfaceTaskControl::new(),
+            &other_terminal,
+        )
+        .expect("the other terminal answers");
+    });
+    open_the_parked_card(&mut tui, "bash");
+    answer(&mut tui, ApprovalOption::Once);
+    tui.until_event("what became of the answer", |event| {
+        matches!(event, TuiEvent::Notice(_) | TuiEvent::Error(_))
+    });
+    let said = notices(&tui.state);
+    assert!(
+        said.iter()
+            .any(|line| line == "This call was already denied; your answer was not used."),
+        "{said:?}"
+    );
+    assert!(!said.iter().any(|line| line.contains("commit")), "{said:?}");
+    tui.until("the turn to stop", |state| {
+        the_turn_is(state, TaskStatus::Cancelled)
+    });
+    tui.quit();
+}
+
+/// A turn brought back to the foreground before the model answered, and
+/// parked on the reply's first call there, survives a quit: after the
+/// conversation is resumed, the call's card opens by itself, and allowing
+/// it runs each call of the reply once, each with one row.
+#[test]
+fn a_turn_brought_back_and_parked_before_a_quit_asks_again_after_a_resume() {
+    let (home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+    });
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("read_file", serde_json::json!({"path": "a.txt"})),
+        ],
+        120,
+    );
+    tui.until("the call to ask", |state| {
+        state
+            .approval_dialog
+            .as_ref()
+            .is_some_and(|card| card.tool == "bash")
+    });
+    let session = session_of(&tui);
+    let mut config = tui.run_config().clone();
+    tui.quit();
+
+    config.history_mode = orca_core::config::HistoryMode::Resume(session);
+    let mut tui = Tui::start(config);
+    tui.until("the call to ask again", |state| {
+        state.approval_dialog.as_ref().is_some_and(|card| {
+            card.tool == "bash"
+                && card
+                    .target
+                    .as_deref()
+                    .is_some_and(|target| target.contains("echo first"))
+        })
+    });
+    answer(&mut tui, ApprovalOption::Once);
+    let request = model.next();
+    each_call_has_one_result(&request.body, &["call-1", "call-2"]);
+    request.say("Done.", 150);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Completed)
+    });
+    one_row_per_call(
+        &tui.state,
+        &[
+            ("call-1", "echo first", "completed"),
+            // There is no such file.
+            ("call-2", "a.txt", "failed"),
+        ],
+    );
+    tui.quit();
+    drop(home);
+}
+
+/// The two calls of the reply the tests of how rows end give the model.
+fn two_calls(request: HeldRequest) {
+    request.calls(
+        &[
+            ("bash", serde_json::json!({"command": "echo first"})),
+            ("bash", serde_json::json!({"command": "echo second"})),
+        ],
+        120,
+    );
+}
+
+/// Brings the turn of `tui` back to the foreground once its call is
+/// parked, and waits for the call to ask in the conversation.
+fn bring_back_the_parked_turn(tui: &mut Tui) {
+    tui.until("the dock to count the call", parked);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back and its call to ask", |state| {
+        back_and_asking(state, "bash")
+    });
+}
+
+/// Checks that each call of `calls`, as (id, command, status), has one row
+/// that says how it ended: once the turn ended, after the next turn, when
+/// nothing of the conversation is kept out of the scrollback, and in the
+/// conversation resumed after a quit, as in the live one.
+fn the_rows_end_as(mut tui: Tui, model: &HeldModel, calls: &[(&str, &str, &str)]) {
+    tui.until("the rows to end", |state| {
+        calls
+            .iter()
+            .all(|(id, command, status)| one_row(state, id, command, status))
+    });
+    tui.send("What now?");
+    let request = model.next();
+    no_call_lacks_its_result(&request.body);
+    request.say("Nothing.", 150);
+    tui.until_event("the next turn to end", |event| {
+        matches!(event, TuiEvent::SessionCompleted { .. })
+    });
+    one_row_per_call(&tui.state, calls);
+    assert_eq!(
+        tui.state.flushable_prefix_end(true),
+        tui.state.transcript.messages.len(),
+        "the whole conversation can go to the scrollback: {:?}",
+        tui.state.transcript.messages
+    );
+
+    let session = session_of(&tui);
+    let mut config = tui.run_config().clone();
+    tui.quit();
+    config.history_mode = orca_core::config::HistoryMode::Resume(session);
+    let mut tui = Tui::start(config);
+    tui.until("the conversation to come back", |state| {
+        state.transcript.messages.iter().any(|message| {
+            matches!(message, crate::transcript_state::ChatMessage::Assistant(text) if text.contains("Nothing."))
+        })
+    });
+    one_row_per_call(&tui.state, calls);
+    tui.quit();
+}
+
+/// A turn parks on the first of two calls and is brought back, and the
+/// person denies the call: its row says denied, the other call's row says
+/// cancelled, and both stay so.
+#[test]
+fn denying_a_turn_brought_back_after_it_parked_ends_the_rows_of_both_calls() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    two_calls(request);
+    bring_back_the_parked_turn(&mut tui);
+    answer(&mut tui, ApprovalOption::Deny);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+    the_rows_end_as(
+        tui,
+        &model,
+        &[
+            ("call-1", "echo first", "denied"),
+            ("call-2", "echo second", "cancelled"),
+        ],
+    );
+}
+
+/// A turn parks on the first of two calls and is brought back, and the
+/// person stops it. A stop ends a turn that waits on a card as a deny of
+/// the waiting call does, and the conversation's record has it so: the
+/// rows end as for a deny, here and after a resume.
+#[test]
+fn stopping_a_turn_brought_back_after_it_parked_ends_the_rows_of_both_calls() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    two_calls(request);
+    bring_back_the_parked_turn(&mut tui);
+    tui.state.approval_dialog = None;
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::StopTask {
+            task_id,
+            origin: orca_runtime::surface::StopOrigin::AgentsPanel,
+            target: None,
+        })
+        .unwrap();
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+    the_rows_end_as(
+        tui,
+        &model,
+        &[
+            ("call-1", "echo first", "denied"),
+            ("call-2", "echo second", "cancelled"),
+        ],
+    );
+}
+
+/// A turn parks on the first of two calls and is brought back, and
+/// another terminal denies the call: the rows end here as if the person
+/// had denied it here.
+#[test]
+fn a_turn_brought_back_whose_call_another_terminal_denies_ends_the_rows_of_both_calls() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    two_calls(request);
+    bring_back_the_parked_turn(&mut tui);
+    // Another terminal denies the call, as a TUI answers one.
+    let thread = tui.control().runtime_thread().unwrap().typed_surface();
+    let (other_terminal, _) = crossbeam_channel::unbounded();
+    crate::surface_client::resolve_background_approval(
+        &thread,
+        "call-1",
+        false,
+        None,
+        &crate::operation_controller::TuiSurfaceTaskControl::new(),
+        &other_terminal,
+    )
+    .expect("the other terminal answers");
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+    tui.state.approval_dialog = None;
+    the_rows_end_as(
+        tui,
+        &model,
+        &[
+            ("call-1", "echo first", "denied"),
+            ("call-2", "echo second", "cancelled"),
+        ],
+    );
+}
+
+/// A turn brought back before its model answered parks on the first of
+/// the reply's two calls in the conversation, and the person denies it:
+/// the rows end as for a turn brought back after it parked.
+#[test]
+fn denying_a_reply_to_a_turn_brought_back_before_it_came_ends_the_rows_of_both_calls() {
+    let (_home, model, request, mut tui) = a_first_turn_in_the_background(ApprovalMode::Suggest);
+    let task_id = the_turn_id(&tui.state);
+    tui.state
+        .event_tx
+        .send(UserAction::ForegroundTask { task_id })
+        .unwrap();
+    tui.until("the turn to come back", |state| {
+        state
+            .workflow_tasks()
+            .iter()
+            .all(|task| !(task.task_type == TaskType::MainSession && task.is_backgrounded))
+    });
+    two_calls(request);
+    tui.until("the call to ask", |state| back_and_asking(state, "bash"));
+    answer(&mut tui, ApprovalOption::Deny);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+    the_rows_end_as(
+        tui,
+        &model,
+        &[
+            ("call-1", "echo first", "denied"),
+            ("call-2", "echo second", "cancelled"),
+        ],
+    );
+}
+
+/// How the person takes back the message they gave while a turn ran.
+#[derive(Clone, Copy, Debug)]
+enum TakeBack {
+    /// `/rewind` to the message, in the conversation only.
+    Rewind,
+    /// Esc, which takes back the person's last message.
+    Esc,
+}
+
+/// The rows of `id` a switch back to the conversation of `tui` shows.
+fn switched_back_rows_of(tui: &Tui, id: &str) -> Vec<(Option<String>, String)> {
+    let thread = tui
+        .control()
+        .runtime_thread()
+        .expect("the conversation has a thread");
+    let (_, conversation) = crate::hosted_session::read_hosted_projection_batch(
+        &thread,
+        crate::hosted_session::HistoryTarget::Conversation,
+    )
+    .unwrap();
+    let mut state = crate::test_support::test_state();
+    state.update(conversation.into_event(None));
+    rows_of(&state, id)
+}
+
+/// Whether `state` shows the person's message `text`.
+fn shows_the_message(state: &AppState, text: &str) -> bool {
+    state.transcript.messages.iter().any(|message| {
+        matches!(message, crate::transcript_state::ChatMessage::User(shown) if shown == text)
+    })
+}
+
+/// Takes back the person's message `steer` of `tui` as `how` says, and
+/// shows what comes after.
+fn take_back(tui: &mut Tui, steer: &str, how: TakeBack) {
+    match how {
+        TakeBack::Rewind => {
+            let checkpoints = std::cell::RefCell::new(None);
+            tui.state
+                .event_tx
+                .send(UserAction::ListRewindCheckpoints)
+                .unwrap();
+            tui.until_event("the checkpoints", |event| match event {
+                TuiEvent::RewindCheckpoints(listed) => {
+                    *checkpoints.borrow_mut() = Some(listed.clone());
+                    true
+                }
+                TuiEvent::RewindDisabled | TuiEvent::Error(_) => {
+                    panic!("no checkpoints: {event:?}")
+                }
+                _ => false,
+            });
+            let checkpoints = checkpoints.into_inner().unwrap();
+            let target = checkpoints
+                .iter()
+                .find(|checkpoint| checkpoint.prompt_preview.starts_with(steer))
+                .unwrap_or_else(|| panic!("no checkpoint for the steer: {checkpoints:?}"));
+            tui.state
+                .event_tx
+                .send(UserAction::RewindToCheckpoint {
+                    target: target.message_id.clone(),
+                    mode: orca_core::rewind::RewindMode::Conversation,
+                    dry_run: false,
+                })
+                .unwrap();
+            tui.until_event("the rewind", |event| match event {
+                TuiEvent::RewindCompleted(_) => true,
+                TuiEvent::RewindFailed(_) => panic!("the rewind failed: {event:?}"),
+                _ => false,
+            });
+        }
+        TakeBack::Esc => {
+            tui.state.event_tx.send(UserAction::Backtrack).unwrap();
+            tui.until_event("Esc", |event| match event {
+                TuiEvent::Backtracked { prompt, .. } => {
+                    assert_eq!(prompt, steer, "Esc takes back the steer");
+                    true
+                }
+                TuiEvent::NothingToBacktrack | TuiEvent::Error(_) => {
+                    panic!("Esc took nothing back: {event:?}")
+                }
+                _ => false,
+            });
+        }
+    }
+    tui.show_for(std::time::Duration::from_millis(500), |_| {});
+}
+
+/// A message the person gives while a turn runs (a steer), then Ctrl+B:
+/// the reply to the steer parks on the first of two calls, the person
+/// brings the turn back and denies the call, and takes the steer back as
+/// `how` says. The kept first part of the turn has its turn id, but the
+/// rows of the two calls go with the steer and the reply that made them:
+/// live, on a switch back and after a resume.
+fn the_rows_of_the_calls_of_a_steer_go_with_it(how: TakeBack) {
+    let home = crate::test_support::isolate_orca_home();
+    let mut config = config(home.path(), Vec::new());
+    config.approval_mode = ApprovalMode::Suggest;
+    let model = HeldModel::serve(&mut config);
+
+    let mut tui = Tui::start(config);
+    tui.send("Look at the files.");
+    let first = model.next();
+    let steer = "Look at the tests too.";
+    tui.state
+        .event_tx
+        .send(UserAction::SubmitNow {
+            target: Default::default(),
+            prompt: steer.to_string(),
+            bindings: Default::default(),
+            images: Default::default(),
+        })
+        .unwrap();
+    tui.until_event("the steer to be taken", |event| {
+        matches!(event, TuiEvent::PromptSteered { .. })
+    });
+    first.say("A first look.", 100);
+    let second = model.next();
+    assert!(
+        second.body.to_string().contains(steer),
+        "the reply answers the steer: {}",
+        second.body
+    );
+    move_the_turn_to_the_background(&mut tui);
+    two_calls(second);
+    bring_back_the_parked_turn(&mut tui);
+    answer(&mut tui, ApprovalOption::Deny);
+    tui.until("the turn to end", |state| {
+        the_turn_is(state, TaskStatus::Cancelled) && !parked(state)
+    });
+    tui.until("the rows to end", |state| {
+        one_row(state, "call-1", "echo first", "denied")
+            && one_row(state, "call-2", "echo second", "cancelled")
+    });
+
+    take_back(&mut tui, steer, how);
+
+    for id in ["call-1", "call-2"] {
+        assert_eq!(rows_of(&tui.state, id), [], "{how:?}, live: {id}");
+        assert_eq!(
+            switched_back_rows_of(&tui, id),
+            [],
+            "{how:?}, a switch back: {id}"
+        );
+    }
+    assert!(
+        !shows_the_message(&tui.state, steer),
+        "{how:?}: {:?}",
+        tui.state.transcript.messages
+    );
+
+    let session = session_of(&tui);
+    let mut config = tui.run_config().clone();
+    tui.quit();
+    config.history_mode = orca_core::config::HistoryMode::Resume(session);
+    let mut tui = Tui::start(config);
+    tui.until("the conversation to come back", |state| {
+        shows_the_message(state, "Look at the files.")
+    });
+    tui.show_for(std::time::Duration::from_millis(500), |_| {});
+    for id in ["call-1", "call-2"] {
+        assert_eq!(rows_of(&tui.state, id), [], "{how:?}, resumed: {id}");
+    }
+    tui.quit();
+    drop(home);
+}
+
+#[test]
+fn a_rewind_to_a_steer_takes_the_rows_of_the_calls_of_its_reply() {
+    the_rows_of_the_calls_of_a_steer_go_with_it(TakeBack::Rewind);
+}
+
+#[test]
+fn esc_after_a_steer_takes_the_rows_of_the_calls_of_its_reply() {
+    the_rows_of_the_calls_of_a_steer_go_with_it(TakeBack::Esc);
+}
