@@ -10,7 +10,10 @@
 //!
 //! Turns are joined by id: the surface names the turns of each background
 //! operation, and each saved message the turn it was saved in. A background
-//! turn that has saved nothing yet saves after every message there is.
+//! turn that has saved nothing yet saves after every message there is. Only
+//! an operation with a prompt of its own here counts: a workflow started
+//! from the terminal UI saves nothing here, and its result comes back later
+//! as a turn of its own.
 
 use std::collections::HashSet;
 use std::io;
@@ -59,7 +62,8 @@ pub(crate) fn cuts_a_background_turn(
     }
 }
 
-/// The turns of the operations that run in the background.
+/// The turns of the operations that run in the background and have a
+/// prompt of their own in this conversation.
 fn background_turns(snapshot: &surface::SurfaceSnapshot) -> Vec<HashSet<TurnId>> {
     snapshot
         .background_operations
@@ -70,6 +74,7 @@ fn background_turns(snapshot: &surface::SurfaceSnapshot) -> Vec<HashSet<TurnId>>
                 .iter()
                 .find(|operation| operation.operation_id == background.operation_id)
         })
+        .filter(|operation| has_a_prompt_here(&operation.intent.kind))
         .map(|operation| {
             operation
                 .initial_logical_turn_id
@@ -85,6 +90,25 @@ fn background_turns(snapshot: &surface::SurfaceSnapshot) -> Vec<HashSet<TurnId>>
         })
         .filter(|turns| !turns.is_empty())
         .collect()
+}
+
+/// Whether an operation of this kind has a prompt of its own in this
+/// conversation, so that a rewind could take back part of it. Only such an
+/// operation saves messages here as it runs.
+fn has_a_prompt_here(kind: &surface::OperationKind) -> bool {
+    match kind {
+        // The person's message, the goal's continuation, and the prompt that
+        // hands a finished workflow's result to the model.
+        surface::OperationKind::UserTurn
+        | surface::OperationKind::GoalRun { .. }
+        | surface::OperationKind::WorkflowResultFollowup { .. } => true,
+        // A workflow started from the terminal UI runs outside the
+        // conversation: its result comes back later as its own turn. A
+        // compaction and a backtrack have no prompt.
+        surface::OperationKind::StandaloneWorkflow { .. }
+        | surface::OperationKind::ManualCompaction { .. }
+        | surface::OperationKind::Backtrack { .. } => false,
+    }
 }
 
 fn cuts_saved(

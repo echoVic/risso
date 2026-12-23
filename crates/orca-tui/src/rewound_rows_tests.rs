@@ -80,13 +80,18 @@ fn rows_from(shown: Vec<String>) -> Vec<String> {
 /// The conversation read again from the surface and the saved file, as a
 /// switch back and the view after a rewind read it.
 fn read_back(tui: &Tui) -> Vec<String> {
+    rows_of(&read_back_rows(tui))
+}
+
+/// The rows a switch back reads, from the surface and the saved file.
+pub(crate) fn read_back_rows(tui: &Tui) -> Vec<crate::transcript_state::ChatMessage> {
     let thread = tui.control().runtime_thread().expect("the conversation");
     let (_, conversation) = crate::hosted_session::read_hosted_projection_batch(
         &thread,
         crate::hosted_session::HistoryTarget::Conversation,
     )
     .expect("the conversation read again");
-    rows_of(&conversation.messages)
+    conversation.messages
 }
 
 /// [`read_back`] from the person's first message on, each reply cut to its
@@ -144,7 +149,7 @@ fn turn(tui: &mut Tui, model: &HeldModel, prompt: &str, reply: &str) {
     answer(tui, model, reply, 10);
 }
 
-fn session_id(tui: &Tui) -> String {
+pub(crate) fn session_id(tui: &Tui) -> String {
     tui.control()
         .runtime_thread()
         .expect("the conversation")
@@ -189,8 +194,16 @@ fn a_fork_with_a_turn(home: &std::path::Path) -> (HeldModel, Tui) {
 
 /// The rows of a reopened conversation.
 fn reopened(home: &std::path::Path, session: String) -> Vec<String> {
+    rows_of(&reopened_rows(home, session))
+}
+
+/// The rows of a reopened conversation, of every kind.
+pub(crate) fn reopened_rows(
+    home: &std::path::Path,
+    session: String,
+) -> Vec<crate::transcript_state::ChatMessage> {
     let (_model, mut tui) = open(home, HistoryMode::Resume(session));
-    let shown = rows_of(&tui.state.transcript.messages);
+    let shown = tui.state.transcript.messages.clone();
     tui.quit();
     shown
 }
