@@ -78,6 +78,8 @@ const copy = {
       ],
     },
     summaries: {
+      "v0.6.6":
+        "A bash command that cannot be undone (a force push, git reset --hard, terraform destroy, a deletion outside the workspace) asks first in auto-edit and full-auto too, and the approval says why. An allow rule lets it run only if the rule names it. In risso exec, scheduled runs, background agents and ACP clients that cannot answer, that one command is denied and the run goes on. Files a command deletes inside the workspace are copied into the turn's checkpoint, so rewind restores them. Risso remembers each MCP tool's definition; when a server changes one, every call to it asks and shows what changed until you confirm it there or with Ctrl+A in /mcp. Web, MCP and computer-use results, and the reports of agents that read them, reach the model between marker lines that name the source, and in a turn that read such text memory_write shows a card before it changes a memory. Only a $skill you type invokes a skill. history_search looks through your past conversations. Network reads run in parallel under a budget when the batch fits, [models.\"<name>\"] accepts context_window and max_output_tokens, and child agents accept reasoning_effort. Fixed: deny rules were not checked for tools that only read, and missed ./secret.txt and absolute paths for writes; after a resume, messages taken back with Esc or /rewind came back; a conversation rewound to before /compact did not open; most turns moved to the background with Ctrl+B before the model answered never parked for approval; a queued message with an image stopped the queue; and prompt cache hits of OpenAI-compatible endpoints were counted as misses.",
       "v0.6.5":
         "When a turn offers tools and the model's whole reply is a tool call written as text, such as DeepSeek's DSML block, <tool_call>…</tool_call> or <bash>…</bash>, Risso asks once more for a real tool call. If the model writes it as text again, the turn fails with a malformed-response error, and risso exec exits with 1 and status failed instead of 0 and success. A reply with prose before, between or after the blocks is still an answer, and a retried reply is never shown.",
       "v0.6.4":
@@ -757,6 +759,8 @@ const copy = {
       ],
     },
     summaries: {
+      "v0.6.6":
+        "不可撤销的 bash 命令（强制推送、git reset --hard、terraform destroy、删除工作区以外的文件等）在 auto-edit 和 full-auto 下也会先询问，审批里写明原因。允许规则要点名这条命令才会放行。在 risso exec、周期任务的运行、后台 agent 和无法应答的 ACP 客户端里，只拒绝这一条命令，运行继续。命令在工作区内删除的文件会先存进这一轮的检查点，rewind 可以恢复。Risso 会记住每个 MCP 工具的定义；服务器改了定义后，每次调用都会询问并显示改了什么，直到你在审批里或在 /mcp 里按 Ctrl+A 确认。网页、MCP 和 computer use 的结果，以及读过这些内容的 agent 的报告，会夹在两行写明来源的标记之间交给模型；读过这类内容的那一轮里，memory_write 改动记忆前会先显示一张卡片让你确认。只有你自己输入的 $skill 才会调用技能。history_search 可以搜索过去的对话。有预算时，整批放得下的网络读取会并行；[models.\"<name>\"] 可以设置 context_window 和 max_output_tokens；子 agent 可以设置 reasoning_effort。修复：拒绝规则以前对只读工具不生效，写文件时换成 ./secret.txt 或绝对路径也能绕过；用 Esc 或 /rewind 收回的消息在恢复对话后又会出现；rewind 到 /compact 之前的对话打不开；模型回答前用 Ctrl+B 转到后台的一轮，大多不会停下来等审批；排队消息带图片时队列会停住；OpenAI 兼容端点的缓存命中被当成未命中计费。",
       "v0.6.5":
         "一轮对话提供了工具，而模型的整段回复只是写成文字的工具调用（例如 DeepSeek 的 DSML 块、<tool_call>…</tool_call> 或 <bash>…</bash>）时，Risso 会再要一次真正的工具调用。模型第二次仍写成文字，这一轮就以 malformed response 失败，risso exec 退出码为 1、状态为 failed，不再是 0 和 success。调用块前后或中间有正文的回复仍算回答，被重试的回复不会显示出来。",
       "v0.6.4":

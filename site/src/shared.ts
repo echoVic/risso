@@ -4,9 +4,16 @@ export const localeStorageKey = "orca-site-locale";
 export const canonicalOrigin = "https://rissoagent.dev";
 export const socialImageUrl = `${canonicalOrigin}/risso-social.png`;
 
-export const releaseVersion = "v0.6.5";
+export const releaseVersion = "v0.6.6";
 
 export const releases = [
+  {
+    version: "v0.6.6",
+    date: "2026-12-24",
+    title: "Irreversible commands ask, outside text is marked",
+    body: "A shell command that cannot be undone, such as git push --force, now asks in every approval mode and is denied where nobody can confirm it; files a command deletes in the workspace are kept for rewind. An MCP tool whose definition changed asks before it runs. Text from outside the workspace reaches the model marked as data, and a memory change after it waits for your confirmation. The agent can search past conversations with history_search. Deny rules now hold for reads and for every way a path is written, Esc and /rewind hold after a resume, and turns moved to the background wait for approval as they should.",
+    url: "https://github.com/echoVic/risso/releases/tag/v0.6.6",
+  },
   {
     version: "v0.6.5",
     date: "2026-12-21",

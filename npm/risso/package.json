@@ -1,6 +1,6 @@
 {
   "name": "@blade-ai/risso",
-  "version": "0.6.5",
+  "version": "0.6.6",
   "description": "Risso: a DeepSeek-native terminal coding agent.",
   "keywords": [
     "risso",
@@ -33,11 +33,11 @@
     "directory": "npm/risso"
   },
   "optionalDependencies": {
-    "@blade-ai/risso-darwin-arm64": "npm:@blade-ai/risso@0.6.5-darwin-arm64",
-    "@blade-ai/risso-darwin-x64": "npm:@blade-ai/risso@0.6.5-darwin-x64",
-    "@blade-ai/risso-linux-arm64": "npm:@blade-ai/risso@0.6.5-linux-arm64",
-    "@blade-ai/risso-linux-x64": "npm:@blade-ai/risso@0.6.5-linux-x64",
-    "@blade-ai/risso-win32-arm64": "npm:@blade-ai/risso@0.6.5-win32-arm64",
-    "@blade-ai/risso-win32-x64": "npm:@blade-ai/risso@0.6.5-win32-x64"
+    "@blade-ai/risso-darwin-arm64": "npm:@blade-ai/risso@0.6.6-darwin-arm64",
+    "@blade-ai/risso-darwin-x64": "npm:@blade-ai/risso@0.6.6-darwin-x64",
+    "@blade-ai/risso-linux-arm64": "npm:@blade-ai/risso@0.6.6-linux-arm64",
+    "@blade-ai/risso-linux-x64": "npm:@blade-ai/risso@0.6.6-linux-x64",
+    "@blade-ai/risso-win32-arm64": "npm:@blade-ai/risso@0.6.6-win32-arm64",
+    "@blade-ai/risso-win32-x64": "npm:@blade-ai/risso@0.6.6-win32-x64"
   }
 }
