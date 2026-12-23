@@ -21021,6 +21021,16 @@ impl ThreadActor {
         mode: orca_core::rewind::RewindMode,
     ) -> Result<(), RuntimeHostError> {
         let Some(resident) = self.resident_surface.0.as_ref() else {
+            let a_turn_runs_in_the_background = self
+                .background_controller
+                .tasks()
+                .any(|task| task.provider().is_some());
+            if crate::rewind_background::cuts_without_a_surface(a_turn_runs_in_the_background, mode)
+            {
+                return Err(RuntimeHostError::RewindFailed {
+                    message: crate::rewind_background::A_TURN_STILL_RUNS.to_string(),
+                });
+            }
             return Ok(());
         };
         let saved = self
